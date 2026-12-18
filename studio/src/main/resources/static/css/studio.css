@@ -5028,16 +5028,52 @@ body.col-resizing * {
 /* ===== Split view: the result Table and Graph side by side, linked through the record id ===== */
 #queryResultPanes.split-view-on {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 12px;
 }
 
+/* Equal bases, so the two panes share the width 50/50 whatever their content; below twice the minimum they stack */
 #queryResultPanes.split-view-on > #tab-table,
 #queryResultPanes.split-view-on > #tab-graph {
   display: block;
   opacity: 1;
-  flex: 1 1 0;
-  min-width: 0;
+  flex: 1 1 360px;
+  min-width: 360px;
+  max-width: 100%;
+}
+
+/* The graph toolbar was laid out for the full width (it expands at the viewport width, not at the width of its pane):
+   in half of it the buttons wrap onto single lines instead of squeezing into tall icon-over-label boxes */
+#queryResultPanes.split-view-on #tab-graph .navbar {
+  padding: 0 0 6px 0;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-collapse {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-collapse > .d-flex {
+  margin: 0 !important;
+  flex: 1 1 160px;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-nav.me-auto {
+  display: none;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar-nav {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+#queryResultPanes.split-view-on #tab-graph .navbar .nav-link.btn,
+#queryResultPanes.split-view-on #tab-graph .navbar .btn {
+  white-space: nowrap;
+  padding: 0.25rem 0.5rem;
 }
 
 #split-view-toggle.split-on {

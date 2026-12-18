@@ -32,6 +32,9 @@
 
 var SPLIT_VIEW_ROW_CLASS = "split-view-row";
 
+// Space kept around the graph when it is fitted to its pane
+var SPLIT_VIEW_FIT_PADDING = 30;
+
 var SPLIT_VIEW_NO_ROWS = [];
 
 /** A record id as a result carries it: "#12:0", or "#12:-1/3:4" for a lightweight edge. */
@@ -374,11 +377,43 @@ function splitViewRefreshButton() {
   $("#split-view-toggle").toggle(splitViewAvailable(globalResultset));
 }
 
+/**
+ * Gives the graph the size of its pane and fits it in view. Only the viewport (pan and zoom) changes: the positions of the
+ * nodes, and so the pins, are left as they are. A pane that is not on screen has no size to fit to and is skipped.
+ */
+function splitViewFitGraph() {
+  if (globalCy == null) return;
+  const container = document.getElementById("graph");
+  if (container == null || container.clientWidth === 0) return;
+  globalCy.resize();
+  if (globalCy.elements().length > 0) globalCy.fit(undefined, SPLIT_VIEW_FIT_PADDING);
+}
+
+var splitViewResizeObserver = null;
+var splitViewFitTimer = null;
+
+/**
+ * The size of the graph pane changes with the window and with the table next to it: while the split view is on, the graph
+ * follows. One observer for the page, folding a burst of resizes into one fit.
+ */
+function splitViewObserveGraph() {
+  if (splitViewResizeObserver != null || typeof ResizeObserver === "undefined") return;
+  const container = document.getElementById("graph");
+  if (container == null) return;
+  splitViewResizeObserver = new ResizeObserver(function () {
+    if (!splitViewActive) return;
+    clearTimeout(splitViewFitTimer);
+    splitViewFitTimer = setTimeout(splitViewFitGraph, 50);
+  });
+  splitViewResizeObserver.observe(container);
+}
+
 /** Makes sure both panes show the current result, without rebuilding one that already does. */
 function splitViewEnsureRendered() {
   if (!splitViewTableCurrent()) renderTable();
   if (globalCy == null) renderGraph();
-  else globalCy.resize();
+  splitViewObserveGraph();
+  splitViewFitGraph();
 }
 
 function splitViewSetMode(active) {
@@ -416,7 +451,9 @@ function splitViewLeave() {
   splitViewSetMode(false);
   splitViewHighlighted = new Set();
   splitViewApplyHighlight();
-  if (globalCy != null) globalCy.resize();
+  splitViewFitGraph();
+  // The pane of the single view settles after this call returns: fit again once it has
+  setTimeout(splitViewFitGraph, 0);
 }
 
 /**

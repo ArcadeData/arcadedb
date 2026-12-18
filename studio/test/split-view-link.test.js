@@ -409,3 +409,31 @@ test("the index of rows has one entry per record and no entry for a row without 
   assert.equal(index.rids.length, 5);
   assert.deepEqual(index.rids, [E1, E2, MENTIONS_1, "#13:0", null]);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The graph follows the size of its pane
+// ---------------------------------------------------------------------------------------------------------------------
+
+test("fitting the graph to its pane resizes the canvas and fits the viewport, nothing else", () => {
+  const calls = [];
+  globalThis.globalCy = {
+    resize: () => calls.push("resize"),
+    elements: () => ({ length: 3 }),
+    fit: (eles, padding) => calls.push("fit:" + eles + ":" + padding),
+    layout: () => calls.push("layout"),
+    nodes: () => calls.push("nodes"),
+  };
+  globalThis.document = { getElementById: () => ({ clientWidth: 480 }) };
+  try {
+    splitViewFitGraph();
+    assert.deepEqual(calls, ["resize", "fit:undefined:" + SPLIT_VIEW_FIT_PADDING], "no layout, and the nodes are not touched");
+
+    calls.length = 0;
+    globalThis.document = { getElementById: () => ({ clientWidth: 0 }) };
+    splitViewFitGraph();
+    assert.deepEqual(calls, [], "a pane that is not on screen has no size to fit to");
+  } finally {
+    delete globalThis.globalCy;
+    delete globalThis.document;
+  }
+});
