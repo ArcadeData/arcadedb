@@ -1049,6 +1049,22 @@ class HierarchyManagerTest extends TestHelper {
     }
   }
 
+  /** A pass whose schema read missed the index recreated since must still retire the manager of the index it replaced. */
+  @Test
+  void aDeferredReconcileStillRetiresTheManagerOfTheReplacedIndex() throws Exception {
+    final ColumnarIndexManager columnar = columnar();
+    try (final AutoCloseable ignored = columnar.suspendApply()) {
+      database.command("sql", "DROP INDEX `" + INDEX_NAME + "`");
+      database.command("sql",
+          "CREATE INDEX ON " + ColumnarTestData.TYPE + " (tags BY ITEM) COLUMNAR METADATA " + new JSONObject().put("hierarchy", hierarchyJSON()));
+      // the pass read the schema between the drop and the create: no COLUMNAR index, and nothing registered
+      columnar.reconcile(java.util.Map.of(), java.util.Map.of(), java.util.Set.of());
+      final HierarchyManager current = columnar.hierarchy(ColumnarTestData.TYPE, "tags");
+      assertThat(current).isNotNull().isNotSameAs(manager);
+      assertThat(manager.isAvailable()).isFalse();
+    }
+  }
+
   @Test
   void managerIsClosedWithItsIndexAndItsDatabase() throws Exception {
     final ColumnarIndexManager columnar = columnar();

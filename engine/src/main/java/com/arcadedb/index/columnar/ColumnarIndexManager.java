@@ -614,20 +614,23 @@ public final class ColumnarIndexManager {
       for (final HierarchyManager manager : hierarchies.values())
         manager.onSchemaEvent(event);
     }
-    case DROP_COLUMN, DROP_PROJECTION, RENAME -> {
-      synchronized (hierarchyLock) {
-        for (final Iterator<HierarchyManager> it = hierarchies.values().iterator(); it.hasNext(); ) {
-          final HierarchyManager manager = it.next();
-          if (!manager.indexExists()) {
-            it.remove();
-            manager.close();
-          }
-        }
-      }
-    }
+    case DROP_COLUMN, DROP_PROJECTION, RENAME -> retireHierarchiesOfGoneIndexes();
     default -> {
       // no hierarchy reads the other kinds
     }
+    }
+  }
+
+  /** Closes the hierarchy managers whose index is no longer in the schema (judged by the schema now, not by an event). */
+  private void retireHierarchiesOfGoneIndexes() {
+    synchronized (hierarchyLock) {
+      for (final Iterator<HierarchyManager> it = hierarchies.values().iterator(); it.hasNext(); ) {
+        final HierarchyManager manager = it.next();
+        if (!manager.indexExists()) {
+          it.remove();
+          manager.close();
+        }
+      }
     }
   }
 
@@ -753,8 +756,9 @@ public final class ColumnarIndexManager {
       // incomplete, and the next reconcile, which reads the schema with that index, handles the bucket. A bucket with no previous
       // definitions (its first index) has nothing to defer. A bucket with no slot (its open failed) is deferred too, so its failed open is
       // kept for the retry. registeredBefore of the next pass includes the index, so a bucket is deferred once per registration.
+      final Set<Integer> newerBuckets = bucketsRegisteredSince(registeredBefore);
       for (final Map.Entry<Integer, ColumnDefinition[]> previous : lastDefinitions.entrySet())
-        if (isRegisteredSince(previous.getKey(), registeredBefore)) {
+        if (newerBuckets.contains(previous.getKey())) {
           applied.put(previous.getKey(), previous.getValue());
           complete = false;
         }
@@ -826,6 +830,9 @@ public final class ColumnarIndexManager {
       fenceAndDrop(slot);
     for (final ColumnarSchemaEvent event : delivered)
       notifyListeners(event);
+    // a deferred bucket delivers no DROP event, but the index a hierarchy manager belongs to may be gone: the schema says so, not the events
+    if (!complete)
+      retireHierarchiesOfGoneIndexes();
     return complete;
   }
 
@@ -847,17 +854,22 @@ public final class ColumnarIndexManager {
     return result.toArray(new ColumnDefinition[0]);
   }
 
-  /** Under {@link #registryLock}: the bucket has an index, or a failed open, that is not in {@code registeredBefore} (null: none has). */
-  private boolean isRegisteredSince(final int bucketId, final Set<Integer> registeredBefore) {
+  /**
+   * Under {@link #registryLock}, one traversal: the buckets that have an index, or a failed open, that is not in {@code registeredBefore}
+   * (null: none has).
+   */
+  private Set<Integer> bucketsRegisteredSince(final Set<Integer> registeredBefore) {
     if (registeredBefore == null)
-      return false;
+      return Set.of();
+    final Set<Integer> buckets = new HashSet<>();
     for (final ColumnarIndex index : indexes.values())
-      if (index.getAssociatedBucketId() == bucketId && !registeredBefore.contains(index.getFileId()))
-        return true;
-    for (final ColumnDefinition column : failedOpens.getOrDefault(bucketId, List.of()))
-      if (!registeredBefore.contains(column.indexFileId()))
-        return true;
-    return false;
+      if (!registeredBefore.contains(index.getFileId()))
+        buckets.add(index.getAssociatedBucketId());
+    for (final Map.Entry<Integer, List<ColumnDefinition>> failed : failedOpens.entrySet())
+      for (final ColumnDefinition column : failed.getValue())
+        if (!registeredBefore.contains(column.indexFileId()))
+          buckets.add(failed.getKey());
+    return buckets;
   }
 
   /**
