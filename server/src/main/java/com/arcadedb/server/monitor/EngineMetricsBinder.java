@@ -19,6 +19,7 @@
 package com.arcadedb.server.monitor;
 
 import com.arcadedb.Profiler;
+import com.arcadedb.query.opencypher.planner.OptimizerFailures;
 import com.arcadedb.serializer.json.JSONObject;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
@@ -184,6 +185,12 @@ public final class EngineMetricsBinder implements MeterBinder {
     // READING HERE THAT STAYS A GAUGE
     gauge(registry, "arcadedb.engine.snapshot.barrier.max.seconds",
         "Longest snapshot t0 barrier observed", "snapshotBarrierMaxTime", MILLIS_TO_SECONDS);
+
+    // #15585: a query whose optimization throws is answered without the optimizer, so nothing but this and a throttled WARNING
+    // tells it from a slow query. Any value above zero is an optimizer bug. Read directly: it is not in the Profiler snapshot
+    FunctionCounter.builder("arcadedb.cypher.optimizer.failures", CACHE, c -> OptimizerFailures.getCount())
+        .description("openCypher queries the optimizer failed on, answered without it")
+        .register(registry);
 
     // Instantaneous readings: these go up AND down, so they are the only ones that stay gauges.
     gauge(registry, "arcadedb.engine.wal.files", "WAL files", "walTotalFiles");

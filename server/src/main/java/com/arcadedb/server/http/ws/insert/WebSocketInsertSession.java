@@ -38,6 +38,8 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -803,11 +805,11 @@ public class WebSocketInsertSession {
     try {
       switch (options.conflictMode) {
       case UPDATE -> {
-        if (counts.upserted(updateExisting(typeName, properties)))
+        if (counts.upserted(updateExisting(type, properties)))
           return;
       }
       case IGNORE -> {
-        if (findByKey(typeName, properties) != null) {
+        if (findByKey(type, properties) != null) {
           counts.ignored++;
           return;
         }
@@ -816,7 +818,7 @@ public class WebSocketInsertSession {
         // With key columns the conflict is found on the row that caused it rather than left to the engine,
         // which reports it only where the transaction commits.
         // The "index" the exception names is the session's key, which reads as such: "Keyed on [name]".
-        final RID taken = findByKey(typeName, properties);
+        final RID taken = findByKey(type, properties);
         if (taken != null)
           throw new DuplicatedKeyException(typeName + " on " + options.keyColumns, keyValues(properties), taken);
       }
@@ -830,7 +832,7 @@ public class WebSocketInsertSession {
       // it rather than lose the row. If the match is gone again (a transient window), or a third writer races
       // the retry too, it is a retriable CONFLICT. Anything else is a real failure, not a conflict.
       case UPDATE -> {
-        if (!counts.upserted(updateExisting(typeName, properties)))
+        if (!counts.upserted(updateExisting(type, properties)))
           throw dup;
       }
       case ERROR, ABORT -> throw dup;
@@ -856,17 +858,29 @@ public class WebSocketInsertSession {
 
     if (type instanceof VertexType) {
       final MutableVertex vertex = database.newVertex(typeName);
-      vertex.set(properties);
+      setProperties(vertex, properties);
       return vertex.saveReportingVeto();
     }
 
     final MutableDocument document = database.newDocument(typeName);
-    document.set(properties);
+    setProperties(document, properties);
     return document.saveReportingVeto();
   }
 
   /**
-   * Matches an existing record of {@code typeName} on the session's key columns and merges the incoming values
+   * Sets the properties of a row on a new record. {@link MutableDocument#set(Map)} skips EVERY {@code @}-prefixed key as foreign
+   * metadata, but only the record's own metadata names ({@code @rid}, {@code @type}...) are: any other {@code @}-prefixed name
+   * ({@code @special}) is an ordinary property, as the gRPC inserts and the JSONL import keep it. Setting each name through the
+   * positional setter keeps those and still leaves the reserved ones out, which that setter would refuse (issue #15234).
+   */
+  private static void setProperties(final MutableDocument record, final Map<String, Object> properties) {
+    for (final Map.Entry<String, Object> property : properties.entrySet())
+      if (!MutableDocument.isReservedName(property.getKey()))
+        record.set(property.getKey(), property.getValue());
+  }
+
+  /**
+   * Matches an existing record of {@code type} on the session's key columns and merges the incoming values
    * onto it: the {@code updateColumnsOnConflict} when the session names some, every non-key property sent
    * otherwise. A property whose incoming value is absent or null is left as it is, so nothing can be nulled
    * through this path. An edge's endpoints are never rewritten - {@code set()} would bypass the graph engine's
@@ -878,8 +892,8 @@ public class WebSocketInsertSession {
    * @return {@link UpsertOutcome#NO_MATCH} when no record matched, in which case the caller inserts. A veto is not "no match", or
    * the caller would insert a second record for the key (issue #10084)
    */
-  private UpsertOutcome updateExisting(final String typeName, final Map<String, Object> properties) {
-    try (final ResultSet rs = lookupByKey(typeName, properties)) {
+  private UpsertOutcome updateExisting(final DocumentType type, final Map<String, Object> properties) {
+    try (final ResultSet rs = lookupByKey(type, properties)) {
       if (!rs.hasNext())
         return UpsertOutcome.NO_MATCH;
 
@@ -894,7 +908,8 @@ public class WebSocketInsertSession {
       final boolean mergeAll = options.updateColumnsOnConflict.isEmpty();
       final Iterable<String> columns = mergeAll ? properties.keySet() : options.updateColumnsOnConflict;
       for (final String column : columns) {
-        if (column.startsWith("@"))
+        // The record's metadata is not a property; any other @-prefixed name is (issue #15234)
+        if (MutableDocument.isReservedName(column))
           continue;
         if (mergeAll && options.keyColumnSet.contains(column))
           continue;
@@ -920,30 +935,52 @@ public class WebSocketInsertSession {
     return null;
   }
 
-  /** @return the record of {@code typeName} carrying this row's key values, or {@code null} when there is none */
-  private RID findByKey(final String typeName, final Map<String, Object> properties) {
+  /** @return the record of {@code type} carrying this row's key values, or {@code null} when there is none */
+  private RID findByKey(final DocumentType type, final Map<String, Object> properties) {
     if (options.keyColumns.isEmpty())
       return null;
-    try (final ResultSet rs = lookupByKey(typeName, properties)) {
+    try (final ResultSet rs = lookupByKey(type, properties)) {
       return rs.hasNext() ? rs.next().getIdentity().orElse(null) : null;
     }
   }
 
   /**
    * {@code SELECT FROM type WHERE k1 = ? AND k2 = ?} on the session's key columns. Identifiers are
-   * backtick-quoted so a client-supplied name cannot inject SQL; the values stay parameters.
+   * backtick-quoted so a client-supplied name cannot inject SQL; the values stay parameters, each one as its column STORES it
+   * ({@link #storedValue}).
    */
-  private ResultSet lookupByKey(final String typeName, final Map<String, Object> properties) {
+  private ResultSet lookupByKey(final DocumentType type, final Map<String, Object> properties) {
     final List<String> keys = options.keyColumns;
-    final StringBuilder sql = new StringBuilder("SELECT FROM ").append(Identifier.quote(typeName)).append(" WHERE ");
+    final StringBuilder sql = new StringBuilder("SELECT FROM ").append(Identifier.quote(type.getName())).append(" WHERE ");
     final Object[] params = new Object[keys.size()];
     for (int i = 0; i < params.length; i++) {
+      final String key = keys.get(i);
       if (i > 0)
         sql.append(" AND ");
-      sql.append(Identifier.quote(keys.get(i))).append(" = ?");
-      params[i] = properties.get(keys.get(i));
+      sql.append(Identifier.quote(key)).append(" = ?");
+
+      final Object value = properties.get(key);
+      final Property property = value == null ? null : type.getPolymorphicPropertyIfExists(key);
+      params[i] = property == null ? value : storedValue(value, property);
     }
     return database.query("sql", sql.toString(), params);
+  }
+
+  /**
+   * The value of a key column as the column holds it, which is what a key lookup has to compare. The insert applies the declared
+   * type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
+   * microseconds. A key looked up as the row sent it, a timestamp with nanoseconds, equals no stored value, so an upsert or an ignore
+   * of a row stored already did not find it and inserted it again on every send (issue #15235). Same as the gRPC inserts.
+   * <p>
+   * The property is read from the schema for every row, as the insert reads it: a session outlives the schema it started with.
+   */
+  private Object storedValue(final Object value, final Property property) {
+    try {
+      return Type.convert(database, value, property.getType().getJavaImplementation(database), property);
+    } catch (final RuntimeException e) {
+      // A value the column cannot hold matches nothing, and the insert that follows refuses it with the engine's own message
+      return value;
+    }
   }
 
   private String keyValues(final Map<String, Object> properties) {
