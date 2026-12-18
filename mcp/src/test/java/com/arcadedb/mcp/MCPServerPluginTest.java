@@ -2998,13 +2998,31 @@ class MCPServerPluginTest extends BaseGraphServerTest {
     assertThat(countOf("MATCH (n:SetListEntity) WHERE n.tags = ['a', 'b'] AND n.codes = [7, 8] AND n.attempt = 1 RETURN count(n) AS c")).isEqualTo(1);
   }
 
-  private int countOf(final String cypher) throws Exception {
-    final JSONObject response = callTool("query", new JSONObject()
+  /**
+   * A match key whose value is a JSON object is bound as a map, which Cypher does not accept as a property value: the call is
+   * refused with the type error, as it was when the object was bound as it arrived, and no node is created.
+   */
+  @Test
+  void upsertWithANestedObjectMatchKeyIsRefusedAndCreatesNothing() throws Exception {
+    saveMCPConfig(new JSONObject()
+        .put("enabled", true)
+        .put("allowReads", true)
+        .put("allowInsert", true)
+        .put("allowUpdate", true)
+        .put("allowSchemaChange", true)
+        .put("allowedUsers", new JSONArray().put("root")));
+
+    final JSONObject entity = callTool("upsert_entity", new JSONObject()
         .put("database", "graph")
-        .put("language", "cypher")
-        .put("query", cypher));
-    final JSONObject payload = new JSONObject(response.getJSONArray("content").getJSONObject(0).getString("text"));
-    return payload.getJSONArray("records").getJSONObject(0).getInt("c");
+        .put("typeName", "MapKeyEntity")
+        .put("matchKeys", new JSONObject()
+            .put("name", "one")
+            .put("meta", new JSONObject().put("kind", "k").put("ids", new JSONArray().put(1).put(2))))
+        .put("setProperties", new JSONObject().put("attempt", 0)));
+    assertThat(entity.getBoolean("isError", false)).as(entity.toString()).isTrue();
+    assertThat(entity.getJSONArray("content").getJSONObject(0).getString("text")).contains("InvalidPropertyType");
+
+    assertThat(countOf("MATCH (n) WHERE n.name = 'one' AND n.attempt = 0 RETURN count(n) AS c")).isEqualTo(0);
   }
 
   @Test
@@ -3548,6 +3566,15 @@ class MCPServerPluginTest extends BaseGraphServerTest {
     } finally {
       connection.disconnect();
     }
+  }
+
+  private int countOf(final String cypher) throws Exception {
+    final JSONObject response = callTool("query", new JSONObject()
+        .put("database", "graph")
+        .put("language", "cypher")
+        .put("query", cypher));
+    final JSONObject payload = new JSONObject(response.getJSONArray("content").getJSONObject(0).getString("text"));
+    return payload.getJSONArray("records").getJSONObject(0).getInt("c");
   }
 
   private JSONObject callTool(final String toolName, final JSONObject arguments) throws Exception {
