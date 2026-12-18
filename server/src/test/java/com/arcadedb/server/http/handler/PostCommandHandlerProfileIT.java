@@ -142,6 +142,26 @@ class PostCommandHandlerProfileIT extends BaseGraphServerTest {
     assertThat(plan.getString("type")).isEqualTo("OpenCypherExecutionPlan");
   }
 
+  /**
+   * Issue #14355: EXPLAIN and PROFILE on a line of their own, as the Neo4j manual writes them, are recognised: the statement runs
+   * (it used to be a syntax error) and the response carries the plan.
+   */
+  @Test
+  void openCypherPlanKeywordOnALineOfItsOwnReturnsExplainPlan() throws Exception {
+    for (final String separator : new String[] { "\n", "\t", "\r\n" }) {
+      final JSONObject profiled = executeCommandWithoutProfile("opencypher",
+          "PROFILE" + separator + "MATCH (n:" + VERTEX1_TYPE_NAME + ") RETURN n LIMIT 10");
+      assertThat(profiled.getJSONObject("result").getJSONArray("records").length()).as(separator).isGreaterThan(0);
+      assertThat(profiled.has("explain")).as(separator).isTrue();
+      assertThat(profiled.getJSONObject("explainPlan").getString("type")).as(separator).isEqualTo("OpenCypherExecutionPlan");
+
+      final JSONObject explained = executeCommandWithoutProfile("opencypher",
+          "EXPLAIN" + separator + "MATCH (n:" + VERTEX1_TYPE_NAME + ") RETURN n LIMIT 10");
+      assertThat(explained.has("explain")).as(separator).isTrue();
+      assertThat(explained.getJSONObject("explainPlan").getString("type")).as(separator).isEqualTo("OpenCypherExecutionPlan");
+    }
+  }
+
   @Test
   void detailedProfileReturnsProtocolOverheadBreakdown() throws Exception {
     final JSONObject response = executeCommandWithProfile("sql", "SELECT FROM " + VERTEX1_TYPE_NAME + " LIMIT 10");

@@ -20,6 +20,10 @@ package com.arcadedb.server.backup;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
 import java.util.BitSet;
 import java.util.Locale;
 
@@ -58,6 +62,10 @@ public class CronScheduleParser {
   private final boolean dayOfMonthRestricted;
   private final boolean dayOfWeekRestricted;
 
+  // True when the expression fires every hour or more than once an hour: such a schedule keeps its pace through the hour a DST
+  // fall-back repeats, while one that names a time of day runs only once in it.
+  private final boolean firesInRepeatedHour;
+
   private final String expression;
 
   public CronScheduleParser(final String expression) {
@@ -79,6 +87,8 @@ public class CronScheduleParser {
     this.dayOfWeekRestricted = !isWildcard(fields[FIELD_DAY_OF_WEEK]);
 
     parse(fields);
+
+    this.firesInRepeatedHour = hours.cardinality() == 24 || minutes.cardinality() > 1 || seconds.cardinality() > 1;
   }
 
   private static boolean isWildcard(final String field) {
@@ -238,14 +248,53 @@ public class CronScheduleParser {
   }
 
   /**
-   * Calculates the delay in milliseconds until the next execution time.
+   * Calculates the delay in milliseconds until the next execution time, for a {@code from} read off the wall clock of the JVM's
+   * default time zone. Use {@link #getDelayMillis(ZonedDateTime)} when the instant is known: during the hour a DST fall-back
+   * repeats, one local time stands for two instants and this one takes the earlier.
    *
    * @param from The starting point for calculation
    * @return The delay in milliseconds
    */
   public long getDelayMillis(final LocalDateTime from) {
-    final LocalDateTime next = getNextExecutionTime(from);
-    return Duration.between(from, next).toMillis();
+    return getDelayMillis(from.atZone(ZoneId.systemDefault()));
+  }
+
+  /**
+   * Calculates the delay in milliseconds, of real time, until the next execution time. The expression is a wall-clock one, so the
+   * next execution is found on the local calendar of {@code from}'s zone and the delay is the time between the two INSTANTS: the
+   * difference of the two local times is an hour too long across a DST spring-forward and an hour too short across a fall-back, and
+   * a delay computed from it fired the backup an hour after, or an hour before, the time the expression names on those two nights
+   * of the year. A local time the spring-forward skips runs as soon as the clock jumps, which is what cron does. During the hour a
+   * fall-back repeats, an expression that names a time of day runs once, in the first pass, while one that fires every hour or more
+   * than once an hour keeps its pace and runs in both passes, again as cron does.
+   *
+   * @param from The starting point for calculation
+   * @return The delay in milliseconds
+   */
+  public long getDelayMillis(final ZonedDateTime from) {
+    final ZoneId zone = from.getZone();
+    final ZoneRules rules = zone.getRules();
+    final LocalDateTime fromLocal = from.toLocalDateTime();
+    final LocalDateTime next = getNextExecutionTime(fromLocal);
+
+    final ZoneOffsetTransition transition = rules.getTransition(next);
+    ZonedDateTime at = transition != null && transition.isGap() ?
+        transition.getDateTimeAfter().atZone(zone) :
+        ZonedDateTime.ofLocal(next, zone, from.getOffset());
+
+    if (firesInRepeatedHour) {
+      // `from` is in the first pass of the hour a fall-back repeats and the next match lies past it: a match in the second pass,
+      // read on the later offset, comes first. Resolving `next` with from's offset alone would skip the whole second pass
+      final ZoneOffsetTransition fallBack = rules.nextTransition(from.toInstant());
+      if (fallBack != null && fallBack.isOverlap() && !fromLocal.isBefore(fallBack.getDateTimeAfter()) && at.toInstant()
+          .isAfter(fallBack.getInstant())) {
+        final LocalDateTime inSecondPass = getNextExecutionTime(fallBack.getDateTimeAfter().minusSeconds(1));
+        if (inSecondPass.isBefore(fallBack.getDateTimeBefore()))
+          at = ZonedDateTime.ofLocal(inSecondPass, zone, fallBack.getOffsetAfter());
+      }
+    }
+
+    return Math.max(0L, Duration.between(from, at).toMillis());
   }
 
   public String getExpression() {
