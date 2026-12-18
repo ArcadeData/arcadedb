@@ -4154,6 +4154,26 @@ public class LocalDocumentType implements DocumentType {
     });
   }
 
+  /**
+   * Sets every custom value of {@code values}, a null value removing its key, as {@link #setCustomValue} called on each entry
+   * would, in one copy of the map and one schema frame: called per value, each call copies the whole map and opens a frame of its
+   * own, so n values cost n^2 / 2 map insertions under the database write lock (issue #14831).
+   * <p>
+   * Every value is checked before the first one is set: a refusal leaves the custom values as they were.
+   */
+  public void setCustomValues(final Map<String, Object> values) {
+    checkForSchemaMutation();
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      if (SchemaValueNesting.isTooDeep(entry.getValue()))
+        throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
+    if (values.isEmpty())
+      return;
+    recordFileChanges(() -> {
+      custom = AbstractProperty.withCustomValues(custom, values);
+      return null;
+    });
+  }
+
   @Override
   public JSONObject toJSON() {
     final JSONObject type = new JSONObject();
