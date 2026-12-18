@@ -136,6 +136,7 @@ class SchemaSessionTrackerTest {
       tracker.end(ticket, true);
     }
   }
+
   /** Issue #15257: a publication left with an unknown outcome is waited for until it settles, whatever ticket it came from. */
   @Test
   @Timeout(60)

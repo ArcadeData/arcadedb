@@ -56,8 +56,8 @@ final class SchemaSessionTracker {
   /** The sessions that ended without publishing their change: refused, failed, or timed out once dispatched. */
   private volatile long  endedUnpublished;
   /**
-   * The publications of the sessions that ended with their entry dispatched and its outcome unknown (issue #15257), compared by
-   * identity. Guarded by {@link #monitor}, and almost always empty.
+   * The publications of the sessions that ended with their entry dispatched and its outcome unknown (issue #15257). A publication
+   * does not override {@code equals}, so they are told apart by identity. Guarded by {@link #monitor}, and almost always empty.
    */
   private final List<Object> unsettled = new ArrayList<>(1);
   /** The size of {@link #unsettled}, readable without the monitor. */
@@ -114,14 +114,11 @@ final class SchemaSessionTracker {
    */
   boolean settle(final Object publication) {
     synchronized (monitor) {
-      for (int i = 0; i < unsettled.size(); i++)
-        if (unsettled.get(i) == publication) {
-          unsettled.remove(i);
-          unsettledCount = unsettled.size();
-          monitor.notifyAll();
-          return true;
-        }
-      return false;
+      if (!unsettled.remove(publication))
+        return false;
+      unsettledCount = unsettled.size();
+      monitor.notifyAll();
+      return true;
     }
   }
 
