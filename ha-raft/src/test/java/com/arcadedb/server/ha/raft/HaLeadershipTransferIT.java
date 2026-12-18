@@ -23,6 +23,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.apache.ratis.protocol.RaftPeer;
 import org.apache.ratis.protocol.RaftPeerId;
+import org.apache.ratis.server.RaftServerRpcWithProxy;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
@@ -239,17 +240,37 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
     final RaftHAServer target = getRaftPlugin(targetIndex).getRaftHAServer();
     final String targetPeerId = peerIdForIndex(targetIndex);
 
+    final RaftPeerId targetId = RaftPeerId.valueOf(targetPeerId);
+    final RaftPeerId leaderId = RaftPeerId.valueOf(peerIdForIndex(leaderIndex));
+    final int otherIndex = 3 - leaderIndex - targetIndex;
+    final RaftPeerId otherId = RaftPeerId.valueOf(peerIdForIndex(otherIndex));
+
     final AtomicReference<String> address = new AtomicReference<>("10.244.0.1");
     final StalePeerChannelDetector detector = new StalePeerChannelDetector(
         host -> new InetAddress[] { InetAddress.getByName(address.get()) });
+    final StalePeerChannelDetector leaderDetector = new StalePeerChannelDetector(
+        host -> new InetAddress[] { InetAddress.getByName(address.get()) });
     assertThat(target.rebuildChannelsToReplacedPeers(target.getLivePeers(), detector)).as("the first look only records")
         .isZero();
+    assertThat(leader.rebuildChannelsToReplacedPeers(leader.getLivePeers(), leaderDetector)).isZero();
+
+    // The channels as they stand before the addresses change: a rebuild must replace exactly the follower's.
+    final Object targetToLeader = proxyOf(target, leaderId);
+    final Object targetToOther = proxyOf(target, otherId);
+    final Object leaderToTarget = proxyOf(leader, targetId);
+    final Object leaderToOther = proxyOf(leader, otherId);
+
     address.set("10.244.0.2");
     assertThat(target.rebuildChannelsToReplacedPeers(target.getLivePeers(), detector))
         .as("a follower rebuilds its channel to each of the two peers whose address was replaced").isEqualTo(2);
-    assertThat(leader.rebuildChannelsToReplacedPeers(leader.getLivePeers(), new StalePeerChannelDetector(
-        host -> new InetAddress[] { InetAddress.getByName(address.get()) })))
+    assertThat(proxyOf(target, leaderId)).as("the follower's channel to the leader is a new one").isNotSameAs(targetToLeader);
+    assertThat(proxyOf(target, otherId)).as("the follower's channel to the other peer is a new one")
+        .isNotSameAs(targetToOther);
+    // A second look on the leader, with the same replaced addresses: the first one never reports anything.
+    assertThat(leader.rebuildChannelsToReplacedPeers(leader.getLivePeers(), leaderDetector))
         .as("the leader's channels carry the replication and are left to its own recovery").isZero();
+    assertThat(proxyOf(leader, targetId)).as("the leader keeps its channel to the target").isSameAs(leaderToTarget);
+    assertThat(proxyOf(leader, otherId)).as("the leader keeps its channel to the other peer").isSameAs(leaderToOther);
 
     Awaitility.await("the target answers the leader").atMost(30, TimeUnit.SECONDS).pollInterval(50, TimeUnit.MILLISECONDS)
         .until(() -> leader.followerContactPeers().contains(targetPeerId));
@@ -258,6 +279,12 @@ class HaLeadershipTransferIT extends BaseRaftHATest {
     assertThat(result.code()).as("Response: %s", result.body()).isEqualTo(200);
     Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(100, TimeUnit.MILLISECONDS)
         .untilAsserted(() -> assertThat(findLeaderIndex()).isEqualTo(targetIndex));
+  }
+
+  /** The outbound Raft proxy (the gRPC channels) {@code raft} currently holds for {@code peer}. */
+  private static Object proxyOf(final RaftHAServer raft, final RaftPeerId peer) throws Exception {
+    final RaftServerRpcWithProxy<?, ?> rpc = (RaftServerRpcWithProxy<?, ?>) raft.getRaftServerForTesting().getServerRpc();
+    return rpc.getProxies().getProxy(peer);
   }
 
   /** Issue #8480, from {@code Issue8480NoTargetTransferIsARealHandoffIT}. */

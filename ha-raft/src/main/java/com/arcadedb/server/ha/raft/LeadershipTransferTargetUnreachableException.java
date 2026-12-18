@@ -40,4 +40,21 @@ public class LeadershipTransferTargetUnreachableException extends ConfigurationE
         + "this node became the leader), so it could not win the election the transfer starts. Nothing was changed and "
         + "this node is still the leader; retry once the peer replicates again");
   }
+
+  private LeadershipTransferTargetUnreachableException(final String message, final Exception cause) {
+    super(message, cause);
+  }
+
+  /**
+   * The wait for the target was cut short by an interrupt of the calling thread, so nothing was learnt about the peer:
+   * the refusal is the same (nothing sent, this node still leads, the request is worth sending again), but the message
+   * must not blame a peer that may well be answering.
+   */
+  static LeadershipTransferTargetUnreachableException interrupted(final String targetPeerId,
+      final InterruptedException cause) {
+    return new LeadershipTransferTargetUnreachableException(
+        "Refusing to transfer leadership to " + targetPeerId + ": the request was interrupted while this leader waited for "
+            + "the peer to answer it, so it is not known whether the peer could win the election the transfer starts. "
+            + "Nothing was changed and this node is still the leader; the request can be sent again", cause);
+  }
 }

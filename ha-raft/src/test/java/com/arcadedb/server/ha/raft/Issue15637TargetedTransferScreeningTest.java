@@ -132,6 +132,34 @@ class Issue15637TargetedTransferScreeningTest {
   }
 
   /**
+   * An interrupt of the caller ends the wait with the same refusal - nothing sent, still the leader, worth sending
+   * again - but says what happened: nothing was learnt about the target, so the message must not report it as a peer
+   * this leader does not reach. The interrupt is kept for the caller.
+   */
+  @Test
+  void anInterruptedWaitIsNotReportedAsAnUnreachableTarget() {
+    raft.returns("followerContactPeers", Set.of());
+
+    final RaftClusterManager manager = new RaftClusterManager(raft);
+    manager.leaderConfirmGraceMs = 100;
+    manager.targetContactWaitMs = 30_000;
+    Thread.currentThread().interrupt();
+    try {
+      assertThatThrownBy(() -> manager.transferLeadershipToNamedPeer(C.toString(), 30_000))
+          .isInstanceOf(LeadershipTransferTargetUnreachableException.class)
+          .hasMessageContaining(C.toString())
+          .hasMessageContaining("interrupted")
+          .hasMessageContaining("still the leader")
+          .hasMessageNotContaining("not a follower this leader has heard from")
+          .hasCauseInstanceOf(InterruptedException.class);
+      assertThat(Thread.currentThread().isInterrupted()).as("the interrupt is restored for the caller").isTrue();
+    } finally {
+      Thread.interrupted();
+    }
+    assertThat(transfersSent).isEmpty();
+  }
+
+  /**
    * The no-target hand-off screens its candidates itself, and more strictly ({@link RaftHAServer#handoffReachablePeers()}):
    * it is not held to a second look at the contact, which could only disagree with the first by a race.
    */

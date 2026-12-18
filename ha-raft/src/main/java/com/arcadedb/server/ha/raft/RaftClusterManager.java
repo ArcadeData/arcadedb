@@ -724,9 +724,13 @@ class RaftClusterManager {
 
   /**
    * {@link #transferLeadership(String, long)} for a target the caller named rather than this class picked: an
-   * operator's {@code POST /api/v1/cluster/leader} with a {@code peerId}, the Java API, and every hand-off of
-   * {@link RaftHAServer} that chose its own peer. A target this leader has no proof it reaches is refused before
-   * anything is sent (issue #15637).
+   * operator's {@code POST /api/v1/cluster/leader} with a {@code peerId}, the Java API, and the callers that pick a
+   * peer themselves and then name it: {@link RaftHAServer#stepDown()}, the wedged-follower escalation of
+   * {@link PeerChannelRecovery} and the bootstrap election. A target this leader has no proof it reaches is refused
+   * before anything is sent (issue #15637).
+   * <p>
+   * {@code /cluster/leave}, the shutdown hand-off and a leader replacing a database do NOT come through here: they use
+   * the no-target {@link #transferLeadership(long, boolean)}, whose candidate loop screens its peers itself.
    * <p>
    * Every automatic hand-off already applied that screen to the peers it picks
    * ({@link StepDownTargets#handoffReachablePeerIds}); the peer an operator names never got it. Ratis keeps a transfer to
@@ -784,8 +788,9 @@ class RaftClusterManager {
       try {
         Thread.sleep(LEADER_CONFIRM_POLL_MS);
       } catch (final InterruptedException ie) {
+        // Not a verdict on the target: the wait was cut short, and the message says so.
         Thread.currentThread().interrupt();
-        throw new LeadershipTransferTargetUnreachableException(targetPeerId);
+        throw LeadershipTransferTargetUnreachableException.interrupted(targetPeerId, ie);
       }
     }
     return System.currentTimeMillis() - startedAt;
