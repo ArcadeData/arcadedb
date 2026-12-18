@@ -63,7 +63,7 @@ class SearchBuildScopeCountTest extends TestHelper {
       assertThat(index.getStats().get("graphNodeCount")).as("precondition: no graph yet").isZero();
 
       // About 1.3 MB for the graph of these vectors: 1 MB and nothing to reclaim refuses it, and the message names its size
-      index.pinSearchBuildHeapReadingForTest(MB, 0L);
+      index.rebuildPolicy().pinSearchBuildHeapReadingForTest(MB, 0L);
       final Throwable refused = catchThrowable(() -> index.findNeighborsFromVector(vector(random), 5, 64));
       assertThat(refused).isInstanceOf(VectorGraphBuildRefusedException.class);
       assertThat(refused.getMessage()).contains("built over " + VECTORS + " vectors");
