@@ -19,6 +19,8 @@
 package com.arcadedb.function.text;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -70,6 +72,15 @@ public abstract class AbstractTextFunction implements StatelessFunction {
    */
   protected String asString(final Object arg) {
     return arg == null ? null : arg.toString();
+  }
+
+  /**
+   * Reads an argument the function declares as a STRING: {@code null} stays {@code null}, and a value of any other type is a type
+   * mismatch, as Neo4j with APOC refuses it, instead of being written as text (issue #13812): {@code capitalize(false)} answered
+   * {@code 'False'}, so a number or an id meant to be text was turned into text instead of being reported.
+   */
+  protected String requireString(final Object arg) {
+    return CypherFunctionHelper.requireStringArgument(arg, getName());
   }
 
   /**
@@ -129,6 +140,20 @@ public abstract class AbstractTextFunction implements StatelessFunction {
       // (arcadedb.command.regexTimeout <= 0) the overflow arrives as itself
       throw new IllegalArgumentException("Regex pattern caused stack overflow (possible catastrophic backtracking): " + regex, e);
     }
+  }
+
+  /**
+   * Refuses a result that holds more matches than an operation of a query may hold ({@code arcadedb.queryMaxHeapElementsAllowedPerOp}):
+   * a pattern that matches at every position of a long text answers a row per position.
+   */
+  protected void checkMatches(final int matches, final CommandContext context) {
+    final Database database = context == null ? null : context.getDatabase();
+    final long max = database == null ?
+        GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong() :
+        database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
+    if (max > 0 && matches > max)
+      throw new CommandExecutionException(getName() + "() found more than " + max + " matches: raise `"
+          + GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey() + "` or use a narrower pattern");
   }
 
   private Pattern compile(final String regex) {

@@ -23,15 +23,10 @@ import com.arcadedb.database.Record;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
-import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.Property;
 import com.arcadedb.schema.VertexType;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiConsumer;
 
@@ -41,31 +36,6 @@ import java.util.function.BiConsumer;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public abstract class AbstractMetaProcedure implements CypherProcedure {
-
-  protected Map<String, Object> typeToMap(final DocumentType type) {
-    final Map<String, Object> result = new HashMap<>();
-    result.put("name", type.getName());
-    result.put("type", type.getClass().getSimpleName().replace("Type", "").toUpperCase(Locale.ROOT));
-
-    final List<Map<String, Object>> properties = new ArrayList<>();
-    for (final String propName : type.getPropertyNames()) {
-      final Property property = type.getProperty(propName);
-      final Map<String, Object> propMap = new HashMap<>();
-      propMap.put("name", propName);
-      propMap.put("type", property.getType().name());
-      propMap.put("mandatory", property.isMandatory());
-      propMap.put("readOnly", property.isReadonly());
-      // Issue #6134: the definition, not the evaluated value - this is schema metadata, not a record being written.
-      final Object defaultValue = property.getDefaultValueDefinition();
-      if (defaultValue != null) {
-        propMap.put("defaultValue", defaultValue);
-      }
-      properties.add(propMap);
-    }
-    result.put("properties", properties);
-
-    return result;
-  }
 
   /**
    * The optional APOC {@code config} map, the first argument of the procedures that take one; absent or null is the
@@ -95,6 +65,15 @@ public abstract class AbstractMetaProcedure implements CypherProcedure {
    */
   protected static void forEachSampledNode(final Database database, final MetaLabels labels, final MetaConfig config,
       final WorkGuard guard, final BiConsumer<VertexType, Record> action) {
+    forEachSampledNode(database, labels, config, guard, (label, type, record) -> action.accept(type, record));
+  }
+
+  /**
+   * {@link #forEachSampledNode(Database, MetaLabels, MetaConfig, WorkGuard, BiConsumer)} for an action that needs the label
+   * the node is examined under.
+   */
+  protected static void forEachSampledNode(final Database database, final MetaLabels labels, final MetaConfig config,
+      final WorkGuard guard, final SampledNodeAction action) {
     for (final String label : labels.allLabels()) {
       if (!config.acceptsLabel(label))
         continue;
@@ -111,9 +90,15 @@ public abstract class AbstractMetaProcedure implements CypherProcedure {
           guard.checkPeriodically((int) index);
           final Record record = records.next();
           if (index++ % skip == 0L)
-            action.accept(type, record);
+            action.accept(label, type, record);
         }
       }
     }
+  }
+
+  /** What {@link #forEachSampledNode} hands a sampled node to: the label it is examined under, its type and the node. */
+  @FunctionalInterface
+  protected interface SampledNodeAction {
+    void accept(String label, VertexType type, Record record);
   }
 }

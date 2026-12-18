@@ -21,7 +21,7 @@ package com.arcadedb.server.backup;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 
-import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -160,7 +160,7 @@ public class BackupScheduler {
 
     final long delayMillis;
     try {
-      delayMillis = parser.getDelayMillis(LocalDateTime.now());
+      delayMillis = parser.getDelayMillis(ZonedDateTime.now());
     } catch (final RuntimeException e) {
       // An impossible schedule (e.g. Feb 30th) must stop only THIS database's chain, not throw
       // inside the executor task and break rescheduling for everything.
