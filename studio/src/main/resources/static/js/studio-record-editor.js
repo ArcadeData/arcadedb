@@ -447,7 +447,7 @@ function saveRecordEditor() {
     cancelRecordEditor();
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
@@ -486,7 +486,7 @@ function refreshRecordAfterSave() {
     }
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", "Failed to refresh record: " + escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
@@ -532,7 +532,7 @@ function deleteRecord() {
           hideGraphRecordEditor();
       })
       .fail(function (jqXHR) {
-        globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+        globalNotifyError(jqXHR.responseText);
       });
     }
   );
@@ -610,7 +610,7 @@ function openRecordEditorFromTable(rid) {
     }
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
