@@ -21,6 +21,7 @@ package com.arcadedb.mongo;
 import com.arcadedb.GlobalConfiguration;
 import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
+import com.mongodb.MongoCommandException;
 import com.mongodb.MongoCredential;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoCollection;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The {@code $sort} stage of an aggregation orders as {@code find().sort()} does, which is as MongoDB 7.0 does: an array by its
@@ -96,6 +98,42 @@ class MongoAggregateSortOrderTest extends BaseMongoServerTest {
       ids.add(d.getInteger("_id"));
 
     assertThat(ids).containsExactly(6, 3, 4, 1);
+  }
+
+  @Test
+  void aSortAfterAMatchOrdersWhatTheMatchKeeps() {
+    final List<Integer> ids = new ArrayList<>();
+    for (final Document d : collection.aggregate(
+        List.of(Document.parse("{$match: {_id: {$nin: [6, 2]}}}"), Document.parse("{$sort: {a: 1, _id: 1}}"), Document.parse("{$limit: 5}"))))
+      ids.add(d.getInteger("_id"));
+
+    assertThat(ids).containsExactly(3, 4, 1, 10, 7);
+  }
+
+  @Test
+  void aSortAfterAGroupOrdersTheGroups() {
+    final List<Integer> ids = new ArrayList<>();
+    for (final Document d : collection.aggregate(
+        List.of(Document.parse("{$group: {_id: '$_id', a: {$first: '$a'}}}"), Document.parse("{$sort: {a: -1, _id: 1}}"))))
+      ids.add(d.getInteger("_id"));
+
+    assertThat(ids).containsExactly(8, 7, 9, 5, 10, 1, 2, 3, 4, 6);
+  }
+
+  @Test
+  void aSortThatIsNoOrderIsRefusedAsMongodRefusesIt() {
+    // refused when the pipeline is parsed, so with the error of the stage itself and not as a failure of the plan that runs it
+    assertThatThrownBy(() -> sorted("{a: 0}")).isInstanceOfSatisfying(MongoCommandException.class, e -> {
+      assertThat(e.getErrorCode()).isEqualTo(15975);
+      assertThat(e.getErrorMessage()).startsWith("$sort key ordering must be 1 (for ascending) or -1 (for descending)");
+    });
+    assertThatThrownBy(() -> sorted("{a: 'up'}")).isInstanceOfSatisfying(MongoCommandException.class, e -> {
+      assertThat(e.getErrorCode()).isEqualTo(15974);
+      assertThat(e.getErrorMessage()).startsWith("Illegal key in $sort specification");
+    });
+    // the same for a sort that is not the first stage
+    assertThatThrownBy(() -> collection.aggregate(List.of(Document.parse("{$match: {_id: 1}}"), Document.parse("{$sort: {a: 2}}")))
+        .first()).isInstanceOfSatisfying(MongoCommandException.class, e -> assertThat(e.getErrorCode()).isEqualTo(15975));
   }
 
   private List<Integer> sorted(final String sort) {

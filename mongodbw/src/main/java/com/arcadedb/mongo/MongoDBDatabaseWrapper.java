@@ -555,10 +555,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
       final Oplog oplog, final long quota) {
-    // a malformed $match is refused before any document is read, as mongod refuses it when it parses the pipeline
-    for (final Document stage : pipeline)
+    // a malformed $match or $sort is refused before any document is read, as mongod refuses it when it parses the pipeline: the order
+    // of each top-level $sort is built here and kept by the position of its stage (null for the other stages)
+    final MongoSortOrder[] sortOrders = new MongoSortOrder[pipeline.size()];
+    for (int i = 0; i < sortOrders.length; i++) {
+      final Document stage = pipeline.get(i);
       if (stage.size() == 1 && stage.get("$match") instanceof Document query)
         new MongoQueryMatcher().validate(query);
+      else {
+        final Document sort = topLevelSort(stage);
+        if (sort != null)
+          sortOrders[i] = new MongoSortOrder(sort);
+      }
+    }
 
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
@@ -566,7 +575,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       Stream<Document> stream = input;
       List<Document> segment = new ArrayList<>();
       boolean split = false;
-      for (final Document stage : pipeline) {
+      for (int i = 0; i < sortOrders.length; i++) {
+        final Document stage = pipeline.get(i);
         if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
           stream = runSegment(segment, stream, collection, oplog);
           segment = new ArrayList<>();
@@ -574,13 +584,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           final MongoQueryMatcher matcher = new MongoQueryMatcher();
           stream = stream.filter(candidate -> matcher.matches(candidate, query));
         } else {
-          if (stage.size() == 1 && stage.get("$sort") instanceof Document sort && !sort.isEmpty()) {
+          final MongoSortOrder sortOrder = sortOrders[i];
+          if (sortOrder != null) {
             // the documents that reach the sort are all held until it has seen the last one. They are ordered as find().sort() orders
             // them, which is as mongod does: the library's own sort stage compares an array, a missing value or mixed types differently
             stream = runSegment(segment, stream, collection, oplog);
             segment = new ArrayList<>();
             split = true;
-            stream = sortedBy(heldBy(stream, heap), new MongoSortOrder(sort));
+            stream = sortedBy(heldBy(stream, heap), sortOrder);
             continue;
           }
           segment.add(stage);
@@ -615,17 +626,28 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
    * both.
    */
-  /** The documents in the order of {@code sortOrder}; equal keys keep the order the documents arrive in. */
-  private static Stream<Document> sortedBy(final Stream<Document> stream, final MongoSortOrder sortOrder) {
-    final List<MongoSortOrder.Entry<Document>> entries = new ArrayList<>();
-    stream.forEachOrdered(document -> entries.add(new MongoSortOrder.Entry<>(sortOrder.keyOf(document), entries.size(), document)));
-    entries.sort((a, b) -> sortOrder.compare(a.keys, b.keys));
-    return entries.stream().map(entry -> entry.value);
-  }
-
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));
+  }
+
+  /**
+   * The specification of a top-level {@code $sort} stage that {@link MongoSortOrder} runs, or {@code null}: for another stage, and
+   * for a {@code $sort} whose value is not a document with at least one key, which is left to the library (it refuses it).
+   */
+  private static Document topLevelSort(final Document stage) {
+    return stage.size() == 1 && stage.get("$sort") instanceof Document sort && !sort.isEmpty() ? sort : null;
+  }
+
+  /**
+   * The documents in the order of {@code sortOrder}; equal keys keep the order the documents arrive in. The stream is read here, to
+   * its end: a sort holds every document it takes in, which the caller counts against the heap limit before they get here.
+   */
+  private static Stream<Document> sortedBy(final Stream<Document> stream, final MongoSortOrder sortOrder) {
+    final List<MongoSortOrder.Entry<Document>> entries = new ArrayList<>();
+    stream.forEachOrdered(document -> entries.add(new MongoSortOrder.Entry<>(sortOrder.keyOf(document), entries.size(), document)));
+    sortOrder.sort(entries);
+    return entries.stream().map(entry -> entry.value);
   }
 
   private Stream<Document> runSegment(final List<Document> segment, final Stream<Document> stream, final MongoCollection<?> collection,
