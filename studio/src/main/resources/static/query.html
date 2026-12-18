@@ -61,6 +61,11 @@
     <!-- Query Work Area -->
     <div id="queryWorkArea" style="flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; padding-left: 12px; padding-right: 12px;">
 
+      <div class="query-tab-bar" id="queryTabBar">
+        <div class="query-tab-list" id="queryTabList" role="tablist" aria-label="Query tabs"></div>
+        <button type="button" class="query-tab-new" data-on-click="newQueryTab" title="New query tab" aria-label="New query tab"><i class="fa fa-plus" aria-hidden="true"></i> New</button>
+      </div>
+
       <div class="row mb-2" id="queryControlsRow">
         <div class="col-4">
           <select id="inputLanguage" class="form-select" style="color: var(--color-brand)">

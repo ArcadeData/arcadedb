@@ -517,8 +517,11 @@ function vecLanguageChanged() {
   $(".vec-only-vector").toggle(mode !== "fulltext");
   $(".vec-only-hybrid").toggle(mode === "hybrid");
   $(".vec-only-fulltext").toggle(mode === "fulltext");
-  vecLoadBounds();
-  vecLoadIndexes();
+  // Moving between query tabs restores the form from what is already loaded: no request is made for it
+  if (!queryTabsRestoring()) {
+    vecLoadBounds();
+    vecLoadIndexes();
+  }
   vecApplyBounds();
   vecIndexChanged();
   vecLoadFormFromEditor();
@@ -698,7 +701,7 @@ function executeSearchCommand() {
   }
 
   var beginTime = new Date();
-  $("#executeSpinner").show();
+  var run = queryRunStart();
   jQuery
     .ajax({
       type: "POST",
@@ -710,19 +713,28 @@ function executeSearchCommand() {
       }
     })
     .done(function (data) {
-      $("#result-elapsed").html(new Date() - beginTime);
+      var tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
       var records = vecHitsToRecords(mode, data);
-      renderResultCount({ truncated: data.truncated === true }, records.length);
-      $("#resultJson").val(JSON.stringify(data, null, 2));
-      $("#resultExplain").val(vecSummaryText(mode, data));
-      globalExplainPlan = null;
-      renderFlameGraph(null, null);
-      globalResultset = { records: records, vertices: [], edges: [] };
-      globalCy = null;
+      queryResultStore(tab, {
+        result: { records: records, vertices: [], edges: [] },
+        countHtml: resultCountHtml({ truncated: data.truncated === true }, records.length),
+        elapsed: String(new Date() - beginTime),
+        json: JSON.stringify(data, null, 2),
+        explainText: vecSummaryText(mode, data),
+        explainPlan: null,
+        profileData: null
+      });
+      if (tab.id !== queryTabs.activeId) {
+        if (tab.view == "tab-graph-sel") tab.view = "tab-table-sel";
+        return;
+      }
       if ($("#tabs-command .active").attr("id") == "tab-graph-sel") globalActivateTab("tab-table");
       renderTable();
     })
     .fail(function (jqXHR) {
+      var tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
       var message = jqXHR.responseText;
       try {
         var json = JSON.parse(jqXHR.responseText);
@@ -731,10 +743,10 @@ function executeSearchCommand() {
       } catch (e) {
         // not JSON: show the raw body
       }
-      vecShowError(message || "Search failed");
+      queryTabVecError(tab, message || "Search failed");
     })
     .always(function () {
-      $("#executeSpinner").hide();
+      queryRunFinish(run);
     });
 }
 
