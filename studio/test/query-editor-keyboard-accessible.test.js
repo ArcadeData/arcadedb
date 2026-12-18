@@ -245,9 +245,10 @@ function contrast(a, b) {
 }
 
 function token(scope, name) {
-  const block = new RegExp(scope.replace(/[\[\]]/g, "\\$&") + "\\s*\\{([^}]*)\\}").exec(css);
-  assert.ok(block, "studio.css defines " + scope);
-  const m = new RegExp(name + ":\\s*(#[0-9a-fA-F]{6})").exec(block[1]);
+  const start = css.indexOf(scope + " {");
+  assert.ok(start >= 0, "studio.css defines " + scope);
+  const block = css.substring(start, css.indexOf("}", start));
+  const m = new RegExp(name + ":\\s*(#[0-9a-fA-F]{6})").exec(block);
   assert.ok(m, scope + " defines " + name + " as a 6-digit colour");
   return m[1];
 }
