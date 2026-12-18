@@ -19,7 +19,6 @@
 package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.columnar.ColumnarProjection;
@@ -82,7 +81,7 @@ public abstract class CrossBucketOrdinalMap implements AutoCloseable {
    */
   public static CrossBucketOrdinalMap of(final DatabaseInternal db, final String typeName, final String property,
       final ColumnarSnapshot[] snapshots) {
-    final ColumnarIndexManager manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+    final ColumnarIndexManager manager = db.getColumnarIndexManager();
     for (final ColumnarSnapshot snapshot : snapshots)
       if (snapshot.dictionary(property) == null)
         throw new IllegalArgumentException("The snapshot of bucket " + snapshot.bucketId() + " has no dictionary of '" + property + "'");

@@ -37,6 +37,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexBloomFilter;
 import com.arcadedb.index.lsm.LSMTreeIndexCompacted;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Nested;
@@ -665,7 +666,7 @@ class SchemaLoadTest {
       // Armed by the fixture's writes. The failed load below must leave it armed: a load that dies publishes nothing,
       // so the instances still published are the live ones, and retiring them (issue #8310) would silently end their
       // background rebuilds.
-      assertThat(inactivityTimerThreadsOf(bucketLevelIndexBefore)).hasSize(1);
+      assertThat(((LSMVectorIndex) bucketLevelIndexBefore).isInactivityRebuildArmed()).isTrue();
 
       final BlockingHook hook = installBlockingBucket(schema, blockingBucketName);
       hook.failInsteadOfBlocking = true;
@@ -681,9 +682,9 @@ class SchemaLoadTest {
       assertThat(bucketLevelVectorIndex(schema))
           .as("a load that fails leaves the previous generation published (issue #7963)")
           .isSameAs(bucketLevelIndexBefore);
-      assertThat(inactivityTimerThreadsOf(bucketLevelIndexBefore))
+      assertThat(((LSMVectorIndex) bucketLevelIndexBefore).isInactivityRebuildArmed())
           .as("and leaves it running: only what the failed load built itself is retired (issue #8310)")
-          .hasSize(1);
+          .isTrue();
 
       // The window has to be closed, which a second load is the only honest way to observe: beginStagedPublication()
       // refuses outright when one is still open.
@@ -779,15 +780,6 @@ class SchemaLoadTest {
           .as(() -> "nearest neighbour of the first fixture vector; vector index stats: "
               + bucketLevelVectorIndex(schema()).getStats())
           .containsExactly("a");
-    }
-
-    private static List<Thread> inactivityTimerThreadsOf(final IndexInternal index) {
-      final String name = "VectorIndex-InactivityTimer-" + index.getName();
-      final List<Thread> result = new ArrayList<>();
-      for (final Thread t : Thread.getAllStackTraces().keySet())
-        if (t.isAlive() && t.getName().equals(name))
-          result.add(t);
-      return result;
     }
 
     /** The nearest neighbour of the first fixture vector. Answers nothing at all when the index loaded no vectors. */
@@ -1312,6 +1304,51 @@ class SchemaLoadTest {
 
     private LocalSchema schema() {
       return ((DatabaseInternal) database).getSchema().getEmbedded();
+    }
+  }
+
+  /**
+   * Issue #12753: an LSM_TREE index on an EMBEDDED property is now refused at creation. A database created before the fix can
+   * already hold one, and it must keep opening: the load path does not go through the factory handler that refuses it, so the
+   * index can still be found and dropped.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class LegacyEmbeddedKeyIndex extends TestHelper {
+
+    // Regression: #12753
+    @Test
+    void databaseHoldingAnEmbeddedKeyIndexStillOpensAndTheIndexCanBeDropped() {
+      database.getSchema().createDocumentType("Emb");
+      database.getSchema().createDocumentType("D").createProperty("p", Type.EMBEDDED, "Emb");
+
+      // Builds the index the way a release without the refusal did, by bypassing the handler's key type check
+      final LocalSchema schema = (LocalSchema) database.getSchema();
+      schema.indexFactory.register(Schema.INDEX_TYPE.LSM_TREE.name(),
+          builder -> new LSMTreeIndex(builder.getDatabase(), builder.getIndexName(), builder.isUnique(), builder.getFilePath(),
+              ComponentFile.MODE.READ_WRITE, builder.getKeyTypes(), builder.getLsmTreePageSize(), builder.getNullStrategy()));
+      try {
+        database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "D", "p");
+      } finally {
+        schema.indexFactory.register(Schema.INDEX_TYPE.LSM_TREE.name(), new LSMTreeIndex.LSMTreeIndexFactoryHandler());
+      }
+
+      database.transaction(() -> database.command("sql", "INSERT INTO D SET p = {'@type':'Emb','x':1}"));
+
+      reopenDatabase();
+
+      assertThat(database.getSchema().getType("D").getAllIndexes(true)).hasSize(1);
+      final TypeIndex index = database.getSchema().getType("D").getAllIndexes(true).iterator().next();
+      final String indexName = index.getName();
+      assertThat(index.getKeyTypes()).containsExactly(Type.EMBEDDED);
+      assertThat(database.countType("D", false)).isEqualTo(1);
+
+      database.getSchema().dropIndex(indexName);
+      assertThat(database.getSchema().getType("D").getAllIndexes(true)).isEmpty();
+
+      database.transaction(() -> database.command("sql", "INSERT INTO D SET p = {'@type':'Emb','x':2}"));
+      assertThat(database.countType("D", false)).isEqualTo(2);
     }
   }
 }

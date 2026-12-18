@@ -53,6 +53,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -253,6 +254,171 @@ public class BoltProtocolIT extends BaseBoltServerTest {
       chunkedOut.writeMessage(route.toByteArray());
       assertThat(chunkedIn.readMessage()[1]).as("ROUTE before LOGON must be rejected").isEqualTo(BoltMessage.FAILURE);
     }
+  }
+
+  private static final String FORBIDDEN = "Neo.ClientError.Security.Forbidden";
+
+  // RUN, BEGIN and ROUTE carry an optional imp_user in their extra map, the user the request is to run as. This server has no
+  // mode that runs a request as another user, so a request that names one is refused with Forbidden before it touches a
+  // database or a transaction, and the connection is FAILED until the client's RESET.
+  @Test
+  void anAutoCommitRunNamingAnotherUserIsRefused() throws Exception {
+    try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      runToCompletion(bolt, "CREATE (:RunAsProbe {name: 'seed'})", Map.of());
+
+      for (final Object user : List.of("alice", "root", "no-such-user", 7L)) {
+        bolt.run("CREATE (:RunAsProbe {name: 'refused'})", Map.of("db", getDatabaseName(), "imp_user", user));
+        final BoltWireConnection.Summary refused = bolt.readSummary();
+        assertThat(refused.signature()).as("RUN naming %s", user).isEqualTo(BoltMessage.FAILURE);
+        assertThat(refused.code()).isEqualTo(FORBIDDEN);
+        assertThat(refused.message()).isEqualTo("Running as another user is not supported");
+
+        // FAILED until the RESET, as after any other refusal
+        bolt.run("RETURN 1 AS x");
+        assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.IGNORED);
+        reset(bolt);
+      }
+
+      assertThat(countOf(bolt, "RunAsProbe")).as("only the seed was stored").isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void aRunNamingAnotherUserInsideATransactionIsRefused() throws Exception {
+    try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      runToCompletion(bolt, "CREATE (:RunAsTxProbe {name: 'seed'})", Map.of());
+
+      bolt.begin(getDatabaseName());
+      bolt.run("CREATE (:RunAsTxProbe {name: 'refused'})", Map.of("imp_user", "alice"));
+      final BoltWireConnection.Summary refused = bolt.readSummary();
+      assertThat(refused.signature()).isEqualTo(BoltMessage.FAILURE);
+      assertThat(refused.code()).isEqualTo(FORBIDDEN);
+
+      // the transaction can no longer be committed
+      bolt.sendNoFields(BoltMessage.COMMIT);
+      assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.IGNORED);
+      reset(bolt);
+
+      assertThat(countOf(bolt, "RunAsTxProbe")).as("only the seed was stored").isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void aBeginNamingAnotherUserIsRefused() throws Exception {
+    try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      for (final Object user : List.of("alice", "root", "no-such-user", 7L)) {
+        bolt.sendMap(BoltMessage.BEGIN, Map.of("db", getDatabaseName(), "imp_user", user));
+        final BoltWireConnection.Summary refused = bolt.readSummary();
+        assertThat(refused.signature()).as("BEGIN naming %s", user).isEqualTo(BoltMessage.FAILURE);
+        assertThat(refused.code()).isEqualTo(FORBIDDEN);
+
+        bolt.run("RETURN 1 AS x");
+        assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.IGNORED);
+        reset(bolt);
+      }
+
+      // the connection serves again, and no transaction was left open by the refusals
+      bolt.begin(getDatabaseName());
+      bolt.sendNoFields(BoltMessage.ROLLBACK);
+      assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+    }
+  }
+
+  @Test
+  void aRouteNamingAnotherUserIsRefused() throws Exception {
+    try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      for (final Object user : List.of("alice", "root", "no-such-user", 7L)) {
+        bolt.sendRoute(List.of(), Map.of("db", getDatabaseName(), "imp_user", user));
+        final BoltWireConnection.Summary refused = bolt.readSummary();
+        assertThat(refused.signature()).as("ROUTE naming %s", user).isEqualTo(BoltMessage.FAILURE);
+        assertThat(refused.code()).isEqualTo(FORBIDDEN);
+        assertThat(refused.metadata()).doesNotContainKey("rt");
+
+        bolt.sendRoute(List.of(), getDatabaseName());
+        assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.IGNORED);
+        reset(bolt);
+      }
+    }
+  }
+
+  // Some drivers send the key with no value: that names no user, and is served as a request without the key.
+  @Test
+  void aRequestWithNoUserToRunAsIsServed() throws Exception {
+    try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
+      long expected = 0;
+      final List<Object> noUser = Arrays.asList(null, "");
+      for (final Object user : noUser) {
+        runToCompletion(bolt, "CREATE (:RunAsNoneProbe {name: 'run'})", extraNaming(user));
+        expected++;
+
+        bolt.sendMap(BoltMessage.BEGIN, extraNaming(user));
+        assertThat(bolt.readSummary().signature()).as("BEGIN naming %s", user).isEqualTo(BoltMessage.SUCCESS);
+        runToCompletion(bolt, "CREATE (:RunAsNoneProbe {name: 'transaction'})", extraNaming(user));
+        expected++;
+        bolt.sendNoFields(BoltMessage.COMMIT);
+        assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+
+        bolt.sendRoute(List.of(), extraNaming(user));
+        final BoltWireConnection.Summary route = bolt.readSummary();
+        assertThat(route.signature()).as("ROUTE naming %s", user).isEqualTo(BoltMessage.SUCCESS);
+        assertThat(route.metadata()).containsKey("rt");
+      }
+
+      // and the plain requests, with no key at all
+      runToCompletion(bolt, "CREATE (:RunAsNoneProbe {name: 'plain'})", Map.of());
+      expected++;
+      assertThat(countOf(bolt, "RunAsNoneProbe")).isEqualTo(expected);
+    }
+  }
+
+  // What the Neo4j driver sends for SessionConfig.withImpersonatedUser(...), on an auto-commit run and on an explicit transaction.
+  @Test
+  void theDriverSeesTheRefusalOfAnotherUser() {
+    try (final Driver driver = getDriver()) {
+      try (final Session session = driver.session(
+          SessionConfig.builder().withDatabase(getDatabaseName()).withImpersonatedUser("alice").build())) {
+        assertThatThrownBy(() -> session.run("CREATE (:RunAsDriverProbe)").consume()).isInstanceOfSatisfying(ClientException.class,
+            e -> assertThat(e.code()).isEqualTo(FORBIDDEN));
+      }
+      try (final Session session = driver.session(
+          SessionConfig.builder().withDatabase(getDatabaseName()).withImpersonatedUser("alice").build())) {
+        assertThatThrownBy(() -> session.beginTransaction().run("CREATE (:RunAsDriverProbe)").consume()).isInstanceOfSatisfying(
+            ClientException.class, e -> assertThat(e.code()).isEqualTo(FORBIDDEN));
+      }
+      // a session that names no user is served as before
+      try (final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+        session.run("CREATE (:RunAsDriverProbe)").consume();
+        assertThat(session.run("MATCH (n:RunAsDriverProbe) RETURN count(n) AS c").single().get("c").asLong()).isEqualTo(1L);
+      }
+    }
+  }
+
+  private static Map<String, Object> extraNaming(final Object user) {
+    final Map<String, Object> extra = new HashMap<>();
+    extra.put("imp_user", user);
+    return extra;
+  }
+
+  private static void reset(final BoltWireConnection bolt) throws Exception {
+    bolt.sendNoFields(BoltMessage.RESET);
+    assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+  }
+
+  /** RUN then PULL of every row, asserting both are accepted. */
+  private static void runToCompletion(final BoltWireConnection bolt, final String query, final Map<String, Object> extra) throws Exception {
+    bolt.run(query, extra);
+    assertThat(bolt.readSummary().signature()).as("RUN %s", query).isEqualTo(BoltMessage.SUCCESS);
+    bolt.pull(-1, -1);
+    assertThat(bolt.readSummary().signature()).as("PULL %s", query).isEqualTo(BoltMessage.SUCCESS);
+  }
+
+  private static long countOf(final BoltWireConnection bolt, final String label) throws Exception {
+    bolt.run("MATCH (n:" + label + ") RETURN count(n) AS c");
+    assertThat(bolt.readSummary().signature()).isEqualTo(BoltMessage.SUCCESS);
+    bolt.pull(-1, -1);
+    final BoltWireConnection.Summary rows = bolt.readSummary();
+    assertThat(rows.signature()).isEqualTo(BoltMessage.SUCCESS);
+    return ((Number) ((List<?>) rows.records().get(0)).get(0)).longValue();
   }
 
 

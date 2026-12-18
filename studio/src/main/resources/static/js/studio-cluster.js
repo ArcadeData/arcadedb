@@ -297,7 +297,7 @@ function peerCapabilitiesLine(peer) {
         escapeHtml(advertised[i]) +
         "</span>";
     if (advertised.length === 0)
-      badges = '<span style="color:orange;">none - this build decodes no negotiated entry</span>';
+      badges = '<span class="studio-text-warning">none - this build decodes no negotiated entry</span>';
 
     var version = peer.version ? ' <span style="color:var(--text-secondary);">(' + escapeHtml(peer.version) + ")</span>" : "";
     return (
@@ -311,7 +311,7 @@ function peerCapabilitiesLine(peer) {
 
   var reason = peer.capabilitiesUnknownReason || "no answer to the capability probe yet";
   return (
-    '<div style="font-size:0.72rem; color:orange; margin-top:4px;">' +
+    '<div class="studio-text-warning" style="font-size:0.72rem; margin-top:4px;">' +
     '<i class="fas fa-puzzle-piece" style="margin-right:4px;"></i>capabilities unknown: ' +
     escapeHtml(reason) +
     "</div>"
@@ -777,8 +777,8 @@ function renderNodeCards(data) {
       // Only show a "lagging for" line once the node has actually been non-healthy for a while, so a
       // healthy follower's card stays clean.
       if (peer.laggingForMs != null && peer.laggingForMs > 0) {
-        var lagColor = peer.replicaStatus === "STALLED" ? "crimson" : "orange";
-        lagLine += '<div style="font-size:0.72rem; color:' + lagColor + '; margin-top:2px;">'
+        var lagClass = peer.replicaStatus === "STALLED" ? "studio-text-danger" : "studio-text-warning";
+        lagLine += '<div class="' + lagClass + '" style="font-size:0.72rem; margin-top:2px;">'
           + '<i class="fas fa-hourglass-half" style="margin-right:4px;"></i>lagging for '
           + escapeHtml(formatClusterDuration(peer.laggingForMs))
           + '</div>';
@@ -791,7 +791,7 @@ function renderNodeCards(data) {
     // (issue #6267).
     var addressWarning = "";
     if (peer.httpAddressAmbiguous) {
-      addressWarning = '<div style="font-size:0.72rem; color:orange; margin-top:2px;">'
+      addressWarning = '<div class="studio-text-warning" style="font-size:0.72rem; margin-top:2px;">'
         + '<i class="fas fa-exclamation-triangle" style="margin-right:4px;"></i>HTTP endpoint '
         + escapeHtml(peer.httpAddress || "")
         + " does not identify this peer alone: declare its 'http' port in arcadedb.ha.serverList"
