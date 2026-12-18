@@ -29,7 +29,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,6 +64,9 @@ class GrpcStreamQueryLargeRowsTest extends BaseGrpcServerTest {
       for (int i = 0; i < 5; i++)
         db.newDocument("LargeRows").set("i", i).set("s", "x".repeat(400_000)).save();
       db.newDocument("LargeRows").set("i", 99).set("s", "y".repeat(3_000_000)).save();
+      // 48 lists around a decimal: the deepest value a batch of StreamQuery can hold, one level too deep counted from anywhere deeper
+      db.newDocument("LargeRows").set("i", 50).set("s", "x".repeat(400_000)).set("p", lists(new BigDecimal("1.5"), 48)).save();
+      db.newDocument("LargeRows").set("i", 51).set("p", lists(1, 49)).save();
     });
   }
 
@@ -69,6 +74,13 @@ class GrpcStreamQueryLargeRowsTest extends BaseGrpcServerTest {
   void tearDown() throws InterruptedException {
     channel.shutdown();
     channel.awaitTermination(5, TimeUnit.SECONDS);
+  }
+
+  private static Object lists(final Object leaf, final int depth) {
+    Object value = leaf;
+    for (int i = 0; i < depth; i++)
+      value = List.of(value);
+    return value;
   }
 
   private int[] stream(final String query, final int batchSize) {
@@ -95,6 +107,35 @@ class GrpcStreamQueryLargeRowsTest extends BaseGrpcServerTest {
     final int[] result = stream("select from LargeRows where i < 5 order by i", 100);
     assertThat(result[0]).isEqualTo(5);
     assertThat(result[1]).as("5 rows of 400 KB do not fit one 1 MB message").isGreaterThan(1);
+  }
+
+  @Test
+  void theRowThatOpensACutBatchIsHeldToTheDepthOfEveryOtherRow() {
+    // alone, the row is one a batch holds
+    assertThat(stream("select from LargeRows where i = 50", 100)).containsExactly(1, 1);
+    // behind two rows that leave it no room, it opens the next batch: the same row, the same answer
+    final int[] result = stream("select from LargeRows where i in [0, 1, 50] order by i", 100);
+    assertThat(result).containsExactly(3, 2);
+  }
+
+  @Test
+  void aRowNestedTooDeeplyFailsWithoutABatchSentAheadOfIt() {
+    final Iterator<QueryResult> it = stub.streamQuery(StreamQueryRequest.newBuilder().setDatabase(getDatabaseName())
+        .setQuery("select from LargeRows where i in [0, 51] order by i").setBatchSize(100).build());
+    int messages = 0;
+    StatusRuntimeException refusal = null;
+    try {
+      while (it.hasNext()) {
+        it.next();
+        messages++;
+      }
+    } catch (final StatusRuntimeException e) {
+      refusal = e;
+    }
+    assertThat(refusal).isNotNull();
+    assertThat(refusal.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(refusal.getStatus().getDescription()).contains("nested too deeply");
+    assertThat(messages).as("no room would have helped the row, so no batch is cut for it").isZero();
   }
 
   @Test

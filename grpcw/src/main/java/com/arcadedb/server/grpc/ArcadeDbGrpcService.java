@@ -2923,15 +2923,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         } catch (final StatusRuntimeException e) {
           // The rows of the batch so far leave no room for this one in a message: the batch is sent as it is and the row opens the next,
           // so a stream of large rows answers in batches smaller than batch_size instead of failing. A row that does not fit a message
-          // on its own fails again below, with the same refusal
-          if (inBatch == 0 || e.getStatus().getCode() != Status.Code.RESOURCE_EXHAUSTED)
+          // on its own fails again below, with the same refusal. Only the size is a reason to cut: a value nested too deeply is refused
+          // in any batch, so it fails here, before a batch is sent ahead of an error that was certain
+          if (inBatch == 0 || !encodingBudget.exhausted())
             throw e;
           safeOnNext(scso, cancelled, batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(false).build());
           if (cancelled.get())
             return;
           batch = QueryResult.newBuilder().addAllColumnNames(columns);
           inBatch = 0;
-          encodingBudget = newEncodingBudget();
+          // counted from where a batch holds its records, as every other batch of the stream is (issue #14141)
+          encodingBudget = newRecordEncodingBudget();
           converted = convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget);
         }
         batch.addRecords(converted);
