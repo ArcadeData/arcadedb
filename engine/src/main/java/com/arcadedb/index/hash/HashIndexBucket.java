@@ -430,10 +430,11 @@ public class HashIndexBucket extends PaginatedComponent {
           return result;
 
         // Under REPEATABLE_READ the transaction keeps the pages it read: the retry must read them again, not the same stale
-        // copies (its own changes stay, unpinFiles only drops the immutable pages)
+        // copies (its own changes stay, unpinIndexFiles only drops the immutable pages, and of this index only: the pages of the
+        // buckets hold what earlier statements read, #14558)
         final TransactionContext tx = database.getTransactionIfExists();
         if (tx != null)
-          tx.unpinFiles(List.of(fileId));
+          tx.unpinIndexFiles(List.of(fileId));
 
         if (attempt >= MAX_RID_LIST_LOOKUP_RETRIES)
           throw new IndexException("The RID list of a key of hash index '" + getName() + "' (fileId=" + fileId
@@ -2489,9 +2490,18 @@ public class HashIndexBucket extends PaginatedComponent {
    */
   private int findNextEntry(final BasePage page, final int entryCount, final byte[] searchKey, final int tag, final int from) {
     if (tagged) {
-      for (int i = from; i < entryCount; i++)
-        if (readTag(page, i) == tag && keysMatch(page, readSlot(page, i), searchKey))
+      // THE TAG OF EVERY SLOT IS COMPARED, SO THE PAGE SCANS THEM ON ITS BACKING ARRAY WITH A STRIDE: NO PER-SLOT CALL CHAIN,
+      // NO BUFFER BOUNDS CHECK, NO BUFFER BUILT PER CALL ON THE SHARED VIEW (#13020). SLOTS GROW DOWNWARDS FROM THE END OF THE
+      // PAGE, THE TAG BEING THE LAST BYTE OF A SLOT
+      final byte tagByte = (byte) tag;
+      for (int i = from; i < entryCount; i++) {
+        final int skipped = page.findByteDownwards(slotPosition(i) + SLOT_SIZE, TAGGED_SLOT_SIZE, entryCount - i, tagByte);
+        if (skipped < 0)
+          return -1;
+        i += skipped;
+        if (keysMatch(page, readSlot(page, i), searchKey))
           return i;
+      }
       return -1;
     }
 

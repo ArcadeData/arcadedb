@@ -51,9 +51,11 @@ import java.util.function.Function;
  * A value that is an exact-integer Java numeric type ({@link Long}, {@link Integer}, {@link Short},
  * {@link Byte}) canonicalizes to its {@code long} value, which is always exact. A {@link BigDecimal} or {@link BigInteger} is
  * keyed exactly (see {@link #canonicalDecimal}). Any other {@link Number} (typically {@link Double} or {@link Float})
- * canonicalizes to the same {@code long} value when it represents a finite integer within the range
- * a {@code double} represents integers exactly (|value| &lt;= 2^53), so it lines up with the
- * exact-integer-type canonicalization above; otherwise it canonicalizes to its {@code double} value.
+ * canonicalizes to the same {@code long} value when it is an integer in the range of a {@code long} ({@code -2^63 <= value < 2^63}),
+ * so it lines up with the exact-integer-type canonicalization above: from 2^53 up every double is an integer, and the {@code long} of
+ * it is its exact value, so {@code 1e18} and {@code 1000000000000000000} are one key as {@code =} says (issue #13840). 2^63 itself is
+ * no {@code long} ({@code (long) 2^63} saturates to {@code Long.MAX_VALUE}, which {@code =} tells apart from it); a double beyond the
+ * range, a fraction, NaN and the infinities canonicalize to their {@code double} value.
  * <p>
  * <b>Graph elements:</b> a document/vertex/edge canonicalizes to its {@link RID}. Some callers build
  * their duplicate-elimination key by calling {@code toString()} on the canonicalized value (e.g. to
@@ -92,8 +94,8 @@ import java.util.function.Function;
  * Other values pass through unchanged.
  */
 public final class DistinctNumericKey {
-  /** 2^53: the largest integer magnitude a double represents exactly. */
-  private static final long       MAX_EXACT_DOUBLE_INTEGER = 1L << 53;
+  /** 2^63: the end of the range of a {@code long}, excluded: {@code (long) 2^63} is {@code Long.MAX_VALUE}, not the same number. */
+  private static final double     LONG_RANGE_END           = 0x1p63;
   private static final BigDecimal LONG_MIN                 = BigDecimal.valueOf(Long.MIN_VALUE);
   private static final BigDecimal LONG_MAX                 = BigDecimal.valueOf(Long.MAX_VALUE);
 
@@ -261,7 +263,7 @@ public final class DistinctNumericKey {
 
   /** The canonical form of a number held as a double, see the numeric rule of the class. */
   private static Object canonicalDouble(final double d) {
-    if (!Double.isNaN(d) && !Double.isInfinite(d) && d == Math.rint(d) && Math.abs(d) <= MAX_EXACT_DOUBLE_INTEGER)
+    if (d >= -LONG_RANGE_END && d < LONG_RANGE_END && d == Math.rint(d))
       return (long) d;
     return d;
   }
