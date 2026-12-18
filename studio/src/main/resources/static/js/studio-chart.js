@@ -281,7 +281,7 @@ function executePromQLCommand() {
     "&step=" + stepSec;
 
   var beginTime = new Date();
-  $("#executeSpinner").show();
+  var run = queryRunStart();
   jQuery
     .ajax({
       type: "GET",
@@ -291,28 +291,38 @@ function executePromQLCommand() {
       }
     })
     .done(function (data) {
+      var tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
       if (data.status === "error") {
-        globalNotify("PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
+        queryTabNotify(tab, "PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
         return;
       }
       var records = chartRecordsFromPromQL(data);
       if (records === null) {
-        globalNotify("Warning", "The result has no time axis to show", "warning");
+        queryTabNotify(tab, "Warning", "The result has no time axis to show", "warning");
         return;
       }
-      $("#result-elapsed").html(new Date() - beginTime);
-      renderResultCount({}, records.length);
-      $("#resultJson").val(JSON.stringify(data, null, 2));
-      $("#resultExplain").val("PromQL range query\nstart: " + new Date(now - rangeMs).toISOString() + "\nend: " + new Date(now).toISOString() + "\nstep: " + stepSec + " s");
-      globalExplainPlan = null;
-      renderFlameGraph(null, null);
-      globalResultset = { records: records, vertices: [], edges: [] };
-      globalCy = null;
+      queryResultStore(tab, {
+        result: { records: records, vertices: [], edges: [] },
+        countHtml: resultCountHtml({}, records.length),
+        elapsed: String(new Date() - beginTime),
+        json: JSON.stringify(data, null, 2),
+        explainText: "PromQL range query\nstart: " + new Date(now - rangeMs).toISOString() + "\nend: " + new Date(now).toISOString() + "\nstep: " + stepSec + " s",
+        explainPlan: null,
+        profileData: null
+      });
+      if (tab.id !== queryTabs.activeId) {
+        // Not showing: it shows the chart when it is
+        tab.view = "tab-chart-sel";
+        return;
+      }
       renderTable();
       globalActivateTab("tab-chart");
       renderQueryChart();
     })
     .fail(function (jqXHR) {
+      var tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
       var message = "Query failed";
       try {
         var json = JSON.parse(jqXHR.responseText);
@@ -320,10 +330,10 @@ function executePromQLCommand() {
       } catch (e) {
         // not JSON: keep the generic message
       }
-      globalNotify("Error", escapeHtml(message), "danger");
+      queryTabNotify(tab, "Error", escapeHtml(message), "danger");
     })
     .always(function () {
-      $("#executeSpinner").hide();
+      queryRunFinish(run);
     });
 }
 

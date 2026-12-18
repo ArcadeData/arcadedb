@@ -86,6 +86,7 @@ test("re-login never stacks more than one CodeMirror editor wrapper", () => {
   const vecModeForLanguage = function () { return null; }; // studio-vector.js, not under test here
   const chartIsPromQL = function () { return false; }; // studio-chart.js, not under test here
   const setTimeout = function () {}; // avoid firing the deferred editor.refresh()
+  const resetQueryTabs = function () {}; // starting the tabs over is covered by query-tabs.test.js
   var editor = null;
 
   eval(extractFn(html, "getEditorMode"));
