@@ -1826,7 +1826,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
   /**
    * An operator may set the {@code _id} to the value it already has, of the type it already has (1 is not 1L, nor 1.0: mongod compares
-   * the BSON types of the two), but never change or remove it (error 66). A replacement is another rule, see {@link #replaceContent}.
+   * the two BSON values bit by bit), but never change or remove it (error 66). A replacement is another rule, see
+   * {@link #replaceContent}.
    * <p>
    * The BSON type of the stored number is the one the translator answers it with, asked to the translator itself: a Short or a Byte is
    * an int32, a Float a double, a DECIMAL a Decimal128 or, beyond its 34 digits, a double. A client that sends back the {@code _id} it
@@ -1847,8 +1848,11 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       if (stored == null)
         continue;
       final Object given = fields.get("_id");
-      if (!sameId(stored, idValue(given)) || stored instanceof Number
-          && MongoDBToSqlTranslator.convertIdToMongoDB(stored).getClass() != given.getClass())
+      // converted first, as before: an operand that cannot be stored answers its own refusal
+      final Object value = idValue(given);
+      // a number is compared in the BSON form it is read as, type and value at once and exactly: two Longs beyond 2^53 that round to
+      // the same double are not the same _id, and a NaN is the NaN it already is
+      if (stored instanceof Number ? !MongoDBToSqlTranslator.convertIdToMongoDB(stored).equals(given) : !sameId(stored, value))
         throw immutableId();
       set = true;
     }
@@ -2355,11 +2359,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * MongoDB compares numbers by value, so an {@code _id} of 2 and one of 2L or 2.0 are the same.
+   * MongoDB compares numbers by value, so an {@code _id} of 2 and one of 2L or 2.0 are the same. Two integers are compared as
+   * integers: beyond 2^53 two of them round to the same double and are still two values.
    */
   private static boolean sameId(final Object stored, final Object replacement) {
     if (stored instanceof Number a && replacement instanceof Number b)
-      return a.doubleValue() == b.doubleValue();
+      return isIntegral(a) && isIntegral(b) ? a.longValue() == b.longValue() : a.doubleValue() == b.doubleValue();
     return Objects.equals(stored, replacement);
   }
 

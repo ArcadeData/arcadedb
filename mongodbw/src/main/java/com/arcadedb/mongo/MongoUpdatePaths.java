@@ -57,7 +57,9 @@ final class MongoUpdatePaths {
   /**
    * Refuses, as mongod does, a path with an empty field ({@code ''}, {@code 'a..b'}, {@code '.a'}, {@code 'a.'}), which this plugin
    * stored as a field with an empty name; a first field that starts with a dollar sign ({@code '$a'}), which it stored as a field named
-   * so; and the positional operators ({@code 'a.$'}, {@code 'a.$[]'}, {@code 'a.$[x]'}) it does not apply.
+   * so; and the positional operators ({@code 'a.$'}, {@code 'a.$[]'}, {@code 'a.$[x]'}) it does not apply. Only the first field is
+   * checked for the dollar sign: a later one that starts with it and is not a positional operator ({@code 'a.$b'}) is a field
+   * mongod stores, and so does this plugin.
    */
   static void checkFieldNames(final String path) {
     int start = 0;

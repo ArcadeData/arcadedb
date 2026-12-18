@@ -168,6 +168,45 @@ class MongoUpdatePathNamesTest extends BaseMongoServerTest {
     assertThat(refused.getError().getCode()).isEqualTo(66);
   }
 
+  @Test
+  void twoLongIdsThatRoundToTheSameDoubleAreNotTheSameId() {
+    // 2^53 and 2^53 + 1: one double, two values
+    final long stored = 9007199254740992L;
+    collection.insertOne(new Document("_id", stored).append("tag", "big"));
+
+    final MongoWriteException set = catchThrowableOfType(MongoWriteException.class,
+        () -> collection.updateOne(new Document("tag", "big"), new Document("$set", new Document("_id", stored + 1).append("a", 2))));
+    assertThat(set).isNotNull();
+    assertThat(set.getError().getCode()).isEqualTo(66);
+
+    final MongoWriteException replaced = catchThrowableOfType(MongoWriteException.class,
+        () -> collection.replaceOne(new Document("tag", "big"), new Document("_id", stored + 1).append("tag", "big")));
+    assertThat(replaced).isNotNull();
+    assertThat(replaced.getError().getCode()).isEqualTo(66);
+
+    // refused whole: neither the _id nor the other field of the $set was written
+    assertThat(collection.find(new Document("tag", "big")).first().get("_id")).isEqualTo(stored);
+    assertThat(collection.find(new Document("tag", "big")).first().containsKey("a")).isFalse();
+
+    // its own value is still accepted
+    collection.updateOne(new Document("tag", "big"), new Document("$set", new Document("_id", stored).append("a", 2)));
+    assertThat(collection.find(new Document("tag", "big")).first().get("a")).isEqualTo(2);
+    assertThat(storedId("big")).isEqualTo(stored);
+  }
+
+  @Test
+  void anIdStoredAsAFloatMayBeSetToTheDoubleItIsReadAs() {
+    getServerDatabase(0, getDatabaseName()).transaction(
+        () -> getServerDatabase(0, getDatabaseName()).newDocument("doc").set("_id", 1.1f).set("tag", "float").save());
+
+    // the translator answers 1.1, not the 1.100000023841858 the float widens to: the client sends that back
+    final Object read = collection.find(new Document("tag", "float")).first().get("_id");
+    assertThat(read).isEqualTo(1.1d);
+    collection.updateOne(new Document("tag", "float"), new Document("$set", new Document("_id", read).append("a", 2)));
+    assertThat(collection.find(new Document("tag", "float")).first().get("a")).isEqualTo(2);
+    assertThat(storedId("float")).isEqualTo(1.1f);
+  }
+
   private Object storedId(final String tag) {
     try (final ResultSet rows = getServerDatabase(0, getDatabaseName()).query("sql", "select from doc where tag = ?", tag)) {
       return rows.next().getProperty("_id");
