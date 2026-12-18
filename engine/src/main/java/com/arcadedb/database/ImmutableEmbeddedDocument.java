@@ -109,8 +109,6 @@ public class ImmutableEmbeddedDocument extends ImmutableDocument implements Embe
   }
 
   private static boolean sameValue(final Object a, final Object b) {
-    if (a == b)
-      return true;
     if (a instanceof List<?> listA && b instanceof List<?> listB) {
       final int size = listA.size();
       if (size != listB.size())
