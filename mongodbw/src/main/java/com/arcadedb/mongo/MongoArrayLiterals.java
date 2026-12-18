@@ -71,6 +71,14 @@ final class MongoArrayLiterals {
   private MongoArrayLiterals() {
   }
 
+  /**
+   * Whether a conversion answered the instance it was given, which is how it says that nothing changed. By identity on purpose, not
+   * {@code equals()}: an unchanged stage, list or document must be found unchanged without walking it.
+   */
+  private static boolean same(final Object converted, final Object original) {
+    return converted == original; // NOPMD: identity is the point, a conversion answers the same instance when nothing changed
+  }
+
   private static Set<String> libraryOperators() {
     final Set<String> names = new HashSet<>();
     for (final Expression operator : Expression.values())
@@ -86,7 +94,7 @@ final class MongoArrayLiterals {
     for (int i = 0; i < pipeline.size(); i++) {
       final Document stage = pipeline.get(i);
       final Document converted = stage(stage);
-      if (converted != stage && result == null)
+      if (!same(converted, stage) && result == null)
         result = new ArrayList<>(pipeline.subList(0, i));
       if (result != null)
         result.add(converted);
@@ -113,7 +121,7 @@ final class MongoArrayLiterals {
       case "$lookup", "$unionWith" -> value instanceof Document options ? lookup(options) : value;
       default -> value;
     };
-    return converted == value ? stage : new Document(entry.getKey(), converted);
+    return same(converted, value) ? stage : new Document(entry.getKey(), converted);
   }
 
   /**
@@ -137,7 +145,7 @@ final class MongoArrayLiterals {
               "$sum".equals(name) && arguments instanceof List<?> list && list.size() == 1 && list.getFirst() instanceof List<?> values ?
                   sumOfOneList(list, values) :
                   operand(arguments);
-          return converted == arguments ? document : new Document(name, converted);
+          return same(converted, arguments) ? document : new Document(name, converted);
         }
       }
       // an expression object (or the named arguments of an operator): each field is an expression
@@ -152,7 +160,7 @@ final class MongoArrayLiterals {
    */
   private static List<?> sumOfOneList(final List<?> arguments, final List<?> values) {
     final Object converted = operand(values);
-    if (converted == values)
+    if (same(converted, values))
       return arguments;
     final List<Object> result = new ArrayList<>(1);
     result.add(converted);
@@ -169,7 +177,7 @@ final class MongoArrayLiterals {
     for (int i = 0; i < arguments.size(); i++) {
       final Object argument = arguments.get(i);
       final Object converted = expression(argument);
-      if (converted != argument && result == null)
+      if (!same(converted, argument) && result == null)
         result = new ArrayList<>(arguments.subList(0, i));
       if (result != null)
         result.add(converted);
@@ -186,7 +194,7 @@ final class MongoArrayLiterals {
     for (final Map.Entry<String, Object> entry : fields.entrySet()) {
       final Object value = entry.getValue();
       final Object converted = listIsOperand ? operand(value) : expression(value);
-      if (converted != value && result == null)
+      if (!same(converted, value) && result == null)
         result = copyBefore(fields, entry.getKey());
       if (result != null)
         result.put(entry.getKey(), converted);
@@ -200,7 +208,7 @@ final class MongoArrayLiterals {
       return options;
     final Object value = options.get(name);
     final Object converted = "output".equals(name) && value instanceof Document output ? accumulators(output) : operand(value);
-    if (converted == value)
+    if (same(converted, value))
       return options;
     final Document result = new Document(options);
     result.put(name, converted);
@@ -221,10 +229,10 @@ final class MongoArrayLiterals {
       else if (value instanceof Document accumulator && accumulator.size() == 1) {
         final Map.Entry<String, Object> operator = accumulator.entrySet().iterator().next();
         final Object operand = operand(operator.getValue());
-        converted = operand == operator.getValue() ? accumulator : new Document(operator.getKey(), operand);
+        converted = same(operand, operator.getValue()) ? accumulator : new Document(operator.getKey(), operand);
       } else
         converted = value;
-      if (converted != value && result == null)
+      if (!same(converted, value) && result == null)
         result = copyBefore(fields, entry.getKey());
       if (result != null)
         result.put(entry.getKey(), converted);
@@ -241,7 +249,7 @@ final class MongoArrayLiterals {
     for (final Map.Entry<String, Object> entry : arguments.entrySet()) {
       final Object value = entry.getValue();
       final Object converted = "input".equals(entry.getKey()) && value instanceof List<?> list ? elementsOrNull(list) : expression(value);
-      if (converted != value && result == null)
+      if (!same(converted, value) && result == null)
         result = copyBefore(arguments, entry.getKey());
       if (result != null)
         result.put(entry.getKey(), converted);
@@ -285,7 +293,7 @@ final class MongoArrayLiterals {
         case "$and", "$or", "$nor" -> value instanceof List<?> branches ? queries(branches) : value;
         default -> value;
       };
-      if (converted != value && result == null)
+      if (!same(converted, value) && result == null)
         result = copyBefore(query, name);
       if (result != null)
         result.put(name, converted);
@@ -298,7 +306,7 @@ final class MongoArrayLiterals {
     for (int i = 0; i < branches.size(); i++) {
       final Object branch = branches.get(i);
       final Object converted = branch instanceof Document query ? query(query) : branch;
-      if (converted != branch && result == null)
+      if (!same(converted, branch) && result == null)
         result = new ArrayList<>(branches.subList(0, i));
       if (result != null)
         result.add(converted);
@@ -311,7 +319,7 @@ final class MongoArrayLiterals {
     for (final Map.Entry<String, Object> entry : branches.entrySet()) {
       final Object value = entry.getValue();
       final Object converted = subPipeline(value);
-      if (converted != value && result == null)
+      if (!same(converted, value) && result == null)
         result = copyBefore(branches, entry.getKey());
       if (result != null)
         result.put(entry.getKey(), converted);
@@ -325,12 +333,12 @@ final class MongoArrayLiterals {
     final Object pipeline = options.get("pipeline");
     final Object convertedLet = let instanceof Document variables ? fields(variables, false) : let;
     final Object convertedPipeline = subPipeline(pipeline);
-    if (convertedLet == let && convertedPipeline == pipeline)
+    if (same(convertedLet, let) && same(convertedPipeline, pipeline))
       return options;
     final Document result = new Document(options);
-    if (convertedLet != let)
+    if (!same(convertedLet, let))
       result.put("let", convertedLet);
-    if (convertedPipeline != pipeline)
+    if (!same(convertedPipeline, pipeline))
       result.put("pipeline", convertedPipeline);
     return result;
   }
