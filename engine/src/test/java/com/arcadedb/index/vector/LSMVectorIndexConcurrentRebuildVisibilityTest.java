@@ -161,7 +161,7 @@ class LSMVectorIndexConcurrentRebuildVisibilityTest extends TestHelper {
       final VectorLocationIndex locations = readField(index, "residentLocations");
       final int[] vectorIds = locations.getVectorIdsForRid(rid);
 
-      final List<LSMVectorIndex.DeltaVectorEntry> delta = index.deltaEntries();
+      final List<LSMVectorIndex.DeltaVectorEntry> delta = index.deltaBuffer().deltaEntries();
       boolean inDelta = false;
       for (final LSMVectorIndex.DeltaVectorEntry entry : delta)
         if (rid.equals(entry.rid)) {

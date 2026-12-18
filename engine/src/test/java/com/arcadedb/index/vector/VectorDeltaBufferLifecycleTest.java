@@ -59,23 +59,23 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
   @Test
   void aWriteChangesTheBufferInPlace() {
     final LSMVectorIndex index = bufferedIndex(20);
-    final List<?> before = index.deltaEntries();
+    final List<?> before = index.deltaBuffer().deltaEntries();
     assertThat(before).hasSize(20);
 
     insert(1);
 
-    assertThat(index.deltaEntries()).as("a write appends to the same list").isSameAs(before).hasSize(21);
+    assertThat(index.deltaBuffer().deltaEntries()).as("a write appends to the same list").isSameAs(before).hasSize(21);
   }
 
   @Test
   void aBuildReplacesTheBufferAndLeavesTheOldOneAlone() {
     final LSMVectorIndex index = bufferedIndex(300);
-    final List<?> before = index.deltaEntries();
+    final List<?> before = index.deltaBuffer().deltaEntries();
     assertThat(before).hasSize(300);
 
     index.buildVectorGraphNow();
 
-    assertThat(index.deltaEntries()).as("the build publishes a new list").isNotSameAs(before);
+    assertThat(index.deltaBuffer().deltaEntries()).as("the build publishes a new list").isNotSameAs(before);
     assertThat(before).as("a search still holding the old list sees it unchanged").hasSize(300);
   }
 
@@ -129,14 +129,14 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
     final LSMVectorIndex index = bufferedIndex(1);
     final LSMVectorIndex.DeltaVectorEntry entry = new LSMVectorIndex.DeltaVectorEntry(0, rids.get(0), null);
 
-    assertThatThrownBy(() -> index.queueDeltaEntry(entry)).isInstanceOf(AssertionError.class)
+    assertThatThrownBy(() -> index.deltaBuffer().queueDeltaEntry(entry)).isInstanceOf(AssertionError.class)
         .hasMessage("queueDeltaEntry() without the write lock");
   }
 
   @Test
   void recountingWithoutTheWriteLockTripsTheAssertion() {
     final LSMVectorIndex index = bufferedIndex(1);
-    assertThatThrownBy(index::recountDeltaResidentPayloads).isInstanceOf(AssertionError.class)
+    assertThatThrownBy(index.deltaBuffer()::recountDeltaResidentPayloads).isInstanceOf(AssertionError.class)
         .hasMessage("recountDeltaResidentPayloads() without the write lock");
   }
 
