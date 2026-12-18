@@ -96,12 +96,7 @@ public class TracingPlugin implements ServerPlugin {
       LogManager.instance().log(this, Level.WARNING, "OpenTelemetry tracing endpoint not configured, tracing disabled");
       return;
     }
-    final float configuredRate = configuration.getValueAsFloat(GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE);
-    samplingRate = clampedSamplingRate(configuredRate);
-    if (!isValidSamplingRate(configuredRate))
-      LogManager.instance().log(this, Level.WARNING,
-          "Setting '%s' is %s, outside its range [0.0,1.0]: sampling %s of the traces",
-          GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE.getKey(), configuredRate, samplingRate);
+    samplingRate = resolveSamplingRate(configuration);
 
     // Export off the request thread: BatchSpanProcessor buffers spans and ships them on a background
     // worker, so observation.stop() in the HTTP handler never blocks on a network call. A malformed
@@ -202,6 +197,20 @@ public class TracingPlugin implements ServerPlugin {
         return null;
       return new String[] { traceId, context.spanId() };
     });
+  }
+
+  /**
+   * The ratio {@link #configure} builds the sampler from: {@link GlobalConfiguration#SERVER_METRICS_TRACING_SAMPLING_RATE}
+   * clamped to [0.0,1.0], with a WARNING naming the setting, the configured value and the ratio used when the value is outside
+   * that range (issue #15087). Before, such a value reached the sampler without a word.
+   */
+  double resolveSamplingRate(final ContextConfiguration configuration) {
+    final float configuredRate = configuration.getValueAsFloat(GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE);
+    final double rate = clampedSamplingRate(configuredRate);
+    if (!isValidSamplingRate(configuredRate))
+      LogManager.instance().log(this, Level.WARNING, "Setting '%s' is %s, outside its range [0.0,1.0]: sampling %s of the traces",
+          GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE.getKey(), configuredRate, rate);
+    return rate;
   }
 
   /** Whether {@code rate} is in the documented range [0.0,1.0]. */
