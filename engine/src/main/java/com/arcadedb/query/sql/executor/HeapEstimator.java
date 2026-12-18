@@ -23,6 +23,12 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -100,6 +106,8 @@ public final class HeapEstimator {
   static final         int TRAVERSE_HOPS_BYTES = 24 + 24;
   private static final int MAP_BYTES        = 64;
   private static final int ARRAY_BYTES      = 16;
+  /** From this depth the tree of a JSON value is not followed: the stack that wrote it is what bounds it, and the walk must not need more. */
+  private static final int MAX_JSON_DEPTH   = 256;
 
   private HeapEstimator() {
   }
@@ -325,6 +333,50 @@ public final class HeapEstimator {
   /** The estimated heap {@code value} takes, what it references included. */
   public static long estimate(final Object value) {
     return estimate(value, 0, null);
+  }
+
+  /**
+   * The estimated heap the tree of {@code json} takes: a node for each member of an object and each slot of an array, the text of
+   * each string and the object that wraps each number. Every value is counted, none is sampled: the tree is already built, so
+   * walking it costs a fraction of what building it did, and what a response holds is only known by its content. The keys of the
+   * members are the property names every row shares, so they are not counted.
+   */
+  public static long estimateJson(final JSONObject json) {
+    return estimateJson(json.getInternal(), 0);
+  }
+
+  /** The estimated heap the tree of {@code json} takes, see {@link #estimateJson(JSONObject)}. */
+  public static long estimateJson(final JSONArray json) {
+    return estimateJson(json.getInternal(), 0);
+  }
+
+  private static long estimateJson(final JsonElement element, final int depth) {
+    if (element instanceof JsonPrimitive primitive) {
+      if (primitive.isString())
+        return OBJECT_BYTES + STRING_BYTES + primitive.getAsString().length();
+      // A BOOLEAN IS ONE OF THE TWO SHARED VALUES, A NUMBER IS ONE OBJECT MORE
+      return primitive.isBoolean() ? OBJECT_BYTES : OBJECT_BYTES + 24L;
+    }
+    if (element instanceof JsonObject object) {
+      long bytes = MAP_BYTES;
+      if (depth >= MAX_JSON_DEPTH)
+        // A TREE NESTED THIS DEEP IS NOT FOLLOWED: IT IS CHARGED FOR THE MEMBERS IT HOLDS AT THIS LEVEL
+        return bytes + (long) HASH_ENTRY_BYTES * object.size();
+      for (final Map.Entry<String, JsonElement> member : object.entrySet())
+        bytes += HASH_ENTRY_BYTES + estimateJson(member.getValue(), depth + 1);
+      return bytes;
+    }
+    if (element instanceof JsonArray array) {
+      final int size = array.size();
+      long bytes = LIST_BYTES + (long) REFERENCE_BYTES * size;
+      if (depth >= MAX_JSON_DEPTH)
+        return bytes;
+      for (int i = 0; i < size; i++)
+        bytes += estimateJson(array.get(i), depth + 1);
+      return bytes;
+    }
+    // JsonNull, THE ONE SHARED INSTANCE
+    return 0L;
   }
 
   private static long estimate(final Object value, final int depth, final Shared shared) {

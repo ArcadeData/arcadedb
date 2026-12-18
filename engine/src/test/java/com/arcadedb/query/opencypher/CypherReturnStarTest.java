@@ -30,7 +30,6 @@ import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -39,7 +38,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -1031,6 +1032,140 @@ class CypherReturnStarTest {
 
     private List<String> declaredColumns(final String query) {
       return OpenCypherQueryEngine.declaredColumns((DatabaseInternal) database, query);
+    }
+  }
+
+  /**
+   * Issue #13879: the star of an aggregating WITH ({@code WITH *, count(*) AS c}) was kept as an item named {@code *}, which the
+   * aggregation grouped by as a variable that is always null, so the WITH answered one row for its whole input. It stands for
+   * the variables in scope, which are the grouping keys, as the star of {@code RETURN *, count(*)} already did (#11556).
+   */
+  @Nested
+  class Issue13879WithStarAggregation extends TestHelper {
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("WithStar");
+        database.command("opencypher", "CREATE (:WithStar {k: 1}), (:WithStar {k: 2}), (:WithStar {k: 3})");
+      });
+    }
+
+    @Test
+    void countGroupsByTheVariablesInScope() {
+      assertThat(pairs("MATCH (b:WithStar) WITH *, count(*) AS c RETURN b.k AS k, c ORDER BY k", "k", "c"))
+          .containsExactly(List.of(1L, 1L), List.of(2L, 1L), List.of(3L, 1L));
+    }
+
+    @Test
+    void sumAndCollectGroupByTheVariablesInScope() {
+      assertThat(pairs("MATCH (b:WithStar) WITH *, sum(b.k) AS s RETURN b.k AS k, s ORDER BY k", "k", "s"))
+          .containsExactly(List.of(1L, 1L), List.of(2L, 2L), List.of(3L, 3L));
+      assertThat(pairs("MATCH (b:WithStar) WITH *, collect(b.k) AS l RETURN b.k AS k, size(l) AS n ORDER BY k", "k", "n"))
+          .containsExactly(List.of(1L, 1L), List.of(2L, 1L), List.of(3L, 1L));
+    }
+
+    @Test
+    void aWhereAfterTheAggregatingWithSeesTheGroups() {
+      assertThat(pairs("MATCH (b:WithStar) WITH *, count(*) AS c WHERE c > 0 RETURN b.k AS k, c ORDER BY k", "k", "c"))
+          .containsExactly(List.of(1L, 1L), List.of(2L, 1L), List.of(3L, 1L));
+    }
+
+    @Test
+    void theStarAfterAProjectionStandsForWhatTheProjectionKept() {
+      assertThat(pairs("MATCH (b:WithStar) WITH b.k AS x WITH *, count(*) AS c RETURN x, c ORDER BY x", "x", "c"))
+          .containsExactly(List.of(1L, 1L), List.of(2L, 1L), List.of(3L, 1L));
+    }
+
+    @Test
+    void twoBoundVariablesAreTwoGroupingKeys() {
+      final List<Result> rows = rows("MATCH (a:WithStar), (b:WithStar) WITH *, count(*) AS c RETURN a.k AS a, b.k AS b, c ORDER BY a, b");
+      assertThat(rows).hasSize(9);
+      assertThat(rows.getFirst().<Number>getProperty("a").longValue()).isEqualTo(1L);
+      assertThat(rows.getFirst().<Number>getProperty("b").longValue()).isEqualTo(1L);
+      assertThat(rows).allSatisfy(row -> assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(1L));
+    }
+
+    @Test
+    void aScopeWithOnlyAnonymousElementsIsOneGlobalGroup() {
+      assertThat(rows("MATCH (:WithStar) WITH *, count(*) AS c RETURN c")).singleElement()
+          .satisfies(row -> assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(3L));
+    }
+
+    @Test
+    void anAliasThatRedefinesAVariableInScopeIsRefused() {
+      assertThatThrownBy(() -> rows("MATCH (b:WithStar) WITH *, count(*) AS b RETURN b"))
+          .isInstanceOf(CommandParsingException.class).hasMessageContaining("defined more than once");
+    }
+
+    @Test
+    void aWithStarWithoutAggregateIsUnchanged() {
+      assertThat(pairs("MATCH (b:WithStar) WITH *, b.k AS kk RETURN b.k AS k, kk ORDER BY k", "k", "kk"))
+          .containsExactly(List.of(1L, 1L), List.of(2L, 2L), List.of(3L, 3L));
+    }
+
+    private List<List<Long>> pairs(final String query, final String first, final String second) {
+      final List<List<Long>> pairs = new ArrayList<>();
+      for (final Result row : rows(query))
+        pairs.add(List.of(row.<Number>getProperty(first).longValue(), row.<Number>getProperty(second).longValue()));
+      return pairs;
+    }
+
+    private List<Result> rows(final String query) {
+      final List<Result> result = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          result.add(rs.next());
+      }
+      return result;
+    }
+  }
+
+  // Regression: #13886
+  /**
+   * Issue #13886: {@code RETURN *} after a quantified path pattern that starts the MATCH was refused as "no variables in scope":
+   * the variables of such a pattern are its group variables, which the check did not read. A pattern that binds nothing is still refused.
+   */
+  @Nested
+  class ReturnStarAfterQuantifiedPath extends TestHelper {
+    @BeforeEach
+    void load() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:QA)-[:QX]->(:QB)").close());
+    }
+
+    @Test
+    void returnStarAnswersTheGroupVariables() {
+      assertThat(columns("MATCH ((a:QA)-[:QX]->(b:QB)){1,3} RETURN *")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    @Test
+    void aRelationshipGroupVariableIsInScopeToo() {
+      assertThat(columns("MATCH ((:QA)-[r:QX]->(:QB)){1,3} RETURN *")).containsExactly("r");
+    }
+
+    @Test
+    void theGroupVariablesAreLists() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH ((a:QA)-[:QX]->(b:QB)){1,3} RETURN *")) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result row = rs.next();
+        assertThat((List<?>) row.getProperty("a")).hasSize(1);
+        assertThat((List<?>) row.getProperty("b")).hasSize(1);
+      }
+    }
+
+    @Test
+    void aPatternThatBindsNothingIsStillRefused() {
+      assertThatThrownBy(() -> columns("MATCH (:QA) RETURN *")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("no variables in scope");
+      assertThatThrownBy(() -> columns("MATCH ((:QA)-[:QX]->(:QB)){1,3} RETURN *")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("no variables in scope");
+    }
+
+    private Set<String> columns(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return new HashSet<>(rs.next().getPropertyNames());
+      }
     }
   }
 }

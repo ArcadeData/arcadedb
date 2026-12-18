@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper.NumericSignature;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -456,7 +457,7 @@ class CypherFunctionArgumentValidationTest {
       // statically-known-argument check in the validator.
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5484 {name: 'a', age: 42})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5484) RETURN abs(n.name) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("abs()")
           .hasMessageContaining("STRING");
     }
@@ -466,7 +467,7 @@ class CypherFunctionArgumentValidationTest {
     void absOfNodeIsAClientTypeError() {
       database.transaction(() -> database.command("opencypher", "CREATE (:Issue5484 {name: 'a', age: 42})"));
       assertThatThrownBy(() -> consume("MATCH (n:Issue5484) RETURN abs(n) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("abs()");
     }
 
@@ -714,7 +715,7 @@ class CypherFunctionArgumentValidationTest {
           .hasMessageContaining("'hello'")
           .hasMessageNotContaining("Type mismatch");
       assertThatThrownBy(() -> consume("RETURN math.sigmoid(true) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("math.sigmoid()")
           .hasMessageContaining("BOOLEAN");
     }
@@ -1160,7 +1161,7 @@ class CypherFunctionArgumentValidationTest {
     @Test
     void isNormalizedRejectsANonStringAsAClientError() {
       assertThatThrownBy(() -> consume("RETURN isNormalized(42) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("isNormalized")
           .hasMessageContaining("STRING");
     }
@@ -1171,7 +1172,7 @@ class CypherFunctionArgumentValidationTest {
       // The pair has to agree on its input domain, not only on the form names: normalize() used to toString() whatever
       // arrived, so normalize(123) answered '123' instead of raising the type error Neo4j raises.
       assertThatThrownBy(() -> consume("RETURN normalize(42) AS r"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("normalize")
           .hasMessageContaining("STRING");
       // Null still propagates, in both.

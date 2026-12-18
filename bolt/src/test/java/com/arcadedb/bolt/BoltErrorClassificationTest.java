@@ -35,6 +35,7 @@ import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.sql.math.SQLFunctionSum;
 
 import org.junit.jupiter.api.Test;
 
@@ -106,6 +107,23 @@ class BoltErrorClassificationTest {
     assertThat(BoltNetworkExecutor.classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.TYPE_ERROR);
     assertThat(BoltNetworkExecutor.classifyExecutionError(new RuntimeException("wrapped", e), BoltErrorCodes.DATABASE_ERROR))
+        .isEqualTo(BoltErrorCodes.TYPE_ERROR);
+  }
+
+  /**
+   * sum(), stDev() and stDevP() over a non-numeric value: Neo4j answers TypeError, not ArgumentError (issue #13892). The
+   * exception is the one the engine's own refusal throws, so a change of its type is seen here.
+   */
+  @Test
+  void aNumericAggregateOverANonNumericValueClassifiesAsAClientTypeError() {
+    Throwable refusal = null;
+    try {
+      new SQLFunctionSum().execute(null, null, null, new Object[] { "a" }, null);
+    } catch (final RuntimeException e) {
+      refusal = e;
+    }
+    assertThat(refusal).isNotNull();
+    assertThat(BoltNetworkExecutor.classifyExecutionError(refusal, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.TYPE_ERROR);
   }
 
@@ -313,14 +331,14 @@ class BoltErrorClassificationTest {
    * DatabaseError either. NOT Transaction.Terminated (code review): that title means "explicitly killed
    * by the user" and both the Neo4j driver and Spring Data Neo4j explicitly exclude it from their retry
    * predicates, so mapping a deadline to it would make Neo4j drivers treat a deadline as non-retryable
-   * for the wrong reason. TransactionTimedOut is Neo4j's own code for this case.
+   * for the wrong reason. TransactionTimedOutClientConfiguration is the code a live Neo4j answers for this case (issue #13717).
    */
   @Test
   void deadlineTimeoutClassifiesAsTransactionTimedOut() {
     final Throwable e = new TimeoutException("Query exceeded the configured timeout");
     assertThat(BoltNetworkExecutor.classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR);
-    assertThat(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR).isEqualTo("Neo.ClientError.Transaction.TransactionTimedOut");
+    assertThat(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR).isEqualTo("Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration");
   }
 
   @Test

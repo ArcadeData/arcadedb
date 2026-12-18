@@ -87,18 +87,24 @@ public class Issue10766BoltShowCurrentUserIT extends BaseBoltServerTest {
     createUser(security, TWO_GROUPS, WRITER_GROUP, READER_GROUP);
 
     for (final String query : new String[] { "SHOW CURRENT USER", "CALL dbms.showCurrentUser()" }) {
+      // the command names the principal `user`, the procedure `username` and carries no other column but the roles (#13921)
+      final boolean command = query.startsWith("SHOW");
+      final String nameColumn = command ? "user" : "username";
       final Record reader = currentUser(READER_USER, PASSWORD, query);
-      assertThat(reader.get("user").asString()).isEqualTo(READER_USER);
+      assertThat(reader.get(nameColumn).asString()).as(query).isEqualTo(READER_USER);
       assertThat(roles(reader)).as(query).containsExactly(READER_GROUP);
-      assertThat(reader.get("passwordChangeRequired").asBoolean()).isFalse();
-      assertThat(reader.get("suspended").asBoolean()).isFalse();
+      if (command) {
+        assertThat(reader.get("passwordChangeRequired").asBoolean()).isFalse();
+        assertThat(reader.get("suspended").asBoolean()).isFalse();
+      } else
+        assertThat(reader.get("flags").asList()).as(query).isEmpty();
 
       // every group, sorted, so the answer is stable whatever order the configuration lists them in
       assertThat(roles(currentUser(TWO_GROUPS, PASSWORD, query))).as(query).containsExactly(READER_GROUP, WRITER_GROUP);
 
       // root holds ArcadeDB's admin group, which is Neo4j's admin role
       final Record root = currentUser("root", DEFAULT_PASSWORD_FOR_TESTS, query);
-      assertThat(root.get("user").asString()).isEqualTo("root");
+      assertThat(root.get(nameColumn).asString()).as(query).isEqualTo("root");
       assertThat(roles(root)).as(query).containsExactly("admin");
     }
   }

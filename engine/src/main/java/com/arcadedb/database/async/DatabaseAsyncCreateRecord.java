@@ -30,19 +30,31 @@ public class DatabaseAsyncCreateRecord extends DatabaseAsyncAbstractTask {
   public final Bucket            bucket;
   public final NewRecordCallback onOkCallback;
   public final ErrorCallback     onErrorCallback;
+  /**
+   * True when the caller named no bucket and the executor picked {@link #bucket} to choose the worker, before the before-create
+   * listeners ran, so the record is routed again by the bucket selection of its type once they did (issue #14697: a partition key a
+   * listener sets maps to another bucket than the key the executor saw).
+   */
+  private final boolean          routeOnCreate;
 
   public DatabaseAsyncCreateRecord(final Record record, final Bucket bucket, final NewRecordCallback callback,
       final ErrorCallback onErrorCallback) {
+    this(record, bucket, callback, onErrorCallback, false);
+  }
+
+  public DatabaseAsyncCreateRecord(final Record record, final Bucket bucket, final NewRecordCallback callback,
+      final ErrorCallback onErrorCallback, final boolean routeOnCreate) {
     this.record = record;
     this.bucket = bucket;
     this.onOkCallback = callback;
     this.onErrorCallback = onErrorCallback;
+    this.routeOnCreate = routeOnCreate;
   }
 
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     try {
-      if (!database.createRecordNoLock(record, bucket.getName(), onOkCallback == null))
+      if (!database.createRecordNoLock(record, routeOnCreate ? null : bucket.getName(), onOkCallback == null))
         // VETOED BY A BEFORE-CREATE LISTENER: NOTHING WAS CREATED, SO THERE IS NO SUCCESS TO REPORT (issue #9974)
         return;
 

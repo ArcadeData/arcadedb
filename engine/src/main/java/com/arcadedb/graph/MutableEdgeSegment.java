@@ -24,6 +24,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.RidLongHashMap;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -262,6 +263,29 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
     }
 
     return false;
+  }
+
+  @Override
+  public int recordEdgesTo(final RidLongHashMap target, final long value) {
+    final int used = getUsed();
+    if (used == 0)
+      return 0;
+
+    int recorded = 0;
+    buffer.position(CONTENT_START_POSITION);
+    while (buffer.position() < used) {
+      final int edgeBucketId = (int) buffer.getNumber();
+      final long edgePosition = buffer.getNumber();
+      // SKIP VERTEX RID
+      buffer.skipNumber();
+      buffer.skipNumber();
+      // A LIGHTWEIGHT EDGE HAS NO RECORD: ITS ENTRY IS LOCATED BY (TYPE, NEIGHBOUR), NEVER BY ITS RID
+      if (edgePosition > -1) {
+        target.put(edgeBucketId, edgePosition, value);
+        ++recorded;
+      }
+    }
+    return recorded;
   }
 
   @Override
