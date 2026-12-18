@@ -62,9 +62,8 @@ import java.util.logging.Level;
  * enters through one of the {@code MongoBackend} methods overridden here, and each of them tags the thread with the
  * {@value #MONGO_PROTOCOL} protocol for its duration (issue #10390). The tag lives here, where the module's work begins,
  * and not on one of the {@code MongoDatabase} methods the library calls next: it reaches the database wrapper through
- * several doors ({@code handleCommand}; {@code handleQuery} for an OP_QUERY; {@code drop} for a {@code dropDatabase};
- * {@code dropCollection} and {@code unregisterCollection} for a {@code renameCollection}), and a thread that reaches one
- * of them untagged reads {@link ProtocolContext#INTERNAL}, which exempts it from the HA gate that refuses client work on a
+ * several doors ({@code handleCommand}; {@code handleQuery} for an OP_QUERY; {@code drop} for a {@code dropDatabase}), and a thread
+ * that reaches one of them untagged reads {@link ProtocolContext#INTERNAL}, which exempts it from the HA gate that refuses client work on a
  * database whose directory is being replaced from the leader's snapshot, and reports it as the engine's own work.
  */
 public class MongoDBBackend extends AbstractMongoBackend {
@@ -77,6 +76,8 @@ public class MongoDBBackend extends AbstractMongoBackend {
   // THE RETRYABLE CODE THE DRIVERS RETRY READS AND WRITES ON: THE CLOSEST TO "BUSY, TRY AGAIN" THE PROTOCOL HAS (ISSUE #9518)
   private static final int    EXCEEDED_TIME_LIMIT   = 262;
   private static final int    MECHANISM_UNAVAILABLE = 334;
+  private static final int    NOT_IMPLEMENTED       = 238;
+  private static final int    COMMAND_NOT_FOUND     = 59;
 
   // The only SASL mechanism ArcadeDB can support: ArcadeDB stores passwords as one-way PBKDF2 hashes, so
   // challenge-response mechanisms (SCRAM-SHA-1/256) that require the clear-text password server-side are not feasible.
@@ -125,6 +126,14 @@ public class MongoDBBackend extends AbstractMongoBackend {
       "connectionstatus", "hostinfo", "getcmdlineopts", "getfreemonitoringstatus", "getlog", "replsetgetstatus",
       "getparameter", "atlasversion");
 
+  /**
+   * The commands on a cursor, which {@link #handleCommandOrCursor} serves without going through the dispatch of
+   * {@link MongoDBDatabaseWrapper#handleCommand}: lower case, to the name {@code mongod} gives each, which is the name of its
+   * {@link MongoCommandFields} table. Their fields are checked before either is served, as the dispatch checks the fields of the
+   * commands it routes (issue #13532: they were the two commands served and never checked).
+   */
+  private static final Map<String, String> CURSOR_COMMANDS = Map.of("getmore", "getMore", "killcursors", "killCursors");
+
   private final ArcadeDBServer        server;
   private final MongoDBProtocolPlugin plugin;
 
@@ -142,6 +151,11 @@ public class MongoDBBackend extends AbstractMongoBackend {
   @Override
   protected MongoDatabase openOrCreateDatabase(final String databaseName) throws MongoServerException {
     return new MongoDBDatabaseWrapper(databaseForClient(databaseName), plugin, this);
+  }
+
+  /** The commands on a cursor this backend serves itself: read by the census of their field tables (issue #13532). */
+  static Set<String> cursorCommands() {
+    return Set.copyOf(CURSOR_COMMANDS.values());
   }
 
   /** The wrapper that serves a database, whichever connection it was opened for. */
@@ -281,6 +295,13 @@ public class MongoDBBackend extends AbstractMongoBackend {
 
   private Document handleClientCommand(final Channel channel, final String databaseName, final String command,
       final Document query) {
+    // The checks below lower-case the name and compare it, and the library finds a command with String.equalsIgnoreCase: the two agree
+    // on ASCII and only there (the dotless i U+0131 and the dotted capital U+0130 are an "i" to the library and no "i" here, the long
+    // s U+017F an "s"), so a name that passed these checks as another command could still be one the library runs. No command of the
+    // server has a name that is not ASCII, so such a name is refused before it is looked at by anyone.
+    if (!isAscii(command))
+      throw new Refusal(COMMAND_NOT_FOUND, "CommandNotFound", "no such command: '" + MongoWireText.clean(command) + "'");
+
     if ("saslStart".equalsIgnoreCase(command))
       return handleSaslStart(channel, databaseName, query);
     else if ("saslContinue".equalsIgnoreCase(command))
@@ -299,14 +320,20 @@ public class MongoDBBackend extends AbstractMongoBackend {
     // opens) "local" or "config" by name exactly like any other, so a database called that is no exemption.
     if (!isAdminDatabase(databaseName)) {
       final ServerSecurityUser user = authorizeOnDatabase(channel, databaseName, COMMAND, command);
+      // a field a getMore or a killCursors would not read is refused, not ignored, as the fields of every other command are (issue
+      // #13532). Refused before the request is admitted or a cursor is looked up, whichever cursor it names: one of a find, one of
+      // the library, or none
+      final String cursorCommand = CURSOR_COMMANDS.get(normalizedCommand);
+      if (cursorCommand != null)
+        MongoCommandFields.check(cursorCommand, query);
       // A getMore of the cursor of a find is admitted like the find: it reads, filters and converts the rows of its batch (a filtered
       // cursor scans the collection to find the next matches), so it is bounded by the gate, listed as a running query and stopped
       // by a terminate. A refused one leaves the cursor where it was. What is not that, a killCursors that only releases and a
       // getMore of a cursor of the library (its rows are read already), is not admitted
-      final boolean admit = !"killcursors".equals(normalizedCommand) && (!"getmore".equals(normalizedCommand) || readsFindCursor(
-          databaseName, query));
+      final boolean admit = !"killCursors".equals(cursorCommand) && (!"getMore".equals(cursorCommand) || readsFindCursor(databaseName,
+          query));
       return runAuthorized(channel, databaseName, user, admit, () -> command + " " + query, () -> handleCommandOrCursor(channel,
-          databaseName, command, normalizedCommand, query));
+          databaseName, command, cursorCommand, query));
     }
 
     // The virtual admin database: the handshake commands stay public, anything else (listDatabases, renameCollection,
@@ -316,10 +343,18 @@ public class MongoDBBackend extends AbstractMongoBackend {
       // answered here, where the logged-in user is known, so that its grants apply to the names
       if ("listdatabases".equals(normalizedCommand))
         return listAuthorizedDatabases(user);
+      // the cursors of the admin namespace are the library's: it reads the fields it knows and would acknowledge the others
+      final String cursorCommand = CURSOR_COMMANDS.get(normalizedCommand);
+      if (cursorCommand != null)
+        MongoCommandFields.check(cursorCommand, query);
       // these two resolve the database the library is told about, which for the admin namespace is one named "admin"
       if (("dropdatabase".equals(normalizedCommand) || "getmore".equals(normalizedCommand)) && !user.canAccessToDatabase(
           databaseName))
         throw notAuthorizedOn(user, databaseName);
+      // the library resolves the source collection through the database and then drops the target when dropTarget is set, before it
+      // asks the database to move the collection, which the wrapper cannot: refused here, with the collections untouched
+      if ("renamecollection".equals(normalizedCommand))
+        throw new Refusal(NOT_IMPLEMENTED, "NotImplemented", "renameCollection is not supported by ArcadeDB");
     }
     return super.handleCommand(channel, databaseName, command, query);
   }
@@ -358,16 +393,19 @@ public class MongoDBBackend extends AbstractMongoBackend {
   /**
    * A {@code getMore} or {@code killCursors} on a cursor of a {@code find} is served by the database that holds it, for the user that
    * opened it; anything else (a change stream's cursor, an unknown id) is the library's.
+   *
+   * @param cursorCommand the name of the command in {@link #CURSOR_COMMANDS} when it is one of them, whose fields the caller has
+   *                      checked, or {@code null}
    */
   private Document handleCommandOrCursor(final Channel channel, final String databaseName, final String command,
-      final String normalizedCommand, final Document query) {
-    if ("getmore".equals(normalizedCommand)) {
+      final String cursorCommand, final Document query) {
+    if ("getMore".equals(cursorCommand)) {
       if (resolveDatabase(databaseName) instanceof MongoDBDatabaseWrapper wrapper) {
         final Document reply = wrapper.getMore(query);
         if (reply != null)
           return reply;
       }
-    } else if ("killcursors".equals(normalizedCommand) && query.get("cursors") instanceof List<?> ids
+    } else if ("killCursors".equals(cursorCommand) && query.get("cursors") instanceof List<?> ids
         && resolveDatabase(databaseName) instanceof MongoDBDatabaseWrapper wrapper) {
       final List<Object> killed = new ArrayList<>();
       final List<Object> notFound = new ArrayList<>();
@@ -550,6 +588,13 @@ public class MongoDBBackend extends AbstractMongoBackend {
    */
   private static boolean isAdminDatabase(final String databaseName) {
     return databaseName == null || ADMIN_DATABASE.equals(databaseName);
+  }
+
+  private static boolean isAscii(final String text) {
+    for (int i = 0; i < text.length(); i++)
+      if (text.charAt(i) > 0x7F)
+        return false;
+    return true;
   }
 
   /**

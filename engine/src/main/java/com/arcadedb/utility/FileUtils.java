@@ -39,6 +39,7 @@ import java.io.UnsupportedEncodingException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -55,10 +56,14 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -71,6 +76,13 @@ public class FileUtils {
   public static final int    GIGABYTE = 1073741824;
   public static final long   TERABYTE = 1099511627776L;
   public static final String UTF8_BOM = "\uFEFF";
+  private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+  private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+  /** Integer digits past which a decimal size mantissa is out of the long range whatever the unit (a long has 19). */
+  private static final int        MAX_INTEGER_DIGITS = 40;
+
+  // Suffix of the staging file of an atomic write, see atomicWriteFile() and deleteAtomicWriteLeftovers()
+  private static final String TEMP_FILE_SUFFIX = ".tmp";
 
   /** One warning per JVM when the file store cannot replace files atomically (see {@link #publishAtomically}). */
   private static final AtomicBoolean NON_ATOMIC_MOVE_REPORTED   = new AtomicBoolean();
@@ -198,31 +210,72 @@ public class FileUtils {
       size = size.toUpperCase(Locale.ENGLISH);
       int pos = size.indexOf("KB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * KILOBYTE);
+        return scaled(size.substring(0, pos), KILOBYTE);
 
       pos = size.indexOf("MB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * MEGABYTE);
+        return scaled(size.substring(0, pos), MEGABYTE);
 
       pos = size.indexOf("GB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * GIGABYTE);
+        return scaled(size.substring(0, pos), GIGABYTE);
 
       pos = size.indexOf("TB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * TERABYTE);
+        return scaled(size.substring(0, pos), TERABYTE);
 
       pos = size.indexOf('B');
       if (pos > -1)
-        return (long) string2number(size.substring(0, pos)).floatValue();
+        return scaled(size.substring(0, pos), 1);
 
       pos = size.indexOf('%');
       if (pos > -1)
-        return (long) (-1 * string2number(size.substring(0, pos)).floatValue());
+        return scaled(size.substring(0, pos), -1);
 
       // RE-THROW THE EXCEPTION
       throw new IllegalArgumentException("Size " + size + " has a unrecognizable format");
     }
+  }
+
+  /**
+   * {@code mantissa * unit} as a long, truncated toward zero and saturated at the long range. The product is computed exactly: a
+   * float mantissa rounds every size past 16 MiB to a multiple of a power of two ({@code 123456789B} read as 123456792, issue
+   * #12991).
+   */
+  private static long scaled(final String mantissa, final long unit) {
+    if (mantissa.indexOf('.') < 0) {
+      // A WHOLE MANTISSA (THE COMMON CASE: "64MB", "123456789B", "50%") NEEDS NO BigDecimal: A LONG PRODUCT IS EXACT
+      final long whole = Long.parseLong(mantissa);
+      try {
+        return Math.multiplyExact(whole, unit);
+      } catch (final ArithmeticException e) {
+        return (whole < 0) == (unit < 0) ? Long.MAX_VALUE : Long.MIN_VALUE;
+      }
+    }
+
+    BigDecimal decimal;
+    try {
+      // THE DECIMAL TEXT IS PARSED DIRECTLY: GOING THROUGH A DOUBLE WOULD ROUND "9007199254740993.0" AND "0.99999999999999999"
+      decimal = new BigDecimal(mantissa.trim());
+    } catch (final NumberFormatException e) {
+      // NOT PLAIN DECIMAL TEXT (E.G. "1.5f", HEX FLOAT): LET THE DOUBLE PARSER DECIDE
+      final double value = Double.parseDouble(mantissa);
+      if (!Double.isFinite(value))
+        return (long) (value * unit);
+      decimal = BigDecimal.valueOf(value);
+    }
+
+    // AN EXPONENT FAR OUTSIDE THE LONG RANGE ("1.0E999999999B") IS ANSWERED FROM ITS MAGNITUDE ALONE, SO THAT NO STEP BELOW CAN
+    // BE ASKED TO EXPAND IT INTO DIGITS: THE UNIT IS AT MOST 2^40, 13 DIGITS
+    if (decimal.signum() == 0)
+      return 0;
+    final long integerDigits = (long) decimal.precision() - decimal.scale();
+    if (integerDigits > MAX_INTEGER_DIGITS)
+      return (decimal.signum() < 0) == (unit < 0) ? Long.MAX_VALUE : Long.MIN_VALUE;
+    if (integerDigits < -MAX_INTEGER_DIGITS)
+      return 0;
+
+    return decimal.multiply(BigDecimal.valueOf(unit)).min(LONG_MAX).max(LONG_MIN).longValue();
   }
 
   public static Number string2number(final String iText) {
@@ -596,6 +649,9 @@ public class FileUtils {
    * When the underlying filesystem cannot perform an atomic move, it falls back to a
    * {@code REPLACE_EXISTING} move (still a single rename, just without the cross-crash guarantee).
    * <p>
+   * On a POSIX file system the published file is readable and writable by its owner only, whatever the mode of the file
+   * it replaces. A file other users must read, and that holds no secret, goes through {@link #atomicWriteSharedFile}.
+   * <p>
    * The parent directory is fsync'd after the rename, so the guarantee holds across a MACHINE crash and not only a
    * process one - the rename is directory metadata, and forcing the file does not make it durable (issue #7465). On
    * a platform that will not fsync a directory (Windows) the attempt is skipped; see {@link #forceDirectory}.
@@ -615,11 +671,34 @@ public class FileUtils {
    * @return {@code true} when the file was replaced by an atomic rename, see {@link #atomicWriteFile(File, String)}
    */
   public static boolean atomicWriteFile(final File file, final byte[] content) throws IOException {
-    return atomicWriteFile(file, content, true, true);
+    return atomicWriteFile(file, content, true, true, Access.PRIVATE, null);
+  }
+
+  /**
+   * {@link #atomicWriteFile(File, String)} for a file that holds NO secret and that other OS users must be able to read,
+   * like the schema (issue #15518). On a POSIX file system a replaced file keeps its permissions, and a new one gets
+   * what any new file gets ({@code rw-rw-rw-} less the umask). {@link #atomicWriteFile} instead always publishes a file
+   * only its owner can read, which is what a file holding credentials needs: use this one only after checking that no
+   * secret can end up in the content.
+   *
+   * @return {@code true} when the file was replaced by an atomic rename, see {@link #atomicWriteFile(File, String)}
+   */
+  public static boolean atomicWriteSharedFile(final File file, final String content) throws IOException {
+    return atomicWriteFile(file, content.getBytes(StandardCharsets.UTF_8), true, true, Access.SHARED, null);
+  }
+
+  /** Who can read a file {@link #atomicWriteFile} publishes. */
+  private enum Access {
+    /** The owner only. */
+    PRIVATE,
+    /** The permissions of the replaced file, or those of any new file. */
+    SHARED,
+    /** The permissions of the file being copied. */
+    AS_SOURCE
   }
 
   private static boolean atomicWriteFile(final File file, final byte[] content, final boolean syncContent,
-      final boolean syncDirectory) throws IOException {
+      final boolean syncDirectory, final Access access, final Path source) throws IOException {
     // Resolve to an absolute path so getParent() is never null for relative inputs (e.g. new
     // File("ai.json")); this keeps the temp file on the same file store as the target, which is
     // required for the ATOMIC_MOVE below to actually be atomic instead of falling back to a copy.
@@ -627,9 +706,24 @@ public class FileUtils {
     final Path dir = target.getParent();
     createDirectoriesDurably(dir);
 
-    final Path tmp = Files.createTempFile(dir, file.getName() + ".", ".tmp");
+    final Set<PosixFilePermission> permissions = switch (access) {
+      case PRIVATE -> null;
+      case SHARED -> posixPermissionsOf(target);
+      case AS_SOURCE -> posixPermissionsOf(source);
+    };
+
+    // THE NAME deleteAtomicWriteLeftovers() MATCHES: KEEP THE TWO IN STEP
+    final String prefix = file.getName() + ".";
+    // Without explicit attributes the temporary file is owner-only, and the rename keeps that mode. Asking for
+    // rw-rw-rw- at creation is what lets the kernel apply the umask, which Java cannot read
+    final Path tmp = access == Access.SHARED && permissions == null && dir.getFileSystem().supportedFileAttributeViews().contains("posix") ?
+        Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))) :
+        Files.createTempFile(dir, prefix, TEMP_FILE_SUFFIX);
     try {
       try (final FileOutputStream fos = new FileOutputStream(tmp.toFile())) {
+        // After the open, so a read-only mode cannot refuse it, and before the fsync, which then covers the mode too
+        if (permissions != null)
+          setPosixPermissions(tmp, permissions, target);
         fos.write(content);
         fos.flush();
         if (syncContent)
@@ -638,6 +732,28 @@ public class FileUtils {
       return publishAtomically(tmp, target, syncDirectory);
     } finally {
       Files.deleteIfExists(tmp);
+    }
+  }
+
+  /** The POSIX permissions of {@code file}, or {@code null} when it does not exist or its file system has none. */
+  private static Set<PosixFilePermission> posixPermissionsOf(final Path file) throws IOException {
+    final PosixFileAttributeView view = Files.getFileAttributeView(file, PosixFileAttributeView.class);
+    if (view == null)
+      return null;
+    try {
+      return view.readAttributes().permissions();
+    } catch (final NoSuchFileException e) {
+      return null;
+    }
+  }
+
+  /** Best effort: some mounts refuse to change a mode, and that must not stop the content from being written. */
+  private static void setPosixPermissions(final Path tmp, final Set<PosixFilePermission> permissions, final Path target) {
+    try {
+      Files.setPosixFilePermissions(tmp, permissions);
+    } catch (final IOException e) {
+      LogManager.instance().log(FileUtils.class, Level.WARNING, "Cannot set the permissions of '%s': only its owner can read it (%s)",
+          null, target, e.getMessage());
     }
   }
 
@@ -652,6 +768,9 @@ public class FileUtils {
    * system can accept {@code createLink} and still lose the data under the second name once the first is replaced
    * (a SeaweedFS FUSE mount does), which no exception announces and which would leave the one file a recovery relies
    * on unreadable.
+   * <p>
+   * On a POSIX file system the copy gets the permissions of {@code source}, so it is readable by exactly who can read the
+   * original (issue #15518).
    *
    * @param source the file to copy; must exist
    * @param target the name to publish the copy under, replaced if it already exists
@@ -674,7 +793,8 @@ public class FileUtils {
    * @param syncDirectory {@code false} only when the caller fsyncs the target's directory itself right after
    */
   public static void atomicCopyFile(final File source, final File target, final boolean syncDirectory) throws IOException {
-    atomicWriteFile(target, Files.readAllBytes(source.toPath().toAbsolutePath()), true, syncDirectory);
+    final Path path = source.toPath().toAbsolutePath();
+    atomicWriteFile(target, Files.readAllBytes(path), true, syncDirectory, Access.AS_SOURCE, path);
   }
 
   /**
@@ -688,7 +808,66 @@ public class FileUtils {
    * primary is damaged, and the primary is published fully durably right after.
    */
   public static void atomicCopyFileUnsynced(final File source, final File target) throws IOException {
-    atomicWriteFile(target, Files.readAllBytes(source.toPath().toAbsolutePath()), false, false);
+    final Path path = source.toPath().toAbsolutePath();
+    atomicWriteFile(target, Files.readAllBytes(path), false, false, Access.AS_SOURCE, path);
+  }
+
+  /**
+   * Deletes the temporary files that interrupted {@link #atomicWriteFile} / {@link #atomicCopyFile} calls left in
+   * {@code directory} for the files named {@code targetNames} (issue #14337). A write stages its bytes in
+   * {@code <name>.<random>.tmp} next to the target and removes that file itself only when it returns or throws, so a
+   * process killed (or a machine that lost power) between the creation and the rename leaves it behind, and nothing
+   * ever reads or deletes it afterwards: one more file per interrupted write, for the life of the directory.
+   * <p>
+   * Only a caller that owns {@code directory} may call it, at a point where none of its writes of these files can be in
+   * flight: a write running meanwhile would have its staging file deleted before the rename and fail. Only the exact
+   * shape {@code atomicWriteFile} creates is matched (the target name, a dot, the decimal random part
+   * {@link Files#createTempFile} generates, {@code .tmp}), so a file of another name is never touched. Best effort: a
+   * leftover that cannot be deleted is logged and left, nothing reads it.
+   *
+   * @return the number of leftovers deleted
+   */
+  public static int deleteAtomicWriteLeftovers(final File directory, final String... targetNames) {
+    final File[] leftovers = directory.listFiles((dir, name) -> isAtomicWriteLeftoverOf(name, targetNames));
+    if (leftovers == null)
+      return 0;
+
+    int deleted = 0;
+    for (final File leftover : leftovers) {
+      try {
+        Files.delete(leftover.toPath());
+        ++deleted;
+      } catch (final NoSuchFileException e) {
+        // ALREADY GONE: NOTHING TO DO
+      } catch (final IOException e) {
+        LogManager.instance().log(FileUtils.class, Level.WARNING, "Cannot delete the temporary file '%s' of an interrupted write", e,
+            leftover);
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Whether {@code fileName} is a staging file {@link #atomicWriteFile} creates for one of {@code targetNames}:
+   * {@code <target>.<digits>.tmp}.
+   */
+  static boolean isAtomicWriteLeftoverOf(final String fileName, final String... targetNames) {
+    if (!fileName.endsWith(TEMP_FILE_SUFFIX))
+      return false;
+    final int randomEnd = fileName.length() - TEMP_FILE_SUFFIX.length();
+    for (final String target : targetNames) {
+      final int randomStart = target.length() + 1;
+      if (randomEnd <= randomStart || !fileName.startsWith(target) || fileName.charAt(target.length()) != '.')
+        continue;
+      boolean digits = true;
+      for (int i = randomStart; i < randomEnd && digits; i++) {
+        final char c = fileName.charAt(i);
+        digits = c >= '0' && c <= '9';
+      }
+      if (digits)
+        return true;
+    }
+    return false;
   }
 
   /**

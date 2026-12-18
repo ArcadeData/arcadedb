@@ -40,7 +40,7 @@ public class TraverseProjectionItem extends SimpleNode {
     }
     Object result = base.execute(currentRecord, context);
     if (modifier != null) {
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, base, result, context, false);
     }
     return result;
   }
