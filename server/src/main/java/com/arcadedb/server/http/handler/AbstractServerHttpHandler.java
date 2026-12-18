@@ -489,7 +489,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A limit with a fraction is not an integer either: intValue() cut 5.5 to 5 and answered the page of a limit nobody wrote, while
     // the same value in the query string of GET /query ("?limit=5.5") is refused. 5.0 is the integer 5 and stays accepted.
     // A token with more digits than a double holds (5.00000000000000001) arrives as a BigDecimal, whose double value is the integral
-    // 5.0: its fraction is read from the decimal itself, which is in the int range here, so stripping its zeros is cheap.
+    // 5.0: its fraction is read from the decimal itself. Stripping its zeros is bounded by the JSON decoder, which builds a decimal
+    // only from a token of at most 1000 characters (JSONObject.isSafeBigNumber). A fraction in a token of up to 17 significant digits
+    // (5.0000000000000001) is rounded away by the decoder, which hands over the double 5.0: nothing is left to refuse here.
     if (n instanceof BigDecimal decimal ? decimal.stripTrailingZeros().scale() > 0 : magnitude != Math.rint(magnitude))
       throw unusableLimit(field, null);
     return n.intValue();
