@@ -27,6 +27,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
@@ -195,17 +197,46 @@ class SecurityUserFileRepositoryTest {
         users.get(0) + "\n{\"name\":\"alice\",\"password\":\"PBKDF2WithHmacSHA256$65536$c2FsdA==$aGFzaA\n\"onlyAString\"\n");
 
     assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
-        .hasMessageContaining("Line 2").satisfies(e -> {
-          for (Throwable t = e; t != null; t = t.getCause())
-            assertThat(String.valueOf(t.getMessage())).doesNotContain("alice").doesNotContain("PBKDF2").doesNotContain("c2FsdA");
-        });
+        .hasMessageContaining("Line 2").satisfies(e -> assertNothingInTheChainQuotes(e, "alice", "PBKDF2", "c2FsdA"));
 
     // A LINE THAT IS VALID JSON BUT NOT AN OBJECT IS QUOTED BY THE PARSER TOO
     Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), users.get(0) + "\n\"onlyAString\"\n");
     assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
-        .hasMessageContaining("Line 2").satisfies(e -> {
-          for (Throwable t = e; t != null; t = t.getCause())
-            assertThat(String.valueOf(t.getMessage())).doesNotContain("onlyAString");
-        });
+        .hasMessageContaining("Line 2").satisfies(e -> assertNothingInTheChainQuotes(e, "onlyAString"));
+  }
+
+  /** A user name outside ASCII reads back as it was written, whatever the platform charset: save() always writes UTF-8. */
+  @Test
+  void aNameOutsideAsciiReadsBackAsWritten() throws Exception {
+    final List<JSONObject> users = users(2);
+    users.get(1).put("name", "andr\u00e9-\u65e5\u672c");
+    new SecurityUserFileRepository(TEST_CONFIG_PATH).save(users);
+
+    final List<JSONObject> loaded = new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords();
+    assertThat(loaded).hasSize(2);
+    assertThat(loaded.get(1).getString("name")).isEqualTo("andr\u00e9-\u65e5\u672c");
+  }
+
+  /**
+   * A file that is not UTF-8 (hand-edited in another charset) is refused as a file that cannot be loaded, so the caller
+   * preserves it. Decoded leniently its names would load with replacement characters, "andr\u00e9" and "andr\u00e8" as the same
+   * user, and the next save would write them over the only copy of the real ones.
+   */
+  @Test
+  void aFileThatIsNotUtf8IsRefusedInsteadOfLoadedWithOtherNames() throws Exception {
+    final List<JSONObject> users = users(3);
+    users.get(1).put("name", "andr\u00e9");
+    users.get(2).put("name", "andr\u00e8");
+    final String text = users.get(0) + "\n" + users.get(1) + "\n" + users.get(2) + "\n";
+    Files.write(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), text.getBytes(StandardCharsets.ISO_8859_1));
+
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(IOException.class)
+        .hasMessageContaining(SecurityUserFileRepository.FILE_NAME).hasMessageContaining("UTF-8")
+        .satisfies(e -> assertNothingInTheChainQuotes(e, "andr", "secret-hash"));
+  }
+
+  private static void assertNothingInTheChainQuotes(final Throwable thrown, final String... recordContent) {
+    for (Throwable t = thrown; t != null; t = t.getCause())
+      assertThat(String.valueOf(t.getMessage())).doesNotContain(recordContent);
   }
 }
