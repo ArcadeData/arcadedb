@@ -754,6 +754,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             throw new CommandSemanticException("The command began a transaction (BEGIN or START TRANSACTION) inside transaction "
                 + txCtx.txId + " and did not end it: what it wrote in it was rolled back. End the block with COMMIT in the same "
                 + "command, or leave the BEGIN out: the statements of a client transaction already run in it");
+          // After the levels above it are gone, so what is asked is the client's own level: a COMMIT that ended a level the same
+          // command began left the client's transaction open, and nothing is begun for a statement about to be answered as failed
+          continueInClientTransaction(txCtx);
           return result;
         } catch (final Throwable t) {
           failure = t;
@@ -792,6 +795,36 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       });
     } catch (final RejectedExecutionException ree) {
       throw unknownTransactionStatus(txCtx.txId).asRuntimeException();
+    }
+  }
+
+  /**
+   * Begins a new transaction on the thread of the client transaction when the statement that just ran ended it there (issue
+   * #14671): a COMMIT or ROLLBACK statement. The client transaction goes on in the new one, at the same isolation level, as an
+   * HTTP session does. Without it every later statement committed on its own, and RollbackTransaction undid nothing. Called on
+   * the transaction's thread once the levels above the client's are gone ({@link #endLevelsAboveClientTransaction}).
+   */
+  private void continueInClientTransaction(final TransactionContext txCtx) {
+    // The engine's transaction, fully qualified as everywhere in this file: the short name is this service's own class
+    final com.arcadedb.database.TransactionContext engineTx = txCtx.engineTransaction;
+    if (engineTx == null || txCtx.db.isTransactionActive())
+      return;
+    final DatabaseInternal database = (DatabaseInternal) txCtx.db;
+    try {
+      database.begin(engineTx.getIsolationLevel());
+      // The end of the last transaction reset the flag BeginTransaction set: the client still ends this one with its own
+      // Commit/Rollback, and an HA replica runs its writes in it (issue #10040)
+      database.getTransaction().setClientManaged(true);
+      // LocalDatabase.begin() reuses the inactive transaction object, so the commit counter of #8134 is the same one
+      txCtx.engineTransaction = database.getTransactionIfExists();
+    } catch (final Exception e) {
+      // The statement that just ran did what it was asked, and a COMMIT is durable: THIS call is answered as done, not as
+      // failed. The client transaction cannot go on in a transaction, so it is flagged failed: every LATER statement of it is
+      // refused (requireTransactionNotFailed) rather than run in a transaction of its own that nothing ends, its commit
+      // answers committed=false and its rollback ends it. An HTTP session does the same (issue #9006)
+      LogManager.instance().log(this, Level.WARNING, "Transaction %s could not start a new transaction after a statement ended it",
+          e, txCtx.txId);
+      txCtx.failed = true;
     }
   }
 
