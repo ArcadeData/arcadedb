@@ -277,6 +277,10 @@ function importSettings() {
   $("#importSettings").on("click", function () {
     let imported = JSON.parse($("#importContent").val());
     globalGraphSettings = imported;
+    // renderGraph() reloads the saved styles over globalGraphSettings, so the imported ones have to be saved first or the
+    // previously saved attributes win over the file.
+    saveGraphTypeStyles();
+    saveGraphGlobalSettings();
     renderGraph();
     $("#popup").modal("hide");
   });

@@ -31,11 +31,13 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const src = fs.readFileSync(path.join(__dirname, "..", "src", "main", "resources", "static", "js", "studio-graph.js"), "utf8");
+const JS = path.join(__dirname, "..", "src", "main", "resources", "static", "js");
+const graphSrc = fs.readFileSync(path.join(JS, "studio-graph.js"), "utf8");
+const widgetSrc = fs.readFileSync(path.join(JS, "studio-graph-widget.js"), "utf8");
 
-function extractFn(name) {
+function extractFn(src, name) {
   const start = src.indexOf("function " + name + "(");
-  if (start < 0) throw new Error("function not found in studio-graph.js: " + name);
+  if (start < 0) throw new Error("function not found: " + name);
   let i = src.indexOf("{", start) + 1;
   let depth = 1;
   while (i < src.length && depth > 0) {
@@ -46,8 +48,9 @@ function extractFn(name) {
   return src.substring(start, i);
 }
 
-// Minimal jQuery double: records, per selector, the arguments of every modal() call.
-function newJQuery(modalCalls) {
+// Minimal jQuery double: records the modal() calls per selector, keeps the click handlers and serves the text of
+// #importContent.
+function newJQuery(modalCalls, clickHandlers, importText) {
   return function (selector) {
     const wrapper = {
       html() {
@@ -57,9 +60,10 @@ function newJQuery(modalCalls) {
         return wrapper;
       },
       val() {
-        return "";
+        return selector === "#importContent" ? importText : "";
       },
-      on() {
+      on(event, handler) {
+        if (event === "click") clickHandlers[selector] = handler;
         return wrapper;
       },
       off() {
@@ -79,11 +83,62 @@ function newJQuery(modalCalls) {
 
 test("Export > Settings shows the #popup modal", () => {
   const modalCalls = [];
-  const factory = new Function("$", "globalGraphSettings", "copyTextToClipboard", "globalNotify", "saveAs", "Blob", extractFn("exportSettings") + "; return exportSettings;");
-  const exportSettings = factory(newJQuery(modalCalls), { types: {} }, async () => {}, () => {}, () => {}, Blob);
+  const factory = new Function("$", "globalGraphSettings", "copyTextToClipboard", "globalNotify", "saveAs", "Blob", extractFn(graphSrc, "exportSettings") + "; return exportSettings;");
+  const exportSettings = factory(newJQuery(modalCalls, {}, ""), { types: {} }, async () => {}, () => {}, () => {}, Blob);
 
   exportSettings();
 
   // Bootstrap 5 shows a modal only for modal("show") (or modal(config) followed by show()); a bare modal() just builds it.
   assert.deepEqual(modalCalls, [{ selector: "#popup", args: ["show"] }]);
+});
+
+// renderGraph() starts with loadGraphTypeStyles(), which copies every saved attribute over globalGraphSettings. Import >
+// Settings replaced globalGraphSettings without saving it, so the styles saved before the import won back, attribute by
+// attribute, and only the attributes the saved style lacked survived: Record came back half the file, half the old style.
+test("Import > Settings wins over the styles saved before the import", () => {
+  const store = {};
+  const clickHandlers = {};
+  const imported = { graphSpacing: 50, nodeSize: 25, types: { Record: { element: "v", shapeColor: "#d1c9c0", borderSize: 4 } } };
+
+  const factory = new Function(
+    "$",
+    "document",
+    "FileReader",
+    "globalStorageSave",
+    "globalStorageLoad",
+    "physicsSettings",
+    "physicsLoadSettings",
+    "state",
+    [
+      "var globalGraphSettings = state.settings;",
+      extractFn(graphSrc, "importSettings"),
+      extractFn(widgetSrc, "saveGraphTypeStyles"),
+      extractFn(widgetSrc, "saveGraphGlobalSettings"),
+      extractFn(widgetSrc, "loadGraphTypeStyles"),
+      "function renderGraph() { loadGraphTypeStyles(); state.rendered = globalGraphSettings; }",
+      "return importSettings;",
+    ].join("\n"),
+  );
+  const state = { settings: { types: {} }, rendered: null };
+  const importSettings = factory(
+    newJQuery([], clickHandlers, JSON.stringify(imported)),
+    { getElementById: () => ({ addEventListener() {} }) },
+    function () {},
+    (key, value) => (store[key] = value),
+    (key, fallback) => (key in store ? store[key] : fallback),
+    () => ({}),
+    () => {},
+    state,
+  );
+
+  // What the user customised before: the old orange, which the file replaces.
+  store.graphTypeStyles = JSON.stringify({ Record: { element: "v", shapeColor: "orange", labelText: "name" } });
+
+  importSettings();
+  clickHandlers["#importSettings"]();
+
+  assert.equal(state.rendered.types.Record.shapeColor, "#d1c9c0");
+  assert.equal(state.rendered.types.Record.borderSize, 4);
+  // The file replaces the saved styles, it is not merged into them.
+  assert.equal(state.rendered.types.Record.labelText, undefined);
 });
