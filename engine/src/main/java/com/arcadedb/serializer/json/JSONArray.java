@@ -209,18 +209,17 @@ public class JSONArray implements Iterable<Object> {
    *                       bits (issue #15573)
    */
   public List<Integer> toListOfIntegers() {
-    final List<Object> list = toList();
-    final int size = list.size();
+    final int size = array.size();
     final List<Integer> result = new ArrayList<>(size);
     for (int i = 0; i < size; i++) {
-      final Number number = (Number) list.get(i);
+      final JsonElement element = array.get(i);
       try {
-        final long value = JSONObject.toLong(number);
+        final long value = JSONObject.toLong(numberOf(element));
         if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE)
           throw new NumberFormatException("The number is outside the int range");
         result.add((int) value);
       } catch (final NumberFormatException e) {
-        throw typeError(i, "int", array.get(i), e);
+        throw typeError(i, "int", element, e);
       }
     }
     return Collections.unmodifiableList(result);
@@ -233,18 +232,28 @@ public class JSONArray implements Iterable<Object> {
    *                       64 bits (issue #15573)
    */
   public List<Long> toListOfLongs() {
-    final List<Object> list = toList();
-    final int size = list.size();
+    final int size = array.size();
     final List<Long> result = new ArrayList<>(size);
     for (int i = 0; i < size; i++) {
-      final Number number = (Number) list.get(i);
+      final JsonElement element = array.get(i);
       try {
-        result.add(JSONObject.toLong(number));
+        result.add(JSONObject.toLong(numberOf(element)));
       } catch (final NumberFormatException e) {
-        throw typeError(i, "long", array.get(i), e);
+        throw typeError(i, "long", element, e);
       }
     }
     return Collections.unmodifiableList(result);
+  }
+
+  /**
+   * The number an element of a list of numbers holds. A JSON number is taken as written, not as the value {@link #toList()} decodes
+   * it to: that is a double for a token with a fraction or an exponent, which rounds next to a bound ({@code 2147483647.9999999}
+   * becomes 2^31) and would be refused although it truncates to a value in range. Any other element is what it was before.
+   */
+  private static Number numberOf(final JsonElement element) {
+    if (element instanceof JsonPrimitive primitive && primitive.isNumber())
+      return primitive.getAsNumber();
+    return (Number) JSONObject.elementToObject(element);
   }
 
   public List<Float> toListOfFloats() {
@@ -305,8 +314,12 @@ public class JSONArray implements Iterable<Object> {
     final JsonElement value = getNotNullElement(i);
     try {
       // A number outside the long range is refused rather than read as its low 64 bits, as JSONObject.getLong() does (issue #15573)
-      if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber())
-        return JSONObject.toLong(value.getAsNumber());
+      // An array of one element is read as that element, as getAsLong() below does: the number inside is held to the same range
+      JsonElement number = value;
+      while (number instanceof JsonArray nested && nested.size() == 1)
+        number = nested.get(0);
+      if (number instanceof JsonPrimitive primitive && primitive.isNumber())
+        return JSONObject.toLong(primitive.getAsNumber());
       return value.getAsLong();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "long", value, e);

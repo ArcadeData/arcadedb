@@ -70,6 +70,28 @@ class JSONLongRangeTest {
     assertThat(array.getLong(8)).isEqualTo(12L);
   }
 
+  /** An array of one element is read as that element: the number inside is held to the same range, by both accessors. */
+  @Test
+  void aNumberInsideAnArrayOfOneElementIsHeldToTheSameRange() {
+    final JSONArray array = new JSONArray("[[92233720368547758080],[[18446744073709551617]],[1e30],[12],[[9223372036854775807.5]],"
+        + "[\"12\"],[\"1.5\"],[1,2]]");
+
+    for (final int index : new int[] { 0, 1, 2 })
+      assertThatThrownBy(() -> array.getLong(index)).as("element " + index).isInstanceOf(JSONException.class)
+          .hasMessageContaining("JSONArray[" + index + "] is not a long");
+    assertThat(array.getLong(3)).isEqualTo(12L);
+    assertThat(array.getLong(4)).isEqualTo(Long.MAX_VALUE);
+    // what is not a number inside is read as before
+    assertThat(array.getLong(5)).isEqualTo(12L);
+    assertThatThrownBy(() -> array.getLong(6)).isInstanceOf(JSONException.class);
+    assertThatThrownBy(() -> array.getLong(7)).isInstanceOf(JSONException.class);
+
+    final JSONObject json = new JSONObject("{\"outside\":[92233720368547758080],\"inside\":[12]}");
+    assertThatThrownBy(() -> json.getLong("outside")).isInstanceOf(JSONException.class)
+        .hasMessageContaining("JSONObject[outside] is not a long");
+    assertThat(json.getLong("inside")).isEqualTo(12L);
+  }
+
   @Test
   void theBoundsAndEverythingInsideThemAreReadAsBefore() {
     final JSONObject json = new JSONObject("{\"max\":9223372036854775807,\"min\":-9223372036854775808,\"fraction\":2.9,"
@@ -195,6 +217,11 @@ class JSONLongRangeTest {
     assertThat(new JSONArray("[1,9223372036854775807,-9223372036854775808,2.9,3000000000]").toListOfLongs())
         .containsExactly(1L, Long.MAX_VALUE, Long.MIN_VALUE, 2L, 3_000_000_000L);
     assertThat(new JSONArray().toListOfLongs()).isEmpty();
+    // decided on the token as written: as doubles these round to 2^63, which is outside the range
+    assertThat(new JSONArray("[92233720368547758e2,9223372036854775807.5]").toListOfLongs())
+        .containsExactly(9_223_372_036_854_775_800L, Long.MAX_VALUE);
+    // an element that is not a number is refused as before
+    assertThatThrownBy(() -> new JSONArray("[1,\"a\"]").toListOfLongs()).isInstanceOf(ClassCastException.class);
 
     assertThatThrownBy(() -> new JSONArray("[1,18446744073709551617]").toListOfLongs()).isInstanceOf(JSONException.class)
         .hasMessageContaining("JSONArray[1] is not a long");
@@ -207,6 +234,10 @@ class JSONLongRangeTest {
     assertThat(new JSONArray("[1,2147483647,-2147483648,2.9,2147483647.5]").toListOfIntegers())
         .containsExactly(1, Integer.MAX_VALUE, Integer.MIN_VALUE, 2, Integer.MAX_VALUE);
     assertThat(new JSONArray().toListOfIntegers()).isEmpty();
+    // decided on the token as written: as a double this rounds to 2^31, which is outside the range
+    assertThat(new JSONArray("[2147483647.9999999,-2147483648.9999999]").toListOfIntegers())
+        .containsExactly(Integer.MAX_VALUE, Integer.MIN_VALUE);
+    assertThatThrownBy(() -> new JSONArray("[1,\"a\"]").toListOfIntegers()).isInstanceOf(ClassCastException.class);
 
     assertThatThrownBy(() -> new JSONArray("[1,4294967297]").toListOfIntegers()).isInstanceOf(JSONException.class)
         .hasMessageContaining("JSONArray[1] is not a int");
