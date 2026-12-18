@@ -59,6 +59,11 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   public static final  int    MAX_DB_TAG_VALUES        = 1_000;
   // The one value above and beyond a database name that the tag can carry: OVERFLOW_DB_TAG.
   public static final  int    RESERVED_DB_TAG_VALUES   = 1;
+  // The names the "db" tag takes. ArcadeDBServer.startMetrics() installs a MeterFilter with this same limit that DENIES a meter
+  // whose db would be one name too many, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to engage
+  // at this number of names and not only at MAX_QUERY_TIMERS cached tuples: between the two every sample of a new database was
+  // dropped, the "other" series included. Kept for the life of the JVM, like the filter's own count of names.
+  private static final DatabaseTagBudget DATABASE_BUDGET = new DatabaseTagBudget(MAX_DB_TAG_VALUES);
   // Ceiling on the number of cached tuples: a MeterFilter can deny the meter but cannot stop computeIfAbsent
   // from retaining the key, so the cache needs a bound of its own. Sized as a multiple of MAX_DB_TAG_VALUES
   // so a deployment with the maximum admissible number of databases still gets per-database RED visibility
@@ -97,15 +102,24 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   }
 
   /**
+   * Forgets the database names admitted to the {@code db} tag. For tests only: a running server never releases one, because the
+   * registry filter it pairs with does not either. Package-private for direct unit testing.
+   */
+  static void resetDatabaseBudget() {
+    DATABASE_BUDGET.reset();
+  }
+
+  /**
    * Resolves (and caches) the {@code arcadedb.query.duration} timer for the given tag tuple, bounding the
    * two halves of it that are not small enumerations.
    * <p>
    * The already-seen tuple is answered by the first lookup, so the hot path is exactly one concatenation and
    * one hash lookup, as before. Only a miss pays for the bounds, and it pays before anything is retained:
-   * an unregistered {@code language} collapses onto {@link #UNKNOWN_LANGUAGE_TAG} and past
-   * {@link #MAX_QUERY_TIMERS} entries the {@code db} half collapses onto {@link #OVERFLOW_DB_TAG}, so
-   * neither an invented language nor database-name churn can grow the cache (issue #7122). Recurses at most
-   * twice - once per collapse - because each collapsed value is itself in the bounded set.
+   * an unregistered {@code language} collapses onto {@link #UNKNOWN_LANGUAGE_TAG}, and the {@code db} half
+   * collapses onto {@link #OVERFLOW_DB_TAG} for a name past the {@link #MAX_DB_TAG_VALUES} names the tag
+   * takes (issue #15077) or past {@link #MAX_QUERY_TIMERS} entries, so neither an invented language nor
+   * database-name churn can grow the cache (issue #7122). Recurses at most twice - once for the language,
+   * once for the database - because each collapsed value is itself in the bounded set.
    * <p>
    * Package-private for direct unit testing.
    */
@@ -118,6 +132,10 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
     final String boundedLanguage = languageTag(language);
     if (!boundedLanguage.equals(language))
       return queryTimer(protocol, database, boundedLanguage, type);
+
+    // A name past the budget is collapsed here, before anything is cached or registered: the registry filter would deny its meter
+    if (!OVERFLOW_DB_TAG.equals(database) && !DATABASE_BUDGET.admit(database))
+      return queryTimer(protocol, OVERFLOW_DB_TAG, language, type);
 
     if (QUERY_TIMERS.size() >= MAX_QUERY_TIMERS && !OVERFLOW_DB_TAG.equals(database))
       return queryTimer(protocol, OVERFLOW_DB_TAG, language, type);
