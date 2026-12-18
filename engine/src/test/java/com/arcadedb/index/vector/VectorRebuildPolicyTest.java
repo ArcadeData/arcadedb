@@ -113,10 +113,10 @@ class VectorRebuildPolicyTest extends TestHelper {
   void anOnlineRebuildDeferralWarnsOncePerStreakUnderTheIndexLogger() {
     final LSMVectorIndex index = index("", 300);
     try (final IndexLogCapture log = new IndexLogCapture()) {
-      assertThat(index.admitOnlineRebuild(0L, 0L, true)).isFalse();
-      assertThat(index.admitOnlineRebuild(0L, 0L, true)).isFalse();
+      assertThat(index.rebuildPolicy().admitOnlineRebuild(0L, 0L, true)).isFalse();
+      assertThat(index.rebuildPolicy().admitOnlineRebuild(0L, 0L, true)).isFalse();
       index.buildVectorGraphNow(); // a build that got through ends the streak
-      assertThat(index.admitOnlineRebuild(0L, 0L, true)).isFalse();
+      assertThat(index.rebuildPolicy().admitOnlineRebuild(0L, 0L, true)).isFalse();
       assertThat(log.levelsOf("Deferring the graph rebuild")).containsExactly(Level.WARNING, Level.FINE, Level.WARNING);
     }
   }
@@ -125,10 +125,10 @@ class VectorRebuildPolicyTest extends TestHelper {
   void aSearchBuildRefusalWarnsOncePerStreakUnderTheIndexLogger() {
     final LSMVectorIndex index = index("", 300);
     try (final IndexLogCapture log = new IndexLogCapture()) {
-      assertThatThrownBy(() -> index.fitSearchBuildToHeap(154_528, 1L << 20, 0L)).isInstanceOf(VectorGraphBuildRefusedException.class);
-      assertThatThrownBy(() -> index.fitSearchBuildToHeap(154_528, 1L << 20, 0L)).isInstanceOf(VectorGraphBuildRefusedException.class);
-      assertThat(index.fitSearchBuildToHeap(1_000, 1L << 40, 0L)).as("a build that fits ends the streak").isZero();
-      assertThatThrownBy(() -> index.fitSearchBuildToHeap(154_528, 1L << 20, 0L)).isInstanceOf(VectorGraphBuildRefusedException.class);
+      assertThatThrownBy(() -> index.rebuildPolicy().fitSearchBuildToHeap(154_528, 1L << 20, 0L)).isInstanceOf(VectorGraphBuildRefusedException.class);
+      assertThatThrownBy(() -> index.rebuildPolicy().fitSearchBuildToHeap(154_528, 1L << 20, 0L)).isInstanceOf(VectorGraphBuildRefusedException.class);
+      assertThat(index.rebuildPolicy().fitSearchBuildToHeap(1_000, 1L << 40, 0L)).as("a build that fits ends the streak").isZero();
+      assertThatThrownBy(() -> index.rebuildPolicy().fitSearchBuildToHeap(154_528, 1L << 20, 0L)).isInstanceOf(VectorGraphBuildRefusedException.class);
       assertThat(log.levelsOf("searchRebuildsRefusedForMemory")).containsExactly(Level.WARNING, Level.FINE, Level.WARNING);
       assertThat(stat(index, "searchRebuildsRefusedForMemory")).isEqualTo(3L);
     }
