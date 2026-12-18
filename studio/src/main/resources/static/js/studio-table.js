@@ -23,6 +23,8 @@ function renderTable() {
 
   if (tableFitInPage == true) $("#result").css({ width: "100%", "min-width": "", "table-layout": "fixed", "white-space": "normal" });
   else $("#result").css({ width: "max-content", "min-width": "100%", "table-layout": "auto", "white-space": "nowrap" });
+  // A new render rebuilds the header, so the column widths the user dragged are gone
+  $("#result").removeClass("col-resized").toggleClass("truncate-cells", tableTruncateColumns == true);
 
   let tablePageLength = parseInt(globalStorageLoad("table.pageLength"));
   if (isNaN(tablePageLength)) tablePageLength = 20;
@@ -70,6 +72,10 @@ function renderTable() {
         tableColumns.push({
           title: escapeHtml(orderedColumns[i]),
           defaultContent: "",
+          // A long value is cut by the cell's width (CSS), so resizing the column shows more of it; the whole value is in the tooltip
+          createdCell: function (td, cellData) {
+            if (tableTruncateColumns && typeof cellData === "string" && cellData.length > 30) td.title = $("<div/>").html(cellData).text();
+          },
           // Use explicit text rendering to properly display special characters (#1602)
           render: function (data, type, full) {
             if (type === "display" || type === "filter") {
@@ -98,8 +104,6 @@ function renderTable() {
         } else if ((colName == "@in" || colName == "@out") && typeof value === "string" && value.charAt(0) === "#") {
           //RID reference (edges only; on vertices these are numeric counts)
           value = "<a class='link'" + studioAction("openRecordEditorFromTable", [value]) + ">" + escapeHtml(value) + "</a>";
-        } else if (value != null && (typeof value === "string" || value instanceof String) && value.toString().length > 30) {
-          if (tableTruncateColumns) value = value.toString().substr(0, 30) + "...";
         }
 
         if (value == null) value = "<null>";
