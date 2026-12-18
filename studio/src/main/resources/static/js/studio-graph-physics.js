@@ -38,13 +38,12 @@ var globalPhysicsLayoutTimer = null;
 
 /**
  * True while the viewport follows the graph as the simulation spreads it out. The layout fitted the graph to the
- * viewport BEFORE the simulation moved the nodes, so without this the settled graph runs off the screen. The user
- * taking the viewport (a pan, a zoom, a dragged node) ends it for that graph.
+ * viewport BEFORE the simulation moved the nodes, so without this the settled graph runs off the screen. It starts
+ * with every new graph and ends for that graph when the USER takes the viewport (a drag on the background, the
+ * wheel, a dragged node): the viewport events themselves are not used, because a relayout or the fullscreen
+ * button fit the graph too, and that is not the user.
  */
 var globalPhysicsFollow = false;
-
-/** True while physics itself moves the viewport, so its own pan/zoom events are not taken for the user's. */
-var globalPhysicsFitting = false;
 
 /** Simulation steps since the last time the viewport was fitted. */
 var globalPhysicsTicksSinceFit = 0;
@@ -124,12 +123,15 @@ function physicsForceParameters(settings) {
 }
 
 /**
- * The length of one link. The ideal edge length is measured between the surfaces of the two nodes' neighbourhood, so
- * it never drops below what the two circles and their padding need: a link shorter than that is a spring that
- * pulls two nodes into the collision force, which pushes them apart again, and the pair never settles.
+ * The length of one link, from the centre of one node to the centre of the other. The ideal edge length is the
+ * distance between the SURFACES of two default-size nodes, so a bigger node pushes its neighbour out by its extra
+ * radius: a link shorter than the two radii is a spring that pulls two nodes into the collision force, which pushes
+ * them apart again, and the pair never settles. The surface gap never drops below the collision padding, so the
+ * slider keeps its meaning all the way down.
  */
 function physicsLinkDistance(parameters, sourceRadius, targetRadius) {
-  return Math.max(parameters.linkDistance, sourceRadius + targetRadius + 2 * parameters.collidePadding + PHYSICS_LINK_GAP);
+  let gap = Math.max(parameters.linkDistance - 2 * PHYSICS_REFERENCE_RADIUS, 2 * parameters.collidePadding);
+  return sourceRadius + targetRadius + gap;
 }
 
 /**
@@ -236,10 +238,9 @@ function physicsStart() {
     .force("y", d3.forceY(cy))
     .alpha(0.3)
     .on("tick", physicsTick)
-    .on("end", physicsEnd);
+    .on("end", physicsFit);
 
   globalPhysics = { cy: globalCy, sim: sim, nodes: nodes, eles: eles, byId: byId };
-  globalPhysicsFollow = true;
   globalPhysicsTicksSinceFit = 0;
 
   // A NODE PINNED BEFORE THE SIMULATION RESTARTED STAYS WHERE IT WAS LEFT
@@ -316,21 +317,16 @@ function physicsTick() {
   if (++globalPhysicsTicksSinceFit >= PHYSICS_FIT_EVERY_TICKS) physicsFit();
 }
 
-/** Fits the viewport to the graph, if the user has not taken it over. */
+/** Fits the viewport to the graph, if the user has not taken it over. Also the 'end' of the simulation: the last fit. */
 function physicsFit() {
   if (!globalPhysicsFollow || globalCy == null || globalPhysics == null || globalCy.destroyed()) return;
-  globalPhysicsFitting = true;
-  try {
-    globalCy.fit(undefined, 30);
-  } finally {
-    globalPhysicsFitting = false;
-  }
+  globalCy.fit(undefined, PHYSICS_FIT_PADDING);
   globalPhysicsTicksSinceFit = 0;
 }
 
-/** The simulation has settled: one last fit, so the whole graph is on screen. */
-function physicsEnd() {
-  physicsFit();
+/** The user took the viewport: it stays where they put it. */
+function physicsReleaseViewport() {
+  globalPhysicsFollow = false;
 }
 
 /**
@@ -385,10 +381,18 @@ function physicsAttach() {
   if (globalCy == null) return;
 
   let cy = globalCy;
+  globalPhysicsFollow = true;
 
-  cy.on("pan zoom", function () {
-    if (cy === globalCy && !globalPhysicsFitting) globalPhysicsFollow = false;
+  // A DRAG ON THE BACKGROUND (A PAN) OR THE WHEEL (A ZOOM). THE SAME FUNCTION EVERY TIME, SO THE CONTAINER, WHICH THE
+  // NEXT GRAPH REUSES, NEVER ENDS UP WITH TWO LISTENERS
+  cy.on("tapstart", function (event) {
+    if (cy === globalCy && event.target === cy) physicsReleaseViewport();
   });
+  let container = cy.container();
+  if (container != null) {
+    container.removeEventListener("wheel", physicsReleaseViewport);
+    container.addEventListener("wheel", physicsReleaseViewport, { passive: true });
+  }
 
   cy.on("layoutstart", function (event) {
     if (cy !== globalCy) return;
@@ -424,7 +428,6 @@ function physicsAttach() {
   });
 
   cy.on("grab", "node", function (event) {
-    globalPhysicsFollow = false; // THE USER IS WORKING ON THE GRAPH: THE VIEWPORT STAYS WHERE IT IS
     if (globalPhysics == null || globalPhysics.cy !== globalCy) return;
     let node = globalPhysics.byId[event.target.id()];
     if (node == null) return;
@@ -439,6 +442,7 @@ function physicsAttach() {
   });
 
   cy.on("drag", "node", function (event) {
+    physicsReleaseViewport(); // THE NODE REALLY MOVED (A CLICK ONLY GRABS IT): THE USER IS WORKING ON THE GRAPH
     if (globalPhysics == null || globalPhysics.cy !== globalCy) return;
     let node = globalPhysics.byId[event.target.id()];
     if (node == null) return;

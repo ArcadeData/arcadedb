@@ -290,7 +290,6 @@ function bindGraphAppearanceEvents(type) {
 
   $("#geLabelColor").change(function () {
     getOrCreateStyleTypeAttrib(type, "labelColor", $(this).val());
-    getOrCreateStyleTypeAttrib(type, "labelColorChosen", true);
     renderGraph();
   });
 

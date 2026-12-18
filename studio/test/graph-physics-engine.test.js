@@ -106,7 +106,7 @@ function buildPage(elements, settings, stored) {
       " physicsScheduleSync, physicsAttach, physicsSetEnabled, physicsUpdateControls, physicsReheat," +
       " physicsSettings, physicsLoadSettings, physicsRepulsionSetting, physicsGravitySetting, togglePhysics," +
       " physicsEdgeLengthSetting, physicsPaddingSetting, physicsUnpinAll," +
-      " physicsLinks, physicsLinkDistance, physicsNodeCharge, physicsFit, physicsEnd, get globalPhysics() { return globalPhysics; } }; }"
+      " physicsLinks, physicsLinkDistance, physicsNodeCharge, physicsFit, physicsReleaseViewport, get globalPhysics() { return globalPhysics; } }; }"
   );
 
   const engine = factory(globals);
@@ -647,21 +647,30 @@ test("a big node repels harder than a small one, and none below the reference si
   assert.equal(sandbox.physicsNodeCharge(parameters, ref * 4), -800, "four times the radius repels twice as hard");
 });
 
-test("a link is never shorter than what its two circles need", () => {
-  const { sandbox } = buildPage([
-    { data: { id: "a", size: 240 } },
-    { data: { id: "b", size: 240 } },
-    { data: { id: "e", source: "a", target: "b" } },
-  ]);
+test("a link is as long as the two radii plus the gap between surfaces the slider asks for", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 240 } }]);
+  const parameters = sandbox.physicsForceParameters({ graphSpacing: 50 });
 
-  sandbox.physicsStart();
-  const link = sandbox.globalPhysics.sim.force("link").links()[0];
-  const distance = sandbox.globalPhysics.sim.force("link").distance()(link);
-
-  assert.ok(distance >= 240, "two circles of radius 120 need more than their touching distance, got " + distance);
+  // Radius 120 twice, and the 150 ideal edge length is the gap between two DEFAULT-size nodes: 150 - 2 * 12.5 of surface gap
+  assert.equal(sandbox.physicsLinkDistance(parameters, 120, 120), 240 + 125);
+  assert.equal(sandbox.physicsLinkDistance(parameters, 12.5, 12.5), 150, "two default-size nodes keep the documented length");
+  assert.equal(sandbox.physicsLinkDistance(parameters, 7.5, 7.5), 140, "smaller nodes keep the same gap between surfaces, so the centres come closer");
 });
 
-test("the viewport follows the settling graph until the user takes it", () => {
+test("every level of the edge length slider above the floor lengthens a link", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }]);
+  const lengths = [];
+  for (let level = 1; level <= constants.PHYSICS_MAX_LEVEL; level++) {
+    const parameters = sandbox.physicsForceParameters({ graphSpacing: 50, physicsEdgeLength: level });
+    lengths.push(sandbox.physicsLinkDistance(parameters, 20, 20));
+  }
+  for (let i = 1; i < lengths.length; i++) assert.ok(lengths[i] >= lengths[i - 1], "level " + (i + 1) + " is not shorter than " + i);
+  // The surface gap is floored at twice the padding (25 at spacing 50), which levels 1 to 3 share
+  for (let level = 4; level <= constants.PHYSICS_MAX_LEVEL; level++)
+    assert.ok(lengths[level - 1] > lengths[level - 2], "level " + level + " is longer than " + (level - 1));
+});
+
+test("the viewport follows the settling graph until the user takes it with a drag on the background", () => {
   const { sandbox } = buildPage([
     { data: { id: "a", size: 25 } },
     { data: { id: "b", size: 25 } },
@@ -675,22 +684,57 @@ test("the viewport follows the settling graph until the user takes it", () => {
   run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
   assert.equal(fits, 3, "the viewport was refitted every " + constants.PHYSICS_FIT_EVERY_TICKS + " steps");
 
-  sandbox.globalCy.emit("zoom");
+  sandbox.globalCy.emit("tapstart"); // a tap that starts on the background: a pan
   run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
-  sandbox.physicsEnd();
-  assert.equal(fits, 3, "a user's zoom ends the following, the final fit included");
+  sandbox.physicsFit();
+  assert.equal(fits, 3, "the pan ends the following, the final fit included");
 });
 
-test("physics' own fit is not taken for the user's", () => {
+test("a tap on a node, a plain click, or a fit by a layout or the fullscreen button is not the user taking the viewport", () => {
   const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
   let fits = 0;
   sandbox.globalCy.fit = () => {
     fits++;
-    sandbox.globalCy.emit("zoom"); // a real fit announces its zoom and pan
+    sandbox.globalCy.emit("zoom"); // a real fit announces its zoom and pan, whoever asks for it
+    sandbox.globalCy.emit("pan");
   };
   sandbox.physicsAttach();
   sandbox.physicsStart();
 
+  sandbox.globalCy.nodes()[0].emit("tapstart"); // a press on a node
+  sandbox.globalCy.nodes()[0].emit("grab"); // a click: grabbed and freed without moving
+  sandbox.globalCy.nodes()[0].emit("free");
   run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
-  assert.equal(fits, 3, "the fits it made did not stop the following");
+  assert.equal(fits, 3, "the following went on");
+});
+
+test("a node the user really drags ends the following", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => fits++;
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+
+  sandbox.globalCy.nodes()[0].emit("drag");
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 0);
+});
+
+test("the user's viewport survives the physics being switched off and on, and a new graph is followed again", () => {
+  const { sandbox } = buildPage([{ data: { id: "a", size: 25 } }, { data: { id: "b", size: 25 } }]);
+  let fits = 0;
+  sandbox.globalCy.fit = () => fits++;
+  sandbox.physicsAttach();
+  sandbox.physicsStart();
+  sandbox.physicsReleaseViewport();
+
+  sandbox.physicsSetEnabled(false);
+  sandbox.physicsSetEnabled(true);
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 0, "the switch did not take the viewport back");
+
+  sandbox.physicsAttach(); // what a new query does to the graph that is on screen
+  sandbox.physicsStart();
+  run(sandbox, constants.PHYSICS_FIT_EVERY_TICKS * 3);
+  assert.equal(fits, 3, "a new graph is followed");
 });
