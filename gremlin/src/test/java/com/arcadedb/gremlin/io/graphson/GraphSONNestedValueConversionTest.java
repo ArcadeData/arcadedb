@@ -21,6 +21,7 @@ package com.arcadedb.gremlin.io.graphson;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -135,6 +136,26 @@ class GraphSONNestedValueConversionTest {
     assertThat(ArcadeGraphSONValuesModule.storable(MonthDay.of(1, 2), "the text in the file")).isEqualTo("the text in the file");
     assertThat(ArcadeGraphSONValuesModule.storable(5, "the text in the file")).isEqualTo(5);
     assertThat(ArcadeGraphSONValuesModule.storable(null, "the text in the file")).isNull();
+  }
+
+  /** A DURATION is written from a java.time.Duration or a Period (issue #13935), so neither is turned into its text. */
+  @Test
+  void aDurationAndAPeriodAreImportedAsDurations() throws IOException {
+    final File file = new File("target/graphson-duration-value-conversion.graphson");
+    Files.writeString(file.toPath(), "{\"id\":\"a\",\"label\":\"P\",\"properties\":{"
+        + "\"d\":[{\"id\":\"1\",\"value\":{\"@type\":\"gx:Duration\",\"@value\":\"PT1H30M\"}}],"
+        + "\"p\":[{\"id\":\"2\",\"value\":{\"@type\":\"gx:Period\",\"@value\":\"P1Y2M3D\"}}]}}\n");
+
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      database.command("sql", "IMPORT DATABASE file://" + file.getAbsolutePath());
+      try (final ResultSet rs = database.query("sql", "SELECT FROM P")) {
+        final Document p = rs.next().getElement().orElseThrow();
+        assertThat((Object) p.get("d")).isEqualTo(new CypherDuration(0, 0, 5_400, 0));
+        assertThat((Object) p.get("p")).isEqualTo(new CypherDuration(14, 3, 0, 0));
+      }
+    } finally {
+      file.delete();
+    }
   }
 
   @Test

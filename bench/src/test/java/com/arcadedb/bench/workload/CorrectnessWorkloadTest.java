@@ -44,6 +44,14 @@ class CorrectnessWorkloadTest {
     assertThat(WorkloadRegistry.all()).extracting(Workload::name).contains("correctness");
   }
 
+  /** A check passes or fails: repeating it adds minutes per repetition and no information (the M nightly overran on it). */
+  @Test
+  void eachCheckRunsOnceWithoutWarmup() {
+    final CorrectnessWorkload workload = new CorrectnessWorkload();
+    assertThat(workload.reps()).hasValue(1);
+    assertThat(workload.warmup()).hasValue(0);
+  }
+
   @Test
   void equalCountsPass() {
     assertThatCode(() -> CorrectnessWorkload.checkCount("index", 10, 10)).doesNotThrowAnyException();
