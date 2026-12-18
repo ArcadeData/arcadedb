@@ -3348,6 +3348,8 @@ function executeCommandTable() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3385,7 +3387,7 @@ function executeCommandTable() {
       queryChartResultChanged();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -3404,6 +3406,8 @@ function executeCommandGraph() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3453,7 +3457,7 @@ function executeCommandGraph() {
       $("#inputGraphSearch").val("");
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
