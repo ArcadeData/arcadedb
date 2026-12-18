@@ -86,7 +86,7 @@ public abstract class AbstractApocDateFunction extends AbstractDateFunction {
   @Override
   protected long toMillis(final Object timestamp) {
     if (timestamp instanceof LocalDateTime localDateTime)
-      return localDateTime.toInstant(ZoneOffset.UTC).toEpochMilli();
+      return epochMillis(localDateTime.toInstant(ZoneOffset.UTC));
     return super.toMillis(timestamp);
   }
 

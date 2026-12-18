@@ -2914,4 +2914,124 @@ public class ConcurrentRecordWriteTest {
       }
     }
   }
+
+  /**
+   * Issue #14071: a transaction that gives a UNIQUE key to a new record after taking it off the record that held it, when a concurrent
+   * transaction did the same and committed first, claims a key that now belongs to the other transaction's record. The record it
+   * removed is gone (or changed) in the committed state, so this transaction's removal was based on a state that no longer exists:
+   * that is a conflict with the first commit, which {@link NeedRetryException} tells the caller to retry, and not a duplicated key.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class UniqueKeyReplacedByAConcurrentCommit extends TestHelper {
+    private RID original;
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createDocumentType("Replaced", 1).createProperty("id", Type.INTEGER);
+        database.getSchema().getType("Replaced").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+        original = database.newDocument("Replaced").set("id", 0).save().getIdentity();
+      });
+    }
+
+    // Regression: #14071
+    @Test
+    void aKeyTheConcurrentCommitMovedToANewRecordIsAConflict() throws Exception {
+      database.begin();
+      try {
+        replaceOriginal();
+        commitFromAnotherThread(this::replaceOriginal);
+
+        final Throwable thrown = catchThrowable(database::commit);
+
+        assertThat(thrown).isInstanceOf(ConcurrentModificationException.class);
+        assertThat(thrown).isInstanceOf(NeedRetryException.class);
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+      assertThat(countKey(0)).isEqualTo(1L);
+    }
+
+    // Regression: #14071
+    @Test
+    void aKeyTheConcurrentCommitChangedOnTheSameRecordIsAConflictToo() throws Exception {
+      database.begin();
+      try {
+        replaceOriginal();
+        // the other transaction moves the key to another record without deleting the original: it changes the original's key
+        commitFromAnotherThread(() -> {
+          database.lookupByRID(original, true).asDocument().modify().set("id", 5).save();
+          database.newDocument("Replaced").set("id", 0).save();
+        });
+
+        final Throwable thrown = catchThrowable(database::commit);
+
+        assertThat(thrown).isInstanceOf(NeedRetryException.class);
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+      assertThat(countKey(0)).isEqualTo(1L);
+    }
+
+    /** The transaction that removes a key and claims it again with nobody in between commits as it always did. */
+    // Regression: #14071
+    @Test
+    void replacingTheRecordOfAKeyWithoutAConcurrentCommitStillCommits() {
+      database.transaction(this::replaceOriginal);
+
+      assertThat(countKey(0)).isEqualTo(1L);
+      assertThat(database.countType("Replaced", false)).isEqualTo(1L);
+    }
+
+    /** A key a concurrent transaction took, with no removal of it by this one, is a duplicate as before. */
+    // Regression: #14071
+    @Test
+    void aKeyTheConcurrentCommitTookFreshIsStillADuplicate() throws Exception {
+      database.begin();
+      try {
+        // an unrelated removal: the key this transaction claims later is not one it removed
+        database.newDocument("Replaced").set("id", 1).save();
+        database.lookupByRID(original, true).asDocument().delete();
+        database.newDocument("Replaced").set("id", 2).save();
+        commitFromAnotherThread(() -> database.newDocument("Replaced").set("id", 2).save());
+
+        final Throwable thrown = catchThrowable(database::commit);
+
+        assertThat(thrown).isInstanceOf(DuplicatedKeyException.class);
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+      }
+      assertThat(countKey(2)).isEqualTo(1L);
+    }
+
+    private void replaceOriginal() {
+      database.lookupByRID(original, true).asDocument().delete();
+      database.newDocument("Replaced").set("id", 0).save();
+    }
+
+    private void commitFromAnotherThread(final Runnable work) throws InterruptedException {
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread other = new Thread(() -> {
+        try {
+          database.transaction(work::run);
+        } catch (final Throwable e) {
+          failure.set(e);
+        }
+      });
+      other.start();
+      other.join();
+      assertThat(failure.get()).isNull();
+    }
+
+    private long countKey(final int id) {
+      try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM Replaced WHERE id = " + id)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
 }

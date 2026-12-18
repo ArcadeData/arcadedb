@@ -1182,4 +1182,76 @@ class CypherPatternComprehensionTest {
       assertThat(names).containsExactlyInAnyOrder("Bob", "Dave");
     }
   }
+
+  // Regression: #5146
+  /**
+   * Regression tests for issue #5146: pattern comprehension with combined relationship inline
+   * property filter and target-node inline label/property filter must return the correct match.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class RelationshipAndNodeInlineFilters extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.command("opencypher",
+          """
+          CREATE
+            (src:Q {name: 'src'}),
+            (t2:A {name: 't2', v: 10}),
+            (t3:A:B {name: 't3', v: 20}),
+            (t4:B {name: 't4', v: 30}),
+            (src)-[:QE {w: 1}]->(t2),
+            (src)-[:QE {w: 2}]->(t3),
+            (src)-[:QE {w: 3}]->(t4)""");
+    }
+
+    @Test
+    void combinedRelAndNodeInlineFilters() {
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Q {name: 'src'})
+          RETURN [(a)-[:QE {w: 1}]->(b:A {v: 10}) | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).containsExactly("t2");
+    }
+
+    @Test
+    void relFilterAlone() {
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Q {name: 'src'})
+          RETURN [(a)-[:QE {w: 1}]->(b) | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).containsExactly("t2");
+    }
+
+    @Test
+    void nodeFilterAlone() {
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Q {name: 'src'})
+          RETURN [(a)-[:QE]->(b:A {v: 10}) | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).containsExactly("t2");
+    }
+
+    @Test
+    void explicitWhereForm() {
+      final ResultSet rs = database.query("opencypher",
+          """
+          MATCH (a:Q {name: 'src'})
+          RETURN [(a)-[r:QE]->(b:A) WHERE r.w = 1 AND b.v = 10 | b.name] AS names""");
+
+      assertThat(rs.hasNext()).isTrue();
+      final List<Object> names = rs.next().getProperty("names");
+      assertThat(names).containsExactly("t2");
+    }
+  }
 }

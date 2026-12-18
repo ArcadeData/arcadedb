@@ -36,8 +36,6 @@ import com.arcadedb.graph.RelationshipPattern;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.FileUtils;
 
@@ -118,51 +116,8 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
 
     final Document record = currentRecord != null ? (Document) currentRecord.getRecord() : null;
 
-    Object source = params[0];
-    if (MultiValue.isMultiValue(source)) {
-      if (MultiValue.getSize(source) > 1)
-        throw new IllegalArgumentException("Only one sourceVertex is allowed");
-      source = MultiValue.getFirstValue(source);
-      if (source instanceof Result && ((Result) source).isElement()) {
-        source = ((Result) source).getElement().get();
-      }
-    }
-
-    if (record != null && source instanceof String)
-      source = record.get((String) source);
-
-    if (source instanceof Identifiable) {
-      final Document elem = (Document) ((Identifiable) source).getRecord();
-      if (!(elem instanceof Vertex))
-        throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-
-      paramSourceVertex = (Vertex) elem;
-    } else {
-      throw new IllegalArgumentException("The sourceVertex must be a vertex record");
-    }
-
-    Object dest = params[1];
-    if (MultiValue.isMultiValue(dest)) {
-      if (MultiValue.getSize(dest) > 1)
-        throw new IllegalArgumentException("Only one destinationVertex is allowed");
-      dest = MultiValue.getFirstValue(dest);
-      if (dest instanceof Result result && result.isElement()) {
-        dest = result.getElement().get();
-      }
-    }
-
-    if (record != null && dest instanceof String)
-      dest = record.get((String) dest);
-
-    if (dest instanceof Identifiable identifiable) {
-      final Document elem = (Document) identifiable.getRecord();
-      if (!(elem instanceof Vertex vertex)) {
-        throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-      }
-      paramDestinationVertex = vertex;
-    } else {
-      throw new IllegalArgumentException("The destinationVertex must be a vertex record");
-    }
+    paramSourceVertex = SQLFunctionPathFinder.toVertex(params[0], record, "sourceVertex");
+    paramDestinationVertex = SQLFunctionPathFinder.toVertex(params[1], record, "destinationVertex");
 
     paramWeightFieldName = FileUtils.getStringContent(params[2]);
 

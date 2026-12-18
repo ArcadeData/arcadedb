@@ -24,7 +24,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,9 +86,8 @@ class RIDParseTest {
   }
 
   @Test
-  void notARidIsRefusedByIsAndFailsInTheConstructorInTheWayItAlwaysDid() {
+  void notARidIsRefusedByIsAndFailsInTheConstructor() {
     assertNotParsed("#1::2", NumberFormatException.class);
-    assertNotParsed("#:", NumberFormatException.class);
     assertNotParsed("#:1:2", NumberFormatException.class);
     assertNotParsed("#a:b", NumberFormatException.class);
     assertNotParsed("#1:b", NumberFormatException.class);
@@ -97,13 +95,31 @@ class RIDParseTest {
     assertNotParsed("#1:2 ", NumberFormatException.class);
     assertNotParsed("#1:2\n", NumberFormatException.class);
     assertNotParsed("##1:2", NumberFormatException.class);
-    assertNotParsed("#1;2", NumberFormatException.class);
-    assertNotParsed("#1:", IndexOutOfBoundsException.class);
-    assertNotParsed("#1", IndexOutOfBoundsException.class);
-    assertNotParsed("#", NoSuchElementException.class);
+    assertNotParsed("#1;2", IllegalArgumentException.class);
     assertNotParsed("", IllegalArgumentException.class);
     assertNotParsed(" #1:2", IllegalArgumentException.class);
     assertNotParsed("1:2", IllegalArgumentException.class);
+  }
+
+  /**
+   * Issue #14048: a text with no separator, or with nothing after it, escaped the constructor as the split list's own
+   * {@code IndexOutOfBoundsException} or {@code NoSuchElementException}. A caller that maps exceptions to an error class (the
+   * gRPC error mapper) read those as a server fault. Every malformed text is an {@link IllegalArgumentException} with the
+   * message that names it.
+   */
+  @Test
+  void aTextWithoutBothPartsIsRefusedAsAnIllegalArgument() {
+    for (final String token : new String[] { "#", "#:", "#1", "#1:", "#12:", "#-1", "#abc" }) {
+      assertThat(RID.is(token)).as("is(" + token + ")").isFalse();
+      assertThatThrownBy(() -> new RID(token)).as("new RID(" + token + ")").isExactlyInstanceOf(IllegalArgumentException.class)
+          .hasMessage("The RID '" + token + "' is not valid");
+    }
+  }
+
+  @Test
+  void everyMalformedTextIsAnIllegalArgument() {
+    for (final String token : new String[] { "", " ", "#", "#1", "#1:", "#:", "#:1", "#a:b", "#1::2", "1:2", "notarid", "#1;2" })
+      assertThatThrownBy(() -> new RID(token)).as("new RID(" + token + ")").isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
@@ -152,7 +168,8 @@ class RIDParseTest {
   }
 
   /**
-   * The general path as it was before the canonical form was read in place, kept here as the model: random strings over the
+   * The general path as it was before the canonical form was read in place (plus the refusal of a text that has not both
+   * parts, issue #14048), kept here as the model: random strings over the
    * alphabet that matters (the sigil, the separator, signs, ASCII and non-ASCII digits, a letter, a blank) must give the
    * same {@code is} verdict and the same RID, or the same exception class, as the model.
    */
@@ -201,6 +218,8 @@ class RIDParseTest {
     if (!value.startsWith("#"))
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     final List<String> parts = CodeUtils.split(value.substring(1), ':', 2);
+    if (parts.size() != 2)
+      throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     return new long[] { Integer.parseInt(parts.getFirst()), Long.parseLong(parts.get(1)) };
   }
 }

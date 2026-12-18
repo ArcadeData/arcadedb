@@ -30,6 +30,10 @@
   --text-lightest: #999;
   --text-placeholder: #bbb;
   --text-code: #e2e8f0;
+  --text-danger: #b91c1c;
+  --text-warning: #b45309;
+  --text-info: #0b5ed7;
+  --text-success: #166534;
 
   --border-main: #e0e0e0;
   --border-light: #eee;
@@ -79,6 +83,10 @@
   --text-lightest: #8494a7;
   --text-placeholder: #475569;
   --text-code: #e2e8f0;
+  --text-danger: #f87171;
+  --text-warning: #fbbf24;
+  --text-info: #60a5fa;
+  --text-success: #4ade80;
 
   --border-main: #2d3748;
   --border-light: #374151;
@@ -113,6 +121,26 @@ body {
   font-size: 0.9rem;
   color: var(--text-primary);
   font-weight: 400;
+}
+
+/* Status text that keeps 4.5:1 on the page, card, sidebar and hover backgrounds in both themes (issue #15369). The
+   anchor selectors outrank the generic "a, a:visited" link color further down. */
+.studio-text-danger {
+  color: var(--text-danger);
+}
+
+.studio-text-warning {
+  color: var(--text-warning);
+}
+
+.studio-text-info {
+  color: var(--text-info);
+}
+
+.studio-text-success,
+a.studio-text-success,
+a.studio-text-success:visited {
+  color: var(--text-success);
 }
 
 /* Global font overrides to ensure Poppins everywhere */
@@ -690,12 +718,15 @@ div.dt-search {
   color: #fff !important;
   text-decoration: none;
   max-width: 100%;
-  transition: opacity 0.15s, transform 0.15s;
+  transition: box-shadow 0.15s, transform 0.15s;
   line-height: 1.3;
 }
 
+/* Lift and shadow on hover, never change the colors: an opacity below 1 lets the page show through and lifts the badge
+   toward white, and a brightness filter dims the white text along with the background. Either one drops the text
+   under 4.5:1 on some palette entries (issue #15369). */
 .sidebar-badge:hover {
-  opacity: 0.85;
+  box-shadow: 0 2px 4px var(--shadow-dropdown);
   transform: translateY(-1px);
   text-decoration: none;
   color: #fff !important;
@@ -710,7 +741,6 @@ div.dt-search {
 
 .sidebar-badge-count {
   font-size: 0.62rem;
-  opacity: 0.8;
   white-space: nowrap;
 }
 
@@ -1985,20 +2015,21 @@ body.col-resizing * {
   min-width: 38px;
 }
 
+/* White text on every method pill: each background keeps at least 4.5:1 against #fff (issue #15369) */
 .api-method-get {
-  background-color: #28a745;
+  background-color: #157347;
 }
 
 .api-method-post {
-  background-color: #007bff;
+  background-color: #0b5ed7;
 }
 
 .api-method-put {
-  background-color: #fd7e14;
+  background-color: #c2410c;
 }
 
 .api-method-delete {
-  background-color: #dc3545;
+  background-color: #b02a37;
 }
 
 .api-path {
@@ -4269,6 +4300,33 @@ body.col-resizing * {
 /* A little air on the right of the Support page: the content column now reaches the window edge */
 #tab-support {
   padding-right: 14px;
+}
+
+/* Issue #15370: the prose of the Support page (the status card, the Issues view and their popups) keeps a readable line
+   length on a wide window. 70ch of the "0" glyph lands at about 75-80 characters of running text. Only the text blocks
+   are capped: the cards, tables, forms and the AI Assistant chat keep the full width. The popups are moved to the body
+   when first shown, so they are matched by their own class rather than as descendants of the tab. */
+#supportSection p,
+#supportSection div.support-hint,
+#supportViewIssues p,
+#supportViewIssues div.support-hint,
+.support-modal p,
+.support-modal div.support-hint {
+  max-width: 70ch;
+}
+
+/* A capped block that is centered (the empty states, the loading lines) stays centered */
+#supportSection .text-center p,
+#supportSection .support-empty div.support-hint,
+#supportSection div.support-hint.text-center,
+#supportViewIssues .text-center p,
+#supportViewIssues .support-empty div.support-hint,
+#supportViewIssues div.support-hint.text-center,
+.support-modal .text-center p,
+.support-modal .support-empty div.support-hint,
+.support-modal div.support-hint.text-center {
+  margin-left: auto;
+  margin-right: auto;
 }
 
 /* The two tabs under the status card of the Support page: the AI Assistant and the Issues */

@@ -294,6 +294,12 @@ public final class InPlaceIndexRebuild {
     // other bucket indexes, without the database write lock. Until then each one is AWAITING FILL, flagged in memory and in the
     // schema entry written by this very schema change: the type index does not count it (it stays reported as not valid, so no
     // planner uses it), and a stop before the fill reopens without it, in the incomplete state the rebuild started from
+    // Under construction for the whole frame: createBucketIndex attaches the empty bucket index before it is flagged awaiting fill,
+    // and when it is the last bucket missing, the type index reads as complete in between and a query would read it, the empty
+    // bucket index included, and answer short with no error (issue #14062)
+    final List<String> propertyNames = typeIndex.getPropertyNames();
+    final Schema.INDEX_TYPE family = typeIndex.getType();
+    type.beginIndexConstruction(propertyNames, family);
     try (final AsyncQuiesce asyncPaused = database.quiesceAsync()) {
       schema.recordFileChanges(() -> {
         for (final Bucket bucket : missing) {
@@ -319,6 +325,8 @@ public final class InPlaceIndexRebuild {
         }
         return null;
       });
+    } finally {
+      type.endIndexConstruction(propertyNames, family);
     }
   }
 

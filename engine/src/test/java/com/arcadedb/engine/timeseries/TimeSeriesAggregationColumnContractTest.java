@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.ColumnDefinition.ColumnRole;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -317,7 +318,7 @@ class TimeSeriesAggregationColumnContractTest extends TestHelper {
     // push-down declined: before this change the push-down took the query and reported a total of 0.0.
     assertThatThrownBy(
         () -> planOf("SELECT ts.timeBucket('1h', ts) AS b, sum(note) AS s FROM Labelled GROUP BY b"))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum() requires numeric input");
 
     assertThat(planOf("SELECT ts.timeBucket('1h', ts) AS b, max(host) AS s FROM Labelled GROUP BY b"))
