@@ -136,9 +136,16 @@ class Issue15630PeerUrlDatabaseNameIT extends BaseRaftHATest {
       final RaftHAServer leaderRaft = getRaftPlugin(leader).getRaftHAServer();
       final String followerHttpAddr = leaderRaft.getPeerHttpAddress(RaftPeerId.valueOf(peerIdForIndex(follower)));
       assertThat(followerHttpAddr).as("the leader must resolve the follower's HTTP address").isNotNull();
-      for (final String name : new String[] { " a", "a ", "a b" })
+      assertThatThrownBy(() -> leaderRaft.requestRemoteResync(followerHttpAddr, "a b", leaderRaft.getClusterToken(), false))
+          .isInstanceOf(IOException.class).hasMessageContaining("400");
+      for (final String name : new String[] { " a", "a " }) {
+        // The follower refuses it, whoever sends it
+        final Answer refused = post(follower, "/api/v1/cluster/resync/" + PeerRequest.pathSegment(name), "application/json", "{}");
+        assertThat(refused.status()).as("resync of '%s' on the follower: %s", name, refused.body()).isEqualTo(400);
+        // And the leader does not send it: a follower of a release that trims the name would resync the decoy
         assertThatThrownBy(() -> leaderRaft.requestRemoteResync(followerHttpAddr, name, leaderRaft.getClusterToken(), false))
-            .as("resync order for '%s'", name).isInstanceOf(IOException.class).hasMessageContaining("400");
+            .as("resync order for '%s'", name).isInstanceOf(IOException.class).hasMessageContaining("not sent");
+      }
 
       // The copies installed keep replicating: a write on the leader reaches them
       for (final String name : NAMES) {
