@@ -18,9 +18,11 @@
  */
 package com.arcadedb.server.monitor;
 
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Removes the meters that carry the name of a database as their {@code db} tag once that database is dropped (issue #15083).
@@ -33,6 +35,8 @@ import java.util.Set;
  * Called for a database that is GONE, never for one that merely left the registry: a {@code close database}, an idle close and a
  * snapshot install deregister a database that is still there, or is reopened under the same name a moment later, and removing its
  * series would reset the histograms of a live database. So the callers are the drops, not {@code ArcadeDBServer.removeDatabase}.
+ * <p>
+ * Also remembers the dropped names, for the sample that arrives late: see {@link #isDropped(String, ArcadeDBServer)}.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -42,6 +46,17 @@ public final class DroppedDatabaseMetrics {
   // - and a database that really has one of these names keeps its series too, which is the safe side of a name the tag cannot tell
   // from the constant. One rule for the three caches: a cache with its own would skip a name the others remove.
   private static final Set<String> RESERVED_DB_TAGS = Set.of("other", "unknown", "none");
+  // Ceiling on the dropped names remembered below: the budget of the db tag, far above the drops a request can be in flight
+  // through.
+  static final         int         MAX_DROPPED_NAMES = MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES;
+  // The names of the databases dropped since their meters were removed. A query, like a TimeSeries read, publishes in a finally,
+  // by the name of its database, so one in flight while the database is dropped publishes AFTER the removal: without this it
+  // registered the series again, and nothing removed them a second time. One set for the caches that publish by name, so a late
+  // sample is refused by all of them or by none. Read on a cache miss only. A name leaves when a database is available under it
+  // again. Memory: at most MAX_DROPPED_NAMES names (a database name is a directory name, 255 characters at most), because the
+  // set starts over at the ceiling. Starting over forgets the names it held, which costs one late series for a request that
+  // stayed in flight through a thousand drops; evicting the oldest instead would need an order this set has no other use for.
+  private static final Set<String> DROPPED           = ConcurrentHashMap.newKeySet();
 
   private DroppedDatabaseMetrics() {
   }
@@ -58,8 +73,43 @@ public final class DroppedDatabaseMetrics {
   public static void remove(final String database) {
     if (isReservedDbTag(database))
       return;
+    // Before the meters go, so a sample that arrives once they are gone finds the name here. What is left is the sample that
+    // missed its cache and passed isDropped before this line, and registers after the removal below: one series, which the next
+    // drop of the name removes. Closing that too takes a lock shared with every miss of the three caches.
+    if (DROPPED.size() >= MAX_DROPPED_NAMES)
+      DROPPED.clear();
+    DROPPED.add(database);
     MicrometerQueryMetricsRecorder.removeDatabase(database);
     AbstractServerHttpHandler.removeDatabaseTimers(database);
     TimeSeriesReadMetrics.removeDatabase(database);
+  }
+
+  /**
+   * Whether {@code database} was dropped and is not a database again: its late samples are counted under the overflow value of
+   * the cache that asks, instead of registering the series the drop removed. Asked on a cache miss only, and it costs one read of
+   * an empty set on a server that dropped nothing. A name that is available again is forgotten here, so {@code server} is asked
+   * once per re-created database and not once per sample.
+   *
+   * @param server the server asked whether the name is a database again; with {@code null} (a cache that belongs to no server, as
+   *               in a direct test) a dropped name stays dropped
+   */
+  static boolean isDropped(final String database, final ArcadeDBServer server) {
+    if (DROPPED.isEmpty() || database == null || !DROPPED.contains(database))
+      return false;
+    if (server != null && server.isDatabaseAvailable(database)) {
+      DROPPED.remove(database);
+      return false;
+    }
+    return true;
+  }
+
+  /** Forgets every dropped name: the server dismantles its metrics, and the next generation starts with no meter at all. */
+  static void forgetDroppedNames() {
+    DROPPED.clear();
+  }
+
+  /** Number of dropped names remembered. Package-private for direct unit testing of the ceiling. */
+  static int droppedNameCount() {
+    return DROPPED.size();
   }
 }

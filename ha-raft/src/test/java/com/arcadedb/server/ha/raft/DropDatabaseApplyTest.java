@@ -433,7 +433,6 @@ class DropDatabaseApplyTest {
      * had in each scrape. The apply of a replicated drop removes them, on every node. A deregistration alone does not: the
      * snapshot installer deregisters a database it opens again under the same name, and its histograms must not be reset.
      */
-    // Regression for #15083: DropAppliesToClosedDatabase
     @Test
     void aDropTakesTheMetricSeriesOfTheDatabaseWithItAndADeregistrationDoesNot() {
       final ArcadeStateMachine sm = start();

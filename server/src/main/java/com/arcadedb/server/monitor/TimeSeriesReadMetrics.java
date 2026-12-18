@@ -19,6 +19,7 @@
 package com.arcadedb.server.monitor;
 
 import com.arcadedb.engine.timeseries.AggregationMetrics;
+import com.arcadedb.server.ArcadeDBServer;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
@@ -116,6 +117,9 @@ public final class TimeSeriesReadMetrics {
   // Read on every TimeSeries request, written twice in the life of a server. Volatile rather than synchronized
   // for exactly that ratio.
   private static volatile boolean enabled;
+  // Asked, on a cache miss and only for a name a drop left behind, whether that name is a database again (issue #15083). Null
+  // until a server installs its metrics and for a direct test: a dropped name then stays dropped.
+  private static volatile ArcadeDBServer server;
 
   private TimeSeriesReadMetrics() {
   }
@@ -182,8 +186,20 @@ public final class TimeSeriesReadMetrics {
    */
   public static void setEnabled(final boolean value) {
     enabled = value;
-    if (!value)
+    if (!value) {
       METER_SETS.clear();
+      server = null;
+    }
+  }
+
+  /**
+   * The server whose databases the reads run against. A read in flight while its database is dropped publishes after the drop
+   * removed the meters of the database, and this is who says whether the name it publishes under is a database again or the
+   * one that was dropped (issue #15083). Called by {@code ArcadeDBServer} next to {@link #setEnabled(boolean)}, which forgets it
+   * again when it turns publishing off.
+   */
+  public static void setServer(final ArcadeDBServer value) {
+    server = value;
   }
 
   /**
@@ -225,6 +241,9 @@ public final class TimeSeriesReadMetrics {
    * Resolves (and caches) the meters for one {@code db|type|surface} tuple. An already-seen tuple costs one
    * concatenation and one hash lookup; only a miss pays for the bound, and it pays before anything is retained.
    * <p>
+   * A read that was in flight when its database was dropped publishes after the drop removed the meters of the database: it is
+   * counted under the overflow tuple too, or it would register twelve meters that nothing removes a second time (issue #15083).
+   * <p>
    * Recurses at most once, because the collapsed tuple is itself cacheable. Note the collapse keeps the
    * SURFACE, so the cache settles at {@link #MAX_METER_SETS} plus {@link #RESERVED_OVERFLOW_METER_SETS} rather
    * than plus one: bounded either way, and the extra entries are worth their cost because "which endpoint" is
@@ -247,6 +266,10 @@ public final class TimeSeriesReadMetrics {
     // fooled that way: a database named "other" holding a type named anything else still collapses, and the one
     // tuple that reads as already-collapsed is the one that genuinely is.
     if (METER_SETS.size() >= MAX_METER_SETS && !(OVERFLOW_TAG.equals(database) && OVERFLOW_TAG.equals(type)))
+      return meterSet(OVERFLOW_TAG, OVERFLOW_TAG, surface);
+
+    // The overflow value is never a dropped name (it is reserved), so this recurses once
+    if (DroppedDatabaseMetrics.isDropped(database, server))
       return meterSet(OVERFLOW_TAG, OVERFLOW_TAG, surface);
 
     return METER_SETS.computeIfAbsent(key, k -> new MeterSet(database, type, surface));

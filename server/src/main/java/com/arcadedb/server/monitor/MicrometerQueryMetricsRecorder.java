@@ -25,7 +25,6 @@ import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
 
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -76,12 +75,6 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   // language is validated against the registered engines below, and db is a database name - backed by the
   // MAX_QUERY_TIMERS ceiling for the churn case.
   private static final ConcurrentHashMap<String, Timer> QUERY_TIMERS = new ConcurrentHashMap<>();
-  // The names of the databases dropped since their timers were removed. The engine records a query in a finally, by the name of
-  // the database, so a query in flight while its database is dropped records AFTER the removal: without this it registered the
-  // series again, and nothing removed it a second time. Read on a cache miss only, and only while it holds something. A name
-  // leaves when a database is available under it again; bounded by MAX_DB_TAG_VALUES, past which it starts over (a query does
-  // not stay in flight through a thousand drops).
-  private static final Set<String>                      DROPPED_DATABASES = ConcurrentHashMap.newKeySet();
 
   // Asked whether a dropped name is a database again. Null for a recorder that belongs to no server (a direct test): a dropped
   // name then stays dropped.
@@ -109,7 +102,7 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
    */
   public static void invalidateTimerCache() {
     QUERY_TIMERS.clear();
-    DROPPED_DATABASES.clear();
+    DroppedDatabaseMetrics.forgetDroppedNames();
   }
 
   /**
@@ -119,36 +112,18 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
    * name keeps its place in the {@code db} tag budget, which the registry filter does not give back either; a database created
    * again under the name registers its timers again.
    * <p>
-   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when: a drop, never a deregistration.
+   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and
+   * remembers the name first, for the sample that arrives late.
    */
   static void removeDatabase(final String database) {
     if (DroppedDatabaseMetrics.isReservedDbTag(database))
       return;
-    // Before the timers go, so a sample that arrives once they are gone finds the name here
-    if (DROPPED_DATABASES.size() >= MAX_DB_TAG_VALUES)
-      DROPPED_DATABASES.clear();
-    DROPPED_DATABASES.add(database);
     QUERY_TIMERS.values().removeIf(timer -> {
       if (!database.equals(timer.getId().getTag("db")))
         return false;
       Metrics.globalRegistry.remove(timer);
       return true;
     });
-  }
-
-  /**
-   * Whether {@code database} was dropped and is not a database again: its late samples are counted under
-   * {@link #OVERFLOW_DB_TAG} instead of registering the series the drop removed. A name that is available again is forgotten
-   * here, so this asks the server once per re-created database and not once per query.
-   */
-  private static boolean isDropped(final String database, final ArcadeDBServer server) {
-    if (database == null || !DROPPED_DATABASES.contains(database))
-      return false;
-    if (server != null && server.isDatabaseAvailable(database)) {
-      DROPPED_DATABASES.remove(database);
-      return false;
-    }
-    return true;
   }
 
   /** Number of tuples currently cached. Package-private for direct unit testing of the ceiling. */
@@ -175,7 +150,7 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
 
   /**
    * {@link #queryTimer(String, String, String, String)} for a recorder that belongs to {@code server}, which is asked, on a miss
-   * and only for a name a drop left in {@link #DROPPED_DATABASES}, whether that name is a database again.
+   * and only for a name a drop left behind ({@link DroppedDatabaseMetrics#isDropped}), whether that name is a database again.
    */
   static Timer queryTimer(final String protocol, final String database, final String language, final String type,
       final ArcadeDBServer server) {
@@ -190,7 +165,7 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
 
     // The late sample of a query that was in flight when its database was dropped (issue #15083). The reserved values are never
     // in the set, so this recurses once
-    if (!DROPPED_DATABASES.isEmpty() && isDropped(database, server))
+    if (DroppedDatabaseMetrics.isDropped(database, server))
       return queryTimer(protocol, OVERFLOW_DB_TAG, language, type, server);
 
     if (QUERY_TIMERS.size() >= MAX_QUERY_TIMERS && !OVERFLOW_DB_TAG.equals(database))

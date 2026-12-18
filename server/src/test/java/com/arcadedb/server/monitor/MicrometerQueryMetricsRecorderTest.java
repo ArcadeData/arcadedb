@@ -243,6 +243,22 @@ class MicrometerQueryMetricsRecorderTest {
     }
   }
 
+  /**
+   * The dropped names are remembered up to a ceiling and start over there: a server that drops databases for the life of its
+   * JVM keeps a bounded set, not every name it ever dropped.
+   */
+  @Test
+  void theDroppedNamesRememberedAreBounded() {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+    for (int i = 0; i < DroppedDatabaseMetrics.MAX_DROPPED_NAMES + 10; i++)
+      DroppedDatabaseMetrics.remove("bounded15083-" + i);
+
+    assertThat(DroppedDatabaseMetrics.droppedNameCount()).isEqualTo(10);
+    assertThat(DroppedDatabaseMetrics.isDropped("bounded15083-" + (DroppedDatabaseMetrics.MAX_DROPPED_NAMES + 9), null)).isTrue();
+    assertThat(DroppedDatabaseMetrics.isDropped("never-dropped15083", null)).isFalse();
+    assertThat(DroppedDatabaseMetrics.isDropped(null, null)).isFalse();
+  }
+
   private static Collection<Timer> queryTimersOf(final String database) {
     return Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", OVERFLOW_PROTOCOL).tag("db", database).timers();
   }

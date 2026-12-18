@@ -56,8 +56,8 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.QueryTracer;
-import com.arcadedb.server.monitor.EngineMetricsBinder;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
+import com.arcadedb.server.monitor.EngineMetricsBinder;
 import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
 import com.arcadedb.server.monitor.MicrometerQueryTracer;
@@ -1317,6 +1317,8 @@ public class ArcadeDBServer {
     // From here the TimeSeries read handlers hand the engine an AggregationMetrics and publish what it counted
     // (issue #7717). Off, it answers null and the reads take the allocation-free path they always did.
     TimeSeriesReadMetrics.setEnabled(true);
+    // Who says whether the name a late read publishes under is a database again or the one that was dropped (issue #15083)
+    TimeSeriesReadMetrics.setServer(this);
 
     if (configuration.getValueAsBoolean(GlobalConfiguration.SERVER_METRICS_LOGGING)) {
       LogManager.instance().log(this, Level.INFO, "- Logging metrics enabled...");
@@ -2293,8 +2295,7 @@ public class ArcadeDBServer {
    * each scrape. Not part of {@link #removeDatabase(String)}, which also deregisters a database that is still there: one the
    * snapshot installer reopens under the same name a moment later, one a test or an operator takes out of the registry. Removing
    * the series there would reset the histograms of a live database. The callers are the drops: {@link #dropLocalDatabase},
-   * {@link #dropUnreadableDatabase}, and
-   * the apply of a replicated drop.
+   * {@link #dropUnreadableDatabase}, and the apply of a replicated drop.
    */
   public void removeDroppedDatabase(final String databaseName) {
     removeDatabase(databaseName);

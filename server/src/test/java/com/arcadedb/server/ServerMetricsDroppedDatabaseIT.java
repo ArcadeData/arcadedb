@@ -134,6 +134,20 @@ class ServerMetricsDroppedDatabaseIT extends BaseGraphServerTest {
     // the sample of the query that was in flight
     QueryMetricsRecorder.Holder.get().record("internal", name, "sql", "query", 1_000L);
     assertThat(seriesOfTheTestDatabases()).as("a sample that arrives after the drop registers nothing").isZero();
+
+    // and the read that was in flight: it publishes in a finally too
+    TimeSeriesReadMetrics.publish(read, name, "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    assertThat(seriesOfTheTestDatabases()).as("a read published after the drop registers nothing").isZero();
+
+    // The name is a database again: its samples are its own again, and go with it once more
+    getServer(0).createDatabase(name, ComponentFile.MODE.READ_WRITE).query("sql", "select 1 as x").close();
+    try {
+      TimeSeriesReadMetrics.publish(read, name, "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+      assertThat(seriesOfTheTestDatabases()).isGreaterThanOrEqualTo(1 + 12);
+    } finally {
+      drop(name);
+    }
+    assertThat(seriesOfTheTestDatabases()).isZero();
   }
 
   private void drop(final String name) {
