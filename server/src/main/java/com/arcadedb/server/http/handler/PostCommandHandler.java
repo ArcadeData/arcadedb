@@ -313,6 +313,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
     if (language == null || language.isEmpty())
       return new ExecutionResponse(400, "{ \"error\" : \"Language is null\"}");
 
+    // As the caller sent it: the position of a syntax error is rebased onto this text (issue #15691)
+    exchange.putAttachment(COMMAND_TEXT, command);
     command = command.trim();
 
     if (streaming)

@@ -149,6 +149,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // Raw request body, kept on the exchange for the handlers that need the text rather than the JSONObject
   // parsed from it: the request body is consumed once and cannot be read again from the exchange.
   public static final AttachmentKey<String> RAW_PAYLOAD = AttachmentKey.create(String.class);
+
+  /**
+   * The command text of the request exactly as the caller sent it, put by the handlers that run a command. The position of a
+   * syntax error is where the parser saw it, in a text the server has trimmed and the engine may have stripped further, and
+   * the client wants it in the text it typed: it is rebased onto this one before it is sent (issue #15691).
+   */
+  public static final AttachmentKey<String> COMMAND_TEXT = AttachmentKey.create(String.class);
   /**
    * The id the statement of this request has on the cluster peer that forwarded it here, from
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
@@ -1892,6 +1899,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private void sendMappedErrorResponse(final HttpServerExchange exchange, final Throwable e) {
     final ErrorClassification classification = classifyError(e);
+    rebaseSyntaxErrorPosition(exchange, classification.reported());
     logClassifiedError(classification);
     if (classification.retryAfter() != null && !exchange.isResponseStarted())
       exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, classification.retryAfter());
@@ -3304,6 +3312,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Moves the position of a syntax error from the text the parser saw onto the command text the caller sent, or drops it when it
+   * names no place in that text (a statement a procedure runs from a string): see {@link CommandParsingException#rebaseTo}. A
+   * request that put no command text (an endpoint that runs none) cannot say, so the position is dropped there too.
+   */
+  private static void rebaseSyntaxErrorPosition(final HttpServerExchange exchange, final Throwable reported) {
+    final CommandParsingException syntaxError = reported != null ? CauseChain.find(reported, CommandParsingException.class) : null;
+    if (syntaxError != null && syntaxError.hasPosition())
+      syntaxError.rebaseTo(exchange.getAttachment(COMMAND_TEXT));
+  }
+
+  /**
    * Builds the JSON error body sent to the client. The exception class name ({@code exception}) and the structured
    * {@code exceptionArgs} are a wire contract consumed by the remote Java driver
    * ({@code RemoteHttpComponent.manageException}) and by HA leader-exception reconstruction
@@ -3311,8 +3330,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * duplicate-key details; they are bounded, non-sensitive values and are therefore emitted in every mode. The one
    * exception is the duplicated-key VALUES, which {@code classifyError} replaces in production (issue #7760). Only the
    * free-form cause chain ({@code detail}), which can carry file paths and engine internals, is concealed in
-   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. Package-private for
-   * direct unit testing.
+   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. A syntax error also
+   * carries its {@code position} ({@code line}, {@code column}, {@code length}, see {@link CommandParsingException}) in
+   * every mode: it is bounded, names nothing but a place in the caller's own text, and is what lets a client mark the
+   * failing token where the message is concealed. A parsing failure that has no position (it was refused after the grammar
+   * accepted it, or the position names no place in the caller's text) sends {@code "position": null}, so a client can tell it
+   * from a server that predates the member. Package-private for direct unit testing.
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
                         final String correlationId) {
@@ -3325,6 +3348,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       json.put("exception", e.getClass().getName());
     if (exceptionArgs != null)
       json.put("exceptionArgs", exceptionArgs);
+
+    // Where the grammar failed (issue #15691): three bounded numbers about the caller's own text, so they are sent in
+    // every mode, unlike the message that carries them in 'detail'. A client marks the failing token from them.
+    // A parsing failure that has none says so with a null: a server that predates the member sends nothing, which a client
+    // may still read from the message, while this one has dropped it on purpose (a statement a procedure runs from a string)
+    final CommandParsingException syntaxError = e != null ? CauseChain.find(e, CommandParsingException.class) : null;
+    if (syntaxError != null)
+      json.put("position", syntaxError.hasPosition() ? new JSONObject().put("line", syntaxError.getLine())
+          .put("column", syntaxError.getColumn()).put("length", syntaxError.getLength()) : JSONObject.NULL);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
     // internal file paths and engine errors to a client probing endpoints.
@@ -3342,6 +3374,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * seconds - a header can no longer be added once the response has started (issue #8899).
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
+    rebaseSyntaxErrorPosition(exchange, classification.reported());
     final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
         classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange)))
         .put("status", classification.status());
