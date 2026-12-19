@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -31,6 +32,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.NumberUtils;
 import com.google.gson.JsonArray;
@@ -45,7 +47,9 @@ import java.io.StringReader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -1892,6 +1896,31 @@ public enum PostgresType {
   }
 
   /**
+   * A parameter value the client sent that is no value of the type it bound the parameter under: text that is not a literal of the
+   * type, or binary data whose length or layout is not the type's. PostgreSQL answers {@code 22P02} invalid_text_representation and
+   * {@code 22P03} invalid_binary_representation, a data exception of the client; the decoders used to let the failure out as it
+   * came, so a buffer that ran out ({@code null} as the message), a boolean, uuid, bytea, json or array literal that is not one, and
+   * every other refusal of a decoder with no classification of its own answered {@code XX000} internal_error, which reads as a
+   * server fault. The message is the decoder's own, with at most the text the client sent in it and no stored value, so production
+   * mode does not conceal it.
+   */
+  public static final class MalformedValueException extends PostgresProtocolException {
+    public static final String INVALID_TEXT_REPRESENTATION   = "22P02";
+    public static final String INVALID_BINARY_REPRESENTATION = "22P03";
+
+    public final String sqlState;
+
+    MalformedValueException(final String sqlState, final String message, final Throwable cause) {
+      super(message, cause);
+      this.sqlState = sqlState;
+    }
+
+    static MalformedValueException binary(final String message) {
+      return new MalformedValueException(INVALID_BINARY_REPRESENTATION, message, null);
+    }
+  }
+
+  /**
    * Deserializes a value based on the PostgreSQL type code and format code.
    *
    * @param code         The PostgreSQL type code
@@ -1901,13 +1930,35 @@ public enum PostgresType {
    * @return The deserialized object
    *
    * @throws PostgresProtocolException if the type or format is not supported
+   * @throws MalformedValueException   if the value is not a value of the type
    */
   public static Object deserialize(final long code, final int formatCode, final byte[] valueAsBytes) {
-    return switch (formatCode) {
-      case 0 -> deserializeText(code, valueAsBytes);
-      case 1 -> deserializeBinary(code, valueAsBytes);
-      default -> throw new PostgresProtocolException("Invalid format code " + formatCode);
-    };
+    if (formatCode != 0 && formatCode != 1)
+      throw new PostgresProtocolException("Invalid format code " + formatCode);
+    try {
+      return formatCode == 0 ? deserializeText(code, valueAsBytes) : deserializeBinary(code, valueAsBytes);
+    } catch (final UnsupportedTypeException | MalformedValueException e) {
+      throw e;
+    } catch (final PostgresProtocolException | BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
+        | ArithmeticException | DateTimeException | JSONException e) {
+      // Only what a decoder raises on the bytes it was given: its own refusal, a buffer or a text that ends early, a literal
+      // that is not one, a binary time or zone offset out of range (java.time refuses those with a DateTimeException the engine
+      // does not classify). What the engine classifies keeps its own code (a number out of range, a date that is not one), and
+      // any other failure (a NullPointerException, a ClassCastException) is a fault of the decoder itself, which stays XX000
+      if (ErrorCategory.of(e) != ErrorCategory.SERVER)
+        throw e;
+      throw malformed(formatCode, e);
+    }
+  }
+
+  private static MalformedValueException malformed(final int formatCode, final RuntimeException cause) {
+    final boolean text = formatCode == 0;
+    String message = cause.getMessage();
+    if (message == null)
+      message = text ? "invalid input syntax for the type" : "incorrect binary data format: insufficient data left in the value";
+    return new MalformedValueException(
+        text ? MalformedValueException.INVALID_TEXT_REPRESENTATION : MalformedValueException.INVALID_BINARY_REPRESENTATION, message,
+        cause);
   }
 
   private static Object deserializeText(final long code, final byte[] valueAsBytes) {
@@ -1996,7 +2047,12 @@ public enum PostgresType {
     final PostgresType type = CODE_MAP.get((int) code);
     if (type == null)
       throw new UnsupportedTypeException(code);
+    requireBinaryWidth(type, binaryWidth(type), valueAsBytes.length);
+    return deserializeBinary(type, valueAsBytes, buffer);
+  }
 
+  /** The binary value of a type whose width the caller has checked already (see {@link #requireBinaryWidth}). */
+  private static Object deserializeBinary(final PostgresType type, final byte[] valueAsBytes, final ByteBuffer buffer) {
     return switch (type) {
       case VARCHAR, TEXT, BPCHAR -> {
         // In PostgreSQL binary format, VARCHAR/TEXT/BPCHAR is just the raw bytes
@@ -2018,9 +2074,9 @@ public enum PostgresType {
       // timestamptz is the same count of an instant, with no zone on the wire: read at UTC (issue #11960)
       case TIMESTAMPTZ -> fromPostgresEpochMicros(buffer.getLong()).atZone(ZoneOffset.UTC);
       // time: int64 microseconds since midnight; timetz adds an int32 zone offset in seconds WEST of UTC (the sign PostgreSQL stores)
-      case TIME -> LocalTime.ofNanoOfDay(buffer.getLong() * 1_000L);
+      case TIME -> timeOfDayMicros(buffer.getLong());
       case TIMETZ -> {
-        final LocalTime time = LocalTime.ofNanoOfDay(buffer.getLong() * 1_000L);
+        final LocalTime time = timeOfDayMicros(buffer.getLong());
         yield OffsetTime.of(time, ZoneOffset.ofTotalSeconds(-buffer.getInt()));
       }
       // interval: int64 microseconds, int32 days, int32 months
@@ -2034,7 +2090,8 @@ public enum PostgresType {
       case NUMERIC -> parseNumericBinary(buffer);
       // "char" is one UNSIGNED byte: a bare (char) cast sign-extends, and 'é' (0xE9) came back as '￩'
       case CHAR -> (char) (buffer.get() & 0xFF);
-      case BOOLEAN -> buffer.get() == 1;
+      // one byte, and any value but 0 is true, as boolrecv reads it (the elements of a bool[] below read it so already)
+      case BOOLEAN -> buffer.get() != 0;
       case JSON -> {
         // In PostgreSQL binary format, json is the raw UTF-8 text with no inner length prefix
         // (json_send emits it verbatim); the length is already provided by the Bind message.
@@ -2056,6 +2113,16 @@ public enum PostgresType {
       // int2vectorsend writes the array format of int2[], and the text format reads it as its "1 2 3" text: read the same way
       case INT2VECTOR -> deserializeBinaryArray(buffer).stream().map(String::valueOf).collect(Collectors.joining(" "));
     };
+  }
+
+  /**
+   * A PostgreSQL binary time, microseconds since midnight. The range is checked on the microseconds: the count of nanoseconds a
+   * LocalTime is built from overflows a long for a large one, and some of those wrap to a time of day that would be read as the value.
+   */
+  private static LocalTime timeOfDayMicros(final long microseconds) {
+    if (microseconds < 0 || microseconds >= 86_400_000_000L)
+      throw MalformedValueException.binary("incorrect binary data format: time out of range: " + microseconds + " microseconds");
+    return LocalTime.ofNanoOfDay(microseconds * 1_000L);
   }
 
   /** A PostgreSQL binary timestamp, microseconds since 2000-01-01T00:00:00 UTC, as the UTC wall time it names. */
@@ -2091,6 +2158,10 @@ public enum PostgresType {
     if (totalElements > buffer.remaining() / 4L)
       throw new PostgresProtocolException("Array element count exceeds remaining buffer bytes");
 
+    // The element type and its width are those of the whole array: resolved once, not once per element (the lookup boxes the OID)
+    final PostgresType elemType = CODE_MAP.get(elemOid);
+    final int elemWidth = elemType != null ? binaryWidth(elemType) : -1;
+
     final int count = (int) totalElements;
     final ArrayList<Object> result = new ArrayList<>(count);
     for (int i = 0; i < count; i++) {
@@ -2101,15 +2172,42 @@ public enum PostgresType {
         // The element is read out of the bytes this value holds: a length past them, or below the null marker, is no element
         if (elemLen < -1 || elemLen > buffer.remaining())
           throw new PostgresProtocolException("Invalid array element length: " + elemLen);
+        // array_recv hands each element to the receive function of its type, which refuses another width than its own
+        requireBinaryWidth(elemType, elemWidth, elemLen);
         final byte[] elemBytes = new byte[elemLen];
         buffer.get(elemBytes);
-        result.add(deserializeBinaryElement(elemOid, elemBytes));
+        result.add(deserializeBinaryElement(elemOid, elemType, elemBytes));
       }
     }
     return result;
   }
 
-  private static Object deserializeBinaryElement(final int elemOid, final byte[] bytes) {
+  /**
+   * The bytes the binary format of {@code type} takes when it has a fixed width, as PostgreSQL's receive functions read it, or -1
+   * when its width varies. The receive function of a fixed-width type ends with a check that nothing is left of the value
+   * ({@code pq_getmsgend}), and runs out of bytes with {@code insufficient data left in message}: both are {@code 22P03}.
+   */
+  private static int binaryWidth(final PostgresType type) {
+    return switch (type) {
+      case BOOLEAN, CHAR -> 1;
+      case SMALLINT -> 2;
+      case INTEGER, REAL, DATE, OID -> 4;
+      case LONG, DOUBLE, TIMESTAMP, TIMESTAMPTZ, TIME -> 8;
+      case TIMETZ -> 12;
+      case INTERVAL -> 16;
+      default -> -1;
+    };
+  }
+
+  /** Refuses a binary value that is not as wide as its fixed-width type: its leading bytes would be read as the value otherwise. */
+  private static void requireBinaryWidth(final PostgresType type, final int width, final int length) {
+    if (width >= 0 && length != width)
+      throw MalformedValueException.binary(
+          "incorrect binary data format: the binary format of " + type.typeName + " is " + width + " bytes, got " + length);
+  }
+
+  /** An element of a binary array, of the width its type takes: {@link #deserializeBinaryArray} checks it before the bytes are copied. */
+  private static Object deserializeBinaryElement(final int elemOid, final PostgresType elemType, final byte[] bytes) {
     final ByteBuffer buf = ByteBuffer.wrap(bytes);
     if (elemOid == BOOLEAN.code)
       return buf.get() != 0;
@@ -2133,7 +2231,7 @@ public enum PostgresType {
     // arrays (issue #12449): read as the scalar is, not as its bytes' text
     if (elemOid == DATE.code || elemOid == TIMESTAMP.code || elemOid == BYTEA.code || elemOid == TIMESTAMPTZ.code || elemOid == TIME.code
         || elemOid == TIMETZ.code || elemOid == INTERVAL.code || elemOid == OID.code || elemOid == INT2VECTOR.code)
-      return deserializeBinary(elemOid, bytes);
+      return deserializeBinary(elemType, bytes, buf);
     // a jsonb[] element is its json text, as a json[] element and the text format of both read it, after jsonb_send's version byte
     if (elemOid == JSONB.code) {
       if (bytes.length == 0 || bytes[0] != 1)
