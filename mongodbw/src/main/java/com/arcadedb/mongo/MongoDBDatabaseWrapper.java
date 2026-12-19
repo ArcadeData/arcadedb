@@ -719,11 +719,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * The pipeline of an aggregate command with its regular expressions bounded by {@code arcadedb.command.regexTimeout}, one budget
-   * for the whole command (#9164).
+   * The pipeline of an aggregate command as the library runs it: its regular expressions bounded by {@code arcadedb.command.regexTimeout},
+   * one budget for the whole command (#9164), and its array literals made into expressions the library evaluates (#15556).
    */
   private List<Document> boundedPipeline(final Object pipeline) {
-    return MongoFilter.boundPipeline(Aggregation.parse(Aggregation.parse(pipeline)), MongoFilter.RegexBudget.ofAggregation(database));
+    return MongoArrayLiterals.evaluated(
+        MongoFilter.boundPipeline(Aggregation.parse(Aggregation.parse(pipeline)), MongoFilter.RegexBudget.ofAggregation(database)));
   }
 
   private static boolean startsWithChangeStream(final Object pipeline) {
