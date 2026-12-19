@@ -143,7 +143,7 @@ public class RemoteImmutableVertex extends RemoteImmutableDocument implements Ve
   @Deprecated
   public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional,
       final Object... properties) {
-    // The type check needs a database, and this record has none (only the RemoteVertex it wraps holds the connection)
+    // Only the wrapped RemoteVertex holds the connection the type check needs
     return internal.newEdge(edgeType, toVertex, bidirectional, properties);
   }
 
