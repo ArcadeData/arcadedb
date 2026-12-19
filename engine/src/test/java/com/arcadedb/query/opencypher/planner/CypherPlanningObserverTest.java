@@ -79,14 +79,14 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH (n) RETURN n");
-    assertThat(events).containsExactly("routed:UNLABELLED_ANCHOR:null:false");
+    rows("OPTIONAL MATCH (n) RETURN n");
+    assertThat(events).containsExactly("routed:OPTIONAL_MATCH:null:false");
   }
 
   @Test
   void hearsTheOptimizerDecline() {
-    rows("MATCH (a:A)-[:R]->(b) RETURN b");
-    assertThat(events).containsExactly("routed:null:UNLABELLED_NODE_FROM_LABEL_SCAN:false");
+    rows("MATCH (a:A)-[:R]->(b:A|B) RETURN b");
+    assertThat(events).containsExactly("routed:null:LABEL_DISJUNCTION_OFF_ANCHOR:false");
   }
 
   @Test

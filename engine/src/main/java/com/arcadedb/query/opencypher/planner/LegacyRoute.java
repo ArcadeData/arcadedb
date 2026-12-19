@@ -51,8 +51,6 @@ public enum LegacyRoute {
   FIXED_LENGTH_RELATIONSHIP_FILTER,
   /** An inline node WHERE or dynamic labels. */
   NODE_WHERE_OR_DYNAMIC_LABELS,
-  /** An unlabelled node where an anchor is needed: a single-node pattern or a variable-length path (#11904, #10557). */
-  UNLABELLED_ANCHOR,
   /** A label conjunction, (n:A:B). */
   LABEL_CONJUNCTION,
   /** A node property map given as a whole parameter, (n $props). */

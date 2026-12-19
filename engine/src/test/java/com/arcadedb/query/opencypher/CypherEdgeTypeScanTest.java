@@ -111,7 +111,7 @@ class CypherEdgeTypeScanTest {
     void theCountOfTheIssueScansTheEdgeType() {
       final String query = "MATCH ()-[e:K]->() WHERE e.w = 3 RETURN count(e) AS c";
       final String plan = explain(query, Map.of());
-      assertThat(plan).contains(TYPE_SCAN + " (  src0)-[e:K]->(  tgt1) [filter: e.w = 3]").doesNotContain("MATCH RELATIONSHIP");
+      assertThat(plan).containsPattern(TYPE_SCAN + " \\(  \\w+\\)-\\[e:K]->\\(  \\w+\\) \\[filter: e\\.w = 3]").doesNotContain("MATCH RELATIONSHIP");
       assertSameAsWalk(query, "MATCH ()-[e:K]->() WITH e WHERE e.w = 3 RETURN count(e) AS c", Map.of());
     }
 
@@ -332,7 +332,7 @@ class CypherEdgeTypeScanTest {
       assertSameAsWalk("MATCH ()-[e:K]->() RETURN count(e.w) AS c",
           "MATCH ()-[e:K]->() WITH e RETURN count(e.w) AS c", Map.of());
       assertThat(explain("MATCH ()-[e:K]->() RETURN count(e.w) AS c", Map.of()))
-          .contains(TYPE_SCAN + " (  src0)-[e:K]->(  tgt1)").doesNotContain("MATCH RELATIONSHIP");
+          .containsPattern(TYPE_SCAN + " \\(  \\w+\\)-\\[e:K]->\\(  \\w+\\)").doesNotContain("MATCH RELATIONSHIP");
       final String aggregates = "count(e.w) AS c, sum(e.w) AS s, avg(e.w) AS a, min(e.w) AS mi, max(e.w) AS ma, "
           + "count(DISTINCT e.name) AS d, min(e.name) AS mn";
       assertSameAsWalk("MATCH (a)-[e:K]->(b) RETURN " + aggregates, "MATCH (a)-[e:K]->(b) WITH a, e, b RETURN " + aggregates,

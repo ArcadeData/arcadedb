@@ -70,7 +70,7 @@ import java.util.Set;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class MultiTypeNodeIndexPlan {
+public final class MultiTypeNodeIndexPlan {
   /** Two to the 53rd: the largest magnitude from which a double stops standing for one long. */
   private static final long EXACT_DOUBLE_LIMIT = 1L << 53;
 
@@ -79,7 +79,7 @@ final class MultiTypeNodeIndexPlan {
    * an integer key, a text against a number): the walk answers this row, and another row may well be answered by the index.
    * Told apart from null, no index at all, which no row can change.
    */
-  static final MultiTypeNodeIndexPlan UNKEYABLE = new MultiTypeNodeIndexPlan(List.of(), List.of());
+  public static final MultiTypeNodeIndexPlan UNKEYABLE = new MultiTypeNodeIndexPlan(List.of(), List.of());
 
   private final List<Part>         parts;
   private final List<DocumentType> seekedTypes;
@@ -128,7 +128,7 @@ final class MultiTypeNodeIndexPlan {
    * @param disjunction whether the labels were written as alternatives ({@code A|B}) rather than as a conjunction
    * @param pinned      the properties the pattern pins, with the values they are pinned to (none of them null)
    */
-  static MultiTypeNodeIndexPlan of(final Schema schema, final List<String> labels, final boolean disjunction,
+  public static MultiTypeNodeIndexPlan of(final Schema schema, final List<String> labels, final boolean disjunction,
       final Map<String, Object> pinned) {
     return plan(schema, labels, disjunction, (index, unkeyable) -> coverOf(index, pinned, unkeyable));
   }
@@ -144,7 +144,7 @@ final class MultiTypeNodeIndexPlan {
    *                 them: an empty list is a plan too, whose seeks are never opened
    * @return null when no index answers the property, {@link #UNKEYABLE} when one does but not with these keys
    */
-  static MultiTypeNodeIndexPlan ofInList(final Schema schema, final List<String> labels, final boolean disjunction, final String property,
+  public static MultiTypeNodeIndexPlan ofInList(final Schema schema, final List<String> labels, final boolean disjunction, final String property,
       final List<Object[]> keys) {
     // whether every key can be keyed depends on the type of the key of the index only, and many indexes share one
     final Boolean[] keyableByKeyType = new Boolean[Type.values().length];
@@ -241,7 +241,7 @@ final class MultiTypeNodeIndexPlan {
    *
    * @throws SecurityException when the current user may not read one of the types
    */
-  void checkReadable(final DatabaseInternal database) {
+  public void checkReadable(final DatabaseInternal database) {
     for (final DocumentType type : seekedTypes)
       SecurityHelper.checkAccessOnType(database, type, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }

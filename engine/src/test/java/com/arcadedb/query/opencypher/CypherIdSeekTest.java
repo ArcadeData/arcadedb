@@ -124,9 +124,9 @@ class CypherIdSeekTest {
     final String query = "MATCH (a) WHERE elementId(a) IN $ids RETURN a.i AS i";
     final Map<String, Object> params = Map.of("ids", List.of(nodeIds.get(4), otherId, "#9999:0"));
 
-    assertThat(plan(query, params)).contains("MATCH NODE (a) [id: " + nodeIds.get(4) + ", " + otherId + ", #9999:0]");
+    assertThat(plan(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]");
     assertThat(ints(query, params)).containsExactlyInAnyOrder(4, -1);
-    assertThat(profile(query, params)).contains("MATCH NODE (a) [id: ").contains("2 rows");
+    assertThat(profile(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]").contains("2 rows");
   }
 
   @Test
@@ -135,8 +135,7 @@ class CypherIdSeekTest {
     final Map<String, Object> params = Map.of("id", nodeIds.get(12));
 
     final String plan = plan(query, params);
-    assertThat(plan).contains("MATCH NODE (b) [id: " + nodeIds.get(12) + "]");
-    assertThat(plan.indexOf("MATCH NODE (b)")).isLessThan(plan.indexOf("MATCH RELATIONSHIP"));
+    assertThat(plan).contains("NodeByIdSeek(b) [ids=IN [$id]").contains("ExpandAll(b)").doesNotContain("AllNodesScan");
     assertThat(ints(query, params)).containsExactly(11);
     assertSameAnswer(query, "MATCH (a)-[:R]->(b) WHERE (elementId(b) = $id) = true RETURN a.i AS i", params);
   }
@@ -148,7 +147,7 @@ class CypherIdSeekTest {
 
     assertThat(plan(query, params)).contains("MATCH EDGE BY ID (a)-[r:R]->(b)").doesNotContain("MATCH RELATIONSHIP");
     assertThat(rows(query, params)).containsExactlyInAnyOrder("4-4-5", "11-11-12");
-    assertThat(profile(query, params)).contains("MATCH EDGE BY ID").contains("3 rows");
+    assertThat(profile(query, params)).contains("EdgeIdSeek MATCH EDGE BY ID").contains("2 rows");
   }
 
   @Test
@@ -245,7 +244,7 @@ class CypherIdSeekTest {
   void theIdsAreLookedUpAsTheRowsArePulled() {
     final Map<String, Object> params = Map.of("ids", nodeIds);
     final String query = "MATCH (a) WHERE elementId(a) IN $ids RETURN a.i AS i LIMIT 2";
-    assertThat(plan(query, params)).contains("MATCH NODE (a) [id: ");
+    assertThat(plan(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]");
 
     final long before = (long) database.getStats().get("readRecord");
     assertThat(ints(query, params)).hasSize(2);

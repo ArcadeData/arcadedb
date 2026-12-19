@@ -32,6 +32,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -636,11 +637,13 @@ public final class Labels {
   /**
    * Walks a list of types one after the other, opening each type's iterator only when the previous one is drained.
    */
-  private static final class ChainedTypeIterator implements Iterator<Record> {
+  private static final class ChainedTypeIterator implements Iterator<Record>, ScanPressureReporter {
     private final Database           database;
     private final List<DocumentType> types;
     private       int                nextType = 0;
     private       Iterator<Record>   current  = Collections.emptyIterator();
+    // The batches the types already drained read under memory pressure
+    private       long               shrunk   = 0;
 
     private ChainedTypeIterator(final Database database, final List<DocumentType> types) {
       this.database = database;
@@ -649,9 +652,22 @@ public final class Labels {
 
     @Override
     public boolean hasNext() {
-      while (!current.hasNext() && nextType < types.size())
+      while (!current.hasNext() && nextType < types.size()) {
+        shrunk = getBudgetShrunkBatches();
         current = database.iterateType(types.get(nextType++).getName(), false);
+      }
       return current.hasNext();
+    }
+
+    @Override
+    public long getBudgetShrunkBatches() {
+      return current instanceof ScanPressureReporter reporter ? shrunk + reporter.getBudgetShrunkBatches() : shrunk;
+    }
+
+    @Override
+    public void releaseReadAhead() {
+      if (current instanceof ScanPressureReporter reporter)
+        reporter.releaseReadAhead();
     }
 
     @Override

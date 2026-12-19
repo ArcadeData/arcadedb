@@ -24,6 +24,7 @@ import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
@@ -33,6 +34,7 @@ import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.optimizer.statistics.TypeStatistics;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -93,10 +95,10 @@ public class AnchorSelector {
    *
    * @param plan               the logical plan to analyze
    * @param excludedVariables  node variables to skip when choosing the anchor
-   * @return anchor selection with the best starting node, or null when every node left is unlabelled
+   * @return anchor selection with the best starting node, or null when every node is excluded
    */
   public AnchorSelection selectAnchor(final LogicalPlan plan, final Set<String> excludedVariables) {
-    if (plan.getNodes().isEmpty()) {
+    if (plan.getPatternNodes().isEmpty()) {
       throw new IllegalArgumentException("Cannot select anchor from empty logical plan");
     }
 
@@ -104,6 +106,7 @@ public class AnchorSelector {
     double lowestIndexedCost = Double.MAX_VALUE;
     AnchorSelection bestScan = null;
     double lowestScanCost = Double.MAX_VALUE;
+    AnchorSelection firstUnlabelledScan = null;
 
     // Evaluate each node as a potential anchor. An index-backed anchor (equality/IN-list seek or
     // range scan) is a bounded, selective seed and is always preferred over an unfiltered full scan
@@ -112,19 +115,18 @@ public class AnchorSelector {
     // and force a reverse expansion, which silently returns empty over unidirectional edges or a GAV.
     // Anonymous nodes are candidates too: an inline property map on (:Person {id: $id}) is exactly as
     // selective as the same map on a named node, and the seek binds the generated variable the
-    // expansion chain already uses. The guard above still keys off the named nodes, so a pattern with
-    // no named node at all keeps falling back the way count push-down expects.
+    // expansion chain already uses.
     for (final LogicalNode node : plan.getPatternNodes().values()) {
       if (excludedVariables.contains(node.getVariable()))
         continue;
-      // A node with no label is reached by an expansion, which accepts any vertex, and never starts the pattern: no anchor
-      // operator scans every vertex type (issue #11904)
-      if (node.getLabels().isEmpty())
-        continue;
-
       final AnchorSelection candidate = evaluateNode(node, plan);
 
-      if (candidate.useIndex()) {
+      // A scan of every vertex reads whatever a scan of a label reads, so it starts the pattern only when nothing else can; of two,
+      // the one written first does (#15730)
+      if (node.getLabels().isEmpty() && !candidate.useIndex()) {
+        if (firstUnlabelledScan == null)
+          firstUnlabelledScan = candidate;
+      } else if (isBoundedByAnIndex(candidate)) {
         if (candidate.getEstimatedCost() < lowestIndexedCost) {
           lowestIndexedCost = candidate.getEstimatedCost();
           bestIndexed = candidate;
@@ -135,7 +137,17 @@ public class AnchorSelector {
       }
     }
 
-    return bestIndexed != null ? bestIndexed : bestScan;
+    if (bestIndexed != null)
+      return bestIndexed;
+    return bestScan != null ? bestScan : firstUnlabelledScan;
+  }
+
+  /**
+   * Whether an index alone answers the anchor. The seek of an unlabelled node walks the types no index covers (#15730): with
+   * vertices in them it is a scan of a part of the graph, to be compared with the scan of a label by its cost.
+   */
+  static boolean isBoundedByAnIndex(final AnchorSelection anchor) {
+    return anchor.useIndex() && !(anchor.isMultiTypeSeek() && anchor.getMultiTypeSeek().walked() > 0);
   }
 
   /**
@@ -170,7 +182,72 @@ public class AnchorSelector {
     return other != null && other.useIndex() && other.getEstimatedCardinality() < byId.getEstimatedCardinality() ? other : byId;
   }
 
+  /**
+   * A node with no label (#15730): sought in the indexes of the vertex types when an equality or a list pins it to a property one of
+   * them covers, with the types no index covers walked beside, else every vertex type is scanned. Which index answers is decided
+   * again when the query runs; here only the cost is.
+   */
+  private AnchorSelection evaluateUnlabelledNode(final LogicalNode node, final LogicalPlan plan) {
+    final String variable = node.getVariable();
+    final Map<String, Object> pinned = new LinkedHashMap<>();
+    if (node.getProperties() != null)
+      for (final Map.Entry<String, Object> property : node.getProperties().entrySet())
+        if (isStaticallySeekable(property.getValue()))
+          pinned.put(property.getKey(), property.getValue());
+    pinned.putAll(extractEqualityPredicates(variable, plan));
+
+    StatisticsProvider.MultiTypeCover cover = pinned.isEmpty() ? null :
+        statisticsProvider.coverOfEveryVertexType(
+            (properties, keyTypes) -> pinned.keySet().containsAll(properties) && areSeekable(properties, keyTypes));
+    long values = 1L;
+
+    // The list is sought when no index answers the equalities, for these values or for those of another execution
+    String listProperty = null;
+    InListValues list = null;
+    StatisticsProvider.MultiTypeCover listCover = null;
+    long listValues = 0L;
+    for (final Map.Entry<String, InListOperand> entry : extractInListPredicates(variable, plan).entrySet()) {
+      final long count = seekValueCount(entry.getValue().elements(), Long.MAX_VALUE);
+      if (listCover != null && count >= listValues)
+        continue;
+      final List<String> key = List.of(entry.getKey());
+      final StatisticsProvider.MultiTypeCover candidate = statisticsProvider.coverOfEveryVertexType(
+          (properties, keyTypes) -> key.equals(properties) && areSeekable(properties, keyTypes));
+      if (candidate == null)
+        continue;
+      listProperty = entry.getKey();
+      list = new InListValues(entry.getValue().elements(), Collections.emptySet(), wholeRightSides(entry.getValue()));
+      listCover = candidate;
+      listValues = count;
+    }
+    if (cover == null) {
+      cover = listCover;
+      values = listValues;
+    }
+
+    final long vertices = statisticsProvider.getReadableVertexCardinality();
+    if (cover == null)
+      return new AnchorSelection(variable, node, costModel.estimateScanCostForRows(vertices), vertices);
+
+    final double found = Math.min(CostModel.saturatingMultiply(values, cover.rowsPerValue()), vertices - cover.walked());
+    final double cost = CostModel.saturatingMultiply(values, cover.indexes() * CostModel.INDEX_SEEK_COST)
+        + found * CostModel.INDEX_LOOKUP_COST_PER_ROW + costModel.estimateScanCostForRows(cover.walked());
+    final long rows = Math.max(1L, (long) (found + cover.walked() * CostModel.SELECTIVITY_EQUALITY));
+    return new AnchorSelection(variable, node, new AnchorSelection.MultiTypeSeek(pinned, listProperty, list, cover.walked()), cost, rows);
+  }
+
+  /** Whether a value can be a key of the index: the seek leaves the other key types, a temporal or a decimal, to the walk. */
+  private static boolean areSeekable(final List<String> properties, final Type[] keyTypes) {
+    for (int i = 0; i < properties.size(); i++)
+      if (!IndexNestedLoopJoin.isSeekableKeyType(keyTypes[i]))
+        return false;
+    return true;
+  }
+
   private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
+    if (node.getLabels().isEmpty())
+      return evaluateUnlabelledNode(node, plan);
+
     // A label disjunction with no per-root index (issue #6397) is served by NodeByLabelDisjunctionScan, which
     // visits every type any alternative accepts. Costing it here from the first label alone described a scan
     // that never runs (issue #6363), so the estimate is summed over exactly the types that scan will walk.

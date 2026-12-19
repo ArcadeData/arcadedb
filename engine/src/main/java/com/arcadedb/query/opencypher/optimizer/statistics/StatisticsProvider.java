@@ -35,16 +35,20 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
 /**
  * Collects and provides runtime statistics for query optimization.
@@ -302,6 +306,91 @@ public class StatisticsProvider {
   }
 
   /**
+   * The number of vertices a scan of a node pattern with no label visits, over the types the current user may read. A type the user
+   * may not read, in whole or in part, is left out: the statement does not name it, so its planning must not be refused for it.
+   */
+  public long getReadableVertexCardinality() {
+    if (database == null)
+      return 0L;
+    long total = 0;
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof VertexType && SecurityHelper.isReadable(database, type))
+        try {
+          total += database.countType(type.getName(), false);
+        } catch (final SecurityException e) {
+          // readable in part only: one of its buckets refuses the count
+        }
+    return total;
+  }
+
+  /**
+   * What the indexes answer of a lookup over every vertex type.
+   *
+   * @param indexes      the indexes sought
+   * @param rowsPerValue the vertices one value is expected to find in them
+   * @param walked       the vertices of the types no index covers, read one by one
+   */
+  public record MultiTypeCover(int indexes, double rowsPerValue, long walked) {
+  }
+
+  /**
+   * How much of the graph a node pattern with no label can look up by key (#15730), or null when no index answers it for any type.
+   * An index declared on a super type covers the vertices of the types under it. An estimate for the choice of the plan only: which
+   * index answers which bucket is decided when the query runs.
+   * <p>
+   * A type the user may not read that no index covers counts as walked, by one vertex, as its size is not theirs to know: the plan is
+   * cached for every user, and for the others the lookup walks the type.
+   *
+   * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
+   */
+  public MultiTypeCover coverOfEveryVertexType(final BiPredicate<List<String>, Type[]> answers) {
+    if (database == null)
+      return null;
+    final Set<TypeIndex> sought = Collections.newSetFromMap(new IdentityHashMap<>());
+    double rowsPerValue = 0;
+    long walked = 0L;
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      if (!(type instanceof VertexType))
+        continue;
+      long count = -1;
+      if (SecurityHelper.isReadable(database, type))
+        try {
+          count = database.countType(type.getName(), false);
+        } catch (final SecurityException e) {
+          // readable in part only: one of its buckets refuses the count
+        }
+      final TypeIndex index = indexAnswering(type, answers);
+      if (index == null)
+        walked += count < 0 ? 1 : count;
+      else if (count >= 0) {
+        final boolean first = sought.add(index);
+        if (!index.isUnique())
+          rowsPerValue += count * CostModel.SELECTIVITY_EQUALITY;
+        else if (first)
+          rowsPerValue += 1;
+      }
+    }
+    return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
+  }
+
+  private static TypeIndex indexAnswering(final DocumentType type, final BiPredicate<List<String>, Type[]> answers) {
+    TypeIndex best = null;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      try {
+        if (!index.isReadyForQueries())
+          continue;
+        final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+        final Type[] keyTypes = index.getKeyTypes();
+        if (properties != null && !properties.isEmpty() && keyTypes != null && keyTypes.length >= properties.size()
+            && answers.test(properties, keyTypes) && (best == null || index.isUnique() && !best.isUnique()))
+          best = index;
+      } catch (final IndexException e) {
+        // dropped or rebuilt since it was listed: not a candidate
+      }
+    return best;
+  }
+
+  /**
    * The subset of {@link Labels#matchingVertexTypes} that has no ancestor also in that set - the minimal list of
    * types a POLYMORPHIC index seek can be issued against to cover a label disjunction exactly once (issue #6397).
    * <p>
@@ -429,14 +518,9 @@ public class StatisticsProvider {
 
     // If no vertex labels provided, estimate using all vertices
     if (sourceVertexCount == 0 && targetVertexCount == 0) {
-      // Collect all vertex type counts. A sum over EVERY vertex type, so each one is counted on its own buckets: a polymorphic
-      // count here would charge the vertices of a subtype once more for each of its ancestors
-      long totalVertexCount = 0;
-      for (final DocumentType type : schema.getTypes()) {
-        if (type instanceof VertexType) {
-          totalVertexCount += database.countType(type.getName(), false);
-        }
-      }
+      // Every vertex type is counted on its own buckets: a polymorphic count here would charge the vertices of a subtype once more
+      // for each of its ancestors. The statement names none of them, so a type the user may not read must not refuse its planning
+      final long totalVertexCount = getReadableVertexCardinality();
 
       if (totalVertexCount == 0) {
         return 10.0; // Fallback: no vertices
