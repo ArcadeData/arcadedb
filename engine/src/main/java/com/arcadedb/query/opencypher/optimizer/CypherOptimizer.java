@@ -163,6 +163,7 @@ public class CypherOptimizer {
   private final AnchorSelector     anchorSelector;
 
   private final List<OptimizationRule> rules;
+  private       OptimizerDecline       decline;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
@@ -191,6 +192,7 @@ public class CypherOptimizer {
    * operators can represent, in which case the caller falls back to the ordinary pipeline
    */
   public PhysicalPlan optimize() {
+    decline = null;
     final PhysicalPlan plan = buildPhysicalPlan();
     if (plan != null && !statement.isReadOnly())
       readRangesFirstWhereWritten(plan.getRootOperator(), CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder()));
@@ -217,6 +219,17 @@ public class CypherOptimizer {
       readRangesFirstWhereWritten(input, writes);
   }
 
+  /** Why the last {@link #optimize()} returned no plan, null when it returned one (#15724). */
+  public OptimizerDecline getDecline() {
+    return decline;
+  }
+
+  /** The only way a method of this class answers "no plan": it names the reason first (OptimizerDeclineCensusTest). */
+  private PhysicalPlan decline(final OptimizerDecline reason) {
+    decline = reason;
+    return null;
+  }
+
   private PhysicalPlan buildPhysicalPlan() {
     // 1. Build logical plan from AST
     final LogicalPlan logicalPlan = buildLogicalPlan();
@@ -229,17 +242,17 @@ public class CypherOptimizer {
     // whose merged sets it never looked at, so the decision is taken here - declining hands the query
     // to the ordinary pipeline, which evaluates the labels one by one (issue #6322).
     if (!logicalPlan.hasRepresentableLabelSets())
-      return null;
+      return decline(OptimizerDecline.UNREPRESENTABLE_LABEL_SET);
 
     // 1b. A pattern that names no node at all - MATCH (:A), (:B), or (:A)-[:R]->(:B) - is left to the ordinary
     // pipeline, as it always was: said here rather than left to the anchor selection refusing an empty plan
     if (logicalPlan.getNodes().isEmpty())
-      return null;
+      return decline(OptimizerDecline.NO_NAMED_NODE);
 
     // 1c. A conjunct of the WHERE that no row can satisfy (WHERE false, WHERE 1 = 2) leaves the whole pattern with nothing to match:
     // no scan, expansion or join is planned for it, nor read when the plan runs (issue #15432)
     if (hasUnsatisfiableConjunct(logicalPlan))
-      return noRowsPlan(logicalPlan);
+      return logicalPlan.getPatternNodes().isEmpty() ? decline(OptimizerDecline.NO_ROWS_WITHOUT_NAMED_NODE) : noRowsPlan(logicalPlan);
 
     // 2. Collect runtime statistics
     final List<String> typeNames = extractTypeNames(logicalPlan);
@@ -254,7 +267,7 @@ public class CypherOptimizer {
 
     // A later MATCH clause can still be a single, disconnected node pattern even when an earlier
     // clause has relationships, e.g. "MATCH (n)-[:E]->(m) MATCH (x)" (issue #5810).
-    // shouldUseOptimizer() already admits this shape - a disconnected pattern is only accepted when
+    // legacyRoute() already admits this shape - a disconnected pattern is only accepted when
     // it is single-node, on the assumption it is "handled via CartesianProduct" - but until now
     // nothing here ever built one for it: such a node is a named node absent from every relationship,
     // so it must be excluded from anchor selection (it cannot seed an expansion chain) and joined back
@@ -277,7 +290,7 @@ public class CypherOptimizer {
       anchor = anchorSelector.selectAnchor(logicalPlan);
       // No labelled node to start from (issue #11904): hasRepresentableLabelSets keeps a lone unlabelled node out of here already
       if (anchor == null)
-        return null;
+        return decline(OptimizerDecline.NO_ANCHOR);
       anchorOperator = createAnchorOperator(anchor);
       rootOperator = anchorOperator;
     } else {
@@ -299,7 +312,7 @@ public class CypherOptimizer {
         AnchorSelection componentAnchor = anchorSelector.selectAnchor(logicalPlan, excludedVariables);
         // A component whose every node is unlabelled has nowhere to start from but a scan of every vertex type (issue #11904)
         if (componentAnchor == null)
-          return null;
+          return decline(OptimizerDecline.NO_COMPONENT_ANCHOR);
         componentAnchor = validateAnchorForUnidirectionalEdges(componentAnchor, logicalPlan,
             component.relationships(), component.variables());
 
@@ -307,7 +320,7 @@ public class CypherOptimizer {
         // IS the anchor. Any other node in this component that still carries a disjunction would be reached
         // by ExpandAll/ExpandInto/VarLengthExpand, whose single targetLabel (addTargetLabelFilter) can only
         // filter on the disjunction's first label - silently dropping rows that matched a later alternative.
-        // shouldUseOptimizer() admits the statement without knowing which node the cost-based selection
+        // legacyRoute() admits the statement without knowing which node the cost-based selection
         // above would land on, so verify it here, now that the concrete anchor is known, and decline the
         // whole plan (falling back to the legacy pipeline, which evaluates every alternative correctly)
         // rather than build an operator tree that would return an incomplete result.
@@ -335,14 +348,14 @@ public class CypherOptimizer {
           }
         }
         if (nodeExpansion == null)
-          return null;
+          return decline(OptimizerDecline.LABEL_DISJUNCTION_OFF_ANCHOR);
         // An unlabelled node is planned here for the index a labelled node offers the pattern (issue #11904). Started from a
         // scan of a whole label, the pattern walks every vertex of it on either plan, and the step-based plan walked such an
         // expansion as fast or faster (a two-hop chain from a 60,000-vertex label: 382 ms, against 413 ms for the same chain
         // labelled on the optimizer's plan), so that plan is kept for it
         if ((nodeAnchorOperator instanceof NodeByLabelScan || nodeAnchorOperator instanceof NodeByLabelDisjunctionScan)
             && hasUnlabelledNode(logicalPlan, component.variables()))
-          return null;
+          return decline(OptimizerDecline.UNLABELLED_NODE_FROM_LABEL_SCAN);
 
         final PhysicalOperator componentAnchorOperator = nodeAnchorOperator;
         final ExpansionPlan expansion = nodeExpansion;
@@ -791,14 +804,10 @@ public class CypherOptimizer {
   }
 
   /**
-   * The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan. Null, which declines the
-   * statement to the ordinary pipeline, for a pattern that names no node: buildPhysicalPlan() has declined one already, so this is only
-   * a guard for the day it does not.
+   * The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan. The caller declines a
+   * pattern that names no node before it gets here (NO_ROWS_WITHOUT_NAMED_NODE).
    */
   private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan) {
-    if (logicalPlan.getPatternNodes().isEmpty())
-      return null;
-
     final List<String> labels = new ArrayList<>();
     for (final LogicalNode node : logicalPlan.getPatternNodes().values())
       labels.addAll(node.getLabels());
