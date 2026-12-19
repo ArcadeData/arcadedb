@@ -128,6 +128,18 @@ test("with truncation on the cell is marked for the stylesheet to cut by its wid
   assert.equal(td.title, "it's <b>" + "x".repeat(40));
 });
 
+test("a value that is short once unescaped has no tooltip, though its escaped text is longer than 30 characters", () => {
+  // 12 characters of "<&>" escape to 4 + 5 + 4 = 13 each: 39 characters of markup for 12 of text
+  const value = "<&>".repeat(4);
+  const calls = render(true, [{ name: value }]);
+
+  const escaped = calls.dataTable.data[0][0];
+  assert.ok(escaped.length > 30, "the escaped text is long");
+  const td = { title: "" };
+  calls.dataTable.columns[0].createdCell(td, escaped);
+  assert.equal(td.title, "");
+});
+
 test("with truncation off nothing is cut and no cell is marked", () => {
   const calls = render(false, [{ name: LONG }]);
 

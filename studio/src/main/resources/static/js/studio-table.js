@@ -72,9 +72,13 @@ function renderTable() {
         tableColumns.push({
           title: escapeHtml(orderedColumns[i]),
           defaultContent: "",
-          // A long value is cut by the cell's width (CSS), so resizing the column shows more of it; the whole value is in the tooltip
+          // A long value is cut by the cell's width (CSS), so resizing the column shows more of it; the whole value is in the tooltip.
+          // cellData is the value already passed through escapeHtml() (see the rows below), so parsing it as HTML only turns the entities
+          // back into text and creates no element. Its escaped length is the cheap test; the tooltip follows the real length.
           createdCell: function (td, cellData) {
-            if (tableTruncateColumns && typeof cellData === "string" && cellData.length > 30) td.title = $("<div/>").html(cellData).text();
+            if (!tableTruncateColumns || typeof cellData !== "string" || cellData.length <= 30) return;
+            let text = $("<div/>").html(cellData).text();
+            if (text.length > 30) td.title = text;
           },
           // Use explicit text rendering to properly display special characters (#1602)
           render: function (data, type, full) {
