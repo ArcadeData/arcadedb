@@ -24,7 +24,9 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
@@ -406,7 +408,8 @@ public class MathExpression extends SimpleNode {
           }
           return mapLeft;
         }
-        return String.valueOf(left) + right;
+        // A BINARY or ARRAY_OF_* operand is its text as asString() reads it, never the JVM identity "[B@..." (issue #14950)
+        return SQLMethodAsString.toText(left) + SQLMethodAsString.toText(right);
       }
     },
 
@@ -1301,7 +1304,7 @@ public class MathExpression extends SimpleNode {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
         if (this.childExpressions.size() > 1) {
-          throw new CommandExecutionException("Cannot calculate expand() with other expressions");
+          throw new CommandSemanticException("Cannot calculate expand() with other expressions");
         }
         return true;
       }
@@ -1382,10 +1385,12 @@ public class MathExpression extends SimpleNode {
 
         final SimpleNode splitResult = expr.splitForAggregation(aggregateProj, context);
         if (splitResult instanceof MathExpression res) {
-          if (res.isEarlyCalculated(context) || res.isAggregate(context)) {
+          // an operand that was split read an aggregate and now reads its alias, even when the alias is read through a
+          // CASE or a condition that does not count as early calculated: CASE WHEN count(*) = 2 THEN 1 ELSE 0 END + 1 (#14846)
+          if (res != expr || res.isEarlyCalculated(context) || res.isAggregate(context)) {
             result.childExpressions.add(res);
           } else {
-            throw new CommandExecutionException("Cannot mix aggregate and single record attribute values in the same projection");
+            throw new CommandSemanticException("Cannot mix aggregate and single record attribute values in the same projection");
           }
         } else if (splitResult instanceof Expression expression) {
           result.childExpressions.add(expression.mathExpression);//this comes from a splitted aggregate function
@@ -1446,7 +1451,7 @@ public class MathExpression extends SimpleNode {
 
   public void applyRemove(final ResultInternal result, final CommandContext context) {
     if (childExpressions.size() != 1)
-      throw new CommandExecutionException("cannot apply REMOVE " + this);
+      throw new CommandSemanticException("cannot apply REMOVE " + this);
 
     childExpressions.getFirst().applyRemove(result, context);
   }

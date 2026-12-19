@@ -258,6 +258,22 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
   }
 
   /**
+   * Issue #14734: a caller that arms the check for one statement of a transaction that is not its own takes it back, and the
+   * writes after it are refused at commit again.
+   */
+  @Test
+  void aDisarmedTransactionIsRefusedAtCommitAgain() {
+    database.begin();
+    final TransactionContext tx = armedTransaction();
+    assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class);
+
+    tx.disarmEarlyUniqueCheck();
+    assertThat(tx.isEarlyUniqueCheckArmed()).isFalse();
+    database.newVertex("Euk").set("k", "a").save();
+    assertThatThrownBy(database::commit).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /**
    * The refusal at the write is the one the commit gives (issue #14071): a key this transaction takes off a record, which a
    * concurrent commit gave to another record meanwhile, is a conflict to retry and no duplicate.
    */

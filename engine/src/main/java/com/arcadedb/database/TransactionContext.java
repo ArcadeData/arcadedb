@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFile;
@@ -36,6 +37,7 @@ import com.arcadedb.engine.WALFile;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ExplicitLockViolationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
@@ -74,6 +76,7 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -98,8 +101,8 @@ public class TransactionContext implements Transaction {
   private static final int                           MAX_LOCK_MIGRATION_RETRIES = 10;
 
   // #11526: how long a commit waits for a file it acquires on top of the locks it holds, out of the lock order (see
-  // lockLateJoiningFilesInPlace). The lock manager has no acquisition without a wait (a timeout of 0 waits forever), so this is the
-  // shortest one: it bounds the deadlock two such acquisitions could otherwise form.
+  // lockLateJoiningFilesInPlace, and tryExtendExplicitLock for #15542). The lock manager has no acquisition without a wait (a
+  // timeout of 0 waits forever), so this is the shortest one: it bounds the deadlock two such acquisitions could otherwise form.
   private static final long                          LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS = 1L;
 
   // The SHAPE a slot tracked by the disjoint-slot merge has (#6129), kept per slot in SlotRebaseBuffer: the replay
@@ -173,6 +176,8 @@ public class TransactionContext implements Transaction {
   // default (1024 slots, sized for its aggregation use) is two 8 KB arrays per map, allocated and filled by every writing
   // transaction: 32 KB per autocommit write, more than the write itself.
   private static final int                           SMALL_PER_FILE_MAP     = 16;
+  // #14558: what beginPinRecording() answers for a transaction that pins nothing
+  public static final int                            NOT_RECORDING          = -1;
   // #10315: the two counters of a lightweight edge entry in lightEdgeEntryChanges
   private static final int                           REMOVED                = 0;
   private static final int                           APPENDED               = 1;
@@ -196,6 +201,11 @@ public class TransactionContext implements Transaction {
   // a stable order. See IndexReplayConclusion.
   private       Map<IndexInternal, IndexReplayConclusion> indexReplayConclusion = null;
   private       Map<PageId, ImmutablePage>           immutablePages        = new HashMap<>(PAGES_CACHE_CAPACITY);
+  // #14558: the pages this REPEATABLE_READ transaction pinned, in order, since the oldest lookup that is recording began, so that
+  // lookup can release the pages IT pinned and none that an earlier statement did. Null while no lookup records, which is almost
+  // always: a lookup records only for the length of one attempt, see beginPinRecording()
+  private       List<PageId>                         pinJournal;
+  private       int                                  pinRecorders;
   // #9070: per multi-page record this REPEATABLE_READ transaction assembled and validated, the (page, version) pairs of the
   // images it was assembled from. Pinned pages are taken one at a time, by different reads, so a chain whose pages happen
   // to all be pinned can still pair a head of one commit with tails of another: only a chain validated on exactly these
@@ -310,9 +320,9 @@ public class TransactionContext implements Transaction {
   private       long                                 slotRebaseTrackedBytes;
   // The durability settings of the THREAD this context belongs to, set through the Transaction API: null follows the
   // database's own setting (Database.setUseWAL()/setWALFlush()/setAsyncFlush()), which in turn falls back to the
-  // configuration this context was created with (issue #8352)
+  // database's configuration (issue #8352), as it is NOW: see refreshConfiguredDurability() (issue #15265)
   private       Boolean                              useWAL;
-  private final boolean                              configuredUseWAL;
+  private       boolean                              configuredUseWAL;
   /**
    * Overrides {@link #useWAL} for THIS transaction only when set; {@code null} to follow the session's setting.
    * <p>
@@ -373,10 +383,12 @@ public class TransactionContext implements Transaction {
   // durable, so its WAL record is written without a flush (issue #11746)
   private       boolean                              replicatedPublication;
   private       long                                 deferredWALSyncTicket;
-  private final boolean                              configuredGroupCommit;
+  private       boolean                              configuredGroupCommit;
   private       Boolean                              asyncFlush;
   private       WALFile.FlushType                    walFlush;
-  private final WALFile.FlushType                    configuredWALFlush;
+  private       WALFile.FlushType                    configuredWALFlush;
+  // The modification count of the database's configuration the three configured* fields above were read at (issue #15265)
+  private       long                                 configuredAtModification;
   // The embedded database, whose setters hold the database-wide durability settings; null only for a context not
   // backed by one
   private final LocalDatabase                        embedded;
@@ -407,6 +419,8 @@ public class TransactionContext implements Transaction {
   private       long[]                               columnarRecordBuffer  = new long[0];
   private       int                                  columnarRecordCount;
   private       List<Integer>                        lockedFiles;
+  // A MUTABLE list (lockFilesInOrder hands over the ArrayList tryLockFiles builds): tryExtendExplicitLock appends to it, and
+  // takes back what it appended, in place (#15542)
   private       List<Integer>                        explicitLockedFiles   = null;
   private       long                                 txId                  = -1;
   /**
@@ -487,6 +501,14 @@ public class TransactionContext implements Transaction {
   // so that a nested transaction (a context of its own) can never share a value with the one it is nested in.
   private static final AtomicLong                    BEGIN_SEQUENCE        = new AtomicLong();
   private       long                                 beginSequence         = -1;
+  // #15389: the wall-clock instant this transaction began at, the transaction clock of openCypher (datetime.transaction()): every
+  // wall-clock reading of the transaction, whatever its language or function, is at or after it, as in Neo4j
+  private       Instant                              beginInstant;
+  // #15389: the statements begun in this transaction (beginStatement() outside another statement), so the first one can be told apart:
+  // in Neo4j its statement clock is the transaction clock. Counted by nesting depth, not by savepoint: a statement run by another one
+  // is not one more, whether or not savepoints are enabled
+  private       int                                  statementsBegun;
+  private       int                                  statementDepth;
   // ISSUE #11713: THE COMMITS PUBLISHED WHEN THIS TRANSACTION BEGAN, SEE getPublishedCommitsAtBegin(), AND HOW MANY OF THE ONES
   // PUBLISHED SINCE WERE TRANSACTIONS NESTED IN IT, SEE getNestedPublications()
   private       long                                 publishedCommitsAtBegin = -1;
@@ -558,6 +580,8 @@ public class TransactionContext implements Transaction {
   // save, and refused the record a restore completed and put back to that value. Only a restore fills it
   private       Map<RID, Map<String, Object>>        readonlyValuesOfDeferredWrites = null;
   private       Database.TRANSACTION_ISOLATION_LEVEL isolationLevel              = Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+  // #14899: the commit of this REPEATABLE_READ transaction reached its unique-key check, see releaseSnapshot()
+  private       boolean                              snapshotReleased;
   // INVARIANT (#4941/#4959): this field is written by exactly two paths. (1) setRequester(), the explicit
   // protocol-session identity, which always wins. (2) captureRequester(), the lazy owner-thread capture,
   // called ONLY from the lock-ACQUISITION paths (lockFilesInOrder's tryLockFiles, LocalDatabase's
@@ -619,9 +643,12 @@ public class TransactionContext implements Transaction {
 
   public TransactionContext(final DatabaseInternal database) {
     this.database = database;
-    this.configuredWALFlush = WALFile.getWALFlushType(database.getConfiguration());
-    this.configuredUseWAL = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL);
-    this.configuredGroupCommit = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
+    final ContextConfiguration configuration = database.getConfiguration();
+    // read before the values, as refreshConfiguredDurability() does: a write in between moves it past what is kept here
+    this.configuredAtModification = configuration.getModificationCount();
+    this.configuredWALFlush = WALFile.getWALFlushType(configuration);
+    this.configuredUseWAL = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL);
+    this.configuredGroupCommit = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
     this.embedded = database.getEmbedded() instanceof LocalDatabase local ? local : null;
     this.indexChanges = new TransactionIndexContext(database);
   }
@@ -639,6 +666,7 @@ public class TransactionContext implements Transaction {
 
     // #10712: THE COUNTERS A REPEATABLE_READ TRANSACTION PINS ARE ITS OWN, AS reset() ALSO SAYS
     snapshotBucketCounts = null;
+    snapshotReleased = false;
 
     status = STATUS.BEGUN;
     replicationBasePosition = -1L;
@@ -647,6 +675,10 @@ public class TransactionContext implements Transaction {
     if (unidirectionalEdgeChanges != null)
       unidirectionalEdgeChanges.transactionEnded();
     beginSequence = BEGIN_SEQUENCE.incrementAndGet();
+    beginInstant = Instant.now();
+    statementsBegun = 0;
+    // a statement that began this transaction from inside another (a script's BEGIN) ends past it: the statements of this one count
+    statementDepth = 0;
     indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequence();
     publishedCommitsAtBegin = database.getTransactionManager().getPublishedCommits();
     nestedPublications = 0;
@@ -693,6 +725,7 @@ public class TransactionContext implements Transaction {
       // Group commit: the WAL write and flush move out of the file locks, to resetAndFireCallbacks(). Only on this path, which is the
       // one that waits for it, and only with the asynchronous page flush: a synchronous one writes the pages to their data
       // files inside the 2nd phase, before any flush could have run
+      refreshConfiguredDurability();
       deferWALSync = configuredGroupCommit && embedded != null && isAsyncFlush();
       try {
         commit2ndPhase(phase1);
@@ -911,9 +944,36 @@ public class TransactionContext implements Transaction {
    * keeps its level after the transaction ended (a session restarts its transaction at it), so a read outside a transaction must not
    * pin pages or snapshots as a {@code REPEATABLE_READ} transaction does: nothing would ever release them, and every later read of the
    * thread, the next transaction's included, would answer from them.
+   * <p>
+   * A commit ends it before the transaction does, at its unique-key check: see {@link #releaseSnapshot()}.
    */
   public boolean isRepeatableRead() {
-    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive();
+    return isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ && isActive() && !snapshotReleased;
+  }
+
+  /**
+   * Ends the snapshot of a {@code REPEATABLE_READ} transaction that is committing: the pages it pinned are released and nothing is
+   * pinned any more, so every read from here on answers as under {@code READ_COMMITTED}. The commit calls it before its unique-key
+   * check, which asks about the state the commit is going to change, not about the one the application read (#14899): a key another
+   * transaction committed into the bucket index of another bucket is only in the current pages, and this transaction writes none of
+   * that index, so no page-version check would refuse it. Releasing everything, rather than the files the check is known to read,
+   * covers the records it loads too (a holder of the key, in whichever bucket).
+   * <p>
+   * The pages the transaction wrote are not released and keep the version they were read at, so the commit still refuses a
+   * concurrent change to a record it wrote. Every record is written by the time this runs: what follows writes index pages, on
+   * their current version as a {@code READ_COMMITTED} commit does, and the commit-time merges replay on a newer page only the
+   * record writes they can check byte for byte.
+   */
+  void releaseSnapshot() {
+    if (status != STATUS.COMMIT_1ST_PHASE)
+      return;
+    // CHECKED AT EVERY ISOLATION LEVEL, SO ANY COMMIT OF A UNIQUE KEY IN THE TESTS CATCHES A WRITE MOVED PAST THIS POINT
+    assert updatedRecords == null : "records must be written before the unique-key check of the commit (#14899)";
+    if (!isRepeatableRead())
+      return;
+    // NOT clear(): reset() tells an oversized table to replace by its size, which would be 0 by then
+    immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
+    snapshotReleased = true;
   }
 
   /** #5064: see the {@code remotelyCommitted} field - HA-layer only, call after quorum commit, before phase 2. */
@@ -1005,6 +1065,21 @@ public class TransactionContext implements Transaction {
       for (final RID rid : updatedRecords.keySet())
         target.add(rid);
     deletedRecordsInTx.forEach(target::add);
+  }
+
+  /**
+   * Adds to {@code target} the identity of every vertex this transaction created, has not deleted since and has not committed
+   * yet, in creation order (issue #14803). Costs one pass over the records the transaction created.
+   */
+  public void collectCreatedVertexIds(final List<RID> target) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    for (int i = 0; i < newRecords.size(); i++) {
+      final RID rid = newRecords.getIdentity(i);
+      if (rid == null || rid.getPosition() < 0 || isDeletedInTransaction(rid))
+        continue;
+      if (schema.getTypeByBucketId(rid.getBucketId()) instanceof VertexType)
+        target.add(rid);
+    }
   }
 
   /**
@@ -1168,6 +1243,8 @@ public class TransactionContext implements Transaction {
    * {@link GlobalConfiguration#TX_STATEMENT_SAVEPOINT_MAX_ENTRIES} disables them
    */
   public StatementSavepoint beginStatement() {
+    if (statementDepth++ == 0 && status == STATUS.BEGUN)
+      ++statementsBegun;
     if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
     StatementSavepoint savepoint = pooledStatement;
@@ -1176,6 +1253,34 @@ public class TransactionContext implements Transaction {
     savepoint.begin(statementJournalLimit);
     statement = savepoint;
     return savepoint;
+  }
+
+  /**
+   * The wall-clock instant this transaction began at, or {@code null} before the first {@link #begin}. It is the openCypher
+   * transaction clock ({@code datetime.transaction()}): fixed when the transaction begins, as in Neo4j, so every wall-clock reading
+   * taken in the transaction, by any statement, language or function, is at or after it (issue #15389).
+   */
+  public Instant getBeginInstant() {
+    return beginInstant;
+  }
+
+  /**
+   * How many statements have begun in this transaction since {@link #begin}: a statement begun through {@link #beginStatement} while
+   * no other runs is counted, a statement it runs is not. In Neo4j the statement clock of the first statement of a transaction is
+   * the transaction clock (issue #15389).
+   */
+  public int getStatementsBegun() {
+    return statementsBegun;
+  }
+
+  /**
+   * Takes the statements a transaction nested in this one ran, when it ends: they were statements of this transaction too, so a
+   * statement run after it is not the first one (issue #15389). They are moved, not copied: the nested context can be begun again
+   * by its own after-commit callbacks, and the sum over the open transactions stays what it was.
+   */
+  void inheritStatementsBegun(final TransactionContext nested) {
+    statementsBegun += nested.statementsBegun;
+    nested.statementsBegun = 0;
   }
 
   /** The savepoint of the statement running in this transaction, or null. */
@@ -1205,6 +1310,8 @@ public class TransactionContext implements Transaction {
    * writing, and that this one did not fail with, left its half in the transaction: it cannot be committed.
    */
   public void endStatement(final StatementSavepoint savepoint) {
+    if (statementDepth > 0)
+      --statementDepth;
     if (savepoint == null)
       return;
     // A statement that concluded the transaction it ran in (a script's own COMMIT) ended its savepoint with it: what it saw of the
@@ -1274,6 +1381,11 @@ public class TransactionContext implements Transaction {
   /** How many new records the context holds room for: what it keeps between transactions is bounded (issue #13479). */
   int getNewRecordsCapacity() {
     return newRecords.capacity();
+  }
+
+  /** The savepoint object the statements of this context reuse, or null when none ran yet. */
+  StatementSavepoint getPooledStatement() {
+    return pooledStatement;
   }
 
   int getInsertReservationCount() {
@@ -1649,7 +1761,10 @@ public class TransactionContext implements Transaction {
     if (thread != null)
       return thread;
     final Boolean database = embedded != null ? embedded.getUseWALSetting() : null;
-    return database != null ? database : configuredUseWAL;
+    if (database != null)
+      return database;
+    refreshConfiguredDurability();
+    return configuredUseWAL;
   }
 
   /**
@@ -1662,7 +1777,41 @@ public class TransactionContext implements Transaction {
     if (thread != null)
       return thread;
     final WALFile.FlushType database = embedded != null ? embedded.getWALFlushSetting() : null;
-    return database != null ? database : configuredWALFlush;
+    if (database != null)
+      return database;
+    refreshConfiguredDurability();
+    return configuredWALFlush;
+  }
+
+  /**
+   * Reads {@link GlobalConfiguration#TX_WAL}, {@link GlobalConfiguration#TX_WAL_FLUSH} and
+   * {@link GlobalConfiguration#TX_WAL_GROUP_COMMIT} from the database's configuration again when it changed since they were
+   * last read. This context lives as long as its thread works on the database, so the values read when it was built held
+   * for every later commit of that thread: {@code ALTER DATABASE `arcadedb.txWalFlush` 1} was stored and read back, and the
+   * commits went on without a flush until the database was reopened (issue #15265). One volatile read when nothing changed.
+   * <p>
+   * Called from the commit path, past the WAL point of no return included, so it never throws: a value that cannot be read
+   * (the constructor refuses it, issue #12817) keeps the previous one, reported once per change of the configuration.
+   */
+  private void refreshConfiguredDurability() {
+    final ContextConfiguration configuration = database.getConfiguration();
+    final long modification = configuration.getModificationCount();
+    if (modification == configuredAtModification)
+      return;
+    // stored first: a value that cannot be read is reported once, not at every commit until the setting is fixed
+    configuredAtModification = modification;
+    try {
+      final WALFile.FlushType walFlush = WALFile.getWALFlushType(configuration);
+      final boolean useWAL = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL);
+      final boolean groupCommit = configuration.getValueAsBoolean(GlobalConfiguration.TX_WAL_GROUP_COMMIT);
+      configuredWALFlush = walFlush;
+      configuredUseWAL = useWAL;
+      configuredGroupCommit = groupCommit;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot read the WAL settings of database '%s' after a change of its configuration, keeping WAL=%s, flush=%s: %s",
+          database.getName(), configuredUseWAL, configuredWALFlush, e.toString());
+    }
   }
 
   /** Releases the explicit and the commit file locks this transaction holds. Idempotent. */
@@ -1678,8 +1827,26 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  /**
+   * Rolls this transaction back with the interrupt flag of the thread CLEARED, and handed back afterwards (#13431), as a 2nd phase is
+   * concluded ({@link #concludePhase2}, #10521). The rollback reads files (the dictionary and every modified record are reloaded) and
+   * runs the after-completion callbacks, which commit work of their own, and an NIO channel that a thread with the flag set uses is
+   * closed under it ({@code ClosedByInterruptException}), for every thread of the database. A thread rolls back with the flag set
+   * whenever what it rolls back was cancelled: a session request that failed because it was interrupted (#12805), a terminated
+   * statement.
+   */
   @Override
   public void rollback() {
+    final boolean interrupted = Thread.interrupted();
+    try {
+      rollbackInternal();
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  private void rollbackInternal() {
     if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance()
           .log(this, Level.FINE, "Rollback transaction newPages=%s modifiedPages=%s (threadId=%d)", newPages, modifiedPages,
@@ -1761,18 +1928,10 @@ public class TransactionContext implements Transaction {
     reset();
 
     if (completion != null) {
-      if (completionOwner == Thread.currentThread()) {
-        // With the interrupt flag cleared, and handed back afterwards, as a 2nd phase is concluded (#10521): the work owed commits
-        // a transaction of its own, and a channel written by a thread with the flag set is closed under the write, for every
-        // thread of the database. A session request that failed because it was interrupted rolls back with the flag up (#12805)
-        final boolean interrupted = Thread.interrupted();
-        try {
-          fireOrDefer(null, false, completion);
-        } finally {
-          if (interrupted)
-            Thread.currentThread().interrupt();
-        }
-      } else
+      if (completionOwner == Thread.currentThread())
+        // With the interrupt flag cleared by rollback() (#12805, #13431): the work owed commits a transaction of its own
+        fireOrDefer(null, false, completion);
+      else
         LogManager.instance().log(this, Level.INFO,
             "Dropping %d after-completion callback(s) of a transaction rolled back by another thread than the one that carries it: "
                 + "the continuous aggregates they would have refreshed catch up at their next refresh",
@@ -1857,7 +2016,12 @@ public class TransactionContext implements Transaction {
     indexChanges.armEarlyUniqueCheck();
   }
 
-  /** Whether {@link #armEarlyUniqueCheck()} was called since this transaction began. Released by {@link #reset()}. */
+  /** Takes {@link #armEarlyUniqueCheck()} back: see {@link TransactionIndexContext#disarmEarlyUniqueCheck()}. */
+  public void disarmEarlyUniqueCheck() {
+    indexChanges.disarmEarlyUniqueCheck();
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force. Released by {@link #reset()} and by {@link #disarmEarlyUniqueCheck()}. */
   public boolean isEarlyUniqueCheckArmed() {
     return indexChanges.isEarlyUniqueCheckArmed();
   }
@@ -2079,7 +2243,17 @@ public class TransactionContext implements Transaction {
     }
     if (callbacks == null && completion == null)
       return;
-    final Runnable owed = () -> fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+    // Run by the driver once it has left its locks, on a thread whose flag nothing cleared (#13431): with the flag cleared and handed
+    // back, as where the transaction concludes (concludePhase2, rollback()), since the work owed commits a transaction of its own
+    final Runnable owed = () -> {
+      final boolean interrupted = Thread.interrupted();
+      try {
+        fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+      } finally {
+        if (interrupted)
+          Thread.currentThread().interrupt();
+      }
+    };
     final Runnable earlier = deferredCallbacks;
     if (earlier == null)
       deferredCallbacks = owed;
@@ -2580,9 +2754,12 @@ public class TransactionContext implements Transaction {
       // because PaginatedComponent is the only direct subclass of Component in the codebase.
       final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(pageId.getFileId());
       final boolean isNewPage = component == null || pageId.getPageNumber() >= component.getReadablePageCount();
-      if (!isNewPage)
+      if (!isNewPage) {
         // CACHE THE IMMUTABLE PAGE ONLY IF IT IS NOT NEW
         immutablePages.put(pageId, (ImmutablePage) page);
+        if (pinJournal != null)
+          pinJournal.add(pageId);
+      }
     }
 
     return page;
@@ -5015,7 +5192,7 @@ public class TransactionContext implements Transaction {
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
-      indexChanges.commit();
+      indexChanges.commit(this);
 
       // #11526: the index replay writes only the files addFilesToLock named, so what this finds is a file an enclosing frame of this
       // requester already holds (tryLockFiles leaves those out of lockedFiles: a sparse vector index flushing its own transaction
@@ -5301,7 +5478,7 @@ public class TransactionContext implements Transaction {
       // with the failed one, the fence write (made before the failed commit's reset() released those locks)
       // is visible here - it cannot append a WAL record targeting the same page version the orphaned record
       // already claims.
-      if (database.getEmbedded() instanceof LocalDatabase localDatabase && localDatabase.isFencedForRecovery())
+      if (database.isFencedForRecovery())
         throw new TransactionException(
             "Cannot commit: the database is fenced after a failure past the WAL commit point, close and reopen it to run recovery");
 
@@ -5735,7 +5912,7 @@ public class TransactionContext implements Transaction {
       // modified records are intentionally NOT reloaded: their in-memory content is exactly what the
       // cluster committed, so there is nothing to restore.
       reset();
-    else if (database.getEmbedded() instanceof LocalDatabase localDatabase && localDatabase.isFencedForRecovery()) {
+    else if (database.isFencedForRecovery()) {
       // A fence-REFUSED commit (this tx appended nothing; the fence came from an earlier failure) cannot
       // roll back its record state: rollback()'s record reload would hit the fence choke point itself and
       // replace the fence error with a confusing secondary failure. Release resources only - the database
@@ -5994,9 +6171,12 @@ public class TransactionContext implements Transaction {
     modifiedRecordsCache = clearOrReplace(modifiedRecordsCache, RECORDS_CACHE_CAPACITY);
     immutableRecordsCache = clearOrReplace(immutableRecordsCache, RECORDS_CACHE_CAPACITY);
     immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
+    pinJournal = null;
+    pinRecorders = 0;
     snapshotChunkChains = null;
     snapshotRecordContents = null;
     snapshotBucketCounts = null;
+    snapshotReleased = false;
     bucketRecordDelta.clear();
     if (deletedRecordsInTx.size() > DELETED_SET_CAPACITY * 3 / 4)
       deletedRecordsInTx = new RidHashSet(DELETED_SET_CAPACITY);
@@ -6049,20 +6229,74 @@ public class TransactionContext implements Transaction {
   }
 
   /**
-   * Drops the pages and records {@code REPEATABLE_READ} pinned for these files, so the next read of them is served from
-   * the committed state again. The pages this transaction modified are kept. Pages are pinned the first time they are
-   * read, so a transaction that read an index page before a commit and the record page after it holds two states that
-   * never coexisted (#9369); a caller that has caught that - an index entry whose record is gone - uses this to read both
-   * again against one state. This deliberately weakens the snapshot of those files for the rest of the transaction, and only
-   * a caller that detected a torn read may use it. {@code immutableRecordsCache} only holds records read through this
-   * transaction's pinned pages, never one it modified: those live in its modified-record bookkeeping, which this does not touch.
+   * Starts recording the pages this transaction pins, for a lookup that may find its read torn by a commit and has to release what
+   * it pinned to read again (#14558). Pages are pinned the first time they are read, so a lookup that read an index page before a
+   * commit and the record page after it holds two states that never coexisted (#9369); the fix is to read both again against one
+   * state, but only the pages the lookup pinned itself belong to the torn pair. The pages an earlier statement of the transaction
+   * pinned are the snapshot it was promised, and releasing them makes a second read of the same record answer another value, and a
+   * read-modify-write that read the old one commit over the newer.
+   * <p>
+   * Every call must be paired with {@link #endPinRecording(int)} in a {@code finally}. Recordings nest: a lookup that reads through
+   * another one gives its mark to its own {@link #releasePinsSince(int)} and leaves the outer one's pages in the journal.
+   *
+   * @return the mark to give to {@link #releasePinsSince(int)} and {@link #endPinRecording(int)}, or {@link #NOT_RECORDING} when
+   * the transaction is not {@code REPEATABLE_READ} and so pins nothing: both then do nothing
    */
-  public void unpinFiles(final Collection<Integer> fileIds) {
-    LogManager.instance().log(this, Level.FINE, "Releasing the pinned pages of files %s: a commit overlapped a read of this transaction", null, fileIds);
-    // A bucket is a file, so its id is the file id the pinned pages are keyed by
+  public int beginPinRecording() {
+    if (!isRepeatableRead())
+      return NOT_RECORDING;
+    if (pinJournal == null)
+      pinJournal = new ArrayList<>();
+    ++pinRecorders;
+    return pinJournal.size();
+  }
+
+  /**
+   * Releases the pages pinned since {@code mark} was taken by {@link #beginPinRecording()}, so the next read of them is served from
+   * the committed state again, and forgets them. The pages pinned before the mark and the pages this transaction modified are kept.
+   */
+  public void releasePinsSince(final int mark) {
+    if (mark < 0 || pinJournal == null || mark > pinJournal.size())
+      return;
+    final int size = pinJournal.size();
+    if (mark < size)
+      LogManager.instance().log(this, Level.FINE, "Releasing the %d pages pinned by a read that a commit overlapped", null, size - mark);
+    for (int i = size - 1; i >= mark; i--)
+      immutablePages.remove(pinJournal.get(i));
+    pinJournal.subList(mark, size).clear();
+  }
+
+  /** Ends the recording {@link #beginPinRecording()} started; the journal is dropped with the last one. */
+  public void endPinRecording(final int mark) {
+    if (mark < 0 || pinRecorders == 0)
+      return;
+    if (--pinRecorders == 0)
+      pinJournal = null;
+  }
+
+  /**
+   * Drops the page of the record {@code bucketId:position} this {@code REPEATABLE_READ} transaction pinned, so the next read of the
+   * record is served from the committed state. For a caller that was told by the page itself that it is stale: an index entry names
+   * a record the pinned page does not hold, because the record was created after the page was pinned (#13159). It deliberately weakens
+   * the snapshot of that ONE page, and only a caller that detected a torn read may use it.
+   */
+  public void unpinPageOf(final int bucketId, final long position) {
+    if (database.getSchema().getBucketByIdIfExists(bucketId) instanceof LocalBucket bucket)
+      immutablePages.remove(new PageId(database, bucketId, (int) (position / bucket.getMaxRecordsInPage())));
+  }
+
+  /**
+   * Drops the pages {@code REPEATABLE_READ} pinned for these index files, so the next read of them is served from the committed state
+   * again. The pages this transaction modified are kept. For a caller that has caught an index that disagrees with the records read
+   * through it, or with itself (a RID list that changed hands): the index is read again against the state the records are in. Index
+   * files only: the pages of a bucket hold the records the transaction read earlier, which a caller must never release wholesale
+   * (#14558), see {@link #unpinPageOf(int, long)} and {@link #releasePinsSince(int)}. {@code immutableRecordsCache} is not touched: it
+   * holds the immutable records this transaction wrote, never one read through a pinned page, and a page of an index has no record.
+   */
+  public void unpinIndexFiles(final Collection<Integer> fileIds) {
+    LogManager.instance().log(this, Level.FINE, "Releasing the pinned pages of index files %s: a read of this transaction found them torn", null, fileIds);
     final Set<Integer> files = new HashSet<>(fileIds);
     immutablePages.values().removeIf(page -> files.contains(page.getPageId().getFileId()));
-    immutableRecordsCache.values().removeIf(r -> files.contains(r.getIdentity().getBucketId()));
   }
 
   public void removeFile(final int fileId) {
@@ -6141,6 +6375,45 @@ public class TransactionContext implements Transaction {
     // setting existed and documented exactly that, but nothing read it and every explicit lock silently used the
     // commit-time budget instead (issue #7121).
     explicitLockedFiles = lockFilesInOrder(filesToLock, GlobalConfiguration.EXPLICIT_LOCK_TIMEOUT);
+  }
+
+  /** Whether the explicit lock of this transaction ({@code LOCK TYPE} / {@code LOCK BUCKET}) holds {@code fileId}. */
+  public boolean holdsExplicitLockOn(final int fileId) {
+    final List<Integer> locked = explicitLockedFiles;
+    return locked != null && containsFileId(locked, fileId);
+  }
+
+  /**
+   * Takes files that did not exist, or were not known as part of what the application locked, when the explicit lock was
+   * acquired into it, so the commit finds them covered (issue #15542: the super-node stripe pool a promotion inside the
+   * transaction creates, or finds created since, for a type the application locked). They are acquired out of the lock order,
+   * on top of the locks held, so none is waited for beyond {@link #LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS}, as for the late
+   * joiners of the commit: a file another transaction holds answers false, with every file this call took released again, and
+   * the caller does without the work that needed them. A file an enclosing frame of the same requester holds answers false too:
+   * only that frame may release it.
+   *
+   * @return whether every file is now covered by the explicit lock; false as well when the transaction holds no explicit lock
+   */
+  public boolean tryExtendExplicitLock(final int[] fileIds) {
+    final List<Integer> locked = explicitLockedFiles;
+    if (locked == null)
+      return false;
+
+    final TransactionManager manager = database.getTransactionManager();
+    final Object requester = captureRequester();
+    final int heldBefore = locked.size();
+    for (final int fileId : fileIds) {
+      if (containsFileId(locked, fileId))
+        continue;
+      if (manager.tryLockFile(fileId, LATE_JOINER_IN_PLACE_LOCK_TIMEOUT_MS, requester) != LockManager.LOCK_STATUS.YES) {
+        final List<Integer> taken = locked.subList(heldBefore, locked.size());
+        manager.unlockFilesInOrder(new ArrayList<>(taken), requester);
+        taken.clear();
+        return false;
+      }
+      locked.add(fileId);
+    }
+    return true;
   }
 
   /**
@@ -7252,6 +7525,12 @@ public class TransactionContext implements Transaction {
     if (unidirectionalEdgeTargets != null && explicitLockedFiles == null)
       unidirectionalEdgeTargets.forEach(target -> modifiedFiles.add((int) (target >>> UNIDIRECTIONAL_TARGET_BUCKET_SHIFT)));
 
+    // #15359: the same holds for the vertices this transaction named by a RID it read (#15007). A delete is published before the
+    // deleting commit records it (TransactionManager.recordsDeleted), while it holds the lock of the vertex's bucket: without that
+    // lock the check could run in between, find nothing recorded, and commit a relationship to the RID of a vertex that is gone
+    if (verticesReadByRid != null && explicitLockedFiles == null)
+      verticesReadByRid.forEach((bucketId, position) -> modifiedFiles.add(bucketId));
+
     for (final Integer fid : newPageCounters.keySet())
       modifiedFiles.add(fid);
 
@@ -7392,7 +7671,7 @@ public class TransactionContext implements Transaction {
       // TreeSet: deterministic name ordering, so a multi-file violation always reads the same.
       final Set<String> resourceNames = left.stream().map(fileId -> database.getSchema().getFileById(fileId).getName())
           .collect(Collectors.toCollection(TreeSet::new));
-      throw new TransactionException(
+      throw new ExplicitLockViolationException(
           "Cannot commit transaction because not all the modified resources were locked: " + resourceNames);
     }
   }
@@ -7445,7 +7724,7 @@ public class TransactionContext implements Transaction {
       final Set<String> resourceNames = left.stream().map(fileId -> database.getSchema().getFileById(fileId).getName())
           .collect(Collectors.toSet());
 
-      throw new TransactionException(
+      throw new ExplicitLockViolationException(
           "Cannot commit transaction because not all the modified resources were locked: " + resourceNames);
     }
 
@@ -7562,7 +7841,8 @@ public class TransactionContext implements Transaction {
    * deleted by a commit after this transaction began, unless this transaction created the vertex there. For a write that names a
    * vertex by a RID it read (the other end of a relationship it re-creates): once that vertex is deleted, its RID can be taken by a
    * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
-   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too.
+   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too. The commit locks the
+   * bucket of the vertex for the check (#15359), so a delete that is published but not yet recorded is waited for.
    */
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
     if (verticesReadByRid == null)

@@ -54,11 +54,13 @@ import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -386,8 +388,15 @@ public class RemoteHttpComponent extends RWLockContext {
     this.stickyTransactionServer = server;
   }
 
+  /**
+   * The server the open remote transaction is bound to, or {@code null} outside one. An HTTP session lives on the node that
+   * answered {@code begin}, so every request of the transaction (commands, queries, commit, rollback) has to reach that node
+   * whatever the strategy: under {@code ROUND_ROBIN} a command that was leader-preferred went to the leader while the session was
+   * on the node the client is connected to, and the leader answered "Remote transaction ... not found or expired" (issue #13330).
+   * Set by {@code RemoteDatabase.begin()} and released with the session.
+   */
   private Pair<String, Integer> getStickyPin() {
-    return connectionStrategy == CONNECTION_STRATEGY.STICKY ? stickyTransactionServer : null;
+    return stickyTransactionServer;
   }
 
   Pair<String, Integer> getLeaderServer() {
@@ -443,7 +452,7 @@ public class RemoteHttpComponent extends RWLockContext {
     return getNextReplicaAddress();
   }
 
-  /** The server a raw request ({@link #getUrl(String)}) is routed to: the sticky pin, else the current server. */
+  /** The server a raw request ({@link #getUrl(String)}) is routed to: the server of the open transaction, else the current server. */
   Pair<String, Integer> getRoutedServer() {
     final Pair<String, Integer> pin = getStickyPin();
     return pin != null ? pin : new Pair<>(currentServer, currentPort);
@@ -463,7 +472,7 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   // Routing for query/command traffic. RemoteDatabase.begin/commit/rollback build
-  // their URLs through getUrl() instead - any STICKY routing change must update both paths.
+  // their URLs through getUrl() instead - any transaction pin routing change must update both paths.
   Object httpCommand(final String method,
       final String extendedURL,
       final String operation,
@@ -1379,9 +1388,21 @@ public class RemoteHttpComponent extends RWLockContext {
     return false;
   }
 
+  /**
+   * A database name as one segment of a URL path: a space, a quote or a '#', '?' or ';' inside a name the server accepts
+   * would otherwise end the path early or make the request URI invalid. A space is written as {@code %20}: the '+' that
+   * {@link URLEncoder} writes for it means a space in a query string only, in a path the server reads it as a plus sign.
+   * No name gives no segment, which leaves the answer to the server as before.
+   */
+  static String pathSegment(final String name) {
+    if (name == null)
+      return null;
+    return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
+  }
+
   // Routing for raw httpClient.send() callers (RemoteDatabase.begin/commit/rollback).
-  // Regular query/command traffic flows through httpCommand() - any STICKY routing
-  // change must update both paths.
+  // Regular query/command traffic flows through httpCommand() - any transaction pin
+  // routing change must update both paths.
   protected String getUrl(final String command) {
     final Pair<String, Integer> pin = getStickyPin();
     final String host = pin != null ? pin.getFirst() : currentServer;

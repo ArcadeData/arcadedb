@@ -187,6 +187,8 @@ public class SelectExecutionPlanner {
    * search are computed from it), and so must not be reused for another set of parameters.
    */
   private              boolean           planDependsOnInputParameters;
+  // the types answered from their sub types alone because they had no record of their own when planned (issue #14905)
+  private              List<String>      typesWithoutOwnRecords;
   /**
    * Set when {@link #rewriteRangeMinMaxAsOrderedFetch} turned {@code SELECT min(a) FROM T WHERE a > ?} into an ordered
    * fetch of {@code a} limited to one row: the column the fetch publishes, and the one the statement asked for.
@@ -487,6 +489,15 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The LIMIT a fetch sub-plan may stop at, as a number: 0 (no limit) when there is none, or when its value is known only at run
+   * time (see {@link Limit#getPlanningValue(CommandContext)}, issue #14675).
+   */
+  private int fetchLimitValue(final CommandContext context) {
+    final Limit limit = fetchLimit();
+    return limit != null ? limit.getPlanningValue(context) : 0;
+  }
+
+  /**
    * Plans the read side of an UPDATE or DELETE: {@code SELECT FROM <target> WHERE <where>}. The synthetic SELECT is its own
    * original statement, so the plan lands in the execution plan cache under its text and the next execution of the same
    * UPDATE/DELETE (or of the identical SELECT) takes a copy instead of planning again (issue #9207). Honors the cache
@@ -526,18 +537,8 @@ public class SelectExecutionPlanner {
 
     init(context);
 
-    // Try to get the limit value for the execution plan
-    // If it depends on runtime context (e.g., LET variables), use 0 for now
-    int limitValue = 0;
-    try {
-      if (statement.getLimit() != null)
-        limitValue = statement.getLimit().getValue(context);
-    } catch (final Exception e) {
-      // Limit value depends on runtime context, use 0 for now
-      limitValue = 0;
-    }
-
-    final SelectExecutionPlan selectExecutionPlan = new SelectExecutionPlan(context, limitValue);
+    final Limit limit = statement.getLimit();
+    final SelectExecutionPlan selectExecutionPlan = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
 
     // A statement whose own text proves that it cannot return a row is answered without touching the storage. This is
     // read off the clauses as the statement wrote them, before optimizeQuery() rearranges them into index searches.
@@ -559,18 +560,7 @@ public class SelectExecutionPlanner {
 
     info.buckets = calculateTargetBuckets(info, context);
 
-    // Try to get the limit value for the fetch execution plan
-    // If it depends on runtime context (e.g., LET variables), use 0 for now
-    int fetchLimitValue = 0;
-    try {
-      if (fetchLimit() != null)
-        fetchLimitValue = fetchLimit().getValue(context);
-    } catch (final Exception e) {
-      // Limit value depends on runtime context, use 0 for now
-      fetchLimitValue = 0;
-    }
-
-    info.fetchExecutionPlan = new SelectExecutionPlan(context, fetchLimitValue);
+    info.fetchExecutionPlan = new SelectExecutionPlan(context, fetchLimitValue(context));
 
     handleFetchFromTarget(selectExecutionPlan, info, context);
 
@@ -607,10 +597,14 @@ public class SelectExecutionPlanner {
   }
 
   private void cachePlan(final SelectExecutionPlan plan, final CommandContext context, final boolean useCache, final long planningEpoch) {
-    if (useCache && !context.isProfiling() && statement.executionPlanCanBeCached() && !planDependsOnInputParameters && plan.canBeCached())
+    if (useCache && !context.isProfiling() && statement.executionPlanCanBeCached() && !planDependsOnInputParameters && plan.canBeCached()) {
+      // a copy of the plan answers a later execution only while those types still have no record of their own
+      if (typesWithoutOwnRecords != null)
+        plan.setTypesWithoutOwnRecords(typesWithoutOwnRecords.toArray(new String[0]));
       // The planningEpoch re-check happens atomically inside put(), under the same lock as invalidate(), so a DDL
       // racing this call can never be missed the way two separately-locked calls could (#6671).
       context.getDatabase().getExecutionPlanCache().put(statement.getOriginalStatement(), plan, planningEpoch);
+    }
   }
 
   /**
@@ -960,9 +954,11 @@ public class SelectExecutionPlanner {
         || info.projection.getItems().size() != 1) {
       return false;
     }
-    // THE PROJECTION MUST BE THE AGGREGATE ITSELF: count(*) + 1 SPLITS INTO count(*) PLUS A "+ 1" PROJECTED AFTER IT (ISSUE #8976)
+    // THE PROJECTION MUST BE THE AGGREGATE ITSELF: count(*) + 1 SPLITS INTO count(*) PLUS A "+ 1" PROJECTED AFTER IT (ISSUE #8976),
+    // AND A CASE, A FUNCTION CALL OR A LIST OVER count(*) INTO count(*) PLUS THAT EXPRESSION READING ITS ALIAS (ISSUE #14846)
     final MathExpression projectionMath = info.projection.getItems().getFirst().getExpression().getMathExpression();
-    if (!(projectionMath instanceof BaseExpression projectionBase) || projectionBase.getModifier() != null)
+    if (!(projectionMath instanceof BaseExpression projectionBase) || projectionBase.getModifier() != null ||//
+        !(projectionBase.isBaseIdentifier() || projectionBase.expression != null && projectionBase.expression.isBaseIdentifier()))
       return false;
     final ProjectionItem item = info.aggregateProjection.getItems().getFirst();
     return "count(*)".equalsIgnoreCase(item.getExpression().toString());
@@ -1391,7 +1387,9 @@ public class SelectExecutionPlanner {
         if (item.getExpression() != null && item.getExpression().isEarlyCalculated(context)) {
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getExpression());
-        } else if (item.getQuery() != null && !item.getQuery().refersToParent()) {
+        } else if (item.getQuery() != null && !isCorrelated(item.getQuery(), info)) {
+          // A QUERY THAT READS A PER-RECORD LET ($a, NOT ONLY $parent) IS CORRELATED TOO (ISSUE #14722). THE ITEMS ALREADY MOVED
+          // TO THE GLOBAL LET ARE OUT OF THE CLAUSE, SO A QUERY READING ONLY THOSE STAYS GLOBAL
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getQuery(), -1);
         }
@@ -1822,6 +1820,15 @@ public class SelectExecutionPlanner {
           break;
         }
 
+    // The same holds for a projected item that is not a GROUP BY key (SELECT g, v GROUP BY g): the aggregated row of the unsplit path
+    // holds only the keys, so the item answered null, where the split gives it a value of the group as an aggregate beside it does (#14843)
+    if (!isSplitted && info.groupBy != null && info.groupBy.getItems() != null)
+      for (final ProjectionItem item : info.projection.getItems())
+        if (!item.isAll() && !item.exclude && !isGroupByKey(item, info.groupBy)) {
+          isSplitted = true;
+          break;
+        }
+
     // AN AGGREGATE ONLY IN ORDER BY (SELECT k ... GROUP BY k ORDER BY count(*)) ALSO NEEDS THE SPLIT (WITHOUT A GROUP BY THE QUERY KEEPS ITS PER-RECORD SHAPE), addOrderByProjections() ADDS ITS PARTS (#8973)
     if (!isSplitted && info.groupBy != null && canAddOrderByProjections(info))
       for (final OrderByItem orderItem : info.orderBy.getItems())
@@ -1832,6 +1839,10 @@ public class SelectExecutionPlanner {
 
     //split for aggregate projections
     final AggregateProjectionSplit result = new AggregateProjectionSplit();
+    // CARRIED $ COLUMNS (#14875) BY THEIR ORIGINAL ALIAS, SO A GROUP BY NAMING THAT ALIAS STILL GROUPS ON THE PROJECTED COLUMN, AND BY
+    // THE TEXT OF THEIR EXPRESSION, SO A GROUP BY ON THE SAME $ VARIABLE GROUPS ON THE CARRIED COLUMN INSTEAD OF EVALUATING IT TWICE
+    Map<String, Identifier> carriedAliases = null;
+    Map<String, Identifier> carriedKeys = null;
     for (final ProjectionItem item : info.projection.getItems()) {
       result.reset();
       if (isAggregate(item, context)) {
@@ -1844,10 +1855,34 @@ public class SelectExecutionPlanner {
         aggregate.getItems().addAll(result.getAggregate());
         preAggregate.getItems().addAll(result.getPreAggregate());
       } else {
+        final Identifier alias = item.getProjectionAlias();
+        if (info.groupBy != null && alias.getStringValue().startsWith("$")) {
+          // A $ COLUMN READ BACK BY NAME AFTER THE AGGREGATION RESOLVES TO THE CONTEXT VARIABLE BEFORE THE ROW: A LET KEY ANSWERED THE
+          // LAST RECORD'S VALUE FOR EVERY GROUP. CARRY IT UNDER A GENERATED ALIAS AND NAME IT BACK ONLY IN THE FINAL PROJECTION (#14875)
+          isSplitted = true;
+          final Identifier carried = new Identifier(GeneratedAlias.PREFIX + "LET_KEY$$$_" + preAggregate.getItems().size());
+          final ProjectionItem preItem = item.copy();
+          preItem.setAlias(carried);
+          preAggregate.getItems().add(preItem);
+          aggregate.getItems().add(projectionFromAlias(carried));
+          postAggregate.getItems().add(new ProjectionItem(new Expression(carried), alias, null));
+          if (carriedAliases == null)
+            carriedAliases = new HashMap<>();
+          carriedAliases.putIfAbsent(alias.getStringValue(), carried);
+          if (item.nestedProjection == null && item.getExpression() != null && item.getExpression().isBaseIdentifier()) {
+            if (carriedKeys == null)
+              carriedKeys = new HashMap<>();
+            carriedKeys.putIfAbsent(item.getExpression().toString(), carried);
+          }
+          continue;
+        }
         preAggregate.getItems().add(item);
+        // AN EXCLUDED ITEM (!secret) IS NEVER WRITTEN: FORWARDING ITS ALIAS WOULD READ IT BACK AS A NULL COLUMN OF THE OUTPUT
+        if (item.exclude)
+          continue;
         //also push the alias forward in the chain
         final ProjectionItem aggItem = new ProjectionItem();
-        aggItem.setExpression(new Expression(item.getProjectionAlias()));
+        aggItem.setExpression(new Expression(alias));
         aggregate.getItems().add(aggItem);
         postAggregate.getItems().add(aggItem);
       }
@@ -1866,7 +1901,7 @@ public class SelectExecutionPlanner {
       }
       info.projection = postAggregate;
 
-      addGroupByExpressionsToProjections(info, context);
+      addGroupByExpressionsToProjections(info, context, carriedAliases, carriedKeys);
     } else
       handleGroupByNoSplit(info, context);
   }
@@ -1877,7 +1912,7 @@ public class SelectExecutionPlanner {
 
     for (Expression exp : info.groupBy.getItems()) {
       if (exp.isAggregate(context))
-        throw new CommandExecutionException("Cannot group by an aggregate function");
+        throw new CommandSemanticException("Cannot group by an aggregate function");
 
       final ProjectionItem newItem = new ProjectionItem();
       newItem.setExpression(exp);
@@ -1889,6 +1924,17 @@ public class SelectExecutionPlanner {
 
       info.aggregateProjection.getItems().add(newItem);
     }
+  }
+
+  private static boolean isGroupByKey(final ProjectionItem item, final GroupBy groupBy) {
+    final Expression expression = item.getExpression();
+    if (expression == null || !expression.isBaseIdentifier())
+      return false;
+    final String name = expression.getDefaultAlias().getStringValue();
+    for (final Expression key : groupBy.getItems())
+      if (name.equals(key.getDefaultAlias().getStringValue()))
+        return true;
+    return false;
   }
 
   private static boolean isAggregate(final ProjectionItem item, final CommandContext context) {
@@ -1905,7 +1951,8 @@ public class SelectExecutionPlanner {
    * if GROUP BY is performed on an expression that is not explicitly in the pre-aggregate projections, then that expression has to
    * be put in the pre-aggregate (only here, in subsequent steps it's removed)
    */
-  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context) {
+  private static void addGroupByExpressionsToProjections(final QueryPlanningInfo info, final CommandContext context,
+      final Map<String, Identifier> carriedAliases, final Map<String, Identifier> carriedKeys) {
     if (info.groupBy == null || info.groupBy.getItems() == null || info.groupBy.getItems().size() == 0) {
       return;
     }
@@ -1913,10 +1960,19 @@ public class SelectExecutionPlanner {
     int nextAliasCount = 0;
     for (final Expression exp : info.groupBy.getItems()) {
       if (exp.isAggregate(context)) {
-        throw new CommandExecutionException("Cannot group by an aggregate function");
+        throw new CommandSemanticException("Cannot group by an aggregate function");
       }
       boolean found = false;
-      if (info.preAggregateProjection != null) {
+      // A PROJECTION ALIAS WINS OVER THE EXPRESSION OF A CARRIED COLUMN, AS IT DID BEFORE THE $ COLUMNS WERE CARRIED (#14875): FIRST
+      // THE ORIGINAL ALIAS OF A CARRIED COLUMN, THEN THE ALIASES STILL IN THE PRE-AGGREGATE PROJECTION, ONLY THEN THE CARRIED EXPRESSION
+      if (carriedAliases != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedAliases.get(exp.getDefaultAlias().getStringValue());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
+        }
+      }
+      if (!found && info.preAggregateProjection != null) {
         for (final String alias : info.preAggregateProjection.getAllAliases()) {
           //if it's a simple identifier and it's the same as one of the projections in the query,
           //then the projection itself is used for GROUP BY without recalculating; in all the other cases, it is evaluated separately
@@ -1925,6 +1981,13 @@ public class SelectExecutionPlanner {
             newGroupBy.getItems().add(exp);
             break;
           }
+        }
+      }
+      if (!found && carriedKeys != null && exp.isBaseIdentifier()) {
+        final Identifier carried = carriedKeys.get(exp.toString());
+        if (carried != null) {
+          found = true;
+          newGroupBy.getItems().add(new Expression(carried));
         }
       }
       if (!found) {
@@ -1951,21 +2014,22 @@ public class SelectExecutionPlanner {
    */
   private static void extractSubQueries(final QueryPlanningInfo info) {
     final SubQueryCollector collector = new SubQueryCollector();
-    if (info.perRecordLetClause != null)
-      info.perRecordLetClause.extractSubQueries(collector);
-
     int i = 0;
-    int j = 0;
-    for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet()) {
-      final Identifier alias = entry.getKey();
-      final Statement query = entry.getValue();
-      if (query.refersToParent())
-        addRecordLevelLet(info, alias, query, -1);
-      else
-        addGlobalLet(info, alias, query, i++);
-
+    if (info.perRecordLetClause != null) {
+      // ONE ITEM AT A TIME: A CORRELATED SUBQUERY LIFTED OUT OF AN ITEM GOES RIGHT BEFORE THAT ITEM, SO THE ITEMS ARE EVALUATED
+      // ONCE PER ROW IN DECLARATION ORDER AND EACH SEES THE ONES BEFORE IT (ISSUE #14723)
+      final List<LetItem> items = info.perRecordLetClause.getItems();
+      for (int pos = 0; pos < items.size(); pos++) {
+        items.get(pos).extractSubQueries(collector);
+        for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet())
+          if (isCorrelated(entry.getValue(), info)) {
+            SubQueryCollector.computedPerRecord(entry.getKey());
+            addRecordLevelLet(info, entry.getKey(), entry.getValue(), pos++);
+          } else
+            addGlobalLet(info, entry.getKey(), entry.getValue(), i++);
+        collector.reset();
+      }
     }
-    collector.reset();
 
     if (info.whereClause != null)
       info.whereClause.extractSubQueries(collector);
@@ -1982,11 +2046,22 @@ public class SelectExecutionPlanner {
     for (final Map.Entry<Identifier, Statement> entry : collector.getSubQueries().entrySet()) {
       final Identifier alias = entry.getKey();
       final Statement query = entry.getValue();
-      if (query.refersToParent() || readsAPerRecordLet(query, info))
+      if (isCorrelated(query, info)) {
+        SubQueryCollector.computedPerRecord(alias);
         addRecordLevelLet(info, alias, query, -1);
-      else
+      } else
         addGlobalLet(info, alias, query, -1);
     }
+  }
+
+  /**
+   * Whether a subquery must be evaluated for every record rather than once: it reads {@code $parent}, or a variable this
+   * statement's per-record LET computes. The alias of a correlated subquery is then marked as computed per record
+   * ({@link SubQueryCollector#computedPerRecord}): the collector already does it for a {@code $parent} subquery, not for one
+   * that reads a per-record LET, which it cannot see (issue #13378).
+   */
+  private static boolean isCorrelated(final Statement query, final QueryPlanningInfo info) {
+    return query.refersToParent() || readsAPerRecordLet(query, info);
   }
 
   /**
@@ -2075,14 +2150,14 @@ public class SelectExecutionPlanner {
         // Handle single Result object (e.g., from $parent.$current)
         if (variableValue instanceof Result resultVal) {
           if (resultVal.isElement()) {
-            rids.add(resultVal.toElement().getIdentity());
+            rids.add(savedIdentity(resultVal.toElement()));
           } else if (resultVal.getIdentity().isPresent()) {
             rids.add(resultVal.getIdentity().get());
           }
         }
         // Handle single Identifiable object
         else if (variableValue instanceof Identifiable identifiable) {
-          rids.add(identifiable.getIdentity());
+          rids.add(savedIdentity(identifiable));
         }
         // Handle single RID object
         else if (variableValue instanceof RID rid) {
@@ -2092,9 +2167,9 @@ public class SelectExecutionPlanner {
         else if (variableValue instanceof Collection<?> records) {
           for (Object o : records) {
             if (o instanceof Identifiable identifiable)
-              rids.add(identifiable.getIdentity());
+              rids.add(savedIdentity(identifiable));
             else if (o instanceof Result result1 && result1.isElement())
-              rids.add(result1.toElement().getIdentity());
+              rids.add(savedIdentity(result1.toElement()));
             else if (o instanceof RID rid)
               rids.add(rid);
           }
@@ -2124,7 +2199,7 @@ public class SelectExecutionPlanner {
           }
           // Handle variable containing an Identifiable
           else if (variableValue instanceof Identifiable identifiable) {
-            info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(identifiable.getIdentity()), context));
+            info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(savedIdentity(identifiable)), context));
             return;
           }
           // A projection row has no record to load: the step reads it as it is (issue #14674)
@@ -2139,7 +2214,7 @@ public class SelectExecutionPlanner {
               if (item instanceof RID rid)
                 rids.add(rid);
               else if (item instanceof Identifiable identifiable)
-                rids.add(identifiable.getIdentity());
+                rids.add(savedIdentity(identifiable));
               else if (item instanceof Result resultItem && resultItem.getIdentity().isPresent())
                 rids.add(resultItem.getIdentity().get());
               else if (item instanceof String strItem && strItem.startsWith("#"))
@@ -2151,8 +2226,14 @@ public class SelectExecutionPlanner {
             }
           }
           // Handle variable containing a type name string (no '#' prefix)
-          else if (variableValue instanceof String typeName) {
+          if (variableValue instanceof String typeName)
             target.setIdentifier(new Identifier(typeName));
+          else {
+            // Any other value (a single record row, as a FOREACH variable or `LET r = $t[0]` holds inside a block planned
+            // when it runs, a Map, a collection without records) is resolved as a variable unset at plan time is, never
+            // looked up as a type named "$..." (issue #14954)
+            info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
+            return;
           }
         } else {
           // Variable not available at plan creation time (e.g., script LET variable).
@@ -2167,8 +2248,12 @@ public class SelectExecutionPlanner {
       final AndBlock ridRangeConditions = extractRidRanges(info.flattenedWhereClause, context);
       if (ridRangeConditions != null && !ridRangeConditions.isEmpty()) {
         info.ridRangeConditions = ridRangeConditions;
-        filterBuckets = filterBuckets.stream()
-            .filter(x -> clusterMatchesRidRange(x, ridRangeConditions, context.getDatabase(), context)).collect(Collectors.toSet());
+        if (filterBuckets instanceof BucketIdSet byId)
+          // by id, as the set holds them (issue #12758)
+          filterBuckets = byId.filter(bucketId -> bucketMatchesRidRange(bucketId, ridRangeConditions, context));
+        else
+          filterBuckets = filterBuckets.stream()
+              .filter(x -> clusterMatchesRidRange(x, ridRangeConditions, context.getDatabase(), context)).collect(Collectors.toSet());
       }
       handleTypeAsTarget(info.fetchExecutionPlan, filterBuckets, info, context);
     } else if (target.getBucket() != null) {
@@ -2195,7 +2280,7 @@ public class SelectExecutionPlanner {
       final List<InternalExecutionPlan> plans = new ArrayList<>();
       for (final InputParameter param : target.getInputParams()) {
         final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-            fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+            fetchLimitValue(context));
         handleInputParamAsTarget(subPlan, info.buckets, info, param, context);
         plans.add(subPlan);
       }
@@ -2251,7 +2336,10 @@ public class SelectExecutionPlanner {
 
   private boolean clusterMatchesRidRange(final String bucketName, final AndBlock ridRangeConditions, final Database database,
       final CommandContext context) {
-    final int thisClusterId = database.getSchema().getBucketByName(bucketName).getFileId();
+    return bucketMatchesRidRange(database.getSchema().getBucketByName(bucketName).getFileId(), ridRangeConditions, context);
+  }
+
+  private boolean bucketMatchesRidRange(final int thisClusterId, final AndBlock ridRangeConditions, final CommandContext context) {
     for (final BooleanExpression ridRangeCondition : ridRangeConditions.getSubBlocks()) {
       if (ridRangeCondition instanceof BinaryCondition condition) {
         final BinaryCompareOperator operator = condition.getOperator();
@@ -2339,6 +2427,26 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The RID of a record used as a target. A record that was never saved has none: it is the caller's mistake (a document built with
+   * {@code newDocument()} and passed as a parameter or held in a variable, or {@code $record} of a BEFORE CREATE trigger, which runs
+   * before the record is stored), a client error instead of a {@code NullPointerException} or a target silently skipped.
+   */
+  public static RID savedIdentity(final Identifiable record) {
+    return savedIdentity(record.getIdentity());
+  }
+
+  /**
+   * The RID of a target record, refused with the same client error as {@link #savedIdentity(Identifiable)} when the record was never
+   * saved and so has none ({@code null}).
+   */
+  public static RID savedIdentity(final RID rid) {
+    if (rid == null)
+      throw new InvalidArgumentException("Invalid target: a record that is not saved yet (or is embedded in another record) has no RID and"
+          + " cannot be the target of a statement. Save it first (for example, $record of a BEFORE CREATE trigger is not saved yet)");
+    return rid;
+  }
+
+  /**
    * The refusal of a parameter bound as a target to a value no target can be: the caller's mistake, a client error (issue #12795,
    * where it answered 500).
    */
@@ -2371,7 +2479,7 @@ public class SelectExecutionPlanner {
       item.setIdentifier(new Identifier(string));
       handleTypeAsTarget(result, filterClusters, from, info, context);
     } else if (paramValue instanceof Identifiable identifiable) {
-      final RID orid = identifiable.getIdentity();
+      final RID orid = savedIdentity(identifiable);
 
       final Rid rid = new Rid();
       final PInteger bucket = new PInteger();
@@ -2392,7 +2500,7 @@ public class SelectExecutionPlanner {
       //try list of RIDs
       final List<Rid> rids = new ArrayList<>();
       for (final Object x : iterable) {
-        final RID orid = SelectExecutionPlanner.collectionTargetElement(x, paramValue, context).getIdentity();
+        final RID orid = savedIdentity(SelectExecutionPlanner.collectionTargetElement(x, paramValue, context));
         final Rid rid = new Rid();
         final PInteger bucket = new PInteger();
         bucket.setValue(orid.getBucketId());
@@ -2437,7 +2545,8 @@ public class SelectExecutionPlanner {
     // A RID naming a bucket this schema does not know is in none of the filter's buckets
     // Fully qualified like the other lookups here: the SQL parser's Bucket node is the imported one
     final com.arcadedb.engine.Bucket bucket = context.getDatabase().getSchema().getBucketByIdIfExists(resolved.getBucketId());
-    return bucket != null && filterClusters.contains(bucket.getName());
+    // by id when the filter holds the buckets of a type that way: a concurrent ALTER TYPE ... NAME renames them (issue #12758)
+    return bucket != null && BucketIdSet.includes(filterClusters, bucket);
   }
 
   private void handleNoTarget(final SelectExecutionPlan result, final CommandContext context) {
@@ -2666,41 +2775,76 @@ public class SelectExecutionPlanner {
     }
   }
 
+  /**
+   * Chains the per-record LET items once each, in the order of the clause: declaration order, with every subquery lifted out of
+   * an item right before it and those lifted out of the WHERE, the projection, the ORDER BY or the GROUP BY after them all
+   * ({@link #extractSubQueries}). Each item therefore sees the value every item before it computed for the same row, and is
+   * computed once (issue #14723).
+   */
   private void handleLet(final SelectExecutionPlan plan, final QueryPlanningInfo info, final CommandContext context) {
-    if (info.perRecordLetClause != null) {
-      List<LetItem> items = info.perRecordLetClause.getItems();
-      items = sortLet(items, this.statement.getLetClause());
-      if (!plan.steps.isEmpty()) {
-        for (final LetItem item : items) {
-          if (item.getExpression() != null)
-            plan.chain(new LetExpressionStep(item.getVarName(), item.getExpression(), context));
-          else
-            plan.chain(new LetQueryStep(item.getVarName(), item.getQuery(), statement, context));
-        }
-      } else {
+    if (info.perRecordLetClause == null)
+      return;
 
-        boolean containsSubQuery = false;
-        for (final LetItem item : items) {
-          if (item.getExpression() != null) {
-            info.fetchExecutionPlan.chain(
-                new LetExpressionStep(item.getVarName().copy(), item.getExpression().copy(), context));
-          } else {
-            info.fetchExecutionPlan.chain(
-                new LetQueryStep(item.getVarName().copy(), item.getQuery().copy(), statement, context));
-            containsSubQuery = true;
-          }
-        }
+    final boolean inFetchPlan = plan.steps.isEmpty();
+    final SelectExecutionPlan target = inFetchPlan ? info.fetchExecutionPlan : plan;
+    final List<LetItem> items = info.perRecordLetClause.getItems();
+    // A VARIABLE AN ITEM READS BEFORE A LATER ITEM ASSIGNS IT READS NULL ON EVERY ROW, NOT THE VALUE THE PREVIOUS ROW LEFT IN THE
+    // CONTEXT SHARED BY THE ROWS (ISSUE #14724): ONE RESET PER SUCH VARIABLE, AT THE HEAD OF THE ROW'S CHAIN
+    for (final Identifier forward : forwardReferences(items, info))
+      target.chain(new LetExpressionStep(forward, nullExpression(), context));
 
-        if (containsSubQuery) {
-          // RE-EXECUTE THE EXPRESSION IF THERE IS ANY SUB-QUERY. THIS IS A MUST BECAUSE THERE IS NO CONCEPT OF DEPENDENCY BETWEEN LETS
-          for (final LetItem item : items) {
-            if (item.getExpression() != null)
-              info.fetchExecutionPlan.chain(
-                  new LetExpressionStep(item.getVarName().copy(), item.getExpression().copy(), context));
-          }
+    for (final LetItem item : items) {
+      final Identifier varName = inFetchPlan ? item.getVarName().copy() : item.getVarName();
+      if (item.getExpression() != null)
+        target.chain(new LetExpressionStep(varName, inFetchPlan ? item.getExpression().copy() : item.getExpression(), context));
+      else
+        target.chain(new LetQueryStep(varName, inFetchPlan ? item.getQuery().copy() : item.getQuery(), statement, context));
+    }
+  }
+
+  /**
+   * The variables of the per-record LET that an item reads before a later item assigns them (forward references), each once,
+   * but not one a global LET or an earlier item (or the reading item itself) also assigns: that one already holds this row's
+   * value when it is read. Read from the rendered item, as {@link #readsAPerRecordLet} does, so the answer can only be too
+   * generous, which costs one step per row setting to null a variable that is assigned later anyway. Plan time only.
+   */
+  private static List<Identifier> forwardReferences(final List<LetItem> items, final QueryPlanningInfo info) {
+    List<Identifier> result = null;
+    for (int index = 0; index < items.size() - 1; index++) {
+      final LetItem item = items.get(index);
+      final String rendered = String.valueOf(item.getExpression() != null ? item.getExpression() : item.getQuery());
+      final List<String> names = variableNamesIn(rendered);
+      if (names.isEmpty())
+        continue;
+      // A SUBQUERY CAN READ THE VARIABLE WITHOUT ITS SIGIL, AS $parent.a
+      final boolean readsParent = names.contains("parent");
+
+      for (int j = index + 1; j < items.size(); j++) {
+        final Identifier later = items.get(j).getVarName();
+        final String name = withoutSigil(later.getStringValue());
+        if ((names.contains(name) || readsParent && mentionsWord(rendered, name)) && !declaresVariable(info.globalLetClause,
+            later.getStringValue()) && !declaredUpTo(items, index, name)) {
+          if (result == null)
+            result = new ArrayList<>(2);
+          if (!result.contains(later))
+            result.add(later);
         }
       }
     }
+    return result == null ? Collections.emptyList() : result;
+  }
+
+  private static boolean declaredUpTo(final List<LetItem> items, final int index, final String name) {
+    for (int i = 0; i <= index; i++)
+      if (name.equals(withoutSigil(items.get(i).getVarName().getStringValue())))
+        return true;
+    return false;
+  }
+
+  private static Expression nullExpression() {
+    final Expression expression = new Expression();
+    expression.isNull = true;
+    return expression;
   }
 
   private List<LetItem> sortLet(final List<LetItem> items, final LetClause letClause) {
@@ -2894,7 +3038,7 @@ public class SelectExecutionPlanner {
     // WHERE @rid IN [<RID list>], fetch the records directly by RID address instead of
     // scanning the whole type. This is always cheaper than an index lookup, so it is checked
     // before the index-based paths below. See issue #5824.
-    if (handleTypeWithRidFilter(plan, identifier, info, context))
+    if (handleTypeWithRidFilter(plan, identifier, docType, info, context))
       return;
 
     // A lightweight edge allocates no record, so a scan of the edge type's buckets, an index, or an indexed
@@ -2929,17 +3073,17 @@ public class SelectExecutionPlanner {
     }
 
     if (handleTypeAsTargetWithIndexedFunction(plan, effectiveClusters, identifier, info, context)) {
-      plan.chain(new FilterByTypeStep(identifier, context));
+      plan.chain(new FilterByTypeStep(identifier, docType, context));
       return;
     }
 
     if (handleTypeAsTargetWithIndex(plan, identifier, effectiveClusters, info, context)) {
-      plan.chain(new FilterByTypeStep(identifier, context));
+      plan.chain(new FilterByTypeStep(identifier, docType, context));
       return;
     }
 
     if (info.orderBy != null && handleClassWithIndexForSortOnly(plan, identifier, effectiveClusters, info, context)) {
-      plan.chain(new FilterByTypeStep(identifier, context));
+      plan.chain(new FilterByTypeStep(identifier, docType, context));
       return;
     }
 
@@ -3160,8 +3304,8 @@ public class SelectExecutionPlanner {
    *
    * @return true if the optimization was applied
    */
-  private boolean handleTypeWithRidFilter(final SelectExecutionPlan plan, final Identifier identifier, final QueryPlanningInfo info,
-      final CommandContext context) {
+  private boolean handleTypeWithRidFilter(final SelectExecutionPlan plan, final Identifier identifier, final DocumentType docType,
+      final QueryPlanningInfo info, final CommandContext context) {
     if (info.flattenedWhereClause == null || info.flattenedWhereClause.size() != 1)
       return false; // OR at the top level: other branches may match records outside this RID set
 
@@ -3219,7 +3363,7 @@ public class SelectExecutionPlanner {
       // execution - see EmptyStep.canBeCached()'s "DON'T TOUCH" comment for exactly this hazard, and
       // issue #5855.
       plan.chain(new FetchFromRidsStep(expr, context));
-      plan.chain(new FilterByTypeStep(identifier, context));
+      plan.chain(new FilterByTypeStep(identifier, docType, context));
 
       final List<BooleanExpression> remaining = new ArrayList<>(andBlock.getSubBlocks());
       // The literal/parameter shapes resolve to exactly the RIDs the condition accepts, so the fetch step fully
@@ -3555,6 +3699,8 @@ public class SelectExecutionPlanner {
     // fall back to the caller's filterClusters. The union of bucket names across blocks is the
     // pruned set the OR-disjuncts collectively need to cover.
     final Set<String> derivedBuckets = new HashSet<>();
+    // the same buckets by file id, which a concurrent rename of the type cannot change (issue #12758)
+    final IntHashSet derivedBucketIds = new IntHashSet();
     // A plan depends on the values of its parameters when a parameter sits in a block that binds every partition coordinate:
     // pruning then happens or not, and to which bucket, by the value bound (a null prunes nothing, another value prunes to
     // its own bucket). A block that leaves a coordinate open never prunes, whatever is bound, so its plan can be cached.
@@ -3647,8 +3793,9 @@ public class SelectExecutionPlanner {
         return filterClusters;  // Strategy returned an out-of-range index; abort defensively.
       }
       derivedBuckets.add(typeBuckets.get(bucketIndex).getName());
+      derivedBucketIds.add(typeBuckets.get(bucketIndex).getFileId());
       if (!docType.getSubTypes().isEmpty())
-        addSubTypeBuckets(docType, partitionProps, keyValues, derivedBuckets, new HashSet<>());
+        addSubTypeBuckets(docType, partitionProps, keyValues, derivedBuckets, derivedBucketIds, new HashSet<>());
       prunedOnParameter |= parameterInBlock;
     }
 
@@ -3664,7 +3811,10 @@ public class SelectExecutionPlanner {
       return filterClusters;
 
     final Set<String> result;
-    if (filterClusters == null || filterClusters.contains("*")) {
+    if (filterClusters instanceof BucketIdSet byId) {
+      // the buckets of the type target, a superset of the ones derived from its own buckets: kept by id (issue #12758)
+      result = byId.filter(derivedBucketIds::contains);
+    } else if (filterClusters == null || filterClusters.contains("*")) {
       result = derivedBuckets;
     } else {
       final Set<String> intersected = new HashSet<>(derivedBuckets);
@@ -3695,11 +3845,15 @@ public class SelectExecutionPlanner {
     // lookup to detect.
     if (!result.isEmpty()) {
       final IntHashSet bucketFileIds = new IntHashSet(result.size());
-      for (final String bucketName : result) {
-        final com.arcadedb.engine.Bucket bucket = context.getDatabase().getSchema().getBucketByNameIfExists(bucketName);
-        if (bucket != null)
-          bucketFileIds.add(bucket.getFileId());
-      }
+      if (result instanceof BucketIdSet byId)
+        for (final int bucketId : byId.idList())
+          bucketFileIds.add(bucketId);
+      else
+        for (final String bucketName : result) {
+          final com.arcadedb.engine.Bucket bucket = context.getDatabase().getSchema().getBucketByNameIfExists(bucketName);
+          if (bucket != null)
+            bucketFileIds.add(bucket.getFileId());
+        }
       if (!bucketFileIds.isEmpty()) {
         context.setVariable(CommandContext.PARTITION_PRUNED_BUCKET_FILE_IDS_VAR, bucketFileIds);
         context.setVariable(CommandContext.PARTITION_PRUNED_TYPE_NAME_VAR, docType.getName());
@@ -3715,22 +3869,28 @@ public class SelectExecutionPlanner {
    * contributes the bucket its own strategy derives for the key, or all of its buckets when it cannot prune (the same rule
    * {@code TypeIndex#getIndexesByKeys} applies to the index sub-indexes). A sub type whose partition mapping is stale, or that has
    * no bucket, answers -1 there, so all of its buckets are read, as the type itself is when its own mapping is stale.
-   * {@code visited} keeps a sub type reached by two paths of a multiple inheritance from being derived twice.
+   * {@code visited} keeps a sub type reached by two paths of a multiple inheritance from being derived twice. The buckets are
+   * collected by name and by file id: the ids are what a statement on the type, whose buckets are held by id, is narrowed with, so
+   * a rename of the type cannot take a bucket out of the narrowing (issue #12758).
    */
   private static void addSubTypeBuckets(final DocumentType docType, final List<String> partitionProps, final Object[] keyValues,
-      final Set<String> derivedBuckets, final Set<DocumentType> visited) {
+      final Set<String> derivedBuckets, final IntHashSet derivedBucketIds, final Set<DocumentType> visited) {
     for (final DocumentType subType : docType.getSubTypes()) {
       if (!visited.add(subType))
         continue;
       // FQN on purpose: the file's Bucket import is the SQL parser AST node, see derivePartitionPrunedClusters
       final List<com.arcadedb.engine.Bucket> subBuckets = subType.getBuckets(false);
       final int subBucketIndex = subType.getBucketIndexByKeys(partitionProps, keyValues, false);
-      if (subBucketIndex > -1 && subBucketIndex < subBuckets.size())
-        derivedBuckets.add(subBuckets.get(subBucketIndex).getName());
-      else
-        for (final com.arcadedb.engine.Bucket subBucket : subBuckets)
+      if (subBucketIndex > -1 && subBucketIndex < subBuckets.size()) {
+        final com.arcadedb.engine.Bucket subBucket = subBuckets.get(subBucketIndex);
+        derivedBuckets.add(subBucket.getName());
+        derivedBucketIds.add(subBucket.getFileId());
+      } else
+        for (final com.arcadedb.engine.Bucket subBucket : subBuckets) {
           derivedBuckets.add(subBucket.getName());
-      addSubTypeBuckets(subType, partitionProps, keyValues, derivedBuckets, visited);
+          derivedBucketIds.add(subBucket.getFileId());
+        }
+      addSubTypeBuckets(subType, partitionProps, keyValues, derivedBuckets, derivedBucketIds, visited);
     }
   }
 
@@ -4027,7 +4187,7 @@ public class SelectExecutionPlanner {
     } catch (final IllegalArgumentException e) {
       return Long.MIN_VALUE;
     } catch (final DateTimeParseException e) {
-      throw new CommandExecutionException("Cannot parse timestamp: '" + value + "'", e);
+      throw new InvalidArgumentException("Cannot parse timestamp: '" + value + "'", e);
     }
   }
 
@@ -5124,7 +5284,7 @@ public class SelectExecutionPlanner {
               bestIndex.additionalRangeCondition, true, context);
 
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           List<Integer> filterClusterIds = null;
           if (filterClusters != null)
@@ -5152,7 +5312,7 @@ public class SelectExecutionPlanner {
         } else {
           FetchFromTypeExecutionStep step = new FetchFromTypeExecutionStep(typez.getName(), filterClusters, context, true);
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           if (!block.getSubBlocks().isEmpty()) {
             if (refersToLet(block.getSubBlocks(), info.perRecordLetClause)) {
@@ -5250,7 +5410,7 @@ public class SelectExecutionPlanner {
           }
         } else {
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           if (!block.getSubBlocks().isEmpty()) {
             // Same guard as every sibling branch: a residual that reads a per-record LET variable has to be filtered
@@ -5588,10 +5748,16 @@ public class SelectExecutionPlanner {
     if (filterClusters == null)
       return true;
     final Schema schema = context.getDatabase().getSchema();
-    final Set<Integer> filtered = new HashSet<>(filterClusters.size());
-    for (final String bucketName : filterClusters)
-      if (bucketName != null && schema.existsBucket(bucketName))
-        filtered.add(schema.getBucketByName(bucketName).getFileId());
+    final Set<Integer> filtered;
+    if (filterClusters instanceof BucketIdSet byId)
+      // by id, as the set holds them (issue #12758)
+      filtered = new HashSet<>(byId.idList());
+    else {
+      filtered = new HashSet<>(filterClusters.size());
+      for (final String bucketName : filterClusters)
+        if (bucketName != null && schema.existsBucket(bucketName))
+          filtered.add(schema.getBucketByName(bucketName).getFileId());
+    }
     RIDFilter ridFilter = null;
     for (final Integer bucketId : type.getBucketIds(true)) {
       if (filtered.contains(bucketId))
@@ -5840,8 +6006,12 @@ public class SelectExecutionPlanner {
    * Quoted runs - string literals and backtick-quoted identifiers - are skipped whole, so nothing inside one is
    * read as a reference. Erring here is one-directional by construction: a real {@code $name} always survives the
    * scan, so the answer can only ever be too generous, and too generous costs an optimisation rather than a row.
+   * <p>
+   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE or projection reads a variable, which is what
+   * decides whether the walk depends on the depth a record is reached at (issue #15109). The same one-directional error holds
+   * there: too generous costs a re-walk, never a row.
    */
-  private static List<String> variableNamesIn(final String rendered) {
+  static List<String> variableNamesIn(final String rendered) {
     List<String> names = null;
 
     for (int i = 0; i < rendered.length(); ++i) {
@@ -5897,7 +6067,8 @@ public class SelectExecutionPlanner {
     final List<Integer> ids = clazz.getBucketIds(true);
     final List<Integer> filtered = new ArrayList<>();
     for (Integer id : ids) {
-      if (filterClusters.contains(db.getSchema().getBucketById(id).getName()))
+      // by id when the set holds them so (issue #12758)
+      if (filterClusters instanceof BucketIdSet byId ? byId.containsId(id) : filterClusters.contains(db.getSchema().getBucketById(id).getName()))
         filtered.add(id);
     }
 
@@ -5956,7 +6127,7 @@ public class SelectExecutionPlanner {
       // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked in order, the index
       // repeats the records with several elements and misses those with none, whichever of its properties is sorted on, and
       // the null sub-plan below only adds the records whose properties are all null (issue #12518)
-      if (hasExpandedProperty(indexFields))
+      if (IndexSearchDescriptor.hasExpandedProperty(indexFields))
         continue;
       if (indexFields.size() < info.orderBy.getItems().size()) {
         continue;
@@ -5984,8 +6155,7 @@ public class SelectExecutionPlanner {
 
         List<Integer> filterClusterIds = null;
         if (filterClusters != null)
-          filterClusterIds = filterClusters.stream()
-              .map(name -> context.getDatabase().getSchema().getBucketByName(name).getFileId()).mapToInt(i -> i).boxed().toList();
+          filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
         // Check if the index has NULL_STRATEGY.INDEX - if so, NULLs are already in the index. The same goes when no record
         // can hold a null for the first indexed property: it is NOTNULL, or the WHERE clause filters nulls out (#8664)
@@ -6055,18 +6225,40 @@ public class SelectExecutionPlanner {
     if (projection == null || projection.getItems() == null)
       return name;
 
-    ProjectionItem match = null;
-    for (final ProjectionItem projectionItem : projection.getItems()) {
-      if (projectionItem.isAll() || !name.equals(projectionItem.getProjectionAliasAsString()))
-        continue;
-      if (match != null)
-        // two items under one name: which one the sort sees is not for the index to guess
-        return null;
-      match = projectionItem;
-    }
+    final ProjectionItem match = uniqueItemByAlias(projection, name);
     if (match == null)
       return name;
-    final Expression expression = match.getExpression();
+    if (match == AMBIGUOUS_ITEM)
+      return null;
+    final String resolved = baseIdentifierName(match);
+    if (resolved == null || info.preAggregateProjection == null)
+      return resolved;
+
+    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
+    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
+    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
+  }
+
+  /** Answered by {@link #uniqueItemByAlias} for two items under one name: which one the sort sees is not for the index to guess. */
+  private static final ProjectionItem AMBIGUOUS_ITEM = new ProjectionItem();
+
+  private static ProjectionItem uniqueItemByAlias(final Projection projection, final String alias) {
+    if (projection.getItems() == null)
+      return null;
+    ProjectionItem match = null;
+    for (final ProjectionItem projectionItem : projection.getItems()) {
+      if (projectionItem.isAll() || !alias.equals(projectionItem.getProjectionAliasAsString()))
+        continue;
+      if (match != null)
+        return AMBIGUOUS_ITEM;
+      match = projectionItem;
+    }
+    return match;
+  }
+
+  private static String baseIdentifierName(final ProjectionItem item) {
+    final Expression expression = item.getExpression();
     return expression != null && expression.isBaseIdentifier() ? expression.getDefaultAlias().getStringValue() : null;
   }
 
@@ -6301,23 +6493,40 @@ public class SelectExecutionPlanner {
 
     final Collection<DocumentType> subTypes = typez.getSubTypes();
 
+    // the middle types a sub type recorded are not read from their sub types alone when a sibling gives the index up
+    final int recordedBefore = typesWithoutOwnRecords == null ? 0 : typesWithoutOwnRecords.size();
     final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
     for (final DocumentType subType : subTypes) {
-      final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
-          context);
-      if (subSteps == null || subSteps.isEmpty())
+      final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
+      if (subSteps == null || subSteps.isEmpty()) {
+        if (typesWithoutOwnRecords != null)
+          typesWithoutOwnRecords.subList(recordedBefore, typesWithoutOwnRecords.size()).clear();
         return false;
+      }
 
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-          fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+          fetchLimitValue(context));
       subSteps.forEach(x -> subPlan.chain(x));
       subTypePlans.add(subPlan);
     }
     if (!subTypePlans.isEmpty()) {
       plan.chain(new ParallelExecStep(subTypePlans, context));
+      noOwnRecords(typez);
       return true;
     }
     return false;
+  }
+
+  /**
+   * Records that the plan reads {@code type} from its sub types alone, which holds only while the type has no record of its own:
+   * the plan is still cached, and a copy taken from the cache is checked for it (issue #14905).
+   */
+  private void noOwnRecords(final DocumentType type) {
+    if (typesWithoutOwnRecords == null)
+      typesWithoutOwnRecords = new ArrayList<>(2);
+    final String name = type.getName();
+    if (!typesWithoutOwnRecords.contains(name))
+      typesWithoutOwnRecords.add(name);
   }
 
   /**
@@ -6358,21 +6567,36 @@ public class SelectExecutionPlanner {
 
       final List<InternalExecutionPlan> subTypePlans = new ArrayList<>();
       for (final DocumentType subType : subTypes) {
-        final List<ExecutionStepInternal> subSteps = handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info,
-            context);
+        final List<ExecutionStepInternal> subSteps = subTypeIndexSteps(subType, subTypes.size(), filterBuckets, info, context);
         if (subSteps == null || subSteps.isEmpty()) {
           return null;
         }
         final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-            fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+            fetchLimitValue(context));
         subSteps.forEach(subPlan::chain);
         subTypePlans.add(subPlan);
       }
       if (!subTypePlans.isEmpty()) {
         result.add(new ParallelExecStep(subTypePlans, context));
+        noOwnRecords(typez);
       }
     }
     return result.isEmpty() ? null : result;
+  }
+
+  /**
+   * The index plan of one of {@code siblings} sub types. The rows of several sub types are concatenated one sub type after the
+   * other, so none of their index searches may claim the ORDER BY: each is in order, their concatenation is not (issue #14910).
+   */
+  private List<ExecutionStepInternal> subTypeIndexSteps(final DocumentType subType, final int siblings,
+      final Set<String> filterBuckets, final QueryPlanningInfo info, final CommandContext context) {
+    final boolean concatenated = info.subTypesConcatenated;
+    info.subTypesConcatenated = concatenated || siblings > 1;
+    try {
+      return handleTypeAsTargetWithIndexRecursive(subType.getName(), filterBuckets, info, context);
+    } finally {
+      info.subTypesConcatenated = concatenated;
+    }
   }
 
   /**
@@ -6484,7 +6708,7 @@ public class SelectExecutionPlanner {
           continue;
         // A BY ITEM/KEY/VALUE property holds one entry per element and none for an empty collection: walked, the index repeats
         // records and misses others. The whole-index walk could pick it, so its presence keeps the current plan there too
-        if (hasExpandedProperty(properties)) {
+        if (IndexSearchDescriptor.hasExpandedProperty(properties)) {
           expandedLeadingIndex = true;
           continue;
         }
@@ -6584,7 +6808,7 @@ public class SelectExecutionPlanner {
     final List<Object[]> keys = new ArrayList<>();
     try {
       final List<String> properties = index.getPropertyNames();
-      if (hasExpandedProperty(properties))
+      if (IndexSearchDescriptor.hasExpandedProperty(properties))
         return -1;
 
       // p IS NOT NULL reads the whole index (issue #12285)
@@ -6675,7 +6899,7 @@ public class SelectExecutionPlanner {
   private static long countRangeEntries(final IndexSearchDescriptor search, final TypeIndex index, final long cap,
       final CommandContext context) {
     final List<String> properties = index.getPropertyNames();
-    if (properties.size() != 1 || hasExpandedProperty(properties))
+    if (properties.size() != 1 || IndexSearchDescriptor.hasExpandedProperty(properties))
       return -1;
 
     final List<BooleanExpression> conditions = new ArrayList<>(2);
@@ -6758,14 +6982,6 @@ public class SelectExecutionPlanner {
     return value == null || MultiValue.isMultiValue(value) ? NO_BOUND : value;
   }
 
-  /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
-  private static boolean hasExpandedProperty(final List<String> indexProperties) {
-    for (final String property : indexProperties)
-      if (!Index.basePropertyName(property).equals(property))
-        return true;
-    return false;
-  }
-
   private static long countUpTo(final IndexCursor cursor, final long max) {
     try (cursor) {
       long entries = 0;
@@ -6797,17 +7013,14 @@ public class SelectExecutionPlanner {
       } else {
         filterClusterIds = clazz.getBucketIds(true);
       }
-      final boolean indexOrderApplied =
-          orderAsc != null && info.orderBy != null && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+      final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           indexOrderApplied ? null : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
       }
-
-      if (indexOrderApplied)
-        info.orderApplied = true;
 
       if (needsFilterStep(desc.getRemainingCondition(), context)) {
         if (refersToPerRecordLet(info, desc.getRemainingCondition())) {
@@ -6825,6 +7038,9 @@ public class SelectExecutionPlanner {
         } else
           result.add(new FilterStep(createWhereFrom(desc.getRemainingCondition()), context));
       }
+      // Claimed only once the plan is kept: the return above gives it up for a scan, which has to sort (issue #14910)
+      if (indexOrderApplied)
+        info.orderApplied = true;
     } else {
       // Defensive, and not reachable through a SELECT today: handleTypeAsTargetWithIndexedFunction() runs first at
       // both call sites and claims every multi-block WHERE whose branches all have an index or call an indexed function (an OR with a
@@ -7044,12 +7260,11 @@ public class SelectExecutionPlanner {
     final List<InternalExecutionPlan> subPlans = new ArrayList<>();
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-          fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+          fetchLimitValue(context));
       subPlan.chain(new FetchFromIndexStep(desc.index, desc.keyCondition, desc.additionalRangeCondition, context));
       List<Integer> filterClusterIds = null;
       if (filterClusters != null)
-        filterClusterIds = filterClusters.stream().map(name -> context.getDatabase().getSchema().getBucketByName(name).getFileId())
-            .mapToInt(i -> i).boxed().toList();
+        filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
       subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       if (desc.requiresMultipleIndexLookups()) {
@@ -7114,9 +7329,8 @@ public class SelectExecutionPlanner {
     if (holdsFoldedKeys(index))
       return null;
     final List<String> indexProperties = index.getPropertyNames();
-    for (final String property : indexProperties)
-      if (!Index.basePropertyName(property).equals(property))
-        return null;
+    if (IndexSearchDescriptor.hasExpandedProperty(indexProperties))
+      return null;
 
     final AndBlock keyFilter = new AndBlock();
     boolean allEquality = true;
@@ -7321,7 +7535,7 @@ public class SelectExecutionPlanner {
         || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
       return null;
     final List<String> properties = index.getPropertyNames();
-    if (properties.size() != 1 || hasExpandedProperty(properties))
+    if (properties.size() != 1 || IndexSearchDescriptor.hasExpandedProperty(properties))
       return null;
     final String propertyName = properties.getFirst();
 
@@ -8502,6 +8716,10 @@ public class SelectExecutionPlanner {
       return subQuery;
     if (info.whereClause == null || info.whereClause.getBaseExpression() == null)
       return subQuery;
+    // The TRAVERSE plan chains its SKIP and LIMIT after the traverse step, so a filter pushed into that step would make them count matching rows only
+    // (issue #14762): the outer WHERE must filter what the LIMIT left, not the other way round.
+    if (traverse.getLimit() != null || traverse.getSkip() != null)
+      return subQuery;
     // Conservative: skip if WHERE references parent scope, LET variables, or $current/$parent - any variable at all.
     if (info.whereClause.refersToParent())
       return subQuery;
@@ -8692,14 +8910,13 @@ public class SelectExecutionPlanner {
       } else {
         final String className = item.getIdentifier().getStringValue();
         final DocumentType typez = db.getSchema().getType(className);
-        final int[] bucketIds = typez.getBuckets(true).stream().mapToInt(com.arcadedb.engine.Bucket::getFileId).toArray();
-        for (final int bucketId : bucketIds) {
-          final String bucketName = db.getSchema().getBucketById(bucketId).getName();
-          if (bucketName != null) {
-            buckets.add(bucketName);
-          }
-        }
+        // BY ID, NOT BY NAME (issue #12758): ALTER TYPE ... NAME renames the buckets while the statement is planned, and a name
+        // read here no longer matched the one the steps read a moment later, which left the bucket out of the plan
+        return new BucketIdSet(db.getSchema(),
+            typez.getBuckets(true).stream().mapToInt(com.arcadedb.engine.Bucket::getFileId).toArray());
       }
+      // only a $variable target gets here (a type target returned above): it names no bucket, the RIDs it resolved to were added
+      // to the target instead
       return buckets;
     }
 

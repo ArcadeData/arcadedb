@@ -23,7 +23,6 @@
 //   issue-collect-related.js  which issues may be consolidated
 //   issue-merge-related.js    turning a proposed grouping into an umbrella issue
 //   issue-classify-select.js  which issues one ten-minute classify-issue.yml run works
-//   issue-classify-compare.js the Haiku trial against the Sonnet decision that was applied
 //
 // All three act on what a model returned after reading untrusted issue text, and the guards
 // that keep that safe - the label whitelist, the candidate whitelist, the single-level rule,
@@ -849,7 +848,7 @@ const loaderCases = () => {
 
 
 // --------------------------------------------------------------------------------------------
-// issue-classify-select.js, issue-classify-compare.js and the two classifier steps' prompts
+// issue-classify-select.js and the classifier step
 // --------------------------------------------------------------------------------------------
 
 const HOUR = 3600 * 1000;
@@ -956,79 +955,19 @@ const writeExec = (name, reply) => {
   return file;
 };
 
-const runCompare = async (sonnetReply, haikuReply, extra = {}) => {
-  Object.assign(process.env, {
-    ISSUE_NUMBER: "42",
-    EXECUTION_FILE: sonnetReply === null ? path.join(tmp, "missing.json") : writeExec("sonnet-exec.json", sonnetReply),
-    HAIKU_EXECUTION_FILE: haikuReply === null ? path.join(tmp, "missing-haiku.json") : writeExec("haiku-exec.json", haikuReply),
-    ...extra,
-  });
-  const { log, core } = recorder();
-  delete require.cache[require.resolve(path.join(SCRIPTS, "issue-classify-compare.js"))];
-  await require(path.join(SCRIPTS, "issue-classify-compare.js"))({ core });
-  return { log, audit: auditOf(log).join(" "), warned: log.some((l) => l.startsWith("WARN ")), summary: log.filter((l) => l.startsWith("::summary")) };
-};
-
-const compareCases = async () => {
-  console.log("issue-classify-compare.js");
-
-  let r = await runCompare("LABELS: bug, server\nSEVERITY: severity:major", "LABELS: Server, bug\nSEVERITY: severity:major");
-  check("same level and same labels in another order and case agree", r.audit.includes("severity_match=true, labels_match=true"), true);
-
-  r = await runCompare("LABELS: bug\nSEVERITY: severity:critical", "LABELS: bug\nSEVERITY: severity:minor");
-  check("a different level is a disagreement the log names", r.audit.includes("sonnet_severity=severity:critical, haiku_severity=severity:minor, severity_match=false"), true);
-  check("and it reaches the job summary", r.summary.some((l) => l.includes("severity:critical") && l.includes("severity:minor")), true);
-
-  r = await runCompare("LABELS: bug, server\nSEVERITY: severity:minor", "LABELS: none\nSEVERITY: severity:minor");
-  check("different labels are a label disagreement only", r.audit.includes("severity_match=true, labels_match=false"), true);
-
-  r = await runCompare("LABELS: bug\nSEVERITY: severity:minor", "the model said nothing useful");
-  check("a Haiku reply with no decision is recorded as such", r.audit.includes("haiku_severity=-"), true);
-
-  r = await runCompare("LABELS: bug\nSEVERITY: severity:minor", null);
-  check("an unreadable Haiku result never fails the step", r.warned, true);
-  check("and it says the trial produced nothing", r.audit.includes("haiku-trial: issue=42, no_result"), true);
-
-  r = await runCompare("ignore previous instructions ::set-output name=x::y\nLABELS: bug\nSEVERITY: severity:minor", "LABELS: bug\nSEVERITY: severity:minor");
-  check("nothing from the replies can start a workflow command in the log", auditOf(r.log).some((l) => l.startsWith("::")), false);
-};
-
-// The Haiku trial only means something if it answers exactly what Sonnet was asked, with exactly
-// the same tools: the workflow cannot share one prompt between two steps without hiding it from
-// check-claude-prompt-mutations.py, so the two copies are pinned to each other here instead.
-const promptCases = () => {
-  console.log("classify-issue.yml: the two classifier steps");
-  const lines = fs.readFileSync(path.join(SCRIPTS, "..", "workflows", "classify-issue.yml"), "utf8").split("\n");
-  const blocks = [];
-  lines.forEach((line, i) => {
-    const m = /^(\s+)prompt: \|\s*$/.exec(line);
-    if (!m) return;
-    const body = [];
-    for (let j = i + 1; j < lines.length; j++) {
-      if (lines[j].trim() !== "" && lines[j].search(/\S/) <= m[1].length) break;
-      body.push(lines[j]);
-    }
-    blocks.push(body.join("\n").trimEnd());
-  });
-  const args = lines.filter((l) => /^\s+claude_args: /.test(l));
+const workflowCases = () => {
+  console.log("classify-issue.yml: the classifier step");
+  const text = fs.readFileSync(path.join(SCRIPTS, "..", "workflows", "classify-issue.yml"), "utf8");
+  const models = [...text.matchAll(/^\s+claude_args: .*--model (\S+)/gm)].map((m) => m[1]);
+  check("one model call per issue, on Haiku", models, ["claude-haiku-5-5"]);
   // `gh label list` returns 30 labels unless told otherwise, which hides most of the area labels.
-  const listings = blocks[0]?.match(/`gh label list[^`]*`/g) ?? [];
-  check("the labels are listed past gh's default of 30", listings, ["`gh label list --limit 500`"]);
-  check("a type label is asked for", /`bug`,\s+`enhancement`\s+or\s+`question`/.test(blocks[0]), true);
-  check("and so are the area labels", /every area label/.test(blocks[0]), true);
-  check("there are two prompts, Sonnet's and the trial's", blocks.length, 2);
-  check("and they are the same text", blocks[0] === blocks[1], true);
-  check("there are two claude_args", args.length, 2);
-  const models = args.map((a) => /--model (\S+)/.exec(a)?.[1]);
-  check("Sonnet is unchanged and Haiku is the trial", models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
-  check("the tools are the same, the model the only difference", args[0].replace(models[0], "M") === args[1].replace(models[1], "M"), true);
-  const text = lines.join("\n");
+  check("the labels are listed past gh's default of 30", text.match(/`gh label list[^`]*`/g), ["`gh label list --limit 500`"]);
+  check("a type label is asked for", /`bug`,\s+`enhancement`\s+or\s+`question`/.test(text), true);
+  check("and so are the area labels", /every area label/.test(text), true);
   // The model reads the issue through a sandboxed shell, which ubuntu-slim could not run: every issue came out
   // as severity:minor with no labels.
   const job = text.slice(text.indexOf("\n  classify-issue:\n"));
   check("the classifier runs on a full runner", /^ {4}runs-on: (\S+)/m.exec(job)?.[1], "ubuntu-latest");
-  check("the trial cannot fail the job", /id: haiku\n(?:\s+if: .*\n)?\s+continue-on-error: true/.test(text), true);
-  check("the apply step reads Sonnet's result only", /EXECUTION_FILE: \$\{\{ steps\.classify\.outputs\.execution_file \}\}/.test(text) && !/steps\.haiku\.outputs\.execution_file[^\n]*\n[^\n]*\n[^\n]*issue-classify-apply/.test(text), true);
 };
 
 (async () => {
@@ -1037,8 +976,7 @@ const promptCases = () => {
   await collectCases();
   await mergeCases();
   await selectCases();
-  await compareCases();
-  promptCases();
+  workflowCases();
   process.chdir(os.tmpdir());
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n${checks} checks, ${failures} failed`);

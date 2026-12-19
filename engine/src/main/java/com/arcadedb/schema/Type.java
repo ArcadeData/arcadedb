@@ -28,6 +28,7 @@ import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValueOutOfRangeException;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -223,6 +224,9 @@ public enum Type {
     TYPES_BY_USERTYPE.put(OffsetTime.class, OFFSET_TIME);
     TYPES_BY_USERTYPE.put(LocalTime.class, LOCAL_TIME);
     TYPES_BY_USERTYPE.put(CypherDuration.class, DURATION);
+    // What a declared DURATION property converts, and an undeclared one stores as a duration (issue #13935)
+    TYPES_BY_USERTYPE.put(Duration.class, DURATION);
+    TYPES_BY_USERTYPE.put(Period.class, DURATION);
 
     BYTE.castable.add(BOOLEAN);
     SHORT.castable.addAll(Arrays.asList(BOOLEAN, BYTE));
@@ -377,6 +381,38 @@ public enum Type {
    */
   private static long dateNumberToEpochDays(final long number, final Property property) {
     return property != null ? DateUtils.dateNumberToEpochDays(number) : number;
+  }
+
+  /**
+   * The value a DATE property holds once {@code value} is written into it, as reading it back answers it: its day, in the class
+   * the database materialises a DATE as ({@code LocalDate} when there is no database, the default of
+   * {@code arcadedb.dateImplementation}). A number, and a text that is an integral number, is read as a DATE property reads it
+   * (a count of epoch days, or the milliseconds of a day, see {@link DateUtils#dateNumberToEpochDays(long)}), anything else as
+   * {@link #convert} reads it into a {@code LocalDate}. This is a conversion asked for, not a write, so a value that is no date,
+   * or a day the configured class cannot hold, answers {@code null} instead of refusing (issue #14884: SQL
+   * {@code convert('date')} converted to {@code java.util.Date}, an instant, so it kept the time of day and read a number as
+   * epoch milliseconds, and never equalled the DATE property written the same value).
+   */
+  public static Object convertToDateValueOrNull(final Database database, final Object value) {
+    try {
+      final long days;
+      if (value instanceof Number number)
+        days = DateUtils.dateNumberToEpochDays(DateUtils.numberToEpochUnits(number));
+      else if (value instanceof String text && FileUtils.isLong(text))
+        days = DateUtils.dateNumberToEpochDays(Long.parseLong(text));
+      else if (convert(database, value, LocalDate.class) instanceof LocalDate day)
+        days = day.toEpochDay();
+      else
+        return null;
+
+      final Class<?> dateImplementation = database instanceof DatabaseInternal ? DATE.getJavaImplementation(database) : LocalDate.class;
+      // a Date or a Calendar holds the milliseconds of the day's UTC midnight in a long
+      if ((dateImplementation == Date.class || dateImplementation == Calendar.class) && Math.abs(days) > DateUtils.MAX_DATE_DAY_COUNT)
+        return null;
+      return DateUtils.date(database, days, dateImplementation);
+    } catch (final IllegalArgumentException | DateTimeException e) {
+      return null;
+    }
   }
 
   /**
@@ -542,7 +578,15 @@ public enum Type {
   public static boolean isReadAsIndexKey(final Object original, final Object converted, final Class<?> targetClass) {
     if (original == null || targetClass == null || !isScalarKeyClass(targetClass))
       return true;
-    return targetClass.isInstance(converted);
+    if (!targetClass.isInstance(converted))
+      return false;
+    // A boolean is no number, a number no boolean and an empty text no number, which the conversion reads as 1 / 0, true and 0: the
+    // comparison operators answer no row for them on whichever side they stand (issue #14487), and so does the lookup
+    if (Number.class.isAssignableFrom(targetClass))
+      return !(original instanceof Boolean) && !(original instanceof String text && text.isEmpty());
+    if (targetClass == Boolean.class)
+      return !(original instanceof Number);
+    return true;
   }
 
   /**
@@ -813,10 +857,28 @@ public enum Type {
       }
       // the declared property is carried so a number out of the element range is refused instead of clamped; a date
       // conversion expects a date property, not the collection one
-      return convert(database, item, ofClass, ofType.isDateOrDateTime() ? null : property);
+      final Object converted = convert(database, item, ofClass, ofType.isDateOrDateTime() ? null : property);
+      if (ofType == DATETIME_SECOND || ofType == DATETIME || ofType == DATETIME_MICROS)
+        return narrowDateTime(database, converted, ofClass, ofType);
+      return converted;
     }
 
     return item;
+  }
+
+  /**
+   * Narrows an element of a LIST / MAP OF DATETIME_SECOND, DATETIME or DATETIME_MICROS to the declared precision, the value a
+   * scalar of that type reads back: the serializer stores an element at its own precision, and the BY ITEM index keys it at
+   * the declared one (#15003). The same epoch round trip as the scalar serializer, so an instant before 1970 is floored too.
+   */
+  private static Object narrowDateTime(final Database database, final Object value, final Class<?> ofClass, final Type ofType) {
+    if (value == null || !ofClass.isInstance(value))
+      return value;
+    final ChronoUnit precision = DateUtils.getPrecisionFromType(ofType);
+    final Long timestamp = DateUtils.dateTimeToTimestampExact(database, value, precision);
+    if (timestamp == null)
+      return value;
+    return DateUtils.dateTime(database, timestamp, precision, ofClass, precision);
   }
 
   /**
@@ -902,8 +964,47 @@ public enum Type {
       text.append(mapText(map));
     else if (canonicalNumbers && (element instanceof Double || element instanceof Float || element instanceof BigDecimal))
       text.append(canonicalNumberKey(element));
+    else if (element instanceof Document document && hasRecordText(document))
+      recordText(text, document);
     else
       text.append(element);
+  }
+
+  /** Whether {@link #recordText} spells this document: a saved record, or an embedded document. */
+  private static boolean hasRecordText(final Document document) {
+    return document.getIdentity() != null || document instanceof EmbeddedDocument;
+  }
+
+  /**
+   * The text of a record as the STRING key of an index (issue #13414), the same whether a mutable or an immutable document holds
+   * it, which their {@code toString()} are not: an insert keys the mutable document it writes, while an update, a delete, a
+   * rebuild and CHECK DATABASE key the document read back from the stored record, so the two spellings left entries that no
+   * removal found and that the check reported as stale.
+   * <ul>
+   *   <li>a saved record is a link, named by its identity ({@code #3:0}), which is what the stored record holds for it;</li>
+   *   <li>an embedded document is its content, spelled as the mutable one always spelled it, so the entries an insert wrote
+   *   before keep their key: {@code @Emb[x=0,tags=[a, b]]}, the properties in the order the record stores them. An array is its
+   *   content, nested lists, maps and records are written by the same rules.</li>
+   * </ul>
+   */
+  private static StringBuilder recordText(final StringBuilder text, final Document document) {
+    final RID identity = document.getIdentity();
+    if (identity != null)
+      return text.append(identity);
+
+    final String typeName = document.getTypeName();
+    if (typeName != null)
+      text.append('@').append(typeName);
+    text.append('[');
+    boolean first = true;
+    for (final Map.Entry<String, Object> entry : document.propertiesAsMap().entrySet()) {
+      if (!first)
+        text.append(',');
+      first = false;
+      text.append(entry.getKey()).append('=');
+      appendElement(text, entry.getValue(), false);
+    }
+    return text.append(']');
   }
 
   /**
@@ -975,6 +1076,10 @@ public enum Type {
         // A zoned datetime keeps the text form Cypher gave it before it had a native type (issue #8572)
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
+        // A record is one text whichever class holds it: the mutable document an insert keys and the one read back from the stored
+        // record that an update, a delete and CHECK DATABASE key spell it differently with toString() (issue #13414)
+        if (value instanceof Document document && hasRecordText(document))
+          return recordText(new StringBuilder(), document).toString();
         return value.toString();
       }
       else if (value instanceof Binary binary && targetClass.isAssignableFrom(byte[].class))
@@ -990,9 +1095,10 @@ public enum Type {
         // the singleton-List case below and get wrapped as a single element instead of having its items copied.
         // Normalize it to a real List and re-enter the conversion so the collection/array branches handle it (issue #5091).
         return convert(database, jsonArray.toList(), targetClass, property);
-      } else if ((value instanceof int[] || value instanceof short[]) && isArrayOfNumbers(targetClass)) {
+      } else if ((value instanceof int[] || value instanceof short[]) && (isArrayOfNumbers(targetClass) || targetClass == byte[].class)) {
         // Widened to long[], which is lossless, and converted by the long[] branches below, which narrow to every
-        // ARRAY_OF_* target with the range checks (issue #10938: an int[] for an ARRAY_OF_FLOATS had no branch)
+        // ARRAY_OF_* target with the range checks (issue #10938: an int[] for an ARRAY_OF_FLOATS had no branch), and to the
+        // byte[] of a BINARY property (issue #14769)
         return convert(database, toLongArray(value), targetClass, property);
       } else if (value instanceof Object[] items && isArrayOfNumbers(targetClass)) {
         // A boxed array (Float[], Double[], Number[], Object[]) is converted item by item by the collection branches below,
@@ -1106,6 +1212,23 @@ public enum Type {
         int i = 0;
         for (final Object item : collection)
           array[i++] = narrowToIntegral((Number) item, Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property).byteValue();
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof long[] src) {
+        // The same list nested in a map parameter (INSERT ... CONTENT :c, UPDATE ... MERGE :m) arrives as a primitive array,
+        // long[] or double[] (issue #14769): narrowed item by item with the same BYTE range check, without boxing
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof double[] src) {
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
+        return array;
+      } else if (targetClass.equals(byte[].class) && value instanceof float[] src) {
+        final byte[] array = new byte[src.length];
+        for (int i = 0; i < src.length; i++)
+          array[i] = (byte) narrowToIntegral(src[i], Byte.MIN_VALUE, Byte.MAX_VALUE, "BYTE", property);
         return array;
       } else if (targetClass.isEnum()) {
         if (value instanceof Number number)
@@ -2538,7 +2661,41 @@ public enum Type {
     return left.getClass() == right.getClass() && !(left instanceof BigDecimal);
   }
 
-  public static Number[] castComparableNumber(Number left, Number right) {
+  /**
+   * Moves two numbers to their common class for an equality or an ordering. A pair that lands on {@link BigDecimal} is
+   * stripped of its trailing zeros, so that {@link BigDecimal#equals} (scale-sensitive) agrees with
+   * {@link BigDecimal#compareTo} (#7613). A caller that answers one of the two operands as a value, rather than only
+   * comparing them, uses {@link #castOrderableNumber(Number, Number)} instead.
+   */
+  public static Number[] castComparableNumber(final Number left, final Number right) {
+    final Number[] pair = castOrderableNumber(left, right);
+    if (pair[0] instanceof BigDecimal bigDecimal && pair[1] instanceof BigDecimal bigDecimal1) {
+      // BigDecimal.equals() is scale-sensitive (BigDecimal("5").equals(BigDecimal("5.0")) is false, even though
+      // compareTo() answers 0), so a couple that lands here with different scales makes every equals()-based
+      // caller (QueryOperatorEquals, BinaryComparator.equals()) disagree with the compareTo()-based operators
+      // on the identical pair of values (issue #7613). Stripping both to their canonical scale, the same
+      // treatment normalizeNumberForKey already applies for GROUP BY/DISTINCT keys, makes equals() agree with
+      // compareTo() by construction for every caller at once.
+      pair[0] = bigDecimal.stripTrailingZeros();
+      pair[1] = bigDecimal1.stripTrailingZeros();
+    }
+    return pair;
+  }
+
+  /**
+   * Moves two numbers to their common class, as {@link #castComparableNumber(Number, Number)} does, without stripping a
+   * pair of decimals of their trailing zeros: for a caller that orders the two numbers and answers one of them as a value
+   * (min(), max(), the STATS facet). An operand that stays in its own class comes back as it was given, and one widened to
+   * {@link BigDecimal} keeps the natural scale of its conversion ({@code 200} stays {@code 200}). The strip made the answer
+   * a DECIMAL with a scale no row holds, {@code 200} coming back as {@code 2E+2} (#14932). {@link BigDecimal#compareTo}
+   * ignores the scale, so the order of the pair is the same.
+   *
+   * @param left  the first operand
+   * @param right the second operand
+   *
+   * @return the pair in a common class
+   */
+  public static Number[] castOrderableNumber(Number left, Number right) {
     // CHECK FOR CONVERSION
     if (left instanceof Short) {
       // SHORT
@@ -2773,17 +2930,6 @@ public enum Type {
       }
     }
 
-    if (left instanceof BigDecimal bigDecimal && right instanceof BigDecimal bigDecimal1) {
-      // BigDecimal.equals() is scale-sensitive (BigDecimal("5").equals(BigDecimal("5.0")) is false, even though
-      // compareTo() answers 0), so a couple that lands here with different scales makes every equals()-based
-      // caller (QueryOperatorEquals, BinaryComparator.equals()) disagree with the compareTo()-based operators
-      // on the identical pair of values (issue #7613). Stripping both to their canonical scale, the same
-      // treatment normalizeNumberForKey already applies for GROUP BY/DISTINCT keys, makes equals() agree with
-      // compareTo() by construction for every caller at once.
-      left = bigDecimal.stripTrailingZeros();
-      right = bigDecimal1.stripTrailingZeros();
-    }
-
     return new Number[] { left, right };
   }
 
@@ -2894,6 +3040,13 @@ public enum Type {
         entries.put(entry.getKey(), normalizeForKey(entry.getValue()));
       return entries;
     }
+    // A lightweight edge, as a record or as the row that holds one, keys as the relationship it is: two parallel lightweight edges
+    // of one type over the same ordered pair share their RID but are two relationships, as SELECT DISTINCT and openCypher tell them
+    // apart (issues #10008, #12132, #14858). Any other record keeps itself as its key
+    if (value instanceof Identifiable identifiable)
+      return identifiable.getIdentity() instanceof LightEdgeRID light ? light.distinctKey() : value;
+    if (value instanceof Result result && result.isElement() && result.getElement().get().getIdentity() instanceof LightEdgeRID light)
+      return light.distinctKey();
     if (value.getClass().isArray()) {
       if (value instanceof Object[] objects) {
         final List<Object> items = new ArrayList<>(objects.length);

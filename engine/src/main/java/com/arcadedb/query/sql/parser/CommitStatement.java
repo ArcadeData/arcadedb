@@ -52,9 +52,10 @@ public class CommitStatement extends SimpleExecStatement {
   @Override
   public ResultSet executeSimple(final CommandContext context) {
     // A COMMIT inside a loop or an IF is not paired with a BEGIN when the script is parsed, as one at the top level is. Reached with
-    // no transaction open it is the same mistake, so it is refused the same way rather than as a server fault (issue #11893)
+    // no transaction open it is the same mistake, so it is refused the same way rather than as a server fault (issue #11893), and so
+    // it is when only the caller's transactions are open (issue #14961)
     final DatabaseInternal database = context.getDatabase();
-    if (!database.isTransactionActive())
+    if (endsNoBeginOfItsOwn(context))
       throw new CommandSQLParsingException("Found COMMIT statement without a BEGIN");
 
     final TransactionContext committed = database.getTransactionIfExists();
@@ -68,6 +69,18 @@ public class CommitStatement extends SimpleExecStatement {
     item.setProperty("operation", "commit");
     result.add(item);
     return result;
+  }
+
+  /**
+   * Whether a COMMIT or ROLLBACK reached now has no BEGIN of its own to end: no transaction is open or, in a SQL script, only the
+   * ones its caller had open when the script started (issue #14961). Those are the HTTP request's or the embedding application's:
+   * ending one made the statements before it stay stored when a later statement of the script failed, and the statements after it
+   * run outside any transaction of the script.
+   */
+  static boolean endsNoBeginOfItsOwn(final CommandContext context) {
+    final DatabaseInternal database = context.getDatabase();
+    final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
+    return levels <= Math.max(0, context.getScriptCallerTransactionLevels());
   }
 
   /**

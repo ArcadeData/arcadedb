@@ -24,8 +24,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FilenameFilter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -34,8 +37,12 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -223,6 +230,120 @@ class BackupRetentionManagerTest {
     assertThat(directoryWithoutExtension).as("not a file").exists();
     for (final File file : files)
       assertThat(file).as("a complete archive is never the sweep's business").exists();
+  }
+
+  /**
+   * Issue #15387: 26.12.1 accepted a caller name that ends in the partial suffix ({@code BACKUP DATABASE 'weekly.partial'}), so a
+   * complete archive can sit in the directory under such a name. The suffix cannot tell it apart, its content does: a backup cut
+   * before its end never wrote the central directory of the zip. The complete archive is kept however old it is, and the
+   * archive cut in the middle of the write is still swept.
+   */
+  @Test
+  void aStaleCompleteArchiveWhoseNameEndsInThePartialSuffixIsKept() throws Exception {
+    final long staleTime = System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000;
+
+    final File complete = new File(dbBackupDir, "weekly" + BackupRetentionManager.PARTIAL_SUFFIX);
+    final byte[] archive = writeZip(complete);
+    assertThat(complete.setLastModified(staleTime)).isTrue();
+
+    // the same archive cut before its central directory, as a kill -9 during the write leaves it
+    final File cut = new File(dbBackupDir, "nightly.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    Files.write(cut.toPath(), Arrays.copyOf(archive, archive.length - 30));
+    assertThat(cut.setLastModified(staleTime)).isTrue();
+
+    assertThat(BackupRetentionManager.isCompleteZipArchive(complete)).isTrue();
+    assertThat(BackupRetentionManager.isCompleteZipArchive(cut)).isFalse();
+
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(1);
+
+    assertThat(complete).as("a complete archive the caller named that way").exists();
+    assertThat(Files.readAllBytes(complete.toPath())).isEqualTo(archive);
+    assertThat(cut).as("left by a backup that was cut").doesNotExist();
+
+    // and the retention route to the sweep keeps it too
+    assertThat(retentionManager.applyRetention(DATABASE_NAME, new DatabaseBackupConfig(DATABASE_NAME))).isZero();
+    assertThat(complete).exists();
+  }
+
+  /** A zip archive with one entry, written to {@code file}: the bytes written. */
+  private static byte[] writeZip(final File file) throws IOException {
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (final ZipOutputStream zip = new ZipOutputStream(bytes)) {
+      zip.putNextEntry(new ZipEntry("schema.json"));
+      zip.write("{\"types\":{}}".getBytes(StandardCharsets.UTF_8));
+      zip.closeEntry();
+    }
+    final byte[] archive = bytes.toByteArray();
+    Files.write(file.toPath(), archive);
+    return archive;
+  }
+
+  /** Issue #15629: only a digest that retention could have left is swept. An operator's own checksum file has the same content. */
+  @Test
+  void onlyStaleDigestsOfGeneratedArchivesThatAreGoneAreSwept() throws Exception {
+    final String digest = "0123456789abcdef".repeat(4);
+    final File orphan = digestFile("testdb-backup-20200101-000000000.zip", digest + "  testdb-backup-20200101-000000000.zip\n", true);
+    final File orphanOfAnOldName = digestFile("testdb-backup-20200101-000000.zip", digest, true);
+    final File fresh = digestFile("testdb-backup-20200102-000000000.zip", digest, false);
+    final File ofAnArchiveThatExists = digestFile("testdb-backup-20200103-000000000.zip", digest, true);
+    Files.writeString(dbBackupDir.toPath().resolve("testdb-backup-20200103-000000000.zip"), "x");
+    final File ofTheOperator = digestFile("weekly.zip", digest + "  weekly.zip\n", true);
+    final File bareOfTheOperator = digestFile("weekly2.zip", digest, true);
+    final File notATimestamp = digestFile("testdb-backup-before-upgrade.zip", digest, true);
+    final File notAnArchive = digestFile("testdb-backup-20200101-000000000.tar", digest, true);
+
+    BackupRetentionManager.deleteStaleOrphanDigests(dbBackupDir);
+
+    assertThat(orphan).doesNotExist();
+    assertThat(orphanOfAnOldName).as("the name older versions generated").doesNotExist();
+    assertThat(fresh).as("a running backup may be about to publish its archive").exists();
+    assertThat(List.of(ofAnArchiveThatExists, ofTheOperator, bareOfTheOperator, notATimestamp, notAnArchive))
+        .allSatisfy(file -> assertThat(file).exists());
+  }
+
+  /** Issue #15629: older versions accepted a backup named like a digest file. Neither the sweep nor a deletion may take one for it. */
+  @Test
+  void anArchiveOfAnOlderVersionNamedLikeADigestFileIsKept() throws Exception {
+    final String archiveName = "testdb-backup-20200101-000000000.zip";
+    final File older = digestFile(archiveName, "", true);
+    final byte[] content = writeZip(older);
+    assertThat(older.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+
+    BackupRetentionManager.deleteStaleOrphanDigests(dbBackupDir);
+    assertThat(older).as("the sweep").exists();
+
+    BackupRetentionManager.deleteDigestOf(dbBackupDir.toPath().resolve(archiveName));
+    assertThat(Files.readAllBytes(older.toPath())).as("the deletion of the archive beside it").isEqualTo(content);
+  }
+
+  private File digestFile(final String archiveName, final String content, final boolean stale) throws IOException {
+    final File file = new File(dbBackupDir, archiveName + BackupRetentionManager.DIGEST_SUFFIX);
+    Files.writeString(file.toPath(), content);
+    if (stale)
+      assertThat(file.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+    return file;
+  }
+
+  /** The two sweeps have nothing to do with each other, so the failure of one is not the end of the other. */
+  @Test
+  void aFailedSweepOfPartialArchivesDoesNotSkipTheOneOfDigests() throws Exception {
+    final File orphan = digestFile("testdb-backup-20200101-000000000.zip", "0123456789abcdef".repeat(4), true);
+    final AtomicInteger failures = new AtomicInteger();
+    final File directory = new File(dbBackupDir.getPath()) {
+      @Override
+      public File[] listFiles(final FilenameFilter filter) {
+        if (filter.accept(this, "x" + BackupRetentionManager.PARTIAL_SUFFIX)) {
+          failures.incrementAndGet();
+          throw new IllegalStateException("injected by issue #15629");
+        }
+        return super.listFiles(filter);
+      }
+    };
+
+    BackupRetentionManager.sweepLeftovers(directory, DATABASE_NAME);
+
+    assertThat(failures).as("the fixture must have run, or this proves nothing").hasValue(1);
+    assertThat(orphan).doesNotExist();
   }
 
   /** Issue #12530: a database nobody ever backed up has no directory yet, which the sweep must take as nothing to do. */

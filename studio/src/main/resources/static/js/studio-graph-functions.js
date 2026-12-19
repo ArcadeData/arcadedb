@@ -54,7 +54,13 @@ function selectGraphElementByType(type) {
   graphOperationInBatch(function () {
     let selected = globalCy.nodes(":selected");
 
-    globalCy.elements("[type = '" + type + "']").select();
+    // A type name is free-form: it is compared as it is, never spliced into a selector where a quote would end the value early
+    globalCy
+      .elements()
+      .filter(function (ele) {
+        return ele.data("type") === type;
+      })
+      .select();
 
     if (!globalGraphSettings.cumulativeSelection) selected.unselect();
   });

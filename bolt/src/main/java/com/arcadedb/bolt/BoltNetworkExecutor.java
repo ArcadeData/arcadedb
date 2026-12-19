@@ -123,8 +123,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -242,7 +240,10 @@ public class BoltNetworkExecutor extends Thread {
   private static final String BOOKMARK_PREFIX = "arcade:tx:";
   /** The last bookmark handed out by any connection of this server: the next one is above it (see {@link #generateBookmark()}). */
   private static final AtomicLong LAST_BOOKMARK = new AtomicLong();
-  /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
+  /**
+   * How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689), and the connection_id its
+   * HELLO is answered with (issue #13969).
+   */
   private final String connectionId = "bolt-" + LAST_CONNECTION_ID.incrementAndGet();
 
   public BoltNetworkExecutor(final ArcadeDBServer server, final Socket socket, final BoltNetworkListener listener) {
@@ -721,11 +722,14 @@ public class BoltNetworkExecutor extends Thread {
    * Builds the HELLO success metadata shared by the authenticated-success path and the Bolt 5.1+
    * auth-deferral path. The "Neo4j" server prefix is used for compatibility with official Neo4j drivers.
    * Insertion order (server first, then connection_id) is significant for wire equality.
+   * <p>
+   * The connection_id is {@link #connectionId}, the name {@code SHOW TRANSACTIONS} and the running-query list give this
+   * connection, so the id a driver logs finds the connection in those listings (issue #13969).
    */
   private Map<String, Object> buildHelloSuccessMetadata() {
     final Map<String, Object> metadata = new LinkedHashMap<>();
     metadata.put("server", "Neo4j/" + DbmsComponents.NEO4J_COMPATIBLE_VERSION + " compatible (ArcadeDB " + Constants.getRawVersion() + ")");
-    metadata.put("connection_id", "bolt-" + Thread.currentThread().threadId());
+    metadata.put("connection_id", connectionId);
     return metadata;
   }
 
@@ -2834,22 +2838,13 @@ public class BoltNetworkExecutor extends Thread {
    * #11785). A failure no rule classifies is the whole chain, as HTTP answers it. {@code fallback} when there is no failure.
    */
   static String failureText(final Throwable error, final String fallback) {
-    if (error == null)
-      return fallback;
-    Throwable source = ErrorCategory.of(error) == ErrorCategory.PARSING ? innermostParsingFailure(error) : null;
-    if (source == null)
-      source = ErrorCategory.classifiedCause(error);
-    return ErrorConcealment.detailChain(source != null ? source : error);
+    // The frame is picked where gRPC picks it too (ErrorConcealment.reasonOf, issue #14528), so the surfaces cannot drift apart
+    return error == null ? fallback : ErrorConcealment.detailChain(ErrorConcealment.reasonOf(error));
   }
 
   /** The innermost {@link CommandParsingException} of the cause chain of {@code error}, or null when it has none. */
   static CommandParsingException innermostParsingFailure(final Throwable error) {
-    CommandParsingException innermost = null;
-    final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable current = error; current != null && visited.add(current); current = current.getCause())
-      if (current instanceof CommandParsingException parsing)
-        innermost = parsing;
-    return innermost;
+    return ErrorConcealment.innermostParsingFailure(error);
   }
 
   /**

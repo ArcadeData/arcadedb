@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
@@ -77,7 +78,8 @@ public class ListIndexExpression implements PropertyReadExpression {
       DeletedEntityMarker.checkNotDeleted(listValue);
       final String key = (String) indexValue;
       if (listValue instanceof Map)
-        return ((Map<?, ?>) listValue).get(key);
+        // a point answers its field names in any letter case, as p.X does (issue #15385)
+        return CypherPointFunction.readField((Map<?, ?>) listValue, key);
       if (listValue instanceof Document)
         return ((Document) listValue).get(key);
       if (listValue instanceof Result)

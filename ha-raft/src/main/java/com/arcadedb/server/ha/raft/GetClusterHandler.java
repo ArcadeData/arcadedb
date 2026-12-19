@@ -634,7 +634,7 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     // A few seconds is plenty for a peer to list its databases; a
     // slower peer is simply reported unreachable in the matrix.
     final Set<String> dbNames = new TreeSet<>();
-    for (final LeaderDatabaseQuery.DatabaseInfo info : LeaderDatabaseQuery.fetch(peerId, dial.httpAddress(),
+    for (final LeaderDatabaseQuery.DatabaseInfo info : LeaderDatabaseQuery.fetchDatabaseNames(peerId, dial.httpAddress(),
         dial.httpsAddress(), clusterToken, PRESENCE_QUERY_TIMEOUT_MS, server).databases())
       dbNames.add(info.name());
     return dbNames;
@@ -662,8 +662,9 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
    * would bound it for very large clusters. If parallelized later, honor the CLAUDE.md concurrency rule - do not
    * use {@code ForkJoinPool.commonPool()} for server-internal work; use a dedicated bounded pool wired into
    * {@code PoolMetrics}.
-   * Note the queried peer's bootstrap-state handler may open a closed database to fingerprint it, so this path -
-   * unlike the no-open cheap poll - can trigger a database load on the remote peer.
+   * The peers are asked for their database NAMES alone (issue #15526), so nothing is opened or hashed on them; a peer
+   * that predates the names-only listing fingerprints every database to answer and, past the short timeout, is reported
+   * unreachable.
    */
   // @VisibleForTesting
   static JSONObject buildPresenceMatrix(final ArcadeDBServer server, final RaftHAServer raftHAServer,

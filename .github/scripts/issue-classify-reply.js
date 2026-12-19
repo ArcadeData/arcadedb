@@ -16,8 +16,8 @@
 // SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
 // SPDX-License-Identifier: Apache-2.0
 //
-// Reads the classifier's reply and the decision at its end, for issue-classify-apply.js (which
-// applies it) and issue-classify-compare.js (which only compares it with another model's).
+// Reads the classifier's reply and the decision at its end, for issue-classify-apply.js, which
+// applies it.
 //
 // The reply is what a model wrote after reading untrusted issue text, so this module only
 // extracts: it validates nothing against GitHub. Whoever acts on a decision does that.

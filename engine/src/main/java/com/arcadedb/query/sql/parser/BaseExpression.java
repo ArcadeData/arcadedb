@@ -209,6 +209,14 @@ public class BaseExpression extends MathExpression {
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Identifiable currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -229,12 +237,22 @@ public class BaseExpression extends MathExpression {
       result = inputParam.getValue(context.getInputParameters());
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Result currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -261,7 +279,9 @@ public class BaseExpression extends MathExpression {
     }
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
@@ -790,8 +810,9 @@ public class BaseExpression extends MathExpression {
           buffer.append('\t');
         else if (c == 'r')
           buffer.append('\r');
-        else if (c == '%')
-          buffer.append("\\%");
+        else if (c == '%' || c == '?')
+          // KEPT AS WRITTEN: THE BACKSLASH IS THE ESCAPE OF THE LIKE WILDCARDS % AND ?, WHICH THE OPERATOR RESOLVES ITSELF
+          buffer.append('\\').append(c);
         else if (c == 'u' && i + 4 < textSize) {
           // Unicode escape sequence (backslash-u followed by 4 hex digits)
           final String hex = iText.substring(i + 1, i + 5);
