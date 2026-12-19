@@ -25,6 +25,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.BrokenChunkChainException;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -33,6 +34,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Pair;
@@ -881,6 +883,10 @@ public class EdgeLinkedList {
       // POOL NOT READY (ON SERVER/HA IT IS CREATED OUTSIDE THIS TRANSACTION): PROMOTE AT A LATER CHUNK-FULL
       return false;
 
+    if (!coverStripePoolWithExplicitLock(database, vertex.getTypeName(), stripes))
+      // A STRIPE THIS EXPLICITLY LOCKED TRANSACTION CANNOT HAVE NOW: STAY CLASSIC, PROMOTE AT A LATER CHUNK-FULL
+      return false;
+
     // The promotion rewrites the vertex record: materialise the mutable copy and re-validate the head (same
     // stale-head guard as the flip path above) BEFORE creating the directory and stripe chunks.
     final MutableVertex modifiableV = vertex.modify();
@@ -910,6 +916,37 @@ public class EdgeLinkedList {
     // APPEND THE PENDING EDGE THROUGH THE STRIPED LAYOUT (ALLOCATES ITS STRIPE'S FIRST CHUNK LAZILY)
     new StripedEdgeList(modifiableV, direction, directory).add(edgeRID, vertexRID);
     return true;
+  }
+
+  /**
+   * Issue #15542: a transaction that took an explicit lock ({@code LOCK TYPE}) commits only the files it locked, and the
+   * promotion writes the stripe pool of the vertex's type, which the lock could not name when the pool did not exist yet (this
+   * promotion creating it, or a server's helper thread having created it since). The pool takes over the appends of this
+   * vertex's edge list, so it is taken into the explicit lock when that lock holds the file of the list, which is what locking
+   * the vertex's type locked: the application asked for the type, the pool is part of it (issue #9780). A lock that does not
+   * hold the list's file is left alone (its commit is refused for that file anyway), and a stripe another transaction holds is
+   * not waited for: either way the vertex stays in the classic layout, which promotion only ever optimises.
+   *
+   * @return whether the promotion can write the pool: always for a transaction with no explicit lock
+   */
+  private boolean coverStripePoolWithExplicitLock(final DatabaseInternal database, final String typeName, final int stripes) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx == null || !tx.holdsExplicitLocks())
+      return true;
+
+    if (!tx.holdsExplicitLockOn(lastSegment.getIdentity().getBucketId()))
+      return false;
+
+    // ensureStripePool answered every slot ready; a slot gone since (a concurrent drop) is no pool to promote into
+    final Schema schema = database.getSchema();
+    final int[] pool = new int[stripes];
+    for (int i = 0; i < stripes; i++) {
+      final Bucket stripe = schema.getBucketByNameIfExists(StripedEdgeList.stripeBucketName(typeName, i));
+      if (stripe == null)
+        return false;
+      pool[i] = stripe.getFileId();
+    }
+    return tx.tryExtendExplicitLock(pool);
   }
 
   /**

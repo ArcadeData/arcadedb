@@ -373,7 +373,18 @@ jobs:
           if [ -n "${{ matrix.march }}" ]; then
             ARGS+=("-Dnative.march=${{ matrix.march }}")
           fi
-          ./mvnw -B -ntp -Pnative -pl native -am -DskipTests "${ARGS[@]}" package
+          # The builder's default max heap on the 16GB Linux runners is 12.63GB ("75.6% of system memory, $CI set
+          # to 'true'"), and the build now peaks right at it: linux-arm64 died with "OutOfMemoryError: Java heap
+          # space" in [6/8] Compiling methods on the 26.12.1 release and on the nightly after it, while a passing
+          # night reached 12.19GB in [7/8]. Capping lower only thrashes (see "Add swap"); give it more instead. The
+          # swap added above covers the RSS beyond RAM. NATIVE_IMAGE_OPTIONS is appended to, not replaced:
+          # setup-graalvm puts -H:BuildOutputJSONFile there.
+          if [ "${{ matrix.os_name }}" = "linux" ]; then
+            export NATIVE_IMAGE_OPTIONS="${NATIVE_IMAGE_OPTIONS:-} -J-Xmx14g"
+          fi
+          # ${ARGS[@]+...}: the macOS runner's bash 3.2 treats an empty array as unbound under `set -u` and fails
+          # with "ARGS[@]: unbound variable" (the dynamic linkmode with no march adds nothing; 26.12.1 release).
+          ./mvnw -B -ntp -Pnative -pl native -am -DskipTests ${ARGS[@]+"${ARGS[@]}"} package
 
       # native-maven-plugin names the executable via os-maven-plugin's os.detected.name/arch
       # (e.g. osx-aarch_64, linux-x86_64, windows-x86_64), which does NOT match this matrix's

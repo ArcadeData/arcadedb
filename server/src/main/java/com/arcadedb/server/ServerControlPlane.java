@@ -36,7 +36,6 @@ import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
-import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -51,6 +50,7 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
+import com.arcadedb.server.security.SecurityDefinitionCheck;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -79,7 +79,6 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -132,19 +131,6 @@ public class ServerControlPlane {
   public static final  long               DEFAULT_TERMINATE_WAIT_MS = 5_000L;
   /** The longest a terminate waits, whatever the caller asks: the wait holds a request thread, and a client that needs longer polls "list queries". */
   public static final  long               MAX_TERMINATE_WAIT_MS     = 10_000L;
-
-  /**
-   * The database-level access names a group may carry: the three the engine knows, the same three the built-in
-   * {@code admin} group carries.
-   */
-  private static final List<String> DATABASE_ACCESS_NAMES = Arrays.stream(SecurityDatabaseUser.DATABASE_ACCESS.values())
-      .map(v -> v.name).toList();
-
-  /**
-   * The record-level access names a group's {@code types} or a token's permissions may carry: the four the permission
-   * map reads.
-   */
-  private static final List<String> RECORD_ACCESS_NAMES = List.of("createRecord", "readRecord", "updateRecord", "deleteRecord");
 
   private final ArcadeDBServer server;
 
@@ -1233,10 +1219,36 @@ public class ServerControlPlane {
       if (!server.isDatabaseOfServer(databaseName))
         throw new IllegalArgumentException("Database '" + databaseName + "' does not exist");
 
-      dropDatabaseClusterWide(server.getDatabaseForOperator(databaseName), databaseName);
+      dropOpenedOrUnreadable(databaseName);
     } finally {
       server.getBackupCoordinator().end(databaseName, Operation.DROP);
     }
+  }
+
+  /**
+   * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
+   * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
+   * replicated log to tell.
+   * <p>
+   * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
+   * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
+   * unreadable copy on an HA node still fails here with the error of the open.
+   */
+  private void dropOpenedOrUnreadable(final String databaseName) {
+    final ServerDatabase database;
+    try {
+      database = server.getDatabaseForOperator(databaseName);
+    } catch (final RuntimeException e) {
+      final JSONException unreadable = ArcadeDBServer.unreadableFilesCause(e);
+      if (unreadable != null && server.getHA() == null && !server.isHARequested()) {
+        LogManager.instance().log(this, Level.WARNING, "Dropping database '%s', which cannot be opened: its files cannot be read (%s)",
+            null, databaseName, unreadable.getMessage());
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
+      throw e;
+    }
+    dropDatabaseClusterWide(database, databaseName);
   }
 
   /**
@@ -1610,8 +1622,15 @@ public class ServerControlPlane {
       updatedConfig.put("password", security.encodePassword(newPassword));
     }
 
-    if (newDatabases != null)
+    if (newDatabases != null) {
+      // Before anything is stored or replicated, and only on what the caller sent: a group list holding anything but names
+      // failed every request of the user that reached a database (issue #14594). The stored half is not checked here, so a
+      // password change of a user whose stored grants predate the check still goes through
+      final String problem = SecurityDefinitionCheck.userDatabasesProblem(newDatabases);
+      if (problem != null)
+        throw new IllegalArgumentException(problem);
       updatedConfig.put("databases", newDatabases);
+    }
 
     security.updateUserClusterWide(updatedConfig);
   }
@@ -1679,43 +1698,21 @@ public class ServerControlPlane {
     if (name == null || name.isBlank())
       throw new IllegalArgumentException("Group name is required");
 
+    // Before anything is saved or replicated: a group the permission evaluator cannot read is not stored. An access name the
+    // engine does not know (issue #14077) or a type entry without a readable access list (issue #14594) was stored as it was
+    // written, listed back as a valid group, and only failed when it was used, by every request of every member of the group
+    final String problem = SecurityDefinitionCheck.groupProblem(groupConfig);
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
+
     final JSONObject normalized = new JSONObject();
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
     normalized.put("readTimeout", groupConfig.getLong("readTimeout", -1L));
-    normalized.put("access", validateDatabaseAccess(groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray()));
+    normalized.put("access", groupConfig.has("access") ? groupConfig.getJSONArray("access") : new JSONArray());
     normalized.put("types", groupConfig.has("types") ? groupConfig.getJSONObject("types") : new JSONObject());
 
     server.getSecurity().saveGroupClusterWide(database, name, normalized);
     refreshPermissionsOf(database);
-  }
-
-  /**
-   * Refuses a group whose access names the engine does not know.
-   * <p>
-   * The names are read as they are written, so a name outside the known ones is a caller mistake - and a silent
-   * one: the group was stored as it was written, listed back as a valid group, and only failed when it was used,
-   * because the permission map built from it looked the name up and had no answer for it. Every request of every
-   * member of the group then failed with an internal error instead of a message naming the bad value (issue #14077).
-   * <p>
-   * The record-level accesses belong under the group's {@code types} key, and the database-level ones under
-   * {@code access}: saying {@code "read"} under {@code access} is the natural mistake, so the message says where the
-   * name belongs.
-   *
-   * @param access the database-level access names of the group
-   *
-   * @return the same array, when every name is known
-   */
-  private static JSONArray validateDatabaseAccess(final JSONArray access) {
-    for (int i = 0; i < access.length(); i++) {
-      // NOT getString(): it answers a JSON object or a null with a JSONException about the array position, and turns a
-      // number into its text. Anything that is not one of the known names is the same mistake and gets the same message
-      final Object value = access.get(i);
-      if (!(value instanceof String) || !DATABASE_ACCESS_NAMES.contains(value))
-        throw new IllegalArgumentException("Unknown database access '" + value + "': the allowed values are "
-            + String.join(", ", DATABASE_ACCESS_NAMES) + ". The record-level accesses (" + String.join(", ", RECORD_ACCESS_NAMES)
-            + ") belong under the 'types' key of the group");
-    }
-    return access;
   }
 
   /**
@@ -1823,7 +1820,7 @@ public class ServerControlPlane {
 
     final JSONObject effectivePermissions = permissions != null ? permissions : new JSONObject();
 
-    final String validationError = validateTokenPermissions(effectivePermissions);
+    final String validationError = SecurityDefinitionCheck.tokenPermissionsProblem(effectivePermissions);
     if (validationError != null)
       throw new IllegalArgumentException(validationError);
 
@@ -1864,41 +1861,6 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
-  }
-
-  /**
-   * Checks the shape of a token's permission document, returning the complaint or null. It is a
-   * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
-   * while an access verb outside the four the engine defines is not, because it would silently grant
-   * nothing.
-   */
-  private static String validateTokenPermissions(final JSONObject permissions) {
-    if (permissions.has("types")) {
-      if (!(permissions.get("types") instanceof final JSONObject types))
-        return "'permissions.types' must be a JSON object";
-
-      for (final String typeName : types.keySet()) {
-        if (!(types.get(typeName) instanceof final JSONObject typeObj))
-          return "'permissions.types." + typeName + "' must be a JSON object";
-
-        if (typeObj.has("access")) {
-          if (!(typeObj.get("access") instanceof final JSONArray access))
-            return "'permissions.types." + typeName + ".access' must be a JSON array";
-
-          for (int i = 0; i < access.length(); i++) {
-            final String value = access.getString(i);
-            if (!RECORD_ACCESS_NAMES.contains(value))
-              return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + RECORD_ACCESS_NAMES;
-          }
-        }
-      }
-    }
-
-    if (permissions.has("database") && !(permissions.get("database") instanceof JSONArray))
-      return "'permissions.database' must be a JSON array";
-
-    return null;
   }
 
   /**
@@ -2246,9 +2208,13 @@ public class ServerControlPlane {
 
   private JSONObject executeImmediateBackup(final String databaseName) {
     final Path dbBackupPath = resolveBackupDirectory().resolve(databaseName);
+    // Resolved before the catch-all below, as the sibling commands of the handler ('align', 'close', 'open database')
+    // resolve it: a name that is no database (DatabaseNotFoundException, 404) or one the server cannot serve now
+    // (DatabaseNotAvailableException: being dropped, awaiting HA recovery, 503) is the resolver's own refusal and must
+    // reach the caller as it is. Wrapped in a RuntimeException, every one of them read as a 500 server fault (issue #14074)
+    final Database database = server.getDatabaseForOperator(databaseName);
     try {
       // Perform backup using reflection (same as BackupTask)
-      final Database database = server.getDatabaseForOperator(databaseName);
       final Class<?> clazz = Class.forName("com.arcadedb.integration.backup.Backup");
 
       final String backupFileName = server.getBackupCoordinator().newArchiveName(databaseName);
@@ -3038,7 +3004,7 @@ public class ServerControlPlane {
    * every peer including this one, rather than performed locally behind the cluster's back.
    */
   private void dropDatabaseForRestore(final String databaseName) {
-    dropDatabaseClusterWide(server.getDatabaseForOperator(databaseName), databaseName);
+    dropOpenedOrUnreadable(databaseName);
   }
 
   /**

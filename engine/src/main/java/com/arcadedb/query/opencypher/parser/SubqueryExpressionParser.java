@@ -22,6 +22,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
+import java.util.List;
 import java.util.Locale;
 import java.util.logging.Level;
 
@@ -199,16 +200,20 @@ final class SubqueryExpressionParser {
       if (queryCtx != null)
         return astBuilder.visitQueryWithLocalDefinitions(queryCtx);
 
+      // A pattern-only body is a MATCH, and is checked as one (issue #15548)
+      final List<PathPattern> patterns = astBuilder.visitPatternList(patternCtx);
+      CypherASTBuilder.validateNoParameterProperties(patterns, "MATCH");
       final StatementBuilder builder = new StatementBuilder();
-      builder.addMatch(CypherASTBuilder.newMatchClause(astBuilder.visitPatternList(patternCtx), false,
-          whereCtx != null ? astBuilder.visitWhereClause(whereCtx) : null));
+      builder.addMatch(CypherASTBuilder.newMatchClause(patterns, false, whereCtx != null ? astBuilder.visitWhereClause(whereCtx) : null));
       return builder.build();
-    } catch (final FeatureNotImplementedException | NonBooleanPatternExpressionException | UnconfirmedSubqueryCallException e) {
+    } catch (final FeatureNotImplementedException | NonBooleanPatternExpressionException | UnconfirmedSubqueryCallException
+                   | InvalidParameterUseException e) {
       // A construct the engine refuses by name is refused in a body too. Falling back to the text deferred it to the first
       // row, where the body is rewritten before it is parsed again, and the refusal came out as an unrelated syntax error
       // (issue #9940). A pattern expression used outside a boolean position (issue #11888) would come out at the first row
       // too, or never when the boolean simplifier drops the subquery (true OR EXISTS { ... }). And a nested body refused for
-      // a name no built-in answers goes up to the parser, which has the database that resolves the name (issue #13808).
+      // a name no built-in answers goes up to the parser, which has the database that resolves the name (issue #13808). A
+      // parameter map in a pattern of the body ran with the map ignored (issue #15548).
       throw e;
     } catch (final CommandParsingException e) {
       // The builder refusing a body it does not support is the case this fallback is for, and it is not news.

@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.index.sparsevector.SparseVectorScoringPool;
 import com.arcadedb.index.columnar.ColumnarApplyPool;
 import com.arcadedb.index.columnar.ColumnarMaintenancePool;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicJobPool;
 import com.arcadedb.query.ParallelScanProducerPool;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
@@ -109,6 +110,11 @@ public final class PoolMetrics implements MeterBinder {
     final AsyncCommandPool acp = AsyncCommandPool.getInstance();
     bindPool(registry, "async_command", "AsyncCommandPool asynchronously dispatched command/query pool",
         acp::getPoolStats);
+
+    // The pool that runs the background jobs of apoc.periodic.submit/repeat/countdown (issue #14009). Unbounded queue and no caller-runs by design (the
+    // submitter is the job timer thread, and a job is queued at most once at a time), so caller_run_fallbacks stays 0 and queue_capacity_remaining is -1;
+    // queue_depth is the saturation signal.
+    bindPool(registry, "periodic_job", "PeriodicJobPool apoc.periodic background job pool", PeriodicJobPool.getInstance()::getPoolStats);
 
     // The COLUMNAR index pools (apply passes, and flush/merge/rebuild maintenance). Both have an UNBOUNDED queue and no
     // caller-runs policy by design, so caller_run_fallbacks stays 0 and queue_capacity_remaining is -1; queue_depth is

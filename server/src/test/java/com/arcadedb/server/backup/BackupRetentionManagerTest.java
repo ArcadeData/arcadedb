@@ -24,8 +24,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -34,8 +36,11 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.TimeZone;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -223,6 +228,52 @@ class BackupRetentionManagerTest {
     assertThat(directoryWithoutExtension).as("not a file").exists();
     for (final File file : files)
       assertThat(file).as("a complete archive is never the sweep's business").exists();
+  }
+
+  /**
+   * Issue #15387: 26.12.1 accepted a caller name that ends in the partial suffix ({@code BACKUP DATABASE 'weekly.partial'}), so a
+   * complete archive can sit in the directory under such a name. The suffix cannot tell it apart, its content does: a backup cut
+   * before its end never wrote the central directory of the zip. The complete archive is kept however old it is, and the
+   * archive cut in the middle of the write is still swept.
+   */
+  @Test
+  void aStaleCompleteArchiveWhoseNameEndsInThePartialSuffixIsKept() throws Exception {
+    final long staleTime = System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000;
+
+    final File complete = new File(dbBackupDir, "weekly" + BackupRetentionManager.PARTIAL_SUFFIX);
+    final byte[] archive = writeZip(complete);
+    assertThat(complete.setLastModified(staleTime)).isTrue();
+
+    // the same archive cut before its central directory, as a kill -9 during the write leaves it
+    final File cut = new File(dbBackupDir, "nightly.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    Files.write(cut.toPath(), Arrays.copyOf(archive, archive.length - 30));
+    assertThat(cut.setLastModified(staleTime)).isTrue();
+
+    assertThat(BackupRetentionManager.isCompleteZipArchive(complete)).isTrue();
+    assertThat(BackupRetentionManager.isCompleteZipArchive(cut)).isFalse();
+
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(1);
+
+    assertThat(complete).as("a complete archive the caller named that way").exists();
+    assertThat(Files.readAllBytes(complete.toPath())).isEqualTo(archive);
+    assertThat(cut).as("left by a backup that was cut").doesNotExist();
+
+    // and the retention route to the sweep keeps it too
+    assertThat(retentionManager.applyRetention(DATABASE_NAME, new DatabaseBackupConfig(DATABASE_NAME))).isZero();
+    assertThat(complete).exists();
+  }
+
+  /** A zip archive with one entry, written to {@code file}: the bytes written. */
+  private static byte[] writeZip(final File file) throws IOException {
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (final ZipOutputStream zip = new ZipOutputStream(bytes)) {
+      zip.putNextEntry(new ZipEntry("schema.json"));
+      zip.write("{\"types\":{}}".getBytes(StandardCharsets.UTF_8));
+      zip.closeEntry();
+    }
+    final byte[] archive = bytes.toByteArray();
+    Files.write(file.toPath(), archive);
+    return archive;
   }
 
   /** Issue #12530: a database nobody ever backed up has no directory yet, which the sweep must take as nothing to do. */

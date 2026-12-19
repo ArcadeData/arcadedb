@@ -43,6 +43,7 @@ import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.EncryptionException;
 import com.arcadedb.exception.EquivalentIndexException;
+import com.arcadedb.exception.ExplicitLockViolationException;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.HeapLimitExceededException;
@@ -80,7 +81,10 @@ import com.arcadedb.exception.VectorGraphBuildRefusedException;
 import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.function.FunctionExecutionException;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.InvalidIndexDefinitionException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.query.opencypher.parser.FeatureNotImplementedException;
@@ -143,6 +147,8 @@ public final class RemoteExceptionRebuilder {
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
       // A STATEMENT REFUSED FOR THE TRANSACTION THE CALLER HOLDS: CALL { ... } IN TRANSACTIONS (ISSUE #12161)
       Map.entry(ImplicitTransactionRequiredException.class.getName(), ImplicitTransactionRequiredException::new),
+      // A WRITE TO A RESOURCE THE EXPLICIT LOCK OF THE TRANSACTION DID NOT NAME (ISSUE #14955): STILL A TransactionException
+      Map.entry(ExplicitLockViolationException.class.getName(), ExplicitLockViolationException::new),
       Map.entry(InvalidArgumentException.class.getName(), InvalidArgumentException::new),
       // AN ENTITY THE STATEMENT DELETED ITSELF, AND AN EXTERNAL RESOURCE (A LOAD CSV URL) THAT CANNOT BE READ (ISSUE #11974)
       Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
@@ -185,6 +191,11 @@ public final class RemoteExceptionRebuilder {
       Map.entry(IndexException.class.getName(), IndexException::new),
       // A READ THE SERVER COULD NOT FINISH ON AN INDEX A CONCURRENT DDL TOOK AWAY (ISSUE #11835): STILL AN IndexException
       Map.entry(StaleIndexException.class.getName(), StaleIndexException::new),
+      // AN INDEX BUILD REFUSED FOR ITS DEFINITION OR FOR A KEY (ISSUES #14102, #14115): STILL AN IndexException, AND THE REFUSALS
+      // UNDER IT STILL IllegalArgumentExceptions, AS THE NULL KEY OF A WRITE WAS BEFORE IT HAD A TYPE OF ITS OWN
+      Map.entry(IndexBuildRefusedException.class.getName(), IndexBuildRefusedException::new),
+      Map.entry(InvalidIndexDefinitionException.class.getName(), InvalidIndexDefinitionException::new),
+      Map.entry(NullIndexKeyException.class.getName(), NullIndexKeyException::new),
       Map.entry(LockException.class.getName(), LockException::new),
       Map.entry(TransactionOutcomeUnknownException.class.getName(), TransactionOutcomeUnknownException::new),
       // THE ONES THE HTTP DRIVER ALSO MAPS BY HAND, AHEAD OF THIS TABLE AND WHATEVER THE STATUS, WITH THE ISSUE THAT ADDED EACH:

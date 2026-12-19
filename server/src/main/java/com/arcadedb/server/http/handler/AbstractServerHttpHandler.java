@@ -27,11 +27,13 @@ import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.timeseries.TimeSeriesWalkCoarsenedException;
 import com.arcadedb.exception.*;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
+import com.arcadedb.schema.trigger.TriggerExecutionException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -46,6 +48,7 @@ import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.ClusterAuthSessionResolver;
+import com.arcadedb.server.http.Http2ReadTimeoutLift;
 import com.arcadedb.server.http.Http2StreamReset;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
@@ -57,6 +60,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -169,6 +173,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   private static final String AUTHORIZATION_BEARER = "Bearer";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
+  // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
+  // that loops on itself must not hang the answer
+  private static final int    MAX_CAUSE_WALK_DEPTH   = 16;
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -762,6 +769,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // beside this request's own key and settled with it.
     String                       clientKey              = null;
     IdempotencyCache.Reservation clientKeyReservation   = null;
+    // The read timeout of the HTTP/2 connection, lifted while this request is served and put back by the finally block
+    Http2ReadTimeoutLift         http2ReadTimeoutLift   = null;
 
     try {
       observationScope = observation.openScope();
@@ -1059,6 +1068,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         }
       }
 
+      // An HTTP/2 connection is read while its streams are served, so its read timeout would end any request that takes
+      // longer than arcadedb.network.socketTimeout to answer: the client has no frame to send until then (issue #12606).
+      // Lifted from here, where the caller is authenticated and the body read, so before anything that can wait: the
+      // idempotency claim, the admission gate, the statement. An anonymous request never lifts it
+      if (user != null)
+        http2ReadTimeoutLift = Http2ReadTimeoutLift.acquire(exchange);
+
       // Idempotency applies only to POST requests that carry a non-blank X-Request-Id and are NOT part of
       // an open, client-managed session transaction (a session-scoped request's outcome is not settled
       // until the client commits, so it must never be cached/replayed). A blank id is ignored: distinct
@@ -1166,6 +1182,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       failure = e;
       sendMappedErrorResponse(exchange, e);
     } finally {
+      // The answer is written or on its way: from here the connection is guarded by its read timeout again, unless another
+      // of its streams is still being served
+      if (http2ReadTimeoutLift != null)
+        http2ReadTimeoutLift.release();
+
       // Drop any principal this request bound onto the thread's DatabaseContext in
       // checkAuthorizationOnDatabase (GHSA-c23x-pqcj-7hfm). This runs on a pooled worker thread, so a
       // leaked binding would be inherited by the next request served by the same thread. Only the current
@@ -1281,7 +1302,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
     // the generic 500 this method exists to stop producing. The control plane's import is such a route (issue #13942):
     // classifyBuriedFailure answers what sits deeper, before the generic arms.
-    final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
+    //
+    // A trigger failure is looked through as well, every level of it (a trigger whose body fires another trigger): it says only
+    // that a trigger failed, and the failure that matters is what its body hit. Answered as itself it was a 500 for a body that
+    // named a type that does not exist, while the same statement run directly is a 400 (issue #14980). A generic wrapper
+    // between two trigger failures (the statement of the outer body) stops this walk and is classifyBuriedFailure's to look
+    // through. A failure no arm names - a NullPointerException of a broken Java trigger - keeps the 500.
+    Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
+    for (int depth = 0; cause instanceof TriggerExecutionException && cause.getCause() != null && depth < MAX_CAUSE_WALK_DEPTH; depth++)
+      cause = cause.getCause();
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
     if (security != null) {
@@ -1294,7 +1323,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // planner or commit failure more than once. Not a 5xx - the server did what it was asked - and not the 503 a client's
     // retry policy keys on: re-running work somebody deliberately stopped is the one thing the client must not do.
     int depth = 0;
-    for (Throwable t = e; t != null && depth++ < 16; t = t.getCause())
+    for (Throwable t = e; t != null && depth++ < MAX_CAUSE_WALK_DEPTH; t = t.getCause())
       if (t instanceof QueryTerminatedException terminated)
         return new ErrorClassification(409, "Query terminated", terminated, null, ErrorLogKind.USER);
 
@@ -1503,6 +1532,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ImplicitTransactionRequiredException implicitOnly = firstOf(e, cause, ImplicitTransactionRequiredException.class);
     if (implicitOnly != null)
       return new ErrorClassification(409, "Cannot execute command in an explicit transaction", implicitOnly, null, ErrorLogKind.USER);
+
+    // 400: the transaction took an explicit lock (LOCK TYPE / LOCK BUCKET) and then modified a resource the lock did not name, as
+    // the other refusals of an explicit lock answer since issue #11893 (issue #14955). Before the TransactionException arm, which
+    // it extends and which answers 500
+    final ExplicitLockViolationException lockViolation = firstOf(e, cause, ExplicitLockViolationException.class);
+    if (lockViolation != null)
+      return new ErrorClassification(400, "Cannot commit transaction", lockViolation, null, ErrorLogKind.USER);
 
     // 409 Conflict (RFC 9110 15.5.10): a unique-constraint violation is a client data conflict, not a transient
     // server-availability problem. 503 told clients/load balancers the request was retry-worthy, amplifying the
@@ -1729,8 +1765,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A value a declared constraint refuses - NOT NULL, a MAX, a REGEXP - or that a listener vetoed (RecordVetoedException):
     // the request is refused, the server is fine. It answered 500 "Internal error" with a stack trace in the log, since no arm
     // named the type (issue #11314). The constraint goes in exceptionArgs, so the Java client rebuilds the kind, and in the
-    // label, which survives production mode where 'detail' is concealed
-    final ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    // label, which survives production mode where 'detail' is concealed. Searched down the whole chain when the classifier finds one
+    // there, as the duplicated key above is: a CREATE INDEX over a stored value too big for an index page fails with it under the
+    // index builder's IndexException and the commit wrapper, and answered 500 while gRPC answered INVALID_ARGUMENT (issue #14927)
+    ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    if (invalid == null && ErrorCategory.of(e) == ErrorCategory.VALIDATION)
+      invalid = CauseChain.find(e, ValidationException.class);
     if (invalid != null) {
       final ValidationException.Kind kind = invalid.getKind();
       return new ErrorClassification(400, kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
@@ -1751,6 +1791,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final BackupRefusedException backupRefused = firstOf(e, cause, BackupRefusedException.class);
     if (backupRefused != null) {
       return new ErrorClassification(400, backupRefused.getMessage(), backupRefused, null, ErrorLogKind.USER);
+    }
+
+    // An index build refused for the definition the caller wrote (a FULL_TEXT analyzer class that does not exist, which only the
+    // index factory can find out) or for a key a NULL_STRATEGY ERROR index refuses: the same refusal INSERT answers 400. A definition
+    // the statement alone gets wrong never reaches the build and is the IllegalArgumentException below. IndexException has NO arm of
+    // its own, a build that failed is a server fault, so the build says which it was with this subtype. Ahead of the
+    // IllegalArgumentException arm only for the reading order: the refusal sits one link below the build's wrapper, which is not
+    // one of the generic wrappers the unwrapping above knows
+    final IndexBuildRefusedException buildRefused = firstOf(e, cause, IndexBuildRefusedException.class);
+    if (buildRefused != null) {
+      return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
     // Bad client input (malformed parameter, unparseable marker, ...).
@@ -2009,7 +2060,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
     int depth = 0;
     Throwable wrapper = cause;
-    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < MAX_CAUSE_WALK_DEPTH; wrapper = layer, layer = layer.getCause()) {
       // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
       if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
         return null;
@@ -2109,6 +2160,28 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
+   * database created again under the name registers its timers again.
+   * <p>
+   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
+   * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
+   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved, and
+   * {@link #httpRequestTimer} refuses, on a miss, the name of a request that asked a moment before the drop and resolves its
+   * timer a moment after, by the rule the two other caches follow ({@link DroppedDatabaseMetrics#isDropped}).
+   */
+  public static void removeDatabaseTimers(final String database) {
+    if (DroppedDatabaseMetrics.isReservedDbTag(database))
+      return;
+    HTTP_REQUEST_TIMERS.values().removeIf(timer -> {
+      if (!database.equals(timer.getId().getTag("db")))
+        return false;
+      Metrics.globalRegistry.remove(timer);
+      return true;
+    });
+  }
+
+  /**
    * Returns the bounded {@code method} tag for a request: the method itself when it is one of the standard HTTP
    * methods, {@link #OTHER_METHOD_TAG} for any other token. Idempotent. Package-private for direct unit testing.
    */
@@ -2139,6 +2212,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (cached != null)
       return cached;
 
+    // The late sample of a request that was tagged with its database right before the database was dropped (issue #15083): it
+    // is counted as databaseTag would have tagged it a moment later. The reserved values are never dropped names, so this
+    // recurses once.
+    if (DroppedDatabaseMetrics.isDropped(db, null))
+      return httpRequestTimer(method, path, status, UNKNOWN_DB_TAG);
+
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))
       return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
@@ -2159,8 +2238,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * (e.g. {@code /command/{database}}) resolved by the Undertow routing handler, never the raw URI
    * carrying the concrete database name. All {@code /api/v1/*} routes (including fixed ones such as
    * {@code /ready} and {@code /server}) are registered through a {@code RoutingHandler}, which always
-   * attaches a {@link PathTemplateMatch}; only prefix/fallback traffic (the Studio {@code /} static
-   * handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
+   * attaches a {@link PathTemplateMatch}. A route a plugin declares through {@code PluginRoutes} is reached
+   * through the outer path handler instead, so its {@code MethodRestrictedHandler} attaches the path the route
+   * was declared at, never the requested one (issue #15089). Only prefix/fallback traffic (the Studio {@code /}
+   * static handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
    * is collapsed to the constant {@link #UNMATCHED_PATH_TAG} to keep the meter cardinality bounded and
    * avoid a heap-growth DoS driven by arbitrary URIs (issue #5025). Package-private for direct unit testing.
    */

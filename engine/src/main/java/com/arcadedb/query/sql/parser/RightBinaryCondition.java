@@ -123,7 +123,8 @@ public class RightBinaryCondition extends SimpleNode {
       if (rightVal == null) {
         return false;
       }
-      boolean result = InCondition.evaluateExpression(element, rightVal);
+      // A string item against a DATE or a DATETIME element is read in the database's format, as "=" reads it (issue #14885)
+      boolean result = InCondition.evaluateExpression(element, rightVal, context.getDatabase());
       if (not) {
         result = !result;
       }
@@ -145,7 +146,7 @@ public class RightBinaryCondition extends SimpleNode {
       if (rightVal == null) {
         return false;
       }
-      boolean result = InCondition.evaluateExpression(element, rightVal);
+      boolean result = InCondition.evaluateExpression(element, rightVal, context.getDatabase());
       if (not) {
         result = !result;
       }

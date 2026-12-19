@@ -386,7 +386,8 @@ final class CypherConstraintRegistry {
     return null;
   }
 
-  private static boolean isIndexOfType(final DocumentType type, final String indexName) {
+  /** Whether an index of that name exists and is on THIS type: a marker kept under the name of a gone index claims nothing. */
+  static boolean isIndexOfType(final DocumentType type, final String indexName) {
     final Schema schema = type.getSchema();
     return schema.existsIndex(indexName) && type.getName().equals(schema.getIndexByName(indexName).getTypeName());
   }

@@ -18,10 +18,13 @@
  */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -50,6 +53,8 @@ public class CaseExpression extends MathExpression {
   private final Expression caseExpression; // null for simple form
   private final List<CaseAlternative> alternatives;
   private final Expression elseExpression; // null if no ELSE clause
+  /** The key of the memo an execution keeps {@link #recordFreeOperands} under, assigned at its first use. */
+  private volatile String recordFreeKey;
 
   /**
    * Constructor for simple CASE form (no case expression).
@@ -87,12 +92,14 @@ public class CaseExpression extends MathExpression {
     // Extended form: CASE expr WHEN value THEN result
     if (caseExpression != null) {
       final Object caseValue = caseExpression.execute(currentRecord, context);
+      final boolean[] recordFree = recordFreeOperands(context);
 
-      for (final CaseAlternative alternative : alternatives) {
+      for (int i = 0; i < alternatives.size(); i++) {
+        final CaseAlternative alternative = alternatives.get(i);
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(caseValue, whenValue))
+        if (valuesEqual(context, caseValue, whenValue, recordFree[0], recordFree[i + 1]))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -121,12 +128,14 @@ public class CaseExpression extends MathExpression {
     // Extended form: CASE expr WHEN value THEN result
     if (caseExpression != null) {
       final Object caseValue = caseExpression.execute(currentRecord, context);
+      final boolean[] recordFree = recordFreeOperands(context);
 
-      for (final CaseAlternative alternative : alternatives) {
+      for (int i = 0; i < alternatives.size(); i++) {
+        final CaseAlternative alternative = alternatives.get(i);
         final Object whenValue = alternative.getWhenExpression().execute(currentRecord, context);
 
         // Check equality
-        if (valuesEqual(caseValue, whenValue))
+        if (valuesEqual(context, caseValue, whenValue, recordFree[0], recordFree[i + 1]))
           return alternative.getThenExpression().execute(currentRecord, context);
       }
     }
@@ -155,18 +164,36 @@ public class CaseExpression extends MathExpression {
       return true;
 
     for (final CaseAlternative alternative : alternatives) {
-      if (alternative.isSimpleForm()) {
-        // Simple form uses WhereClause - check if it contains aggregates
-        // For simplicity, assume WHERE clauses don't contain aggregates in CASE
-      } else {
-        if (alternative.getWhenExpression().isAggregate(ctx))
-          return true;
-      }
+      if (alternative.isSimpleForm() ? alternative.getWhenCondition().isAggregate(ctx) : alternative.getWhenExpression().isAggregate(ctx))
+        return true;
       if (alternative.getThenExpression().isAggregate(ctx))
         return true;
     }
 
     return elseExpression != null && elseExpression.isAggregate(ctx);
+  }
+
+  /**
+   * The CASE evaluated after the aggregation, every branch that reads an aggregate replaced by its split. The inherited split
+   * walks {@code childExpressions}, which a CASE never fills, and answered an empty expression (issue #14846).
+   */
+  @Override
+  public SimpleNode splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+
+    final List<CaseAlternative> splitAlternatives = new ArrayList<>(alternatives.size());
+    for (final CaseAlternative alternative : alternatives) {
+      final Expression then = alternative.getThenExpression().splitForAggregation(aggregateSplit, context);
+      splitAlternatives.add(alternative.isSimpleForm() ?
+          new CaseAlternative(alternative.getWhenCondition().splitForAggregation(aggregateSplit, context), then) :
+          new CaseAlternative(alternative.getWhenExpression().splitForAggregation(aggregateSplit, context), then));
+    }
+    final Expression splitElse = elseExpression == null ? null : elseExpression.splitForAggregation(aggregateSplit, context);
+
+    return caseExpression == null ?
+        new CaseExpression(splitAlternatives, splitElse) :
+        new CaseExpression(caseExpression.splitForAggregation(aggregateSplit, context), splitAlternatives, splitElse);
   }
 
   @Override
@@ -263,14 +290,51 @@ public class CaseExpression extends MathExpression {
   }
 
   /**
-   * Check if two values are equal, handling nulls properly.
+   * Whether the operand of {@code CASE <expression>} equals the value of a WHEN: the SQL {@code =}, as
+   * {@code CASE WHEN <expression> = <value>} reads it. So a {@code count(*)} (a long) matches {@code WHEN 2} (an integer)
+   * (issue #14846), and a NULL on either side matches nothing, not even {@code WHEN null}, because {@code = null} is never
+   * true (issue #14588). {@link QueryOperatorEquals#equals(Object, Object)} already answers false for a null operand. A string
+   * against a DATE or a DATETIME is read in the database's format, as {@code =} reads it (issue #14885). As {@code =}, a value of the
+   * record against a constant converts the constant to it, and two constants or two values of the record are compared by the values
+   * alone (issue #14487).
    */
-  private boolean valuesEqual(final Object a, final Object b) {
-    if (a == null && b == null)
-      return true;
-    if (a == null || b == null)
-      return false;
-    return a.equals(b);
+  private static boolean valuesEqual(final CommandContext context, final Object caseValue, final Object whenValue,
+      final boolean caseRecordFree, final boolean whenRecordFree) {
+    final Database database = context != null ? context.getDatabase() : null;
+    if (whenRecordFree && !caseRecordFree)
+      return QueryOperatorEquals.equalsAgainstConstant(database, caseValue, whenValue, null);
+    if (caseRecordFree && !whenRecordFree)
+      return QueryOperatorEquals.equalsAgainstConstant(database, whenValue, caseValue, null);
+    return QueryOperatorEquals.equals(database, caseValue, whenValue, null);
+  }
+
+  /**
+   * Which of the case operand (index 0) and the WHEN values (index 1 on) need no record ({@link OperandComparison#isRecordFree}), asked
+   * once per execution and kept in the context, so a record does not walk the expressions again.
+   */
+  private boolean[] recordFreeOperands(final CommandContext context) {
+    if (context == null)
+      return classifyOperands(null);
+    String key = recordFreeKey;
+    if (key == null) {
+      // A benign race, as the memo key of InCondition: two threads may give the node two keys, and the loser asks once more
+      key = ConstantOperandConversion.newKey();
+      recordFreeKey = key;
+    }
+    boolean[] known = (boolean[]) context.getCachedValue(key);
+    if (known == null) {
+      known = classifyOperands(context);
+      context.setCachedValue(key, known);
+    }
+    return known;
+  }
+
+  private boolean[] classifyOperands(final CommandContext context) {
+    final boolean[] recordFree = new boolean[alternatives.size() + 1];
+    recordFree[0] = OperandComparison.isRecordFree(caseExpression, context);
+    for (int i = 0; i < alternatives.size(); i++)
+      recordFree[i + 1] = OperandComparison.isRecordFree(alternatives.get(i).getWhenExpression(), context);
+    return recordFree;
   }
 
   /**
