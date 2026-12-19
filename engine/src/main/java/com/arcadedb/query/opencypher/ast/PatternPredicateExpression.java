@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -36,7 +37,11 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -628,6 +633,42 @@ public class PatternPredicateExpression implements BooleanExpression {
   }
 
   /**
+   * Asks the current user's permission to read what a walk from the first node of the pattern reads, when that node carries no
+   * label and only a later one is bound: every vertex type, and the relationship types of the pattern (every one when it names
+   * none). The plan starts from the bound node and reads neither (issue #15730), so left to itself it would tell a user who may not
+   * read a type whether a vertex has a neighbour or a relationship of that type (issue #11891). Asked up front, the refusal does not
+   * depend on what the graph holds.
+   */
+  private void checkScanOfTheFirstNodeReadable(final Result result, final CommandContext context) {
+    if (result == null || pathPattern.getNode(0).hasLabels() || !isUncorrelatedStart(result) || !bindsANode(result))
+      return;
+    final DatabaseInternal database = context.getDatabase();
+    if (SecurityHelper.currentUser(database) == null)
+      return;
+
+    final Schema schema = database.getSchema();
+    boolean everyEdgeType = false;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
+      final List<String> types = pathPattern.getRelationship(i).getTypes();
+      if (types == null || types.isEmpty())
+        everyEdgeType = true;
+      else
+        for (final String type : types)
+          SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(type));
+    }
+    for (final DocumentType type : schema.getTypes())
+      if (type instanceof VertexType || (everyEdgeType && type instanceof EdgeType))
+        SecurityHelper.checkReadOnTypeAndSubTypes(database, type);
+  }
+
+  private boolean bindsANode(final Result result) {
+    for (final String variable : namedNodeVariables)
+      if (result.getProperty(variable) instanceof Vertex)
+        return true;
+    return false;
+  }
+
+  /**
    * Evaluates the pattern predicate by delegating to a Cypher {@code EXISTS { MATCH ... }}
    * subquery. Outer-row variables referenced inside the pattern are pinned via parameters,
    * matching the semantics used by {@link ExistsExpression}.
@@ -636,6 +677,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     if (!bindsARelationshipVariable(result)) {
       if (patternText == null || patternText.isEmpty())
         return false;
+      checkScanOfTheFirstNodeReadable(result, context);
       final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
       return Boolean.TRUE.equals(exists.evaluate(result, context));
     }

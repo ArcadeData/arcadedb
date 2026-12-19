@@ -59,13 +59,14 @@ class LegacyRouteTest extends TestHelper {
         Arguments.of("MATCH p = (a:A)-[:R]->(b) RETURN p", LegacyRoute.PATH_VARIABLE),//
         Arguments.of("MATCH (a:A)-[r:KNOWS {since: 1}]->(b) RETURN b", LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER),//
         Arguments.of("MATCH (a:A)-[:R]->(b:$('B')) RETURN b", LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS),//
-        Arguments.of("MATCH (n) RETURN n", LegacyRoute.UNLABELLED_ANCHOR),//
         Arguments.of("MATCH (a:A:B) RETURN a", LegacyRoute.LABEL_CONJUNCTION),//
         Arguments.of("MATCH (:A {x: 1}) RETURN 1", LegacyRoute.ANONYMOUS_NODE_PROPERTIES),//
         Arguments.of("MATCH (a:A) WITH a SET a.x = 1", LegacyRoute.WRITE_AFTER_ROW_SOURCE),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-->(b) RETURN b", LegacyRoute.MATCH_AFTER_NON_MATCH),//
         Arguments.of("MATCH (a:A) CALL db.labels() YIELD label RETURN a, label", LegacyRoute.CALL_OR_FOREACH),//
         Arguments.of("MATCH (a:A) MERGE (b:B {x: 1}) MERGE (c:B {x: 2})", LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE),//
+        Arguments.of("MATCH (n) RETURN n", null),//
+        Arguments.of("MATCH (a:A)-[:R*1..2]->(b) RETURN b", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B) RETURN a, b", null));
   }
 

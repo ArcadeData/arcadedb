@@ -610,7 +610,7 @@ class CypherLabelMatchingRegressionTest {
      * gate one step earlier. An unlabelled node a relationship reaches is admitted by both (issue #11904), and the optimizer
      * plans it when a labelled node offers the pattern an index to start from, reaching the unlabelled one by an expansion that
      * accepts any vertex. A pattern with no labelled node starts from a scan of every vertex (issue #15730). Started from a scan of
-     * a whole label, or with a lone unlabelled node, a pattern keeps the ordinary pipeline.
+     * a whole label, a pattern keeps the ordinary pipeline.
      */
     @Test
     void anUnlabelledNodeIsPlannedByTheOptimizerUnlessALabelScanStartsThePattern() {
@@ -626,7 +626,8 @@ class CypherLabelMatchingRegressionTest {
       assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) WHERE b.k < 'p3' RETURN a.k")).contains("Cost-Based Query Optimizer")
           .contains("NodeIndexRangeScan(b:Person)");
       assertThat(rowCountOf("MATCH (a)-[:KNOWS]->(b:Person) WHERE b.k < 'p3' RETURN a.k")).isEqualTo(2);
-      assertThat(explainOf("MATCH (a:Person {k: 'p1'})-[:KNOWS]->(b), (c) RETURN b.k")).contains("Traditional Execution");
+      assertThat(explainOf("MATCH (a:Person {k: 'p1'})-[:KNOWS]->(b), (c) RETURN b.k")).contains("Cost-Based Query Optimizer")
+          .contains("NodeIndexSeek(a:Person)").contains("AllNodesScan(c)");
     }
 
     // Regression: #6322

@@ -155,21 +155,20 @@ class CypherUnlabelledNodePlanningTest {
     // Regression: #11904
     /** A pattern with no labelled node starts from a scan of every vertex, on the optimizer's plan too (issue #15730). */
     @Test
-    void aPatternWithNoLabelStartsFromEveryVertex() {
+    void aPatternWithAnUnlabelledNodeStartsFromEveryVertexOrAnIndex() {
       assertOptimized("MATCH (a)-[:K]->(b) WHERE a.id < 50 RETURN id(a) AS a, id(b) AS b", Map.of(), "AllNodesScan(a)");
       assertOptimized("MATCH (a)-[:K]->(b) RETURN count(*) AS a", Map.of(), "AllNodesScan(a)");
+      assertOptimized("MATCH (p:P)-[:K*1..2]->(q) WHERE p.id < 20 RETURN id(p) AS a, id(q) AS b", Map.of(), "NodeIndexRangeScan(p:P)");
     }
 
     // Regression: #11904
     /**
-     * A pattern with a lone unlabelled node keeps the traditional plan. So do a pattern the optimizer would start from a scan of a whole label, which
-     * walks every vertex of it on either plan, and a variable-length hop into an unlabelled node, whose step counts the distinct
-     * ends of the walk while it walks (issue #10557).
+     * A pattern with an unlabelled node that the optimizer would start from a scan of a whole label, which walks every vertex of it
+     * on either plan, keeps the traditional plan.
      */
     @Test
     void aPatternStartedFromALabelScanKeepsTheTraditionalPlan() {
       for (final String query : List.of("MATCH (p:P)-[:K]->(q), (z) RETURN count(*) AS a",
-          "MATCH (p:P)-[:K*1..2]->(q) WHERE p.id < 20 RETURN id(p) AS a, id(q) AS b",
           "MATCH (p:P)-[:K]->(q)-[:K]->(r) RETURN id(p) AS a, id(r) AS b",
           "MATCH (p:P)-[:K]->(q) WHERE p.x < 3 RETURN id(p) AS a, id(q) AS b")) {
         assertThat(explainOf(query, Map.of())).as(query).doesNotContain("Cost-Based");

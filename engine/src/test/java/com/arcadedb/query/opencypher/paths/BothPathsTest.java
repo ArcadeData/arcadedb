@@ -73,7 +73,7 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void reportsNotOptimized() {
-    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (n) RETURN n", Map.of()).verdict())
+    assertThat(BothPaths.compare((DatabaseInternal) database, "OPTIONAL MATCH (n) RETURN n", Map.of()).verdict())
         .isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 

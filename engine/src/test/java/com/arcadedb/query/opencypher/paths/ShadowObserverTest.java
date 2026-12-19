@@ -61,9 +61,9 @@ class ShadowObserverTest extends TestHelper {
 
   @Test
   void countsRoutes() {
-    query("MATCH (n) RETURN n");
+    query("OPTIONAL MATCH (n) RETURN n");
     query("MATCH (a:A)-[:R]->(b:B) RETURN a");
-    assertThat(shadow.count("ROUTE:UNLABELLED_ANCHOR")).isEqualTo(1);
+    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 
@@ -71,10 +71,10 @@ class ShadowObserverTest extends TestHelper {
   void aRouteIsCountedOncePerStatementWhateverItsExecutions() {
     // The optimizer's plans are cached and the legacy route's are not: per execution, the census would rank the legacy routes high
     for (int i = 0; i < 3; i++) {
-      query("MATCH (n) RETURN n");
+      query("OPTIONAL MATCH (n) RETURN n");
       query("MATCH (a:A)-[:R]->(b:B) RETURN a");
     }
-    assertThat(shadow.count("ROUTE:UNLABELLED_ANCHOR")).isEqualTo(1);
+    assertThat(shadow.count("ROUTE:OPTIONAL_MATCH")).isEqualTo(1);
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 

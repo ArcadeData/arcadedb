@@ -2736,6 +2736,10 @@ public class CypherExecutionPlan {
     if (anchor.isIdSeek())
       return true;
     final LogicalNode node = anchor.getNode();
+    // the indexes of every type (#15730), weighed against every vertex the user may read: one that walks a type is no seek
+    if (anchor.isMultiTypeSeek())
+      return anchor.getMultiTypeSeek().walked() == 0
+          && Math.max(1L, anchor.getEstimatedCardinality()) * SELECTIVE_ANCHOR_LABEL_SHARE < statistics.getReadableVertexCardinality();
     final long labelVertices = statistics.getMatchingVertexCardinality(node.getLabels(), node.isLabelDisjunction());
     if (!anchor.isRangeScan()) {
       final long rows = Math.max(1L, anchor.getEstimatedCardinality());

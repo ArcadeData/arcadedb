@@ -514,14 +514,9 @@ public class StatisticsProvider {
 
     // If no vertex labels provided, estimate using all vertices
     if (sourceVertexCount == 0 && targetVertexCount == 0) {
-      // Collect all vertex type counts. A sum over EVERY vertex type, so each one is counted on its own buckets: a polymorphic
-      // count here would charge the vertices of a subtype once more for each of its ancestors
-      long totalVertexCount = 0;
-      for (final DocumentType type : schema.getTypes()) {
-        if (type instanceof VertexType) {
-          totalVertexCount += database.countType(type.getName(), false);
-        }
-      }
+      // Every vertex type is counted on its own buckets: a polymorphic count here would charge the vertices of a subtype once more
+      // for each of its ancestors. The statement names none of them, so a type the user may not read must not refuse its planning
+      final long totalVertexCount = getReadableVertexCardinality();
 
       if (totalVertexCount == 0) {
         return 10.0; // Fallback: no vertices

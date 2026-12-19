@@ -110,6 +110,10 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
     this.distinctEndpoints = distinctEndpoints;
   }
 
+  public boolean isDistinctEndpoints() {
+    return distinctEndpoints;
+  }
+
   public void setTargetLabel(final String targetLabel) {
     this.targetLabel = targetLabel;
   }
@@ -152,20 +156,22 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
         final Result input = inputResults.next();
         if (!(input.getProperty(sourceVariable) instanceof Vertex source))
           continue;
+        // A target the pattern bound before this hop: the walk looks for that vertex, which the view's node ids do not test
+        final Vertex boundTarget = input.getProperty(targetVariable) instanceof Vertex vertex ? vertex : null;
         if (countSources) {
           if (counted.contains(source))
             continue;
-          final int fromView = viewTraverser != null ? viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
+          final int fromView = viewTraverser != null && boundTarget == null ? viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
           if (fromView == 1 || (fromView < 0 && nextEnd(createTraverser(input, context).traverseDistinctEndpoints(source), source,
-              excludeSource) != null))
+              boundTarget, excludeSource) != null))
             counted.add(source);
           continue;
         }
-        if (counted.countThroughView(source, excludeSource, targetLabel))
+        if (boundTarget == null && counted.countThroughView(source, excludeSource, targetLabel))
           continue;
         final Iterator<Vertex> endpoints = createTraverser(input, context).traverseDistinctEndpoints(source);
-        for (Vertex target = nextEnd(endpoints, source, excludeSource); target != null; target = nextEnd(endpoints, source,
-            excludeSource))
+        for (Vertex target = nextEnd(endpoints, source, boundTarget, excludeSource); target != null;
+            target = nextEnd(endpoints, source, boundTarget, excludeSource))
           counted.add(target);
       }
     }
@@ -173,10 +179,13 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
   }
 
   /** The next end vertex of a walk through the records that the row would keep, or null when there is none. */
-  private Vertex nextEnd(final Iterator<Vertex> endpoints, final Vertex source, final boolean excludeSource) {
+  private Vertex nextEnd(final Iterator<Vertex> endpoints, final Vertex source, final Vertex boundTarget,
+      final boolean excludeSource) {
     while (endpoints.hasNext()) {
       final Vertex target = endpoints.next();
       if (excludeSource && target.getIdentity().equals(source.getIdentity()))
+        continue;
+      if (boundTarget != null && !target.getIdentity().equals(boundTarget.getIdentity()))
         continue;
       if (targetLabel != null && !target.getType().instanceOf(targetLabel))
         continue;

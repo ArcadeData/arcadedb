@@ -733,6 +733,41 @@ class CypherVariableLengthTraversalTest {
       assertThat(rows(query)).isEqualTo(rows(reference));
     }
 
+    /** Issue #15730: the optimizer plans an unlabelled end too, and counts it while the walk runs, with no view to walk. */
+    @Test
+    void aDistinctCountOverAnUnlabelledEndBuildsNoRowPerEnd() {
+      buildGraph(1);
+      for (final String query : new String[] { "MATCH (a)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
+          "MATCH (a)-[:E*0..2]-(b) WHERE b <> a RETURN count(DISTINCT b) AS c",
+          "MATCH (a)<-[:E*1..3]-(b) WHERE a <> b RETURN count(DISTINCT a) AS c" }) {
+        assertThat(profileOf(query)).as(query).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContain(STEP_WALK)
+            .doesNotContainIgnoringCase("aggregat");
+        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("MATCH ", "MATCH p = ")));
+      }
+    }
+
+    /** Both ends are bound before the walk runs: it reaches other vertices too, and no row has them. */
+    @Test
+    void aWalkBetweenTwoBoundEndsCountsOnlyTheBoundOne() {
+      // 0 -F-> 1, and 0 -E-> 1 -E-> 2 -E-> 3
+      database.transaction(() -> {
+        final List<MutableVertex> vertices = new ArrayList<>();
+        for (int i = 0; i < 4; i++)
+          vertices.add(database.newVertex("V").set("id", i).save());
+        vertices.get(0).newEdge("F", vertices.get(1)).save();
+        for (int i = 0; i < 3; i++)
+          vertices.get(i).newEdge("E", vertices.get(i + 1)).save();
+      });
+      for (final boolean withView : new boolean[] { false, true }) {
+        if (withView)
+          createView();
+        for (final String pattern : new String[] { "(a:V)-[:F]->(b:V), (a)-[:E*1..3]->(b)", "(a)-[:F]->(b), (a)-[:E*1..3]->(b)" })
+          for (final String counted : new String[] { "a", "b" })
+            assertThat(rows("MATCH " + pattern + " RETURN count(DISTINCT " + counted + ") AS c")).as(pattern + " " + counted + " " + withView)
+                .containsExactly("c=1");
+      }
+    }
+
     /**
      * Every shape the step-based executor plans with a distinct-endpoint {@code ExpandPathStep} and a lone {@code count(DISTINCT)}
      * is fused, and answers what the path enumeration answers: OUT, IN and BOTH, every path mode, lower bounds 0 and 1, the count of

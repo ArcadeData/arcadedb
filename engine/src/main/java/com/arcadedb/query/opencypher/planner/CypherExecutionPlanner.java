@@ -235,17 +235,6 @@ public class CypherExecutionPlanner {
     // - OPTIONAL MATCH (needs special handling)
     // - Complex write operations after MATCH
     // - Variable-length forms without a native physical capability
-    // - Unlabeled nodes no relationship reaches (no anchor operator scans every vertex type)
-
-    // Collect all labeled variables across all MATCH clauses first.
-    // A node like (a) in a second MATCH is valid if (a:Answer) appeared in a previous MATCH.
-    final Set<String> labeledVariables = new HashSet<>();
-    for (final MatchClause match : statement.getMatchClauses())
-      if (match.hasPathPatterns())
-        for (final PathPattern path : match.getPathPatterns())
-          for (final NodePattern node : path.getNodes())
-            if (node.getVariable() != null && node.hasLabels())
-              labeledVariables.add(node.getVariable());
 
     // A clause that names one relationship variable in two of its patterns cannot match (issue #13867): the step path plans it to no
     // row without building its scans (MatchStepBuilder), and is the only one that does. Checked for variable-length hops as well,
@@ -271,7 +260,7 @@ public class CypherExecutionPlanner {
               return LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE;
           }
 
-    // Check for OPTIONAL MATCH, unlabeled nodes, and disconnected patterns
+    // Check for OPTIONAL MATCH and disconnected patterns
     for (final MatchClause match : statement.getMatchClauses()) {
       if (match.isOptional())
         return LegacyRoute.OPTIONAL_MATCH; // Not yet supported in optimizer
@@ -282,7 +271,7 @@ public class CypherExecutionPlanner {
       if (match.hasDisconnectedPathPatterns() && hasInlineRelationshipPredicates(match))
         return LegacyRoute.DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE;
 
-      // Check if all nodes have labels, no named path variables, and no unsupported property constraints
+      // Check that there are no named path variables and no unsupported label or property constraints
       if (match.hasPathPatterns()) {
         for (final PathPattern path : match.getPathPatterns()) {
           // shortestPath/allShortestPaths have minimum-distance semantics rather than exhaustive
@@ -303,7 +292,6 @@ public class CypherExecutionPlanner {
           // ExpandAll/ExpandInto operators (and the GAV/CSR fast paths never load edge objects,
           // so they cannot evaluate edge predicates at all). Fall back to the legacy path, whose
           // MatchRelationshipStep applies both filters correctly. See issue #5093.
-          boolean variableLength = false;
           for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
             final RelationshipPattern relP = path.getRelationship(ri);
             // A GQL quantified path pattern (issue #4531) is a repeated sub-pattern with per-repetition
@@ -317,7 +305,6 @@ public class CypherExecutionPlanner {
               return LegacyRoute.RELATIONSHIP_PROPERTIES_PARAMETER;
             if ((relP.hasProperties() || relP.hasWhereExpression()) && !relP.isVariableLength())
               return LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER;
-            variableLength |= relP.isVariableLength();
           }
 
           for (final NodePattern node : path.getNodes()) {
@@ -325,15 +312,6 @@ public class CypherExecutionPlanner {
             // currently accept only static type names, so retain the traditional evaluator.
             if (node.hasDynamicLabels() || node.hasWhereExpression())
               return LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS;
-
-            // An unlabelled node must have been labelled in another MATCH clause, or be reached by a fixed-length
-            // relationship: the expansion that reaches it accepts any vertex, and the anchor is chosen among the labelled
-            // nodes, the plan declining a pattern with none, or one it would start from a scan of a whole label (issue #11904).
-            // A path with a variable-length hop keeps the step path, whose ExpandPathStep counts the distinct ends of the walk
-            // while it walks (issue #10557).
-            if (!node.hasLabels() && (path.getRelationshipCount() == 0 || variableLength)
-                && (node.getVariable() == null || !labeledVariables.contains(node.getVariable())))
-              return LegacyRoute.UNLABELLED_ANCHOR;
 
             // Multi-label nodes: conjunction (n:A:B) is unsupported in the optimizer
             // (NodeByLabelScan uses a composite type name that does not match supersets,

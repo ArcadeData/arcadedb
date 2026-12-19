@@ -79,8 +79,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("MATCH (n) RETURN n");
-    assertThat(events).containsExactly("routed:UNLABELLED_ANCHOR:null:false");
+    rows("OPTIONAL MATCH (n) RETURN n");
+    assertThat(events).containsExactly("routed:OPTIONAL_MATCH:null:false");
   }
 
   @Test
