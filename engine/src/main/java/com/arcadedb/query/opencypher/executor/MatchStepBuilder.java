@@ -38,6 +38,7 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundRelationshipEndpointStep;
 import com.arcadedb.query.opencypher.executor.steps.ExpandPathStep;
@@ -647,7 +648,7 @@ final class MatchStepBuilder {
                   matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
                 quantified, effectiveTargetNode, uniquenessScope,
-                clauseRelVariables, anonymousRelationships, context);
+                clauseRelVariables, anonymousRelationships, pathPattern.getEffectivePathMode(), context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it
@@ -697,6 +698,9 @@ final class MatchStepBuilder {
             currentStep = nextStep;
           }
         }
+
+        // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+        currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
       }
     }
 

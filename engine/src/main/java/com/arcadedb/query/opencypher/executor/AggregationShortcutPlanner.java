@@ -154,7 +154,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final PathPattern firstPattern = firstMatch.getPathPatterns().get(0);
-    if (firstPattern.getRelationshipCount() != 1)
+    // The count reads edge lists and assembles no path, so it cannot tell one that repeats a vertex (issue #14826)
+    if (firstPattern.getRelationshipCount() != 1 || firstPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern firstRel = firstPattern.getRelationship(0);
@@ -188,7 +189,7 @@ final class AggregationShortcutPlanner {
       return null;
 
     final PathPattern secondPattern = secondMatch.getPathPatterns().get(0);
-    if (secondPattern.getRelationshipCount() != 1)
+    if (secondPattern.getRelationshipCount() != 1 || secondPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern secondRel = secondPattern.getRelationship(0);
@@ -453,8 +454,9 @@ final class AggregationShortcutPlanner {
 
     final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
 
-    // 2. Must have exactly one relationship (single hop, not variable-length)
-    if (pathPattern.getRelationshipCount() != 1)
+    // 2. Must have exactly one relationship (single hop, not variable-length), and no ACYCLIC: the count reads the edge list
+    // and cannot tell a self-loop, a path that repeats its vertex (issue #14826)
+    if (pathPattern.getRelationshipCount() != 1 || pathPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern relPattern = pathPattern.getRelationship(0);
@@ -1035,7 +1037,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final PathPattern pathPattern = matchClause.getPathPatterns().get(0);
-    if (pathPattern.getRelationshipCount() != 1)
+    // The step replaces the whole chain, the ACYCLIC check included, and counts a self-loop like any other edge (issue #14826)
+    if (pathPattern.getRelationshipCount() != 1 || pathPattern.needsAcyclicPathCheck())
       return null;
 
     final RelationshipPattern relPattern = pathPattern.getRelationship(0);
