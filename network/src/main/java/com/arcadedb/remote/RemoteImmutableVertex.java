@@ -145,10 +145,8 @@ public class RemoteImmutableVertex extends RemoteImmutableDocument implements Ve
   @Deprecated
   public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional,
       final Object... properties) {
-    if (!bidirectional && ((EdgeType) database.getSchema().getType(edgeType)).isBidirectional())
-      throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
-
-    return internal.newEdge(edgeType, toVertex, properties);
+    // The type check needs a database, and this record has none (only the RemoteVertex it wraps holds the connection)
+    return internal.newEdge(edgeType, toVertex, bidirectional, properties);
   }
 
   @Override
@@ -160,10 +158,7 @@ public class RemoteImmutableVertex extends RemoteImmutableDocument implements Ve
   @Override
   @Deprecated
   public ImmutableLightEdge newLightEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional) {
-    if (!bidirectional && ((EdgeType) database.getSchema().getType(edgeType)).isBidirectional())
-      throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
-
-    return internal.newLightEdge(edgeType, toVertex);
+    return internal.newLightEdge(edgeType, toVertex, bidirectional);
   }
 
   @Override
