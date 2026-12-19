@@ -127,7 +127,7 @@ final class MongoSortOrder implements Comparator<Object[]> {
         } else if (value instanceof List<?> list && position(segment) >= 0) {
           // a numeric segment reads the element at that position, the array is not expanded
           final int position = position(segment);
-          values[i] = position < list.size() ? list.get(position) : null;
+          values[i] = position < list.size() ? MongoQueryMatcher.arrayOf(list.get(position)) : null;
           ++depths[i];
         } else if (value instanceof List)
           break;

@@ -611,7 +611,7 @@ final class MongoQueryMatcher {
       // a numeric segment reads the element at that position, and is also the name of a field of each embedded document
       final int position = position(segment);
       if (position >= 0 && position < elements.size())
-        expand(elements.get(position), path, index + 1, values);
+        expand(arrayOf(elements.get(position)), path, index + 1, values);
       for (final Object item : elements)
         if (item instanceof Document)
           expand(item, path, index, values);

@@ -198,6 +198,25 @@ class MongoAggregateGroupTest extends BaseMongoServerTest {
   }
 
   @Test
+  void theBoundariesOfABucketAreOrderedAsItsValuesArePlaced() {
+    assertRefused("docs", "{$bucket: {groupBy: '$a', boundaries: [[2, 0], [1, 9]], default: 'other'}}", 40194);
+    assertRefused("docs", "{$bucket: {groupBy: '$a', boundaries: [[1, 1], [2, 2]], default: [1, 5, 0]}}", 40199);
+    assertRefused("docs", "{$bucket: {groupBy: '$a', boundaries: [0, 5], default: 'other', output: {n: {$none: 1}}}}", 15952);
+
+    assertThat(aggregate("{$bucket: {groupBy: '$a', boundaries: [[1, 1], [2, 2], [4, 4]], default: 'other', output: {ids: {$push: '$_id'}}}}")).containsExactly(
+        Document.parse("{_id: 'other', ids: [2, 3, 4, 5, 6, 7, 8, 9]}"), Document.parse("{_id: [2, 2], ids: [1, 10]}"));
+  }
+
+  @Test
+  void aSetGatheredInAnArrayIsReadByPositionAsAnArray() {
+    reset("{_id: 1, a: [{x: 5}]}", "{_id: 2, a: [{x: 1}]}", "{_id: 3, a: [{x: 3}]}");
+    final String gather = "{$group: {_id: '$_id', arr: {$push: {$setUnion: ['$a', []]}}}}";
+
+    assertThat(ids(gather, "{$sort: {'arr.0.x': 1}}")).containsExactly(2, 3, 1);
+    assertThat(ids(gather, "{$match: {'arr.0.x': 3}}")).containsExactly(3);
+  }
+
+  @Test
   void aMalformedGroupIsRefusedWhetherOrNotTheCollectionExists() {
     for (final String name : new String[] { "docs", "nothing" }) {
       assertRefused(name, "{$group: {n: {$sum: 1}}}", 15955);
