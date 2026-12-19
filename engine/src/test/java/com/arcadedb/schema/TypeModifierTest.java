@@ -29,6 +29,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -212,6 +213,66 @@ class TypeModifierTest extends TestHelper {
     assertThat(small.assign(1.125f)).isEqualTo(new BigDecimal("1.13"));
     assertThatThrownBy(() -> small.assign(123.5f)).isInstanceOf(ValueOutOfRangeException.class);
     assertThat(small.assign(Double.NaN)).isEqualTo(Double.NaN);
+  }
+
+  @Test
+  void aValueThatBreaksAnEarlierDeclarationOnceALaterOneRoundedItIsRefused() {
+    final VertexType first = database.getSchema().createVertexType("coarse");
+    first.createProperty("price", Type.DECIMAL).setCustomValue(TypeModifier.CUSTOM_KEY, "3,2");
+    final VertexType second = database.getSchema().createVertexType("whole");
+    second.createProperty("price", Type.DECIMAL).setCustomValue(TypeModifier.CUSTOM_KEY, "3,0");
+    database.getSchema().createVertexType("both").addSuperType("coarse").addSuperType("whole");
+
+    // 9.99 fits "3,2", and "3,0" rounds it to 10, which "3,2" cannot hold: the record would store a value its own declaration refuses
+    assertThatThrownBy(() -> database.transaction(() -> database.newVertex("both").set("price", new BigDecimal("9.99")).save()))
+        .satisfies(TypeModifierTest::assertOverflow);
+    assertThat(database.countType("both", false)).isZero();
+    database.transaction(() -> database.newVertex("both").set("price", new BigDecimal("0.99")).save());
+    assertThat(database.countType("both", false)).isEqualTo(1);
+  }
+
+  @Test
+  void aDuplicateKeyProbeReadsTheValueThatIsStored() {
+    final DocumentType type = database.getSchema().createDocumentType("tags");
+    type.createProperty("name", Type.STRING).setCustomValue(TypeModifier.CUSTOM_KEY, "3");
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "tags", "name");
+    command("sql", "INSERT INTO tags SET name = 'abc'");
+
+    // 'abc  ' is cut to 'abc' by the modifier, which the unique index holds already: the row is skipped, not refused at commit
+    command("sql", "INSERT INTO tags SET name = 'abc  ' ON DUPLICATE KEY SKIP");
+    assertThat(database.countType("tags", false)).isEqualTo(1);
+    command("sql", "INSERT INTO tags SET name = 'abd  ' ON DUPLICATE KEY SKIP");
+    assertThat(database.countType("tags", false)).isEqualTo(2);
+  }
+
+  @Test
+  void aTimeSeriesTypeRefusesTheDeclarationNobodyApplies() {
+    command("sql", "CREATE TIMESERIES TYPE metrics TIMESTAMP ts FIELDS (label STRING) SHARDS 1");
+    final Property label = database.getSchema().getType("metrics").getProperty("label");
+
+    assertThatThrownBy(() -> command("sql", "ALTER PROPERTY metrics.label CUSTOM arcadedb_typeModifier = '3'")).satisfies(
+        error -> assertThat(CauseChain.find(error, SchemaException.class)).isNotNull());
+    assertThatThrownBy(() -> ((LocalProperty) label).setCustomValues(Map.of(TypeModifier.CUSTOM_KEY, "3"), null)).isInstanceOf(
+        SchemaException.class).hasMessageContaining("TIMESERIES");
+    assertThat(label.getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+    // taking it away stays allowed
+    label.setCustomValue(TypeModifier.CUSTOM_KEY, null);
+  }
+
+  @Test
+  void theBulkSetOfCustomValuesIsCheckedAndRetiresTheCheapAnswerToo() {
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().createDocumentType("bulk");
+    final LocalProperty name = (LocalProperty) type.createProperty("name", Type.STRING);
+    assertThat(type.mayHaveTypeModifiers()).isFalse();
+
+    assertThatThrownBy(() -> name.setCustomValues(Map.of(TypeModifier.CUSTOM_KEY, "abc"), null)).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("cannot be applied");
+    assertThat(name.getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+
+    name.setCustomValues(Map.of(TypeModifier.CUSTOM_KEY, "3"), null);
+    assertThat(type.mayHaveTypeModifiers()).isTrue();
+    name.setCustomValues(Map.of(TypeModifier.CUSTOM_KEY, "4"), null);
+    assertThat(TypeModifier.of(name)).isEqualTo(TypeModifier.length(4));
   }
 
   @Test

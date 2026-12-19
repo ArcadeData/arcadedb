@@ -344,10 +344,19 @@ public class DocumentValidator {
     // declaration's modifier is applied before any check, because a later declaration of the same property (on another supertype)
     // can change the value that an earlier one would have checked, and the checks below must read the value that is stored
     // (a type with no such declaration, which is the usual one, pays a read of a cached flag and no walk of its properties)
-    if (!(document.getType() instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers())
+    if (!(document.getType() instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers()) {
+      int declared = 0;
       for (final Property entry : document.getType().getPolymorphicProperties())
-        if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+        if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null) {
           TypeModifier.apply(document, entry);
+          declared++;
+        }
+      // a later declaration may have rounded the value past the limit of an earlier one: every declaration holds the final value
+      if (declared > 1)
+        for (final Property entry : document.getType().getPolymorphicProperties())
+          if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+            TypeModifier.check(document, entry);
+    }
     for (Property entry : document.getType().getPolymorphicProperties()) {
       if (!regexDeadlineComputed && entry.getRegexp() != null) {
         regexDeadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase()));

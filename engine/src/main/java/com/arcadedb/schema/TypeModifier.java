@@ -186,22 +186,36 @@ public record TypeModifier(int size, Integer scale) {
     final Object value = document.get(property.getName());
     if (value == null)
       return;
+    final Object assigned = assigned(document, property, value);
+    // equals of BigDecimal compares the scale too, which is what changes
+    if (!assigned.equals(value))
+      document.set(property.getName(), assigned);
+  }
+
+  /**
+   * Refuses the value that the record holds when the modifier that {@code property} declares does not accept it, and changes nothing.
+   * Asked after every declaration of the record's type has been applied: a later declaration of the same property (on another super
+   * type) may have rounded the value past what an earlier one allows.
+   */
+  public static void check(final MutableDocument document, final Property property) {
+    final Object value = document.get(property.getName());
+    if (value != null)
+      assigned(document, property, value);
+  }
+
+  private static Object assigned(final MutableDocument document, final Property property, final Object value) {
     final String column = "property '" + document.getTypeName() + "." + property.getName() + "'";
     final TypeModifier modifier = of(property);
     if (modifier == null)
       throw new ValidationException(ValidationException.Kind.TYPE,
           "The custom value " + CUSTOM_KEY + " of " + column + " cannot be applied: remove it with ALTER PROPERTY `"
               + document.getTypeName() + "`.`" + property.getName() + "` CUSTOM " + CUSTOM_KEY + " = null");
-    final Object assigned;
     try {
-      assigned = modifier.assign(value);
+      return modifier.assign(value);
     } catch (final ValidationException e) {
       throw new ValidationException(e.getKind(), e.getMessage() + " (" + column + ")");
     } catch (final ValueOutOfRangeException e) {
       throw new ValueOutOfRangeException(e.getMessage() + " (" + column + ")");
     }
-    // equals of BigDecimal compares the scale too, which is what changes
-    if (!assigned.equals(value))
-      document.set(property.getName(), assigned);
   }
 }

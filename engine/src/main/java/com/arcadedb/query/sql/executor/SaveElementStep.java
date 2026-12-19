@@ -39,8 +39,11 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.io.IOException;
@@ -164,6 +167,11 @@ public class SaveElementStep extends AbstractExecutionStep {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
             }
+            // the probe compares the value that validate() will store: a modifier (varchar(n), numeric(p,s)) changes it first
+            if (!(docType instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers())
+              for (final Property property : docType.getPolymorphicProperties())
+                if (property.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+                  TypeModifier.apply(modifiableDoc, property);
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
