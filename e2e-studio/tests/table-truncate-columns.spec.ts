@@ -42,12 +42,13 @@ test.describe('ArcadeDB Studio table: truncated columns', () => {
     const cut = await cell.evaluate((td) => td.scrollWidth > td.clientWidth);
     expect(cut).toBe(true);
 
-    // Drag the resize handle of the column to the right until the value fits
+    // Drag the resize handle of the column to the right by what the value is missing, so it fits on any viewport width
+    const missing = await cell.evaluate((td) => td.scrollWidth - td.clientWidth);
     const handle = await page.locator('#result thead th', { hasText: 'name' }).locator('.col-resizer').boundingBox();
     expect(handle).not.toBeNull();
     await page.mouse.move(handle!.x + handle!.width / 2, handle!.y + handle!.height / 2);
     await page.mouse.down();
-    await page.mouse.move(handle!.x + 300, handle!.y + handle!.height / 2, { steps: 5 });
+    await page.mouse.move(handle!.x + missing + 40, handle!.y + handle!.height / 2, { steps: 5 });
     await page.mouse.up();
 
     const stillCut = await cell.evaluate((td) => td.scrollWidth > td.clientWidth);

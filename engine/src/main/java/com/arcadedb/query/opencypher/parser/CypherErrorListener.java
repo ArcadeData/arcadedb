@@ -53,15 +53,9 @@ public class CypherErrorListener extends BaseErrorListener {
   private final String text;
 
   /**
-   * A listener that names no position: for a parse of a text the failure of which a caller has no use to place.
-   */
-  public CypherErrorListener() {
-    this(null);
-  }
-
-  /**
    * @param text the text this listener is attached to a parse of: a failure says where it is in this text, see
-   *             {@link CommandParsingException#rebaseTo(String)}
+   *             {@link CommandParsingException#rebaseTo(String)}. There is no listener without it, so no parse can lose
+   *             the position of its failure by not saying which text it parsed
    */
   public CypherErrorListener(final String text) {
     this.text = text;
@@ -73,10 +67,7 @@ public class CypherErrorListener extends BaseErrorListener {
 
     final String errorMsg = String.format(Locale.ROOT, "Syntax error at line %d:%d - %s", line, charPositionInLine,
         describe(recognizer, msg, e));
-    final CommandParsingException exception = new CommandParsingException(errorMsg, e);
-    if (text != null)
-      exception.setPosition(text, line, charPositionInLine, lengthOf(offendingSymbol));
-    throw exception;
+    throw new CommandParsingException(errorMsg, e).setPosition(text, line, charPositionInLine, lengthOf(offendingSymbol));
   }
 
   /**
