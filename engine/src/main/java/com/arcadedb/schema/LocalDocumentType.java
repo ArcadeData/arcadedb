@@ -4427,6 +4427,113 @@ public class LocalDocumentType implements DocumentType {
    *                   {@link #addSuperType(DocumentType, boolean)})
    */
   void checkCanAddSuperType(final LocalDocumentType superType, final boolean newLinkage) {
+    checkSuperTypeFitsTheSchema(superType, newLinkage);
+
+    // Last, being the one that reads the records: the stored records of this type and of its sub types must meet what they are about
+    // to inherit, as CREATE PROPERTY and ALTER PROPERTY require of them (issue #12030). It stays after every structural refusal of
+    // this method, a refusal of a link that closes a cycle included: it walks the polymorphic properties of the super type and the
+    // polymorphic buckets of this type, which only an acyclic hierarchy can answer
+    if (newLinkage)
+      checkStoredRecordsMeetInheritedProperties(superType);
+  }
+
+  /**
+   * The refusals of a new link to {@code superType} that are read off the schema alone, without reading a record, asked by a
+   * statement that changes the type in several steps before it takes the first one (issue #15441): {@code ALTER TYPE T NAME Z,
+   * SUPERTYPE +E} used to rename the type and then refuse the super type. The stored records are not read here: the linkage reads
+   * them once, and a statement refused by them takes its earlier steps back.
+   * <p>
+   * Nothing for a type that is already linked, or for the type itself, which {@link #addSuperType(DocumentType)} accepts and ignores.
+   * Public only because {@code ALTER TYPE}, in another package, asks; internal to the schema and the statements that change types,
+   * not an API for applications.
+   */
+  public void checkSuperTypeFitsTheSchema(final DocumentType superType) {
+    if (!(superType instanceof LocalDocumentType local) || equals(superType) || superTypes.contains(superType))
+      return;
+    // Under the database lock, as the linkage is: the checks walk the hierarchy a concurrent linkage changes
+    ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance().executeInReadLock(() -> {
+      checkSuperTypeFitsTheSchema(local, true);
+      return null;
+    });
+  }
+
+  /**
+   * The refusals of {@link #addBucket} that are read off the schema before the bucket is attached, for the same caller and under the
+   * same terms as {@link #checkSuperTypeFitsTheSchema(DocumentType)} (issue #15441): a bucket another type owns or keeps for its own
+   * use.
+   */
+  public void checkBucketCanBeAttached(final Bucket bucket) {
+    ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance().executeInReadLock(() -> {
+      schema.checkBucketIsFree(name, bucket);
+      checkBucketCompanionsAreFree(bucket);
+      return null;
+    });
+  }
+
+  /**
+   * Moves a super type this type is linked to back to the place it had among the super types, and this type back to the place it had
+   * among the sub types of that super type, for a statement that takes back the removal of the link (issue #15441): linked again, it
+   * is the last of both lists, and the order of the super types is the order their declarations are looked up in. Internal, as
+   * {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
+   */
+  public void restoreSuperTypePosition(final DocumentType superType, final int position, final int subPosition) {
+    checkForSchemaMutation();
+    recordFileChanges(() -> {
+      if (!(superType instanceof LocalDocumentType linked) || !superTypes.contains(linked))
+        return null;
+      final boolean moved = moveTo(superTypes, linked, position);
+      if (moveTo(linked.subTypes, this, subPosition))
+        // the polymorphic buckets of the super type follow the order of its sub types
+        linked.rebuildPolymorphicBucketsCache();
+      else if (!moved)
+        return null;
+      // THE ORDER THE INHERITED PROPERTIES ARE FOUND IN CHANGED BACK
+      schema.typesChanged();
+      return null;
+    });
+  }
+
+  /** Whether {@code element} was not at {@code position} of {@code list} already. */
+  private static <T> boolean moveTo(final List<T> list, final T element, final int position) {
+    final List<T> order = new ArrayList<>(list);
+    order.remove(element);
+    order.add(Math.max(0, Math.min(position, order.size())), element);
+    if (order.equals(list))
+      return false;
+    // One sort, one publication of the copy-on-write list: a lock-free reader never finds the element out of it
+    list.sort(Comparator.comparingInt(order::indexOf));
+    return true;
+  }
+
+  /**
+   * Moves a bucket of this type back to the place it had among the type's buckets, for a statement that takes back the removal of
+   * the bucket (issue #15441): attached again, it is the last one, and a partitioned strategy maps a key to a bucket by its place.
+   * Internal, as {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
+   */
+  public void restoreBucketPosition(final Bucket bucket, final int position) {
+    checkForSchemaMutation();
+    recordFileChanges(() -> {
+      final int current = buckets.indexOf(bucket);
+      if (current < 0 || current == position || position < 0 || position >= buckets.size())
+        return null;
+      final List<Bucket> reordered = new ArrayList<>(buckets);
+      reordered.remove(current);
+      reordered.add(position, bucket);
+      final List<Integer> reorderedIds = new ArrayList<>(reordered.size());
+      for (final Bucket b : reordered)
+        reorderedIds.add(b.getFileId());
+
+      buckets = Collections.unmodifiableList(reordered);
+      bucketIds = Collections.unmodifiableList(reorderedIds);
+      // the type's own buckets open its polymorphic list, and the lists of the types above are derived from it
+      rebuildPolymorphicBucketsCache();
+      bucketSelectionStrategy.setType(this);
+      return null;
+    });
+  }
+
+  /** Every refusal of {@link #checkCanAddSuperType} but the one that reads the stored records. */
+  private void checkSuperTypeFitsTheSchema(final LocalDocumentType superType, final boolean newLinkage) {
     // FIRST, before anything below walks the hierarchy: a super type that is already this type or one of its sub types would close a
     // cycle, and every polymorphic walk over a cycle recurses until the stack overflows (issue #12028)
     checkNoCycle(superType);
@@ -4468,12 +4575,6 @@ public class LocalDocumentType implements DocumentType {
       // A name the super type declares with another type than this type, or a type below it, does (issue #12732): the super type's
       // indexes would be propagated over buckets whose records hold the other kind of value. Before the stored records are read
       checkInheritedPropertiesKeepTheirKind(superType);
-
-      // Last, being the one that reads the records: the stored records of this type and of its sub types must meet what they are about
-      // to inherit, as CREATE PROPERTY and ALTER PROPERTY require of them (issue #12030). It stays after every structural refusal of
-      // this method, a refusal of a link that closes a cycle included: it walks the polymorphic properties of the super type and the
-      // polymorphic buckets of this type, which only an acyclic hierarchy can answer
-      checkStoredRecordsMeetInheritedProperties(superType);
     }
   }
 
