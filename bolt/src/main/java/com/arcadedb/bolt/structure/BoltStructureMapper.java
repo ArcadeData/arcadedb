@@ -677,20 +677,25 @@ public class BoltStructureMapper {
 
     if (value instanceof Map<?, ?> map) {
       Map<String, Object> converted = null;
+      int unchanged = 0;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final Object item = entry.getValue();
         final Object convertedItem = fromPackStreamValue(item);
-        if (converted == null && (convertedItem != item || !(entry.getKey() instanceof String))) {
-          // the first entry that changes: the entries before it are copied as they are
+        if (converted == null) {
+          if (convertedItem == item && entry.getKey() instanceof String) {
+            unchanged++;
+            continue;
+          }
+          // the first entry that changes: the entries before it are copied as they are. They are counted, not compared
+          // with this entry: not every map hands out the same entry object twice
           converted = new LinkedHashMap<>(map.size());
           for (final Map.Entry<?, ?> before : map.entrySet()) {
-            if (before == entry)
+            if (unchanged-- == 0)
               break;
-            converted.put(String.valueOf(before.getKey()), before.getValue());
+            converted.put((String) before.getKey(), before.getValue());
           }
         }
-        if (converted != null)
-          converted.put(String.valueOf(entry.getKey()), convertedItem);
+        converted.put(String.valueOf(entry.getKey()), convertedItem);
       }
       return converted != null ? converted : map;
     }
