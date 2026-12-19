@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.CSRCountStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -164,7 +165,7 @@ public class CypherExecutionPlan {
    * for every outer row as before.
    */
   private static final Set<Class<? extends AbstractExecutionStep>> RE_RUNNABLE_STEPS = Set.of(
-      MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class,
+      MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class, AcyclicPathCheckStep.class,
       OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
       VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
       LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class);
