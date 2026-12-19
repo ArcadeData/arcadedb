@@ -59,6 +59,18 @@ class BothPathsTest extends TestHelper {
   }
 
   @Test
+  void embeddedDocumentsCompareByContent() {
+    database.getSchema().createDocumentType("E");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("A").set("id", 100);
+      a.newEmbeddedDocument("E", "e").set("x", 1);
+      a.save();
+    });
+    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (a:A) WHERE a.id = 100 RETURN a.e AS e", Map.of()).verdict())
+        .isEqualTo(Verdict.AGREE);
+  }
+
+  @Test
   void reportsNotOptimized() {
     assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (n) RETURN n", Map.of()).verdict())
         .isEqualTo(Verdict.NOT_OPTIMIZED);

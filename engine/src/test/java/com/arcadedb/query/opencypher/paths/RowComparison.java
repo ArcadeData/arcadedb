@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.paths;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 
@@ -97,6 +98,9 @@ final class RowComparison {
   static Object normalize(final Object value) {
     if (value == null)
       return null;
+    // An embedded document has no RID: it is its content
+    if (value instanceof Document document && document.getIdentity() == null)
+      return normalize(document.toMap(false));
     if (value instanceof Identifiable identifiable)
       return identifiable.getIdentity().toString();
     if (value instanceof TraversalPath path) {
