@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Execution step for variable-length path patterns.
@@ -489,8 +490,13 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
     // Inline WHERE, e.g. -[r:E*1..2 WHERE r.tag = 'ok']->: every traversed relationship must satisfy
     // it, matching the inline property map and the clause-level all(e IN r WHERE ...) spelling. Built
     // per source row so the predicate sees that row's bindings.
-    traverser.withEdgePredicate(pattern.buildInlineWherePredicate(currentResult, context));
+    final Predicate<Edge> edgePredicate = pattern.buildInlineWherePredicate(currentResult, context);
+    traverser.withEdgePredicate(edgePredicate);
     traverser.withContext(context);
+    // Relationships no one reads are followed without loading their records, the rule VarLengthExpand applies (issues #8537, #15725).
+    // The pattern's own variable decides: one the planner made up for relationship uniqueness is compared by identity only
+    traverser.withEdgesUnread((pattern.getVariable() == null || pattern.getVariable().isEmpty())
+        && (pathVariable == null || pathVariable.isEmpty()) && (props == null || props.isEmpty()) && edgePredicate == null);
     return traverser;
   }
 

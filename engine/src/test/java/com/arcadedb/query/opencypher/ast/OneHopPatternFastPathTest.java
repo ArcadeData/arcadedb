@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
@@ -252,8 +253,8 @@ class OneHopPatternFastPathTest {
     // Regression: #11891
     /**
      * Edge-list entries whose edge record is gone (ghosts), answered as the general path answers them. A variable-length hop,
-     * {@code [:K*1..1]} included, is a walk that skips a ghost where the fixed hop's count follows it, so it stays on the general
-     * path. An undirected self loop sits in both lists of its vertex: two self loops are read as K, L, K, L, so it is told apart
+     * {@code [:K*1..1]} included, is a walk that follows a ghost by default (#15725) and skips it with
+     * {@code arcadedb.graph.ghostEdgeProbe} on, where the fixed hop's count always follows it, so it stays on the general path. An undirected self loop sits in both lists of its vertex: two self loops are read as K, L, K, L, so it is told apart
      * by its identity before its presence is asked, or a ghost K hid the live L (or a ghost L doubled the live K).
      */
     @Test
@@ -285,8 +286,12 @@ class OneHopPatternFastPathTest {
 
       try {
         final String rows = "MATCH (p:G) WHERE p.g < 10 RETURN p.g AS id, %s AS v ORDER BY id";
-        assertThat(perVertex(rows.formatted("COUNT { (p)-[:K*1..1]->() }"))).containsExactly("1=1", "2=1", "3=1", "4=2");
-        assertThat(perVertex(rows.formatted("COUNT { (p)-[:K*1..1]-() }"))).containsExactly("1=1", "2=1", "3=1", "4=2");
+        for (final String hop : List.of("COUNT { (p)-[:K*1..1]->() }", "COUNT { (p)-[:K*1..1]-() }")) {
+          assertThat(perVertex(rows.formatted(hop))).as(hop).containsExactly("1=2", "2=2", "3=2", "4=2");
+          database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, true);
+          assertThat(perVertex(rows.formatted(hop))).as("%s, probing", hop).containsExactly("1=1", "2=1", "3=1", "4=2");
+          database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, false);
+        }
 
         final long before = OneHopPattern.rowsAnswered();
         assertThat(perVertex(rows.formatted("size([(p)-[:K]-() | 1])"))).containsExactly("1=1", "2=1", "3=1", "4=2");
