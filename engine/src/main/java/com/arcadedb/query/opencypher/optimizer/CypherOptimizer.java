@@ -50,6 +50,7 @@ import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
+import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
@@ -69,6 +70,7 @@ import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
+import com.arcadedb.query.opencypher.executor.operators.NoRowsOperator;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.executor.operators.RelationshipAnchor;
 import com.arcadedb.query.opencypher.executor.operators.SeekOrWalkExpand;
@@ -89,6 +91,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.OptimizationRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
@@ -232,6 +235,11 @@ public class CypherOptimizer {
     // pipeline, as it always was: said here rather than left to the anchor selection refusing an empty plan
     if (logicalPlan.getNodes().isEmpty())
       return null;
+
+    // 1c. A conjunct of the WHERE that no row can satisfy (WHERE false, WHERE 1 = 2) leaves the whole pattern with nothing to match:
+    // no scan, expansion or join is planned for it, nor read when the plan runs (issue #15432)
+    if (hasUnsatisfiableConjunct(logicalPlan))
+      return noRowsPlan(logicalPlan);
 
     // 2. Collect runtime statistics
     final List<String> typeNames = extractTypeNames(logicalPlan);
@@ -456,7 +464,7 @@ public class CypherOptimizer {
     if (ascending == null)
       return null;
 
-    if (!(database.getSchema().getType(label) instanceof VertexType type))
+    if (!(database.getSchema().getTypeOrNull(label) instanceof VertexType type))
       return null;
     for (final String property : orderedProperties) {
       final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
@@ -761,6 +769,45 @@ public class CypherOptimizer {
     return variables;
   }
 
+  /**
+   * Whether a conjunct of the WHERE of a MATCH clause is made of literals alone and is not true: {@code WHERE false}, {@code WHERE null},
+   * {@code WHERE 1 = 2} (issue #15432). The clauses this optimizer plans are mandatory MATCH clauses joined by what they bind, so a
+   * conjunct no row satisfies leaves nothing to the rest of the statement, whichever MATCH clause it was written in.
+   * <p>
+   * Decided here only for what the text of the statement decides, since the plan is kept by the text and run with other parameters. A
+   * predicate that reads a parameter or calls a function is decided by the {@link FilterOperator}, once per execution.
+   */
+  private boolean hasUnsatisfiableConjunct(final LogicalPlan logicalPlan) {
+    BasicCommandContext context = null;
+    for (final BooleanExpression condition : whereConditions(logicalPlan)) {
+      if (context == null) {
+        context = new BasicCommandContext();
+        context.setDatabase(database);
+      }
+      if (RowIndependentPredicates.hasConjunctThatNeverHolds(condition, context))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan. Null, which declines the
+   * statement to the ordinary pipeline, for a pattern that names no node: buildPhysicalPlan() has declined one already, so this is only
+   * a guard for the day it does not.
+   */
+  private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan) {
+    if (logicalPlan.getPatternNodes().isEmpty())
+      return null;
+
+    final List<String> labels = new ArrayList<>();
+    for (final LogicalNode node : logicalPlan.getPatternNodes().values())
+      labels.addAll(node.getLabels());
+
+    final LogicalNode first = logicalPlan.getPatternNodes().values().iterator().next();
+    return new PhysicalPlan(logicalPlan, new AnchorSelection(first.getVariable(), first, 0, 0),
+        new NoRowsOperator("the WHERE has a conjunct no row satisfies", labels), 0, 0);
+  }
+
   private static List<BooleanExpression> whereConditions(final LogicalPlan logicalPlan) {
     final List<BooleanExpression> conditions = new ArrayList<>(logicalPlan.getWhereFilters().size());
     for (final WhereClause whereClause : logicalPlan.getWhereFilters())
@@ -1028,20 +1075,18 @@ public class CypherOptimizer {
       final String relVar = rel.getVariable();
       if (rel.isVariableLength() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
         continue;
-      // An undirected hop is sought by the index only (issue #13268), which binds each edge in both orders of its endpoints: the seek
-      // by id and the scan of the types stay for a directed one
+      // An undirected hop is sought by the index (issue #13268) or by id (issue #15225), both binding each edge in both orders of its
+      // endpoints: the scan of the types stays for a directed one
       final boolean undirected = rel.getDirection() == Direction.BOTH;
       if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN && !undirected)
         continue;
       final RelationshipPattern pattern = rel.getPattern();
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
         continue;
-      if (undirected && !rel.hasTypes())
-        continue;
 
       // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134). It is costed against the index
       // of the relationship's type below rather than taken outright: a list of ids can name more edges than a unique key finds
-      final EdgeSeedPlan byId = undirected ? null : edgeIdSeedFor(logicalPlan, rel);
+      final EdgeSeedPlan byId = edgeIdSeedFor(logicalPlan, rel);
       if (byId != null && (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
         best = byId;
       if (!rel.hasTypes())
@@ -1108,9 +1153,11 @@ public class CypherOptimizer {
     if (ids == null || !IdSeekValues.relationshipsHaveRecords(database.getSchema(), rel.getTypes()))
       return null;
 
-    // A list parameter is costed as a handful of ids; each is a record read with its two endpoints
-    final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
-    final double cost = rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);
+    // A list parameter is costed as a handful of ids; each is a record read with its two endpoints, and an undirected hop answers it
+    // in both orders of its endpoints
+    final long edges = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+    final long rows = edges * (rel.getDirection() == Direction.BOTH ? 2 : 1);
+    final double cost = edges * CostModel.INDEX_LOOKUP_COST_PER_ROW + rows * CostModel.EXPAND_COST_PER_ROW;
     final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
     final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
     final EdgeIndexSeek operator = EdgeIndexSeek.byIds(ids, rel.getTypes(), rel.getDirection(), rel.getSourceVariable(),

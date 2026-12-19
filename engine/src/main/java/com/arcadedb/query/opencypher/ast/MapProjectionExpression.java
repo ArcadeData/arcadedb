@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -169,7 +170,8 @@ public class MapProjectionExpression implements Expression {
     if (source instanceof Document)
       return ((Document) source).get(propertyName);
     else if (source instanceof Map)
-      return ((Map<?, ?>) source).get(propertyName);
+      // a point answers its field names in any letter case, as p.X does (issue #15385)
+      return CypherPointFunction.readField((Map<?, ?>) source, propertyName);
     else if (source instanceof Result)
       return ((Result) source).getProperty(propertyName);
     return null;

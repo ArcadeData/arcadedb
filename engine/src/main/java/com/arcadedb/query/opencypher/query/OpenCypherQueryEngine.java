@@ -135,8 +135,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * {@code "\0ELSE\0<query>"}. The NUL inside the key is refused by the lexer outside a string literal, so no query text
    * that plans can be equal to a key.
    */
-  private static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
-  private static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
+  public static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
+  public static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
 
   /** The plan text of an EXPLAIN of a statement that is run directly, around the kind of the command (issue #13927). */
   private static final String EXPLAIN_COMMAND_HEADER       = "OpenCypher Query Plan\n=====================\n";
@@ -793,10 +793,72 @@ public class OpenCypherQueryEngine implements QueryEngine {
       return new InternalResultSet();
     }
 
-    // Try to get cached physical plan first (saves optimization time: 200-500ms)
-    final CypherExecutionPlan plan;
     final DatabaseInternal execDb = executionDatabase(statement);
 
+    // A read-only statement writes nothing, so there is no half-written record for the scope to hold and no reason
+    // to pay for one. A write statement is drained to completion inside plan.profile()/plan.execute(), so the line
+    // after the call is the end of the statement and the moment Neo4j - and now we - enforce existence constraints
+    // (issue #7945). A nested plan (CALL subquery, FOREACH body, UNION branch) joins this scope rather than opening
+    // one of its own, so the whole statement is covered by this single pair.
+    if (statement.isReadOnly() && !explain)
+      // A plan that reads an index a concurrent DDL drops or rebuilds before the first row is planned again (issue #14060, and
+      // #9331, #9615 for SQL): the request was fine and the same statement succeeds once the schema has settled. The planning is
+      // inside the retry too, since the planner reads the indexes it picks more than once. The first attempt may take a cached plan
+      // that predates the DDL, so the next attempts plan afresh, past the cache
+      return new StaleIndexRetryResultSet(attempt -> {
+        final CypherExecutionPlan plan = planStatement(attempt == 1 ? queryString : null, statement, configuration, parameters, execDb,
+            false, profile);
+        return profile ? plan.profile() : plan.execute(null, timeExecution);
+      });
+
+    final CypherExecutionPlan plan = planStatement(queryString, statement, configuration, parameters, execDb, explain, profile);
+    if (explain)
+      return plan.explain();
+
+    if (execDb.isTransactionActive()) {
+      return executeWrite(plan, execDb, profile, timeExecution);
+    }
+
+    // An AUTO-COMMIT write (issue #10190): the statement is one transaction, begun here and committed once it has run to
+    // the end, as the HTTP handler does around every command and Neo4j does for an implicit transaction. The write steps
+    // used to begin and commit their own, row by row, so a statement that failed kept what it wrote before the error, a
+    // MERGE over several pairs conflicted with its own earlier rows, and a label round trip that moves the record met
+    // it again in the scan of the label it put back, forever. A conflict re-runs the whole statement from committed
+    // state, which is safe because nothing of the failed attempt survives in the database - unless a CALL { ... } IN
+    // TRANSACTIONS already committed batches of it, which a second run would apply twice: that statement gets one attempt.
+    // What a procedure did OUTSIDE the database (a call to another system) is repeated by the retry, as it is by the retry
+    // of the HTTP handler and of Database.transaction(): such a procedure has to be idempotent, or run with retries at 1.
+    // The statement is also one unit for memory: a write over millions of records is held until its commit, as over HTTP
+    // and in Neo4j, and CALL { ... } IN TRANSACTIONS is the way to commit it in batches.
+    final ResultSet[] result = new ResultSet[1];
+    // A statement that commits batches of its own (CALL { } IN TRANSACTIONS, apoc.periodic.iterate) runs once, in an implicit transaction
+    final boolean inTransactions = statement.hasSubqueryInTransactions() || statement.hasBatchCommittingProcedure();
+    try {
+      execDb.transaction(() -> {
+        // A retried statement: the rows of the failed attempt give their heap back before it runs again
+        discard(result);
+        // Opened here around this one statement, as its auto-commit: an implicit transaction, which a CALL { ... } IN TRANSACTIONS
+        // commits before each of its batches so the batch sees what the statement wrote before it (issue #13172)
+        if (inTransactions)
+          execDb.getTransaction().setImplicit(true);
+        result[0] = executeWrite(plan, execDb, profile, timeExecution);
+      }, false, inTransactions ? 1 : execDb.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+    } catch (final RuntimeException | Error e) {
+      // A statement whose commit failed answers no one
+      discard(result);
+      throw e;
+    }
+    return result[0];
+  }
+
+  /**
+   * Plans a statement, from the plan cache when {@code queryString} is its key and the statement may use the cache (a bulk text
+   * has no key, and nothing is cached for EXPLAIN, PROFILE or while a view is withheld).
+   */
+  private CypherExecutionPlan planStatement(final String queryString, final CypherStatement statement,
+      final ContextConfiguration configuration, final Map<String, Object> parameters, final DatabaseInternal execDb, final boolean explain,
+      final boolean profile) {
+    final CypherExecutionPlan plan;
     // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
     // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
     // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
@@ -816,7 +878,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // planning and skip caching a plan already built against stale schema/index state (issue #6671).
         final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
         final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-            EXPRESSION_EVALUATOR);
+            EXPRESSION_EVALUATOR, queryString);
         try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
           plan = planner.createExecutionPlan(configuration);
 
@@ -830,54 +892,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     } else {
       // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
       final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-          EXPRESSION_EVALUATOR);
+          EXPRESSION_EVALUATOR, queryString);
       plan = planner.createExecutionPlan(configuration);
     }
-
-    if (explain)
-      return plan.explain();
-
-    // A read-only statement writes nothing, so there is no half-written record for the scope to hold and no reason
-    // to pay for one. A write statement is drained to completion inside plan.profile()/plan.execute(), so the line
-    // after the call is the end of the statement and the moment Neo4j - and now we - enforce existence constraints
-    // (issue #7945). A nested plan (CALL subquery, FOREACH body, UNION branch) joins this scope rather than opening
-    // one of its own, so the whole statement is covered by this single pair.
-    if (statement.isReadOnly())
-      return profile ? plan.profile() : plan.execute(null, timeExecution);
-
-    if (execDb.isTransactionActive()) {
-      return executeWrite(plan, execDb, profile, timeExecution);
-    }
-
-    // An AUTO-COMMIT write (issue #10190): the statement is one transaction, begun here and committed once it has run to
-    // the end, as the HTTP handler does around every command and Neo4j does for an implicit transaction. The write steps
-    // used to begin and commit their own, row by row, so a statement that failed kept what it wrote before the error, a
-    // MERGE over several pairs conflicted with its own earlier rows, and a label round trip that moves the record met
-    // it again in the scan of the label it put back, forever. A conflict re-runs the whole statement from committed
-    // state, which is safe because nothing of the failed attempt survives in the database - unless a CALL { ... } IN
-    // TRANSACTIONS already committed batches of it, which a second run would apply twice: that statement gets one attempt.
-    // What a procedure did OUTSIDE the database (a call to another system) is repeated by the retry, as it is by the retry
-    // of the HTTP handler and of Database.transaction(): such a procedure has to be idempotent, or run with retries at 1.
-    // The statement is also one unit for memory: a write over millions of records is held until its commit, as over HTTP
-    // and in Neo4j, and CALL { ... } IN TRANSACTIONS is the way to commit it in batches.
-    final ResultSet[] result = new ResultSet[1];
-    final boolean inTransactions = statement.hasSubqueryInTransactions();
-    try {
-      execDb.transaction(() -> {
-        // A retried statement: the rows of the failed attempt give their heap back before it runs again
-        discard(result);
-        // Opened here around this one statement, as its auto-commit: an implicit transaction, which a CALL { ... } IN TRANSACTIONS
-        // commits before each of its batches so the batch sees what the statement wrote before it (issue #13172)
-        if (inTransactions)
-          execDb.getTransaction().setImplicit(true);
-        result[0] = executeWrite(plan, execDb, profile, timeExecution);
-      }, false, inTransactions ? 1 : execDb.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
-    } catch (final RuntimeException | Error e) {
-      // A statement whose commit failed answers no one
-      discard(result);
-      throw e;
-    }
-    return result[0];
+    return plan;
   }
 
   /** Closes the result set an attempt of a write statement left, if any, which gives back the heap of its rows. */
@@ -1030,6 +1048,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
       final boolean matches = switch (kind) {
         case TEXT -> TextTrigramAnalyzer.isTextIndex(index);
         case FULLTEXT -> fullText && !TextTrigramAnalyzer.isTextIndex(index);
+        // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type it is on, which is a
+        // parent type for an inherited one (issue #14107)
+        case POINT -> !fullText && CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), index.getName(), kind);
         case RANGE, VECTOR -> !fullText;
       };
       if (matches)
@@ -1325,6 +1346,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
               + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
       }
 
+    // A stored value the type constraint does not hold refuses it, as in Neo4j. Checked before anything is created, like the
+    // name and the declared type: the undo of a declaration the statement had already made could be refused itself (the schema
+    // keeps a property an index uses declared), which left the refused constraint's type converting every later write (#15506)
+    if (isTyped && schema.existsType(typeName))
+      requireStoredValuesConform(schema.getType(typeName), propertyNames, ddl.getTypedName(), explicitPropertyType);
+
     autoCreateDDLType(schema, ddl, typeName);
 
     // An existence constraint over a node that lacks the property is refused, as Neo4j does (#9112): the node would stay
@@ -1478,9 +1505,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     case TYPED:
-      // Property type already set above; for IF NOT EXISTS, silently succeed if property already has the correct type
-      if (typedChanged)
-        requireStoredValuesConform(schema, typeName, propertyNames, ddl.getTypedName(), declared, previous, ownedBounds);
+      // Property type already set above, once the stored values were found to hold it; for IF NOT EXISTS, silently succeed if
+      // the property already has the correct type
       changed = typedChanged;
       if (typedChanged)
         stats.incConstraintsAdded();
@@ -1595,56 +1621,50 @@ public class OpenCypherQueryEngine implements QueryEngine {
   }
 
   /**
-   * Refuses a property type constraint that a stored record already violates, as Neo4j does, and puts back the declarations the
-   * statement made. The declaration check of the retype accepts any value the new type can convert ({@code 86400} for a
+   * Refuses a property type constraint that a stored record already violates, as Neo4j does, before the statement changes the
+   * schema (issue #15506). The declaration check of the retype accepts any value the new type can convert ({@code 86400} for a
    * DURATION, {@code '12'} for an INTEGER), but nothing rewrites the stored value: the record would keep a value its own
-   * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher reads it and asked
-   * {@code IS :: type}, in one scan of the type.
+   * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher will read it once the
+   * constraint is in place and asked {@code IS :: type}, in one scan of the type. Nothing is scanned when the constraint changes
+   * nothing: every property already declared as it asks (and, for a vector, already bounded), as an IF NOT EXISTS re-run is.
    */
-  private void requireStoredValuesConform(final Schema schema, final String typeName, final String[] propertyNames,
-      final CypherTypeName cypherType, final List<String> declared, final JSONObject previous, final List<String> ownedBounds) {
-    final Iterator<Record> records = database.iterateType(typeName, true);
+  private void requireStoredValuesConform(final DocumentType type, final String[] propertyNames, final CypherTypeName cypherType,
+      final DeclaredType target) {
+    // the declaration each property will have on the constrained type: the one asked for, or the one already there that holds it
+    final Type[] declaredAfter = new Type[propertyNames.length];
+    // the declaration the records of the type resolve now, which the new one shadows or replaces
+    final Property[] resolvedNow = new Property[propertyNames.length];
+    boolean changes = false;
+    for (int i = 0; i < propertyNames.length; i++) {
+      final Property existing = type.getPropertyIfExists(propertyNames[i]);
+      final boolean satisfied = existing != null && target.isSatisfiedBy(existing);
+      if (!satisfied || (target.isVector() && existing.getMin() == null && existing.getMax() == null))
+        changes = true;
+      declaredAfter[i] = satisfied ? existing.getType() : target.type();
+      resolvedNow[i] = type.getPolymorphicPropertyIfExists(propertyNames[i]);
+    }
+    if (!changes)
+      return;
+
+    final Iterator<Record> records = database.iterateType(type.getName(), true);
     while (records.hasNext()) {
       if (!(records.next() instanceof Document document))
         continue;
-      for (final String propertyName : propertyNames) {
-        final Object value = TemporalUtil.convertFromStorage(document, propertyName);
+      final DocumentType recordType = document.getType();
+      for (int i = 0; i < propertyNames.length; i++) {
+        final String propertyName = propertyNames[i];
+        // a record of a sub type that declares the property itself keeps reading it through that declaration
+        final Property own = recordType != null ? recordType.getPolymorphicPropertyIfExists(propertyName) : null;
+        final Type declared = own == null || own == resolvedNow[i] ? declaredAfter[i] : own.getType();
+        final Object value = TemporalUtil.convertFromStorage(document, propertyName, declared);
         if (value == null || IsTypedExpression.conforms(value, cypherType))
           continue;
 
-        // the refusal is what the caller has to see: an undo step that fails is attached to it, never thrown in its place. A stored
-        // record that violates the constraint is refused as CREATE PROPERTY and ALTER PROPERTY refuse one, with the kind of the
-        // constraint it violates (#12436, #12809)
-        final ValidationException refusal = new ValidationException(ValidationException.Kind.TYPE,
-            "Cannot require " + typeName + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
+        // A stored record that violates the constraint is refused as CREATE PROPERTY and ALTER PROPERTY refuse one, with the kind
+        // of the constraint it violates (#12436, #12809)
+        throw new ValidationException(ValidationException.Kind.TYPE,
+            "Cannot require " + type.getName() + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
                 + " holds " + describeStoredValue(value));
-        final DocumentType type = schema.getType(typeName);
-        for (final String bounded : ownedBounds)
-          try {
-            final Property property = type.getPropertyIfExists(bounded);
-            if (property != null) {
-              property.setMin(null);
-              property.setMax(null);
-            }
-          } catch (final RuntimeException e) {
-            refusal.addSuppressed(e);
-          }
-        for (final String undeclared : declared)
-          try {
-            if (type.existsProperty(undeclared))
-              type.dropProperty(undeclared);
-          } catch (final RuntimeException e) {
-            refusal.addSuppressed(e);
-          }
-        for (final String retyped : previous.keySet())
-          try {
-            final JSONObject old = previous.getJSONObject(retyped);
-            retypeProperty(schema, typeName, type.getProperty(retyped),
-                new DeclaredType(Type.valueOf(old.getString("type")), old.getString("of", null), true));
-          } catch (final RuntimeException e) {
-            refusal.addSuppressed(e);
-          }
-        throw refusal;
       }
     }
   }
@@ -2033,7 +2053,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           () -> dimensionsOfExistingVectors(schema, typeName, propertyNames[0]), database.getConfiguration());
       case FULLTEXT -> CypherIndexOptions.fullTextMetadata(evaluateIndexOptions(ddl, parameters), typeName, propertyNames);
       case TEXT -> CypherIndexOptions.textMetadata();
-      case RANGE -> null;
+      case RANGE, POINT -> null;
     };
 
     final BuiltIndex built = buildTypeIndex(ddl, schema, typeName, propertyNames, indexName, indexMetadata);
@@ -2078,7 +2098,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         case VECTOR -> CypherIndexOptions.vectorMetadata(options, label, propertyNames,
             () -> dimensionsOfExistingVectors(schema, label, propertyNames[0]), database.getConfiguration());
         case FULLTEXT -> CypherIndexOptions.fullTextMetadata(options, label, propertyNames);
-        case RANGE, TEXT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
+        case RANGE, TEXT, POINT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
       });
 
     final List<String> indexNames = new ArrayList<>(labels.size());
@@ -2187,8 +2207,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     final boolean existedBefore = indexOfKindExistsOnProperties(schema, typeName, propertyNames, ddl.getIndexKind());
-    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725)
+    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725),
+    // and neither must the kind such an index was created with (#14107)
     CypherConstraintRegistry.clearStaleIndexDeclarations(type);
+    CypherIndexKinds.clearStale(type);
     final TypeIndexBuilder generic = schema.buildTypeIndex(typeName, propertyNames);
     generic.withUnique(false);
     generic.withIgnoreIfExists(ddl.isIfNotExists());
@@ -2230,7 +2252,16 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (!declaredHere.isEmpty())
       CypherConstraintRegistry.recordIndexDeclaration(type, created.getName(), declaredHere);
 
-    return new BuiltIndex(created, existedBefore, typeName, declaredHere);
+    // The kind a point index was asked for is not in the physical index (an LSM_TREE, the only index ArcadeDB holds over a
+    // property set), so it is recorded on the type, under the name of the index (issue #14107). Only for an index this
+    // statement BUILT: an IF NOT EXISTS answered with the index already on the properties (a range one, say) is not
+    // relabelled by the request it satisfied
+    if (builder.isBuilt())
+      CypherIndexKinds.record(type, created.getName(), ddl.getIndexKind());
+
+    // an index the builder did not build was there before the statement, whatever kind the statement asked for: it is not
+    // counted as added, and a failure later in the statement does not drop it
+    return new BuiltIndex(created, existedBefore || !builder.isBuilt(), typeName, declaredHere);
   }
 
   /**
@@ -2493,6 +2524,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     schema.dropIndex(indexName);
     // a declaration the index made for itself goes with it (issue #13725)
     CypherConstraintRegistry.releaseIndexDeclaration(schema, indexTypeName, indexName);
+    // and so does the kind it was created with, recorded on the type it was on (issue #14107)
+    CypherIndexKinds.forget(schema, indexTypeName, indexName);
     stats.incIndexesRemoved();
   }
 

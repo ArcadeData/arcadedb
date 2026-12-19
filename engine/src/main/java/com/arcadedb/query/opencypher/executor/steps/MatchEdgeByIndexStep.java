@@ -21,8 +21,8 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Edge;
@@ -33,6 +33,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
@@ -221,12 +222,15 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean nextTypeSeek() {
         while (++typeIndex < seeks.size()) {
           seek = seeks.get(typeIndex);
-          index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
-          if (index == null)
-            // The planner picked an index that the schema no longer offers. Returning an empty result set
-            // here would silently drop rows the query must return, so fail instead (as NodeIndexSeek does).
-            throw new CommandExecutionException(
-                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
+          try {
+            index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
+          } catch (final SchemaException e) {
+            // The planner picked an index that the schema no longer offers (getIndexByName refuses a missing one, it does not answer
+            // null). Returning an empty result set here would silently drop rows the query must return, so fail with the
+            // refusal a re-plan answers (as NodeIndexSeek does).
+            throw new StaleIndexException(
+                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query", e);
+          }
 
           keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
           seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
@@ -429,30 +433,12 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   }
 
   /**
-   * The row of one edge a seek found, or null when the pattern rejects it: the endpoints bound from the edge in the written
-   * direction, after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks for, the
-   * relationship's inline map, the endpoints' labels and inline maps). Shared by the seek by index and the seek by id
-   * ({@link MatchEdgeByIdStep}).
-   */
-  static ResultInternal bindEdge(final Edge edge, final Direction direction, final String sourceVariable,
-      final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,
-      final Map<String, Object> relationshipProperties, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
-      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context) {
-    try {
-      if (!edgeMatches(edge, selfLoopOnly, relationshipProperties, context))
-        return null;
-      return bindEndpoints(edge, direction == Direction.IN, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
-          targetFilter, context);
-    } catch (final RecordNotFoundException e) {
-      // A removed edge, or a ghost endpoint (dangling edge left by a rollback/HA resync): skip the row.
-      return null;
-    }
-  }
-
-  /**
-   * Adds to {@code into} the rows of one edge a seek found, as {@link #bindEdge} binds them: one for a directed hop, and for an
-   * undirected one (issue #13268) one per order of its endpoints, the written order first, a self-loop once, as the expansion of an
-   * undirected pattern answers it. The checks of the edge itself are made once, those of the endpoints in each order.
+   * Adds to {@code into} the rows of one edge a seek found, none when the pattern rejects it: the endpoints bound from the edge
+   * after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks for, the relationship's
+   * inline map, the endpoints' labels and inline maps). One row for a directed hop, in the written direction, and for an undirected
+   * one (issue #13268) one per order of its endpoints, the written order first, a self-loop once, as the expansion of an undirected
+   * pattern answers it. The checks of the edge itself are made once, those of the endpoints in each order. Shared by the seek by
+   * index and the seek by id ({@link MatchEdgeByIdStep}, issue #15225).
    */
   static void bindEdgeRows(final Edge edge, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,

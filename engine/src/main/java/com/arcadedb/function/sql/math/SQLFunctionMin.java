@@ -54,7 +54,7 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
         for (Object subitem : MultiValue.getMultiValueIterable(item)) {
           if (subitem instanceof Number subNumber && min instanceof Number minNumber &&//
               !subitem.getClass().equals(min.getClass())) {
-            final Number[] converted = Type.castComparableNumber(subNumber, minNumber);
+            final Number[] converted = Type.castOrderableNumber(subNumber, minNumber);
             subitem = converted[0];
             min = converted[1];
           }
@@ -64,7 +64,7 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
       } else {
         if (item instanceof Number number && min instanceof Number number1 &&//
             !item.getClass().equals(min.getClass())) {
-          final Number[] converted = Type.castComparableNumber(number, number1);
+          final Number[] converted = Type.castOrderableNumber(number, number1);
           item = converted[0];
           min = converted[1];
         }
@@ -84,10 +84,13 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
     return min;
   }
 
+  /**
+   * One argument aggregates across rows, several compare the arguments of one row, whatever the argument mentions: a textual
+   * {@code $current} test made {@code min($current.k)} answer one row per record (#14871). A LET or a WHERE is no aggregation:
+   * {@code FunctionCall.execute} feeds the call its one per-row value, so it still answers that value per record.
+   */
   public boolean aggregateResults() {
-    // LET definitions (contain $current) does not require results aggregation
-    return configuredParameters != null && ((configuredParameters.length == 1) && !configuredParameters[0].toString()
-        .contains("$current"));
+    return configuredParameters != null && configuredParameters.length == 1;
   }
 
   /** Folds one row's min into the cross-row one. */
@@ -96,8 +99,8 @@ public class SQLFunctionMin extends SQLAggregatedFunction {
       // FIRST TIME
       context = min;
     else {
-      if (context instanceof Number number && min instanceof Number number1 && !Type.castComparableNumberIsIdentity(number, number1)) {
-        final Number[] casted = Type.castComparableNumber(number, number1);
+      if (context instanceof Number number && min instanceof Number number1 && number.getClass() != number1.getClass()) {
+        final Number[] casted = Type.castOrderableNumber(number, number1);
         context = casted[0];
         min = casted[1];
       }

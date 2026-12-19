@@ -106,9 +106,10 @@ public class CypherTrimFunction implements StatelessFunction {
       // a null mode is a null answer, as a null operand is: it was a NullPointerException on the switch (issue #12744)
       if (source == null || trimChar == null || mode == null)
         return null;
-      // a written empty trim character is an argument error, as in Neo4j: it used to strip the whitespace (issue #13949)
-      if (trimChar.isEmpty())
-        throw new CommandSemanticException("The argument `trimCharacterString` in the `trim()` function must not be empty");
+      // the trim character is ONE character, a code point, as in Neo4j: an empty one used to strip the whitespace (issue #13949)
+      // and a longer one was taken as a set of characters (issue #14491). Both are an argument error
+      if (trimChar.codePointCount(0, trimChar.length()) != 1)
+        throw new CommandSemanticException("The argument `trimCharacterString` in the `trim()` function must be of length 1");
 
       return switch (mode) {
         case "LEADING" -> TrimFunction.stripLeading(source, trimChar);

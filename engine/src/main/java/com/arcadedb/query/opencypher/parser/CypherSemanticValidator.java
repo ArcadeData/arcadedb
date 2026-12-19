@@ -128,6 +128,9 @@ public class CypherSemanticValidator {
       else {
         validateConclusion(query);
         validateSubqueryBodyConclusions(query);
+        // an aggregate in a write clause is refused in a branch without RETURN as in a query, also inside a CALL body (issue #15023)
+        AggregationValidator.validateAggregations(query);
+        validateNestedStatements(query);
       }
   }
 

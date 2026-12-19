@@ -23,10 +23,13 @@ import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CollectExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.DeleteClause;
+import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
@@ -140,6 +143,9 @@ public final class CypherEagernessAnalyzer {
   private       boolean     writePending           = false;
   // Sticky, never cleared by a barrier: whether any clause that changes the graph precedes the current one.
   private       boolean     writeSeen              = false;
+  // THE READ CALLS PLANNED SINCE THE LAST WRITE THAT STILL RUN FOR EVERY INPUT ROW UP FRONT, EACH AS WHAT MAKES IT RUN AS ITS ROWS
+  // ARE READ: DONE WHEN A BARRIER IS PLANTED BEHIND THEM, DROPPED WHEN A WRITE IS PLANNED WITH NONE (SEE deferUntilBarrier)
+  private       List<Runnable> readCallsAwaitingBarrier;
   // What the MERGE clauses planned since the last barrier match on: the property keys and labels of their patterns. A MERGE
   // runs its lookup once per row, so a later SET or REMOVE of one of them changes what the MERGE of the next row finds
   // (issue #10889).
@@ -418,6 +424,26 @@ public final class CypherEagernessAnalyzer {
    */
   public void observeBarrier() {
     clearReadFootprint();
+    if (readCallsAwaitingBarrier != null) {
+      // The barrier drains the calls behind it for every row before the write it was planted for: they need not run up front
+      for (final Runnable streaming : readCallsAwaitingBarrier)
+        streaming.run();
+      readCallsAwaitingBarrier = null;
+    }
+  }
+
+  /**
+   * Remembers a {@code CALL} of a procedure that only reads, planned with a write clause somewhere after it (issue #15421). A
+   * procedure is opaque: it may read anything, and openCypher has it read for every row before a later clause writes. The call
+   * gets that by running for every input row before it hands on its first row, which holds the rows of every invocation at
+   * once, under no heap limit. When a barrier is planted before the next write is planned, the barrier is what gives it, with
+   * the rows it holds under both heap limits: {@code streaming} is then run, and makes the call run as its rows are read. When
+   * the write is planned with no barrier, the call keeps running up front.
+   */
+  public void deferUntilBarrier(final Runnable streaming) {
+    if (readCallsAwaitingBarrier == null)
+      readCallsAwaitingBarrier = new ArrayList<>(2);
+    readCallsAwaitingBarrier.add(streaming);
   }
 
   private void clearReadFootprint() {
@@ -1339,6 +1365,7 @@ public final class CypherEagernessAnalyzer {
   public void observeWriteClause() {
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
   }
 
   /** True when a clause that changes the graph was planned ahead of the current one, whether or not a barrier drained it since. */
@@ -1754,6 +1781,7 @@ public final class CypherEagernessAnalyzer {
       return;
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     for (final SetClause.SetItem item : setClause.getItems()) {
       switch (item.getType()) {
       case PROPERTY -> observePropertyWrite(item.getProperty(), item.getKeyExpression());
@@ -1771,6 +1799,7 @@ public final class CypherEagernessAnalyzer {
       return;
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     for (final RemoveClause.RemoveItem item : removeClause.getItems())
       if (item.getType() == RemoveClause.RemoveItem.RemoveType.PROPERTY)
         observePropertyWrite(item.getProperty(), item.getKeyExpression());
@@ -1782,6 +1811,7 @@ public final class CypherEagernessAnalyzer {
       return;
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     observeWrite(mergeClause.getOnCreateSet());
     observeWrite(mergeClause.getOnMatchSet());
   }
@@ -1790,6 +1820,7 @@ public final class CypherEagernessAnalyzer {
   public void observeWriteProcedure() {
     writePending = true;
     writeSeen = true;
+    readCallsAwaitingBarrier = null;
     writesAnyPropertyKey = true;
   }
 
@@ -2334,6 +2365,50 @@ public final class CypherEagernessAnalyzer {
           && (!(row instanceof Map) || row instanceof Identifiable))
         return false;
     return true;
+  }
+
+  /**
+   * True when a SET evaluates a value that reads the graph (an {@code EXISTS} / {@code COUNT} / {@code COLLECT} subquery, a
+   * pattern predicate or a pattern comprehension) behind a write no barrier has drained. The clause before the SET runs for
+   * every row first, so the value sees what that clause wrote for all of them: folded into the CREATE or MERGE before it the
+   * value saw only the nodes of the earlier rows, and streamed behind it only those of the first pull batches (issue #14943).
+   */
+  public boolean needsBarrierForGraphReads(final SetClause setClause) {
+    if (!writePending || setClause == null)
+      return false;
+    for (final SetClause.SetItem item : setClause.getItems())
+      if (readsGraph(item.getValueExpression()))
+        return true;
+    return false;
+  }
+
+  /**
+   * True when evaluating {@code expression} reads the graph: it holds an {@code EXISTS} / {@code COUNT} / {@code COLLECT}
+   * subquery, a pattern predicate, a pattern comprehension or a shortest path. Such a value depends on which records exist
+   * when it runs, so it is not the same before a node's first save as after it (issue #14943).
+   */
+  public static boolean readsGraph(final Expression expression) {
+    if (expression == null)
+      return false;
+    final GraphReadDetector detector = new GraphReadDetector();
+    CypherExpressionWalker.walk(expression, detector);
+    return detector.reads;
+  }
+
+  /** Whether a walk met a graph read: a pattern, or a subquery expression whatever its body. */
+  private static final class GraphReadDetector implements CypherExpressionWalker.Visitor {
+    private boolean reads = false;
+
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof ExistsExpression || expression instanceof CountExpression || expression instanceof CollectExpression)
+        reads = true;
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      reads = true;
+    }
   }
 
   /** True when a SET writes a key a clause ahead of it read for another row, see {@link #observeClause}. */

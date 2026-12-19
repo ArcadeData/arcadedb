@@ -225,7 +225,8 @@ public class DoWhen implements CypherProcedure {
     collectBranchOperations(arguments.get(2), operations);
   }
 
-  private static void collectBranchOperations(final Expression branch, final Set<OperationType> operations) {
+  /** The kinds of operation the statement given as this argument can run (see {@link #collectWriteOperations}), for the procedures that run a statement from their arguments. */
+  public static void collectBranchOperations(final Expression branch, final Set<OperationType> operations) {
     if (!(branch instanceof LiteralExpression literal)) {
       // A parameter, a variable or a text computed at run time: it can be any statement
       addEveryOperation(operations);

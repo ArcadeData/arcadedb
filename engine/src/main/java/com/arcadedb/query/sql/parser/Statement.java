@@ -66,6 +66,8 @@ public class Statement extends SimpleNode {
   public String    originalStatementAsString;
   public Limit     limit   = null;
   public Timeout   timeout = null;
+  // See isAnswerCappedAtProfiledQuota(): only ever set on a statement a script parsed for one execution
+  private boolean  answerCappedAtProfiledQuota;
   // Only for internal use: memo of CorrelatedSubQueryCache#isCacheable(this), null until first asked. The answer is a
   // reflective walk of this (immutable once parsed) tree, and the same parsed instance is handed out by the statement
   // cache to every execution of the same text, so it is computed once rather than on every execution.
@@ -810,6 +812,9 @@ public class Statement extends SimpleNode {
    * @param params the parameters bound to this execution, keyed as {@link InputParameter#getValue(Map)} reads them; may be null
    */
   protected long tighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    // A STATEMENT THAT WRITES RECORDS WRITES EVERY RECORD IT MATCHES AND ANSWERS THE QUOTA OF ROWS (SEE takesProfiledLimit)
+    if (!takesProfiledLimit())
+      return -1L;
     // A STATEMENT RUN AS A PART OF ONE ALREADY CAPPED - THE BODY OF A FUNCTION AN openCypher STATEMENT CALLS - READS EVERY ROW
     // IT MATCHES: THE OUTER STATEMENT CAPS WHAT IT ANSWERS (ISSUE #12888)
     if (ProfiledLimitScope.isActive())
@@ -819,6 +824,25 @@ public class Statement extends SimpleNode {
       return -1L;
     final Number own = ownLimit(params);
     return own == null || own.longValue() < 0 || own.longValue() > profiled ? profiled : -1L;
+  }
+
+  /**
+   * Whether the {@code resultSetLimit} of the current user's groups is written into this statement's LIMIT. A statement that reads
+   * answers the quota and nothing else, as a LIMIT does. One that writes records (UPDATE, DELETE) does not take it: the quota
+   * does not limit writes, it caps the rows the statement answers (issue #12888), which its plan does once the records are written.
+   */
+  protected boolean takesProfiledLimit() {
+    return true;
+  }
+
+  /**
+   * Whether the plan of this statement caps the rows it answers at the {@code resultSetLimit} of the current user's groups: a
+   * statement of a script that writes records, which {@link #applyTighterProfiledLimit} marks where it gives a statement that
+   * reads its LIMIT. Never set on a statement the statement cache shares: the one the query engine executes caps its plan when
+   * it executes, and one nested in another statement (a LET clause, a subquery) is not capped, as a nested SELECT is not.
+   */
+  public final boolean isAnswerCappedAtProfiledQuota() {
+    return answerCappedAtProfiledQuota;
   }
 
   /** The value of this statement's LIMIT for an execution bound to {@code params}, or null when it has none or it is unknown. */
@@ -890,6 +914,11 @@ public class Statement extends SimpleNode {
    * @param params the parameters bound to this execution, which a {@code LIMIT :n} or {@code LIMIT ?} reads; may be null
    */
   public final void applyTighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    if (!takesProfiledLimit()) {
+      // A STATEMENT THAT WRITES: ITS PLAN CAPS THE ROWS IT ANSWERS ONCE EVERY RECORD IS WRITTEN
+      answerCappedAtProfiledQuota = true;
+      return;
+    }
     final long profiledLimit = tighterProfiledLimit(database, params);
     if (profiledLimit > -1)
       setLimit(new Limit().setValue(NumberUtils.saturateToInt(profiledLimit)));

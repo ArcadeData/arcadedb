@@ -37,7 +37,7 @@
         <disruptor.version>1.2.21</disruptor.version>
         <gson.version>2.15.0</gson.version>
         <lz4-java.version>1.15.0</lz4-java.version>
-        <lucene.version>10.6.0</lucene.version>
+        <lucene.version>10.6.1</lucene.version>
         <!--
             ONE GraalVM version, everywhere. This property, native/pom.xml's
             native.graalvm.version and native-image.yml's setup-graalvm java-version are all
@@ -85,11 +85,15 @@
               live state before relying on it after a version bump.
             - JVectorProviderSelectionTest matches jvector's log text "Native vector API was not enabled" to tell a
               native load failure from an ignored property - re-check that wording in the new jvector release.
+            - The graph and PQ files are written in LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION, never in the
+              library's OnDiskGraphIndex.CURRENT_VERSION (issue #15575), so a bump keeps the files readable by the
+              previous jvector release. Check the new release still writes that format; raising it is a separate,
+              deliberate decision (4.1's format 7 is unreadable by 4.0.x and needs withSimilarity on the writers).
         -->
         <jvector.version>4.0.2</jvector.version>
         <spatial4j.version>0.8</spatial4j.version>
         <jts-core.version>1.20.0</jts-core.version>
-        <buildnumber-maven-plugin.version>3.4.0</buildnumber-maven-plugin.version>
+        <buildnumber-maven-plugin.version>3.4.1</buildnumber-maven-plugin.version>
         <!-- Drives both the antlr4-maven-plugin that generates the engine's own grammar
              and the matching antlr4-runtime, so the generator and runtime versions must
              stay equal. Free to track the latest ANTLR and should keep doing so.
@@ -116,6 +120,17 @@
                         </goals>
                     </execution>
                 </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- Added to the properties the parent sets -->
+                    <systemPropertyVariables>
+                        <!-- #15585: an exception of the openCypher optimizer fails the test instead of being hidden by the fallback -->
+                        <arcadedb.opencypher.optimizerStrict>true</arcadedb.opencypher.optimizerStrict>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
             <!-- JavaCC plugin removed - now using ANTLR4 for SQL parsing -->
             <plugin>

@@ -38,6 +38,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ObjectInUseException;
@@ -68,6 +69,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntPredicate;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -334,6 +336,14 @@ public class LocalDocumentType implements DocumentType {
   /** See {@link #hasBeforeCreateListeners()}. */
   public boolean hasBeforeUpdateListeners() {
     return hasListenersInLineage(RecordEventsRegistry::hasBeforeUpdateListeners);
+  }
+
+  /**
+   * Whether a BEFORE UPDATE listener of this type or of a trigger in its lineage may write the record it is handed: see
+   * {@link RecordEventsRegistry#hasRecordWritingBeforeUpdateListeners()}.
+   */
+  public boolean hasRecordWritingBeforeUpdateListeners() {
+    return hasListenersInLineage(RecordEventsRegistry::hasRecordWritingBeforeUpdateListeners);
   }
 
   /** See {@link #hasBeforeCreateListeners()}. */
@@ -642,6 +652,9 @@ public class LocalDocumentType implements DocumentType {
    * current user is bound to the thread (e.g. schema load at startup, replication apply).
    */
   protected void checkForSchemaMutation() {
+    // A type kept past the close of its database has no dictionary any more (issue #14391): refused as the rest of the API does
+    if (!schema.getDatabase().isOpen())
+      throw schema.closedDatabaseException();
     ((DatabaseInternal) schema.getDatabase()).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
   }
 
@@ -697,6 +710,8 @@ public class LocalDocumentType implements DocumentType {
         final String refusal = findIndexOnPropertyNoLongerInherited(former, remaining);
         if (refusal != null)
           throw new SchemaException(refusal);
+        // No check of the stored records (issue #13177): a record is held to every declaration a walk up from its type reaches first
+        // on some path (#14766), and removing a link only removes paths, so it never makes a declaration the first one reached
       }
 
       final int position = superTypes.indexOf(former);
@@ -894,15 +909,13 @@ public class LocalDocumentType implements DocumentType {
    * the bucket renames: the common "that name is taken" case is answered without moving a single file. The
    * AUTHORITATIVE check is the atomic {@code putIfAbsent} further down, next to the mutation it guards. A check up here on its own is a
    * time-of-check to time-of-use hole - two concurrent renames onto the same target both pass it and the second
-   * silently overwrites the first's map entry (issue #7918) - and it cannot be closed by moving the whole method
-   * under {@link #recordFileChanges}: every bucket rename in the loop below waits for the WHOLE database's page
-   * flush queue to drain ({@link com.arcadedb.engine.PaginatedComponent#rename}), which is the long part this
-   * engine deliberately keeps outside every lock. So only the reservation takes the lock, and it is the map
-   * operations alone.
+   * silently overwrites the first's map entry (issue #7918). The reservation is the atomic {@code putIfAbsent}, taken under
+   * the database write lock, which the whole rename holds since it runs inside the schema recording session (issue #15037,
+   * see {@link #moveFilesAndPublish}, which drains the page flush queue once before it takes the lock so the wait of each
+   * file move inside it stays short).
    * <p>
-   * Two renames of the SAME type are serialised by {@link #renameLock}, a per-type lock that never touches the
-   * database write lock, so the unsynchronised middle of this method (the name capture, the bucket renames and
-   * their rollback) is never run by two threads at once (issue #7937).
+   * Two renames of the SAME type are serialised by {@link #renameLock}, a per-type lock taken before the session, so the
+   * name capture, the bucket renames and their rollback are never run by two threads at once (issue #7937).
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
@@ -998,6 +1011,22 @@ public class LocalDocumentType implements DocumentType {
     }
   }
 
+  /**
+   * The rules the creation of a type of this kind applies to its name, asked of the new name of a rename before a file moves (issue
+   * #14465): the name itself ({@link LocalSchema#checkValidTypeName}) and the name each bucket would carry
+   * ({@link LocalSchema#checkValidBucketName}), which is where a character no file name can hold is refused. A bucket attached under
+   * a name of its own is not renamed, so it has no new name to judge. A kind whose creation follows other rules overrides this with
+   * them.
+   */
+  protected void checkRenameTargetName(final String oldName, final String newName) {
+    LocalSchema.checkValidTypeName(newName);
+    for (final Bucket bucket : getInvolvedBuckets()) {
+      final String target = LocalSchema.rebaseComponentName(bucket.getName(), oldName, newName, schema.getEncoding());
+      if (target != null)
+        LocalSchema.checkValidBucketName(target);
+    }
+  }
+
   private void checkInsideRename() {
     if (!renameLock.isHeldByCurrentThread())
       throw new IllegalStateException("The document part of type '" + name + "' can only be renamed from inside a rename "
@@ -1005,77 +1034,97 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * The outermost rename of this type (issue #9762). The files are moved first, outside every lock (see {@link #rename}),
-   * and then a schema recording session publishes the result: the schema, and which file now carries which component
-   * name. Under HA that session is what ships the rename to the followers - a bare schema save renamed the type and its
-   * buckets on the leader alone, so a follower kept answering to the old name, and the next schema entry named bucket
-   * files it did not have and made it drop the type's buckets on its next reload. A {@code SCHEMA_ENTRY} carries files to
-   * create and to remove, not renames, so the session records them explicitly and the follower moves the same files
-   * before it loads a schema naming them.
+   * The outermost rename of this type (issue #9762). The files move and the result is published INSIDE one schema recording
+   * session: the schema, and which file now carries which component name. Under HA that session is what ships the rename to
+   * the followers - a bare schema save renamed the type and its buckets on the leader alone, so a follower kept answering to
+   * the old name, and the next schema entry named bucket files it did not have and made it drop the type's buckets on its
+   * next reload. A {@code SCHEMA_ENTRY} carries files to create and to remove, not renames, so the session records them
+   * explicitly and the follower moves the same files before it loads a schema naming them.
+   * <p>
+   * Inside the session, not before it: a rename that moved its files first and opened the session only to
+   * publish them left a window in which the type and its buckets already carried their new names while the session of
+   * ANOTHER schema change, running on this node, shipped the whole schema with those names and no renames, so the followers
+   * loaded a schema naming bucket files they did not have yet and dropped the buckets for good. The same window let a leader
+   * that was still applying the entries of its predecessors move files under a schema those entries then reloaded.
    * <p>
    * Refused before a single file moves when the change could not be published (a replica, or a peer that cannot decode
-   * the renames). A refusal from the session itself - leadership lost in between - finds the files already moved and puts
-   * them back; a failure after the session ran its callback is the replication layer's to handle, the schema having been
-   * saved locally with the new names.
+   * the renames), and by the session itself when leadership is lost before it opens. A failure after the session ran its
+   * callback is the replication layer's to handle, the schema having been saved locally with the new names.
    */
   private void renameAndPublish(final String newName) {
     final String oldName = name;
-    // BEFORE ANYTHING MOVES: A VIEW OR AN AGGREGATE THAT THE RENAME WOULD LEAVE NAMING A TYPE THAT NO LONGER EXISTS REFUSES IT (#10096)
+    // BEFORE ANYTHING MOVES, AND UNDER THE RENAME LOCK SO THAT THE OLD NAME AND THE BUCKETS ARE THE ONES THIS RENAME MOVES: A NAME THE
+    // CREATION OF A TYPE OF THIS KIND REFUSES IS REFUSED HERE TOO (#14465)
+    checkRenameTargetName(oldName, newName);
+    // A VIEW OR AN AGGREGATE THAT THE RENAME WOULD LEAVE NAMING A TYPE THAT NO LONGER EXISTS REFUSES IT (#10096)
     schema.checkTypeRenameKeepsDependants(this, newName);
     // PER-TYPE PERMISSIONS ARE KEYED BY NAME: A RENAME MUST NOT MOVE THE TYPE'S RECORDS UNDER A DIFFERENT GRANT
     schema.checkTypeRenameKeepsAccess(oldName, newName);
 
     final DatabaseInternal database = ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance();
-    // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session is
-    // then met by the rollback below; this check only keeps the common refusal from moving any file at all.
+    // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session itself
+    // finds nothing moved, because the files move inside it; this check only keeps the common refusal from claiming the session.
     database.checkFileRenamesCanBePublished();
-    database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName));
+    runRenameHoldingFileRewrites(() -> database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName)));
   }
 
+  /**
+   * Moves the files and publishes the rename in one schema recording session (issue #15037), so under the database write lock from
+   * the first file move to the save of the schema that names the files by their new names.
+   * <p>
+   * Each file move waits for the database's page flush queue to drain ({@link com.arcadedb.engine.PaginatedComponent#rename}). The
+   * backlog is drained once here, before the session and so before the write lock: no commit can land while the session holds the
+   * lock, so the waits inside it only cover the pages committed between this drain and the lock, instead of keeping every reader
+   * and writer out for a whole backlog. A drain that gives up is not refused here: the wait of the first file move refuses it,
+   * inside the session and before anything moved.
+   * <p>
+   * A failure of the move itself puts back what it moved ({@link #renameInternal} rolls the buckets back). A failure after the files
+   * moved (a dependant that refuses to follow the new name) leaves them moved, with the schema in memory naming them by their new
+   * names: the same outcome a failure inside the publishing session had when the files moved before it.
+   */
   private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
-    final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(database.getFileManager());
+    PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database);
 
-    // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
+    schema.recordFileChanges(() -> {
+      final FileManager fileManager = database.getFileManager();
+      final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(fileManager);
+      // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
+      schema.bucketMembershipChanged();
+      renameFiles(newName);
+      publishRename(fileManager, oldName, newName, componentNamesBefore);
+      return null;
+    });
+  }
+
+  /**
+   * Runs the whole rename of this type, its recording session included, holding what a kind of type has to take BEFORE the database
+   * lock to move its files (issue #15037). The files move under the database write lock, so a lock their move needs and that its
+   * holder keeps while it takes a database lock has to be taken here first, or the two wait for each other. Nothing for a document
+   * type.
+   */
+  protected void runRenameHoldingFileRewrites(final Runnable rename) {
+    rename.run();
+  }
+
+  /** The part of a rename that runs inside the session, after the files moved: the dependants, the recorded renames, the dictionary. */
+  private void publishRename(final FileManager fileManager, final String oldName, final String newName,
+      final Map<Integer, String> componentNamesBefore) {
     schema.bucketMembershipChanged();
-    renameFiles(newName);
-
-    final boolean[] sessionStarted = new boolean[1];
-    try {
-      schema.recordFileChanges(() -> {
-        sessionStarted[0] = true;
-        schema.bucketMembershipChanged();
-        // THE DEPENDANTS FOLLOW THE NEW NAME HERE, UNDER THE WRITE LOCK AND BEFORE THE SESSION SAVES THE SCHEMA (#10096)
-        schema.carryTypeRenameToDependants(oldName, newName);
-        final FileManager fileManager = database.getFileManager();
-        // The type's files as they are NOW, not only the ones listed before the move: a component attached to the type
-        // in between (an index built concurrently) was moved with the others but has no "before" name. Recording a file
-        // under the name it already has costs a follower nothing - it skips a file already carrying the name.
-        for (final Map.Entry<Integer, String> entry : componentNamesOfFiles(fileManager).entrySet())
-          if (!entry.getValue().equals(componentNamesBefore.get(entry.getKey())))
-            fileManager.recordRename(entry.getKey(), entry.getValue());
-        renamePublished(oldName);
-        // AN EMBEDDED DOCUMENT STORES ITS TYPE AS THE DICTIONARY ID OF THE TYPE'S NAME, WHICH THE CREATION OF A DOCUMENT TYPE
-        // REGISTERS: WITHOUT THE NEW NAME IN THE DICTIONARY NO EMBEDDED DOCUMENT OF THE RENAMED TYPE COULD BE WRITTEN AGAIN
-        // ("Cannot find type ... declared in embedded document", issue #11305). The LAST step of the callback: the registration
-        // commits into the dictionary on its own, and a step after it that refused would leave that page unpublished (#13092)
-        if (!(this instanceof LocalVertexType) && !(this instanceof LocalEdgeType))
-          schema.getDictionary().getIdByName(newName, true);
-        return null;
-      });
-    } catch (final RuntimeException e) {
-      if (!sessionStarted[0])
-        try {
-          renameFiles(oldName);
-        } catch (final RuntimeException rollbackFailure) {
-          // The files are now neither all under the new name nor all back under the old one, and the schema names the
-          // old ones: said where an operator looks, not only in a suppressed exception the caller may never print
-          LogManager.instance().log(this, Level.SEVERE,
-              "Renaming type '%s' to '%s' was refused after its files were moved, and moving them back failed: check the "
-                  + "file names of its buckets and indexes against the schema", rollbackFailure, oldName, newName);
-          e.addSuppressed(rollbackFailure);
-        }
-      throw e;
-    }
+    // THE DEPENDANTS FOLLOW THE NEW NAME HERE, UNDER THE WRITE LOCK AND BEFORE THE SESSION SAVES THE SCHEMA (#10096)
+    schema.carryTypeRenameToDependants(oldName, newName);
+    // The type's files as they are NOW, not only the ones listed before the move: a component attached to the type
+    // in between (an index built concurrently) was moved with the others but has no "before" name. Recording a file
+    // under the name it already has costs a follower nothing - it skips a file already carrying the name.
+    for (final Map.Entry<Integer, String> entry : componentNamesOfFiles(fileManager).entrySet())
+      if (!entry.getValue().equals(componentNamesBefore.get(entry.getKey())))
+        fileManager.recordRename(entry.getKey(), entry.getValue());
+    renamePublished(oldName);
+    // AN EMBEDDED DOCUMENT STORES ITS TYPE AS THE DICTIONARY ID OF THE TYPE'S NAME, WHICH THE CREATION OF A DOCUMENT TYPE
+    // REGISTERS: WITHOUT THE NEW NAME IN THE DICTIONARY NO EMBEDDED DOCUMENT OF THE RENAMED TYPE COULD BE WRITTEN AGAIN
+    // ("Cannot find type ... declared in embedded document", issue #11305). The LAST step of the callback: the registration
+    // commits into the dictionary on its own, and a step after it that refused would leave that page unpublished (#13092)
+    if (!(this instanceof LocalVertexType) && !(this instanceof LocalEdgeType))
+      schema.getDictionary().getIdByName(newName, true);
   }
 
   /**
@@ -1181,9 +1230,9 @@ public class LocalDocumentType implements DocumentType {
       // ConcurrentHashMap, so the reservation cannot silently evict whoever already holds the name - a plain
       // put() would leave two types answering to one - and the database WRITE LOCK around it, which is the lock
       // TypeBuilder.createInternal does its own check-then-put under, so a concurrent CREATE TYPE either loses
-      // the name to us or is refused by it. Everything expensive stays outside: the bucket renames above each
-      // wait for the whole database's page flush queue to drain. Refusing here unwinds through the catch below,
-      // which puts the buckets renamed above back under their old names.
+      // the name to us or is refused by it. A rename runs inside the recording session that publishes it, so it
+      // already holds that lock and takes it again here at no cost (issue #15037). Refusing here unwinds through
+      // the catch below, which puts the buckets renamed above back under their old names.
       ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance().executeInWriteLock(() -> {
         final DocumentType holder = schema.typeMap().putIfAbsent(newName, this);
         if (holder != null && !(targetIsOwnReservation && holder == this))
@@ -1322,8 +1371,9 @@ public class LocalDocumentType implements DocumentType {
    * can land after it: renamed anyway, the bucket would share its name with that one in the file manager and in the schema, and the
    * next open of the database would fail. The claim is a {@code putIfAbsent} on the schema's bucket map under the database write
    * lock, the lock {@link LocalSchema#createBucket} registers a new bucket under after checking its name again, so exactly one of
-   * the two gets the name. Only the claim is under the lock: the rename itself waits for the whole database's pages to be flushed.
-   * The claim is given back if the rename fails, and once it succeeded {@link #rekeyBucket} retires the previous key.
+   * the two gets the name. A type rename calls it inside the recording session that publishes it, so under that lock already (issue
+   * #15037), and the move waits for the pages of the database still pending a flush. The claim is given back if the rename fails,
+   * and once it succeeded {@link #rekeyBucket} retires the previous key.
    *
    * @throws AlreadyExistsException if another bucket holds the name, with nothing moved
    */
@@ -1557,26 +1607,40 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private List<Property> collectPolymorphicProperties() {
-    final LocalDocumentType[] lineage = getLineage();
+    return collectPolymorphicProperties(getLineage(), null);
+  }
+
+  /**
+   * The declarations a record of {@code lineage[0]} is validated against, by the rule {@link #getPolymorphicProperties()} states. The
+   * single definition of that rule: {@link #getPolymorphicProperties()} applies it to the schema as it is, and
+   * {@link #findDeclarationsNewlyHeld} to the schema a DROP PROPERTY or a rename is about to leave, without making the change (issue
+   * #13177).
+   *
+   * @param lineage  {@code lineage[0]} and every type above it
+   * @param excluded a declaration the change takes away, by identity, as if it were gone; {@code null} for none
+   */
+  private static List<Property> collectPolymorphicProperties(final LocalDocumentType[] lineage, final Property excluded) {
     // the names more than one type of the lineage declares: only those can be shadowed
     final Set<String> declared = new HashSet<>();
     Set<String> redeclared = null;
     for (final LocalDocumentType type : lineage)
-      for (final String propertyName : type.properties.keySet())
-        if (!declared.add(propertyName)) {
+      for (final Property property : type.properties.values())
+        if (property != excluded && !declared.add(property.getName())) {
           if (redeclared == null)
             redeclared = new HashSet<>();
-          redeclared.add(propertyName);
+          redeclared.add(property.getName());
         }
 
     final List<Property> result = new ArrayList<>();
     Map<String, Set<LocalDocumentType>> governing = null;
     for (final LocalDocumentType type : lineage)
       for (final Property property : type.properties.values()) {
+        if (property == excluded)
+          continue;
         if (redeclared != null && redeclared.contains(property.getName())) {
           if (governing == null)
             governing = new HashMap<>();
-          if (!governing.computeIfAbsent(property.getName(), this::typesDeclaringFirst).contains(type))
+          if (!governing.computeIfAbsent(property.getName(), name -> typesDeclaringFirst(lineage[0], name, excluded)).contains(type))
             continue;
         }
         result.add(property);
@@ -1585,19 +1649,23 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * The types whose declaration of {@code propertyName} a walk up from this type reaches before any other declaration of it: the walk
-   * does not go past a type that declares the name. Iterative and each type visited once, like {@link #collectLineage}, so a deep
+   * The types whose declaration of {@code propertyName} a walk up from {@code start} reaches before any other declaration of it: the
+   * walk does not go past a type that declares the name. Iterative and each type visited once, like {@link #collectLineage}, so a deep
    * lattice costs its size.
+   *
+   * @param excluded a declaration taken as gone, by identity, so the walk goes past its type; {@code null} for none
    */
-  private Set<LocalDocumentType> typesDeclaringFirst(final String propertyName) {
+  private static Set<LocalDocumentType> typesDeclaringFirst(final LocalDocumentType start, final String propertyName,
+      final Property excluded) {
     final Set<LocalDocumentType> result = Collections.newSetFromMap(new IdentityHashMap<>());
     final Set<LocalDocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     final ArrayDeque<LocalDocumentType> pending = new ArrayDeque<>();
-    pending.push(this);
-    visited.add(this);
+    pending.push(start);
+    visited.add(start);
     while (!pending.isEmpty()) {
       final LocalDocumentType type = pending.pop();
-      if (type.properties.containsKey(propertyName)) {
+      final Property declaration = type.properties.get(propertyName);
+      if (declaration != null && declaration != excluded) {
         result.add(type);
         continue;
       }
@@ -1796,6 +1864,43 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Refuses a property name no record could ever hold a value under: none at all, or one of the record's metadata names
+   * ({@code @rid}, {@code @type}, {@code @cat}, {@code @in}, {@code @out}, {@code @props}, {@code @this}), which every setter refuses
+   * to store and every reader answers with the metadata instead (see {@link MutableDocument#isReservedName}), except the {@code @in} and
+   * {@code @out} of an edge type, which an edge assigns. Any other name,
+   * {@code @}-prefixed or not, is an ordinary property. The load of {@code schema.json} is not refused: a database an earlier release
+   * let declare such a property still opens with it.
+   *
+   * @param propertyName the name asked for
+   * @param renamedFrom  the current name of the property a rename moves to {@code propertyName}, null for a creation. Only used to
+   *                     build the message, which is built only on a refusal
+   */
+  private void checkPropertyNameDeclarable(final String propertyName, final String renamedFrom) {
+    if (schema.isReadingFromFile())
+      return;
+    if (propertyName == null || propertyName.isEmpty())
+      throw new SchemaException(describeDeclaration(propertyName, renamedFrom) + " because a property needs a name");
+    if (isReservedPropertyName(propertyName))
+      throw new SchemaException(describeDeclaration(propertyName, renamedFrom) + " because '" + propertyName
+          + "' is a name of the record metadata: no record can hold a property under it");
+  }
+
+  /**
+   * Whether no record of this type can hold a value under {@code propertyName}: a record metadata name, except the {@code @in} and
+   * {@code @out} of an edge type, which an edge re-points itself on and the UNIQUE declaration of an edge type indexes as properties.
+   */
+  private boolean isReservedPropertyName(final String propertyName) {
+    return MutableDocument.isReservedName(propertyName) && !(this instanceof LocalEdgeType && (Property.IN_PROPERTY.equals(propertyName)
+        || Property.OUT_PROPERTY.equals(propertyName)));
+  }
+
+  private String describeDeclaration(final String propertyName, final String renamedFrom) {
+    return renamedFrom == null ?
+        "Cannot create the property '" + propertyName + "' in type '" + name + "'" :
+        "Cannot rename the property '" + renamedFrom + "' in type '" + name + "' to '" + propertyName + "'";
+  }
+
+  /**
    * Creates a new property with type `propertyType`.
    * <p>
    * Every check below, and the mutation itself, run inside the single {@link #recordFileChanges} callback, for the
@@ -1820,6 +1925,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public LocalProperty createProperty(final String propertyName, final Type propertyType, final String ofType) {
     checkForSchemaMutation();
+    checkPropertyNameDeclarable(propertyName, null);
 
     if (propertyType == null)
       // Refused before anything changes: a property with a null type cannot be serialized, so once in the map it made
@@ -2166,11 +2272,20 @@ public class LocalDocumentType implements DocumentType {
     if (indexOnProperty != null)
       throw new SchemaException(
           "Error on dropping property '" + propertyName + "' because used by index '" + indexOnProperty.getName() + "'");
+
+    // Last, being the one that reads the records: the declaration shadowed by the one dropped, of a super type, is the one the records
+    // of this type and of the types below it meet from now on, and they must meet it (issue #13177)
+    final Property declaration = getPropertyIfExists(propertyName);
+    if (declaration != null)
+      requireStoredRecordsMeetDeclarationsNewlyHeld("Cannot drop the property '" + name + "." + propertyName + "'",
+          findDeclarationsNewlyHeld(declaration));
   }
 
   /**
    * Drops a property from the type. If there is any index on the property, anywhere in the hierarchy, a
-   * {@link SchemaException} is thrown and nothing changes.
+   * {@link SchemaException} is thrown and nothing changes. So is a {@code ValidationException} naming the first violating record when
+   * the property shadows a property of the same name of a super type and a stored record of this type or of a type below it violates
+   * the one it would be held to without it (issue #13177): every later write to that record would fail.
    * <p>
    * Every check below, and the mutation itself, runs inside the single {@link #recordFileChanges} callback, for the
    * two reasons {@link #renameProperty} spells out and this method used to violate (issue #7672). First,
@@ -2311,7 +2426,8 @@ public class LocalDocumentType implements DocumentType {
    * the fixed name in {@code LocalTimeSeriesType.tsColumns}, which this method does not touch. And refused when a
    * record of the type, polymorphically, would violate the constraints that move to the new name while its values
    * stay under the old one (issue #12930): a MANDATORY property of a type with records, or a NOTNULL, MIN, MAX,
-   * REGEXP or declared type that a value already stored under the new name breaks.
+   * REGEXP or declared type that a value already stored under the new name breaks, or when the property shadows a property of the
+   * same name of a super type and a stored record violates the one it would be held to under the old name without it (issue #13177).
    * <p>
    * Every check above, and the mutation itself, runs inside the single {@link #recordFileChanges} callback below:
    * validating outside it and mutating inside would let two concurrent renames both validate against the
@@ -2334,6 +2450,9 @@ public class LocalDocumentType implements DocumentType {
 
       if (propertyName.equals(newPropertyName))
         return property;
+
+      // only the new name: a property an earlier release let declare under a metadata name can still be renamed away (issue #14467)
+      checkPropertyNameDeclarable(newPropertyName, propertyName);
 
       if (this instanceof LocalTimeSeriesType tsType && tsType.isDeclaredColumn(propertyName))
         throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
@@ -2367,6 +2486,10 @@ public class LocalDocumentType implements DocumentType {
       // record violating them, as declaring the same constraints over those records is (issue #12930). Asked of a copy whose name is
       // NOT registered in the dictionary, so a refusal here leaves nothing behind
       ExistingRecordsCheck.requireRename(schema.getDatabase(), this, propertyName, property.unregisteredCopyWithName(newPropertyName));
+
+      // and what the declaration shadowed under the old name is the declaration the records meet from now on (issue #13177)
+      requireStoredRecordsMeetDeclarationsNewlyHeld(
+          "Cannot rename the property '" + name + "." + propertyName + "' to '" + newPropertyName + "'", findDeclarationsNewlyHeld(property));
 
       // Every refusal is asked above: the copy registers the new name in the dictionary, a commit of its own that a refusal after it
       // would leave behind, and on a Raft leader that page change quarantined the leader (issues #12958, #13092). Nothing below refuses
@@ -2484,6 +2607,16 @@ public class LocalDocumentType implements DocumentType {
         result.add(external);
     }
     return result;
+  }
+
+  /**
+   * {@link #getInvolvedBuckets()} under the bucket ownership {@code ownedByAType} answers, for the rebuild of the per-file maps
+   * that is computing it: a bucket a type involves by naming convention is involved only while no type owns it.
+   */
+  List<Bucket> getInvolvedBuckets(final IntPredicate ownedByAType) {
+    // A plain type involves no bucket by naming convention, so the ownership changes nothing here: LocalVertexType's stripe pool
+    // is what reads it
+    return getInvolvedBuckets();
   }
 
   @Override
@@ -4041,6 +4174,26 @@ public class LocalDocumentType implements DocumentType {
     });
   }
 
+  /**
+   * Sets every custom value of {@code values}, a null value removing its key, as {@link #setCustomValue} called on each entry
+   * would, in one copy of the map and one schema frame: called per value, each call copies the whole map and opens a frame of its
+   * own, so n values cost n^2 / 2 map insertions under the database write lock (issue #14831).
+   * <p>
+   * Every value is checked before the first one is set: a refusal leaves the custom values as they were.
+   */
+  public void setCustomValues(final Map<String, Object> values) {
+    checkForSchemaMutation();
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      if (SchemaValueNesting.isTooDeep(entry.getValue()))
+        throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
+    if (values.isEmpty())
+      return;
+    recordFileChanges(() -> {
+      custom = AbstractProperty.withCustomValues(custom, values);
+      return null;
+    });
+  }
+
   @Override
   public JSONObject toJSON() {
     final JSONObject type = new JSONObject();
@@ -4390,6 +4543,88 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * A type whose stored records are about to be held to declarations they are not held to now (issue #13177).
+   *
+   * @param type         the type, its own records only
+   * @param declarations what its records start meeting, each declaration once
+   */
+  private record DeclarationsNewlyHeld(LocalDocumentType type, List<Property> declarations) {
+  }
+
+  /**
+   * The declarations the stored records of this type, and of the types below it, would start being held to if {@code gone}, a
+   * declaration of this type, were taken away by DROP PROPERTY or a rename, answered without making the change (issue #13177). A
+   * declaration of a property shadows every declaration of the same name a walk up the super types meets only past it (#14766), so
+   * taking it away leaves the records to meet the declaration it hid. The checks of the changes that ADD a declaration cannot see it,
+   * and every later write to such a record fails, including updates that do not touch the property. DROP TYPE of an intermediate type
+   * is held to the same by the linkage check of the reattachment of its sub types, and removing a super type link only removes paths
+   * up the hierarchy, so it never makes a declaration newly held.
+   * <p>
+   * Each type is asked what it is validated against now ({@link #getPolymorphicProperties()}) and what it would be validated against
+   * without {@code gone}, by the same rule ({@link #collectPolymorphicProperties(LocalDocumentType[], Property)}). A declaration of the
+   * second that is not in the first, by identity, is new to its records: by identity because two declarations of one name are distinct
+   * constraints.
+   */
+  private List<DeclarationsNewlyHeld> findDeclarationsNewlyHeld(final Property gone) {
+    // Only a declaration a walk up meets past this type can be un-shadowed: when no type above declares the name, no record of the
+    // hierarchy is held to anything new, and the walk of the sub types is skipped
+    if (!isDeclaredAbove(gone.getName()))
+      return List.of();
+
+    final List<DeclarationsNewlyHeld> result = new ArrayList<>();
+    // A diamond reaches the same sub type through more than one path
+    final Set<LocalDocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Deque<LocalDocumentType> toVisit = new ArrayDeque<>();
+    toVisit.add(this);
+    while (!toVisit.isEmpty()) {
+      final LocalDocumentType type = toVisit.removeLast();
+      if (!visited.add(type))
+        continue;
+      toVisit.addAll(type.subTypes);
+
+      final Set<Property> held = Collections.newSetFromMap(new IdentityHashMap<>());
+      held.addAll(type.getPolymorphicProperties());
+      List<Property> newlyHeld = null;
+      for (final Property property : collectPolymorphicProperties(type.getLineage(), gone))
+        if (!held.contains(property)) {
+          if (newlyHeld == null)
+            newlyHeld = new ArrayList<>();
+          newlyHeld.add(property);
+        }
+      if (newlyHeld != null)
+        result.add(new DeclarationsNewlyHeld(type, newlyHeld));
+    }
+    return result;
+  }
+
+  /** Whether a type above this one, not this one itself, declares {@code propertyName}. */
+  private boolean isDeclaredAbove(final String propertyName) {
+    if (superTypes.isEmpty())
+      return false;
+    final LocalDocumentType[] lineage = getLineage();
+    for (int i = 1; i < lineage.length; i++)
+      if (lineage[i].properties.containsKey(propertyName))
+        return true;
+    return false;
+  }
+
+  /**
+   * Holds the stored records of every type in {@code newlyHeld} against the declarations they would start meeting, as {@code ALTER TYPE
+   * ... SUPERTYPE +} does for the declarations it brings (issue #12030). Asked after every other refusal of the change, being the one
+   * that reads the records, and before the change is made. The refusal is a {@code ValidationException} naming the first violating
+   * record.
+   *
+   * @param refused what the change is, for the refusal: {@code "Cannot drop the property 'T.p'"}
+   */
+  private void requireStoredRecordsMeetDeclarationsNewlyHeld(final String refused, final List<DeclarationsNewlyHeld> newlyHeld) {
+    for (final DeclarationsNewlyHeld held : newlyHeld)
+      ExistingRecordsCheck.requireDeclarationsHeld(schema.getDatabase(), held.type(), held.declarations(),
+          (document, violated, reason) -> refused + ": record " + document.getIdentity() + " violates the property '" + violated.getName()
+              + "' of '" + ((AbstractProperty) violated).owner.getName() + "', which its type would be held to afterwards, " + reason
+              + ". Fix or delete the non-conforming records first");
+  }
+
+  /**
    * Refuses a link that would close a cycle (issue #12028): {@code superType} is this type itself or already one of its sub types.
    */
   private void checkNoCycle(final LocalDocumentType superType) {
@@ -4564,7 +4799,7 @@ public class LocalDocumentType implements DocumentType {
           IndexBuilder.dropPartiallyBuiltIndex(schema, subIndex);
 
         // THE LINK GOES BACK, which is what makes the refusal reach the caller at all: LocalDatabase.transaction
-        // retries a DuplicatedKeyException once (#4959), and a retry that found the super type already linked would
+        // retries a DuplicatedKeyException once per key (#4959), and a retry that found the super type already linked would
         // return early, propagate nothing, and COMMIT - handing back a subtype whose index holds no entry for any of
         // its records.
         //
@@ -4715,7 +4950,7 @@ public class LocalDocumentType implements DocumentType {
       // leave the schema pointing at a file with no pages, which fails on the next write with "the file is invalid".
       database.transaction(() -> {
         // Emptied on entry, not on declaration: this transaction retries on its own (a NeedRetryException from a
-        // concurrent schema mutation, and one retry of a DuplicatedKeyException, #4959), and a retry re-runs this
+        // concurrent schema mutation, and one retry per key of a DuplicatedKeyException, #4959), and a retry re-runs this
         // lambda from scratch. What a failed attempt created is already gone by then, see dropFailedAttempt below.
         created.clear();
         toBuild.clear();

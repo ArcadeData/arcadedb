@@ -53,12 +53,19 @@ class ValidationExceptionKindCensusTest {
           "a MIN, MAX or REGEXP of a TIMESERIES column that stored samples break: TimeSeriesColumnConstraints answers its reason as "
               + "one sentence whichever of them broke, as at SaveElementStep#refuseViolation (issue #12436). A missing MANDATORY or "
               + "NOTNULL there passes its kind"),
+      Map.entry("schema/trigger/ScriptTriggerExecutor#failure",
+          "a JavaScript trigger refusing the write by throwing: the script's own rule, not a declared constraint on a value "
+              + "(issue #14980)"),
       Map.entry("engine/timeseries/TimeSeriesStorableRows#refused",
           "the refusal of a TIMESERIES batch: one message for every row and column constraint the batch broke"),
       Map.entry("query/sql/executor/SaveElementStep#refuseViolation",
           "a TIMESERIES column constraint: TimeSeriesColumnConstraints answers its reason as one sentence for every constraint"),
       Map.entry("database/DocumentIndexer#checkPartitionKeyUnchanged",
           "a change of the partition key of a partitioned type (issue #12961): the bucket selection fixes it, no constraint is declared on the property"),
+      Map.entry("index/lsm/LSMTreeIndexAbstract#writeEntrySingleValue",
+          "an index key too big for one index page (issue #14927): a limit of the index page size, no constraint declared"),
+      Map.entry("index/lsm/LSMTreeIndexAbstract#writeEntryMultipleValues",
+          "an index key too big for one index page (issue #14927): a limit of the index page size, no constraint declared"),
       Map.entry("serializer/BinarySerializer#checkLinkTarget",
           "a record linking itself before it has a position (issue #11850): a limit of record creation, no constraint declared"),
       Map.entry("remote/RemoteExceptionRebuilder#<clinit>",

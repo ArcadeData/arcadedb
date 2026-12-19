@@ -28,8 +28,10 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.SourceText;
@@ -534,7 +536,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     writeEntryValue(buffer, rid);
 
     if (buffer.size() > pageUsableSpace)
-      throw new IndexException(
+      throw new ValidationException(
           "Key/value size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
               + FileUtils.getSizeAsString(pageUsableSpace) + "). Define the index with larger pages");
   }
@@ -560,8 +562,9 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       buffer.clear();
       writeKeys(buffer, keys);
 
+      // A value the index cannot hold is refused as the caller's (#14927): a plain IndexException is a server fault on every protocol
       if (buffer.size() > pageUsableSpace)
-        throw new IndexException("Key size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
+        throw new ValidationException("Key size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
             + FileUtils.getSizeAsString(pageUsableSpace) + "). Define the index with larger pages");
 
       final int written = writeEntryValues(buffer, values, availableSpaceInPage);
@@ -705,6 +708,9 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     if (keys == null)
       return null;
 
+    final LSMTreeIndex main = mainIndex;
+    final String typeName = main != null ? main.getTypeName() : null;
+    final List<String> propertyNames = main != null ? main.getPropertyNames() : null;
     final Object[] convertedKeys = new Object[keys.length];
     for (int i = 0; i < keys.length; ++i) {
       if (keys[i] == null)
@@ -716,17 +722,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       // record fail CREATE INDEX outright (issue #8090, which made convert() itself strict). NOT convertOrNull():
       // that would extend the same mercy to every other mismatch, silently indexing a non-numeric string under a
       // null LONG key where it has always failed the build.
-      final Object key = keys[i];
-      if (keyTypes[i] == BinaryTypes.TYPE_STRING && (key instanceof Double || key instanceof Float || key instanceof BigDecimal)
-          && isUndeclaredProperty(i))
-        // one number is one key whatever type it was written with, on a property whose values keep their own types (issue #8993)
-        convertedKeys[i] = Type.canonicalNumberKey(key);
-      else if (keyTypes[i] == BinaryTypes.TYPE_STRING && (key instanceof Collection || key.getClass().isArray())
-          && isUndeclaredProperty(i))
-        // the same for the numbers in a list or an array, nested ones too: [1.0] and [1] are one key (issue #11578)
-        convertedKeys[i] = Type.canonicalListKey(key);
-      else
-        convertedKeys[i] = Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyTypes[i]));
+      convertedKeys[i] = convertKey(database, keys[i], keyTypes[i], typeName, propertyNames, i);
 
       if (convertedKeys[i] instanceof String string && caseInsensitiveKeys != null && i < caseInsensitiveKeys.length
           && caseInsensitiveKeys[i])
@@ -869,13 +865,36 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return c >= '0' && c <= '9';
   }
 
+  /**
+   * One key converted to the key type of an index, the same for the LSM_TREE and the HASH index (issue #14794). On a STRING key of
+   * a property whose values keep their own types (a list or a map with no declared item type, a Cypher property nothing declares),
+   * one number is one key whatever type it was written with (issue #8993), and so are the numbers in a list or an array, nested
+   * ones too: [1.0] and [1] are one key (issue #11578). The cheap type tests come before the schema lookup.
+   */
+  public static Object convertKey(final DatabaseInternal database, final Object key, final byte keyType, final String typeName,
+      final List<String> propertyNames, final int keyIndex) {
+    if (keyType == BinaryTypes.TYPE_STRING) {
+      if ((key instanceof Double || key instanceof Float || key instanceof BigDecimal) && isUndeclaredProperty(database, typeName,
+          propertyNames, keyIndex))
+        return Type.canonicalNumberKey(key);
+      if ((key instanceof Collection || key.getClass().isArray()) && isUndeclaredProperty(database, typeName, propertyNames, keyIndex))
+        return Type.canonicalListKey(key);
+    }
+    return Type.convertIndexKeyOrNull(database, key, BinaryTypes.getClassFromType(keyType));
+  }
+
   /** True when the schema declares no property for the i-th key: the Cypher fallback of an index created before any value existed. */
   private boolean isUndeclaredProperty(final int keyIndex) {
     final LSMTreeIndex main = mainIndex;
-    if (main == null || main.getTypeName() == null || main.getPropertyNames() == null || keyIndex >= main.getPropertyNames().size())
+    return main != null && isUndeclaredProperty(database, main.getTypeName(), main.getPropertyNames(), keyIndex);
+  }
+
+  private static boolean isUndeclaredProperty(final DatabaseInternal database, final String typeName,
+      final List<String> propertyNames, final int keyIndex) {
+    if (typeName == null || propertyNames == null || keyIndex >= propertyNames.size())
       return false;
-    final DocumentType type = database.getSchema().getTypeOrNull(main.getTypeName());
-    return type != null && type.getPolymorphicPropertyIfExists(main.getPropertyNames().get(keyIndex)) == null;
+    final DocumentType type = database.getSchema().getTypeOrNull(typeName);
+    return type != null && type.getPolymorphicPropertyIfExists(propertyNames.get(keyIndex)) == null;
   }
 
   protected Object[] getPageKeyRange(final BasePage currentPage) {
@@ -935,22 +954,38 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       if (key == null)
         return -1;
 
-      if (binaryKeyTypes[keyIndex] == BinaryTypes.TYPE_STRING) {
-        // OPTIMIZATION: SPECIAL CASE, LAZY EVALUATE BYTE PER BYTE THE STRING
-        result = comparator.compareBytes((byte[]) key, currentPageBuffer);
-      } else {
-        // Keys are serialized in clear (see writeKeys): read them back without decryption. The bytes are read with the
-        // STORAGE type and the resulting value compared under the DECLARED one, which is what makes the compressed RID
-        // encoding order-preserving: only the number of bytes changes, never the value the comparator sees.
-        final Object keyValue = serializer.deserializeValue(database, currentPageBuffer, storageKeyTypes[keyIndex], null, false);
-        result = comparator.compare(key, binaryKeyTypes[keyIndex], keyValue, binaryKeyTypes[keyIndex]);
-      }
-
+      result = compareKeyComponent(key, keyIndex, currentPageBuffer);
       if (result != 0)
         break;
     }
 
     return result;
+  }
+
+  /**
+   * Compares one non-null component of a search key with the non-null stored component the buffer is positioned on, and
+   * leaves the buffer past it. Every comparison of a page search goes through here (one per bisection step, plus the walk
+   * of a run of equal keys), so the common key types never box the stored value (#13021).
+   */
+  private int compareKeyComponent(final Object key, final int keyIndex, final Binary currentPageBuffer) {
+    final byte keyType = binaryKeyTypes[keyIndex];
+    if (keyType == BinaryTypes.TYPE_STRING)
+      // OPTIMIZATION: SPECIAL CASE, LAZY EVALUATE BYTE PER BYTE THE STRING
+      return comparator.compareBytes((byte[]) key, currentPageBuffer);
+
+    // OPTIMIZATION: A LONG/INTEGER KEY IS READ AS A PRIMITIVE, NOT BOXED PER COMPARISON. THIS IS EXACTLY WHAT THE GENERIC
+    // PATH BELOW COMPUTES FOR THESE TYPES (THE SAME VARINT, COMPARED BY VALUE); ANY OTHER KEY CLASS KEEPS THE GENERIC
+    // PATH AND ITS WIDENING RULES
+    if (keyType == BinaryTypes.TYPE_LONG && storageKeyTypes[keyIndex] == BinaryTypes.TYPE_LONG && key instanceof Long longKey)
+      return Long.compare(longKey, currentPageBuffer.getNumber());
+    if (keyType == BinaryTypes.TYPE_INT && storageKeyTypes[keyIndex] == BinaryTypes.TYPE_INT && key instanceof Integer intKey)
+      return Integer.compare(intKey, (int) currentPageBuffer.getNumber());
+
+    // Keys are serialized in clear (see writeKeys): read them back without decryption. The bytes are read with the
+    // STORAGE type and the resulting value compared under the DECLARED one, which is what makes the compressed RID
+    // encoding order-preserving: only the number of bytes changes, never the value the comparator sees.
+    final Object keyValue = serializer.deserializeValue(database, currentPageBuffer, storageKeyTypes[keyIndex], null, false);
+    return comparator.compare(key, keyType, keyValue, keyType);
   }
 
   protected int getHeaderSize(final int pageNum) {
@@ -1219,7 +1254,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     if (keys != null)
       for (int i = 0; i < keys.length; ++i)
         if (keys[i] == null)
-          throw new IllegalArgumentException(
+          throw new NullIndexKeyException(
               "Indexed key " + typeName + propertyNames + " cannot be NULL (" + Arrays.toString(keys) + ")");
   }
 
@@ -1465,16 +1500,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
           break;
         }
 
-        final byte keyType = binaryKeyTypes[keyIndex];
-        if (keyType == BinaryTypes.TYPE_STRING) {
-          // OPTIMIZATION: SPECIAL CASE, LAZY EVALUATE BYTE PER BYTE THE STRING
-          result = comparator.compareBytes((byte[]) keys[keyIndex], currentPageBuffer);
-        } else {
-          // Keys are serialized in clear (see writeKeys): read them back without decryption.
-          final Object key = serializer.deserializeValue(database, currentPageBuffer, storageKeyTypes[keyIndex], null, false);
-          result = comparator.compare(keys[keyIndex], keyType, key, keyType);
-        }
-
+        result = compareKeyComponent(keys[keyIndex], keyIndex, currentPageBuffer);
         if (result != 0)
           break;
       }

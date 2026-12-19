@@ -915,7 +915,7 @@ class VectorConcurrentCommitTest {
         final int[] liveIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
         assertThat(liveIds).as("the replay made the new id live").hasSize(1);
         final int newId = liveIds[0];
-        final FlatVectorCache cache = index.getSearchVectorCache();
+        final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
         assertThat(cache).isNotNull();
         try {
           // A search reader over the new id, as a graph holding it would read it: the record is not published yet
@@ -942,7 +942,7 @@ class VectorConcurrentCommitTest {
 
     private static ArcadePageVectorValues searchReaderOf(final Database db, final LSMVectorIndex index, final int vectorId) {
       return ArcadePageVectorValues.forSearch((DatabaseInternal) db, DIMENSIONS, "vector", index.residentLocationsForTest(),
-          new int[] { vectorId }, index, index.getSearchVectorCache());
+          new int[] { vectorId }, index, index.searchCaches().getSearchVectorCache());
     }
 
     private void withIndex(final IndexTest test) throws Exception {

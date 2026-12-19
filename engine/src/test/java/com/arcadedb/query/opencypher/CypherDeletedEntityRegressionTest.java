@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -49,7 +50,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for an entity deleted earlier in the same statement, or by a concurrent commit: access through a
- * collection, a write targeting it, its id(), and index reads that name a deleted vertex.
+ * collection, a path variable or the outer query of a CALL body, a write targeting it, its id(), and index reads that name a
+ * deleted vertex.
  *
  * Each nested class holds the regression tests of one GitHub issue, named in its Javadoc.
  */
@@ -1225,6 +1227,188 @@ class CypherDeletedEntityRegressionTest {
         // CONTENTION BETWEEN THE WRITERS: THE DOCUMENTED, RETRYABLE OUTCOME
       } catch (final Throwable e) {
         failures.add(e);
+      }
+    }
+  }
+
+  // Regression: #14545
+  /**
+   * Regression test for issue #14545: after {@code DELETE p} on a path variable, {@code p} was replaced by the deleted-entity
+   * marker, so {@code length(p)}, {@code nodes(p)} and {@code relationships(p)} failed with a type mismatch naming an internal
+   * class and rolled the statement back, and {@code RETURN p} answered the string {@code "<deleted>"}. As in Neo4j, and as through
+   * a FOREACH, the path stays a path read through the deletion view: its structure answers, a property of a member raises
+   * DeletedEntityAccess.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class DeletedPathVariable extends TestHelper {
+    private static final String PATH = "MATCH p = (:A {v: 1})-->() ";
+
+    @BeforeEach
+    void createPath() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:A {v: 1})-[:R]->(:A {v: 2})"));
+    }
+
+    @Test
+    void lengthOfADeletedPathAnswers() {
+      assertThat(longOf(PATH + "DELETE p RETURN length(p) AS x")).isEqualTo(1L);
+      assertThat(nodesLeft()).isZero();
+    }
+
+    @Test
+    void lengthOfADetachDeletedPathAnswers() {
+      assertThat(longOf(PATH + "DETACH DELETE p RETURN length(p) AS x")).isEqualTo(1L);
+      assertThat(nodesLeft()).isZero();
+    }
+
+    @Test
+    void nodesOfADeletedPathAnswer() {
+      assertThat(longOf(PATH + "DELETE p RETURN size(nodes(p)) AS x")).isEqualTo(2L);
+    }
+
+    @Test
+    void relationshipsOfADeletedPathAnswer() {
+      assertThat(longOf(PATH + "DELETE p RETURN size(relationships(p)) AS x"))
+          .isEqualTo(1L);
+    }
+
+    @Test
+    void aDeletedPathIsStillAPath() {
+      final Object value = valueOf(PATH + "DELETE p RETURN p", "p");
+      assertThat(value).isNotEqualTo("<deleted>");
+      assertThat(value).isInstanceOf(TraversalPath.class);
+      assertThat(((TraversalPath) value).length()).isEqualTo(1);
+    }
+
+    @Test
+    void aPropertyOfAMemberOfADeletedPathRaisesDeletedEntityAccess() {
+      assertThatThrownBy(() -> valueOf(PATH + "DELETE p RETURN nodes(p)[0].v AS x", "x"))
+          .hasStackTraceContaining(DeletedEntityException.class.getName()).hasStackTraceContaining("DeletedEntityAccess");
+      // the statement rolled back
+      assertThat(nodesLeft()).isEqualTo(2L);
+    }
+
+    @Test
+    void aPathDeletedThroughAForeachAnswersTheSame() {
+      assertThat(longOf(PATH + "FOREACH (y IN [p] | DELETE y) RETURN length(p) AS x"))
+          .isEqualTo(1L);
+    }
+
+    private long longOf(final String statement) {
+      return ((Number) valueOf(statement, "x")).longValue();
+    }
+
+    private Object valueOf(final String statement, final String column) {
+      final Object[] answer = new Object[1];
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          assertThat(rs.hasNext()).isTrue();
+          answer[0] = rs.next().getProperty(column);
+          assertThat(rs.hasNext()).isFalse();
+        }
+      });
+      return answer[0];
+    }
+
+    private long nodesLeft() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A) RETURN count(n) AS c")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  // Regression: #14547
+  /**
+   * Regression test for issue #14547: a node or a relationship deleted inside {@code CALL { WITH a DELETE a }} was not marked
+   * deleted for the outer query. {@code labels(a)} answered the old labels and committed, while {@code a.v}, {@code keys(a)} and
+   * {@code SET a.v} failed with a raw RecordNotFoundException. As after a top-level DELETE (TCK Return2 [16]), and as Neo4j
+   * refuses them, they raise DeletedEntityAccess; {@code id(a)} still answers.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class SubqueryDeletedOuterVariable extends TestHelper {
+    private static final String DELETED_IN_BODY = "MATCH (a:A {v: 1}) CALL { WITH a DELETE a } ";
+
+    @BeforeEach
+    void createNodes() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:A {v: 1}), (:A {v: 2})"));
+    }
+
+    @Test
+    void labelsOfANodeDeletedInTheBodyRaiseDeletedEntityAccess() {
+      assertDeletedEntityAccess(DELETED_IN_BODY + "RETURN labels(a) AS x");
+    }
+
+    @Test
+    void aPropertyOfANodeDeletedInTheBodyRaisesDeletedEntityAccess() {
+      assertDeletedEntityAccess(DELETED_IN_BODY + "RETURN a.v AS x");
+    }
+
+    @Test
+    void keysOfANodeDeletedInTheBodyRaiseDeletedEntityAccess() {
+      assertDeletedEntityAccess(DELETED_IN_BODY + "RETURN keys(a) AS x");
+    }
+
+    @Test
+    void aSetOfANodeDeletedInTheBodyRaisesDeletedEntityAccess() {
+      assertDeletedEntityAccess(DELETED_IN_BODY + "SET a.v = 9");
+    }
+
+    @Test
+    void anotherAliasOfTheNodeDeletedInTheBodyRaisesDeletedEntityAccess() {
+      assertDeletedEntityAccess("MATCH (a:A {v: 1}) WITH a, a AS b CALL { WITH a DELETE a } RETURN b.v AS x");
+    }
+
+    @Test
+    void theIdOfANodeDeletedInTheBodyStillAnswers() {
+      final Object[] ids = new Object[2];
+      try (final ResultSet rs = database.query("opencypher", "MATCH (a:A {v: 1}) RETURN id(a) AS id")) {
+        ids[0] = rs.next().getProperty("id");
+      }
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", DELETED_IN_BODY + "RETURN id(a) AS id")) {
+          ids[1] = rs.next().getProperty("id");
+        }
+      });
+      assertThat(ids[1]).isEqualTo(ids[0]);
+      assertThat(nodesLeft()).isEqualTo(1L);
+    }
+
+    @Test
+    void aPropertyOfARelationshipDeletedInTheBodyRaisesDeletedEntityAccess() {
+      database.transaction(() -> database.command("opencypher", "MATCH (a:A {v: 1}), (b:A {v: 2}) CREATE (a)-[:R {w: 1}]->(b)"));
+      assertDeletedEntityAccess("MATCH ()-[r:R]->() CALL { WITH r DELETE r } RETURN r.w AS x");
+      try (final ResultSet rs = database.query("opencypher", "MATCH ()-[r:R]->() RETURN count(r) AS c")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1L);
+      }
+    }
+
+    @Test
+    void aNodeTheBodyDidNotDeleteStillReadsItsWrites() {
+      // control: the body writes, the outer variable reads the write (issue #4182)
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "MATCH (a:A {v: 1}) CALL { WITH a SET a.v = 5 } RETURN a.v AS x")) {
+          assertThat(rs.next().<Number>getProperty("x").longValue()).isEqualTo(5L);
+        }
+      });
+    }
+
+    /** The statement is refused with DeletedEntityAccess and rolled back: both nodes are still there. */
+    private void assertDeletedEntityAccess(final String statement) {
+      assertThatThrownBy(() -> database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      })).as(statement).hasStackTraceContaining(DeletedEntityException.class.getName()).hasStackTraceContaining("DeletedEntityAccess");
+      assertThat(nodesLeft()).isEqualTo(2L);
+    }
+
+    private long nodesLeft() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A) RETURN count(n) AS c")) {
+        return rs.next().<Number>getProperty("c").longValue();
       }
     }
   }

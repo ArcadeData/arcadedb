@@ -507,6 +507,12 @@ class WholeNumberArgumentsTest {
      * and method: the reviewed occurrences, and why none of them is a narrowing read of an argument.
      */
     private static final Map<String, Integer> REVIEWED = new TreeMap<>(Map.ofEntries(//
+        // the shift count of bitwise.op: Java takes a long count modulo 64, as APOC does; the operands are read through the whole-number helper
+        Map.entry("function/bitwise/BitwiseOp#execute: l2i", 3),
+        // the count of a repeated text or of random items: read through the whole-number helper, then bounded (the result length, the range cap)
+        // before the exact conversion
+        Map.entry("function/coll/CollRandomItems#execute: java/lang/Math.toIntExact", 1),
+        Map.entry("function/text/TextRepeat#execute: java/lang/Math.toIntExact", 1),
         // the strict helper itself: parses a TEXT argument, and Integer.parseInt refuses what does not fit
         Map.entry("function/sql/SQLFunctionAbstract#requireWholeIntArgument: java/lang/Integer.parseInt", 1),
         // the vector family's strict helpers: parseInteger (#10611, same shape) and toInt8Code, a (byte) after a range check
@@ -629,8 +635,17 @@ class WholeNumberArgumentsTest {
         Map.entry("function/convert/ConvertToInteger#execute: java/lang/Number.longValue", 1),
         // toBoolean(): FLOAT and DOUBLE are refused before it, the integral value is tested against zero
         Map.entry("function/convert/ToBooleanFunction#execute: java/lang/Number.longValue", 1),
-        // facet.searchValues(): the sign check of the limit only, which is then read through requireIntArgument
+        // facet.searchValues(): the sign check of the limit only, which is then read through requireIntArgument (a whole number, issue #13596)
         Map.entry("function/sql/facet/SQLFunctionFacetSearchValues#execute: java/lang/Number.longValue", 1),
+        // apoc.coll.* (issue #13803): the argument is read through requireWholeNumberArgument (a whole number or an error) and every int cast
+        // below follows a test of the value against the size of the list (or Integer.MAX_VALUE for fill), so nothing wraps
+        Map.entry("function/coll/CollFill#execute: l2i", 1), Map.entry("function/coll/CollInsertAll#execute: l2i", 1),
+        Map.entry("function/coll/CollPairWithOffset#execute: l2i", 1), Map.entry("function/coll/CollPartition#execute: l2i", 2),
+        Map.entry("function/coll/CollSet#execute: l2i", 1),
+        // a running total / deviation that is a whole number in the range of a long is answered as an integer, as APOC does: the cast follows a range and an equality test
+        Map.entry("function/coll/AbstractCollFunction#wholeOrDouble: d2l", 2),
+        // sumLongs adds every number cast to an integer: the truncation IS the function (sumLongs([1.5, 2.5]) is 3 in APOC)
+        Map.entry("function/coll/CollSumLongs#execute: java/lang/Number.longValue", 1),
         // year/month/day of a temporal value the engine built: components a LocalDate already holds as ints
         Map.entry("function/temporal/DateConstructorFunction#execute: java/lang/Number.intValue", 3)));
 
