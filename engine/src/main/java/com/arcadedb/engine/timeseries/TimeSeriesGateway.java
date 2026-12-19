@@ -21,6 +21,8 @@ package com.arcadedb.engine.timeseries;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.LineProtocolParser.MalformedLines;
+import com.arcadedb.engine.timeseries.LineProtocolParser.Precision;
 import com.arcadedb.engine.timeseries.LineProtocolParser.Sample;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -86,6 +88,16 @@ public final class TimeSeriesGateway {
    * them be as large as the request that carried it.
    */
   public static final int MAX_REPORTED_NAME_LENGTH = 256;
+
+  /**
+   * How many parsed samples {@link #writeLineProtocol} lets wait before it appends them. A parsed sample takes tens of times the
+   * size of its line in heap, so this is what bounds the heap a body of any length costs: a few tens of megabytes. It is also large
+   * enough for a body of the size clients send to be appended in one batch per measurement, as it was before the bound.
+   */
+  static final int MAX_BUFFERED_SAMPLES = 50_000;
+
+  /** How many measurements a write remembers it has set aside, see {@code SampleAppender}. */
+  private static final int MAX_REMEMBERED_SET_ASIDE = 1_024;
 
   private TimeSeriesGateway() {
   }
@@ -259,107 +271,212 @@ public final class TimeSeriesGateway {
    * @throws SecurityException if the current user is not entitled to write one of the measurements
    */
   public static WriteReport write(final DatabaseInternal database, final List<Sample> samples) throws Exception {
-    // LinkedHashMap/LinkedHashSet preserve first-occurrence order, so the drop sets and their reported order
-    // stay identical to a straight pass over the samples.
-    final Set<String> unknownTypes = new LinkedHashSet<>();
-    final Set<String> nonTimeSeriesTypes = new LinkedHashSet<>();
-    final Set<String> unavailableTypes = new LinkedHashSet<>();
-    final Set<String> undeclaredKeys = new LinkedHashSet<>();
-    final Set<String> unreadableValues = new LinkedHashSet<>();
-    final Map<String, MeasurementBatch> byMeasurement = new LinkedHashMap<>();
-    // Every measurement this call set aside, whichever the reason. The report keeps a bounded number of them, so it cannot answer
-    // "was this one met already": without this set a sample of a name past the bound would run the schema lookups again. It holds
-    // names of the samples of this call only, so the request bounds it
-    final Set<String> setAside = new HashSet<>();
-    final boolean rejectUndeclared = rejectsUndeclaredKeys(database);
+    // Nothing is appended before every sample was grouped, so the per-type ACL of the last measurement is applied before the first
+    // append, as the note above says. The samples are already in memory here: appending them in pieces would save nothing
+    final SampleAppender appender = new SampleAppender(database, Integer.MAX_VALUE);
+    for (final Sample sample : samples)
+      appender.add(sample);
+    appender.flush();
+    return appender.report();
+  }
 
-    for (final Sample sample : samples) {
+  /**
+   * What {@link #writeLineProtocol} did: the {@link WriteReport} of the samples it parsed, and the lines it could not parse.
+   *
+   * @param report    what was written and what was dropped of the lines that parsed
+   * @param malformed the lines that did not parse, which are not part of {@code report}
+   */
+  public record LineProtocolWriteResult(WriteReport report, MalformedLines malformed) {
+  }
+
+  /**
+   * Parses the line protocol {@code text} and appends its samples as {@link #write(DatabaseInternal, List)} does, without ever
+   * holding all of them: a body of a hundred megabytes is a few hundred thousand samples at most at a time, where the samples of
+   * all its lines took tens of times the size of the text in heap.
+   * <p>
+   * Two reads of the text, then:
+   * <ol>
+   * <li>the measurement names only, which are the types the text asks to write: the per-type {@code CREATE_RECORD} ACL is applied
+   * to every one of them before a line is parsed and before anything is appended, so a denied caller is answered at once and a
+   * denial still leaves nothing written. A name that is not a TIMESERIES type has no ACL to apply, as in
+   * {@link #write(DatabaseInternal, List)};</li>
+   * <li>the lines, parsed one at a time: the samples are grouped by measurement and appended each time {@link #MAX_BUFFERED_SAMPLES}
+   * of them are waiting, and once more at the end. A sample of a name that is not a usable TIMESERIES type is counted as dropped
+   * and not kept.</li>
+   * </ol>
+   * As {@link #write(DatabaseInternal, List)} says, the call is not atomic: it is no more atomic for being appended in pieces than
+   * it was for being appended per measurement, and a failure in a later piece leaves the earlier ones stored.
+   *
+   * @throws SecurityException if the current user is not entitled to write one of the measurements
+   */
+  public static LineProtocolWriteResult writeLineProtocol(final DatabaseInternal database, final String text, final Precision precision)
+      throws Exception {
+    return writeLineProtocol(database, text, precision, MAX_BUFFERED_SAMPLES);
+  }
+
+  static LineProtocolWriteResult writeLineProtocol(final DatabaseInternal database, final String text, final Precision precision,
+      final int maxBufferedSamples) throws Exception {
+    final SampleAppender appender = new SampleAppender(database, maxBufferedSamples);
+    LineProtocolParser.forEachMeasurement(text, measurement -> appender.requireWriteAccess(measurement));
+    final MalformedLines malformed = LineProtocolParser.forEachSample(text, precision, appender::add);
+    appender.flush();
+    return new LineProtocolWriteResult(appender.report(), malformed);
+  }
+
+  /**
+   * The samples of one write, grouped by measurement and appended in pieces. The drop sets are LinkedHashSets, which keep the
+   * first-occurrence order of the names they report, so the report is the one a straight pass over the samples gives.
+   */
+  private static final class SampleAppender {
+    private final DatabaseInternal              database;
+    private final int                           maxBuffered;
+    private final boolean                       rejectUndeclared;
+    private final Set<String>                   unknownTypes       = new LinkedHashSet<>();
+    private final Set<String>                   nonTimeSeriesTypes = new LinkedHashSet<>();
+    private final Set<String>                   unavailableTypes   = new LinkedHashSet<>();
+    private final Set<String>                   undeclaredKeys     = new LinkedHashSet<>();
+    private final Set<String>                   unreadableValues   = new LinkedHashSet<>();
+    private final Map<String, MeasurementBatch> byMeasurement      = new LinkedHashMap<>();
+    // The measurements this write set aside, so a sample of one of them skips the schema lookups. The report keeps a bounded number
+    // of names, so it cannot answer "was this one met already", and neither can this set once it is full: a name past the bound is
+    // looked up again, which is a map lookup, where remembering every name would hold one String per distinct name of the body
+    private final Set<String>                   setAside           = new HashSet<>();
+    // The names of the TIMESERIES types the permission was applied to by requireWriteAccess: as many as the schema holds
+    private final Set<String>                   writable           = new HashSet<>();
+    private       int                           received;
+    private       int                           buffered;
+    private       int                           inserted;
+
+    private SampleAppender(final DatabaseInternal database, final int maxBuffered) {
+      this.database = database;
+      this.maxBuffered = maxBuffered;
+      this.rejectUndeclared = rejectsUndeclaredKeys(database);
+    }
+
+    /** Applies the per-type ACL to {@code measurement} when it names a TIMESERIES type, and does nothing for any other name. */
+    private void requireWriteAccess(final String measurement) {
+      if (writable.contains(measurement))
+        return;
+
+      if (database.getSchema().getTypeOrNull(measurement) instanceof LocalTimeSeriesType tsType) {
+        tsType.checkAccess(SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+        writable.add(measurement);
+      }
+    }
+
+    private void add(final Sample sample) throws Exception {
+      received++;
       final String measurement = sample.getMeasurement();
 
       if (setAside.contains(measurement))
-        continue;
+        return;
 
       MeasurementBatch batch = byMeasurement.get(measurement);
       if (batch == null) {
-        if (!database.getSchema().existsType(measurement)) {
-          setAside.add(measurement);
-          addReportedType(unknownTypes, measurement);
-          continue;
-        }
-
-        final DocumentType docType = database.getSchema().getType(measurement);
-        if (!(docType instanceof LocalTimeSeriesType tsType)) {
-          setAside.add(measurement);
-          addReportedType(nonTimeSeriesTypes, measurement);
-          continue;
-        }
-        tsType.checkAccess(SecurityDatabaseUser.ACCESS.CREATE_RECORD);
-        if (!tsType.isEngineAvailable()) {
-          setAside.add(measurement);
-          addReportedType(unavailableTypes, measurement);
-          continue;
-        }
-
-        batch = MeasurementBatch.of(tsType);
-        byMeasurement.put(measurement, batch);
+        batch = resolve(measurement);
+        if (batch == null)
+          return;
       }
 
       if (rejectUndeclared && !batch.acceptsKeysOf(sample, undeclaredKeys))
-        continue;
+        return;
 
       batch.samples().add(sample);
+      if (++buffered >= maxBuffered)
+        flush();
     }
 
-    int inserted = 0;
-    // Only begin a transaction when there is not already one on this thread. HTTP always arrives with none, but
-    // gRPC reuses pool threads across RPCs, and an unconditional begin() there would nest inside whatever the
-    // caller had open and let the commit below close a transaction this call does not own. Skipping it costs
-    // nothing: TimeSeriesShard.appendSamples commits its own shard transaction either way, which is also why
-    // the enclosing transaction never made this call atomic (see the note above).
-    final boolean beganHere = !database.isTransactionActive();
-    if (beganHere)
-      database.begin();
-    try {
-      for (final MeasurementBatch batch : byMeasurement.values()) {
-        // requireEngine(), not getEngine(): every batch here was already filtered by isEngineAvailable() above,
-        // so this can never actually throw, but getEngine() alone would silently reintroduce the "no engine"
-        // possibility at the type level if that filtering were ever changed.
-        final TimeSeriesEngine engine = batch.type().requireEngine(SecurityDatabaseUser.ACCESS.CREATE_RECORD);
-        final List<Sample> group = batch.samples();
-        final int count = group.size();
-        if (count == 0)
-          // Every sample of this measurement was dropped for an undeclared key
-          continue;
-
-        final long[] timestamps = new long[count];
-        for (int s = 0; s < count; s++)
-          timestamps[s] = group.get(s).getTimestampMs();
-
-        // A sample whose value a column cannot store is left out HERE, before anything of it reaches the engine, and named: the
-        // storage layer would otherwise cast it in the middle of the append and fail the whole request (issue #9809). The
-        // conversion is the one the Prometheus remote write shares (issue #10030), and so is the check of the column constraints
-        // (issue #10238)
-        final TimeSeriesStorableRows rows = TimeSeriesStorableRows.convert(database, group.getFirst().getMeasurement(), batch.type(),
-            timestamps, count, false, (row, valueColumn, col) -> col.getRole() == ColumnDefinition.ColumnRole.TAG ?
-                group.get(row).getTags().get(col.getName()) :
-                group.get(row).getFields().get(col.getName()), unreadableValues);
-
-        if (rows.size() == 0)
-          continue;
-
-        rows.appendTo(engine);
-        inserted += rows.size();
+    /** The batch of the TIMESERIES type {@code measurement} names, or {@code null} when it is set aside and reported. */
+    private MeasurementBatch resolve(final String measurement) {
+      if (!database.getSchema().existsType(measurement)) {
+        setAside(measurement);
+        addReportedType(unknownTypes, measurement);
+        return null;
       }
-      if (beganHere)
-        database.commit();
-    } catch (final Exception e) {
-      if (beganHere)
-        database.rollback();
-      throw e;
+
+      final DocumentType docType = database.getSchema().getType(measurement);
+      if (!(docType instanceof LocalTimeSeriesType tsType)) {
+        setAside(measurement);
+        addReportedType(nonTimeSeriesTypes, measurement);
+        return null;
+      }
+      tsType.checkAccess(SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+      if (!tsType.isEngineAvailable()) {
+        setAside(measurement);
+        addReportedType(unavailableTypes, measurement);
+        return null;
+      }
+
+      final MeasurementBatch batch = MeasurementBatch.of(tsType);
+      byMeasurement.put(measurement, batch);
+      return batch;
     }
 
-    return new WriteReport(inserted, samples.size() - inserted, unknownTypes, nonTimeSeriesTypes, unavailableTypes,
-        undeclaredKeys, unreadableValues);
+    private void setAside(final String measurement) {
+      if (setAside.size() < MAX_REMEMBERED_SET_ASIDE)
+        setAside.add(measurement);
+    }
+
+    /** Appends the samples that are waiting, one batch per measurement, and forgets them. */
+    private void flush() throws Exception {
+      if (buffered == 0)
+        return;
+
+      // Only begin a transaction when there is not already one on this thread. HTTP always arrives with none, but
+      // gRPC reuses pool threads across RPCs, and an unconditional begin() there would nest inside whatever the
+      // caller had open and let the commit below close a transaction this call does not own. Skipping it costs
+      // nothing: TimeSeriesShard.appendSamples commits its own shard transaction either way, which is also why
+      // the enclosing transaction never made this call atomic (see the note above).
+      final boolean beganHere = !database.isTransactionActive();
+      if (beganHere)
+        database.begin();
+      try {
+        for (final MeasurementBatch batch : byMeasurement.values()) {
+          final List<Sample> group = batch.samples();
+          final int count = group.size();
+          if (count == 0)
+            // Every sample of this measurement was dropped for an undeclared key, or was appended by an earlier flush
+            continue;
+
+          // requireEngine(), not getEngine(): every batch here was already filtered by isEngineAvailable() above,
+          // so this can never actually throw, but getEngine() alone would silently reintroduce the "no engine"
+          // possibility at the type level if that filtering were ever changed.
+          final TimeSeriesEngine engine = batch.type().requireEngine(SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+
+          final long[] timestamps = new long[count];
+          for (int s = 0; s < count; s++)
+            timestamps[s] = group.get(s).getTimestampMs();
+
+          // A sample whose value a column cannot store is left out HERE, before anything of it reaches the engine, and named: the
+          // storage layer would otherwise cast it in the middle of the append and fail the whole request (issue #9809). The
+          // conversion is the one the Prometheus remote write shares (issue #10030), and so is the check of the column constraints
+          // (issue #10238)
+          final TimeSeriesStorableRows rows = TimeSeriesStorableRows.convert(database, group.getFirst().getMeasurement(),
+              batch.type(), timestamps, count, false, (row, valueColumn, col) -> col.getRole() == ColumnDefinition.ColumnRole.TAG ?
+                  group.get(row).getTags().get(col.getName()) :
+                  group.get(row).getFields().get(col.getName()), unreadableValues);
+          group.clear();
+
+          if (rows.size() == 0)
+            continue;
+
+          rows.appendTo(engine);
+          inserted += rows.size();
+        }
+        if (beganHere)
+          database.commit();
+      } catch (final Exception e) {
+        if (beganHere)
+          database.rollback();
+        throw e;
+      }
+      buffered = 0;
+    }
+
+    private WriteReport report() {
+      return new WriteReport(inserted, received - inserted, unknownTypes, nonTimeSeriesTypes, unavailableTypes, undeclaredKeys,
+          unreadableValues);
+    }
   }
 
   /**

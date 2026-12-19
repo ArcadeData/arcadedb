@@ -76,12 +76,14 @@ import org.locationtech.spatial4j.shape.Shape;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -784,11 +786,18 @@ public class BinarySerializer {
    * it is serialized under the provisional identity the bucket gives it ({@code #<bucket>:-1}) before its position exists, so
    * the stored link pointed nowhere. Its RID exists once it is saved, so the link is written by an update of it. A RID with no
    * bucket ({@code #-1:-1}, the null link of an edge segment) and a bare RID (an edge list's entries) are written as they are.
+   * A record object with no bucket is a virtual element ({@code create.vNode}, {@code create.vRelationship},
+   * {@code meta.graph}): it is never stored, so a link to it would dangle (issue #15017).
    */
   private static void checkLinkTarget(final Object value, final RID rid) {
     // only a record OBJECT held by a property: the graph engine writes the RIDs of its edge lists as RIDs, the provisional one
     // of an edge being created included, and resolves them itself
-    if (value instanceof Document && rid.getBucketId() > -1 && rid.getPosition() < 0)
+    if (!(value instanceof Document))
+      return;
+    if (rid.getBucketId() < 0)
+      throw new ValidationException("Cannot store a link to " + rid
+          + ": it is a virtual element that exists only in a query result and is never stored. Store its properties instead");
+    if (rid.getPosition() < 0)
       throw new ValidationException(
           "Cannot store a link to record " + rid + ": the record is being created and has no position yet. A record cannot hold "
               + "a link to itself before it is saved: save it first, then set the link with an update");
@@ -914,7 +923,7 @@ public class BinarySerializer {
       break;
     }
     case BinaryTypes.TYPE_DURATION: {
-      final CypherDuration duration = (CypherDuration) value;
+      final CypherDuration duration = toCypherDuration(database, value);
       content.putNumber(duration.getMonths());
       content.putNumber(duration.getDays());
       content.putNumber(duration.getSeconds());
@@ -964,7 +973,7 @@ public class BinarySerializer {
         for (int i = 0; i < length; ++i) {
           final Object entryValue = Array.get(value, i);
           try {
-            byte entryType = BinaryTypes.getTypeFromValue(entryValue, null);
+            byte entryType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
             Object valueToWrite = entryValue;
             if (entryType == -1) {
               LogManager.instance()
@@ -1007,10 +1016,11 @@ public class BinarySerializer {
       final byte[] valueTypes = new byte[mapSize];
       int validCount = 0;
       boolean nonStringTextKey = false;
+      boolean nonCypherDurationKey = false;
       for (final Map.Entry<Object, Object> entry : map.entrySet()) {
         try {
           Object entryKey = entry.getKey();
-          byte entryKeyType = BinaryTypes.getTypeFromValue(entryKey, null);
+          byte entryKeyType = BinaryTypes.getTypeFromValueOrUnknown(entryKey, null);
           if (entryKeyType == -1) {
             LogManager.instance()
                 .log(BinaryTypes.class, Level.WARNING,
@@ -1020,7 +1030,7 @@ public class BinarySerializer {
           }
 
           Object entryValue = entry.getValue();
-          byte entryValueType = BinaryTypes.getTypeFromValue(entryValue, null);
+          byte entryValueType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
           if (entryValueType == -1) {
             LogManager.instance()
                 .log(BinaryTypes.class, Level.WARNING,
@@ -1042,7 +1052,8 @@ public class BinarySerializer {
               }
             } else
               nonStringTextKey = true;
-          }
+          } else if (entryKeyType == BinaryTypes.TYPE_DURATION && !(entryKey instanceof CypherDuration))
+            nonCypherDurationKey = true;
 
           keys[validCount] = entryKey;
           values[validCount] = entryValue;
@@ -1058,6 +1069,8 @@ public class BinarySerializer {
       }
       if (nonStringTextKey)
         checkTextKeysDoNotCollide(map);
+      if (nonCypherDurationKey)
+        checkDurationKeysDoNotCollide(database, map);
       content.putUnsignedNumber(validCount);
       for (int i = 0; i < validCount; ++i) {
         content.putByte(keyTypes[i]);
@@ -1198,6 +1211,26 @@ public class BinarySerializer {
   }
 
   /**
+   * A java.time.Duration or Period key is stored as the CypherDuration it converts to (issue #13935), so it can be the same key
+   * as another one of the map ({@code Duration.ZERO} and {@code Period.ZERO}, {@code Period.ofYears(1)} and
+   * {@code Period.ofMonths(12)}): the map is refused, as for two keys of the same text, instead of coming back with one value.
+   * Only a map that has a key of that kind pays this pass.
+   */
+  private static void checkDurationKeysDoNotCollide(final Database database, final Map<Object, Object> map) {
+    final Set<CypherDuration> durations = new HashSet<>();
+    for (final Object key : map.keySet())
+      if ((key instanceof CypherDuration || key instanceof Duration || key instanceof Period) && !durations.add(
+          toCypherDuration(database, key)))
+        throw new SerializationException("Cannot serialize a map with two keys of the same duration '" + key
+            + "': a java.time.Duration or Period key is stored as a duration");
+  }
+
+  /** A java.time.Duration or Period is stored as the CypherDuration a declared DURATION property converts it to (issue #13935). */
+  private static CypherDuration toCypherDuration(final Database database, final Object value) {
+    return value instanceof CypherDuration duration ? duration : (CypherDuration) Type.convert(database, value, CypherDuration.class);
+  }
+
+  /**
    * Serialize an ordered sequence of entries as a list. Preserves positions: entries whose type can't
    * be determined are written as TYPE_NULL (and logged) so the deserialized list keeps the same size
    * and index layout.
@@ -1206,7 +1239,7 @@ public class BinarySerializer {
       final int expectedSize, final String kind, final boolean applyEncryption) {
     content.putUnsignedNumber(expectedSize);
     for (final Object entryValue : entries) {
-      byte entryType = BinaryTypes.getTypeFromValue(entryValue, null);
+      byte entryType = BinaryTypes.getTypeFromValueOrUnknown(entryValue, null);
       Object valueToWrite = entryValue;
       if (entryType == -1) {
         LogManager.instance()
@@ -2036,9 +2069,12 @@ public class BinarySerializer {
     if (implementation instanceof Class<?> c)
       return c;
     try {
-      return Class.forName(implementation.toString());
+      // not initialized: naming a class in a setting must not run its static initializer
+      return Class.forName(implementation.toString(), false, BinarySerializer.class.getClassLoader());
     } catch (final ClassNotFoundException e) {
       throw new ConfigurationException("Date implementation '" + implementation + "' not found", e);
+    } catch (final LinkageError e) {
+      throw new ConfigurationException("Date implementation '" + implementation + "' cannot be loaded");
     }
   }
 

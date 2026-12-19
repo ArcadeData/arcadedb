@@ -31,15 +31,19 @@ import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -1231,6 +1235,504 @@ class AlgoEdgeDirectionAndWeightTest {
       final List<Result> collected = new ArrayList<>();
       rows.forEach(collected::add);
       return collected;
+    }
+  }
+
+  /**
+   * Issue #12957: {@code algo.pagerank}, {@code algo.louvain} and {@code algo.maxKCut} read the weights of
+   * {@code weightProperty} without checking them, so one NaN, infinite or negative edge weight silently turned every PageRank
+   * score and every Louvain modularity into NaN and the {@code maxKCut} cut weight into Infinity (records) or -1.0 (view).
+   * They now refuse such weights with the message {@code algo.personalizedPageRank} already used, on both the record path and
+   * the Graph Analytical View path, and still answer valid weights (zero and negative zero included) as before.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class EdgeWeightValidation {
+    private static final String REFUSAL = "must be finite and non-negative";
+
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/test-issue-12957-algo-edge-weights");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.getSchema().createVertexType("N");
+      // declared so that a Graph Analytical View materialises the weight as a column and the columnar read is exercised
+      database.getSchema().createEdgeType("E").createProperty("w", Type.DOUBLE);
+    }
+
+    @AfterEach
+    void teardown() {
+      if (database != null) {
+        if (database.isTransactionActive())
+          database.rollback();
+        database.drop();
+      }
+    }
+
+    // Regression: #12957
+    /** The reporter's graph, verbatim: every procedure that sums the weights answered it without an error. */
+    @Test
+    void reportersGraphIsRefusedByEveryProcedureThatSumsTheWeights() {
+      database.transaction(() -> {
+        final Vertex[] v = new Vertex[5];
+        for (int i = 0; i < 5; i++)
+          v[i] = database.newVertex("N").set("name", "n" + i).save();
+        edge(v[0], v[1], 1.0);
+        edge(v[1], v[2], Double.NaN);
+        edge(v[0], v[2], Double.POSITIVE_INFINITY);
+        edge(v[2], v[3], 1e308);
+        edge(v[3], v[4], 1e308);
+        edge(v[1], v[3], -1.0);
+        edge(v[0], v[3], -0.0);
+        edge(v[4], v[0], 5.0);
+        edge(v[1], v[4], 2.0);
+      });
+
+      assertRefused("CALL algo.pagerank({weightProperty: 'w'}) YIELD node, score RETURN node, score", "algo.pagerank");
+      assertRefused("CALL algo.louvain({weightProperty: 'w'}) YIELD node, modularity RETURN node, modularity", "algo.louvain");
+      assertRefused("CALL algo.maxKCut(2, {weightProperty: 'w', seed: 1}) YIELD node, cutWeight RETURN node, cutWeight",
+          "algo.maxKCut");
+      // the procedure whose refusal the other three now share
+      assertRefused(
+          "MATCH (s:N {name: 'n0'}) CALL algo.personalizedPageRank(s, {weightProperty: 'w'}) YIELD nodeId, score RETURN nodeId, score",
+          "algo.personalizedPageRank");
+    }
+
+    // Regression: #12957
+    @ParameterizedTest
+    @ValueSource(doubles = { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -1.0, -1e-300 })
+    void oneBadWeightIsRefusedOnTheRecordPath(final double bad) {
+      buildGraph(bad);
+
+      final String got = "got " + bad;
+      assertThatThrownBy(() -> drain(new AlgoPageRank().execute(new Object[] { Map.of("weightProperty", "w") }, null, newContext())))
+          .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("algo.pagerank()").hasMessageContaining(REFUSAL)
+          .hasMessageContaining(got);
+      assertThatThrownBy(() -> drain(new AlgoLouvain().execute(new Object[] { Map.of("weightProperty", "w") }, null, newContext())))
+          .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("algo.louvain()").hasMessageContaining(REFUSAL)
+          .hasMessageContaining(got);
+      assertThatThrownBy(() -> drain(new AlgoMaxKCut().execute(new Object[] { 2, Map.of("weightProperty", "w", "seed", 1) }, null,
+          newContext()))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("algo.maxKCut()")
+          .hasMessageContaining(REFUSAL).hasMessageContaining(got);
+    }
+
+    // Regression: #12957
+    /**
+     * The view path reads the weights from the view's columns rather than from the edge records, and it is the one where
+     * {@code maxKCut} answered -1.0 with an all-zero partition instead of the record path's Infinity.
+     */
+    @ParameterizedTest
+    @ValueSource(doubles = { Double.NaN, Double.POSITIVE_INFINITY, -1.0 })
+    void oneBadWeightIsRefusedOnTheViewPath(final double bad) {
+      buildGraph(bad);
+
+      final GraphAnalyticalView view = buildView("issue-12957-bad-" + Math.abs(Double.hashCode(bad)));
+      try {
+        final String got = "got " + bad;
+
+        final BasicCommandContext louvainContext = newContext();
+        assertThatThrownBy(() -> drain(new AlgoLouvain().execute(new Object[] { Map.of("weightProperty", "w") }, null, louvainContext)))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(REFUSAL).hasMessageContaining(got);
+        assertCSRAccelerated(louvainContext);
+
+        final BasicCommandContext maxKCutContext = newContext();
+        assertThatThrownBy(() -> drain(new AlgoMaxKCut().execute(new Object[] { 2, Map.of("weightProperty", "w", "seed", 1) }, null,
+            maxKCutContext))).isInstanceOf(IllegalArgumentException.class).hasMessageContaining(REFUSAL).hasMessageContaining(got);
+        assertCSRAccelerated(maxKCutContext);
+
+        // weighted PageRank always reads the records; a view in place must not change that it refuses
+        assertThatThrownBy(() -> drain(new AlgoPageRank().execute(new Object[] { Map.of("weightProperty", "w") }, null, newContext())))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(REFUSAL).hasMessageContaining(got);
+      } finally {
+        view.drop();
+      }
+    }
+
+    // Regression: #12957
+    /** Zero and negative zero are valid weights: the check must not refuse them, and the answers stay finite and view-independent. */
+    @Test
+    void validWeightsIncludingZeroAreStillAnswered() {
+      buildGraph(0.0);
+      database.transaction(() -> edge(named("A"), named("D"), -0.0));
+
+      final Map<RID, Double> pageRank = pageRank(newContext());
+      assertThat(pageRank).hasSize(4);
+      assertThat(pageRank.values()).allSatisfy(s -> assertThat(Double.isFinite(s)).isTrue());
+      assertThat(pageRank.values().stream().mapToDouble(Double::doubleValue).sum()).isCloseTo(1.0, within(1e-6));
+
+      final BasicCommandContext louvainRecords = newContext();
+      final Map<RID, Object[]> louvain = louvain(louvainRecords);
+      assertThat(louvain).hasSize(4);
+      assertThat(louvain.values()).allSatisfy(row -> assertThat(Double.isFinite((Double) row[1])).isTrue());
+
+      final Map<RID, Object[]> maxKCut = maxKCut(newContext());
+      assertThat(maxKCut).hasSize(4);
+      // A->B 1, B->C 2, C->D 3, D->A 4, A->C 1.5, B->D 0, A->D -0: the cut weight can be at most the total, 11.5
+      assertThat(maxKCut.values()).allSatisfy(row -> assertThat((Double) row[1]).isBetween(0.0, 11.5));
+
+      final GraphAnalyticalView view = buildView("issue-12957-valid");
+      try {
+        final BasicCommandContext louvainView = newContext();
+        final Map<RID, Object[]> louvainCsr = louvain(louvainView);
+        assertCSRAccelerated(louvainView);
+        assertThat(louvainCsr.keySet()).isEqualTo(louvain.keySet());
+        for (final Map.Entry<RID, Object[]> e : louvain.entrySet())
+          assertThat((Double) louvainCsr.get(e.getKey())[1]).isCloseTo((Double) e.getValue()[1], within(1e-12));
+
+        final BasicCommandContext maxKCutView = newContext();
+        final Map<RID, Object[]> maxKCutCsr = maxKCut(maxKCutView);
+        assertCSRAccelerated(maxKCutView);
+        assertThat(maxKCutCsr.keySet()).isEqualTo(maxKCut.keySet());
+        assertThat(maxKCutCsr.values()).allSatisfy(row -> assertThat((Double) row[1]).isBetween(0.0, 11.5));
+      } finally {
+        view.drop();
+      }
+    }
+
+    // Regression: #12957
+    /** An unweighted call reads unit weights and never looks at the property, so a graph holding bad values is still answered. */
+    @Test
+    void unweightedCallsIgnoreTheBadValuesOfTheProperty() {
+      buildGraph(Double.NaN);
+
+      final Map<RID, Double> scores = new HashMap<>();
+      drain(new AlgoPageRank().execute(new Object[0], null, newContext())).forEach(
+          r -> scores.put(r.getProperty("node"), ((Number) r.getProperty("score")).doubleValue()));
+      assertThat(scores).hasSize(4);
+      assertThat(scores.values()).allSatisfy(s -> assertThat(Double.isFinite(s)).isTrue());
+
+      assertThat(drain(new AlgoLouvain().execute(new Object[0], null, newContext()))).hasSize(4)
+          .allSatisfy(r -> assertThat(Double.isFinite(((Number) r.getProperty("modularity")).doubleValue())).isTrue());
+      assertThat(drain(new AlgoMaxKCut().execute(new Object[] { 2, Map.of("seed", 1) }, null, newContext()))).hasSize(4)
+          .allSatisfy(r -> assertThat(Double.isFinite(((Number) r.getProperty("cutWeight")).doubleValue())).isTrue());
+    }
+
+    // ── fixtures ──────────────────────────────────────────────────────────────
+
+    /** A 4-node graph of valid weights, plus the edge B->D weighing {@code value}. */
+    private void buildGraph(final double value) {
+      database.transaction(() -> {
+        final Vertex a = node("A"), b = node("B"), c = node("C"), d = node("D");
+        edge(a, b, 1.0);
+        edge(b, c, 2.0);
+        edge(c, d, 3.0);
+        edge(d, a, 4.0);
+        edge(a, c, 1.5);
+        edge(b, d, value);
+      });
+    }
+
+    private Vertex node(final String name) {
+      return database.newVertex("N").set("name", name).save();
+    }
+
+    private Vertex named(final String name) {
+      return database.query("sql", "SELECT FROM N WHERE name = ?", name).next().getElement().orElseThrow().asVertex();
+    }
+
+    private static void edge(final Vertex from, final Vertex to, final double weight) {
+      from.newEdge("E", to, true, new Object[] { "w", weight }).save();
+    }
+
+    private GraphAnalyticalView buildView(final String name) {
+      final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName(name).withVertexTypes("N").withEdgeTypes("E")
+          .withEdgeProperties("w").build();
+      assertThat(view.awaitReady(10, TimeUnit.SECONDS)).isTrue();
+      return view;
+    }
+
+    private BasicCommandContext newContext() {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      return context;
+    }
+
+    private static void assertCSRAccelerated(final CommandContext context) {
+      assertThat(context.getVariable(CommandContext.CSR_ACCELERATED_VAR))
+          .as("the view must actually back the call, or the view path is not the one tested").isEqualTo(true);
+    }
+
+    private void assertRefused(final String query, final String procedure) {
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("opencypher", query)) {
+          rs.stream().count();
+        }
+      }).as(procedure).hasStackTraceContaining(procedure + "(): the edge weights of 'w' " + REFUSAL);
+    }
+
+    private Map<RID, Double> pageRank(final CommandContext context) {
+      final Map<RID, Double> scores = new HashMap<>();
+      drain(new AlgoPageRank().execute(new Object[] { Map.of("weightProperty", "w") }, null, context)).forEach(
+          r -> scores.put(r.getProperty("node"), ((Number) r.getProperty("score")).doubleValue()));
+      return scores;
+    }
+
+    private Map<RID, Object[]> louvain(final CommandContext context) {
+      final Map<RID, Object[]> rows = new HashMap<>();
+      drain(new AlgoLouvain().execute(new Object[] { Map.of("weightProperty", "w") }, null, context)).forEach(
+          r -> rows.put(r.getProperty("node"),
+              new Object[] { r.getProperty("communityId"), ((Number) r.getProperty("modularity")).doubleValue() }));
+      return rows;
+    }
+
+    private Map<RID, Object[]> maxKCut(final CommandContext context) {
+      final Map<RID, Object[]> rows = new HashMap<>();
+      drain(new AlgoMaxKCut().execute(new Object[] { 2, Map.of("weightProperty", "w", "seed", 1) }, null, context)).forEach(
+          r -> rows.put(r.getProperty("node"),
+              new Object[] { r.getProperty("community"), ((Number) r.getProperty("cutWeight")).doubleValue() }));
+      return rows;
+    }
+
+    private static List<Result> drain(final Stream<Result> rows) {
+      final List<Result> results = new ArrayList<>();
+      for (final Iterator<Result> it = rows.iterator(); it.hasNext(); )
+        results.add(it.next());
+      return results;
+    }
+  }
+
+  /**
+   * Issue #13634: once #12957 refused non-finite weights, finite weights whose SUMS overflow a double still gave a silently wrong
+   * answer. {@code algo.pagerank} divided by a row total that had become Infinity (the scores of the reporter's graph summed to
+   * about 0.53), {@code algo.louvain}'s {@code 2m} became Infinity (modularity NaN), and so did its gain {@code k(i) * Σtot(c)}
+   * with degrees around 1e155, and {@code algo.maxKCut} summed its gains and its cut into Infinity.
+   * <p>
+   * PageRank and Louvain answer the same at any common scale of the weights, and so does maxKCut's choice of partition. Each
+   * graph here therefore carries two properties on every edge: {@code w}, whose sums overflow, and {@code u = w * 2^-600}, the
+   * same weights scaled by an exact power of two, whose sums do not. Scaling by a power of two is exact in every operation the
+   * procedures make, so the answer for {@code w} must be the answer for {@code u}, bit for bit (maxKCut's cut weight scaled back
+   * by the same 2^600).
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class EdgeWeightSumOverflow {
+    private static final int SHIFT = 600;
+
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/test-issue-13634-algo-weight-sums");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.getSchema().createVertexType("N");
+      // declared so that a Graph Analytical View materialises both weights as columns and the columnar read is exercised
+      final EdgeType e = database.getSchema().createEdgeType("E");
+      e.createProperty("w", Type.DOUBLE);
+      e.createProperty("u", Type.DOUBLE);
+    }
+
+    @AfterEach
+    void teardown() {
+      if (database != null) {
+        if (database.isTransactionActive())
+          database.rollback();
+        database.drop();
+      }
+    }
+
+    // Regression: #13634
+    /** The reporter's graph: every edge weighs 1e308, so node A's outgoing total and the whole graph's total overflow. */
+    @Test
+    void pageRankOfTheReportersGraphIsTheRankOfTheSameGraphScaledDown() {
+      buildReportersGraph(1e308);
+
+      final Map<RID, Double> overflowing = pageRank("w");
+      final Map<RID, Double> reference = pageRank("u");
+      assertThat(overflowing).hasSize(4).isEqualTo(reference);
+      assertThat(overflowing.values().stream().mapToDouble(Double::doubleValue).sum()).isCloseTo(1.0, within(1e-9));
+    }
+
+    // Regression: #13634
+    /**
+     * A's outgoing total overflows with UNEQUAL weights (1e308 and 1.5e308): the overflowing row must still be shared 0.4/0.6, as
+     * it is for the same weights scaled down, not merely keep its rank.
+     */
+    @Test
+    void pageRankOfAnOverflowingRowWithUnequalWeightsKeepsItsShares() {
+      database.transaction(() -> {
+        final Vertex a = node("A"), b = node("B"), c = node("C"), d = node("D");
+        edge(a, b, 1e308);
+        edge(a, c, 1.5e308);
+        edge(b, d, 1.0);
+        edge(c, d, 1.0);
+      });
+
+      final Map<RID, Double> overflowing = pageRank("w");
+      final Map<RID, Double> reference = pageRank("u");
+      assertThat(overflowing).hasSize(4).isEqualTo(reference);
+      final Map<String, Double> byName = new HashMap<>();
+      for (final Map.Entry<RID, Double> e : overflowing.entrySet())
+        byName.put(e.getKey().asVertex().getString("name"), e.getValue());
+      // B and C receive nothing but A's shares, plus the same teleport term
+      assertThat(byName.get("C")).isGreaterThan(byName.get("B"));
+      assertThat(overflowing.values().stream().mapToDouble(Double::doubleValue).sum()).isCloseTo(1.0, within(1e-9));
+    }
+
+    // Regression: #13634
+    /**
+     * 1e308 overflows the total weight {@code 2m}; 1e155 keeps every sum finite but overflows the product of two degrees in the
+     * gain; 4e307 overflows only the total.
+     */
+    @ParameterizedTest
+    @ValueSource(doubles = { 1e308, 1e155, 4e307 })
+    void louvainOfAGraphWhoseSumsOverflowIsTheLouvainOfTheSameGraphScaledDown(final double weight) {
+      buildReportersGraph(weight);
+
+      final Map<RID, Object[]> overflowing = louvain("w", newContext());
+      final Map<RID, Object[]> reference = louvain("u", newContext());
+      assertThat(overflowing).hasSize(4);
+      assertSameRows(overflowing, reference);
+      assertThat(overflowing.values()).allSatisfy(row -> assertThat(Double.isFinite((Double) row[1])).isTrue());
+    }
+
+    // Regression: #13634
+    /**
+     * At 4e307 the best cut, 3 edges, is 1.2e308 and fits a double, but the cut was summed over both ends of every edge (2.4e308)
+     * before it was halved, and answered Infinity.
+     */
+    @Test
+    void maxKCutReportsACutThatFitsADoubleEvenWhenItsDoubledSumDoesNot() {
+      buildReportersGraph(4e307);
+
+      final Map<RID, Object[]> overflowing = maxKCut("w", newContext());
+      final Map<RID, Object[]> reference = maxKCut("u", newContext());
+      assertThat(overflowing).hasSize(4);
+      assertThat(communities(overflowing)).isEqualTo(communities(reference));
+      final double referenceCut = (Double) reference.values().iterator().next()[1];
+      assertThat(referenceCut).isEqualTo(3 * Math.scalb(4e307, -SHIFT), within(Math.ulp(referenceCut) * 4));
+      assertThat(overflowing.values()).allSatisfy(row -> assertThat((Double) row[1]).isEqualTo(Math.scalb(referenceCut, SHIFT)));
+    }
+
+    // Regression: #13634
+    /**
+     * At 1e308 node C's gains overflowed, so the search could not tell its partitions apart. The partition found must be the one
+     * found for the same graph scaled down; its cut, 3e308, is beyond a double, and Infinity is then the only value it has.
+     */
+    @Test
+    void maxKCutFindsThePartitionOfTheSameGraphScaledDownWhenItsGainsOverflow() {
+      buildReportersGraph(1e308);
+
+      final Map<RID, Object[]> overflowing = maxKCut("w", newContext());
+      final Map<RID, Object[]> reference = maxKCut("u", newContext());
+      assertThat(overflowing).hasSize(4);
+      assertThat(communities(overflowing)).isEqualTo(communities(reference));
+      assertThat(overflowing.values()).allSatisfy(row -> assertThat((Double) row[1]).isEqualTo(Double.POSITIVE_INFINITY));
+    }
+
+    // Regression: #13634
+    /** The view path reads the weights from columns: it must answer what the record path answers. */
+    @Test
+    void theViewPathAnswersWhatTheRecordPathAnswers() {
+      buildReportersGraph(1e308);
+
+      final Map<RID, Object[]> louvainRecords = louvain("w", newContext());
+      final Map<RID, Object[]> maxKCutRecords = maxKCut("w", newContext());
+
+      final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("issue-13634-view").withVertexTypes("N")
+          .withEdgeTypes("E").withEdgeProperties("w", "u").build();
+      try {
+        assertThat(view.awaitReady(10, TimeUnit.SECONDS)).isTrue();
+
+        final BasicCommandContext louvainContext = newContext();
+        final Map<RID, Object[]> louvainView = louvain("w", louvainContext);
+        assertCSRAccelerated(louvainContext);
+        // the view may number the nodes and list the neighbours in another order: same partition, same modularity
+        assertThat(communities(louvainView)).isEqualTo(communities(louvainRecords));
+        assertThat(louvainView.values()).allSatisfy(row -> assertThat(Double.isFinite((Double) row[1])).isTrue());
+        assertThat(louvainView.values()).allSatisfy(
+            row -> assertThat((Double) row[1]).isCloseTo((Double) louvainRecords.values().iterator().next()[1], within(1e-12)));
+
+        final BasicCommandContext maxKCutContext = newContext();
+        final Map<RID, Object[]> maxKCutView = maxKCut("w", maxKCutContext);
+        assertCSRAccelerated(maxKCutContext);
+        assertThat(maxKCutView.values()).allSatisfy(row -> assertThat((Double) row[1]).isEqualTo(Double.POSITIVE_INFINITY));
+        assertThat(maxKCutView).hasSameSizeAs(maxKCutRecords);
+      } finally {
+        view.drop();
+      }
+    }
+
+    // ── fixtures ──────────────────────────────────────────────────────────────
+
+    /** A->B, B->C, C->D, A->C, each with {@code w = weight} and {@code u = weight * 2^-600}. */
+    private void buildReportersGraph(final double weight) {
+      database.transaction(() -> {
+        final Vertex a = node("A"), b = node("B"), c = node("C"), d = node("D");
+        edge(a, b, weight);
+        edge(b, c, weight);
+        edge(c, d, weight);
+        edge(a, c, weight);
+      });
+    }
+
+    private Vertex node(final String name) {
+      return database.newVertex("N").set("name", name).save();
+    }
+
+    private static void edge(final Vertex from, final Vertex to, final double weight) {
+      from.newEdge("E", to, true, new Object[] { "w", weight, "u", Math.scalb(weight, -SHIFT) }).save();
+    }
+
+    private BasicCommandContext newContext() {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      return context;
+    }
+
+    private static void assertCSRAccelerated(final CommandContext context) {
+      assertThat(context.getVariable(CommandContext.CSR_ACCELERATED_VAR))
+          .as("the view must actually back the call, or the view path is not the one tested").isEqualTo(true);
+    }
+
+    private static void assertSameRows(final Map<RID, Object[]> actual, final Map<RID, Object[]> expected) {
+      assertThat(actual.keySet()).isEqualTo(expected.keySet());
+      for (final Map.Entry<RID, Object[]> e : expected.entrySet())
+        assertThat(actual.get(e.getKey())).as("row of %s", e.getKey()).containsExactly(e.getValue());
+    }
+
+    /** The partition as a set of node groups, which does not depend on how the parts are numbered. */
+    private static Set<Set<RID>> communities(final Map<RID, Object[]> rows) {
+      final Map<Object, Set<RID>> byCommunity = new HashMap<>();
+      for (final Map.Entry<RID, Object[]> e : rows.entrySet())
+        byCommunity.computeIfAbsent(e.getValue()[0], k -> new TreeSet<>()).add(e.getKey());
+      return new HashSet<>(byCommunity.values());
+    }
+
+    private Map<RID, Double> pageRank(final String weightProperty) {
+      final Map<RID, Double> scores = new HashMap<>();
+      drain(new AlgoPageRank().execute(new Object[] { Map.of("weightProperty", weightProperty) }, null, newContext())).forEach(
+          r -> scores.put(r.getProperty("node"), ((Number) r.getProperty("score")).doubleValue()));
+      return scores;
+    }
+
+    private Map<RID, Object[]> louvain(final String weightProperty, final CommandContext context) {
+      final Map<RID, Object[]> rows = new HashMap<>();
+      drain(new AlgoLouvain().execute(new Object[] { Map.of("weightProperty", weightProperty) }, null, context)).forEach(
+          r -> rows.put(r.getProperty("node"),
+              new Object[] { r.getProperty("communityId"), ((Number) r.getProperty("modularity")).doubleValue() }));
+      return rows;
+    }
+
+    private Map<RID, Object[]> maxKCut(final String weightProperty, final CommandContext context) {
+      final Map<RID, Object[]> rows = new HashMap<>();
+      drain(new AlgoMaxKCut().execute(new Object[] { 2, Map.of("weightProperty", weightProperty, "seed", 1) }, null, context))
+          .forEach(r -> rows.put(r.getProperty("node"),
+              new Object[] { r.getProperty("community"), ((Number) r.getProperty("cutWeight")).doubleValue() }));
+      return rows;
+    }
+
+    private static List<Result> drain(final Stream<Result> rows) {
+      final List<Result> results = new ArrayList<>();
+      for (final Iterator<Result> it = rows.iterator(); it.hasNext(); )
+        results.add(it.next());
+      return results;
     }
   }
 }
