@@ -85,11 +85,11 @@ class BackupDownloadIT extends BaseRaftHATest {
     assertThat(answer.getString("sha256")).hasSize(64);
   }
 
-  protected Path backupDirectoryOf(final int serverIndex) {
+  private Path backupDirectoryOf(final int serverIndex) {
     return new ServerControlPlane(getServer(serverIndex)).resolveBackupDirectory();
   }
 
-  protected HttpResponse<String> postCommand(final int serverIndex, final String command) throws Exception {
+  private HttpResponse<String> postCommand(final int serverIndex, final String command) throws Exception {
     final HttpRequest request = HttpRequest.newBuilder()
         .uri(new URI(getServerHttpUrl(serverIndex, "/api/v1/server")))
         .header("Authorization", "Basic " + Base64.getEncoder()

@@ -2291,13 +2291,9 @@ public class ServerControlPlane {
       // Where the archive is and what it is, so a client can download it from this node and verify it (issue #15629). Additive: the
       // gRPC TriggerBackup reads backupFile only. The archive is in the directory the backup was told to write to
       final String archiveName = new File(backupFile).getName();
-      final Path archive = dbBackupPath.resolve(archiveName);
       response.put("server", server.getServerName());
       response.put("fileName", archiveName);
-      response.put("size", Files.size(archive));
-      final String digest = readBackupDigest(archive);
-      if (digest != null)
-        response.put("sha256", digest);
+      addArchiveDetails(response, dbBackupPath.resolve(archiveName));
       return response;
 
     } catch (final ClassNotFoundException e) {
@@ -2305,6 +2301,23 @@ public class ServerControlPlane {
     } catch (final Exception e) {
       final Throwable cause = e.getCause() != null ? e.getCause() : e;
       throw new RuntimeException("Error triggering backup for database '" + databaseName + "': " + cause.getMessage(), cause);
+    }
+  }
+
+  /**
+   * Adds {@code size} and, when the archive has one, {@code sha256} to the answer of {@code trigger backup} (issue #15629). The backup
+   * is finished when this runs, so an archive that cannot be read now (deleted meanwhile, unreadable) costs the answer these fields
+   * and nothing else: a finished backup is never reported as failed because of them.
+   */
+  static void addArchiveDetails(final JSONObject response, final Path archive) {
+    try {
+      final long size = Files.size(archive);
+      final String digest = readBackupDigest(archive);
+      response.put("size", size);
+      if (digest != null)
+        response.put("sha256", digest);
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING, "Cannot describe the backup archive '%s', the answer omits its size and digest", e, archive);
     }
   }
 
