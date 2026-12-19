@@ -479,6 +479,20 @@ class CoreApiSpecTest {
     assertThat(status.getEnum().stream().map(String::valueOf)).containsExactlyInAnyOrder("terminated", "completed", "terminating", "not found");
   }
 
+  /** Issue #15629: 'trigger backup' answers its fields beside 'result', not in it, and an older leader answers only the first two. */
+  @Test
+  void serverCommandDeclaresTheFieldsOfATriggeredBackupBesideTheResult() {
+    final Schema<?> response = openAPI.getComponents().getSchemas().get("ServerCommandResponse");
+    final Map<String, Schema> properties = response.getProperties();
+
+    for (final String name : List.of("backupFile", "server", "fileName", "sha256"))
+      assertThat(properties.get(name)).as(name).isNotNull().satisfies(property -> assertThat(property.getType()).isEqualTo("string"));
+    assertThat(properties.get("size")).isNotNull().satisfies(property -> assertThat(property.getType()).isEqualTo("integer"));
+    assertThat(response.getRequired()).containsExactly("result");
+    assertThat(properties.get("result").getDescription()).doesNotContain("trigger backup");
+    assertThat(properties.get("server").getDescription()).contains("must not guess the node");
+  }
+
   @Test
   void rollbackWarnsThatALostOrStaleSessionIdIsASilentNoOp() {
     for (final String path : List.of("/api/v1/rollback/{database}")) {

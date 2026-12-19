@@ -1029,12 +1029,7 @@ public class CoreApiSpec implements OpenApiContributor {
         What the command answered. "ok" for the commands that only act; the names of the databases for 'list \
         databases'; RunningQuery rows for 'list queries'; TransactionSession rows for 'list transactions'; one \
         TerminationStatus for 'terminate query' and 'terminate transaction'; an array of them for 'terminate \
-        queries tag'; an object for the commands that report one, such as 'get server events'. The \
-        object of 'trigger backup' also names the node that wrote the archive ('server') and its 'fileName', and \
-        carries its 'size' and 'sha256' when they are known; the entries of 'list backups' carry 'sha256' too when \
-        known. The archive is downloaded from that node with GET /api/v1/server/backups/{database}/{archive}. During \
-        a rolling upgrade a leader of an older version answers none of 'server', 'fileName', 'size' and 'sha256': a \
-        client that gets no 'server' must not guess the node.""");
+        queries tag'; an object for the commands that report one, such as 'get server events'""");
     result.setAnyOf(List.of(//
         SpecBuilders.string("\"ok\""),//
         SpecBuilders.arrayOf(SpecBuilders.string("Database name"), "list databases"),//
@@ -1044,6 +1039,17 @@ public class CoreApiSpec implements OpenApiContributor {
         SpecBuilders.arrayOf(SpecBuilders.ref("TerminationStatus"), "terminate queries tag"),//
         SpecBuilders.freeFormObject("The report of a command that answers one, such as 'get server events'")));
     schema.addProperty("result", result);
+
+    // The answer of 'trigger backup' carries these beside the result (issue #15629)
+    schema.addProperty("backupFile", SpecBuilders.string("'trigger backup' only: the path of the archive on the node that wrote it"));
+    schema.addProperty("server", SpecBuilders.string("""
+        'trigger backup' only: the name of the node that wrote the archive. The archive is downloaded from that node with \
+        GET /api/v1/server/backups/{database}/{archive}. During a rolling upgrade a leader of an older version answers \
+        none of 'server', 'fileName', 'size' and 'sha256': a client that gets no 'server' must not guess the node"""));
+    schema.addProperty("fileName", SpecBuilders.string("'trigger backup' only: the name of the archive"));
+    schema.addProperty("size", SpecBuilders.integer("'trigger backup' only: the size of the archive in bytes, when known"));
+    schema.addProperty("sha256", SpecBuilders.string("""
+        'trigger backup' only: the SHA-256 of the archive, 64 lowercase hex characters, when the backup recorded one"""));
     schema.setRequired(List.of("result"));
     return schema;
   }
