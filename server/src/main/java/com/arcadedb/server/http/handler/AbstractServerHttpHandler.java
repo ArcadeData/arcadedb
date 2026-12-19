@@ -162,6 +162,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
   /**
+   * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
+   * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
+   * forwards the request on has to name the principal again: {@link LeaderCommandForwarder} reads this. It is set here, after the
+   * token has been validated, and never derived from the headers by the reader, which would trust a name nothing proved.
+   */
+  static final AttachmentKey<Boolean> PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN = AttachmentKey.create(Boolean.class);
+  /**
    * Key under which the HTTP request's {@link Observation.Context} carries the raw request path (issue #7295), so an
    * attached tracer can decide - before any span exists - to leave a request untraced, e.g. the readiness and health
    * probes. It is a plain context entry, never a key value: key values become span attributes and meter tags, and the
@@ -903,6 +910,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
+          // The Authorization check below is skipped for this request, whatever that header holds: a forward of it must
+          // name this principal too, and not relay a header nobody validated (issue #15642)
+          exchange.putAttachment(PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
         } else if (authorization == null || authorization.isEmpty()) {
           // Neither a forwarded identity nor credentials of the caller's own: the cluster token proves a
           // hop, it has never been a principal. Refused here rather than falling through, so the answer to
