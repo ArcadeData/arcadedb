@@ -5050,3 +5050,60 @@ body.col-resizing * {
   outline: 2px solid var(--color-brand-border);
   outline-offset: -2px;
 }
+
+/* Shortest path dialog */
+.graph-path-endpoints {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  background-color: var(--bg-reference);
+}
+
+.graph-path-end-label {
+  margin-right: 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.graph-path-section {
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border-main);
+}
+
+.graph-path-steps {
+  list-style: none;
+  margin: 8px 0 4px;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.graph-path-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.graph-path-edge {
+  padding-left: 28px;
+  color: var(--text-muted);
+}
+
+.graph-path-label {
+  font-weight: 600;
+}
+
+.graph-path-rid {
+  font-family: monospace;
+  font-size: 0.8rem;
+}
