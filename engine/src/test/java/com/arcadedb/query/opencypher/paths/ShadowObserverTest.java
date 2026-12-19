@@ -1,0 +1,114 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.paths;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Shadow mode of the openCypher paths (#15724), installed by hand: no system property needed. */
+class ShadowObserverTest extends TestHelper {
+  private final ShadowObserver         shadow = new ShadowObserver();
+  private       CypherPlanningObserver previous;
+
+  @BeforeEach
+  void graph() {
+    database.getSchema().createVertexType("A");
+    database.getSchema().createVertexType("B");
+    database.getSchema().createEdgeType("R");
+    database.transaction(() -> {
+      for (int i = 0; i < 5; i++) {
+        final MutableVertex a = database.newVertex("A").set("id", i).save();
+        a.newEdge("R", database.newVertex("B").set("id", i).save()).save();
+      }
+    });
+    previous = CypherPlanningObserver.installed();
+    CypherPlanningObserver.install(shadow);
+  }
+
+  @AfterEach
+  void uninstall() {
+    CypherPlanningObserver.install(previous);
+  }
+
+  @Test
+  void countsRoutes() {
+    query("MATCH (n) RETURN n");
+    query("MATCH (a:A)-[:R]->(b:B) RETURN a");
+    assertThat(shadow.count("ROUTE:UNLABELLED_ANCHOR")).isEqualTo(1);
+    assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
+  }
+
+  @Test
+  void comparesAcceptedReadOnlyStatements() {
+    query("MATCH (a:A)-[:R]->(b:B) RETURN a");
+    assertThat(shadow.count("AGREE")).isEqualTo(1);
+  }
+
+  @Test
+  void skipsWrites() {
+    database.transaction(() -> query("MATCH (a:A) SET a.x = 1"));
+    assertThat(shadow.count("WRITE_SKIPPED")).isEqualTo(1);
+    assertThat(shadow.count("AGREE")).isZero();
+  }
+
+  @Test
+  void nondeterministicStatementIsSkipped() {
+    query("MATCH (a:A) RETURN a, rand() AS r");
+    assertThat(shadow.count("NONDETERMINISTIC")).isEqualTo(1);
+    assertThat(shadow.count("AGREE")).isZero();
+  }
+
+  @Test
+  void shadowRunsDoNotRecurse() {
+    query("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
+    assertThat(shadow.count("AGREE")).isEqualTo(1);
+    // The caller's own execution only: the two executions of the comparison are not counted again
+    assertThat(shadow.count("GATELESS:EXISTS_COUNT_COLLECT_BODY")).isEqualTo(1);
+  }
+
+  @Test
+  void reportHasEverySection() throws IOException {
+    query("MATCH (a:A)-[:R]->(b:B) RETURN a");
+    final Path report = Files.createTempFile("shadow", ".tsv");
+    try {
+      shadow.writeReport(report);
+      assertThat(Files.readString(report)).contains("# routes", "# verdicts", "# mismatches", "OPTIMIZER\t1", "AGREE\t1");
+    } finally {
+      Files.delete(report);
+    }
+  }
+
+  private void query(final String query) {
+    try (final ResultSet result = database.command("opencypher", query)) {
+      while (result.hasNext())
+        result.next();
+    }
+  }
+}
