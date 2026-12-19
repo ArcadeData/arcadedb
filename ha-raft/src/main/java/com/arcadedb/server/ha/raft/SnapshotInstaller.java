@@ -1054,7 +1054,8 @@ public final class SnapshotInstaller {
         LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
             "Acquired snapshot for new database '%s' was validated but failed to open after publish; removing it "
                 + "and leaving the database absent", openEx, databaseName);
-        server.removeDatabase(databaseName);
+        // As a dropped database: it is left absent, so a request that was tagged with its name leaves no series (issue #15083)
+        server.removeDroppedDatabase(databaseName);
         deleteDirectoryIfExists(dbPath);
         throw new IOException("Acquired snapshot for new database '" + databaseName + "' failed to open after publish", openEx);
       }

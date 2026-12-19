@@ -35,7 +35,6 @@ import io.undertow.util.HeaderValues;
  * @see <a href="https://github.com/ArcadeData/arcadedb/issues/1691">GitHub Issue #1691</a>
  */
 public class PostLogoutHandler extends AbstractServerHttpHandler {
-  private static final String AUTHORIZATION_BEARER = "Bearer";
 
   public PostLogoutHandler(final HttpServer httpServer) {
     super(httpServer);

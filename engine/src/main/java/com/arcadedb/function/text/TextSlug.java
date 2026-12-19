@@ -55,8 +55,8 @@ public class TextSlug extends AbstractTextFunction {
 
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
-    final String str = asString(args[0]);
-    final String delimiter = args.length > 1 ? asString(args[1]) : "-";
+    final String str = requireString(args[0]);
+    final String delimiter = args.length > 1 ? requireString(args[1]) : "-";
     if (str == null || delimiter == null)
       return null;
 
