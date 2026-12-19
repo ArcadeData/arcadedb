@@ -153,16 +153,22 @@ class CypherUnlabelledNodePlanningTest {
     }
 
     // Regression: #11904
+    /** A pattern with no labelled node starts from a scan of every vertex, on the optimizer's plan too (issue #15730). */
+    @Test
+    void aPatternWithNoLabelStartsFromEveryVertex() {
+      assertOptimized("MATCH (a)-[:K]->(b) WHERE a.id < 50 RETURN id(a) AS a, id(b) AS b", Map.of(), "AllNodesScan(a)");
+      assertOptimized("MATCH (a)-[:K]->(b) RETURN count(*) AS a", Map.of(), "AllNodesScan(a)");
+    }
+
+    // Regression: #11904
     /**
-     * A pattern with no labelled node has nowhere to start but every vertex type, and a lone unlabelled node is a scan of every
-     * vertex type: both keep the traditional plan. So do a pattern the optimizer would start from a scan of a whole label, which
+     * A pattern with a lone unlabelled node keeps the traditional plan. So do a pattern the optimizer would start from a scan of a whole label, which
      * walks every vertex of it on either plan, and a variable-length hop into an unlabelled node, whose step counts the distinct
      * ends of the walk while it walks (issue #10557).
      */
     @Test
-    void aPatternWithNoLabelKeepsTheTraditionalPlan() {
-      for (final String query : List.of("MATCH (a)-[:K]->(b) WHERE a.id < 50 RETURN id(a) AS a, id(b) AS b",
-          "MATCH (a)-[:K]->(b) RETURN count(*) AS a", "MATCH (p:P)-[:K]->(q), (z) RETURN count(*) AS a",
+    void aPatternStartedFromALabelScanKeepsTheTraditionalPlan() {
+      for (final String query : List.of("MATCH (p:P)-[:K]->(q), (z) RETURN count(*) AS a",
           "MATCH (p:P)-[:K*1..2]->(q) WHERE p.id < 20 RETURN id(p) AS a, id(q) AS b",
           "MATCH (p:P)-[:K]->(q)-[:K]->(r) RETURN id(p) AS a, id(r) AS b",
           "MATCH (p:P)-[:K]->(q) WHERE p.x < 3 RETURN id(p) AS a, id(q) AS b")) {
@@ -192,9 +198,9 @@ class CypherUnlabelledNodePlanningTest {
       for (final String shape : shapes)
         for (final String predicate : predicates) {
           // the statement under test is the optimizer's where the predicate offers an index, so the comparison is between the
-          // two plans; on the unindexed x it is the traditional plan on both sides
+          // two plans; on the unindexed x it is the traditional plan on both sides, unless q.g has an index to start from (#15730)
           final String plan = explainOf(String.format(shape, predicate), Map.of("v", 5, "s", "a"));
-          if (predicate.startsWith("p.x"))
+          if (predicate.startsWith("p.x") && !shape.contains("{g: 3}"))
             assertThat(plan).as(shape + " " + predicate).doesNotContain("Cost-Based");
           else
             assertThat(plan).as(shape + " " + predicate).contains("Cost-Based");

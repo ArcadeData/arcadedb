@@ -83,7 +83,7 @@ public class IndexSelectionRule implements OptimizationRule {
   @Override
   public boolean isApplicable(final LogicalPlan logicalPlan) {
     // Always applicable - we always need to choose scan vs seek for anchor
-    return !logicalPlan.getNodes().isEmpty();
+    return !logicalPlan.getPatternNodes().isEmpty();
   }
 
   @Override

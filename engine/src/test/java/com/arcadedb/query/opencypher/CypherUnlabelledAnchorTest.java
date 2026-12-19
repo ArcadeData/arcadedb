@@ -19,7 +19,18 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.optimizer.AnchorSelector;
+import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -31,6 +42,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -161,6 +173,130 @@ class CypherUnlabelledAnchorTest extends TestHelper {
     assertThat(write("MATCH (n) WHERE n.uuid = 'u1' SET n.uuid = 'u2'").getPropertiesSet()).isEqualTo(2);
     assertThat(rows("MATCH (n {uuid: 'u2'}) RETURN n.id")).containsExactlyInAnyOrder("1", "2", "4");
     assertThat(rows("MATCH (n {uuid: 'u1'}) RETURN n.id")).isEmpty();
+  }
+
+  /** A scan of one label reads a part of what the scan of every vertex reads, whatever order the pattern is written in. */
+  @Test
+  void aLabelledNodeIsPreferredToAnAllNodesScan() {
+    createGraph();
+    assertThat(anchorOf("MATCH (a)-[:R]->(b:C) RETURN a")).isEqualTo("b");
+    assertThat(anchorOf("MATCH (b:C)<-[:R]-(a) RETURN a")).isEqualTo("b");
+    assertThat(anchorOf("MATCH (a)-[:R]->(b:A {uuid: 'u2'}) RETURN a")).isEqualTo("b");
+    assertThat(anchorOf("MATCH (a)-[:R]->(b) RETURN a")).isEqualTo("a");
+  }
+
+  /** The seek of an unlabelled node walks the types no index covers: past some vertices, the scan of a label reads less. */
+  @Test
+  void aSeekThatWalksMoreThanALabelIsNotPreferredToIt() {
+    createGraph();
+    final String query = "MATCH (a {uuid: 'u1'})-[:R]->(b:C) RETURN a";
+    assertThat(anchorOf(query)).isEqualTo("a");
+    database.transaction(() -> {
+      for (int i = 0; i < 500; i++)
+        database.newVertex("X").save();
+    });
+    assertThat(anchorOf(query)).isEqualTo("b");
+  }
+
+  /** The predicate of the source is decided before its edges are read: a scan of every edge of the type would read them all. */
+  @Test
+  void aNarrowedSourceKeepsTheWalk() {
+    createGraph();
+    final PhysicalOperator whole = optimize("MATCH (a)-[e:R]->(b) WHERE e.w >= 1 RETURN b.id").getRootOperator();
+    assertThat(whole.explain(0)).contains("EdgeTypeScan");
+    assertThat(ids(whole, "b")).containsExactlyInAnyOrder("2", "4", "3", "3");
+
+    for (final String query : new String[] { "MATCH (a)-[e:R]->(b) WHERE a.id = 1 AND e.w >= 1 RETURN b.id",
+        "MATCH (a {id: 1})-[e:R]->(b) WHERE e.w >= 1 RETURN b.id" }) {
+      final PhysicalOperator narrowed = optimize(query).getRootOperator();
+      assertThat(narrowed.explain(0)).as(query).contains("AllNodesScan(a)").doesNotContain("EdgeTypeScan");
+      assertThat(ids(narrowed, "b")).as(query).containsExactly("2");
+    }
+  }
+
+  /** A light edge has no record: only the edge lists of the vertices hold it. */
+  @Test
+  void lightEdgesAreFoundFromAnAllNodesAnchor() {
+    createGraph();
+    final PhysicalOperator root = optimize("MATCH (a)-[:R]->(b) RETURN a, b").getRootOperator();
+    assertThat(root.explain(0)).contains("AllNodesScan(a)");
+    assertThat(ids(root, "a", "b")).containsExactlyInAnyOrder("1-2", "2-4", "4-3", "3-3", "2-3");
+  }
+
+  /** No vertex stores the incoming side of a unidirectional edge. */
+  @Test
+  void aUnidirectionalHopStartsFromItsSource() {
+    createGraph();
+    final PhysicalPlan plan = optimize("MATCH (a)<-[:U]-(b) RETURN a, b");
+    assertThat(plan.getAnchor().getVariable()).isEqualTo("b");
+    assertThat(ids(plan.getRootOperator(), "a", "b")).containsExactly("4-1");
+    // the seek of one vertex is kept: the hop looks its incoming edges up
+    assertThat(optimize("MATCH (a)-[r]->(b:C {uuid: 'u1'}) RETURN a").getAnchor().getVariable()).isEqualTo("b");
+  }
+
+  @Test
+  void anUnlabelledJoinSideIsSoughtPerRow() {
+    createGraph();
+    database.transaction(() -> {
+      for (int i = 0; i < 300; i++)
+        database.newVertex("A").set("id", 100 + i, "uuid", "other" + i).save();
+    });
+    final String query = "MATCH (a:C), (b) WHERE a.uuid = b.uuid RETURN a, b";
+    final PhysicalOperator seek = optimize(query).getRootOperator();
+    assertThat(seek.explain(0)).contains("MultiTypeIndexNestedLoopJoin(b)");
+    assertThat(ids(seek, "a", "b")).containsExactlyInAnyOrder("4-1", "4-4");
+    // the predicate on the sought node alone is decided in the join
+    assertThat(ids(optimize("MATCH (a:C), (b) WHERE a.uuid = b.uuid AND b.id < 4 RETURN a, b").getRootOperator(), "a", "b"))
+        .containsExactly("4-1");
+
+    // a type no index covers would be walked once per row
+    database.transaction(() -> database.newVertex("X").set("id", 6, "uuid", "u1").save());
+    final PhysicalOperator hash = optimize(query).getRootOperator();
+    assertThat(hash.explain(0)).doesNotContain("MultiTypeIndexNestedLoopJoin");
+    assertThat(ids(hash, "a", "b")).containsExactlyInAnyOrder("4-1", "4-4", "4-6");
+    // a plan made before that vertex still finds it
+    assertThat(ids(seek, "a", "b")).containsExactlyInAnyOrder("4-1", "4-4", "4-6");
+  }
+
+  /** The seek would fall back to the walk of every vertex for each row: the planner knows no key of the index is a number. */
+  @Test
+  void aJoinOnAPropertyOfAnotherKindIsNotSoughtPerRow() {
+    createGraph();
+    database.command("sql", "CREATE PROPERTY C.id INTEGER");
+    final PhysicalOperator root = optimize("MATCH (a:C), (b) WHERE a.id = b.uuid RETURN a, b").getRootOperator();
+    assertThat(root.explain(0)).doesNotContain("MultiTypeIndexNestedLoopJoin");
+    assertThat(ids(root, "a", "b")).isEmpty();
+  }
+
+  private PhysicalPlan optimize(final String query) {
+    final PhysicalPlan plan = new CypherOptimizer((DatabaseInternal) database, new Cypher25AntlrParser().parse(query), Map.of()).optimize();
+    assertThat(plan).as(query).isNotNull();
+    return plan;
+  }
+
+  /** The variable the pattern starts from, as the anchor selection alone decides it. */
+  private String anchorOf(final String query) {
+    final LogicalPlan plan = LogicalPlan.fromAST(new Cypher25AntlrParser().parse(query));
+    final StatisticsProvider statistics = new StatisticsProvider((DatabaseInternal) database);
+    statistics.collectStatistics(List.of("A", "B", "C"));
+    return new AnchorSelector(statistics, new CostModel(statistics)).selectAnchor(plan).getVariable();
+  }
+
+  /** The {@code id} of the variables of each row of an operator, joined by a dash. */
+  private List<String> ids(final PhysicalOperator operator, final String... variables) {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase((DatabaseInternal) database);
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = operator.execute(context, 100)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final List<String> values = new ArrayList<>();
+        for (final String variable : variables)
+          values.add(String.valueOf(row.<Vertex>getProperty(variable).get("id")));
+        rows.add(String.join("-", values));
+      }
+    }
+    return rows;
   }
 
   private QueryStatistics write(final String query) {

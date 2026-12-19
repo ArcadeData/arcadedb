@@ -93,7 +93,7 @@ public class AnchorSelection {
    * @param inListProperty the property held to a list of values, null when there is none
    * @param inList         the values of the list, null when there is none
    */
-  public record MultiTypeSeek(Map<String, Object> pinned, String inListProperty, InListValues inList) {
+  public record MultiTypeSeek(Map<String, Object> pinned, String inListProperty, InListValues inList, long walked) {
   }
 
   // Constructor for full scan (no index)

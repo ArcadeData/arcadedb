@@ -43,8 +43,12 @@ class OptimizerDeclineTest extends TestHelper {
 
   static Stream<Arguments> declines() {
     return Stream.of(//
-        Arguments.of("MATCH (a)<-[:R]-(b)<-[:R]-(c) RETURN a, b, c", OptimizerDecline.NO_COMPONENT_ANCHOR),//
-        Arguments.of("MATCH (:A)-[:R]->(:B) RETURN 1", OptimizerDecline.NO_NAMED_NODE),//
+        Arguments.of("MATCH (a)<-[:R]-(b)<-[:R]-(c) RETURN a, b, c", null),//
+        Arguments.of("MATCH (:A)-[:R]->(:B) RETURN 1", null),//
+        Arguments.of("MATCH (:A)-[:R]->(:B) WHERE false RETURN 1", null),//
+        Arguments.of("MATCH (n) RETURN n", null),//
+        Arguments.of("MATCH (), () RETURN 1", null),//
+        Arguments.of("MATCH (a:A)-[:R]->(b:B), (c) RETURN c", null),//
         Arguments.of("MATCH (a:A)-[:R]->(b:A|B) RETURN b", OptimizerDecline.LABEL_DISJUNCTION_OFF_ANCHOR),//
         Arguments.of("MATCH (a:A)-[:R]->(b) RETURN b", OptimizerDecline.UNLABELLED_NODE_FROM_LABEL_SCAN),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B) RETURN a, b", null));

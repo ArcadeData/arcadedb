@@ -48,7 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
-import java.util.function.Predicate;
+import java.util.function.BiPredicate;
 
 /**
  * Collects and provides runtime statistics for query optimization.
@@ -338,9 +338,9 @@ public class StatisticsProvider {
    * An index declared on a super type covers the vertices of the types under it. An estimate for the choice of the plan only: which
    * index answers which bucket is decided when the query runs.
    *
-   * @param answers whether an index whose whole key is these properties answers the lookup
+   * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
    */
-  public MultiTypeCover coverOfEveryVertexType(final Predicate<List<String>> answers) {
+  public MultiTypeCover coverOfEveryVertexType(final BiPredicate<List<String>, Type[]> answers) {
     if (database == null)
       return null;
     final Set<TypeIndex> sought = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -369,15 +369,16 @@ public class StatisticsProvider {
     return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
   }
 
-  private static TypeIndex indexAnswering(final DocumentType type, final Predicate<List<String>> answers) {
+  private static TypeIndex indexAnswering(final DocumentType type, final BiPredicate<List<String>, Type[]> answers) {
     TypeIndex best = null;
     for (final TypeIndex index : type.getAllIndexes(true))
       try {
         if (!index.isReadyForQueries())
           continue;
         final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
-        if (properties != null && !properties.isEmpty() && answers.test(properties) && (best == null
-            || index.isUnique() && !best.isUnique()))
+        final Type[] keyTypes = index.getKeyTypes();
+        if (properties != null && !properties.isEmpty() && keyTypes != null && keyTypes.length >= properties.size()
+            && answers.test(properties, keyTypes) && (best == null || index.isUnique() && !best.isUnique()))
           best = index;
       } catch (final IndexException e) {
         // dropped or rebuilt since it was listed: not a candidate

@@ -25,14 +25,6 @@ package com.arcadedb.query.opencypher.optimizer;
 public enum OptimizerDecline {
   /** A variable's labels, merged over its occurrences, are a set no operator represents (#6322). */
   UNREPRESENTABLE_LABEL_SET,
-  /** The pattern names no node: MATCH (:A)-[:R]->(:B). */
-  NO_NAMED_NODE,
-  /** A WHERE no row satisfies, in a pattern with no named node to plan the empty answer on (#15432). */
-  NO_ROWS_WITHOUT_NAMED_NODE,
-  /** No labelled node to start a pattern without relationships from (#11904). */
-  NO_ANCHOR,
-  /** A relationship component whose every node is unlabelled (#11904). */
-  NO_COMPONENT_ANCHOR,
   /** A label disjunction lands on a node that is not the anchor, and no edge index seed binds it (#6482). */
   LABEL_DISJUNCTION_OFF_ANCHOR,
   /** An unlabelled node in a component the plan would start from a scan of a whole label (#11904). */
