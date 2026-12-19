@@ -1184,8 +1184,9 @@ class TimeSeriesAggregationColumnContractTest extends TestHelper {
       file.seek(4);
       assertThat(file.readByte()).isEqualTo((byte) TimeSeriesSealedStore.CURRENT_VERSION);
     }
-    // 4 since issue #11274, which put the owner into the header after the layout version 3 introduced
-    assertThat(TimeSeriesSealedStore.CURRENT_VERSION).isEqualTo(4);
+    // 4 since issue #11274, which put the owner into the header after the layout version 3 introduced, and 5 since issue #12669,
+    // which persists the downsampling granularity of a block
+    assertThat(TimeSeriesSealedStore.CURRENT_VERSION).isEqualTo(5);
   }
 
   // #9718
