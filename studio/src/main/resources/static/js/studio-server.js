@@ -467,12 +467,10 @@ function updateServerSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayServerSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }
