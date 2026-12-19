@@ -247,16 +247,24 @@ public class Importer extends AbstractImporter {
 
     final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     visited.add(e);
-    // univocity's message is its dump of the parser settings (about 40 lines) and of the text it had read, and its cause is an
-    // ArrayIndexOutOfBoundsException of its own buffer: neither says what to do
-    Throwable last = e;
-    for (Throwable current = e.getCause(); current != null && !(last instanceof TextParsingException) && visited.add(current);
-        current = current.getCause()) {
+    for (Throwable current = reportableCause(e); current != null && visited.add(current); current = reportableCause(current))
       buffer.append(" -> ").append(describe(current));
-      last = current;
-    }
 
     return buffer.toString();
+  }
+
+  /**
+   * The cause of {@code e} worth reporting. Only the overflow of a buffer of the parser is left out, because
+   * {@link #describeParsingFailure} says what it means: the parser wraps a failure of the input (a read timeout, a truncated
+   * stream) in a {@link TextParsingException} too, and there the cause is the only part that tells what went wrong.
+   */
+  private static Throwable reportableCause(final Throwable e) {
+    return isParserLimitExceeded(e) ? null : e.getCause();
+  }
+
+  /** The CSV/TSV parser has fixed-size buffers for the characters of a value and for the columns of a row, and fails by overflowing one. */
+  private static boolean isParserLimitExceeded(final Throwable e) {
+    return e instanceof TextParsingException && e.getCause() instanceof ArrayIndexOutOfBoundsException;
   }
 
   /** A throwable's message, or its simple class name when it has none - a link in the chain is never blank. */
@@ -267,18 +275,34 @@ public class Importer extends AbstractImporter {
   }
 
   /**
-   * The first line of what univocity says (what went wrong), the line of the source it stopped at and, for a value longer than the
-   * limit of 4096 characters per value, the setting that raises it.
+   * What went wrong, the line of the source the parser stopped at and, for a value or a row over a limit of the parser, the setting
+   * that raises it.
    */
   private static String describeParsingFailure(final TextParsingException e) {
-    final String message = e.getMessage();
-    final String reason = message == null ? "the text cannot be parsed" : message.lines().findFirst().orElse("").trim();
-    final StringBuilder text = new StringBuilder(reason);
-    if (e.getLineIndex() >= 0)
-      text.append(" (line ").append(e.getLineIndex() + 1).append(" of the source)");
+    final String reason = parsingFailureReason(e);
+    final long line = e.getLineIndex() + 1;
+
+    if (!isParserLimitExceeded(e))
+      return line > 0 ? reason + " (near line " + line + " of the source)" : reason;
+
+    // THE TWO LIMITS FAIL WITH THE SAME EXCEPTION: ONLY THE WORDING OF THE LIBRARY (UNIVOCITY 2.9.1) TELLS THEM APART, AND
+    // CsvValueLongerThanTheLimitTest PINS BOTH
     if (reason.contains("exceeds the maximum number of characters"))
-      text.append(". A value longer than that is refused: raise the limit with -maxPropertySize (WITH maxPropertySize = <characters>)");
-    return text.toString();
+      return reason + " (line " + line + " of the source). A value longer than that is refused: raise the limit with -maxPropertySize "
+          + "(WITH maxPropertySize = <characters>)";
+
+    // THE COLUMN THAT DID NOT FIT IS ALREADY COUNTED. WHEN IT IS THE LAST ONE OF ITS ROW, SO IS THE LINE: HENCE "NEAR"
+    return "A row has more than " + (e.getColumnIndex() - 1) + " columns (near line " + line
+        + " of the source), the most the parser reads: raise the limit with -maxProperties (WITH maxProperties = <columns>)";
+  }
+
+  /**
+   * The first line of the message of a CSV/TSV parser failure. The rest of it, about 40 lines, is the dump of the parser's settings
+   * and the text it had read.
+   */
+  static String parsingFailureReason(final TextParsingException e) {
+    final String message = e.getMessage();
+    return message == null ? "the text cannot be parsed" : message.lines().findFirst().orElse("").trim();
   }
 
   protected void loadFromSource(final String url, AnalyzedEntity.EntityType entityType, final AnalyzedSchema analyzedSchema)
