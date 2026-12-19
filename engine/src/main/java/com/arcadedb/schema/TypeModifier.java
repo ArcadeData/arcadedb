@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
 
@@ -54,18 +55,39 @@ public record TypeModifier(int size, Integer scale) {
     return new TypeModifier(precision, scale);
   }
 
-  /** The modifier that the property declares, {@code null} when it declares none or one that cannot be applied. */
+  /** The parsed form of a declaration that a property keeps, with the declaration it was parsed from; {@code modifier} is null when it cannot be applied. */
+  record Parsed(Object declared, TypeModifier modifier) {
+  }
+
+  /**
+   * The modifier that the property declares, {@code null} when it declares none or one that cannot be applied. A declaration is
+   * parsed once, and the parsed form is kept with the property under the declaration it comes from, so a change of the custom value
+   * (to another value, to {@code null}, by a schema reload) is never answered with the old parse.
+   */
   public static TypeModifier of(final Property property) {
     final Object declared = property.getCustomValue(CUSTOM_KEY);
     if (declared == null)
       return null;
+    if (property instanceof AbstractProperty local) {
+      final Parsed kept = local.parsedTypeModifier;
+      if (kept != null && kept.declared().equals(declared))
+        return kept.modifier();
+      final TypeModifier parsed = parse(property.getType(), declared);
+      local.parsedTypeModifier = new Parsed(declared, parsed);
+      return parsed;
+    }
+    return parse(property.getType(), declared);
+  }
+
+  /** The modifier that {@code declared} is on a property of {@code type}, {@code null} when it cannot be applied there. */
+  public static TypeModifier parse(final Type type, final Object declared) {
     final String[] parts = declared.toString().split(",", -1);
     try {
-      if (property.getType() == Type.STRING && parts.length == 1) {
+      if (type == Type.STRING && parts.length == 1) {
         final int length = Integer.parseInt(parts[0].trim());
         return length >= 1 && length <= MAX_LENGTH ? length(length) : null;
       }
-      if (property.getType() == Type.DECIMAL && parts.length == 2) {
+      if (type == Type.DECIMAL && parts.length == 2) {
         final int precision = Integer.parseInt(parts[0].trim());
         final int scale = Integer.parseInt(parts[1].trim());
         return precision >= 1 && precision <= MAX_PRECISION && Math.abs((long) scale) <= MAX_PRECISION ?
@@ -75,6 +97,22 @@ public record TypeModifier(int size, Integer scale) {
     } catch (final NumberFormatException e) {
       return null;
     }
+  }
+
+  /**
+   * Refuses a declaration that cannot be applied to the property, when it is set. A value that a schema file already holds is not
+   * refused here (the write that meets it is, see {@link #apply}).
+   *
+   * @param typeName the type that declares the property
+   * @throws SchemaException when {@code declared} is not a length on a STRING property or {@code precision,scale} on a DECIMAL one
+   */
+  static void requireUsable(final String typeName, final Property property, final Object declared) {
+    if (declared != null && parse(property.getType(), declared) == null)
+      throw new SchemaException(
+          "The custom value " + CUSTOM_KEY + " of property '" + typeName + "." + property.getName()
+              + "' cannot be applied: '" + declared + "' is not a length from 1 to " + MAX_LENGTH + " (such as '10') for a STRING property"
+              + " or a precision from 1 to " + MAX_PRECISION + " and a scale (such as '5,2') for a DECIMAL one, and the property is "
+              + property.getType());
   }
 
   /** Whether the modifier is the precision and scale of a number. */
@@ -90,7 +128,9 @@ public record TypeModifier(int size, Integer scale) {
   /**
    * The value that a column with this modifier holds when {@code value} is assigned to it. A number is rounded to the scale, half
    * away from zero. A string that is too long is cut when all the characters over the limit are spaces. A number of another class is
-   * taken as a decimal. A value of any other class, and {@code null}, are returned as they are.
+   * taken as a decimal. A value of any other class, and {@code null}, are returned as they are: a stored value of the other kind (a
+   * number on a {@code STRING} property, a string on a {@code DECIMAL} one) is neither converted nor checked by the modifier, and the
+   * checks of the property apply to it as they do without a modifier.
    *
    * @throws ValueOutOfRangeException for a number with more than {@code p - s} digits before the point once rounded
    * @throws ValidationException      {@link ValidationException.Kind#MAX_LENGTH} for a string that is too long; the messages are

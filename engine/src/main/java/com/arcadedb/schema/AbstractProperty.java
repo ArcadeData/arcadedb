@@ -53,6 +53,8 @@ public abstract class AbstractProperty implements Property {
   // map is read by toJSON() after the lock is released, so it is copy-on-write: an unmodifiable map replaced as a whole.
   // PolymorphicBucketCacheTest.SchemaCopyOnWritePublication sweeps the class for both rules.
   protected volatile     Map<String, Object> custom          = Collections.emptyMap();
+  // The parsed form of the custom value arcadedb_typeModifier, kept under the value it was parsed from: see TypeModifier.of()
+  volatile               TypeModifier.Parsed parsedTypeModifier;
   protected volatile     boolean             readonly        = false;
   protected volatile     boolean             mandatory       = false;
   protected volatile     boolean             notNull         = false;
@@ -490,6 +492,8 @@ public abstract class AbstractProperty implements Property {
     final Map<String, Object> copy = new HashMap<>(custom);
     final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
     custom = Collections.unmodifiableMap(copy);
+    if (TypeModifier.CUSTOM_KEY.equals(key))
+      parsedTypeModifier = null;
     return previous;
   }
 

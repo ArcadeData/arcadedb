@@ -598,6 +598,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     if (!owner.getSchema().getEmbedded().isReadingFromFile() && SchemaValueNesting.isTooDeep(value))
       throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
 
+    // Not for the load either: a declaration a schema file holds that cannot be applied is kept, and refuses the writes that meet it
+    if (TypeModifier.CUSTOM_KEY.equals(key) && !owner.getSchema().getEmbedded().isReadingFromFile())
+      TypeModifier.requireUsable(owner.getName(), this, value);
+
     // An unchanged value is not a schema change: answered here, without a recording session (under HA, a Raft round
     // trip) for nothing
     final Object current = custom.get(key);
@@ -607,6 +611,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     }
 
     final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> replaceCustomValue(key, value));
+    // AFTER THE VALUE IS VISIBLE: THE ANSWER OF EVERY TYPE TO "DOES ANY OF MY PROPERTIES DECLARE A MODIFIER" IS RETIRED, THAT OF A
+    // TYPE BELOW THE OWNER INCLUDED (see LocalDocumentType#mayHaveTypeModifiers)
+    if (TypeModifier.CUSTOM_KEY.equals(key))
+      owner.getSchema().getEmbedded().typesChanged();
     forgetUnrestoredCustomValue(key);
     return previous;
   }

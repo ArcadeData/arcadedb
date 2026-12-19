@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.graph.MutableVertex;
@@ -85,9 +86,32 @@ class TypeModifierTest extends TestHelper {
   }
 
   @Test
-  void aModifierThatCannotBeAppliedRefusesTheWrite() {
+  void aModifierThatCannotBeAppliedIsRefusedWhenItIsSet() {
     final DocumentType type = database.getSchema().createDocumentType("things");
-    type.createProperty("amount", Type.INTEGER).setCustomValue(TypeModifier.CUSTOM_KEY, "3");
+    final Property amount = type.createProperty("amount", Type.INTEGER);
+    type.createProperty("label", Type.STRING);
+    type.createProperty("price", Type.DECIMAL);
+
+    assertThatThrownBy(() -> amount.setCustomValue(TypeModifier.CUSTOM_KEY, "3")).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("arcadedb_typeModifier").hasMessageContaining("things.amount").hasMessageContaining("cannot be applied");
+    assertThatThrownBy(() -> command("sql", "ALTER PROPERTY things.label CUSTOM arcadedb_typeModifier = '3,2'")).satisfies(error -> {
+      assertThat(CauseChain.find(error, SchemaException.class)).isNotNull();
+      assertThat(error.getMessage()).contains("things.label").contains("cannot be applied");
+    });
+    assertThatThrownBy(() -> command("sql", "ALTER PROPERTY things.price CUSTOM arcadedb_typeModifier = 'abc'")).satisfies(
+        error -> assertThat(CauseChain.find(error, SchemaException.class)).isNotNull());
+    assertThatThrownBy(() -> type.getProperty("label").setCustomValue(TypeModifier.CUSTOM_KEY, "0")).isInstanceOf(SchemaException.class);
+    assertThat(amount.getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+    assertThat(type.getProperty("label").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+    command("sql", "INSERT INTO things SET amount = 1, label = 'a long label'");
+  }
+
+  @Test
+  void aBadValueThatIsAlreadyStoredRefusesTheWrite() {
+    final DocumentType type = database.getSchema().createDocumentType("things");
+    final AbstractProperty amount = (AbstractProperty) type.createProperty("amount", Type.INTEGER);
+    // the way a schema file that holds it is read: the declaration is not refused, the writes that meet it are
+    amount.replaceCustomValue(TypeModifier.CUSTOM_KEY, "3");
 
     assertThatThrownBy(() -> command("sql", "INSERT INTO things SET amount = 1")).satisfies(error -> {
       final ValidationException refused = CauseChain.find(error, ValidationException.class);
@@ -95,6 +119,69 @@ class TypeModifierTest extends TestHelper {
       assertThat(refused.getKind()).isEqualTo(ValidationException.Kind.TYPE);
       assertThat(refused.getMessage()).contains("arcadedb_typeModifier").contains("things.amount");
     });
+  }
+
+  @Test
+  void theLimitIsSetAndChangedWithSqlAndTheParsedFormFollowsIt() {
+    final DocumentType type = database.getSchema().createDocumentType("labels");
+    type.createProperty("name", Type.STRING);
+    command("sql", "INSERT INTO labels SET name = 'abcdef'");
+
+    command("sql", "ALTER PROPERTY labels.name CUSTOM arcadedb_typeModifier = '3'");
+    assertThat(TypeModifier.of(type.getProperty("name"))).isEqualTo(TypeModifier.length(3));
+    assertThatThrownBy(() -> command("sql", "INSERT INTO labels SET name = 'abcd'")).satisfies(TypeModifierTest::assertTooLong);
+
+    command("sql", "ALTER PROPERTY labels.name CUSTOM arcadedb_typeModifier = '5'");
+    assertThat(TypeModifier.of(type.getProperty("name"))).isEqualTo(TypeModifier.length(5));
+    command("sql", "INSERT INTO labels SET name = 'abcd'");
+
+    command("sql", "ALTER PROPERTY labels.name CUSTOM arcadedb_typeModifier = null");
+    assertThat(TypeModifier.of(type.getProperty("name"))).isNull();
+    command("sql", "INSERT INTO labels SET name = 'abcdefgh'");
+
+    // a schema that is read again holds the declaration, parsed afresh
+    command("sql", "ALTER PROPERTY labels.name CUSTOM arcadedb_typeModifier = '4'");
+    reopenDatabase();
+    assertThat(TypeModifier.of(database.getSchema().getType("labels").getProperty("name"))).isEqualTo(TypeModifier.length(4));
+  }
+
+  @Test
+  void theCheapAnswerForATypeFollowsEveryChangeOfADeclaration() {
+    final LocalDocumentType parent = (LocalDocumentType) database.getSchema().createDocumentType("parent");
+    final LocalDocumentType child = (LocalDocumentType) database.getSchema().createDocumentType("child");
+    final LocalDocumentType plain = (LocalDocumentType) database.getSchema().createDocumentType("plain");
+    plain.createProperty("other", Type.STRING);
+    parent.createProperty("name", Type.STRING);
+    child.addSuperType(parent);
+    assertThat(child.mayHaveTypeModifiers()).isFalse();
+    assertThat(plain.mayHaveTypeModifiers()).isFalse();
+
+    // a declaration in the super type reaches the type below it
+    parent.getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "2");
+    assertThat(child.mayHaveTypeModifiers()).isTrue();
+    assertThat(plain.mayHaveTypeModifiers()).isFalse();
+    assertThatThrownBy(() -> command("sql", "INSERT INTO child SET name = 'abc'")).satisfies(error -> {
+      final ValidationException refused = CauseChain.find(error, ValidationException.class);
+      assertThat(refused).isNotNull();
+      assertThat(refused.getKind()).isEqualTo(ValidationException.Kind.MAX_LENGTH);
+    });
+
+    parent.getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, null);
+    assertThat(child.mayHaveTypeModifiers()).isFalse();
+    command("sql", "INSERT INTO child SET name = 'abc'");
+
+    // a type linked to a super type that declares one, and unlinked again
+    parent.getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "2");
+    plain.addSuperType(parent);
+    assertThat(plain.mayHaveTypeModifiers()).isTrue();
+    plain.removeSuperType(parent);
+    assertThat(plain.mayHaveTypeModifiers()).isFalse();
+
+    // a declaration of the type's own property, and the property dropped
+    plain.getProperty("other").setCustomValue(TypeModifier.CUSTOM_KEY, "3");
+    assertThat(plain.mayHaveTypeModifiers()).isTrue();
+    plain.dropProperty("other");
+    assertThat(plain.mayHaveTypeModifiers()).isFalse();
   }
 
   @Test
@@ -122,7 +209,26 @@ class TypeModifierTest extends TestHelper {
     assertThatThrownBy(() -> small.assign(12345)).isInstanceOf(ValueOutOfRangeException.class);
     assertThat(small.assign(2)).isEqualTo(new BigDecimal("2.00"));
     assertThat(small.assign(1.005d)).isEqualTo(new BigDecimal("1.01"));
+    assertThat(small.assign(1.125f)).isEqualTo(new BigDecimal("1.13"));
+    assertThatThrownBy(() -> small.assign(123.5f)).isInstanceOf(ValueOutOfRangeException.class);
     assertThat(small.assign(Double.NaN)).isEqualTo(Double.NaN);
+  }
+
+  @Test
+  void aFloatAndADoubleAreLimitedThroughTheJavaApi() {
+    database.getSchema().createDocumentType("floats").createProperty("price", Type.DECIMAL).setCustomValue(TypeModifier.CUSTOM_KEY, "3,2");
+    database.transaction(() -> {
+      database.newDocument("floats").set("id", 1).set("price", 1.125f).save();
+      database.newDocument("floats").set("id", 2).set("price", 1.005d).save();
+    });
+    final String[] stored = new String[2];
+    try (final ResultSet rows = database.query("sql", "SELECT price FROM floats ORDER BY id")) {
+      stored[0] = text(rows.next().getProperty("price"));
+      stored[1] = text(rows.next().getProperty("price"));
+    }
+    assertThat(stored).containsExactly("1.13", "1.01");
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("floats").set("price", 12.5f).save())).satisfies(
+        TypeModifierTest::assertOverflow);
   }
 
   @Test
