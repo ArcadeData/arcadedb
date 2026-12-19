@@ -1133,6 +1133,45 @@ function refreshSchemaAndShowType(typeName) {
   });
 }
 
+/**
+ * Assembles the CREATE PROPERTY statement of the "Add Property" dialog. Pure function: it takes the already collected
+ * dialog values so the emitted SQL can be unit tested without a browser.
+ *
+ * The regular expression is a SQL string literal, so it goes through quoteSqlString(): a backslash (`\d+`, `\.`) is the
+ * escape character of a SQL literal and a quote is escaped with a backslash, not doubled; written raw, `\d+` is refused
+ * as a syntax error and `a''b` is read as two literals. "Of Type" is a type name (a user type can hold a space or a dot),
+ * so it is quoted like every other name. The two fields exist in the dialog only for some property types and are read
+ * only for those: a value typed before the type was switched away is not part of the declaration.
+ *
+ * @param opts {object} typeName, name, type (BOOLEAN, STRING, LIST, ...), ofType, defaultVal, regexp, min, max (the SQL
+ *   text of each, as typed), mandatory, notNull, hidden, readOnly, external, ifNotExists (booleans), compression
+ *   ("none", "auto", "fast" or "max")
+ * @return {string} the SQL command
+ */
+function buildCreatePropertyCommand(opts) {
+  let command = "CREATE PROPERTY " + quoteSqlName(opts.typeName) + "." + quoteSqlName(opts.name);
+  if (opts.ifNotExists) command += " IF NOT EXISTS";
+  command += " " + opts.type;
+
+  let hasOfType = opts.type == "LIST" || opts.type == "MAP" || opts.type == "LINK" || opts.type == "EMBEDDED";
+  if (hasOfType && opts.ofType != "") command += " OF " + quoteSqlName(opts.ofType);
+
+  let constraints = [];
+  if (opts.mandatory) constraints.push("MANDATORY true");
+  if (opts.notNull) constraints.push("NOTNULL true");
+  if (opts.hidden) constraints.push("HIDDEN true");
+  if (opts.readOnly) constraints.push("READONLY true");
+  if (opts.external) constraints.push("EXTERNAL true");
+  if (opts.external && opts.compression && opts.compression !== "none") constraints.push("COMPRESSION " + quoteSqlString(opts.compression));
+  if (opts.defaultVal != "") constraints.push("DEFAULT " + opts.defaultVal);
+  if (opts.min != "") constraints.push("MIN " + opts.min);
+  if (opts.max != "") constraints.push("MAX " + opts.max);
+  if (opts.type == "STRING" && opts.regexp != "") constraints.push("REGEXP " + quoteSqlString(opts.regexp));
+  if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+
+  return command;
+}
+
 function createProperty(typeName) {
   let database = getCurrentDatabase();
   if (database == "") {
@@ -1248,23 +1287,23 @@ function createProperty(typeName) {
     let compression = $("#inputCreatePropCompression").val();
     let ifNotExists = $("#inputCreatePropIfNotExists").prop("checked");
 
-    let command = "CREATE PROPERTY " + quoteSqlName(typeName) + "." + quoteSqlName(name);
-    if (ifNotExists) command += " IF NOT EXISTS";
-    command += " " + type;
-    if (ofType != "") command += " OF " + ofType;
-
-    let constraints = [];
-    if (mandatory) constraints.push("MANDATORY true");
-    if (notNull) constraints.push("NOTNULL true");
-    if (hidden) constraints.push("HIDDEN true");
-    if (readOnly) constraints.push("READONLY true");
-    if (external) constraints.push("EXTERNAL true");
-    if (external && compression && compression !== "none") constraints.push("COMPRESSION '" + compression + "'");
-    if (defaultVal != "") constraints.push("DEFAULT " + defaultVal);
-    if (min != "") constraints.push("MIN " + min);
-    if (max != "") constraints.push("MAX " + max);
-    if (regexp != "") constraints.push("REGEXP '" + regexp.replace(/'/g, "''") + "'");
-    if (constraints.length > 0) command += " (" + constraints.join(", ") + ")";
+    let command = buildCreatePropertyCommand({
+      typeName: typeName,
+      name: name,
+      type: type,
+      ofType: ofType,
+      defaultVal: defaultVal,
+      regexp: regexp,
+      min: min,
+      max: max,
+      mandatory: mandatory,
+      notNull: notNull,
+      hidden: hidden,
+      readOnly: readOnly,
+      external: external,
+      compression: compression,
+      ifNotExists: ifNotExists,
+    });
 
     jQuery.ajax({
       type: "POST",
