@@ -76,6 +76,16 @@ public class PatternPredicateExpression implements BooleanExpression {
   private final String[] namedRelationshipVariables;
   // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
   private volatile ExistsExpression existsSubquery;
+  // What the permission check of the types answered is kept under, for the rows of one execution only: the next may be another user's
+  private final String readableTypesKey;
+
+  /**
+   * The user may read the types of the pattern, asked while the schema had this many types: one a statement adds is asked too.
+   *
+   * @param walkRelationships whether the relationships each row matches are still to be asked
+   */
+  private record ReadableTypes(int types, boolean walkRelationships) {
+  }
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -85,6 +95,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     this.pathPattern = pathPattern;
     this.isNegated = isNegated;
     this.patternText = patternText;
+    this.readableTypesKey = "patternPredicate.readableTypes " + patternText;
     this.parenthesizedVariable = computeParenthesizedVariable(pathPattern);
     this.oneHop = OneHopPattern.of(pathPattern);
     this.namedNodeVariables = namedNodeVariablesOf(pathPattern);
@@ -655,6 +666,22 @@ public class PatternPredicateExpression implements BooleanExpression {
       return;
 
     final Schema schema = database.getSchema();
+    final int types = schema.getTypes().size();
+    ReadableTypes readable = (ReadableTypes) context.getCachedValue(readableTypesKey);
+    if (readable == null || readable.types != types) {
+      readable = new ReadableTypes(types, checkTypesReadable(database, first));
+      context.setCachedValue(readableTypesKey, readable);
+    }
+    if (readable.walkRelationships)
+      checkUntypedRelationshipsReadable(result, context, database);
+  }
+
+  /**
+   * Asks the permissions that do not depend on the row, and answers whether the relationships of each row are left to ask: the
+   * pattern names no type for one, and some relationship type is not readable.
+   */
+  private boolean checkTypesReadable(final DatabaseInternal database, final NodePattern first) {
+    final Schema schema = database.getSchema();
     for (final DocumentType type : schema.getTypes())
       if (type instanceof VertexType && (!first.hasLabels() || Labels.matches(type, first.getLabels(), first.isLabelDisjunction())))
         checkReadable(database, type);
@@ -666,8 +693,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       for (final String type : relationship.getTypes())
         SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(type));
     }
-    if (untyped && !readsEveryEdgeType(database))
-      checkUntypedRelationshipsReadable(result, context, database);
+    return untyped && !readsEveryEdgeType(database);
   }
 
   private static boolean readsEveryEdgeType(final DatabaseInternal database) {
