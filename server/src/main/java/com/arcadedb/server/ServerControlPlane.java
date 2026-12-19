@@ -2099,7 +2099,8 @@ public class ServerControlPlane {
   }
 
   /**
-   * Runs a full backup inline and returns {@code {"result":"ok","backupFile":...}}.
+   * Runs a full backup inline and returns {@code {"result":"ok","backupFile":...,"server":...,"fileName":...,"size":...}} and, when the
+   * archive has a digest, {@code "sha256"} (issue #15629).
    *
    * @throws BackupInProgressException    when another backup of the same database is already running.
    *                                      This command runs the backup inline, so it is one of the entry points that
@@ -2286,6 +2287,17 @@ public class ServerControlPlane {
       final JSONObject response = new JSONObject();
       response.put("result", "ok");
       response.put("backupFile", backupFile);
+
+      // Where the archive is and what it is, so a client can download it from this node and verify it (issue #15629). Additive: the
+      // gRPC TriggerBackup reads backupFile only. The archive is in the directory the backup was told to write to
+      final String archiveName = new File(backupFile).getName();
+      final Path archive = dbBackupPath.resolve(archiveName);
+      response.put("server", server.getServerName());
+      response.put("fileName", archiveName);
+      response.put("size", Files.size(archive));
+      final String digest = readBackupDigest(archive);
+      if (digest != null)
+        response.put("sha256", digest);
       return response;
 
     } catch (final ClassNotFoundException e) {
