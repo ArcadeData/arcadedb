@@ -505,12 +505,13 @@ public class RemoteVertex {
   @Deprecated
   public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional,
       final Object... properties) {
-    // A type that is no edge type is a SchemaException, as the embedded GraphEngine answers it, not a ClassCastException
-    if (!bidirectional && remoteDatabase.getSchema().getType(edgeType) instanceof EdgeType type) {
+    if (!bidirectional) {
+      // A type that is no edge type is a SchemaException, as the embedded GraphEngine answers it, not a ClassCastException
+      if (!(remoteDatabase.getSchema().getType(edgeType) instanceof EdgeType type))
+        throw new SchemaException("Type '" + edgeType + "' is not an edge type");
       if (type.isBidirectional())
         throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeType));
-    } else if (!bidirectional)
-      throw new SchemaException("Type '" + edgeType + "' is not an edge type");
+    }
 
     return newEdge(edgeType, toVertex, properties);
   }
