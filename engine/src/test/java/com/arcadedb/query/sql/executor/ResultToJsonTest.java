@@ -576,6 +576,36 @@ class ResultToJsonTest extends TestHelper {
   }
 
   @Test
+  void aDatetimeColumnHeldAsADateIsEpochMillisInAProjectionRow() {
+    ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(Date.class);
+    database.command("sql", "CREATE DOCUMENT TYPE T13129d");
+    database.command("sql", "CREATE PROPERTY T13129d.ts DATETIME");
+    database.transaction(() -> database.newDocument("T13129d").set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
+
+    final JSONObject record = json("SELECT FROM T13129d");
+    assertThat(record.getLong("ts")).isEqualTo(MILLIS);
+    assertThat(json("SELECT ts FROM T13129d").get("ts")).isEqualTo(record.get("ts"));
+  }
+
+  @Test
+  void projectionProvenanceIsComposedAcrossNestedProjections() {
+    ((DatabaseInternal) database).getSerializer().setDateImplementation(LocalDateTime.class);
+    database.command("sql", "CREATE DOCUMENT TYPE T13129c");
+    database.command("sql", "CREATE PROPERTY T13129c.day DATE");
+    database.command("sql", "CREATE PROPERTY T13129c.ts DATETIME");
+    database.transaction(() -> database.newDocument("T13129c").set("day", LocalDate.of(2026, 1, 2))
+        .set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
+    final Map<String, Object> params = Map.of("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000));
+
+    // a non-element input row keeps the declared DATE of its column
+    assertThat(json("SELECT day FROM (SELECT day FROM T13129c)").getLong("day")).isEqualTo(DAYS);
+    // columns copied by * keep the input row's computed marker
+    assertThat(jsonWith("SELECT *, 1 AS one FROM (SELECT *, :ts AS day FROM T13129c)", params).getLong("day")).isEqualTo(MILLIS);
+    // an alias that has a source column takes that column's type, not the declared type of its own name
+    assertThat(json("SELECT day FROM (SELECT *, ts AS day FROM T13129c)").getLong("day")).isEqualTo(MILLIS);
+  }
+
+  @Test
   void aProjectionRowWritesMicrosAndNanosDatetimeAsEpochMillisWhileTheRecordRowWritesText() {
     // Pins today's behaviour (issue #13129): a projection row has no per-precision text form for these two types, so it writes the
     // epoch milliseconds a DATETIME gets, and the record row keeps JsonSerializer's text. A later change must be deliberate.

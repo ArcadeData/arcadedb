@@ -34,6 +34,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
 import java.util.*;
 import java.util.function.BiConsumer;
@@ -556,15 +557,24 @@ public class ResultInternal implements Result {
    * that could be a date.
    */
   static Object columnToJSON(final Result row, final String name, final Object val) {
-    if ((val instanceof Date || val instanceof Calendar || val instanceof Temporal)
-        && (val instanceof LocalDate || row.getPropertyType(name) == Type.DATE))
-      return DateUtils.dateToEpochDays(val);
+    if (val instanceof Date || val instanceof Calendar || val instanceof Temporal) {
+      final Type type = val instanceof LocalDate ? Type.DATE : row.getPropertyType(name);
+      if (type == Type.DATE)
+        return DateUtils.dateToEpochDays(val);
+      // a DATETIME held as a Date or a Calendar is epoch milliseconds, as JsonSerializer writes it
+      if (type == Type.DATETIME && !(val instanceof Temporal))
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
+    }
     return row.valueToJSON(val);
   }
 
-  /** True when this projection row computed {@code name} itself: the column has no source column, so no declared type. */
-  public boolean isComputedColumn(final String name) {
-    return projectionSourceColumns != null && projectionSourceColumns.containsKey(name) && projectionSourceColumns.get(name) == null;
+  /** The type and the source column of each column of this projection row, or null: see {@link #setProjectionSource}. */
+  public DocumentType getProjectionSourceType() {
+    return projectionSourceType;
+  }
+
+  public Map<String, String> getProjectionSourceColumns() {
+    return projectionSourceColumns;
   }
 
   /**

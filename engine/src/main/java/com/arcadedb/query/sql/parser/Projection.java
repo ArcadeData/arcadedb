@@ -229,10 +229,13 @@ public class Projection extends SimpleNode {
     // Two reference writes, so a column-list projection's non-element row can still say which column each value
     // came from (issue #7638). Skipped entirely when there is nothing to say - an untyped source, or a projection
     // with no plain column reference in it.
-    if (!projectedColumns.isEmpty()) {
+    final ResultInternal inner = record instanceof ResultInternal ri && ri.getProjectionSourceColumns() != null ? ri : null;
+    if (inner != null) {
+      result.setProjectionSource(inner.getProjectionSourceType(), composeSourceColumns(inner, projectedColumns, excludedAliases));
+    } else if (!projectedColumns.isEmpty()) {
       final Document sourceElement = record.isElement() ? record.toElement() : null;
       if (sourceElement != null && sourceElement.getType() != null)
-        result.setProjectionSource(sourceElement.getType(), withInputComputedColumns(record, projectedColumns));
+        result.setProjectionSource(sourceElement.getType(), projectedColumns);
     }
 
     for (final String key : record.getMetadataKeys()) {
@@ -243,21 +246,26 @@ public class Projection extends SimpleNode {
   }
 
   /**
-   * A column the input row computed under a name it shares with a declared column has no declared type, and an outer projection of
-   * it must say the same instead of falling back to the backing record (issue #13129). Copies the map only in that case.
+   * The provenance of this row's columns when the input row has its own (issue #13129): a column's entry is the input row's entry for
+   * its source column, null marker included, so a computed or renamed column keeps what the input row said about it. A column copied
+   * by {@code *} keeps the input row's entry; the explicit columns override. Runs only for an input row that carries a provenance.
    */
-  private static Map<String, String> withInputComputedColumns(final Result input, final Map<String, String> columns) {
-    if (!(input instanceof ResultInternal inner))
-      return columns;
-    Map<String, String> adjusted = columns;
-    for (final Map.Entry<String, String> column : columns.entrySet()) {
-      if (inner.isComputedColumn(column.getValue())) {
-        if (adjusted == columns)
-          adjusted = new HashMap<>(columns);
-        adjusted.put(column.getKey(), null);
+  private Map<String, String> composeSourceColumns(final ResultInternal inner, final Map<String, String> columns,
+      final Set<String> excludedAliases) {
+    final Map<String, String> innerColumns = inner.getProjectionSourceColumns();
+    final Map<String, String> composed = new HashMap<>();
+    for (final ProjectionItem item : items)
+      if (item.isAll()) {
+        for (final Map.Entry<String, String> entry : innerColumns.entrySet())
+          if (!excludedAliases.contains(entry.getKey()))
+            composed.put(entry.getKey(), entry.getValue());
+        break;
       }
+    for (final Map.Entry<String, String> column : columns.entrySet()) {
+      final String source = column.getValue();
+      composed.put(column.getKey(), source != null && innerColumns.containsKey(source) ? innerColumns.get(source) : source);
     }
-    return adjusted;
+    return composed;
   }
 
   /**
