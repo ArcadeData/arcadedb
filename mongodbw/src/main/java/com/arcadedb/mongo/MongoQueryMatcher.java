@@ -244,7 +244,8 @@ final class MongoQueryMatcher {
             return false;
       }
       case "$expr" -> {
-        if (!(target instanceof Document document) || !Utils.isTrue(Expression.evaluateDocument(operand, document)))
+        final Document document = target instanceof Document d ? d : positions((List<?>) target);
+        if (!Utils.isTrue(Expression.evaluateDocument(operand, document)))
           return false;
       }
       case "$comment" -> {
@@ -405,7 +406,7 @@ final class MongoQueryMatcher {
               return true;
           } else if (candidate instanceof Document || candidate instanceof List) {
             element = false;
-            if (matchesTarget(candidate instanceof List<?> array ? positions(array) : candidate, condition))
+            if (matchesTarget(candidate, condition))
               return true;
           }
         }
@@ -416,7 +417,10 @@ final class MongoQueryMatcher {
     }
   }
 
-  /** An array element of an object-form {@code $elemMatch} as mongod reads it: a document whose fields are the positions, {@code {"0": ..., "1": ...}}. */
+  /**
+   * An array element of an object-form {@code $elemMatch} as mongod reads it: a document whose fields are the positions,
+   * {@code {"0": ..., "1": ...}}. Only an {@code $expr} needs the document: a path reads the array in place, see {@link #values}.
+   */
   private static Document positions(final List<?> array) {
     final Document document = new Document();
     for (int i = 0; i < array.size(); i++)
@@ -598,10 +602,22 @@ final class MongoQueryMatcher {
     return path;
   }
 
-  /** The values a path reaches in a document (or an array element), a missing value where it reaches nothing outside an array. */
+  /**
+   * The values a path reaches in a document (or an array element), a missing value where it reaches nothing outside an array. An
+   * array element of an object-form {@code $elemMatch} is the document of its positions: its first segment is the name of a
+   * position, written as mongod writes it (no leading zero), and names nothing else, not a field of its embedded documents.
+   */
   private static List<Object> values(final Object target, final String[] path) {
     final List<Object> values = new ArrayList<>(2);
-    expand(target, path, 0, values);
+    if (target instanceof List<?> array) {
+      final String segment = path[0];
+      final int position = position(segment);
+      if (position >= 0 && position < array.size() && (segment.length() == 1 || segment.charAt(0) != '0'))
+        expand(arrayOf(array.get(position)), path, 1, values);
+      else
+        values.add(MISSING);
+    } else
+      expand(target, path, 0, values);
     return values;
   }
 

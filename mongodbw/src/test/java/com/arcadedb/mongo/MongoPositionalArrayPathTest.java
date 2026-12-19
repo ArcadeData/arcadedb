@@ -108,6 +108,16 @@ class MongoPositionalArrayPathTest extends BaseMongoServerTest {
     assertThat(ids(c, "{m: {$elemMatch: {y: null}}}")).containsExactly(1, 2, 5, 7);
     assertThat(ids(c, "{m: {$elemMatch: {y: 1}}}")).containsExactly(4);
     assertThat(ids(c, "{m: {$elemMatch: {'0': 2}}}")).containsExactly(1, 2);
+
+    // the array element is the object of its positions and nothing else: a field of a document it holds is under the position
+    final MongoCollection<Document> holding = collection("{_id: 1, m: [[{y: 1}]]}", "{_id: 2, m: [[5, {y: 1}]]}", "{_id: 3, m: [{y: 1}]}");
+    assertThat(ids(holding, "{m: {$elemMatch: {y: 1}}}")).containsExactly(3);
+    assertThat(ids(holding, "{m: {$elemMatch: {'0.y': 1}}}")).containsExactly(1);
+    assertThat(ids(holding, "{m: {$elemMatch: {'1.y': 1}}}")).containsExactly(2);
+    assertThat(ids(holding, "{m: {$elemMatch: {'0': 5, '1.y': {$gt: 0}}}}")).containsExactly(2);
+    assertThat(ids(holding, "{m: {$elemMatch: {'2': null}}}")).containsExactly(1, 2, 3);
+    // the name of a position has no leading zero
+    assertThat(ids(holding, "{m: {$elemMatch: {'00': 5}}}")).isEmpty();
   }
 
   @Test
@@ -131,6 +141,39 @@ class MongoPositionalArrayPathTest extends BaseMongoServerTest {
     // a scalar there is no array: the sort keys the array of m by its position, and n by its value
     final MongoCollection<Document> scalar = collection("{_id: 1, m: [[2]], n: 5}", "{_id: 2, m: [[1]], n: 7}");
     assertThat(sorted(scalar, "{'m.0': 1, n: 1}")).containsExactly(2, 1);
+  }
+
+  /**
+   * A position reads an array as each of its elements does: two keys through two different arrays are parallel arrays whatever the
+   * positions hold, and two keys through the same array are not. Read off mongod r7.0.14's BtreeKeyGenerator (_getKeysWithArray),
+   * which collects the array each sort field meets first, by position or not, and refuses two different ones.
+   */
+  @Test
+  void sortKeysReachedByPositionAreParallelOnlyOverDifferentArrays() {
+    final MongoCollection<Document> nested = collection("{_id: 1, m: [[1]], n: [[2]]}");
+    assertThatThrownBy(() -> sorted(nested, "{'m.0': 1, 'n.0': 1}")).isInstanceOf(MongoException.class)
+        .hasMessageContaining("parallel arrays");
+
+    final MongoCollection<Document> scalars = collection("{_id: 1, m: [1], n: [2]}");
+    assertThatThrownBy(() -> sorted(scalars, "{'m.0': 1, 'n.0': 1}")).isInstanceOf(MongoException.class)
+        .hasMessageContaining("parallel arrays");
+    assertThatThrownBy(() -> sorted(scalars, "{'m.0': 1, n: 1}")).isInstanceOf(MongoException.class)
+        .hasMessageContaining("parallel arrays");
+
+    // two positions of the same array
+    final MongoCollection<Document> same = collection("{_id: 1, m: [1, 5]}", "{_id: 2, m: [1, 3]}", "{_id: 3, m: [0, [9]]}",
+        "{_id: 4, m: [1, []]}");
+    assertThat(sorted(same, "{'m.0': 1, 'm.1': 1}")).containsExactly(3, 4, 2, 1);
+    assertThat(sorted(same, "{'m.0': -1, 'm.1': -1}")).containsExactly(1, 2, 4, 3);
+
+    // the array and one of its positions: m offers each element, m.0 the element at the position, a nested array as it is
+    final MongoCollection<Document> both = collection("{_id: 1, m: [[2]]}", "{_id: 2, m: [[1]]}", "{_id: 3, m: [3, 0]}");
+    assertThat(sorted(both, "{m: 1, 'm.0': 1}")).containsExactly(3, 2, 1);
+    assertThat(sorted(both, "{'m.0': 1, m: 1}")).containsExactly(3, 2, 1);
+
+    // a position below a position goes through the nested array, and two of them through the same one
+    final MongoCollection<Document> deep = collection("{_id: 1, m: [[5, 1]]}", "{_id: 2, m: [[4, 2]]}", "{_id: 3, m: [[4, 1]]}");
+    assertThat(sorted(deep, "{'m.0.0': 1, 'm.0.1': 1}")).containsExactly(3, 2, 1);
   }
 
   private static List<Integer> ids(final MongoCollection<Document> c, final String filter) {
