@@ -26,6 +26,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.query.search.HybridSearch;
+import com.arcadedb.query.search.SearchEvidence;
+import com.arcadedb.query.search.SearchScope;
 import com.arcadedb.query.search.VectorLeg;
 
 /**
@@ -137,8 +139,98 @@ public class HybridSearchTool {
                     .put("properties", new JSONObject()
                         .put("vector", new JSONObject().put("type", "number").put("default", 1.0))
                         .put("fulltext", new JSONObject().put("type", "number").put("default", 1.0))
-                        .put("expand", new JSONObject().put("type", "number").put("default", 0.5)))))
+                        .put("expand", new JSONObject().put("type", "number").put("default", 0.5))))
+                .put("scope", scopeSchema())
+                .put("evidence", evidenceSchema()))
             .put("required", new JSONArray().put("database").put("vectorIndexName").put("queryVector").put("k")));
+  }
+
+  private static JSONObject scopeSchema() {
+    return new JSONObject()
+        .put("type", "object")
+        .put("description",
+            "Rank only the records a walk from a starting vertex reaches, so a small account is never starved by larger ones whose "
+                + "records happen to rank higher. The scope is decided first and exactly, intersected with what the caller may read, "
+                + "and every leg ranks only inside it: the vector index tests it on each candidate, the full-text leg drops what is "
+                + "outside before scoring, and the expansion keeps only neighbors, and paths, inside it. The vector and full-text "
+                + "indexes must be on the same type. A scope that reaches more than maxRecords is refused, never cut short; a scope "
+                + "that reaches nothing returns no hits. Membership is exact; the ranking of a large scope by an approximate index is not")
+        .put("properties", new JSONObject()
+            .put("from", new JSONObject()
+                .put("type", "object")
+                .put("description",
+                    "Where the walk starts: a record id, or a type and the key of an index on it. Give one or the other")
+                .put("properties", new JSONObject()
+                    .put("rid", new JSONObject().put("type", "string").put("description", "A record id such as #12:0"))
+                    .put("type", new JSONObject().put("type", "string").put("description", "A vertex type name"))
+                    .put("key", new JSONObject().put("type", "object")
+                        .put("description", "property:value pairs of an index on the type, e.g. {\"name\": \"Northstar\"}"))))
+            .put("path", new JSONObject()
+                .put("type", "array")
+                .put("minItems", 1)
+                .put("maxItems", SearchScope.MAX_STEPS)
+                .put("description", "The hops of the walk, in order. The scope is the set of vertices at its end")
+                .put("items", new JSONObject()
+                    .put("type", "object")
+                    .put("properties", new JSONObject()
+                        .put("edgeType", new JSONObject().put("type", "string").put("description", "An edge type name"))
+                        .put("direction", new JSONObject()
+                            .put("type", "string")
+                            .put("enum", new JSONArray(HybridSearch.EXPAND_DIRECTIONS))
+                            .put("default", HybridSearch.DIRECTION_OUT)))
+                    .put("required", new JSONArray().put("edgeType"))))
+            .put("maxRecords", new JSONObject()
+                .put("type", "integer")
+                .put("minimum", 1)
+                .put("maximum", SearchScope.MAX_RECORDS)
+                .put("default", SearchScope.MAX_RECORDS)
+                .put("description", "The most records any step of the walk may reach before the scope is refused")))
+        .put("required", new JSONArray().put("from").put("path"));
+  }
+
+  private static JSONObject evidenceSchema() {
+    return new JSONObject()
+        .put("type", "object")
+        .put("description",
+            "Return the passages the hits let an answer cite, numbered, with the source and revision each came from. Name where your "
+                + "graph keeps them; the response then carries 'evidence' (numbered passages, each with a ready-to-use 'citation' "
+                + "line), 'evidenceTruncated', and on each hit the number of its passage. A hit with no passage, no source, more than "
+                + "one source or a source the caller may not read gets no number. Passages of one source and revision with the same "
+                + "text are one piece of evidence. When no hit has a number the response says 'abstain': answer that the database "
+                + "does not contain the answer. Cite only numbers the response carries, and check a draft with check_citations")
+        .put("properties", new JSONObject()
+            .put("text", new JSONObject().put("type", "string").put("description", "The property of a hit that holds the passage"))
+            .put("section", new JSONObject().put("type", "string")
+                .put("description", "Optional property of a hit that says where in the source the passage is"))
+            .put("source", new JSONObject()
+                .put("type", "object")
+                .put("description",
+                    "Where the source's name and revision are read: off the document one edge away from the hit, or, without "
+                        + "edgeType, off the hit itself")
+                .put("properties", new JSONObject()
+                    .put("edgeType", new JSONObject().put("type", "string")
+                        .put("description", "The edge type from the hit to its one source document"))
+                    .put("direction", new JSONObject()
+                        .put("type", "string")
+                        .put("enum", new JSONArray(HybridSearch.EXPAND_DIRECTIONS))
+                        .put("default", HybridSearch.DIRECTION_OUT))
+                    .put("title", new JSONObject().put("type", "string").put("description", "The property that names the source"))
+                    .put("revision", new JSONObject().put("type", "string")
+                        .put("description", "Optional property that holds the source's revision")))
+                .put("required", new JSONArray().put("title")))
+            .put("maxChars", new JSONObject()
+                .put("type", "integer")
+                .put("minimum", 1)
+                .put("maximum", SearchEvidence.MAX_CHARS)
+                .put("default", SearchEvidence.DEFAULT_MAX_CHARS)
+                .put("description", "Bound on the total passage text; passages that do not fit are not numbered"))
+            .put("maxPassageChars", new JSONObject()
+                .put("type", "integer")
+                .put("minimum", 1)
+                .put("maximum", SearchEvidence.MAX_PASSAGE_CHARS)
+                .put("default", SearchEvidence.DEFAULT_MAX_PASSAGE_CHARS)
+                .put("description", "Bound on one passage's text; a longer one is cut and marked textTruncated")))
+        .put("required", new JSONArray().put("text").put("source"));
   }
 
   /**

@@ -190,6 +190,38 @@ class VectorApiContractMatchesBehaviourTest {
       assertThat(response.has("fulltextIndexName")).isFalse();
     }
 
+    /**
+     * The scope and evidence a request opts into are in the document, down to the passage a caller cites: every key the response
+     * carries for them is one the schema declares, and every key the schema requires of a passage is sent.
+     */
+    @Test
+    void theScopeAndEvidenceTheResponseCarriesAreDocumentedAndTheirRequiredFieldsAreSent() {
+      final String start = database.query("sql", "SELECT @rid AS rid FROM " + VERTEX_TYPE + " WHERE body = 'alpha beta'").next()
+          .getProperty("rid").toString();
+      final JSONObject response = HybridSearch.search(database, hybridArgs()
+          .put("scope", new JSONObject().put("from", new JSONObject().put("rid", start))
+              .put("path", new JSONArray().put(new JSONObject().put("edgeType", EDGE_TYPE))))
+          .put("evidence", new JSONObject().put("text", "body").put("section", "body")
+              .put("source", new JSONObject().put("title", "body").put("revision", "body"))));
+
+      final Schema<?> responseSchema = schema("HybridSearchResponse");
+      assertThat(response.keySet()).isSubsetOf(responseSchema.getProperties().keySet());
+      assertThat(response.getJSONObject("scope").keySet())
+          .isSubsetOf(((Schema<?>) responseSchema.getProperties().get("scope")).getProperties().keySet());
+
+      final Schema<?> passageSchema = ((Schema<?>) responseSchema.getProperties().get("evidence")).getItems();
+      final JSONArray evidence = response.getJSONArray("evidence");
+      assertThat(evidence.length()).as("the scope reaches the second vertex, whose body is the passage").isEqualTo(1);
+      final JSONObject passage = evidence.getJSONObject(0);
+      assertThat(passage.keySet()).isSubsetOf(passageSchema.getProperties().keySet());
+      assertThat(passage.keySet()).containsAll(passageSchema.getRequired());
+      assertThat(passage.getJSONObject("source").keySet())
+          .isSubsetOf(((Schema<?>) passageSchema.getProperties().get("source")).getProperties().keySet());
+
+      final Schema<?> hitSchema = ((Schema<?>) responseSchema.getProperties().get("results")).getItems();
+      assertThat(response.getJSONArray("results").getJSONObject(0).keySet()).isSubsetOf(hitSchema.getProperties().keySet());
+    }
+
     /** Two legs, so fusion runs and the two conditional fields do appear - both still legitimately optional. */
     @Test
     void theFusedHybridResponseCarriesEveryFieldItsSchemaRequires() {

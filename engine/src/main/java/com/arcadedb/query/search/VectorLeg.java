@@ -81,6 +81,18 @@ public final class VectorLeg {
 
   public record VectorLegQuery(ResolvedVectorIndex index, boolean sparse, int candidateLimit, String sql,
       Map<String, Object> parameters) {
+    /**
+     * This query restricted to {@code allowed}: the allow-list becomes the vector function's {@code filter} option, which the
+     * index tests on each candidate it meets, so the answer is the nearest records OF the set and not the nearest records filtered
+     * down to it. An empty set answers no rows.
+     */
+    public VectorLegQuery restrictedTo(final Set<RID> allowed) {
+      final Map<String, Object> restricted = new LinkedHashMap<>(parameters);
+      @SuppressWarnings("unchecked") final Map<String, Object> options = new LinkedHashMap<>((Map<String, Object>) parameters.get("options"));
+      options.put("filter", new ArrayList<>(allowed));
+      restricted.put("options", options);
+      return new VectorLegQuery(index, sparse, candidateLimit, sql, restricted);
+    }
   }
 
   private record SparseQuery(int[] indices, float[] values) {
