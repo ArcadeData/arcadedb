@@ -493,6 +493,30 @@ public abstract class AbstractProperty implements Property {
     return previous;
   }
 
+  /**
+   * {@link #replaceCustomValue} for every entry of {@code values}, in one copy of the map published once: n values cost n
+   * insertions rather than the n^2 / 2 of a copy per value (issue #14831).
+   */
+  protected void replaceCustomValues(final Map<String, Object> values) {
+    custom = withCustomValues(custom, values);
+  }
+
+  /**
+   * A new unmodifiable map holding {@code current} with every entry of {@code values} applied, a null value removing its key: one
+   * copy for all the values, where a copy per value costs n^2 / 2 insertions (issue #14831). The custom values of a property and of
+   * a type ({@link LocalDocumentType#setCustomValues}) are both published this way, so a reader never sees its map change under it.
+   */
+  static Map<String, Object> withCustomValues(final Map<String, Object> current, final Map<String, Object> values) {
+    final Map<String, Object> copy = HashMap.newHashMap(current.size() + values.size());
+    copy.putAll(current);
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      if (entry.getValue() == null)
+        copy.remove(entry.getKey());
+      else
+        copy.put(entry.getKey(), entry.getValue());
+    return Collections.unmodifiableMap(copy);
+  }
+
   @Override
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();

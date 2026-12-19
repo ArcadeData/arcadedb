@@ -56,6 +56,7 @@ import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.database.QueryMetricsRecorder;
 import com.arcadedb.database.QueryTracer;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.monitor.EngineMetricsBinder;
 import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.server.monitor.TimeSeriesReadMetrics;
@@ -1312,6 +1313,10 @@ public class ArcadeDBServer {
     haReplicationMetrics.bindTo(Metrics.globalRegistry);
     // Columnar projection health (rebuilds, apply, flush, merge, block cache) per database; closed in stopMetrics() like the above.
     columnarMetrics = new ColumnarMetrics(this);
+    // Who says whether the name a late query, read or request publishes under is a database again or the one that was dropped
+    // (issue #15083). This server among those of the JVM, until stopMetrics(): the recorder and the caches below are shared by
+    // all of them, and a reference of theirs to one server outlived it when a sibling kept running.
+    DroppedDatabaseMetrics.serverStarted(this);
     QueryMetricsRecorder.Holder.register(new MicrometerQueryMetricsRecorder());
     // From here the TimeSeries read handlers hand the engine an AggregationMetrics and publish what it counted
     // (issue #7717). Off, it answers null and the reads take the allocation-free path they always did.
@@ -1375,6 +1380,9 @@ public class ArcadeDBServer {
     }
 
     LogManager.instance().log(this, Level.INFO, "- Stop metrics collection");
+
+    // Regardless of the last-one-out teardown below, like the rows above: a stopped server has no database to answer for
+    DroppedDatabaseMetrics.serverStopped(this);
 
     if (metricsJvmGc != null) {
       CodeUtils.executeIgnoringExceptions(metricsJvmGc::close, "Error on closing the JVM GC metrics", false);
@@ -1883,13 +1891,20 @@ public class ArcadeDBServer {
     // A directory mid-snapshot-install can look "absent" to factory.exists() precisely because the swap took
     // its schema away, and creating a fresh database on top of it would destroy the one state snapshot
     // recovery reads to decide between completing the swap and rolling it back (issue #7129).
-    if (isAwaitingSnapshotRecovery(new File(databasePath)))
+    final File databaseDirectory = new File(databasePath);
+    if (isAwaitingSnapshotRecovery(databaseDirectory))
       throw new DatabaseNotAvailableException("Cannot create database '" + databaseName + "': an interrupted "
           + "HA snapshot install left '" + SNAPSHOT_PENDING_FILE + "' in its directory. Snapshot recovery must "
           + "reconcile it first", Reason.RECOVERING);
 
     if (new DatabaseFactory(databasePath).exists())
       throw new DatabaseAlreadyExistsException("Database '" + databaseName + "' already exists");
+
+    // A file of that name in the database directory (not a directory, so not a database and not something to create one in): a
+    // conflict the caller can see, not an "Error on creating new database instance -> Not a directory" answered as a 500
+    if (databaseDirectory.exists() && !databaseDirectory.isDirectory())
+      throw new DatabaseAlreadyExistsException(
+          "Cannot create database '" + databaseName + "': the database directory holds a file of that name");
   }
 
   public ServerDatabase createDatabase(final String databaseName, final ComponentFile.MODE mode) {
@@ -2209,15 +2224,23 @@ public class ArcadeDBServer {
   }
 
   /**
-   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and one more refusal (issue #14612).
+   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and two more refusals (issues #14612
+   * and #14596).
    * <p>
    * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
    * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
    * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
    * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
    * name before this refusal still needs, so only the commands that create a database ask this one.
+   * <p>
+   * A {@linkplain #isReservedDatabaseName reserved} name is refused here for the same reason. The server does not register, list
+   * or open a database whose name starts with {@value #RESERVED_DATABASE_PREFIX} or is {@value #FILESYSTEM_RECOVERY_DIRECTORY},
+   * so creating one answered success and left files that no request could reach: missing from {@code list databases}, not found
+   * by every query, and already existing for the next create of the name. The shared check cannot refuse it, because the server
+   * gives such names to its own directories (the temporary directory of a restore) and validates them through it, and because a
+   * database that was created with such a name before this refusal is still dropped through it.
    *
-   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid} or holds a {@code ?}
+   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid}, holds a {@code ?} or is reserved
    */
   public void checkNewDatabaseNameIsValid(final String databaseName) {
     checkDatabaseNameIsValid(databaseName);
@@ -2225,6 +2248,10 @@ public class ArcadeDBServer {
     if (databaseName.indexOf('?') > -1)
       throw new IllegalArgumentException("Database name '" + databaseName
           + "' contains a '?', which no HTTP request can address: the path of a request ends at it");
+
+    if (isReservedDatabaseName(databaseName))
+      throw new IllegalArgumentException("Database name '" + databaseName + "' is reserved: the server does not serve a database "
+          + "whose name starts with '" + RESERVED_DATABASE_PREFIX + "' or is '" + FILESYSTEM_RECOVERY_DIRECTORY + "'");
   }
 
   /**
@@ -2287,6 +2314,21 @@ public class ArcadeDBServer {
   }
 
   /**
+   * {@link #removeDatabase(String)} for a database that was DROPPED: its files are gone, so the meters tagged with its name go
+   * too (issue #15083). They were never removed, and a server that creates and drops databases listed every one it ever had in
+   * each scrape. Not part of {@link #removeDatabase(String)}, which also deregisters a database that is still there: one the
+   * snapshot installer reopens under the same name a moment later, one a test or an operator takes out of the registry. Removing
+   * the series there would reset the histograms of a live database. The callers are the drops: {@link #dropLocalDatabase},
+   * {@link #dropUnreadableDatabase}, and a snapshot acquired for a new database that does not open. The apply of a replicated
+   * drop deregisters under {@link #getDatabasesLock()} and calls {@link DroppedDatabaseMetrics#remove} itself once it has left
+   * the lock, which the removal of the meters must not lengthen.
+   */
+  public void removeDroppedDatabase(final String databaseName) {
+    removeDatabase(databaseName);
+    DroppedDatabaseMetrics.remove(databaseName);
+  }
+
+  /**
    * Drops the files of {@code databaseName} through its embedded instance, the drop of a database that is not replicated, and
    * deregisters it (issue #10388).
    * <p>
@@ -2322,7 +2364,7 @@ public class ArcadeDBServer {
 
     try {
       embedded.drop();
-      removeDatabase(databaseName);
+      removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
       // The instance is closed and its files may be partly deleted: say so where an operator looks, the next request reopens it
       LogManager.instance().log(this, Level.SEVERE,
@@ -3030,7 +3072,8 @@ public class ArcadeDBServer {
       checkNoOtherProcessHoldsDatabase(databaseName, directory);
       FileUtils.deleteRecursively(directory);
       checkDatabaseDirectoryIsGone(databaseName, directory.toPath());
-      removeDatabase(databaseName);
+      // As a dropped database: the requests that failed on it were tagged with its name, and those series go with it (issue #15083)
+      removeDroppedDatabase(databaseName);
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.SEVERE,
           "Drop of unreadable database '%s' failed: its files may be partly deleted", e, databaseName);
