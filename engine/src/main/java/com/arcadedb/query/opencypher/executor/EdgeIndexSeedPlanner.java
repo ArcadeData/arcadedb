@@ -37,6 +37,7 @@ import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
@@ -277,7 +278,8 @@ public final class EdgeIndexSeedPlanner {
     TypeIndex bestIndex = null;
     List<String> bestKeyProps = null;
     int bestPrefix = 0;
-    for (final TypeIndex index : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
+    // no key index on the last attempt of a statement whose index kept going away (issue #15397): the edges are scanned
+    for (final TypeIndex index : WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true))) {
       try {
         if (index.getType() != Schema.INDEX_TYPE.LSM_TREE)
           continue; // a full-text or vector index does not answer an equality on its key
