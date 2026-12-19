@@ -1087,6 +1087,45 @@ class LeaderForwardRoutingTest {
     }
 
     /**
+     * Issue #14600: this node accepts a session token whatever the case of its scheme, so the forward has to recognise it the
+     * same way. Matched with {@code startsWith("Bearer AU-")}, {@code bearer AU-...} was relayed raw to a leader that never
+     * issued it, with no principal beside it.
+     */
+    @Test
+    void aSessionTokenIsForwardedUnderItsUserWhateverTheCaseOfTheScheme() throws Exception {
+      leader.answerJson(200, "{\"result\":\"ok\"}");
+      final LeaderCommandForwarder forwarder = new LeaderCommandForwarder(httpServerWith(ha(), config(30_000L)));
+
+      for (final String authorization : new String[] { "Bearer AU-0123456789abcdef", "bearer AU-0123456789abcdef",
+          "BEARER AU-0123456789abcdef", "bearer  AU-0123456789abcdef" }) {
+        final HttpServerExchange exchange = exchange("/api/v1/server");
+        exchange.getRequestHeaders().put(new HttpString("Authorization"), authorization);
+
+        assertThat(forwarder.forwardIfReplica(exchange, user("jane.doe"), "/api/v1/server", "{}", false).getCode())
+            .as(authorization).isEqualTo(200);
+
+        assertThat(leader.header(PeerRequest.CLUSTER_TOKEN_HEADER)).as(authorization).isEqualTo("issue7603-cluster-token");
+        assertThat(leader.header(PeerRequest.FORWARDED_USER_HEADER)).as(authorization).isEqualTo("jane.doe");
+        assertThat(leader.header("Authorization")).as(authorization).isNull();
+      }
+    }
+
+    /** What is a session token and what is not, read as the handler that authenticates the request reads it (issue #14600). */
+    @Test
+    void onlyABearerSchemeWithASessionTokenIsASessionToken() {
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Bearer AU-0123456789abcdef")).isTrue();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("bearer AU-0123456789abcdef")).isTrue();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("BeArEr\tAU-0123456789abcdef")).isTrue();
+
+      assertThat(LeaderCommandForwarder.carriesSessionToken(null)).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Bearer")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("bearer at-0123456789abcdef")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("BearerAU-0123456789abcdef")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Bearerx AU-0123456789abcdef")).isFalse();
+      assertThat(LeaderCommandForwarder.carriesSessionToken("Basic AU-0123456789abcdef")).isFalse();
+    }
+
+    /**
      * What issue #15642 must not change: a caller that sent its own stateless credential is relayed with it and with no
      * principal beside it, so the leader checks what the client sent and an API token keeps its scopes (issue #7516).
      */

@@ -202,8 +202,39 @@ class HttpBasicAuthTest {
       assertThat(status("/api/v1/databases", "Bearerx abc")).isEqualTo(401);
     }
 
+    /** The logout handler reads the header by itself: a session sent as {@code bearer AU-...} was answered 204 and kept alive. */
+    @Test
+    void logoutRemovesASessionSentWithALowerCaseScheme() throws Exception {
+      for (final String scheme : new String[] { "bearer", "BEARER", "Bearer" }) {
+        final String token = login();
+        assertThat(status("/api/v1/databases", "Bearer " + token)).as(scheme).isEqualTo(200);
+
+        assertThat(status("POST", "/api/v1/logout", scheme + " " + token)).as(scheme).isEqualTo(204);
+
+        assertThat(getServer(0).getHttpServer().getAuthSessionManager().getSessionByToken(token)).as(scheme).isNull();
+        assertThat(status("/api/v1/databases", "Bearer " + token)).as(scheme).isEqualTo(401);
+      }
+    }
+
+    private String login() throws Exception {
+      final HttpURLConnection login = (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/login")).toURL().openConnection();
+      login.setRequestMethod("POST");
+      login.setRequestProperty("Authorization", "Basic " + credentials());
+      try {
+        assertThat(login.getResponseCode()).isEqualTo(200);
+        return new JSONObject(new String(login.getInputStream().readAllBytes(), StandardCharsets.UTF_8)).getString("token");
+      } finally {
+        login.disconnect();
+      }
+    }
+
     private int status(final String path, final String authorization) throws Exception {
+      return status("GET", path, authorization);
+    }
+
+    private int status(final String method, final String path, final String authorization) throws Exception {
       final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(path)).toURL().openConnection();
+      connection.setRequestMethod(method);
       connection.setRequestProperty("Authorization", authorization);
       try {
         return connection.getResponseCode();
