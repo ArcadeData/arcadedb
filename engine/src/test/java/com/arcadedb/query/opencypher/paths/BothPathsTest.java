@@ -66,8 +66,8 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void aPathOverItsBudgetIsReportedApart() {
-    // A budget spent at once: the first guarded loop to look at the clock stops its path, whichever path that is in this millisecond
-    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) MATCH (c:A) RETURN a, b, c", Map.of(), 0)
+    // A budget of 0 against 20^4 rows each path walks one by one: the path that runs first stops on the deadline long before the end
+    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (a:A), (b:A), (c:A), (d:A) RETURN a, b, c, d", Map.of(), 0)
         .verdict()).isIn(Verdict.OPTIMIZER_TIMEOUT, Verdict.LEGACY_TIMEOUT);
   }
 
