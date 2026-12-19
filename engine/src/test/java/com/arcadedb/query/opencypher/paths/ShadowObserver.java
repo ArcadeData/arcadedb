@@ -96,7 +96,7 @@ public final class ShadowObserver implements CypherPlanningObserver {
     try {
       final Outcome outcome = BothPaths.compare(database, queryText, parameters, BUDGET_MILLIS);
       count(verdicts, outcome.verdict().name());
-      if (outcome.verdict() != Verdict.AGREE && outcome.verdict() != Verdict.COUNT_ONLY)
+      if (outcome.verdict() != Verdict.AGREE && outcome.verdict() != Verdict.COUNT_ONLY && outcome.verdict() != Verdict.BOTH_FAILED)
         findings.computeIfAbsent(outcome.verdict().name(), k -> ConcurrentHashMap.newKeySet())
             .add(oneLine(queryText) + "\t" + oneLine(outcome.detail()));
     } catch (final RuntimeException e) {

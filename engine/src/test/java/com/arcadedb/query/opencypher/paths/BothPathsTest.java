@@ -80,6 +80,12 @@ class BothPathsTest extends TestHelper {
   }
 
   @Test
+  void aQueryBothPathsRefuseAgrees() {
+    final Outcome outcome = BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) WHERE a.id IN 5 RETURN a", Map.of());
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.BOTH_FAILED);
+  }
+
+  @Test
   void catchesADifference() {
     final String query = "MATCH (a:A)-[:R]->(b:B) RETURN a.id AS id";
     final String other = "MATCH (a:A)-[:R]->(b:B) WHERE a.id < 5 RETURN a.id AS id";

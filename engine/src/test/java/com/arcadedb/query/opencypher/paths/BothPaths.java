@@ -62,10 +62,13 @@ public final class BothPaths {
     return COMPARING.get();
   }
 
-  /** Fails unless the two paths return the same rows ({@link Verdict#AGREE}, or {@link Verdict#COUNT_ONLY} under SKIP/LIMIT). */
+  /**
+   * Fails unless the two paths return the same rows ({@link Verdict#AGREE}, or {@link Verdict#COUNT_ONLY} under SKIP/LIMIT), or
+   * refuse the query alike ({@link Verdict#BOTH_FAILED}).
+   */
   public static void assertBothPathsAgree(final Database database, final String query, final Map<String, Object> parameters) {
     final Outcome outcome = compare((DatabaseInternal) database, query, parameters);
-    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.COUNT_ONLY);
+    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.COUNT_ONLY, Verdict.BOTH_FAILED);
   }
 
   public static Outcome compare(final DatabaseInternal database, final String query, final Map<String, Object> parameters) {
@@ -105,7 +108,8 @@ public final class BothPaths {
 
   private static Outcome run(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
       final String query, final CypherExecutionPlanner optimizerPlanner, final long budgetMillis) {
-    final List<Map<String, Object>> optimized;
+    List<Map<String, Object>> optimized = null;
+    RuntimeException optimizerFailure = null;
     try {
       final CypherExecutionPlan plan = optimizerPlanner.createExecutionPlan(database.getConfiguration());
       if (plan.getPhysicalPlan() == null)
@@ -114,18 +118,29 @@ public final class BothPaths {
     } catch (final TimeoutException e) {
       return new Outcome(Verdict.OPTIMIZER_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
-      return new Outcome(Verdict.OPTIMIZER_FAILED, e.toString());
+      optimizerFailure = e;
     }
 
-    final List<Map<String, Object>> legacy;
+    // The legacy path runs even when the optimizer path threw: a refusal (a security check, a type error) must be the same on both
+    List<Map<String, Object>> legacy = null;
+    RuntimeException legacyFailure = null;
     try {
       legacy = rows(new LegacyPlanner(database, statement, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query)
           .createExecutionPlan(database.getConfiguration()), budget(database, budgetMillis));
     } catch (final TimeoutException e) {
       return new Outcome(Verdict.LEGACY_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
-      return new Outcome(Verdict.LEGACY_FAILED, e.toString());
+      legacyFailure = e;
     }
+
+    if (optimizerFailure != null && legacyFailure != null)
+      return optimizerFailure.getClass() == legacyFailure.getClass() ?
+          new Outcome(Verdict.BOTH_FAILED, optimizerFailure.toString()) :
+          new Outcome(Verdict.MISMATCH, "optimizer threw " + optimizerFailure + ", legacy threw " + legacyFailure);
+    if (optimizerFailure != null)
+      return new Outcome(Verdict.OPTIMIZER_FAILED, optimizerFailure + "; legacy answered " + legacy.size() + " rows");
+    if (legacyFailure != null)
+      return new Outcome(Verdict.LEGACY_FAILED, legacyFailure + "; optimizer answered " + optimized.size() + " rows");
 
     return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement));
   }

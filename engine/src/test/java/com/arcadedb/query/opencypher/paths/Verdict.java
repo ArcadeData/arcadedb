@@ -28,9 +28,11 @@ public enum Verdict {
   ORDER_ONLY,
   /** The rows differ. */
   MISMATCH,
-  /** The optimizer path threw. */
+  /** Both paths threw the same kind of exception: they refuse the query alike. */
+  BOTH_FAILED,
+  /** The optimizer path threw, the legacy path answered. */
   OPTIMIZER_FAILED,
-  /** The legacy path threw. */
+  /** The legacy path threw, the optimizer path answered. */
   LEGACY_FAILED,
   /** The optimizer path ran past the budget of the comparison. */
   OPTIMIZER_TIMEOUT,
