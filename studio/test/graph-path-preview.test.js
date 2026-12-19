@@ -621,6 +621,8 @@ test("a lone selected vertex is not left selected while the route is added, so i
   assert.ok(selectedWhenBatchEnded.length > 0);
   assert.equal(selectedWhenBatchEnded[0], 0, "after the add batch nothing is selected: the editor panel is only opened for exactly one");
   assert.equal(selectedWhenBatchEnded[selectedWhenBatchEnded.length - 1], 3, "after the highlight the whole route is");
+});
+
 test("a one-hop route does not open the editor of its lone edge: the edge handler honours the batch guard", () => {
   var openRecordEditor = (rid) => opened.push(rid);
   var cancelRecordEditor = () => {};
