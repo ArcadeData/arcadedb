@@ -13,7 +13,7 @@ function renderGraph() {
   $("#settingGraphSpacingVal").text(globalGraphSettings.graphSpacing);
   $("#settingNodeSize").val(globalGraphSettings.nodeSize || 25);
   $("#settingNodeSizeVal").text(globalGraphSettings.nodeSize || 25);
-  $("#settingDefaultLabel").val(globalGraphSettings.defaultLabel != null ? globalGraphSettings.defaultLabel : "");
+  $("#settingDefaultLabel").val(graphDefaultLabelSetting(globalGraphSettings.defaultLabel));
   let maxLabelVal = globalGraphSettings.maxLabelLength || 45;
   $("#settingMaxLabel").val(maxLabelVal);
   $("#settingMaxLabelVal").text(maxLabelVal == 0 ? "off" : maxLabelVal);
@@ -350,12 +350,47 @@ function createEdge(edge) {
   return { id: edge["r"], label: label, type: type, source: edge["o"], target: edge["i"], properties: edge["p"] };
 }
 
-function resolveLabel(type, properties) {
-  let labelProp = getOrCreateStyleTypeAttrib(type, "labelText");
-  if (labelProp == null) {
-    let defaultLabel = globalGraphSettings.defaultLabel;
-    labelProp = defaultLabel != null ? defaultLabel : "";
+// What a vertex is labelled with when nobody chose: the first of these properties that holds text. "@auto" is that rule,
+// "@none" is no label at all, "@type" the type's name, anything else a property name.
+var GRAPH_LABEL_AUTO = "@auto";
+var GRAPH_LABEL_NONE = "@none";
+var GRAPH_LABEL_AUTO_PROPERTIES = ["name", "title", "label"];
+
+/**
+ * The default label setting as it is stored: a missing value or "" (what every earlier Studio wrote the first time any
+ * graph setting was saved, as it was the only default) means automatic, so existing users get labels too. Choosing "(none)"
+ * is "@none".
+ */
+function graphDefaultLabelSetting(stored) {
+  return stored == null || stored === "" ? GRAPH_LABEL_AUTO : stored;
+}
+
+/**
+ * The label setting in force for a type: its own choice when it has one (a stored "" is an old explicit "(none)"),
+ * else the default. The automatic default labels vertices only: an edge's label stays empty until a type asks for one.
+ */
+function graphLabelSetting(typeSetting, defaultSetting, element) {
+  if (typeSetting != null) return typeSetting === "" ? GRAPH_LABEL_NONE : typeSetting;
+  const fallback = graphDefaultLabelSetting(defaultSetting);
+  return fallback === GRAPH_LABEL_AUTO && element === "e" ? GRAPH_LABEL_NONE : fallback;
+}
+
+/** The property to label an element with, "@type", or "" for no label. */
+function graphLabelProperty(setting, properties) {
+  if (setting === GRAPH_LABEL_NONE) return "";
+  if (setting !== GRAPH_LABEL_AUTO) return setting == null ? "" : setting;
+  for (let i = 0; i < GRAPH_LABEL_AUTO_PROPERTIES.length; i++) {
+    const value = properties != null ? properties[GRAPH_LABEL_AUTO_PROPERTIES[i]] : null;
+    if (typeof value === "string" && value !== "") return GRAPH_LABEL_AUTO_PROPERTIES[i];
   }
+  return "";
+}
+
+function resolveLabel(type, properties) {
+  let labelProp = graphLabelProperty(
+    graphLabelSetting(getOrCreateStyleTypeAttrib(type, "labelText"), globalGraphSettings.defaultLabel, getOrCreateStyleTypeAttrib(type, "element")),
+    properties
+  );
 
   if (labelProp == "@type") return type;
   if (labelProp.length == 0) return "";
@@ -371,11 +406,10 @@ function resolveLabel(type, properties) {
 }
 
 function resolveFullLabel(type, properties) {
-  let labelProp = getOrCreateStyleTypeAttrib(type, "labelText");
-  if (labelProp == null) {
-    let defaultLabel = globalGraphSettings.defaultLabel;
-    labelProp = defaultLabel != null ? defaultLabel : "";
-  }
+  let labelProp = graphLabelProperty(
+    graphLabelSetting(getOrCreateStyleTypeAttrib(type, "labelText"), globalGraphSettings.defaultLabel, getOrCreateStyleTypeAttrib(type, "element")),
+    properties
+  );
 
   if (labelProp == "@type") return type;
   if (labelProp.length == 0) return "";
