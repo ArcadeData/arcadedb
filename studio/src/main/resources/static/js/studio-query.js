@@ -392,8 +392,15 @@ function queryErrorMarkEditor(failure, origin, command) {
   var units = Math.max(1, queryErrorUnits(run.substring(start), failure.length));
   var shift = failure.line === 0 ? origin.ch : 0;
   // Not past what was run on that line: a selection ends before the rest of the editor's line, which is not part of the query
-  var end = Math.min(shift + run.length, editor.getLine(line).length);
+  var text = editor.getLine(line);
+  var end = Math.min(shift + run.length, text.length);
   var from = Math.min(start + shift, Math.max(end - 1, 0));
+  // The clamp to the last character can land on the second half of a supplementary one: the mark takes the whole of it
+  var second = text.charCodeAt(from);
+  if (from > 0 && second >= 0xdc00 && second <= 0xdfff) {
+    from -= 1;
+    units = Math.max(units, 2);
+  }
   var to = Math.min(from + units, end);
   if (to > from) queryErrorMark = editor.markText({ line: line, ch: from }, { line: line, ch: to }, { className: "query-error-mark" });
   // The handle follows the line when text above it is deleted, and the change handler clears it after the edit is applied

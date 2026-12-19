@@ -230,6 +230,18 @@ test("the end of the input of a selection is marked inside the selection, not on
   assert.deepEqual(marksOf(editor), [[{ line: 0, ch: 18 }, { line: 0, ch: 19 }]]);
 });
 
+test("the end of the input after a supplementary character marks the whole character, not its second half", () => {
+  // the SQL line comment runs to the end of the input: "SELECT FROM -- 😀" has 16 code points and the failure is at its end
+  const line = "SELECT FROM -- 😀";
+  const editor = fakeEditor([line]);
+  const { queryErrorMarkEditor } = load({ editor });
+
+  queryErrorMarkEditor({ line: 0, ch: 16, length: 1 }, { line: 0, ch: 0 }, line);
+
+  assert.equal(line.length, 17);
+  assert.deepEqual(marksOf(editor), [[{ line: 0, ch: 15 }, { line: 0, ch: 17 }]]);
+});
+
 test("a second failure with no edit in between replaces the marks of the first one", () => {
   const editor = fakeEditor(["MATCH (e"]);
   const { queryErrorMarkEditor } = load({ editor });

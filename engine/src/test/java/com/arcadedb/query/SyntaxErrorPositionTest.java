@@ -239,6 +239,63 @@ class SyntaxErrorPositionTest {
     assertThat(e.getColumn()).isEqualTo("  SELECT FROM V wher ".length());
   }
 
+  // the failure is AT the semicolon the server added, which is after the last character the caller typed
+  @Test
+  void aFailureAtTheTerminatorTheServerAddedIsAtTheEndOfTheCallersTextWithNoToken() {
+    final CommandParsingException atTerminator = new CommandParsingException("x").setPosition("SLEEP;", 1, 5, 1);
+    atTerminator.rebaseTo("SLEEP");
+    assertThat(atTerminator.getColumn()).isEqualTo(5);
+    assertThat(atTerminator.getLength()).isZero();
+
+    final CommandParsingException before = new CommandParsingException("x").setPosition("SELECT FROM V wher x;", 1, 19, 1);
+    before.rebaseTo("SELECT FROM V wher x");
+    assertThat(before.getLength()).as("a token before the terminator keeps its length").isEqualTo(1);
+
+    final CommandParsingException typed = new CommandParsingException("x").setPosition("SLEEP;", 1, 5, 1);
+    typed.rebaseTo("SLEEP;");
+    assertThat(typed.getLength()).as("a semicolon the caller typed is a token").isEqualTo(1);
+  }
+
+  // The same text as the nested statement at the end of the caller's text is not the statement that failed when it is in a
+  // comment or in a string: the position would mark a comment
+  @Test
+  void aTailInsideACommentOrAStringIsNotTheStatementThatFailed() {
+    final String nested = "MATCH (n RETURN n";
+    final String call = "CALL apoc.cypher.run('" + nested + "', {}) YIELD value RETURN value";
+
+    for (final String typed : new String[] { call + "\n// " + nested, call + " /* " + nested, call + " RETURN '" + nested,
+        "RETURN 1 -- " + nested }) {
+      final CommandParsingException e = new CommandParsingException("x").setPosition(nested, 1, 9, 6);
+      e.rebaseTo(typed);
+      assertThat(e.hasPosition()).as(typed).isFalse();
+    }
+
+    // the same through the engine
+    final String typed = call + "\n// " + nested;
+    final Throwable thrown = catchThrowable(() -> {
+      try (final ResultSet rs = database.query("opencypher", typed)) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    });
+    final CommandParsingException e = CauseChain.find(thrown, CommandParsingException.class);
+    assertThat(e).isNotNull();
+    e.rebaseTo(typed);
+    assertThat(e.hasPosition()).isFalse();
+  }
+
+  @Test
+  void aCommentWithAnApostropheInFrontOfTheStatementDoesNotHideIt() {
+    final String typed = "// don't look\n  /* nor 'this */ EXPLAIN MATCH (n RETURN n";
+    final CommandParsingException e = new CommandParsingException("x").setPosition("MATCH (n RETURN n", 1, 9, 6);
+
+    e.rebaseTo(typed);
+
+    assertThat(e.hasPosition()).isTrue();
+    assertThat(e.getLine()).isEqualTo(2);
+    assertThat(e.getColumn()).isEqualTo("  /* nor 'this */ EXPLAIN MATCH (n ".length());
+  }
+
   @Test
   void aSyntaxErrorOfAnestedStatementIsNotAPlaceInTheOuterOne() {
     // the failure is in the string the procedure runs, not in the caller's text: no mark in the caller's text can be right

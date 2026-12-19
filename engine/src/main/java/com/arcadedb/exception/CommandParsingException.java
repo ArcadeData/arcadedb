@@ -112,12 +112,13 @@ public class CommandParsingException extends ArcadeDBException {
    * position that refers to the text of the caller is one whose parsed text is the TAIL of {@code text}: the line and
    * the column are then moved by what was in front of it. Anything else (a statement a procedure runs from a string, a
    * fragment parsed on its own, no text to compare with) is a place in some other text, and marking it in {@code text}
-   * would point at the wrong token, so the position is dropped and the failure is reported without one. The comparison is of
-   * text, not of which parse failed: a nested statement that is also the tail of the caller's text (inside a trailing comment)
-   * is taken for the failure of that text, and the mark then lands on that comment, never on text the caller did not send.
+   * would point at the wrong token, so the position is dropped and the failure is reported without one. The same text can
+   * also be the tail of the caller's text without being what failed (a nested statement repeated in a trailing comment, or in
+   * a string), so a tail that starts inside a comment or a string literal is no statement and the position is dropped too.
    * <p>
    * The parsed text may also carry what the server adds to a script, a closing semicolon the caller did not type: it is
-   * matched without it, and the positions before it do not move.
+   * matched without it, the positions before it do not move, and a failure AT that semicolon is at the end of the caller's
+   * text, with no token of its own.
    * <p>
    * Idempotent: once rebased, the exception refers to {@code text} and rebasing onto it again changes nothing.
    *
@@ -143,10 +144,14 @@ public class CommandParsingException extends ArcadeDBException {
         --end;
       offset = tailOffset(text, end);
     }
-    if (offset < 0) {
+    if (offset < 0 || startsInsideCommentOrString(text, offset)) {
       clearPosition();
       return;
     }
+
+    // the semicolon was added: a token that starts on it is not in the text of the caller
+    if (!text.startsWith(parsedText, offset) && isAtLastCharacter())
+      length = 0;
 
     // what is in front of the parsed text: the lines it adds, and on the first line the code points before the text
     int addedLines = 0;
@@ -179,6 +184,53 @@ public class CommandParsingException extends ArcadeDBException {
         return offset;
     }
     return -1;
+  }
+
+  /**
+   * Whether {@code offset} is inside a line or block comment, or a string literal, of {@code text}: what starts there is no
+   * statement, whatever it says. What the engines strip in front of a statement holds comments and keywords only, so the
+   * statement the caller typed is never in one. One pass over what precedes the offset, which is empty for most failures.
+   */
+  private static boolean startsInsideCommentOrString(final String text, final int offset) {
+    char quote = 0;
+    for (int i = 0; i < offset; i++) {
+      final char c = text.charAt(i);
+      final char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+      if (quote != 0) {
+        if (c == '\\')
+          ++i;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '\'' || c == '"' || c == '`')
+        quote = c;
+      else if (c == '/' && next == '/' || c == '-' && next == '-') {
+        int end = i;
+        while (end < text.length() && text.charAt(end) != '\n' && text.charAt(end) != '\r')
+          ++end;
+        if (end >= offset)
+          return true;
+        i = end;
+      } else if (c == '/' && next == '*') {
+        final int end = text.indexOf("*/", i + 2);
+        if (end < 0 || end + 1 >= offset)
+          return true;
+        i = end + 1;
+      }
+    }
+    return quote != 0;
+  }
+
+  /** Whether the failure starts on the last character of the parsed text, in the line and the code points of the parser. */
+  private boolean isAtLastCharacter() {
+    final int last = parsedText.length() - 1;
+    int lastLine = 1;
+    int lineStart = 0;
+    for (int i = 0; i < last; i++)
+      if (parsedText.charAt(i) == '\n') {
+        ++lastLine;
+        lineStart = i + 1;
+      }
+    return line == lastLine && column == parsedText.codePointCount(lineStart, last);
   }
 
   private void clearPosition() {
