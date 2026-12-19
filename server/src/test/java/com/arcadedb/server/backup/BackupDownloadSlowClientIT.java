@@ -24,6 +24,7 @@ import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -48,6 +49,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
+@Tag("slow")
 class BackupDownloadSlowClientIT extends BaseGraphServerTest {
   private static final String BACKUP_ROOT       = "./target/backups-slowclient15629";
   private static final int    SOCKET_TIMEOUT_MS = 1_000;

@@ -32,6 +32,7 @@ import io.undertow.util.HeaderValues;
 import io.undertow.util.Headers;
 import io.undertow.util.Methods;
 import io.undertow.util.StatusCodes;
+import org.xnio.IoUtils;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -40,10 +41,14 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Objects;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 
@@ -64,6 +69,7 @@ import java.util.logging.Level;
 public class BackupArchiveHandler extends AbstractServerHttpHandler {
   private static final String PATH_PREFIX   = "/server/backups/";
   private static final int    BUFFER_SIZE   = 64 * 1024;
+  private static final int    MAX_OPENINGS  = 3;
   private static final String RANGE_UNIT    = "bytes=";
   /** The answer of {@link #parseRange} to a valid range that selects no byte of the archive. */
   private static final long[] UNSATISFIABLE = new long[0];
@@ -105,15 +111,25 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
       return notFound();
     }
 
-    return Methods.DELETE.equals(exchange.getRequestMethod()) ?
-        delete(exchange, user, databaseName, archiveName) :
-        download(exchange, user, databaseName, archiveName);
+    final boolean delete = Methods.DELETE.equals(exchange.getRequestMethod());
+    try {
+      return delete ? delete(exchange, user, databaseName, archiveName) : download(exchange, user, databaseName, archiveName);
+    } catch (final IOException | CommandExecutionException e) {
+      // Answered here because the message of a file system error is the path of the file
+      LogManager.instance().log(this, Level.SEVERE, "Cannot %s backup archive '%s' of database '%s'", e, delete ? "delete" : "read",
+          printable(archiveName), printable(databaseName));
+      return new ExecutionResponse(StatusCodes.INTERNAL_SERVER_ERROR,
+          error2json(delete ? "Cannot delete the backup archive" : "Cannot read the backup archive",
+              "The log of the server has the cause", null, null, null));
+    }
   }
 
   private ExecutionResponse delete(final HttpServerExchange exchange, final ServerSecurityUser user, final String databaseName,
       final String archiveName) {
     final JSONObject result;
     try {
+      if (Files.isSymbolicLink(controlPlane.resolveBackupFile(databaseName, archiveName)))
+        return notFound();
       result = controlPlane.deleteBackup(databaseName, archiveName);
     } catch (final BackupRefusedException | InvalidPathException e) {
       return notFound();
@@ -131,19 +147,18 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
 
   private ExecutionResponse download(final HttpServerExchange exchange, final ServerSecurityUser user, final String databaseName,
       final String archiveName) throws IOException {
-    final Path archive;
-    final SeekableByteChannel channel;
+    final OpenArchive archive;
     try {
-      archive = controlPlane.resolveBackupFile(databaseName, archiveName);
-      channel = open(archive);
+      archive = open(controlPlane.resolveBackupFile(databaseName, archiveName));
     } catch (final BackupRefusedException | InvalidPathException | NoSuchFileException e) {
       return notFound();
     }
+    if (archive == null)
+      return notFound();
 
-    try (channel) {
+    try (final SeekableByteChannel channel = archive.channel) {
       final long size = channel.size();
-      final String digest = ServerControlPlane.readBackupDigest(archive);
-      final String etag = digest != null ? "\"" + digest + "\"" : null;
+      final String etag = archive.digest != null ? "\"" + archive.digest + "\"" : null;
 
       final boolean head = Methods.HEAD.equals(exchange.getRequestMethod());
       final long[] range = head ? null : requestedRange(exchange, size, etag);
@@ -173,8 +188,57 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
     return null;
   }
 
-  private static SeekableByteChannel open(final Path archive) throws IOException {
-    final SeekableByteChannel channel = FileChannel.open(archive, StandardOpenOption.READ);
+  /** An open archive and its digest, null when there is none that is known to be of these bytes. */
+  private record OpenArchive(SeekableByteChannel channel, String digest) {
+  }
+
+  /**
+   * Opens the archive and reads its digest, which is in another file: a backup with {@code -o} may replace both in between. Such a backup
+   * removes the old digest, then replaces the archive, then writes the new digest, so a digest that was read while the archive at the
+   * path stayed the one that was opened is its own. Otherwise the archive is opened again, and after {@link #MAX_OPENINGS} times it is
+   * served without a digest.
+   *
+   * @return null when there is no regular file at the path: an archive is never read through a symbolic link
+   */
+  private static OpenArchive open(final Path archive) throws IOException {
+    for (int opening = 1; ; opening++) {
+      final BasicFileAttributes before = attributesOf(archive);
+      if (!before.isRegularFile())
+        return null;
+
+      final SeekableByteChannel channel = openChannel(archive);
+      try {
+        final String digest = ServerControlPlane.readBackupDigest(archive);
+        if (digest == null || isSameFile(before, archive))
+          return new OpenArchive(channel, digest);
+        if (opening == MAX_OPENINGS)
+          return new OpenArchive(channel, null);
+      } catch (final IOException | RuntimeException e) {
+        IoUtils.safeClose(channel);
+        throw e;
+      }
+      channel.close();
+    }
+  }
+
+  private static BasicFileAttributes attributesOf(final Path archive) throws IOException {
+    return Files.readAttributes(archive, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+  }
+
+  /** Whether the file at the path is still the one {@code before} describes. The file key is null where the file system has none. */
+  private static boolean isSameFile(final BasicFileAttributes before, final Path archive) throws IOException {
+    final BasicFileAttributes now;
+    try {
+      now = attributesOf(archive);
+    } catch (final NoSuchFileException e) {
+      return false;
+    }
+    return Objects.equals(before.fileKey(), now.fileKey()) && before.size() == now.size()
+        && before.lastModifiedTime().equals(now.lastModifiedTime());
+  }
+
+  private static SeekableByteChannel openChannel(final Path archive) throws IOException {
+    final SeekableByteChannel channel = FileChannel.open(archive, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
     final UnaryOperator<SeekableByteChannel> wrapper = channelWrapperForTesting;
     return wrapper != null ? wrapper.apply(channel) : channel;
   }
@@ -302,18 +366,17 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
     return header + "; filename*=UTF-8''" + encoded;
   }
 
-  /** The text without what can end a log line or drive a terminal. */
+  /** The text as it can stand between single quotes in a log line: without what ends the line or drives a terminal, and quotes escaped. */
   private static String printable(final String text) {
-    StringBuilder result = null;
+    final StringBuilder result = new StringBuilder(text.length() + 8);
     for (int i = 0; i < text.length(); i++) {
       final char c = text.charAt(i);
-      if (Character.isISOControl(c) || c == 0x2028 || c == 0x2029) {
-        if (result == null)
-          result = new StringBuilder(text);
-        result.setCharAt(i, '?');
-      }
+      if (c == '\'' || c == '\\')
+        result.append('\\').append(c);
+      else
+        result.append(Character.isISOControl(c) || c == 0x2028 || c == 0x2029 ? '?' : c);
     }
-    return result != null ? result.toString() : text;
+    return result.toString();
   }
 
   /** The same answer for a name that is refused and for an archive that is not there, with nothing of this node's file system in it. */

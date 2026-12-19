@@ -36,8 +36,15 @@ public final class BackupArchiveReadProbe implements AutoCloseable {
 
   /** @param beforeFirstRead runs once per download, after the length of the archive was taken and before any byte of it is read */
   public BackupArchiveReadProbe(final Runnable beforeFirstRead) {
+    this(beforeFirstRead, () -> {
+    });
+  }
+
+  /** @param afterOpen runs each time an archive was opened, before its digest is read */
+  public BackupArchiveReadProbe(final Runnable beforeFirstRead, final Runnable afterOpen) {
     BackupArchiveHandler.channelWrapperForTesting = channel -> {
       opened.incrementAndGet();
+      afterOpen.run();
       final AtomicBoolean started = new AtomicBoolean();
       return new SeekableByteChannel() {
         @Override

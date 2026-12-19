@@ -32,10 +32,13 @@ import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.utility.FileUtils;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -52,7 +55,9 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Base64;
@@ -61,10 +66,12 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Issue #15629: {@code GET} and {@code DELETE /api/v1/server/backups/{database}/{archive}} download and remove an archive of the node
@@ -345,6 +352,7 @@ class BackupDownloadIT extends BaseGraphServerTest {
   }
 
   @Test
+  @Tag("slow")
   void aLargeArchiveIsStreamed() throws Exception {
     placeSparseArchive("large.zip", LARGE);
 
@@ -397,6 +405,7 @@ class BackupDownloadIT extends BaseGraphServerTest {
   }
 
   @Test
+  @Tag("slow")
   @Timeout(180)
   void aClientThatStopsReadingReleasesTheWorker() throws Exception {
     placeSparseArchive("unread.zip", LARGE);
@@ -422,6 +431,168 @@ class BackupDownloadIT extends BaseGraphServerTest {
     } finally {
       LogManager.instance().setLogger(logger);
       config.setValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT, previous);
+    }
+  }
+
+  /**
+   * The same on HTTP/2, where the writer waits for the client to grant more window. The smaller size is just above the 16 MB the JDK
+   * client grants a stream, so what cannot be sent is the last piece, which is flushed when the response is closed.
+   */
+  @ParameterizedTest
+  @CsvSource({ "false,268435456", "true,268435456", "false,16785408", "true,16785408" })
+  @Tag("slow")
+  @Timeout(180)
+  void anHttp2ClientThatStopsReadingReleasesTheWorker(final boolean secondStream, final long size) throws Exception {
+    placeSparseArchive("unread2.zip", size);
+    placeArchive(getDatabaseName(), "small.zip", randomBytes(10));
+    final ContextConfiguration config = getServer(0).getConfiguration();
+    final Object previous = config.getValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT);
+    config.setValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT, 500);
+    final List<String> log = new CopyOnWriteArrayList<>();
+    final Logger logger = captureLog(log);
+    final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
+    try {
+      if (secondStream)
+        assertThat(client.send(request(getDatabaseName(), "small.zip").build(), HttpResponse.BodyHandlers.ofByteArray()).statusCode())
+            .isEqualTo(200);
+      try (final BackupArchiveReadProbe probe = new BackupArchiveReadProbe(() -> {
+      })) {
+        final HttpResponse<InputStream> response = client.send(request(getDatabaseName(), "unread2.zip").build(),
+            HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(response.version()).isEqualTo(HttpClient.Version.HTTP_2);
+        awaitClosed(probe);
+        Awaitility.await().atMost(60, TimeUnit.SECONDS).untilAsserted(
+            () -> assertThat(linesWith(log, "unread2.zip", "download")).singleElement().asString().contains("not completed"));
+        try (final InputStream in = response.body()) {
+          assertThatThrownBy(() -> drain(in)).isInstanceOf(IOException.class);
+        }
+      }
+    } finally {
+      client.shutdownNow();
+      LogManager.instance().setLogger(logger);
+      config.setValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT, previous);
+    }
+    assertThat(get(getDatabaseName(), "small.zip").statusCode()).isEqualTo(200);
+  }
+
+  /** The archive is replaced between its opening and the reading of its digest: the bytes and the ETag are of the same archive. */
+  @Test
+  void anArchiveReplacedWhileItIsOpenedIsServedWithItsOwnETag() throws Exception {
+    final Path archive = placeArchive(getDatabaseName(), "swapped.zip", "OLD".getBytes(StandardCharsets.US_ASCII));
+    Files.writeString(digestOf(archive), "a".repeat(64));
+
+    final AtomicBoolean replaced = new AtomicBoolean();
+    try (final BackupArchiveReadProbe probe = new BackupArchiveReadProbe(() -> {
+    }, () -> {
+      if (replaced.compareAndSet(false, true))
+        replace(archive, "NEW", "b".repeat(64));
+    })) {
+      final HttpResponse<byte[]> response = get(getDatabaseName(), "swapped.zip");
+      assertThat(response.statusCode()).isEqualTo(200);
+      assertThat(new String(response.body(), StandardCharsets.US_ASCII)).isEqualTo("NEW");
+      assertThat(header(response, "ETag")).isEqualTo("\"" + "b".repeat(64) + "\"");
+      awaitClosed(probe);
+    }
+  }
+
+  /** It never stops being replaced: served without an ETag, so no range of another archive is joined to it. */
+  @Test
+  void anArchiveThatKeepsBeingReplacedHasNoETag() throws Exception {
+    final Path archive = placeArchive(getDatabaseName(), "swapped.zip", "OLD".getBytes(StandardCharsets.US_ASCII));
+    Files.writeString(digestOf(archive), "a".repeat(64));
+
+    try (final BackupArchiveReadProbe probe = new BackupArchiveReadProbe(() -> {
+    }, () -> replace(archive, "NEW", "b".repeat(64)))) {
+      final HttpResponse<byte[]> response = send(request(getDatabaseName(), "swapped.zip").header("Range", "bytes=1-")
+          .header("If-Range", "\"" + "b".repeat(64) + "\""));
+      assertThat(response.statusCode()).isEqualTo(200);
+      assertThat(response.headers().firstValue("ETag")).isEmpty();
+      assertThat(response.body()).hasSize(3);
+      assertThat(probe.opened.get()).isBetween(2, 10);
+      awaitClosed(probe);
+    }
+  }
+
+  @Test
+  void anUnreadableArchiveIs500WithoutItsPath() throws Exception {
+    final Path archive = placeArchive(getDatabaseName(), "denied.zip", randomBytes(10));
+    assumeThat(Files.getFileStore(archive).supportsFileAttributeView("posix")).isTrue();
+    Files.setPosixFilePermissions(archive, PosixFilePermissions.fromString("---------"));
+    assumeThat(Files.isReadable(archive)).as("permissions are enforced").isFalse();
+
+    assertFailsWithoutAPath(get(getDatabaseName(), "denied.zip"));
+  }
+
+  @Test
+  void anArchiveThatCannotBeDeletedIs500WithoutItsPath() throws Exception {
+    final Path archive = placeArchive(getDatabaseName(), "kept.zip", randomBytes(10));
+    assumeThat(Files.getFileStore(archive).supportsFileAttributeView("posix")).isTrue();
+    Files.setPosixFilePermissions(archive.getParent(), PosixFilePermissions.fromString("r-xr-xr-x"));
+    try {
+      assumeThat(Files.isWritable(archive.getParent())).as("permissions are enforced").isFalse();
+      assertFailsWithoutAPath(delete(getDatabaseName(), "kept.zip"));
+      assertThat(archive).exists();
+    } finally {
+      Files.setPosixFilePermissions(archive.getParent(), PosixFilePermissions.fromString("rwxr-xr-x"));
+    }
+  }
+
+  private static void assertFailsWithoutAPath(final HttpResponse<byte[]> response) {
+    final String body = new String(response.body(), StandardCharsets.UTF_8);
+    assertThat(response.statusCode()).as(body).isEqualTo(500);
+    assertThat(body).contains("error").doesNotContain("backups-download15629").doesNotContain(new File("").getAbsolutePath());
+  }
+
+  @Test
+  void anArchiveThatIsASymbolicLinkIs404() throws Exception {
+    final Path outside = Files.writeString(Files.createDirectories(directoryOf("elsewhere15629")).resolve("outside.zip"), "outside");
+    final Path link = Files.createSymbolicLink(Files.createDirectories(directoryOf(getDatabaseName())).resolve("link.zip"), outside);
+
+    assertThat(get(getDatabaseName(), "link.zip").statusCode()).isEqualTo(404);
+    assertThat(delete(getDatabaseName(), "link.zip").statusCode()).isEqualTo(404);
+    assertThat(Files.isSymbolicLink(link)).isTrue();
+    assertThat(outside).hasContent("outside");
+  }
+
+  /** The directory of the archives may be a link, or be reached through one: only the archive itself may not. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aBackupDirectoryBehindASymbolicLinkIsServed(final boolean parentIsTheLink) throws Exception {
+    final Path root = new ServerControlPlane(getServer(0)).resolveBackupDirectory();
+    final Path real = Files.createDirectories(root.resolve("real15629").resolve(getDatabaseName()));
+    final byte[] content = randomBytes(100);
+    Files.write(real.resolve("linked.zip"), content);
+
+    final ContextConfiguration config = getServer(0).getConfiguration();
+    final Path link = parentIsTheLink ? Files.createSymbolicLink(root.resolve("link15629"), real.getParent()) :
+        Files.createSymbolicLink(root.resolve(getDatabaseName()), real);
+    try {
+      if (parentIsTheLink)
+        config.setValue(GlobalConfiguration.SERVER_BACKUP_DIRECTORY, BACKUP_ROOT + "/link15629");
+      assertThat(get(getDatabaseName(), "linked.zip").body()).isEqualTo(content);
+      assertThat(delete(getDatabaseName(), "linked.zip").statusCode()).isEqualTo(200);
+      assertThat(real.resolve("linked.zip")).doesNotExist();
+    } finally {
+      config.setValue(GlobalConfiguration.SERVER_BACKUP_DIRECTORY, BACKUP_ROOT);
+      Files.delete(link);
+    }
+  }
+
+  /** A quote in a name is escaped, so the name cannot end its field and start another one. */
+  @Test
+  void aQuoteInANameCannotForgeAFieldOfTheLog() throws Exception {
+    final String name = "a', remote address 'forged.zip";
+    placeArchive(getDatabaseName(), name, randomBytes(10));
+    final List<String> log = new CopyOnWriteArrayList<>();
+    final Logger logger = captureLog(log);
+    try {
+      assertThat(get(getDatabaseName(), name).statusCode()).isEqualTo(200);
+      Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> !linesWith(log, "forged.zip").isEmpty());
+      assertThat(delete(getDatabaseName(), name).statusCode()).isEqualTo(200);
+      assertThat(linesWith(log, "forged.zip")).hasSize(2)
+          .allSatisfy(line -> assertThat(line).contains("archive 'a\\', remote address \\'forged.zip', remote address "));
+    } finally {
+      LogManager.instance().setLogger(logger);
     }
   }
 
@@ -520,6 +691,18 @@ class BackupDownloadIT extends BaseGraphServerTest {
   private static void truncate(final Path archive, final long size) {
     try (final FileChannel channel = FileChannel.open(archive, StandardOpenOption.WRITE)) {
       channel.truncate(size);
+    } catch (final IOException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  /** Replaces the archive in the order a backup with {@code -o} does: the old digest goes first, the new one comes last. */
+  private static void replace(final Path archive, final String content, final String digest) {
+    try {
+      Files.deleteIfExists(digestOf(archive));
+      final Path partial = Files.writeString(archive.resolveSibling("swapped.partial"), content);
+      Files.move(partial, archive, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      Files.writeString(digestOf(archive), digest);
     } catch (final IOException e) {
       throw new AssertionError(e);
     }
