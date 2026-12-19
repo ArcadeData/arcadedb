@@ -616,17 +616,17 @@ final class VectorRebuildPolicy {
    * ingestion quadratic. Scaling the threshold with the current graph size amortizes rebuilds geometrically
    * (a constant number of full rebuilds per doubling), while pending vectors stay exactly searchable through the
    * delta buffer in the meantime. The result is capped so the delta buffer's RAM stays bounded.
+   * <p>
+   * The graph size is asked through {@link #inactivityRebuildScopeSize()}, not off the resident graph alone: a large graph that
+   * is persisted but not loaded yet costs as much to rebuild as a resident one, and reading it as "no graph" gated it with the
+   * absolute threshold, so a few inserts after a restart rebuilt the whole index (issue #15649). A first build has size 0 there
+   * and keeps the absolute threshold.
    *
    * @return Number of pending mutations that trigger a graph rebuild
    */
   int getEffectiveMutationsBeforeRebuild() {
-    final ImmutableGraphIndex graph = index.getGraphIndex();
-    final int absolute = getMutationsBeforeRebuild();
-    if (graph == null)
-      return absolute;
-
     final ContextConfiguration configuration = index.getDatabase().getConfiguration();
-    return computeRebuildThreshold(absolute, graph.size(),
+    return computeRebuildThreshold(getMutationsBeforeRebuild(), inactivityRebuildScopeSize(),
         configuration.getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO),
         configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_MAX_PENDING_MUTATIONS));
   }
@@ -967,7 +967,8 @@ final class VectorRebuildPolicy {
   /**
    * How many vectors a rebuild triggered by the inactivity timer would actually have to cover - which is the
    * question both {@link #inactivityRebuildIsWorthIt()} and the timer task's sync/async arm choice are really
-   * asking when they compare against {@link LSMVectorIndex#ASYNC_REBUILD_MIN_GRAPH_SIZE}.
+   * asking when they compare against {@link LSMVectorIndex#ASYNC_REBUILD_MIN_GRAPH_SIZE}. It is also the size
+   * {@link #getEffectiveMutationsBeforeRebuild()} scales the mutation threshold with (issue #15649).
    * <p>
    * They used to ask it of {@link LSMVectorIndex#graphIndex} alone, and {@code graphIndex == null} counted as "small". Null
    * carries three meanings, though, and only two of them are small (issue #6798):
