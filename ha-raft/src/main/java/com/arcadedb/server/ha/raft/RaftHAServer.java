@@ -3847,13 +3847,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   /**
    * The per-call retry policy of the shared {@link #raftClient}, the one every group-committed entry goes through:
-   * {@code RetryLimited(60, 1s)}, a data write waiting out an election, wrapped so the committer learns which entries an
+   * up to 60 attempts, a data write waiting out an election, wrapped so the committer learns which entries an
    * earlier attempt of may have reached a log. The refusal of a leader stepping down for a leadership transfer is a
    * definite outcome only for an entry with no such attempt (issue #11951, see {@code RaftGroupCommitter.refusedBeforeAppend}).
    * Stateless, so one instance serves every client this node builds.
+   * <p>
+   * The sleep starts at 50 ms and doubles up to 1 s (issue #15733). A write that meets a leadership hand-off fails two or
+   * three attempts in a row while the new leader is already there (its {@code LeaderNotReadyException}, the stream that
+   * failure closed, then the peer that is gone), and a fixed second after each refused writes for 3 s around a hand-off
+   * that took milliseconds. The 60 attempts are unchanged and their sleeps add up to about 55 s.
    */
   static final RetryPolicy DATA_CLIENT_RETRY_POLICY = RaftGroupCommitter.recordingResends(
-      RetryPolicies.retryUpToMaximumCountWithFixedSleep(60, TimeDuration.valueOf(1, TimeUnit.SECONDS)));
+      new BackoffRetryPolicy(60, 50L, 1_000L));
 
   /**
    * The per-call retry policy of the membership-change client (issues #7539, #7561).
@@ -3861,7 +3866,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * Short on purpose, and short is safe here because it does not bound the operation - {@code RaftClusterManager}
    * has its own deadline and its own backoff around it. What it bounds is how many times ONE
    * {@code admin().setConfiguration()} call re-issues before control comes back, and therefore how often the
-   * operator's budget is looked at. The shared {@link #raftClient} carries {@code RetryLimited(60, 1s)}, which
+   * operator's budget is looked at. The shared {@link #raftClient} carries {@link #DATA_CLIENT_RETRY_POLICY}, which
    * is right for a data write waiting out an election and wrong for an admin call whose caller is an HTTP
    * worker thread: it made the 90 s budget observable once a minute, so a change that could not commit cost
    * about 150 s.
