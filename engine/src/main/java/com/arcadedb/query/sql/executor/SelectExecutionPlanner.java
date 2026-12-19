@@ -2248,12 +2248,17 @@ public class SelectExecutionPlanner {
       final AndBlock ridRangeConditions = extractRidRanges(info.flattenedWhereClause, context);
       if (ridRangeConditions != null && !ridRangeConditions.isEmpty()) {
         info.ridRangeConditions = ridRangeConditions;
+        final int bucketsBeforeRange = filterBuckets.size();
         if (filterBuckets instanceof BucketIdSet byId)
           // by id, as the set holds them (issue #12758)
           filterBuckets = byId.filter(bucketId -> bucketMatchesRidRange(bucketId, ridRangeConditions, context));
         else
           filterBuckets = filterBuckets.stream()
               .filter(x -> clusterMatchesRidRange(x, ridRangeConditions, context.getDatabase(), context)).collect(Collectors.toSet());
+        // Buckets dropped by the value a parameter has in this execution: kept for the next one, the plan would miss the
+        // buckets its own bound names. A plan that dropped none reads every bucket, so it stays good for any value
+        if (filterBuckets.size() < bucketsBeforeRange && !isRidRangeFixed(ridRangeConditions))
+          planDependsOnInputParameters = true;
       }
       handleTypeAsTarget(info.fetchExecutionPlan, filterBuckets, info, context);
     } else if (target.getBucket() != null) {
@@ -2382,6 +2387,14 @@ public class SelectExecutionPlanner {
       }
     }
     return result;
+  }
+
+  /** Whether every bound is written in the statement, so that it has the same value in all its executions. */
+  private static boolean isRidRangeFixed(final AndBlock ridRangeConditions) {
+    for (final BooleanExpression condition : ridRangeConditions.getSubBlocks())
+      if (!((BinaryCondition) condition).getRight().isLiteral())
+        return false;
+    return true;
   }
 
   private boolean isRidRange(final BooleanExpression booleanExpression, final CommandContext context) {
@@ -8648,6 +8661,10 @@ public class SelectExecutionPlanner {
     if (orderByRidAsc != null)
       info.orderApplied = true;
 
+    // The WHERE stays as the filter after the fetch: its @rid bounds only tell the fetch which pages to skip (issue #14290)
+    final List<BooleanExpression> ridBounds = info.flattenedWhereClause != null && info.flattenedWhereClause.size() == 1 ?
+        RidPageRange.boundsOf(info.flattenedWhereClause.getFirst()) : null;
+
     if (buckets.size() == 1) {
       final Bucket parserBucket = buckets.getFirst();
 
@@ -8669,6 +8686,7 @@ public class SelectExecutionPlanner {
         step.setOrder(FetchFromClusterExecutionStep.ORDER_ASC);
       else if (Boolean.FALSE.equals(orderByRidAsc))
         step.setOrder(FetchFromClusterExecutionStep.ORDER_DESC);
+      step.setRidBounds(ridBounds);
       plan.chain(step);
     } else {
       final int[] bucketIds = new int[buckets.size()];
@@ -8691,6 +8709,7 @@ public class SelectExecutionPlanner {
         bucketIds[i] = bucketId;
       }
       final FetchFromClustersExecutionStep step = new FetchFromClustersExecutionStep(bucketIds, context, orderByRidAsc);
+      step.setRidBounds(ridBounds);
       plan.chain(step);
     }
   }
