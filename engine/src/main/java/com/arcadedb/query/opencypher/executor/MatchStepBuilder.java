@@ -648,7 +648,7 @@ final class MatchStepBuilder {
                   matchVariables.add(hidden);
             nextStep = new QuantifiedPathStep(effectiveSourceVar, effectiveTargetVar, pathVariable,
                 quantified, effectiveTargetNode, uniquenessScope,
-                clauseRelVariables, anonymousRelationships, context);
+                clauseRelVariables, anonymousRelationships, pathPattern.getEffectivePathMode(), context);
           } else if (relPattern.isVariableLength()) {
             // DFS, not BFS: DFS's active stack is bounded by maxHops regardless of branching
             // factor, while BFS's frontier queue must hold an entire level's children before it

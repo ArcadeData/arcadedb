@@ -1983,7 +1983,7 @@ final class CypherStepBuilder {
                         matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
                       quantified, targetNode, uniquenessScope, clauseRelVariables,
-                      anonymousRelationships, context);
+                      anonymousRelationships, pathPattern.getEffectivePathMode(), context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.

@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for https://github.com/ArcadeData/arcadedb/issues/14826: path mode {@code ACYCLIC} holds on the whole path, not
@@ -162,6 +163,98 @@ class Issue14826AcyclicWholePathTest extends TestHelper {
         MATCH (a:N {id:0})
         CALL (a) { MATCH ACYCLIC (a)-[:A]->(c)-[:A]->(b) RETURN b }
         RETURN count(*) AS n""")).isEqualTo(1L);
+  }
+
+  // Grouped and optional counts have shortcuts that count the edges of a vertex and never assemble a path
+
+  @Test
+  void groupedCountOverASelfLoop() {
+    try (final ResultSet rs = database.query("opencypher", "MATCH ACYCLIC (a:N)-[:L]->(b) RETURN a.id AS id, count(b) AS n")) {
+      assertThat(rs.hasNext()).isFalse();
+    }
+    try (final ResultSet rs = database.query("opencypher", "MATCH p = ACYCLIC (a:N)-[:L]->(b) RETURN a.id AS id, count(*) AS n")) {
+      assertThat(rs.hasNext()).isFalse();
+    }
+    assertThat(longOf("MATCH (a:N)-[:L]->(b) RETURN a.id AS id, count(b) AS n")).isEqualTo(1L);
+  }
+
+  @Test
+  void optionalMatchCountOverASelfLoop() {
+    assertThat(longOf("""
+        MATCH (a:N {id:3}) OPTIONAL MATCH ACYCLIC (a)-[:L]->(b)
+        WITH a, count(b) AS n RETURN n""")).isEqualTo(0L);
+    assertThat(longOf("""
+        MATCH (a:N {id:3}) OPTIONAL MATCH (a)-[:L]->(b)
+        WITH a, count(b) AS n RETURN n""")).isEqualTo(1L);
+  }
+
+  @Test
+  void chainedOptionalMatchCountOverASelfLoop() {
+    assertThat(longOf("""
+        MATCH (a:N {id:3}) OPTIONAL MATCH (a)-[:L]->(b) OPTIONAL MATCH (c)-[:L]->(b)
+        WITH a, count(c) AS n RETURN n""")).isEqualTo(1L);
+    assertThat(longOf("""
+        MATCH (a:N {id:3}) OPTIONAL MATCH ACYCLIC (a)-[:L]->(b) OPTIONAL MATCH (c:Missing)-[:L]->(b)
+        WITH a, count(c) AS n RETURN n""")).isEqualTo(0L);
+    assertThat(longOf("""
+        MATCH (a:N {id:3}) OPTIONAL MATCH (a)-[:L]->(b) OPTIONAL MATCH ACYCLIC (c)-[:L]->(b)
+        WITH a, count(c) AS n RETURN n""")).isEqualTo(0L);
+  }
+
+  @Test
+  void partitionedTriangleCount() {
+    database.transaction(() -> database.command("opencypher", """
+        CREATE (co:Country), (ci:City)-[:PART_OF]->(co),
+               (x:Person)-[:LIVES_IN]->(ci), (y:Person)-[:LIVES_IN]->(ci), (z:Person)-[:LIVES_IN]->(ci),
+               (x)-[:KNOWS]->(y), (y)-[:KNOWS]->(z), (z)-[:KNOWS]->(x)"""));
+    final String query = """
+        MATCH (co:Country)
+        MATCH %s(p1:Person)-[:LIVES_IN]->(:City)-[:PART_OF]->(co)
+        MATCH (p2:Person)-[:LIVES_IN]->(:City)-[:PART_OF]->(co)
+        MATCH (p3:Person)-[:LIVES_IN]->(:City)-[:PART_OF]->(co)
+        MATCH %s(p1)-[:KNOWS]-(p2)-[:KNOWS]-(p3)-[:KNOWS]-(p1)
+        RETURN count(*) AS n""";
+    assertThat(longOf(query.formatted("", ""))).isEqualTo(6L);
+    // the chain repeats no vertex, the triangle closes on the one it starts from
+    assertThat(longOf(query.formatted("ACYCLIC ", ""))).isEqualTo(6L);
+    assertThat(longOf(query.formatted("", "ACYCLIC "))).isEqualTo(0L);
+  }
+
+  @Test
+  void pathLongerThanThePairwiseScan() {
+    // a ring of 20: every walk of 19 hops is acyclic, the 20th closes it
+    database.transaction(() -> {
+      database.command("opencypher", "UNWIND range(0, 19) AS i CREATE (:Ring {id: i})");
+      database.command("opencypher", "MATCH (a:Ring), (b:Ring) WHERE b.id = (a.id + 1) % 20 CREATE (a)-[:NEXT]->(b)");
+    });
+    final String group = "(a:Ring {id:0}) ((x)-[:NEXT]->(y)){10} (c) ((u)-[:NEXT]->(v)){%d} (b) RETURN count(*) AS n";
+    assertThat(longOf("MATCH ACYCLIC " + group.formatted(9))).isEqualTo(1L);
+    assertThat(longOf("MATCH ACYCLIC " + group.formatted(10))).isEqualTo(0L);
+    assertThat(longOf("MATCH " + group.formatted(10))).isEqualTo(1L);
+    // fixed hops, which only the check of the whole path sees
+    assertThat(longOf("MATCH ACYCLIC (a:Ring {id:0})" + "-[:NEXT]->()".repeat(19) + " RETURN count(*) AS n")).isEqualTo(1L);
+    assertThat(longOf("MATCH ACYCLIC (a:Ring {id:0})" + "-[:NEXT]->()".repeat(20) + " RETURN count(*) AS n")).isEqualTo(0L);
+  }
+
+  @Test
+  void openEndedGroupLeavesABranchAsSoonAsItRepeatsAVertex() {
+    // a complete graph of 7: 1957 acyclic paths from one vertex, against the trails over 42 relationships, which do not end
+    database.transaction(() -> {
+      database.command("opencypher", "UNWIND range(0, 6) AS i CREATE (:K {id: i})");
+      database.command("opencypher", "MATCH (a:K), (b:K) WHERE a.id <> b.id CREATE (a)-[:E]->(b)");
+    });
+    assertThat(longOf("MATCH ACYCLIC (a:K {id:0}) ((x)-[:E]->(y))* (b) RETURN count(*) AS n")).isEqualTo(1957L);
+    // two hops in one repetition: a vertex repeated inside it, or in an earlier segment, ends the branch too
+    assertThat(longOf("MATCH ACYCLIC (a:K {id:0})-[:E]->(m) ((x)-[:E]->(y)-[:E]->(z))+ (b) RETURN count(*) AS n"))
+        .isEqualTo(6L * 5 * 4 + 6L * 5 * 4 * 3 * 2);
+  }
+
+  @Test
+  void pathModeInsideAParenthesizedPathIsNamedInTheError() {
+    for (final String pattern : List.of("(a:N) (ACYCLIC (x)-[:A]->(y)) (b)", "(a:N) (ACYCLIC (x)-[:A]->(y)){1,2} (b)",
+        "(a:N) (ACYCLIC ()-[:A]->()){1,2} (b)"))
+      assertThatThrownBy(() -> longOf("MATCH " + pattern + " RETURN count(*) AS n")).as(pattern)
+          .hasStackTraceContaining("path mode inside a");
   }
 
   @Test

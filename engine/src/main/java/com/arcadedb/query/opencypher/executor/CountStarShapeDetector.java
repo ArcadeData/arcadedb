@@ -895,10 +895,16 @@ final class CountStarShapeDetector {
     if (statement.getWhereClause() != null)
       return null;
 
-    // No MATCH clause should have WHERE
-    for (final MatchClause mc : statement.getMatchClauses())
+    // No MATCH clause should have WHERE, nor an ACYCLIC pattern: the operator intersects adjacency and assembles no path to
+    // check, and the triangle itself closes on the vertex it starts from (issue #14826)
+    for (final MatchClause mc : statement.getMatchClauses()) {
       if (mc.hasWhereClause() || mc.isOptional())
         return null;
+      if (mc.hasPathPatterns())
+        for (final PathPattern pattern : mc.getPathPatterns())
+          if (pattern.needsAcyclicPathCheck())
+            return null;
+    }
 
     // Find the cycle MATCH: a path pattern where first and last node share the same variable
     // e.g., (p1)-[:KNOWS]-(p2)-[:KNOWS]-(p3)-[:KNOWS]-(p1)
