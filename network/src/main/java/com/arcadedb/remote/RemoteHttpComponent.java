@@ -1393,8 +1393,10 @@ public class RemoteHttpComponent extends RWLockContext {
    * would otherwise end the path early or make the request URI invalid. A space is written as {@code %20}: the '+' that
    * {@link URLEncoder} writes for it means a space in a query string only, in a path the server reads it as a plus sign.
    * No name gives no segment, which leaves the answer to the server as before.
+   * <p>
+   * Public because the server writes a database name into the URLs it dials on a peer with this same encoding (issue #15630).
    */
-  static String pathSegment(final String name) {
+  public static String pathSegment(final String name) {
     if (name == null)
       return null;
     return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
