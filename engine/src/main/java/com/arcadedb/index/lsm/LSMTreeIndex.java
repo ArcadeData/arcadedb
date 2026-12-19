@@ -542,35 +542,49 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public boolean compact() throws IOException, InterruptedException {
-    checkIsValid();
-    final DatabaseInternal database = getDatabase();
-
-    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
-      throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
-
-    if (database.getPageManager().isPageFlushingSuspended(database))
-      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
-      return false;
-
-    if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
-      // COMPACTION NOT SCHEDULED
-      return false;
-
+    // Every exit before the status moves to COMPACTION_IN_PROGRESS hands the reservation scheduleCompaction() took back, as
+    // LSMVectorIndex.compact() does: left COMPACTION_SCHEDULED, the index would never compact again (scheduleCompaction() only
+    // moves AVAILABLE) and refuse every DROP INDEX until the database is reopened (issue #14504). A finally rather than a catch,
+    // so an Error or any later early return cannot skip the release either
+    boolean compactionStarted = false;
     try {
-      if (mutable.getDetachedSubIndex() != null) {
-        // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
-        // an index whose sub-index could not be attached it would write the partial index out as the whole one and drop the only
-        // trace of the loss. Held until REBUILD INDEX (or CHECK DATABASE FIX) replaces the index
-        LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
+      checkIsValid();
+      final DatabaseInternal database = getDatabase();
+
+      if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+        throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
+
+      if (database.getPageManager().isPageFlushingSuspended(database))
+        // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
         return false;
+
+      if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
+        // COMPACTION NOT SCHEDULED
+        return false;
+      compactionStarted = true;
+
+      try {
+        if (mutable.getDetachedSubIndex() != null) {
+          // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
+          // an index whose sub-index could not be attached it would write the partial index out as the whole one and drop the only
+          // trace of the loss. Held until REBUILD INDEX (or CHECK DATABASE FIX) replaces the index
+          LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
+          return false;
+        }
+        return database.getWrappedDatabaseInstance().runWithCompactionReplication(
+            () -> new LSMTreeIndexCompactor().compact(this));
+      } catch (final TimeoutException e) {
+        // IGNORE IT, WILL RETRY LATER
+        return false;
+      } finally {
+        status.set(INDEX_STATUS.AVAILABLE);
       }
-      return database.getWrappedDatabaseInstance().runWithCompactionReplication(
-          () -> new LSMTreeIndexCompactor().compact(this));
-    } catch (final TimeoutException e) {
-      // IGNORE IT, WILL RETRY LATER
-      return false;
+
     } finally {
-      status.set(INDEX_STATUS.AVAILABLE);
+      if (!compactionStarted)
+        // Never reached COMPACTION_IN_PROGRESS: give back the reservation this attempt was going to use. A status that moved on
+        // (another caller's compaction, a rebuild) is left as it is
+        status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE);
     }
   }
 
