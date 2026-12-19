@@ -254,7 +254,7 @@ public class CypherOptimizer {
 
     // A later MATCH clause can still be a single, disconnected node pattern even when an earlier
     // clause has relationships, e.g. "MATCH (n)-[:E]->(m) MATCH (x)" (issue #5810).
-    // shouldUseOptimizer() already admits this shape - a disconnected pattern is only accepted when
+    // legacyRoute() already admits this shape - a disconnected pattern is only accepted when
     // it is single-node, on the assumption it is "handled via CartesianProduct" - but until now
     // nothing here ever built one for it: such a node is a named node absent from every relationship,
     // so it must be excluded from anchor selection (it cannot seed an expansion chain) and joined back
@@ -307,7 +307,7 @@ public class CypherOptimizer {
         // IS the anchor. Any other node in this component that still carries a disjunction would be reached
         // by ExpandAll/ExpandInto/VarLengthExpand, whose single targetLabel (addTargetLabelFilter) can only
         // filter on the disjunction's first label - silently dropping rows that matched a later alternative.
-        // shouldUseOptimizer() admits the statement without knowing which node the cost-based selection
+        // legacyRoute() admits the statement without knowing which node the cost-based selection
         // above would land on, so verify it here, now that the concrete anchor is known, and decline the
         // whole plan (falling back to the legacy pipeline, which evaluates every alternative correctly)
         // rather than build an operator tree that would return an incomplete result.
