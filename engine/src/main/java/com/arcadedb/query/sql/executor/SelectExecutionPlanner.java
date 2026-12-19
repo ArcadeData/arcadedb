@@ -1377,7 +1377,12 @@ public class SelectExecutionPlanner {
   }
 
   /**
-   * splits LET clauses in global (executed once) and local (executed once per record)
+   * splits LET clauses in global (executed once) and local (executed once per record).
+   * <p>
+   * A variable moved to the global LET is declared on the context right away, as {@link #handleGlobalLet} declares it later: it
+   * holds one value per execution, so the planning decisions that follow read it as early calculated. The aggregate split of the
+   * projection is one of them: {@code sum(id) * $x} with a global {@code $x} is an aggregate times a constant, not an aggregate
+   * mixed with a per-record value (issue #15401). An item of this LET that reads only global variables is global too.
    */
   private static void splitLet(final QueryPlanningInfo info, final CommandContext context) {
     if (info.perRecordLetClause != null && info.perRecordLetClause.getItems() != null) {
@@ -1387,11 +1392,13 @@ public class SelectExecutionPlanner {
         if (item.getExpression() != null && item.getExpression().isEarlyCalculated(context)) {
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getExpression());
+          context.declareScriptVariable(item.getVarName().getStringValue());
         } else if (item.getQuery() != null && !isCorrelated(item.getQuery(), info)) {
           // A QUERY THAT READS A PER-RECORD LET ($a, NOT ONLY $parent) IS CORRELATED TOO (ISSUE #14722). THE ITEMS ALREADY MOVED
           // TO THE GLOBAL LET ARE OUT OF THE CLAUSE, SO A QUERY READING ONLY THOSE STAYS GLOBAL
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getQuery(), -1);
+          context.declareScriptVariable(item.getVarName().getStringValue());
         }
       }
     }
