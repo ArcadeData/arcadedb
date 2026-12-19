@@ -29,9 +29,12 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.time.LocalDate;
+import java.time.temporal.Temporal;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -547,6 +550,24 @@ public class ResultInternal implements Result {
   }
 
   /**
+   * A column of a row as JSON: a DATE column is epoch days whatever class the database's date implementation gives it
+   * ({@code LocalDate}, {@code LocalDateTime}, {@code Date}, {@code Calendar}), as {@code JsonSerializer} writes a DATE column of a
+   * record row (issue #13129); anything else is {@link Result#valueToJSON(Object)}. The declared type is asked only for a value
+   * that could be a date.
+   */
+  static Object columnToJSON(final Result row, final String name, final Object val) {
+    if ((val instanceof Date || val instanceof Calendar || val instanceof Temporal)
+        && (val instanceof LocalDate || row.getPropertyType(name) == Type.DATE))
+      return DateUtils.dateToEpochDays(val);
+    return row.valueToJSON(val);
+  }
+
+  /** True when this projection row computed {@code name} itself: the column has no source column, so no declared type. */
+  public boolean isComputedColumn(final String name) {
+    return projectionSourceColumns != null && projectionSourceColumns.containsKey(name) && projectionSourceColumns.get(name) == null;
+  }
+
+  /**
    * Falls back to the element when content lacks the key, so the same caveat as
    * {@link #getProperty(String, Object)} applies: it can resolve a name {@link #getPropertyNames()} omits.
    */
@@ -790,7 +811,7 @@ public class ResultInternal implements Result {
       putStructuralAttributes(result::put);
 
     for (final String prop : getPropertyNames())
-      result.put(prop, columnToJSON(prop, getProperty(prop)));
+      result.put(prop, columnToJSON(this, prop, getProperty(prop)));
 
     return result;
   }

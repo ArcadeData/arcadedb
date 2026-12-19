@@ -173,22 +173,9 @@ public interface Result {
 
     final JSONObject result = new JSONObject();
     for (final String prop : getPropertyNames())
-      result.put(prop, columnToJSON(prop, getProperty(prop)));
+      result.put(prop, ResultInternal.columnToJSON(this, prop, getProperty(prop)));
 
     return result;
-  }
-
-  /**
-   * A column of this row as JSON: a DATE column is epoch days whatever class the database's date implementation gives it
-   * ({@code LocalDate}, {@code LocalDateTime}, {@code Date}, {@code Calendar}), as {@code JsonSerializer} writes a DATE column of a
-   * record row (issue #13129); anything else is {@link #valueToJSON(Object)}. The declared type is asked only for a value that
-   * could be a date.
-   */
-  default Object columnToJSON(final String name, final Object val) {
-    if ((val instanceof java.util.Date || val instanceof java.util.Calendar || val instanceof java.time.temporal.Temporal)
-        && (val instanceof LocalDate || getPropertyType(name) == Type.DATE))
-      return DateUtils.dateToEpochDays(val);
-    return valueToJSON(val);
   }
 
   default Object valueToJSON(final Object val) {

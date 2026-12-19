@@ -232,7 +232,7 @@ public class Projection extends SimpleNode {
     if (!projectedColumns.isEmpty()) {
       final Document sourceElement = record.isElement() ? record.toElement() : null;
       if (sourceElement != null && sourceElement.getType() != null)
-        result.setProjectionSource(sourceElement.getType(), projectedColumns);
+        result.setProjectionSource(sourceElement.getType(), withInputComputedColumns(record, projectedColumns));
     }
 
     for (final String key : record.getMetadataKeys()) {
@@ -240,6 +240,24 @@ public class Projection extends SimpleNode {
         result.setMetadata(key, record.getMetadata(key));
     }
     return result;
+  }
+
+  /**
+   * A column the input row computed under a name it shares with a declared column has no declared type, and an outer projection of
+   * it must say the same instead of falling back to the backing record (issue #13129). Copies the map only in that case.
+   */
+  private static Map<String, String> withInputComputedColumns(final Result input, final Map<String, String> columns) {
+    if (!(input instanceof ResultInternal inner))
+      return columns;
+    Map<String, String> adjusted = columns;
+    for (final Map.Entry<String, String> column : columns.entrySet()) {
+      if (inner.isComputedColumn(column.getValue())) {
+        if (adjusted == columns)
+          adjusted = new HashMap<>(columns);
+        adjusted.put(column.getKey(), null);
+      }
+    }
+    return adjusted;
   }
 
   /**
