@@ -3038,7 +3038,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     final TransactionContext tx = database.getTransactionIfExists();
     final int edgeAppend = tx != null ? tx.suspendEdgeAppend() : 0;
     try {
-      if (!databaseEvents.onBeforeRead(rid))
+      // A BUCKET NO TYPE OWNS AND A TYPE KEEPS FOR ITS OWN USE (THE EDGE LISTS OF A VERTEX BUCKET, THE STRIPE POOL OF A PROMOTED
+      // SUPER-NODE) IS NOT THE APPLICATION'S: ITS RECORDS ARE NO DOCUMENT, VERTEX OR EDGE, WHICH IS WHAT A LISTENER IS PROMISED.
+      // ASKED OF THE SCHEMA AND NOT OF THE BUCKET NAME: A BUCKET OF THE APPLICATION THAT IS ONLY NAMED LIKE ONE OF THOSE KEEPS
+      // ITS LISTENERS, WHICH MAY BE WHAT FILTERS ITS READS
+      final boolean engineBucket = typeEvents == null && database.getSchema().getInvolvedTypeByBucketId(rid.getBucketId()) != null;
+      if (!engineBucket && !databaseEvents.onBeforeRead(rid))
         return false;
       return typeEvents == null || typeEvents.fireBeforeRead(rid);
     } finally {
