@@ -1038,6 +1038,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             refuseClientWhileDirectoryIsReplaced();
             refuseCommitWhileStateMachineIsClosed();
           }
+          // Issue #15256: only a commit that publishes an entry, so a transaction that wrote nothing (every read a request runs
+          // inside one) is served. Asked after the recording-session gate, which a failed session leaves only once it has
+          // quarantined, so a commit that waited for it finds the quarantine
+          refuseWriteWhileASchemaChangeIsUnpublished();
           final byte[] walData = phase1.result.toByteArray();
           final Map<Integer, Integer> bucketDeltas = new HashMap<>(tx.getBucketRecordDelta());
           // Read before the commit concludes: the accumulator is released with the transaction
@@ -3044,7 +3048,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * statement that was refused - is judged against that schema: {@code CREATE ... IF NOT EXISTS} finds the unpublished object and
    * {@code DROP ... IF EXISTS} misses one, they run no schema session, publish nothing and answer success, and the resync then
    * removes what the client was told exists. The statement is refused instead, retryable, so the client's retry lands on the leader
-   * that follows. Reads and records writes are untouched, and so are the node's own calls ({@link ProtocolContext#INTERNAL}).
+   * that follows. Reads are untouched, and so are the node's own calls ({@link ProtocolContext#INTERNAL}). Record writes are refused
+   * at the commit instead, and a schema session when it opens (issue #15256, see {@link #refuseWriteWhileASchemaChangeIsUnpublished}).
    * A node that is not the leader forwards DDL and judges nothing locally.
    * <p>
    * The refusal lasts as long as the quarantine, which also follows a failed compaction: the leadership hand-off the quarantine asked
@@ -3191,6 +3196,28 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return new NeedRetryException("Database '" + getName() + "' holds a schema change on this server that the cluster refused to "
         + "publish, and this server will be resynced from the leader that takes over: a schema statement answered now would be "
         + "judged against a schema the cluster does not hold. Retry shortly, the retry goes to the leader that follows");
+  }
+
+  /**
+   * A transaction that publishes an entry while this node holds a schema change the cluster refused to publish (issue #15256). Its
+   * pages are computed against a copy no other node holds: the files the change created (a type's buckets, an index), the
+   * dictionary entries it added, the page versions it moved. A follower skips the pages of a file it does not have and meets a
+   * version gap on the others, and the resync that follows replaces this copy, so the write would be acknowledged and then held by
+   * no node. The SQL DDL guards ({@link #refuseDdlWhileASchemaChangeIsUnpublished}) cannot see the routes that reach those files
+   * without a DDL statement: the Java schema API ({@code getOrCreateDocumentType} finds the refused type and opens no session) and
+   * an openCypher {@code CREATE}/{@code MERGE} of a label whose type exists only here. The commit is where they all meet.
+   * <p>
+   * Refused whoever commits, the node's own writers ({@link ProtocolContext#INTERNAL}: a server plugin, a scheduled job) included,
+   * since their pages are computed against the same copy, and whatever this node's role: a follower holding the quarantine (a
+   * restart inside a schema session) commits a client-managed transaction against it too. Retryable: the quarantine ends with the
+   * leadership hand-off and the resync it asked for. One map read on every commit that publishes, none on one that does not.
+   */
+  private void refuseWriteWhileASchemaChangeIsUnpublished() {
+    if (schemaChangeIsUnpublished())
+      throw new NeedRetryException("Database '" + getName() + "' holds a schema change on this server that the cluster refused to "
+          + "publish, and this server will be resynced: a transaction committed now would write pages computed against a copy no "
+          + "other server holds, and the resync would discard it. The transaction was rolled back. Retry shortly, the retry goes "
+          + "to the leader that follows");
   }
 
   private NeedRetryException unsettledSchemaChangeRefusal() {
@@ -3470,6 +3497,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (proxied.getFileManager().isRecordingChangesOnCurrentThread())
       return proxied.recordFileChanges(callback);
 
+    // Issue #15256: a new session's entry carries this node's schema, the change the cluster refused included, to followers that
+    // hold none of its files. Refused before it changes anything, whoever asks: the Java schema API and an openCypher label that
+    // creates its type reach here without a statement the DDL guards could recognise
+    if (schemaChangeIsUnpublished())
+      throw unpublishedSchemaChangeRefusal();
+
     // Issue #9547: a freshly elected leader is a few applies away from ready. Wait for that here, BEFORE claiming the
     // recording session, so the wait does not hold off every other DDL and compaction on this database. The binding
     // itself happens under the session below, which is what makes it exclusive per database, and re-checks readiness
@@ -3486,6 +3519,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (!isLeader()) {
       proxied.getFileManager().stopRecordingChanges();
       throw schemaChangesNeedTheLeader();
+    }
+
+    // Issue #15256, asked again once the session is held: a session that failed while this caller waited for it quarantines
+    // before it releases the recording session, so the check above, made before the wait, did not see it
+    if (schemaChangeIsUnpublished()) {
+      proxied.getFileManager().stopRecordingChanges();
+      throw unpublishedSchemaChangeRefusal();
     }
 
     final long schemaVersionBefore = proxied.getSchema().getEmbedded().getVersion();
