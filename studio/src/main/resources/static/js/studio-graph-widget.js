@@ -1,6 +1,9 @@
 var globalRenderedVerticesRID = {};
 var globalTotalEdges = 0;
 var globalSelected = null;
+// The database the graph on the canvas was loaded from: "Add to graph" refuses to merge the result of another one into it
+var globalGraphDatabase = null;
+var globalGraphAppendBusy = false;
 
 function renderGraph() {
   if (globalResultset == null) return;
@@ -157,6 +160,8 @@ function renderGraph() {
 
   initGraph();
 
+  globalGraphDatabase = getCurrentDatabase();
+
   let warning = null;
   if (reachedMax) {
     warning = "Returned more than " + globalGraphMaxResult + " items, partial results will be returned. Consider setting a limit in the query.";
@@ -164,56 +169,27 @@ function renderGraph() {
   }
 
   updateGraphStatus(warning);
+  updateGraphAppendButton();
 }
 
 /**
- * Appends new query results to the existing graph (cumulative mode).
- * Skips vertices/edges already present. Runs layout on new nodes only.
+ * The key of an edge that carries no record id: its type, endpoints and properties. Two such edges with the same key
+ * cannot be told apart, so a second append of the same result must not draw the edge twice.
  */
-function appendToGraph(newResult) {
-  if (globalCy == null || newResult == null) return;
+function edgeIdentityKey(type, outRid, inRid, properties) {
+  return type + "\u0000" + outRid + "\u0000" + inRid + "\u0000" + JSON.stringify(properties || {});
+}
 
-  var added = [];
+/** The key a result row is deduplicated by: its record id, or its whole content for a projection without one. */
+function recordIdentityKey(row) {
+  const rid = row != null ? row["@rid"] : null;
+  return rid != null ? String(rid) : JSON.stringify(row);
+}
 
-  for (var i in newResult.vertices) {
-    var vertex = newResult.vertices[i];
-    var rid = vertex["r"];
-    if (rid == null || globalRenderedVerticesRID[rid]) continue;
-
-    assignTypeColor(vertex.t);
-    assignProperties(vertex);
-
-    globalResultset.vertices.push(vertex);
-    globalRenderedVerticesRID[rid] = true;
-
-    var node = globalCy.add([{ group: "nodes", data: createVertex(vertex), classes: vertex["t"] }]);
-    added.push(node[0]);
-  }
-
-  for (var i in newResult.edges) {
-    var edge = newResult.edges[i];
-    if (!globalRenderedVerticesRID[edge.i] || !globalRenderedVerticesRID[edge.o]) continue;
-
-    // Skip if edge already in graph
-    if (edge.r && globalCy.getElementById(edge.r).length > 0) continue;
-
-    assignTypeColor(edge.t);
-    assignProperties(edge);
-
-    globalResultset.edges.push(edge);
-    globalCy.add([{ group: "edges", data: createEdge(edge), classes: edge["t"] }]);
-    ++globalTotalEdges;
-  }
-
-  // Merge records
-  if (newResult.records)
-    for (var i in newResult.records)
-      globalResultset.records.push(newResult.records[i]);
-
-  if (added.length > 0) {
-    // Run layout only on the new nodes so existing positions are preserved
-    var newCollection = globalCy.collection(added);
-    newCollection.layout({
+/** Lays out the vertices just added to the graph only, so the positions of the ones already there are preserved. */
+function layoutAddedNodes(nodes) {
+  nodes
+    .layout({
       name: "fcose",
       animate: true,
       animationDuration: 300,
@@ -221,13 +197,253 @@ function appendToGraph(newResult) {
       idealEdgeLength: globalGraphSettings.graphSpacing * 3,
       quality: "default",
       randomize: true,
-      fit: false
-    }).run();
+      fit: false,
+    })
+    .run();
+}
 
+/** Adds the style rules of the types first seen in an appended result: the initial render built the rules of the ones it drew. */
+function applyGraphTypeStyles() {
+  const typeStyles = assignStyles();
+  for (const i in typeStyles) globalCy.style().selector(typeStyles[i].selector).style(typeStyles[i].style);
+  globalCy.style().update();
+}
+
+/**
+ * What an append did, as one of: "noGraphElements" (the result had no vertices and no edges, e.g. only table rows),
+ * "truncated" (some vertices were refused at the max-result limit), "added" (something new is on the canvas) or
+ * "nothingNew" (everything returned was already there, or could not be drawn without its endpoint).
+ */
+function classifyAppendResult(summary) {
+  if (!summary.hadGraphElements) return "noGraphElements";
+  if (summary.truncated) return "truncated";
+  if (summary.addedVertices > 0 || summary.addedEdges > 0) return "added";
+  return "nothingNew";
+}
+
+function pluralCount(count, singular, plural) {
+  return count + " " + (count == 1 ? singular : plural);
+}
+
+/** The notification (and, for a limit hit, the status-bar warning) that tells the user what an append did. */
+function describeAppendResult(summary) {
+  const added = pluralCount(summary.addedVertices, "vertex", "vertices") + " and " + pluralCount(summary.addedEdges, "edge", "edges");
+
+  switch (summary.outcome) {
+    case "noGraphElements":
+      return { type: "info", title: "Add to graph", message: "The query returned no graph elements (vertices or edges), the graph is unchanged." };
+    case "truncated": {
+      const refused = pluralCount(summary.refusedVertices, "vertex", "vertices");
+      return {
+        type: "warning",
+        title: "Add to graph",
+        message: "Added " + added + ". " + refused + " not added: the graph reached the limit of " + globalGraphMaxResult + " vertices.",
+        warning: "the graph reached the limit of " + globalGraphMaxResult + " vertices, " + refused + " not added.",
+      };
+    }
+    case "added":
+      return { type: "success", title: "Add to graph", message: "Added " + added + " to the graph." };
+    default: {
+      const orphans = pluralCount(summary.orphanEdges, "edge", "edges") + " could not be drawn because an endpoint is not in the graph.";
+      let message = "Nothing new: all returned elements were already in the graph.";
+      if (summary.skippedVertices == 0 && summary.skippedEdges == 0)
+        message = summary.orphanEdges > 0 ? "Nothing added: " + orphans : "Nothing new to add.";
+      else if (summary.orphanEdges > 0) message += " " + orphans;
+      return { type: "info", title: "Add to graph", message: message };
+    }
+  }
+}
+
+/** Tells the user what an append did: a toast, and the status line under the graph. Does nothing for a null summary. */
+function reportAppendResult(summary) {
+  if (summary == null) return;
+
+  const report = describeAppendResult(summary);
+  globalNotify(report.title, report.message, report.type);
+  updateGraphStatus(report.warning != null ? report.warning : null);
+}
+
+/**
+ * Why a query cannot be added to the graph right now, or null when it can. The caller passes what only the page can
+ * read: the current database, the editor language and the id of the active result tab.
+ */
+function graphAppendBlockedReason(database, language, activeTab) {
+  if (globalGraphAppendBusy) return "A query is already being added to the graph.";
+  if (database == null || database === "") return "Select a database first.";
+  if (vecModeForLanguage(language) != null || chartIsPromQL(language))
+    return "The results of this language are not a graph and cannot be added to one. Use Run.";
+  if (globalCy == null || globalResultset == null)
+    return "There is no graph to add to. Run a query that returns a graph first.";
+  if (globalGraphDatabase !== database)
+    return "The graph on the canvas was loaded from database " + globalGraphDatabase + ", not " + database + ". Use Run to replace it.";
+  if (activeTab !== "tab-graph-sel") return "Open the Graph tab to add to the graph.";
+  return null;
+}
+
+/** Enables the "Add to graph" button only when a query can be added to the graph, and says why it cannot otherwise. */
+function updateGraphAppendButton() {
+  const reason = graphAppendBlockedReason(getCurrentDatabase(), $("#inputLanguage").val(), $("#tabs-command .active").attr("id"));
+  $("#addToGraphButton")
+    .prop("disabled", reason != null)
+    .attr("title", reason != null ? "Add to graph: " + reason : "Add to graph: run the query and add its result to the graph (the graph is kept)");
+}
+
+/**
+ * Appends new query results to the existing graph (cumulative mode).
+ *
+ * Skips vertices and edges already on the canvas, never draws an edge whose endpoint is not on it, stops adding
+ * vertices at the max-result limit (the one renderGraph enforces), and runs the layout on the new vertices only, so
+ * the positions, pins and filters of the graph are kept. Rows of the result are merged only when something new was
+ * drawn, and only the ones not already merged, so a repeated append does not grow the result set.
+ *
+ * Returns a summary {addedVertices, addedEdges, skippedVertices, skippedEdges, orphanEdges, refusedVertices,
+ * truncated, hadGraphElements, outcome}: skipped* count duplicates, orphanEdges the edges without an endpoint on the
+ * canvas, refusedVertices the vertices refused at the limit, outcome the classifyAppendResult() of all that. Returns
+ * null when there is no graph to append to.
+ */
+function appendToGraph(newResult) {
+  if (globalCy == null || globalResultset == null || newResult == null) return null;
+
+  const vertices = newResult.vertices || [];
+  const edges = newResult.edges || [];
+
+  const summary = {
+    addedVertices: 0,
+    addedEdges: 0,
+    skippedVertices: 0,
+    skippedEdges: 0,
+    orphanEdges: 0,
+    refusedVertices: 0,
+    truncated: false,
+    hadGraphElements: vertices.length > 0 || edges.length > 0,
+    outcome: null,
+  };
+
+  if (!summary.hadGraphElements) {
+    summary.outcome = classifyAppendResult(summary);
+    return summary;
+  }
+
+  if (globalResultset.vertices == null) globalResultset.vertices = [];
+  if (globalResultset.edges == null) globalResultset.edges = [];
+  if (globalResultset.records == null) globalResultset.records = [];
+
+  const addedNodes = [];
+  let renderedVertices = Object.keys(globalRenderedVerticesRID).length;
+  let edgeKeys = null;
+
+  // The types on the canvas: a type that is not there yet needs its style rules
+  const knownTypes = new Set();
+  let newType = false;
+  globalCy.elements().forEach(function (e) {
+    knownTypes.add(e.data("type"));
+  });
+
+  // A throw inside a batch (Cytoscape refuses a second element with the same id) must not leave the graph wedged mid-batch
+  globalCy.startBatch();
+  try {
+    for (let i = 0; i < vertices.length; ++i) {
+      const vertex = vertices[i];
+      const rid = vertex["r"];
+      if (rid == null) continue;
+
+      if (globalRenderedVerticesRID[rid]) {
+        ++summary.skippedVertices;
+        continue;
+      }
+
+      if (renderedVertices >= globalGraphMaxResult) {
+        summary.truncated = true;
+        ++summary.refusedVertices;
+        continue;
+      }
+
+      assignTypeColor(vertex.t);
+      assignProperties(vertex);
+
+      globalResultset.vertices.push(vertex);
+      globalRenderedVerticesRID[rid] = true;
+      ++renderedVertices;
+
+      if (!knownTypes.has(vertex.t)) {
+        knownTypes.add(vertex.t);
+        newType = true;
+      }
+      addedNodes.push(globalCy.add([{ group: "nodes", data: createVertex(vertex), classes: vertex["t"] }])[0]);
+      ++summary.addedVertices;
+    }
+
+    for (let i = 0; i < edges.length; ++i) {
+      const edge = edges[i];
+
+      // An edge is drawn only between two vertices that are on the canvas: Cytoscape throws otherwise
+      if (globalCy.getElementById(edge.o).empty() || globalCy.getElementById(edge.i).empty()) {
+        ++summary.orphanEdges;
+        continue;
+      }
+
+      let key = null;
+      if (edge.r != null) {
+        if (globalCy.getElementById(edge.r).nonempty()) {
+          ++summary.skippedEdges;
+          continue;
+        }
+      } else {
+        // No record id to look the edge up by: compare it with what is on the canvas by type, endpoints and properties
+        if (edgeKeys == null) {
+          edgeKeys = new Set();
+          globalCy.edges().forEach(function (e) {
+            edgeKeys.add(edgeIdentityKey(e.data("type"), e.data("source"), e.data("target"), e.data("properties")));
+          });
+        }
+        key = edgeIdentityKey(edge.t, edge.o, edge.i, edge.p);
+        if (edgeKeys.has(key)) {
+          ++summary.skippedEdges;
+          continue;
+        }
+      }
+
+      assignTypeColor(edge.t);
+      assignProperties(edge);
+
+      if (!knownTypes.has(edge.t)) {
+        knownTypes.add(edge.t);
+        newType = true;
+      }
+      globalResultset.edges.push(edge);
+      globalCy.add([{ group: "edges", data: createEdge(edge), classes: edge["t"] }]);
+      if (key != null) edgeKeys.add(key);
+      ++globalTotalEdges;
+      ++summary.addedEdges;
+    }
+  } finally {
+    globalCy.endBatch();
+  }
+
+  summary.outcome = classifyAppendResult(summary);
+
+  if (summary.addedVertices > 0 || summary.addedEdges > 0) {
+    // Merge the rows not merged yet
+    if (newResult.records != null && newResult.records.length > 0) {
+      const known = new Set();
+      for (let i = 0; i < globalResultset.records.length; ++i) known.add(recordIdentityKey(globalResultset.records[i]));
+
+      for (let i = 0; i < newResult.records.length; ++i) {
+        const key = recordIdentityKey(newResult.records[i]);
+        if (known.has(key)) continue;
+        known.add(key);
+        globalResultset.records.push(newResult.records[i]);
+      }
+    }
+
+    // The type style rules first, then the layout, which reads the sizes the rules give
+    if (newType) applyGraphTypeStyles();
+    if (addedNodes.length > 0) layoutAddedNodes(globalCy.collection(addedNodes));
     setGraphStyles();
   }
 
   updateGraphStatus(null);
+  return summary;
 }
 
 function initGraph() {
