@@ -66,9 +66,17 @@ class BothPathsTest extends TestHelper {
 
   @Test
   void aPathOverItsBudgetIsReportedApart() {
-    // A budget already spent: the first guarded loop of the optimizer path, which runs first, stops on it
+    // A budget spent at once: the first guarded loop to look at the clock stops its path, whichever path that is in this millisecond
     assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) MATCH (c:A) RETURN a, b, c", Map.of(), 0)
-        .verdict()).isEqualTo(Verdict.OPTIMIZER_TIMEOUT);
+        .verdict()).isIn(Verdict.OPTIMIZER_TIMEOUT, Verdict.LEGACY_TIMEOUT);
+  }
+
+  @Test
+  void aLimitOrSkipComparesCountsOnlyWithOrWithoutOrderBy() {
+    // Rows tied on the ORDER BY keys may be cut differently by each path
+    assertThat(BothPaths.comparesCountsOnly(new Cypher25AntlrParser().parse("MATCH (a:A) RETURN a ORDER BY a.k LIMIT 3"))).isTrue();
+    assertThat(BothPaths.comparesCountsOnly(new Cypher25AntlrParser().parse("MATCH (a:A) RETURN a SKIP 3"))).isTrue();
+    assertThat(BothPaths.comparesCountsOnly(new Cypher25AntlrParser().parse("MATCH (a:A) RETURN a ORDER BY a.k"))).isFalse();
   }
 
   @Test

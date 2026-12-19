@@ -127,9 +127,15 @@ public final class BothPaths {
       return new Outcome(Verdict.LEGACY_FAILED, e.toString());
     }
 
-    final boolean ordered = statement.getOrderByClause() != null;
-    final boolean countOnly = !ordered && (statement.getSkip() != null || statement.getLimit() != null);
-    return RowComparison.compare(legacy, optimized, ordered, countOnly);
+    return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement));
+  }
+
+  /**
+   * Whether only the row counts of the two paths can be compared: a SKIP or a LIMIT keeps whichever rows a path met first, and with
+   * an ORDER BY too, the rows tied on its keys may be cut differently by each path.
+   */
+  static boolean comparesCountsOnly(final CypherStatement statement) {
+    return statement.getSkip() != null || statement.getLimit() != null;
   }
 
   /** The context that carries the budget of one path to the plan, null (a top-level statement) without one. */

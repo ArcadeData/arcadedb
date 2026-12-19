@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.paths;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -29,8 +30,8 @@ import java.util.Map;
 
 /**
  * Compares the rows of the legacy and the optimizer path of one openCypher query (#15724). Values are normalized first: a record
- * is its RID (two paths load two objects of one record), a path the RIDs of its elements, every Cypher INTEGER a Long and every
- * FLOAT a Double, recursively through lists and maps.
+ * is its RID (two paths load two objects of one record), a path the RIDs of its elements, an array the list of its elements, every
+ * Cypher INTEGER a Long and every FLOAT a Double, recursively through lists and maps.
  */
 final class RowComparison {
   private static final int SHOWN = 5;
@@ -117,6 +118,13 @@ final class RowComparison {
       final List<Object> normalized = new ArrayList<>(collection.size());
       for (final Object element : collection)
         normalized.add(normalize(element));
+      return normalized;
+    }
+    if (value.getClass().isArray()) {
+      final int length = Array.getLength(value);
+      final List<Object> normalized = new ArrayList<>(length);
+      for (int i = 0; i < length; i++)
+        normalized.add(normalize(Array.get(value, i)));
       return normalized;
     }
     if (value instanceof Byte || value instanceof Short || value instanceof Integer)

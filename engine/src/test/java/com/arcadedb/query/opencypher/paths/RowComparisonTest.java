@@ -63,6 +63,14 @@ class RowComparisonTest {
   }
 
   @Test
+  void arraysCompareByContent() {
+    assertThat(RowComparison.compare(List.of(Map.of("x", new float[] { 1f, 2f })), List.of(Map.of("x", new float[] { 1f, 2f })), false,
+        false).verdict()).isEqualTo(Verdict.AGREE);
+    assertThat(RowComparison.compare(List.of(Map.of("x", new byte[] { 1 })), List.of(Map.of("x", new byte[] { 2 })), false, false)
+        .verdict()).isEqualTo(Verdict.MISMATCH);
+  }
+
+  @Test
   void nanEqualsNan() {
     assertThat(RowComparison.compare(List.of(Map.of("x", Double.NaN)), List.of(Map.of("x", Double.NaN)), false, false).verdict())
         .isEqualTo(Verdict.AGREE);
