@@ -217,6 +217,7 @@ function renderCodeEditor() {
 
   // HISTORY, SAVED QUERIES AND REPLAY SET THE EDITOR TEXT: THE INDEX SEARCH FORM FOLLOWS IT
   editor.on("change", function () {
+    queryErrorClear();
     vecLoadFormFromEditor();
   });
 
@@ -288,4 +289,91 @@ function getEditorMode() {
   else if (language == "graphql") mime = "application/json";
   else if (language == "redis") mime = "text/plain";
   return mime;
+}
+
+// A query the server cannot parse is shown under the editor, with the failing token marked in the editor, instead of
+// only in a toast. The server names the failure class in "exception" in every mode, but the text in "detail" only
+// outside production mode (it can carry engine internals), so without it the panel says that the details are hidden.
+var queryErrorMark = null;
+var queryErrorLine = null;
+
+// Where the executed text starts in the editor: a selection is run on its own, so the positions the server reports are
+// relative to it.
+function queryErrorOrigin(command) {
+  if (editor != null && command !== editor.getValue()) return editor.getCursor("from");
+  return { line: 0, ch: 0 };
+}
+
+// The position and message of a parsing failure in an error body, or null when the body is not one. A line is -1 when the
+// server did not say where.
+function queryParsingFailure(responseText, command) {
+  var json;
+  try {
+    json = JSON.parse(responseText);
+  } catch (e) {
+    return null;
+  }
+  if (json == null || typeof json.exception !== "string" || !/\.Command(SQL)?ParsingException$/.test(json.exception)) return null;
+
+  var failure = { message: null, line: -1, ch: -1, length: 1 };
+  if (json.detail == null) return failure;
+
+  var detail = String(json.detail);
+  // "line 2:0" (OpenCypher) or "line 1, column 24" (SQL); the line is 1-based, the column 0-based
+  var at = /line (\d+)(?::|,\s*column\s*)(\d+)/i.exec(detail);
+  if (at) {
+    failure.line = parseInt(at[1], 10) - 1;
+    failure.ch = parseInt(at[2], 10);
+
+    // SQL repeats the statement and a caret under the position after the message: the editor shows both already
+    var failing = (command || "").split("\n")[failure.line];
+    if (failing != null && failing.trim() !== "") {
+      var echo = detail.indexOf(failing, at.index + at[0].length);
+      if (echo > 0) detail = detail.substring(0, echo);
+    }
+
+    var token = /input '([^']+)'/.exec(detail);
+    if (token != null && failing != null && failing.substr(failure.ch, token[1].length) === token[1]) failure.length = token[1].length;
+  }
+  // The panel title already says "Syntax error at line L, column C"
+  failure.message = detail.replace(/^(?:SQL )?syntax error at line \d+(?::\d+|,\s*column\s*\d+)\s*[-:]\s*/i, "").replace(/\s+-> \w+Exception$/, "").trim();
+  return failure;
+}
+
+function queryErrorClear() {
+  if (queryErrorMark != null) queryErrorMark.clear();
+  if (queryErrorLine != null && editor != null) editor.removeLineClass(queryErrorLine, "background", "query-error-line");
+  queryErrorMark = null;
+  queryErrorLine = null;
+  $("#queryError").hide();
+}
+
+function queryErrorMarkEditor(failure, origin) {
+  var line = failure.line + origin.line;
+  if (failure.line < 0 || line >= editor.lineCount()) return;
+
+  var ch = failure.ch + (failure.line === 0 ? origin.ch : 0);
+  var text = editor.getLine(line);
+  var from = Math.min(ch, Math.max(text.length - 1, 0));
+  var to = Math.min(from + failure.length, text.length);
+  if (to > from) queryErrorMark = editor.markText({ line: line, ch: from }, { line: line, ch: to }, { className: "query-error-mark" });
+  // The handle follows the line when text above it is deleted, and the change handler clears it after the edit is applied
+  queryErrorLine = editor.addLineClass(line, "background", "query-error-line");
+}
+
+function queryErrorShow(responseText, command, origin) {
+  var failure = queryParsingFailure(responseText, command);
+  if (failure == null) {
+    globalNotifyError(responseText);
+    return;
+  }
+
+  var title = "Syntax error";
+  if (failure.line >= 0) title += " at line " + (failure.line + origin.line + 1) + ", column " + (failure.ch + (failure.line === 0 ? origin.ch : 0) + 1);
+  var message = failure.message != null ? failure.message : "The server does not give the details of the error in production mode.";
+
+  $("#queryErrorTitle").text(title);
+  $("#queryErrorMessage").text(message);
+  $("#queryError").show();
+  queryErrorMarkEditor(failure, origin);
 }
