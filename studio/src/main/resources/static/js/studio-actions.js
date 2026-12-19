@@ -84,7 +84,7 @@ var STUDIO_ACTIONS = new Set([
   "cutSelection", "deleteBackupAction", "deletePropertyFromRecord", "deleteRecord", "deleteSavedQuery",
   "deleteSelectedHistory", "displaySchema", "dropDatabase", "enableBackupConfig", "executeSavedQuery", "exportGraph",
   "exportSettings", "filterFunctionReference", "filterHistoryEntries", "filterTypeSidebar", "globalActivateTab", "graphFinderChoose",
-  "graphFinderSearchDatabase", "graphFinderToggleDatabase",
+  "graphFinderSearchDatabase", "graphFinderToggleDatabase", "graphPathAdd", "graphPathOnCanvas", "graphPathSearch", "graphPathSwap",
   "hideSelectedGraphElements", "importGraph", "importSampleDatabase", "importSettings", "insertFunctionSyntax",
   "invertVertexSelection", "loadDatabaseBackups", "loadDatabaseMetrics", "loadHistoryEntry", "loadNodeNeighbors",
   "loadPresenceMatrix", "loadQuickHistoryEntry", "loadSavedQuery", "loadStorageBuckets", "loadStorageDictionary",

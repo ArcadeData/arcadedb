@@ -245,6 +245,148 @@ function appendToGraph(newResult, options) {
   updateGraphStatus(null);
 }
 
+/**
+ * Adds the missing part of a previewed shortest path (see graphPathDescribe() in studio-graph-functions.js) and
+ * highlights the whole route. Returns { ok: true, vertices, edges } or { ok: false, error }; on { ok: false } the graph,
+ * its maps and counters, the type styles and the selection are exactly as they were.
+ *
+ * What is missing is decided here, from the canvas as it is NOW, not from what the preview showed: the preview may be
+ * older than an edit. Before anything is touched the endpoints, the edges' endpoints and globalGraphMaxResult are
+ * checked again. The new vertices are positioned along the line between the endpoints (no layout runs, so nothing
+ * that is loaded or pinned moves), added with the edges in one batch, and only after the canvas accepted them are
+ * the result arrays, the RID map and the counts published.
+ */
+function commitPathPreview(preview) {
+  if (globalCy == null || globalResultset == null || preview == null || !Array.isArray(preview.steps)) return { ok: false, error: "There is no graph to add the path to" };
+
+  const onCanvas = function (rid) {
+    return globalCy.getElementById(rid).nonempty();
+  };
+  if (!onCanvas(preview.source) || !onCanvas(preview.target)) return { ok: false, error: "An endpoint of the path is no longer on the canvas" };
+
+  const missingVertices = [];
+  const missingEdges = [];
+  const incoming = {};
+  let hops = 0;
+  let vertexIndex = 0;
+  for (let i = 0; i < preview.steps.length; i++) {
+    const step = preview.steps[i];
+    if (step.kind === "vertex") {
+      if (!onCanvas(step.rid)) {
+        if (step.vertex == null) return { ok: false, error: "A vertex of the path was not returned by the database" };
+        missingVertices.push({ vertex: step.vertex, index: vertexIndex });
+        incoming[step.rid] = true;
+      }
+      vertexIndex++;
+    } else {
+      hops++;
+      if (globalCy.getElementById(step.rid).empty()) {
+        if (step.edge == null) return { ok: false, error: "An edge of the path was not returned by the database" };
+        missingEdges.push(step.edge);
+      }
+    }
+  }
+  for (let i = 0; i < missingEdges.length; i++) {
+    const hop = missingEdges[i];
+    if (!(onCanvas(hop.o) || incoming[hop.o]) || !(onCanvas(hop.i) || incoming[hop.i]))
+      return { ok: false, error: "An edge of the path has an endpoint that is neither on the canvas nor part of the path" };
+  }
+  if (globalGraphMaxResult > 0 && Object.keys(globalRenderedVerticesRID).length + missingVertices.length > globalGraphMaxResult)
+    return { ok: false, error: "Adding " + missingVertices.length + (missingVertices.length === 1 ? " vertex" : " vertices") + " would pass the limit of " + globalGraphMaxResult + " on the canvas" };
+
+  // What a failure has to put back. The style table and the property table are registered into while the definitions
+  // are built, so they are part of it.
+  const stylesBefore = JSON.stringify(globalGraphSettings.types);
+  const propertiesBefore = JSON.stringify(globalGraphPropertiesPerType);
+  const colorBefore = globalLastColorIndex;
+  const totalEdgesBefore = globalTotalEdges;
+  const verticesBefore = globalResultset.vertices.length;
+  const edgesBefore = globalResultset.edges.length;
+  const selectedBefore = globalCy.elements(":selected").map(function (ele) {
+    return ele.id();
+  });
+  const added = [];
+
+  try {
+    const from = globalCy.getElementById(preview.source).position();
+    const to = globalCy.getElementById(preview.target).position();
+    const length = Math.hypot(to.x - from.x, to.y - from.y);
+    const spacing = (globalGraphSettings.nodeSize || 25) * 3;
+
+    const nodes = [];
+    for (let i = 0; i < missingVertices.length; i++) {
+      const vertex = missingVertices[i].vertex;
+      // Evenly along the line from one endpoint to the other; with both endpoints on one spot, in a row from it
+      const t = missingVertices[i].index / hops;
+      const position =
+        length < 1 ? { x: from.x + spacing * missingVertices[i].index, y: from.y } : { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+      assignTypeColor(vertex.t);
+      assignProperties(vertex);
+      nodes.push({ group: "nodes", data: createVertex(vertex), classes: vertex["t"], position: position });
+    }
+    const connections = [];
+    for (let i = 0; i < missingEdges.length; i++) {
+      assignTypeColor(missingEdges[i].t);
+      assignProperties(missingEdges[i]);
+      connections.push({ group: "edges", data: createEdge(missingEdges[i]), classes: missingEdges[i]["t"] });
+    }
+
+    graphOperationInBatch(function () {
+      for (let i = 0; i < nodes.length; i++) {
+        globalCy.add(nodes[i]);
+        added.push(nodes[i].data.id);
+      }
+      for (let i = 0; i < connections.length; i++) {
+        globalCy.add(connections[i]);
+        added.push(connections[i].data.id);
+      }
+
+      // The styles of any new type, as loadNodeNeighbors() refreshes them, but with no layout: nothing moves
+      const typeStyles = assignStyles();
+      for (const i in typeStyles) globalCy.style().selector(typeStyles[i].selector).style(typeStyles[i].style);
+      setGraphStyles();
+    });
+  } catch (e) {
+    graphOperationInBatch(function () {
+      for (let i = 0; i < added.length; i++) globalCy.getElementById(added[i]).remove();
+      globalCy.elements(":selected").unselect();
+      for (let i = 0; i < selectedBefore.length; i++) globalCy.getElementById(selectedBefore[i]).select();
+    });
+    for (const type in globalGraphSettings.types) delete globalGraphSettings.types[type];
+    Object.assign(globalGraphSettings.types, JSON.parse(stylesBefore));
+    for (const type in globalGraphPropertiesPerType) delete globalGraphPropertiesPerType[type];
+    Object.assign(globalGraphPropertiesPerType, JSON.parse(propertiesBefore));
+    globalLastColorIndex = colorBefore;
+    globalResultset.vertices.length = verticesBefore;
+    globalResultset.edges.length = edgesBefore;
+    globalTotalEdges = totalEdgesBefore;
+    saveGraphTypeStyles();
+    return { ok: false, error: e != null && e.message ? e.message : String(e) };
+  }
+
+  // The canvas accepted everything: publish
+  for (let i = 0; i < missingVertices.length; i++) {
+    globalResultset.vertices.push(missingVertices[i].vertex);
+    globalRenderedVerticesRID[missingVertices[i].vertex.r] = true;
+  }
+  for (let i = 0; i < missingEdges.length; i++) {
+    globalResultset.edges.push(missingEdges[i]);
+    ++globalTotalEdges;
+  }
+
+  // Highlight the whole route: select it, and nothing else. One collection, selected at once: the edge handler of the graph
+  // opens the record editor when exactly one edge is selected at the time it hears of it, which a loop would cause.
+  graphOperationInBatch(function () {
+    let route = globalCy.collection();
+    for (let i = 0; i < preview.steps.length; i++) route = route.union(globalCy.getElementById(preview.steps[i].rid));
+    globalCy.elements(":selected").unselect();
+    route.select();
+  });
+
+  updateGraphStatus(null);
+  return { ok: true, vertices: missingVertices.length, edges: missingEdges.length };
+}
+
 function initGraph() {
   setGraphStyles();
 
