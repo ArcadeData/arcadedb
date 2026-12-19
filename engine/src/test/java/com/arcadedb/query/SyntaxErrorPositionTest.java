@@ -247,6 +247,12 @@ class SyntaxErrorPositionTest {
     assertThat(atTerminator.getColumn()).isEqualTo(5);
     assertThat(atTerminator.getLength()).isZero();
 
+    // the parser fails at the end of the input, which is after the semicolon it was given: still the end of the caller's text
+    final CommandParsingException afterIt = new CommandParsingException("x").setPosition("IF (true) { RETURN 1;", 1, 21, 1);
+    afterIt.rebaseTo("IF (true) { RETURN 1");
+    assertThat(afterIt.getColumn()).isEqualTo("IF (true) { RETURN 1".length());
+    assertThat(afterIt.getLength()).isZero();
+
     final CommandParsingException before = new CommandParsingException("x").setPosition("SELECT FROM V wher x;", 1, 19, 1);
     before.rebaseTo("SELECT FROM V wher x");
     assertThat(before.getLength()).as("a token before the terminator keeps its length").isEqualTo(1);

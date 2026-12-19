@@ -117,8 +117,8 @@ public class CommandParsingException extends ArcadeDBException {
    * a string), so a tail that starts inside a comment or a string literal is no statement and the position is dropped too.
    * <p>
    * The parsed text may also carry what the server adds to a script, a closing semicolon the caller did not type: it is
-   * matched without it, the positions before it do not move, and a failure AT that semicolon is at the end of the caller's
-   * text, with no token of its own.
+   * matched without it, the positions before it do not move, and a failure AT that semicolon, or after it, is at the end
+   * of the caller's text, with no token of its own.
    * <p>
    * Idempotent: once rebased, the exception refers to {@code text} and rebasing onto it again changes nothing.
    *
@@ -149,9 +149,14 @@ public class CommandParsingException extends ArcadeDBException {
       return;
     }
 
-    // the semicolon was added: a token that starts on it is not in the text of the caller
-    if (!text.startsWith(parsedText, offset) && isAtLastCharacter())
-      length = 0;
+    // the semicolon was added: a failure on it, or after it (the end of the input), is at the end of the caller's text
+    if (!text.startsWith(parsedText, offset)) {
+      final int terminatorColumn = terminatorColumnIfReached();
+      if (terminatorColumn >= 0) {
+        column = terminatorColumn;
+        length = 0;
+      }
+    }
 
     // what is in front of the parsed text: the lines it adds, and on the first line the code points before the text
     int addedLines = 0;
@@ -220,8 +225,11 @@ public class CommandParsingException extends ArcadeDBException {
     return quote != 0;
   }
 
-  /** Whether the failure starts on the last character of the parsed text, in the line and the code points of the parser. */
-  private boolean isAtLastCharacter() {
+  /**
+   * The column of the last character of the parsed text, in the code points of the parser, when the failure starts on it or
+   * after it on its line, else -1.
+   */
+  private int terminatorColumnIfReached() {
     final int last = parsedText.length() - 1;
     int lastLine = 1;
     int lineStart = 0;
@@ -230,7 +238,8 @@ public class CommandParsingException extends ArcadeDBException {
         ++lastLine;
         lineStart = i + 1;
       }
-    return line == lastLine && column == parsedText.codePointCount(lineStart, last);
+    final int lastColumn = parsedText.codePointCount(lineStart, last);
+    return line == lastLine && column >= lastColumn ? lastColumn : -1;
   }
 
   private void clearPosition() {
