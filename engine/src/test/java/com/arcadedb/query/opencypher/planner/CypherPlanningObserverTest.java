@@ -37,7 +37,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** The test-only observer of the openCypher plan decisions (#15724). */
 class CypherPlanningObserverTest extends TestHelper {
-  private final List<String> events = new ArrayList<>();
+  private final List<String>           events = new ArrayList<>();
+  /** A shadow run (#15724) keeps its observer installed for the whole run: restored after each test. */
+  private       CypherPlanningObserver previous;
 
   @BeforeEach
   void graph() {
@@ -48,6 +50,7 @@ class CypherPlanningObserverTest extends TestHelper {
       for (int i = 0; i < 3; i++)
         database.newVertex("A").set("id", i).save().newEdge("R", database.newVertex("B").set("id", i).save()).save();
     });
+    previous = CypherPlanningObserver.installed();
     CypherPlanningObserver.install(new CypherPlanningObserver() {
       @Override
       public void routed(final DatabaseInternal db, final CypherStatement statement, final Map<String, Object> parameters,
@@ -65,7 +68,7 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @AfterEach
   void uninstall() {
-    CypherPlanningObserver.install(null);
+    CypherPlanningObserver.install(previous);
   }
 
   @Test
