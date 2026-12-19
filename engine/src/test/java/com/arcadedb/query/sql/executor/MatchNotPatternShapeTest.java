@@ -31,8 +31,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * The shape of the paths of a SQL MATCH: a hop of a NOT pattern that has no node written after it ({@code NOT {as: x}.out('E')}, the natural
  * way to say "x has no such edge") failed with a NullPointerException, because the planner gave an alias to the unwritten nodes of the
- * positive paths only; a path that starts with a method or an arrow, or one that writes a node after a dot, failed with a NullPointerException
- * at planning or execution time, where the parser can say what is wrong.
+ * positive paths only (fixed by issue #14857, these cases pin more shapes of it); a path that starts with a method or an arrow, or one that
+ * writes a node after a dot, failed with a NullPointerException at planning or execution time, where the parser can say what is wrong
+ * (issue #15113).
  */
 class MatchNotPatternShapeTest extends TestHelper {
 

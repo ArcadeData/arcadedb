@@ -22,8 +22,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 
-import java.util.Objects;
-
 public abstract class BaseRecord implements Record {
   protected final DatabaseInternal database;
   protected       RID              rid;
@@ -166,8 +164,21 @@ public abstract class BaseRecord implements Record {
       return false;
 
     final RID pRID = ((Identifiable) o).getIdentity();
+    if (rid != null || pRID != null)
+      return rid != null && rid.equals(pRID);
 
-    return Objects.equals(rid, pRID);
+    // NEITHER HAS AN IDENTITY: A RECORD THAT WAITS FOR ONE (A NEW DOCUMENT, VERTEX OR EDGE, OR ONE WHOSE CREATION WAS ROLLED BACK) IS EQUAL TO
+    // ITSELF ONLY, WHICH IS WHAT ITS IDENTITY HASH CODE SAYS. TWO NULL IDENTITIES USED TO MAKE ANY TWO NEW RECORDS EQUAL, A DOCUMENT AND A
+    // VERTEX INCLUDED, WITH DIFFERENT HASH CODES. A RECORD THAT WILL NEVER HAVE ONE (A DETACHED COPY OF AN EMBEDDED DOCUMENT) KEEPS COMPARING
+    // WITH ITS KIND, WHICH STILL DISAGREES WITH ITS IDENTITY HASH CODE (TRACKED BY THE FOLLOW-UP ISSUE #15280)
+    return !isAwaitingIdentity() && !(o instanceof BaseRecord other && other.isAwaitingIdentity());
+  }
+
+  /**
+   * Whether this record is one the application creates and saves, so that it has no identity only until then.
+   */
+  protected boolean isAwaitingIdentity() {
+    return false;
   }
 
   @Override

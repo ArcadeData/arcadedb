@@ -23,6 +23,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.List;
 import java.util.stream.IntStream;
@@ -81,6 +82,7 @@ public class AlgoKCore extends AbstractAlgoProcedure {
     final String[] relTypes = extractRelTypes(argOrDefault(args, 0, null), context);
 
     final Database db = context.getDatabase();
+    final WorkGuard guard = newWorkGuard(context);
 
     final GraphData graph = loadGraph(db, null, relTypes, context);
 
@@ -88,7 +90,10 @@ public class AlgoKCore extends AbstractAlgoProcedure {
     final int n = graph.nodeCount;
     if (n == 0)
       return Stream.empty();
+    // The core number is defined on the simple undirected graph: a reciprocal or a parallel relationship is one neighbour and a
+    // self-loop is none, where the raw BOTH rows list them as extra degree (issue #14776)
     final int[][] adj = graph.adjacency(Vertex.DIRECTION.BOTH, relTypes);
+    toSimpleNeighbourSets(adj, guard);
 
     // Batagelj-Zaversnik O(V+E) k-core algorithm with bucket sort
     final int[] core = new int[n];

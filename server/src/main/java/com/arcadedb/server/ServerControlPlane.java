@@ -50,8 +50,11 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
+import com.arcadedb.server.security.SecurityDefinitionCheck;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
@@ -1156,6 +1159,8 @@ public class ServerControlPlane {
    */
   public ServerDatabase createDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
+    // Refused before anything is submitted to the cluster: a database no HTTP request can address is created nowhere (issue #14612)
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     final HAServerPlugin ha = server.getHA();
     if (ha != null && ha.createDatabaseInCluster(databaseName)) {
@@ -1214,10 +1219,36 @@ public class ServerControlPlane {
       if (!server.isDatabaseOfServer(databaseName))
         throw new IllegalArgumentException("Database '" + databaseName + "' does not exist");
 
-      dropDatabaseClusterWide(server.getDatabaseForOperator(databaseName), databaseName);
+      dropOpenedOrUnreadable(databaseName);
     } finally {
       server.getBackupCoordinator().end(databaseName, Operation.DROP);
     }
+  }
+
+  /**
+   * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
+   * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
+   * replicated log to tell.
+   * <p>
+   * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
+   * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
+   * unreadable copy on an HA node still fails here with the error of the open.
+   */
+  private void dropOpenedOrUnreadable(final String databaseName) {
+    final ServerDatabase database;
+    try {
+      database = server.getDatabaseForOperator(databaseName);
+    } catch (final RuntimeException e) {
+      final JSONException unreadable = ArcadeDBServer.unreadableFilesCause(e);
+      if (unreadable != null && server.getHA() == null && !server.isHARequested()) {
+        LogManager.instance().log(this, Level.WARNING, "Dropping database '%s', which cannot be opened: its files cannot be read (%s)",
+            null, databaseName, unreadable.getMessage());
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
+      throw e;
+    }
+    dropDatabaseClusterWide(database, databaseName);
   }
 
   /**
@@ -1494,11 +1525,12 @@ public class ServerControlPlane {
 
     final JSONObject json = new JSONObject(user.toString());
 
-    final String userPassword = json.getString("password");
+    final String name = json.getString("name");
+    // A body without a password is refused by the validation below, like any other password a user cannot be created with
+    final String userPassword = json.getString("password", null);
 
-    // Enforce the single shared credentials policy (min length 8, correct message) used by the REST
-    // create-user path, instead of a divergent off-by-one length check.
-    server.getSecurity().getCredentialsValidator().validateCredentials(json.getString("name"), userPassword);
+    // The same validation both routes that create a user apply, so they cannot drift apart (issue #14075).
+    validateNewUser(name, userPassword);
 
     json.put("password", server.getSecurity().encodePassword(userPassword));
 
@@ -1506,6 +1538,46 @@ public class ServerControlPlane {
     // The HA-vs-local decision, and the read-compute-submit serialisation it needs, live in ServerSecurity
     // so the REST /api/v1/server/users handlers replicate through exactly the same path (issue #6808).
     server.getSecurity().createUserClusterWide(json);
+  }
+
+  /**
+   * The name and the password a new user must have, checked the same way by the two routes that create a user: the REST route
+   * ({@code POST /api/v1/server/users}) and the {@code create user} server command ({@code POST /api/v1/server}).
+   * <p>
+   * They are one operation with two spellings, so they must answer the same thing for the same request: a name shorter than the
+   * policy allows, a name in the reserved {@code apitoken:} namespace, a name the whitespace rules refuse - all of them were
+   * accepted by one route and refused by the other, and the one that accepted them created a user the server itself refuses to
+   * create (issue #14075).
+   * <p>
+   * Every refusal is an {@link IllegalArgumentException}, so every protocol answers it as the caller's mistake and not as a
+   * server fault.
+   *
+   * @throws IllegalArgumentException when the name or the password is not one a user can be created with
+   */
+  public void validateNewUser(final String name, final String password) {
+    if (name == null || name.isBlank())
+      throw new IllegalArgumentException("User name is required");
+
+    // The whitespace rules, the control characters and the reserved 'apitoken:' prefix: one place, so every route that
+    // stores a user name refuses the same ones.
+    final String nameProblem = UserNameCheck.storedNameProblem(name);
+    if (nameProblem != null)
+      throw new IllegalArgumentException("The user name " + nameProblem);
+
+    // Not left to the policy below, which is pluggable: a user is never created without a password, whatever the
+    // validator in force accepts.
+    if (password == null || password.isEmpty())
+      throw new IllegalArgumentException("User password is required");
+
+    try {
+      // The server's own credentials policy - the length of the name and of the password among it - is a pluggable validator,
+      // so it is asked here and not re-implemented.
+      server.getSecurity().getCredentialsValidator().validateCredentials(name, password);
+    } catch (final ServerSecurityException e) {
+      // A credential the shared policy refuses is a malformed request, not a permission the caller lacks: the caller can fix
+      // it and send it again. 400, like every other malformed body, and the same answer on both routes.
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
   }
 
   public void dropUser(final String userName) {
@@ -1550,8 +1622,15 @@ public class ServerControlPlane {
       updatedConfig.put("password", security.encodePassword(newPassword));
     }
 
-    if (newDatabases != null)
+    if (newDatabases != null) {
+      // Before anything is stored or replicated, and only on what the caller sent: a group list holding anything but names
+      // failed every request of the user that reached a database (issue #14594). The stored half is not checked here, so a
+      // password change of a user whose stored grants predate the check still goes through
+      final String problem = SecurityDefinitionCheck.userDatabasesProblem(newDatabases);
+      if (problem != null)
+        throw new IllegalArgumentException(problem);
       updatedConfig.put("databases", newDatabases);
+    }
 
     security.updateUserClusterWide(updatedConfig);
   }
@@ -1618,6 +1697,13 @@ public class ServerControlPlane {
       throw new IllegalArgumentException("Database name is required");
     if (name == null || name.isBlank())
       throw new IllegalArgumentException("Group name is required");
+
+    // Before anything is saved or replicated: a group the permission evaluator cannot read is not stored. An access name the
+    // engine does not know (issue #14077) or a type entry without a readable access list (issue #14594) was stored as it was
+    // written, listed back as a valid group, and only failed when it was used, by every request of every member of the group
+    final String problem = SecurityDefinitionCheck.groupProblem(groupConfig);
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
 
     final JSONObject normalized = new JSONObject();
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
@@ -1734,7 +1820,7 @@ public class ServerControlPlane {
 
     final JSONObject effectivePermissions = permissions != null ? permissions : new JSONObject();
 
-    final String validationError = validateTokenPermissions(effectivePermissions);
+    final String validationError = SecurityDefinitionCheck.tokenPermissionsProblem(effectivePermissions);
     if (validationError != null)
       throw new IllegalArgumentException(validationError);
 
@@ -1775,44 +1861,6 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
-  }
-
-  private static final Set<String> VALID_TOKEN_ACCESS_VALUES = Set.of(
-      "createRecord", "readRecord", "updateRecord", "deleteRecord");
-
-  /**
-   * Checks the shape of a token's permission document, returning the complaint or null. It is a
-   * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
-   * while an access verb outside the four the engine defines is not, because it would silently grant
-   * nothing.
-   */
-  private static String validateTokenPermissions(final JSONObject permissions) {
-    if (permissions.has("types")) {
-      if (!(permissions.get("types") instanceof final JSONObject types))
-        return "'permissions.types' must be a JSON object";
-
-      for (final String typeName : types.keySet()) {
-        if (!(types.get(typeName) instanceof final JSONObject typeObj))
-          return "'permissions.types." + typeName + "' must be a JSON object";
-
-        if (typeObj.has("access")) {
-          if (!(typeObj.get("access") instanceof final JSONArray access))
-            return "'permissions.types." + typeName + ".access' must be a JSON array";
-
-          for (int i = 0; i < access.length(); i++) {
-            final String value = access.getString(i);
-            if (!VALID_TOKEN_ACCESS_VALUES.contains(value))
-              return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + VALID_TOKEN_ACCESS_VALUES;
-          }
-        }
-      }
-    }
-
-    if (permissions.has("database") && !(permissions.get("database") instanceof JSONArray))
-      return "'permissions.database' must be a JSON array";
-
-    return null;
   }
 
   /**
@@ -2160,9 +2208,13 @@ public class ServerControlPlane {
 
   private JSONObject executeImmediateBackup(final String databaseName) {
     final Path dbBackupPath = resolveBackupDirectory().resolve(databaseName);
+    // Resolved before the catch-all below, as the sibling commands of the handler ('align', 'close', 'open database')
+    // resolve it: a name that is no database (DatabaseNotFoundException, 404) or one the server cannot serve now
+    // (DatabaseNotAvailableException: being dropped, awaiting HA recovery, 503) is the resolver's own refusal and must
+    // reach the caller as it is. Wrapped in a RuntimeException, every one of them read as a 500 server fault (issue #14074)
+    final Database database = server.getDatabaseForOperator(databaseName);
     try {
       // Perform backup using reflection (same as BackupTask)
-      final Database database = server.getDatabaseForOperator(databaseName);
       final Class<?> clazz = Class.forName("com.arcadedb.integration.backup.Backup");
 
       final String backupFileName = server.getBackupCoordinator().newArchiveName(databaseName);
@@ -2465,8 +2517,9 @@ public class ServerControlPlane {
 
     validateClientRestoreImportUrl(url);
 
-    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx).
-    server.checkDatabaseNameIsValid(databaseName);
+    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx). The name is a NEW database's, so it
+    // must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.RESTORE);
     try {
@@ -2513,8 +2566,8 @@ public class ServerControlPlane {
 
     // The target is a caller-supplied name that becomes a directory under SERVER_DATABASE_DIRECTORY,
     // exactly as 'restore database' name is; validating only the latter left this one able to escape
-    // the directory (issue #7308).
-    server.checkDatabaseNameIsValid(targetDatabase);
+    // the directory (issue #7308). A new database's name must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(targetDatabase);
 
     final Path backupFile = resolveBackupFile(databaseName, fileName);
 
@@ -2617,7 +2670,7 @@ public class ServerControlPlane {
     // Validate BEFORE creating the database so a rejected URL leaves no empty database behind.
     validateClientRestoreImportUrl(url);
 
-    server.checkDatabaseNameIsValid(databaseName);
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.IMPORT);
     try {
@@ -2951,7 +3004,7 @@ public class ServerControlPlane {
    * every peer including this one, rather than performed locally behind the cluster's back.
    */
   private void dropDatabaseForRestore(final String databaseName) {
-    dropDatabaseClusterWide(server.getDatabaseForOperator(databaseName), databaseName);
+    dropOpenedOrUnreadable(databaseName);
   }
 
   /**
