@@ -20,6 +20,7 @@ package com.arcadedb.server.http;
 
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.remote.RemoteDatabase;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -160,6 +161,55 @@ class HttpBasicAuthTest {
     }
 
     private record Response(int status, String body) {
+    }
+  }
+
+  /**
+   * RFC 9110 11.1: the authentication scheme of an {@code Authorization} header is case-insensitive, and it is a whole token. The
+   * handler matched it with {@code startsWith("Basic")}, so {@code basic <credentials>} was refused as "Authentication not
+   * supported" and so was {@code bearer <token>}, while {@code Basicxyz} was taken for Basic.
+   */
+  @Nested
+  class SchemeIsCaseInsensitive extends BaseGraphServerTest {
+
+    private String credentials() {
+      return Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void basicIsRecognisedInAnyCase() throws Exception {
+      for (final String scheme : new String[] { "Basic", "basic", "BASIC", "bAsIc" })
+        assertThat(status("/api/v1/databases", scheme + " " + credentials())).as(scheme).isEqualTo(200);
+    }
+
+    @Test
+    void bearerIsRecognisedInAnyCase() throws Exception {
+      final HttpURLConnection login = (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/login")).toURL().openConnection();
+      login.setRequestMethod("POST");
+      login.setRequestProperty("Authorization", "Basic " + credentials());
+      assertThat(login.getResponseCode()).isEqualTo(200);
+      final String token = new JSONObject(new String(login.getInputStream().readAllBytes(),
+          StandardCharsets.UTF_8)).getString("token");
+
+      for (final String scheme : new String[] { "Bearer", "bearer", "BEARER" })
+        assertThat(status("/api/v1/databases", scheme + " " + token)).as(scheme).isEqualTo(200);
+    }
+
+    @Test
+    void aSchemeIsAWholeToken() throws Exception {
+      assertThat(status("/api/v1/databases", "Basicx " + credentials())).isEqualTo(401);
+      assertThat(status("/api/v1/databases", "Basic" + credentials())).isEqualTo(401);
+      assertThat(status("/api/v1/databases", "Bearerx abc")).isEqualTo(401);
+    }
+
+    private int status(final String path, final String authorization) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(path)).toURL().openConnection();
+      connection.setRequestProperty("Authorization", authorization);
+      try {
+        return connection.getResponseCode();
+      } finally {
+        connection.disconnect();
+      }
     }
   }
 
