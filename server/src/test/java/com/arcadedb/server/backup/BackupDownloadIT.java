@@ -447,7 +447,6 @@ class BackupDownloadIT extends BaseGraphServerTest {
     placeArchive(getDatabaseName(), "small.zip", randomBytes(10));
     final ContextConfiguration config = getServer(0).getConfiguration();
     final Object previous = config.getValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT);
-    config.setValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT, 500);
     final List<String> log = new CopyOnWriteArrayList<>();
     final Logger logger = captureLog(log);
     final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
@@ -455,6 +454,8 @@ class BackupDownloadIT extends BaseGraphServerTest {
       if (secondStream)
         assertThat(client.send(request(getDatabaseName(), "small.zip").build(), HttpResponse.BodyHandlers.ofByteArray()).statusCode())
             .isEqualTo(200);
+      // Only now: on a loaded machine the download above could exceed it
+      config.setValue(GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT, 500);
       try (final BackupArchiveReadProbe probe = new BackupArchiveReadProbe(() -> {
       })) {
         final HttpResponse<InputStream> response = client.send(request(getDatabaseName(), "unread2.zip").build(),

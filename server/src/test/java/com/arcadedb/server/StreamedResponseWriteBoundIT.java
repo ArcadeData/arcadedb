@@ -20,6 +20,8 @@ package com.arcadedb.server;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ai.AiConfiguration;
 import org.awaitility.Awaitility;
@@ -53,7 +55,9 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -140,6 +144,8 @@ class StreamedResponseWriteBoundIT extends BaseGraphServerTest {
         db.newDocument("Huge15629").set("n", i).set("payload", padding).save();
     });
 
+    final CountDownLatch givenUp = new CountDownLatch(1);
+    final Logger logger = onWriteGivenUp(givenUp);
     final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
     try {
       if (secondStream)
@@ -149,17 +155,52 @@ class StreamedResponseWriteBoundIT extends BaseGraphServerTest {
       assertThat(response.statusCode()).isEqualTo(200);
       assertThat(response.version()).isEqualTo(HttpClient.Version.HTTP_2);
 
-      // Nothing is read and the client stays connected: the worker leaves only if the server gives up by itself
-      Awaitility.await().atMost(60, TimeUnit.SECONDS).until(StreamedResponseWriteBoundIT::isAWorkerWriting);
+      // Nothing is read and the client stays connected: the worker leaves only if the server gives up by itself. The warning says that
+      // it did, whenever that is: a worker is blocked for one budget only, which a poll on a loaded machine can miss
+      assertThat(givenUp.await(60, TimeUnit.SECONDS)).as("the server must give up on the response").isTrue();
       Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> !isAWorkerWriting());
       try (final InputStream body = response.body()) {
         assertThatThrownBy(body::readAllBytes).as("the response must not look complete").isInstanceOf(IOException.class);
       }
     } finally {
       client.shutdownNow();
+      LogManager.instance().setLogger(logger);
     }
     assertThat(HttpClient.newHttpClient().send(queryRequest("select 1 as one"), HttpResponse.BodyHandlers.ofString()).statusCode())
         .as("the server still answers").isEqualTo(200);
+  }
+
+  /** Counts {@code givenUp} down when a response is given up on, and answers the logger to put back. */
+  private static Logger onWriteGivenUp(final CountDownLatch givenUp) {
+    final Logger previous = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(new Logger() {
+      @Override
+      public void log(final Object r, final Level level, final String message, final Throwable e, final String context, final Object a1,
+          final Object a2, final Object a3, final Object a4, final Object a5, final Object a6, final Object a7, final Object a8,
+          final Object a9, final Object a10, final Object a11, final Object a12, final Object a13, final Object a14, final Object a15,
+          final Object a16, final Object a17) {
+        previous.log(r, level, message, e, context, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17);
+        check(message);
+      }
+
+      @Override
+      public void log(final Object r, final Level level, final String message, final Throwable e, final String context,
+          final Object... args) {
+        previous.log(r, level, message, e, context, args);
+        check(message);
+      }
+
+      @Override
+      public void flush() {
+        previous.flush();
+      }
+
+      private void check(final String message) {
+        if (message.contains("could not be written for"))
+          givenUp.countDown();
+      }
+    });
+    return previous;
   }
 
   private static boolean isAWorkerWriting() {

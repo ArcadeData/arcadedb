@@ -49,19 +49,20 @@ import java.util.logging.Level;
  * <p>
  * Every streamed response this server writes - the NDJSON answer of {@code POST /api/v1/batch}, the NDJSON query
  * encoding of {@code /query} and {@code /command}, the Server-Sent Events of the AI chat and of the long-running
- * server commands, and a follower's relay of any of them - is written through a blocking {@code write()} on a
- * worker thread, and its size is not bounded by anything the server controls: it grows with the size of a load,
- * of a result set, of a conversation. A client that stops reading (an exception in its own row loop, a paused
- * debugger, a proxy that went away, a client that uploads everything before reading anything) stops draining the
- * socket; once the buffers between the two fill, the server blocks inside that {@code write()}, and the worker
+ * server commands, a follower's relay of any of them, and the download of a backup archive - is written through a
+ * blocking {@code write()} on a worker thread, and its size is not bounded by anything the server controls: it grows
+ * with the size of a load, of a result set, of a conversation, of a database. A client that stops reading (an exception
+ * in its own row loop, a paused debugger, a proxy that went away, a client that uploads everything before reading
+ * anything) stops draining the socket; once the buffers between the two fill, the server blocks inside that {@code write()}, and the worker
  * thread is held for as long as the client keeps the connection open.
  * <p>
  * The bound does NOT prevent the stall - nothing that does not know the buffer sizes can - it converts it into a
- * failure with a diagnosis: the connection is closed, the blocked call fails with an {@link IOException}, and the
+ * failure with a diagnosis: the response is ended, the blocked call fails with an {@link IOException}, and the
  * worker thread is released.
  * <p>
  * A client that reads while it is written to never arms anything that fires, so nothing about the cadence or the
- * content of a stream changes for it. And the timer exists only while a write is in progress, so a long pause
+ * content of a stream changes for it. On HTTP/2 progress also depends on the client granting window, so a client that
+ * reads very slowly can be cut. And the timer exists only while a write is in progress, so a long pause
  * BETWEEN two writes - a commit between two batch progress lines, a slow query producing its next row, a tool call
  * between two chat events - never trips it.
  * <p>
@@ -130,7 +131,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
   }
 
   /**
-   * The watchdog that bounds one blocking write of a streamed response on this exchange: it closes the connection
+   * The watchdog that bounds one blocking write of a streamed response on this exchange: it ends the response
    * when the write has made no progress for the budget, which is what turns an indefinite block into an I/O failure
    * the caller can report.
    * <p>
@@ -152,14 +153,12 @@ public final class WriteBoundedOutputStream extends OutputStream {
    * never have the connection closed under the request that follows it on the same keep-alive connection:
    * whichever of the two wins the flag, the other does nothing.
    * <p>
-   * Closing the CONNECTION is the only lever a streamed response has - a body already on the wire cannot be
-   * retracted - and it is the same lever Undertow's own write-timeout conduit pulls.
+   * On HTTP/1.1 closing the CONNECTION is the only way to end a streamed response early - a body already on the wire
+   * cannot be retracted - and it is the same lever Undertow's own write-timeout conduit pulls.
    * <p>
    * On HTTP/2 closing the {@link ServerConnection} is not enough (issue #15629): it resets the stream but does not wake the thread
    * waiting to write to it, and on a request that came as an {@code h2c} upgrade it fails before it resets anything. So there the
-   * response's own stream is closed, which does both. The frame it had queued cannot be sent any more, and Undertow ends the whole
-   * connection when it comes to that frame, so the sibling streams multiplexed on it may end too; the alternative is holding a worker
-   * thread for a peer that has stopped reading.
+   * response's own stream is ended, which does both, and the connection normally survives with its other streams.
    * <p>
    * To be called before the response is started, which is when the stream can be had.
    *
@@ -222,7 +221,7 @@ public final class WriteBoundedOutputStream extends OutputStream {
 
     private void giveUp() {
       LogManager.instance().log(WriteBoundedOutputStream.class, Level.WARNING,
-          "%s could not be written for %,d ms - the client is not reading it - so the connection is closed "
+          "%s could not be written for %,d ms - the client is not reading it - so the response is ended "
               + "rather than holding a worker thread indefinitely. Raise '%s' to allow a longer block", null,
           capitalize(what.get()), timeoutMs, GlobalConfiguration.SERVER_HTTP_STREAMING_WRITE_TIMEOUT.getKey());
 
