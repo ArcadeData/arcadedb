@@ -515,6 +515,31 @@ class ResultToJsonTest extends TestHelper {
   }
 
   @Test
+  void aProjectionRowWritesADateAsTheRecordRowDoesForEveryDateImplementation() {
+    final LocalDate[] days = { LocalDate.of(2026, 1, 2), LocalDate.of(1969, 12, 31) };
+    int i = 0;
+    for (final Class<?> impl : List.of(java.time.LocalDateTime.class, java.util.Date.class, java.util.Calendar.class)) {
+      ((com.arcadedb.database.DatabaseInternal) database).getSerializer().setDateImplementation(impl);
+      for (final LocalDate day : days) {
+        final String type = "TImpl13129_" + (i++);
+        database.command("sql", "CREATE DOCUMENT TYPE " + type);
+        database.command("sql", "CREATE PROPERTY " + type + ".day DATE");
+        database.command("sql", "CREATE PROPERTY " + type + ".ts DATETIME");
+        database.transaction(() -> database.newDocument(type).set("day", day)
+            .set("ts", LocalDateTime.of(day, LocalTime.of(3, 4, 5))).save());
+
+        final JSONObject record = json("SELECT FROM " + type);
+        assertThat(record.getLong("day")).as(impl + " record").isEqualTo(day.toEpochDay());
+        for (final String sql : List.of("SELECT day, ts FROM " + type, "SELECT *, 1 AS one FROM " + type)) {
+          final JSONObject projection = json(sql);
+          assertThat(projection.get("day")).as(impl + " " + sql).isEqualTo(record.get("day"));
+          assertThat(projection.get("ts")).as(impl + " " + sql).isEqualTo(record.get("ts"));
+        }
+      }
+    }
+  }
+
+  @Test
   void aProjectionRowWritesADateBeforeTheEpochAsNegativeDays() {
     database.command("sql", "CREATE DOCUMENT TYPE T13129b");
     database.command("sql", "CREATE PROPERTY T13129b.day DATE");
