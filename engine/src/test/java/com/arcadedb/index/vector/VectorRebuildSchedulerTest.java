@@ -219,7 +219,8 @@ class VectorRebuildSchedulerTest extends TestHelper {
 
       Awaitility.await("the task re-armed for the rest of the window rebuilds").atMost(BUILDS).untilAsserted(() -> {
         assertThat(stat(index, "graphRebuildCount")).isEqualTo(builds + 1);
-        assertThat(stat(index, "deltaVectorsCount")).isZero();
+        // The rebuild drains the delta except the vectors its graph left unreachable, served from it (#7190, #15718)
+        assertThat(stat(index, "deltaVectorsCount")).isEqualTo(stat(index, "unreachableGraphNodes"));
       });
       assertThat(log.levelsOf("Inactivity timeout expired")).containsExactly(Level.INFO);
     }
