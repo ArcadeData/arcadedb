@@ -307,9 +307,38 @@
                     </button>
 
                     <div class="collapse navbar-collapse" id="navbarSupportedContent">
-                      <div class="d-flex my-2 my-lg-0">
-                        <input id="inputGraphSearch" class="form-control me-sm-2" type="search" placeholder="Search" aria-label="Search" autocomplete="off" />
-                        <button class="btn btn-secondary" data-on-click="searchInGraph" href="#"><i class="fa fa-search"></i></button>
+                      <div class="d-flex my-2 my-lg-0 position-relative">
+                        <input
+                          id="inputGraphSearch"
+                          class="form-control me-sm-2"
+                          type="search"
+                          placeholder="Find a vertex"
+                          aria-label="Find a vertex on the canvas or in the database"
+                          aria-controls="graphFinderPanel"
+                          aria-expanded="false"
+                          autocomplete="off"
+                        />
+                        <button class="btn btn-secondary" data-on-click="searchInGraph" href="#" title="Select every vertex on the canvas that matches" aria-label="Select all matches"><i class="fa fa-search"></i></button>
+                        <div id="graphFinderPanel" class="graph-finder-panel" hidden>
+                          <div id="graphFinderRows" class="graph-finder-rows list-group list-group-flush"></div>
+                          <div class="graph-finder-footer">
+                            <button
+                              type="button"
+                              id="graphFinderToggle"
+                              class="btn btn-sm btn-outline-secondary"
+                              data-on-click="graphFinderToggleDatabase"
+                              aria-expanded="false"
+                              aria-controls="graphFinderControls"
+                            >
+                              <i class="fa fa-database"></i> Search database
+                            </button>
+                            <div id="graphFinderControls" class="graph-finder-controls" hidden>
+                              <select id="graphFinderSource" class="form-select form-select-sm" aria-label="What to search the database with"></select>
+                              <button type="button" id="graphFinderRun" class="btn btn-sm btn-primary" data-on-click="graphFinderSearchDatabase">Search</button>
+                            </div>
+                            <div id="graphFinderNotice" class="graph-finder-notice small text-muted" role="status"></div>
+                          </div>
+                        </div>
                       </div>
                       <ul class="navbar-nav me-auto">
                         <li class="nav-item"></li>

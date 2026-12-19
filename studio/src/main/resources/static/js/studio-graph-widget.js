@@ -125,6 +125,12 @@ function renderGraph() {
     style: { "border-width": 3, "border-style": "dashed", "border-color": "#555" },
   });
 
+  // THE VERTEX THE FINDER JUST CENTRED ON; BEFORE :selected SO SELECTION STILL WINS
+  styles.push({
+    selector: "node.finder-hit",
+    style: { "border-width": 6, "border-color": "#f0ad4e" },
+  });
+
   // ADD SELECTED STYLES TO GET PRIORITY OVER OTHER STYLES
   styles.push({
     selector: "node:selected",
@@ -169,8 +175,13 @@ function renderGraph() {
 /**
  * Appends new query results to the existing graph (cumulative mode).
  * Skips vertices/edges already present. Runs layout on new nodes only.
+ *
+ * @param options optional. position: { x, y } puts the added vertex exactly there and skips the layout, for a caller
+ *                that has to know where it landed (the vertex finder centres the canvas on the vertex it added; an
+ *                animated layout would still be moving it)
  */
-function appendToGraph(newResult) {
+function appendToGraph(newResult, options) {
+  var position = options != null ? options.position : null;
   if (globalCy == null || newResult == null) return;
 
   var added = [];
@@ -186,7 +197,9 @@ function appendToGraph(newResult) {
     globalResultset.vertices.push(vertex);
     globalRenderedVerticesRID[rid] = true;
 
-    var node = globalCy.add([{ group: "nodes", data: createVertex(vertex), classes: vertex["t"] }]);
+    var definition = { group: "nodes", data: createVertex(vertex), classes: vertex["t"] };
+    if (position != null) definition.position = { x: position.x, y: position.y };
+    var node = globalCy.add([definition]);
     added.push(node[0]);
   }
 
@@ -211,23 +224,194 @@ function appendToGraph(newResult) {
       globalResultset.records.push(newResult.records[i]);
 
   if (added.length > 0) {
-    // Run layout only on the new nodes so existing positions are preserved
-    var newCollection = globalCy.collection(added);
-    newCollection.layout({
-      name: "fcose",
-      animate: true,
-      animationDuration: 300,
-      nodeSeparation: globalGraphSettings.graphSpacing * 3,
-      idealEdgeLength: globalGraphSettings.graphSpacing * 3,
-      quality: "default",
-      randomize: true,
-      fit: false
-    }).run();
+    // Run layout only on the new nodes so existing positions are preserved, unless the caller placed them itself
+    if (position == null) {
+      var newCollection = globalCy.collection(added);
+      newCollection.layout({
+        name: "fcose",
+        animate: true,
+        animationDuration: 300,
+        nodeSeparation: globalGraphSettings.graphSpacing * 3,
+        idealEdgeLength: globalGraphSettings.graphSpacing * 3,
+        quality: "default",
+        randomize: true,
+        fit: false
+      }).run();
+    }
 
     setGraphStyles();
   }
 
   updateGraphStatus(null);
+}
+
+/**
+ * Adds the missing part of a previewed shortest path (see graphPathDescribe() in studio-graph-functions.js) and
+ * highlights the whole route. Returns { ok: true, vertices, edges } or { ok: false, error }; on { ok: false } the graph,
+ * its maps and counters, the type styles and the selection are exactly as they were.
+ *
+ * What is missing is decided here, from the canvas as it is NOW, not from what the preview showed: the preview may be
+ * older than an edit. Before anything is touched the edges' endpoints and globalGraphMaxResult are checked again. An
+ * endpoint that was chosen by name and is not on the canvas is added like any other missing vertex. The new vertices
+ * are positioned along the line between the endpoints when both are loaded, otherwise in a row from the one that is
+ * (or around the middle of the view when neither is); no layout runs, so nothing that is loaded or pinned moves. They
+ * are added with the edges in one batch, and only after the canvas accepted them are
+ * the result arrays, the RID map and the counts published.
+ */
+function commitPathPreview(preview) {
+  if (globalCy == null || globalResultset == null || preview == null || !Array.isArray(preview.steps)) return { ok: false, error: "There is no graph to add the path to" };
+
+  const onCanvas = function (rid) {
+    return globalCy.getElementById(rid).nonempty();
+  };
+  const endpointWasMissing = !onCanvas(preview.source) || !onCanvas(preview.target);
+
+  const missingVertices = [];
+  const missingEdges = [];
+  const incoming = {};
+  let hops = 0;
+  let vertexIndex = 0;
+  for (let i = 0; i < preview.steps.length; i++) {
+    const step = preview.steps[i];
+    if (step.kind === "vertex") {
+      if (!onCanvas(step.rid)) {
+        if (step.vertex == null) return { ok: false, error: "A vertex of the path was not returned by the database" };
+        missingVertices.push({ vertex: step.vertex, index: vertexIndex });
+        incoming[step.rid] = true;
+      }
+      vertexIndex++;
+    } else {
+      hops++;
+      if (globalCy.getElementById(step.rid).empty()) {
+        if (step.edge == null) return { ok: false, error: "An edge of the path was not returned by the database" };
+        missingEdges.push(step.edge);
+      }
+    }
+  }
+  for (let i = 0; i < missingEdges.length; i++) {
+    const hop = missingEdges[i];
+    if (!(onCanvas(hop.o) || incoming[hop.o]) || !(onCanvas(hop.i) || incoming[hop.i]))
+      return { ok: false, error: "An edge of the path has an endpoint that is neither on the canvas nor part of the path" };
+  }
+  if (globalGraphMaxResult > 0 && Object.keys(globalRenderedVerticesRID).length + missingVertices.length > globalGraphMaxResult)
+    return { ok: false, error: "Adding " + missingVertices.length + (missingVertices.length === 1 ? " vertex" : " vertices") + " would pass the limit of " + globalGraphMaxResult + " on the canvas" };
+
+  // What a failure has to put back. The style table and the property table are registered into while the definitions
+  // are built, so they are part of it.
+  const stylesBefore = JSON.stringify(globalGraphSettings.types);
+  const propertiesBefore = JSON.stringify(globalGraphPropertiesPerType);
+  const colorBefore = globalLastColorIndex;
+  const totalEdgesBefore = globalTotalEdges;
+  const verticesBefore = globalResultset.vertices.length;
+  const edgesBefore = globalResultset.edges.length;
+  const selectedBefore = globalCy.elements(":selected").map(function (ele) {
+    return ele.id();
+  });
+  const added = [];
+
+  try {
+    const sourceNode = globalCy.getElementById(preview.source);
+    const targetNode = globalCy.getElementById(preview.target);
+    const bothLoaded = sourceNode.nonempty() && targetNode.nonempty();
+    const spacing = (globalGraphSettings.nodeSize || 25) * 3;
+    const extent = globalCy.extent();
+    // Where the row of new vertices starts when an endpoint is not loaded: the one that is, else the middle of the view
+    const anchor = sourceNode.nonempty()
+      ? { x: sourceNode.position().x, y: sourceNode.position().y, index: 0 }
+      : targetNode.nonempty()
+        ? { x: targetNode.position().x, y: targetNode.position().y, index: hops }
+        : { x: (extent.x1 + extent.x2) / 2, y: (extent.y1 + extent.y2) / 2, index: hops / 2 };
+    const from = bothLoaded ? sourceNode.position() : anchor;
+    const to = bothLoaded ? targetNode.position() : anchor;
+    const length = Math.hypot(to.x - from.x, to.y - from.y);
+    const taken = bothLoaded
+      ? []
+      : globalCy.nodes().map(function (n) {
+          return n.position();
+        });
+
+    const nodes = [];
+    for (let i = 0; i < missingVertices.length; i++) {
+      const vertex = missingVertices[i].vertex;
+      // Evenly along the line from one endpoint to the other; with both endpoints on one spot, in a row from it
+      const t = missingVertices[i].index / hops;
+      let position;
+      if (!bothLoaded) {
+        // A row from the anchor, one step per hop, clear of what is already there
+        position = graphFinderFreePosition({ x: anchor.x + (missingVertices[i].index - anchor.index) * spacing, y: anchor.y }, taken, spacing);
+        taken.push(position);
+      } else if (length < 1) position = { x: from.x + spacing * missingVertices[i].index, y: from.y };
+      else position = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+      assignTypeColor(vertex.t);
+      assignProperties(vertex);
+      nodes.push({ group: "nodes", data: createVertex(vertex), classes: vertex["t"], position: position });
+    }
+    const connections = [];
+    for (let i = 0; i < missingEdges.length; i++) {
+      assignTypeColor(missingEdges[i].t);
+      assignProperties(missingEdges[i]);
+      connections.push({ group: "edges", data: createEdge(missingEdges[i]), classes: missingEdges[i]["t"] });
+    }
+
+    graphOperationInBatch(function () {
+      // Nothing stays selected while the route is added: a lone selected vertex would open its record editor when the batch ends
+      globalCy.elements(":selected").unselect();
+      for (let i = 0; i < nodes.length; i++) {
+        globalCy.add(nodes[i]);
+        added.push(nodes[i].data.id);
+      }
+      for (let i = 0; i < connections.length; i++) {
+        globalCy.add(connections[i]);
+        added.push(connections[i].data.id);
+      }
+
+      // The styles of any new type, as loadNodeNeighbors() refreshes them, but with no layout: nothing moves
+      const typeStyles = assignStyles();
+      for (const i in typeStyles) globalCy.style().selector(typeStyles[i].selector).style(typeStyles[i].style);
+      setGraphStyles();
+    });
+  } catch (e) {
+    graphOperationInBatch(function () {
+      for (let i = 0; i < added.length; i++) globalCy.getElementById(added[i]).remove();
+      globalCy.elements(":selected").unselect();
+      for (let i = 0; i < selectedBefore.length; i++) globalCy.getElementById(selectedBefore[i]).select();
+    });
+    for (const type in globalGraphSettings.types) delete globalGraphSettings.types[type];
+    Object.assign(globalGraphSettings.types, JSON.parse(stylesBefore));
+    for (const type in globalGraphPropertiesPerType) delete globalGraphPropertiesPerType[type];
+    Object.assign(globalGraphPropertiesPerType, JSON.parse(propertiesBefore));
+    globalLastColorIndex = colorBefore;
+    globalResultset.vertices.length = verticesBefore;
+    globalResultset.edges.length = edgesBefore;
+    globalTotalEdges = totalEdgesBefore;
+    saveGraphTypeStyles();
+    return { ok: false, error: e != null && e.message ? e.message : String(e) };
+  }
+
+  // The canvas accepted everything: publish
+  for (let i = 0; i < missingVertices.length; i++) {
+    globalResultset.vertices.push(missingVertices[i].vertex);
+    globalRenderedVerticesRID[missingVertices[i].vertex.r] = true;
+  }
+  for (let i = 0; i < missingEdges.length; i++) {
+    globalResultset.edges.push(missingEdges[i]);
+    ++globalTotalEdges;
+  }
+
+  // Highlight the whole route: select it, and nothing else. One collection, selected at once: the edge handler of the graph
+  // opens the record editor when exactly one edge is selected at the time it hears of it, which a loop would cause.
+  graphOperationInBatch(function () {
+    let route = globalCy.collection();
+    for (let i = 0; i < preview.steps.length; i++) route = route.union(globalCy.getElementById(preview.steps[i].rid));
+    globalCy.elements(":selected").unselect();
+    route.select();
+  });
+
+  // An endpoint that was not on the canvas may be out of view: show the route
+  if (endpointWasMissing) globalCy.fit(globalCy.elements(":selected"), 80);
+
+  updateGraphStatus(null);
+  return { ok: true, vertices: missingVertices.length, edges: missingEdges.length };
 }
 
 function initGraph() {
@@ -1105,6 +1289,9 @@ function displaySelectedNode() {
 }
 
 function displaySelectedEdge() {
+  // Like displaySelectedNode(): a batch that selects several things at once must not open the editor for the first one
+  if (!globalEnableElementPanel) return;
+
   globalSelected = globalCy.elements("edge:selected");
   if (globalSelected.length < 1) {
     cancelRecordEditor();
