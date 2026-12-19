@@ -122,6 +122,30 @@ class PendingIndexRemovalsTest {
     assertThat(PendingIndexRemovals.removesWholeKey(new IndexKey(true, IndexKeyOperation.ADD, KEY, A))).isFalse();
   }
 
+  /**
+   * #14356: the REMOVE or REPLACE of a unique key that took the key over from a removal of the whole key removes the whole key too.
+   * Only the REMOVE leaves it empty: the REPLACE adds its own holder, which the caller answers from the overlay.
+   */
+  @Test
+  void anEntryThatTookOverARemovalOfTheWholeKeyHidesTheWholeKey() {
+    final IndexKey replace = new IndexKey(true, IndexKeyOperation.REPLACE, KEY, B);
+    replace.wholeKeyRemoved = true;
+    assertThat(PendingIndexRemovals.removesWholeKey(replace)).isTrue();
+    assertThat(PendingIndexRemovals.emptiesUniqueKey(replace)).isFalse();
+    final PendingIndexRemovals replaced = PendingIndexRemovals.accumulate(null, replace);
+    assertThat(replaced.isKeyWide()).isTrue();
+    assertThat(replaced.hides(A)).isTrue();
+
+    final IndexKey remove = new IndexKey(true, IndexKeyOperation.REMOVE, KEY, B);
+    remove.wholeKeyRemoved = true;
+    assertThat(PendingIndexRemovals.removesWholeKey(remove)).isTrue();
+    assertThat(PendingIndexRemovals.emptiesUniqueKey(remove)).isTrue();
+    assertThat(PendingIndexRemovals.accumulate(null, remove).hides(C)).isTrue();
+
+    assertThat(PendingIndexRemovals.emptiesUniqueKey(new IndexKey(true, IndexKeyOperation.REMOVE, KEY, null))).isTrue();
+    assertThat(PendingIndexRemovals.emptiesUniqueKey(new IndexKey(true, IndexKeyOperation.REMOVE, KEY, A))).isFalse();
+  }
+
   @Test
   void rule3ReplaceHidesItsOldRid() {
     final IndexKey replace = new IndexKey(true, IndexKeyOperation.REPLACE, KEY, B);

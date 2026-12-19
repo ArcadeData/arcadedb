@@ -23,6 +23,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -878,6 +879,227 @@ class CypherShortestPathTest {
         while (rs.hasNext()) {
           final Result row = rs.next();
           rows.add(row.getProperty("names"));
+        }
+      }
+      return rows;
+    }
+  }
+
+  // Regression: #13944
+  /**
+   * Issue #13944: the variable of a variable-length relationship pattern in {@code shortestPath()} / {@code allShortestPaths()}
+   * is the list of the relationships of the path found, in path order. It was left unbound (null). The expected answers were read
+   * from a live Neo4j 5.26.33.
+   */
+  @Nested
+  class ShortestPathRelationshipVariable extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:SPR {n: 'A'})-[:R {w: 1}]->(m:SPR {n: 'M'})-[:R {w: 2}]->(b:SPR {n: 'B'}),
+                 (a)-[:R {w: 9}]->(x:SPR {n: 'X'})-[:R {w: 8}]->(b)"""));
+    }
+
+    @Test
+    void theVariableIsTheListOfTheRelationshipsOfTheShortestPath() {
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) RETURN size(r) AS v")).isEqualTo(2L);
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r*..5]->(b:SPR {n: 'B'})) RETURN size(r) AS v")).isEqualTo(2L);
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]-(b:SPR {n: 'B'})) RETURN size(r) AS v")).isEqualTo(2L);
+    }
+
+    @Test
+    void theListIsInPathOrderAndHoldsTheRelationshipsOfThePath() {
+      final Object weights = value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) RETURN [x IN r | toInteger(x.w)] AS v");
+      assertThat(weights).isIn(List.of(1L, 2L), List.of(9L, 8L));
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) RETURN [x IN r | type(x)] AS v"))
+          .isEqualTo(List.of("R", "R"));
+      // the relationships of the list are those of the path
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) RETURN r = relationships(p) AS v"))
+          .isEqualTo(true);
+    }
+
+    @Test
+    void aLaterClauseAndAFilterSeeTheVariable() {
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE size(r) = 2 RETURN count(*) AS v"))
+          .isEqualTo(1L);
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WITH r WHERE size(r) = 3 RETURN count(*) AS v"))
+          .isEqualTo(0L);
+      // the WITH carries the list: a size that matches keeps the row, so the 0 above is not the answer of a lost variable
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WITH r WHERE size(r) = 2 RETURN size(r) AS v"))
+          .isEqualTo(2L);
+    }
+
+    @Test
+    void everyPathOfAllShortestPathsBindsItsOwnList() {
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) MATCH p = allShortestPaths((a)-[r:R*]->(b)) RETURN [x IN r | toInteger(x.w)] AS w ORDER BY w[0]")) {
+        assertThat(rs.stream().map(row -> row.<List<Object>>getProperty("w")).toList())
+            .containsExactly(List.of(1L, 2L), List.of(9L, 8L));
+      }
+    }
+
+    /**
+     * A WHERE conjunct that reads the relationship variable limits the search, as one on the path variable does (#13574): the shortest path
+     * whose relationships pass, not the first shortest path tested afterwards.
+     */
+    @Test
+    void aPredicateOnTheRelationshipVariableRestrictsTheSearch() {
+      database.transaction(() -> database.command("opencypher", """
+          MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) CREATE (a)-[:R {w: 1}]->(:SPR {n: 'D1'})-[:R {w: 1}]->(:SPR {n: 'D2'})-[:R {w: 1}]->(b)"""));
+      // the 2-hop paths through M and X carry w = 1/2 and 9/8, the new 3-hop path through D1 and D2 carries w = 1/1/1: all relationships
+      // at w = 1 is only the 3-hop path, all of them below 5 is the 2-hop path through M
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE all(x IN r WHERE toInteger(x.w) = 1) "
+          + "RETURN size(r) AS v")).isEqualTo(3L);
+      assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE all(x IN r WHERE toInteger(x.w) < 5) "
+          + "RETURN size(r) AS v")).isEqualTo(2L);
+      // without a path variable
+      assertThat(value("MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) MATCH shortestPath((a)-[r:R*]->(b)) WHERE all(x IN r WHERE toInteger(x.w) = 1) "
+          + "RETURN size(r) AS v")).isEqualTo(3L);
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) MATCH p = allShortestPaths((a)-[r:R*]->(b)) WHERE all(x IN r WHERE toInteger(x.w) = 1) RETURN size(r) AS n")) {
+        assertThat(rs.stream().map(row -> row.<Number>getProperty("n").longValue()).toList()).containsExactly(3L);
+      }
+    }
+
+    /**
+     * A relationship variable bound before cannot be declared again by shortestPath(): the step would replace the bound list with the
+     * relationships of the path it found instead of being constrained by it. Neo4j refuses it with "Variable `r` already declared".
+     */
+    @Test
+    void aRelationshipVariableBoundBeforeIsRefused() {
+      assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH a, b, r "
+          + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableAlreadyBound").hasMessageContaining("'r'");
+      assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) "
+          + "MATCH p = allShortestPaths((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableAlreadyBound");
+      assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), "
+          + "p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableAlreadyBound");
+      // an OPTIONAL MATCH is refused too, not answered with a row of nulls for a clause that cannot match (issue #13867)
+      assertThatThrownBy(() -> value("OPTIONAL MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), "
+          + "p = allShortestPaths((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("VariableAlreadyBound");
+      // a name the WITH dropped is free again
+      assertThat(value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH DISTINCT a, b "
+          + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isEqualTo(2L);
+    }
+
+    private Object value(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.next().getProperty("v");
+      }
+    }
+  }
+
+  // Regression: #14827
+  /**
+   * Regression test for https://github.com/ArcadeData/arcadedb/issues/14827: a {@code WHERE} conjunct on a {@code shortestPath()} /
+   * {@code allShortestPaths()} path that reads the graph (an {@code EXISTS} or {@code COUNT} subquery, a pattern predicate, a pattern
+   * comprehension) restricts the search in a read-only statement, as a graph-independent one does since #13574, instead of filtering
+   * the one path the search found.
+   * <p>
+   * Graph: 0-A->1-A->2-A->3, 0-B->2, 1-B->0. The unconstrained shortest path from 0 to 3 is [0,2,3]; the shortest ones through
+   * node 1 have length 3. Expected values are Neo4j 5.26's.
+   */
+  @Nested
+  class ShortestPathGraphReadingPredicate extends TestHelper {
+    private static final String SHORTEST = "MATCH (a:SpN {id:0}), (b:SpN {id:3}) MATCH p = shortestPath((a)-[*]-(b)) ";
+    private static final String ALL      = "MATCH (a:SpN {id:0}), (b:SpN {id:3}) MATCH p = allShortestPaths((a)-[*]-(b)) ";
+    private static final String RETURN   = " RETURN [x IN nodes(p) | x.id] AS ids";
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:SpN {id:0}), (:SpN {id:1}), (:SpN {id:2}), (:SpN {id:3})");
+        database.command("opencypher", "MATCH (a:SpN {id:0}), (b:SpN {id:1}) CREATE (a)-[:A]->(b)");
+        database.command("opencypher", "MATCH (a:SpN {id:1}), (b:SpN {id:2}) CREATE (a)-[:A]->(b)");
+        database.command("opencypher", "MATCH (a:SpN {id:0}), (b:SpN {id:2}) CREATE (a)-[:B]->(b)");
+        database.command("opencypher", "MATCH (a:SpN {id:2}), (b:SpN {id:3}) CREATE (a)-[:A]->(b)");
+        database.command("opencypher", "MATCH (a:SpN {id:1}), (b:SpN {id:0}) CREATE (a)-[:B]->(b)");
+      });
+    }
+
+    @Test
+    void graphIndependentControl() {
+      assertThat(idsOf(SHORTEST + "WHERE [x IN nodes(p) WHERE x.id = 1] <> []" + RETURN)).containsExactly(List.of(0, 1, 2, 3));
+    }
+
+    @Test
+    void existsSubqueryRestrictsTheSearch() {
+      assertThat(idsOf(SHORTEST + "WHERE EXISTS { MATCH (q:SpN {id:1}) WHERE q IN nodes(p) }" + RETURN))
+          .containsExactly(List.of(0, 1, 2, 3));
+    }
+
+    @Test
+    void countSubqueryReadingAnEndpointRestrictsTheSearch() {
+      assertThat(idsOf(SHORTEST + "WHERE COUNT { MATCH (q)-[:B]->(a) WHERE q IN nodes(p) } > 0" + RETURN))
+          .containsExactly(List.of(0, 1, 2, 3));
+    }
+
+    @Test
+    void patternPredicateInsideAQuantifierRestrictsTheSearch() {
+      assertThat(idsOf(SHORTEST + "WHERE any(q IN nodes(p) WHERE (q)-[:B]->(a))" + RETURN)).containsExactly(List.of(0, 1, 2, 3));
+    }
+
+    @Test
+    void patternComprehensionRestrictsTheSearch() {
+      assertThat(idsOf(SHORTEST + "WHERE size([(q)-[:B]->(a) WHERE q IN nodes(p) | q]) > 0" + RETURN))
+          .containsExactly(List.of(0, 1, 2, 3));
+    }
+
+    @Test
+    void allShortestPathsWithExistsAnswersEveryPassingPathOfTheFirstLength() {
+      // Length 3 through node 1: 0-1-2-3 over the A edge, and 0-1-2-3 again where 0-1 is walked over the B edge 1->0
+      final List<List<Integer>> rows = idsOf(ALL + "WHERE EXISTS { MATCH (q:SpN {id:1}) WHERE q IN nodes(p) }" + RETURN);
+      assertThat(rows).hasSize(2);
+      assertThat(rows).allMatch(ids -> ids.equals(List.of(0, 1, 2, 3)));
+    }
+
+    @Test
+    void subqueryThatHoldsOnTheShortestPathKeepsIt() {
+      assertThat(idsOf(SHORTEST + "WHERE EXISTS { MATCH (q:SpN {id:2}) WHERE q IN nodes(p) }" + RETURN))
+          .containsExactly(List.of(0, 2, 3));
+    }
+
+    @Test
+    void subqueryThatRejectsEveryPathAnswersNoRow() {
+      assertThat(idsOf(SHORTEST + "WHERE EXISTS { MATCH (q:SpN {id:99}) WHERE q IN nodes(p) }" + RETURN)).isEmpty();
+    }
+
+    @Test
+    void subqueryReadingAVariableTheClauseBindsAfterTheSearchStillWorks() {
+      // c is bound by the pattern after the shortestPath() one, so the conjunct is decided after the search, on the shortest path
+      final String query = """
+          MATCH (a:SpN {id:0}), (b:SpN {id:3})
+          MATCH p = shortestPath((a)-[*]-(b)), (c:SpN {id:2})
+          WHERE EXISTS { MATCH (c) WHERE c IN nodes(p) }
+          RETURN [x IN nodes(p) | x.id] AS ids""";
+      assertThat(idsOf(query)).containsExactly(List.of(0, 2, 3));
+    }
+
+    @Test
+    void subqueryLocalNameThatALaterClauseAlsoBindsStillRestrictsTheSearch() {
+      // x is local to the EXISTS body: the x the MATCH after the WITH binds is not in scope of this WHERE
+      final String query = """
+          MATCH (a:SpN {id:0}), (b:SpN {id:3})
+          MATCH p = shortestPath((a)-[*]-(b))
+          WHERE EXISTS { MATCH (x:SpN {id:1}) WHERE x IN nodes(p) }
+          WITH p
+          MATCH (x:SpN {id:0})
+          RETURN [n IN nodes(p) | n.id] AS ids""";
+      assertThat(idsOf(query)).containsExactly(List.of(0, 1, 2, 3));
+    }
+
+    private List<List<Integer>> idsOf(final String query) {
+      final List<List<Integer>> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final List<Integer> ids = new ArrayList<>();
+          for (final Object id : row.<List<?>>getProperty("ids"))
+            ids.add(((Number) id).intValue());
+          rows.add(ids);
         }
       }
       return rows;

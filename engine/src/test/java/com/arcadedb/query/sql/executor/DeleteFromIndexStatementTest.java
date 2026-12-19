@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.Test;
 
@@ -174,21 +175,21 @@ class DeleteFromIndexStatementTest extends TestHelper {
         .hasMessageContaining("LIMIT");
     assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE key = 1 UNSAFE")).isInstanceOf(CommandExecutionException.class)
         .hasMessageContaining("UNSAFE");
-    assertThatThrownBy(() -> delete("DELETE VERTEX FROM " + target + " WHERE key = 1")).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> delete("DELETE VERTEX FROM " + target + " WHERE key = 1")).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("VERTEX");
-    assertThatThrownBy(() -> delete("DELETE FROM " + target)).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> delete("DELETE FROM " + target)).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("without a condition");
-    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE key = 1 OR key = 2")).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE key = 1 OR key = 2")).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("not supported");
     // the refusal names the condition it refuses (it used to name "null")
-    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE k = 1")).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE k = 1")).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("not supported").hasMessageContaining("k = 1").hasMessageNotContaining("null");
-    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE rid = " + rids.get(1))).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE rid = " + rids.get(1))).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("not supported").hasMessageContaining("rid = " + rids.get(1)).hasMessageNotContaining("null");
-    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE key = 1 AND k = 2")).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE key = 1 AND k = 2")).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("not supported").hasMessageContaining("k = 2").hasMessageNotContaining("null");
     assertThatThrownBy(() -> delete("DELETE FROM " + target + " WHERE key = 1 AND key = 2 AND rid = " + rids.get(1)))
-        .isInstanceOf(CommandExecutionException.class).hasMessageContaining("not supported");
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("not supported");
 
     // each refusal happens before anything is removed
     assertThat(indexedRows("T_refused", 1)).isEqualTo(2);

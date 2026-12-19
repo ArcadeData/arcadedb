@@ -24,6 +24,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.query.ProfiledLimitScope;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +40,9 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
   int next = 0;
   // Set by limitAnswer() only: the rows in result then count against both heap limits until the plan is closed
   private OperationHeapLimit answerLimit;
+  // The rows the plan answers at most, -1 for no cap: the resultSetLimit of the current user, which caps what a statement answers and
+  // never the records it writes (issue #12888). Set by capAnswerAtQuota(), for the statement the user is answered by only
+  private long answerQuota = -1L;
 
   public UpdateExecutionPlan(final CommandContext context, final int limit) {
     super(context, limit);
@@ -50,6 +54,19 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
    */
   void limitAnswer(final CommandContext context) {
     answerLimit = OperationHeapLimit.of(context, "UPDATE result");
+  }
+
+  /**
+   * Makes the plan answer at most the {@code resultSetLimit} of the current user's groups, after it has written every record its
+   * statement matches. A statement run as a part of one the quota already caps (a function an openCypher statement calls) answers
+   * all its rows, as {@link com.arcadedb.query.sql.parser.Statement#tighterProfiledLimit} does for a read.
+   * <p>
+   * Called where a SELECT takes the quota as its LIMIT, and nowhere else: by the statement the query engine executes and for a
+   * statement of a script. The plan of a statement nested in another one (a LET clause, a subquery) is built without it, so it
+   * answers every row to the statement that reads it, as a nested SELECT does (issue #15069).
+   */
+  public void capAnswerAtQuota(final CommandContext context) {
+    answerQuota = ProfiledLimitScope.isActive() ? -1L : context.getDatabase().getResultSetLimit();
   }
 
   /** Drops the rows of a plan nothing will read again, and gives back their heap. Only a limited answer is dropped. */
@@ -117,6 +134,10 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
 
         while (nextBlock.hasNext()) {
           final Result row = nextBlock.next();
+          // The rows past the quota are not answered, so they are not held either (nor counted against the element cap): the loop still
+          // runs to the end, so the steps write every record the statement matches
+          if (answerQuota >= 0 && result.size() >= answerQuota)
+            continue;
           result.add(row);
           if (answerLimit != null)
             answerLimit.add(result.size(), row);
