@@ -28,6 +28,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.DatabaseRID;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.Record;
@@ -38,26 +39,27 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
-import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
-import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
-import com.arcadedb.exception.VectorGraphBuildRefusedException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
@@ -90,13 +92,12 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.ImmutablePQVectors;
-import io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
@@ -110,7 +111,6 @@ import java.lang.management.MemoryUsage;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -120,35 +120,31 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
 import java.util.PriorityQueue;
-import java.util.Random;
 import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.stream.IntStream;
@@ -161,7 +157,7 @@ import java.util.stream.IntStream;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class LSMVectorIndex implements Index, IndexInternal {
+public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   public static final  String            FILE_EXT        = "lsmvecidx";
   public static final  int               CURRENT_VERSION = 0;
   public static final  int               DEF_PAGE_SIZE   = 262_144;
@@ -177,9 +173,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // first query to reach each of them after a reopen: see buildGraphFromScratchUnderRebuildPermit(). It is always
   // acquired BEFORE graphBuildLock, never after, because startAsyncGraphRebuild()'s thread holds it while waiting
   // for that lock.
-  private static final int       MAX_CONCURRENT_REBUILDS = GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS
+  static final int               MAX_CONCURRENT_REBUILDS = GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS
       .getValueAsInteger();
-  private static final Semaphore REBUILD_SEMAPHORE       = new Semaphore(MAX_CONCURRENT_REBUILDS);
+  static final Semaphore         REBUILD_SEMAPHORE       = new Semaphore(MAX_CONCURRENT_REBUILDS);
 
   /** Test access to {@link #REBUILD_SEMAPHORE}: a columnar test holds its permits to prove the columnar rebuild never waits on them. */
   static Semaphore rebuildSemaphoreForTesting() {
@@ -204,23 +200,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /** Live vectors {@link #deriveDimensionsFromData} reads at most before it gives up looking for the size of an index. */
   private static final int    DIMENSIONS_DERIVATION_LIMIT     = 1000;
 
+  /**
+   * The key {@link #removalKey} queues a {@code REMOVE} under when the caller has no usable vector (issue #12822): one shared,
+   * zero-length instance, so such a removal costs the same whatever the dimensions of the index. It used to be a new all-zero
+   * vector of {@code dimensions} floats per removal, which the transaction then compared component by component against every
+   * other placeholder of the lane.
+   */
+  private static final ComparableVector NO_VECTOR_REMOVAL_KEY = new ComparableVector(new float[0]);
+
   // Page header layout constants
   public static final int OFFSET_FREE_CONTENT = 0;  // 4 bytes
   public static final int OFFSET_NUM_ENTRIES  = 4;   // 4 bytes
   public static final int OFFSET_MUTABLE      = 8;       // 1 byte
   public static final int HEADER_BASE_SIZE    = 9;     // offsetFreeContent(4) + numberOfEntries(4) + mutable(1)
-
-  // Floor for the automatically sized search cache (issue #5412). At 768 dimensions this is ~25MB, small
-  // enough to never matter and large enough that a small index is fully resident from the first query.
-  private static final int MIN_SEARCH_CACHE_SIZE = 8_192;
-  // Taken by every search cache that grows, in every index (issue #12391): the budget its size is read from is shared by the
-  // caches of all the database's vector indexes, so it is read and taken in one step. Sizing is rare - a cache grows
-  // O(log n) times over its index's life - and searches on a cache that covers its range never take it.
-  private static final Object SEARCH_CACHE_SIZING_LOCK = new Object();
-  // How long a cache that could not grow for want of budget is not asked again (issue #12391). Every search of an index
-  // with no room would otherwise read the heap and walk the schema's indexes to be told the same thing, once per bucket
-  // index per query. A cache that is late to grow by this much has lost nothing: it only ever speeds a search up.
-  private static final long SEARCH_CACHE_DECLINE_NANOS = TimeUnit.SECONDS.toNanos(1);
 
   // DOT_PRODUCT is the fast path for cosine on already-normalized data, and JVector documents unit length as its
   // precondition. How many ordinals a rebuild samples to notice that the precondition is not met, and how far a
@@ -239,6 +231,25 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * first neighbour in 174 of 300 probes (issue #10704). The beam still grows as {@code 2k} for a larger {@code k}.
    */
   static final int DEFAULT_SEARCH_BEAM_FLOOR = 100;
+
+  /**
+   * The answer of a walk over at most this many vectors is completed by an exact scan when neither the query nor the index metadata
+   * sets {@code efSearch} (issue #14272). The walk is approximate, and no beam of it is a guarantee: it can leave unmet the members
+   * of a set of vectors that tie on score (80 exact copies of the query among 2,000 vectors lost up to 9 of the copies from the
+   * top-k to farther vectors, and a beam as wide as the graph still lost one). A scan of this many vectors costs a few milliseconds.
+   * A query or an index that sets {@code efSearch} has chosen its own trade-off and keeps the walk alone.
+   */
+  static final int EXACT_SCAN_MAX_VECTORS = 5_000;
+
+  /**
+   * The {@code threshold} and {@code rerankFloor} of a k-NN walk (issue #14506). JVector admits a node into the answer only when its
+   * score is at least the threshold, and re-ranks only the candidates whose approximate score is at least the floor (it drops the
+   * others). Its similarity is in [0, 1] for EUCLIDEAN and COSINE, so 0 accepts everything there, but DOT_PRODUCT scores
+   * {@code (1 + dot) / 2}, which is below 0 for every vector whose dot product with the query is below -1: with a floor of 0, the
+   * walk over vectors that are not unit length never returned them, and a search for more neighbours than the other vectors
+   * came back short. A threshold that is not above 0 also keeps JVector off its threshold early-termination path, as 0 did.
+   */
+  static final float NO_SCORE_FLOOR = Float.NEGATIVE_INFINITY;
 
   // Ceiling on how far findNeighborsFromVectorGrouped will resume a search that has not yet opened `limit` distinct
   // groups, expressed in beams (issue #5761). How far it *needs* to go is a property of the data - a group whose
@@ -292,6 +303,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // the question. Cleared at PUBLISH time, not at decision time: see ensureGraphAvailable()'s finally for why the
   // prefix-reuse branch hands ownership of this flag to reuseStalePrefixGraph() instead of clearing it itself.
   private volatile boolean                       persistedGraphUnresolved = true;
+  // True while a from-scratch build runs with no graph resident (issue #13212). The build promotes graphState past LOADING and
+  // has already cleared persistedGraphUnresolved, so without this a search arriving mid-build would find nothing left for
+  // ensureGraphAvailable() to do and answer from the delta buffer alone: no rows for a persisted corpus. Set and cleared under
+  // graphBuildLock, so a search that queues behind the build finds the graph published when it gets the lock.
+  private volatile boolean                       firstGraphBuildRunning;
   private volatile ImmutableGraphIndex           graphIndex;        // Current graph (OnHeap or OnDisk)
   private volatile int[]                         ordinalToVectorId; // Maps graph ordinals to vector IDs
   // The lookups of the ordinal maps a renumbering compaction translated while the old graph was resident: such a map holds -1 for
@@ -381,27 +397,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private volatile LSMVectorIndexGraphFile graphFile;
   private final    AtomicInteger           mutationsSinceSerialize;
 
-  // Product Quantization (PQ) for zero-disk-I/O approximate search
-  // PQ file stores codebooks and encoded vectors; pqCodes holds them in memory
-  private          LSMVectorIndexPQFile pqFile;
-  /**
-   * Set when a PQ file known to describe an earlier graph could not be deleted (issue #9917): the drop before a graph
-   * persist failed, or the drop after a failed PQ write did. Cleared once the file is replaced or gone. While it is set
-   * the file on disk cannot vouch for the graph next to it, and {@link LSMVectorIndexGraphSideFiles} refuses to archive
-   * the pair. Session-local: a restart forgets it, which the SEVERE log line written when it is set already warns about.
-   */
-  private volatile boolean             persistedPQKnownStale;
-  /**
-   * The PQ codes in hand, with the codebook that encoded them and the ordinal map they are laid out by (issue #10786).
-   * Published as one reference, so a reader never pairs the codes of one build with the codebook or the map of another.
-   * A search reads them only through {@link #pqCodesFor(int[])}, with the ordinal map it pinned beside the graph.
-   */
-  private volatile PQCodes              pqCodes;
-  /** How many vectors the last codebook was trained on; -1 until one has been. */
-  private volatile int                  lastPqTrainingSampleSize = -1;
-  // How many PQ codes the most recent build carried over from the previous one instead of encoding (issue #10847)
-  private volatile int                  lastPqReusedCodes        = -1;
-  private static final long             PQ_TRAINING_SAMPLE_SEED  = 0x10514L;
+  // Product Quantization (PQ) for zero-disk-I/O approximate search: the PQ file, the codes in hand and what the last
+  // build did with them (issue #15592)
+  private final VectorProductQuantization productQuantization;
 
   // Serializes graph builds for this index (issue #5391). Held only by builders, never by readers or writers.
   private final ReentrantLock graphBuildLock = new ReentrantLock();
@@ -417,8 +415,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private       boolean       searchRebuildPending   = false;
   private final Condition     searchRebuildPublished = graphBuildLock.newCondition();
 
-  // Set only inside flush()'s two SKIP branches (issue #6657) - never by the branch that actually attempts a
-  // synchronous build, successfully or not - so releaseBackgroundResources()'s recheck of the same flag (see
+  // Set only inside flush()'s three SKIP branches (issue #6657: released resources and a large index; issue #12120: a close
+  // for reopen) - never by the branch that actually attempts a synchronous build, successfully or not - so
+  // releaseBackgroundResources()'s recheck of the same flag (see
   // there) can tell "flush() chose not to pay for a rebuild" apart from "flush() tried and either failed or got
   // re-mutated mid-build", which also leaves graphState at MUTABLE but is a different story the recheck must not
   // relabel as a deferral. Reset at the top of every flush(), so a stale true from an earlier close on this same
@@ -427,34 +426,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // ONE instance, which is exactly the lifetime a field has.
   private volatile boolean flushDeferredRebuild = false;
 
-  // Index-scoped cache of materialized vectors, shared by every search on this index (issue #5412).
-  // Beam search resolves one vector per distance evaluation; before this cache lived at index scope, each
-  // query built its own 1024-entry map and discarded it on completion, so every query paid a full record
-  // read (or quantized page read) per hop even when repeating the very same query. Flat storage scored in place
-  // (issue #11003): no object per vector, and a walk asks it for a similarity rather than for a vector.
-  private volatile FlatVectorCache searchVectorCache;
-  // The one-bit codes a BINARY index scores its searches on (issue #10968), keyed by vector id like searchVectorCache
-  // and cleared, evicted and released wherever that one is. Null for every other quantization.
-  private volatile BinaryCodeCache searchBinaryCodes;
-  // System.nanoTime() of the last time the vector cache / the BINARY codes were refused room by the shared budget, 0 for
-  // never (issue #12391). Read and written without a lock: a stale answer only delays or repeats a sizing decision.
-  private volatile long searchVectorCacheDeclinedAt;
-  private volatile long searchBinaryCodesDeclinedAt;
+  // The search caches, the pool of graph searchers and their share of the heap (#15592).
+  private final VectorSearchCaches searchCaches;
+  private final VectorDeltaBuffer  deltaBuffer;
+  private final VectorRebuildPolicy rebuildPolicy;
+  private final VectorRebuildScheduler rebuildScheduler;
 
-  // Index-scoped pool of JVector graph searchers, reused across queries (issue #5413). Allocating a searcher per
-  // query made its scratch state (the growable candidate heap above all) the largest single source of garbage on
-  // a dense-search workload, and the young-GC frequency that produced was what set the query tail latency.
-  private volatile GraphSearcherPool searcherPool;
-  private final    Object            searcherPoolLock = new Object();
-
-  // Async graph rebuild support (issue #3679): when mutations reach the configured threshold,
-  // the graph is rebuilt in a background daemon thread and hot-swapped when ready.
-  // This prevents vectorNeighbors queries from blocking for minutes on large indexes.
-  private volatile Thread  asyncRebuildThread     = null;
-  private volatile boolean asyncRebuildInProgress = false;
-  // The build a search decided on and handed off, so the search can stop waiting for it when its statement is
-  // cancelled while the build runs on for everyone else (issue #9896). See buildGraphForSearch().
-  private volatile Thread  searchBuildThread      = null;
   // The build cache the last graph build ran with, in vectors (issue #11497): reported by getStats(), so a build the heap
   // gate cut down to a smaller cache can be told apart from one that ran with what the configuration asks for.
   private volatile int     lastGraphBuildCacheSize = 0;
@@ -465,28 +442,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // VectorGraphBuildCacheLedger. Set and charged once the cache is sized, released when the build ends, whether it
   // succeeded or not. One build runs at a time on an index (graphBuildLock).
   private volatile long    graphBuildCachePlannedBytes = 0L;
-  // Whether a refusal of a search-decided build has been logged since a build last got through the heap gate: one
-  // WARNING per streak (issue #11497), since every query that reaches the missing graph is refused the same way while the
-  // heap stays that full, and the second line of a streak tells the operator nothing the first did not.
-  private volatile boolean searchBuildRefusalLogged = false;
-  // Heap figures pinned by a test in place of the live readings the search-build heap gate takes, -1 when not pinned
-  private volatile long    pinnedAvailableHeapForTest   = -1L;
-  private volatile long    pinnedReclaimableCacheForTest = -1L;
-  // When the last online rebuild was declined for lack of heap (issue #6503). A deferral does not consume the
-  // mutations that triggered it - only a successful build does - so without this the trigger is still true the
-  // instant the deferred cycle ends, and rebuildGraphBeforeSearch() runs on EVERY query: one rebuild thread, one
-  // JVM-wide permit acquire and one WARNING per search, precisely when the JVM is already short of memory.
-  private volatile long    lastRebuildDeferralMs  = 0L;
+  // Whether the issue #3722 document scan of a build found no vector missing from the pages (issue #11938). An index on a
+  // property only some records carry always parses fewer vectors than its bucket has records, so the cross-check would
+  // scan the whole bucket on every build to recover nothing. What the scan guards against is pages written by an older
+  // version, which a load finds or does not, so a scan that recovered nothing is not repeated until the index is loaded
+  // again; one that did recover something keeps the cross-check on every build.
+  private volatile boolean documentScanFoundNothing = false;
   // The on-heap graph whose persist committed and was certified by the manifest, i.e. the one graph for which
   // gf.loadGraph() reads back the very same ordinals. Reference identity is the whole check: a graph a later build
   // published, or one whose persist failed, is simply not this object (issue #7260). Never set while another graph, or
   // none, is resident: every assignment of graphIndex clears it, because this field alone keeps the whole on-heap graph
   // reachable - its neighbour map and, through the diversity provider, the build's reader and vector cache (issue #12380).
   private volatile ImmutableGraphIndex persistedGraphSource;
-  // Deferrals since a rebuild last got through: the WARNING is worth one line per streak, not one per attempt
-  // (issue #7260), because the second line of a streak tells the operator nothing the first did not.
-  private final AtomicInteger          rebuildDeferralStreak = new AtomicInteger();
-  private volatile boolean            demotionFailureLogged;
   // When the resident graph was published: a heap reading only counts it if a collection ended after this.
   private volatile long               graphPublishedAtMs;
   // Incremented each time a graph build snapshots its start mutation counter. Lets callers (and tests) observe
@@ -516,8 +483,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /** {@link ForkJoinPool} rejects anything above this, so a configured graph-build width is clamped to it. */
   private static final int MAX_GRAPH_BUILD_PARALLELISM = 0x7fff;
 
-  // Delta vectors inserted since last graph build, cached in RAM for brute-force scan during search.
-  // Writers (put/remove/rebuild) hold write lock; readers (search) take a volatile snapshot.
   /**
    * Package-private rather than private so {@link VectorIndexReplayUndo} can hold the entries a rolled back
    * replay's deletes dropped from the buffer (issue #7931).
@@ -551,18 +516,67 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
   }
 
-  private volatile List<DeltaVectorEntry> deltaVectors = new ArrayList<>();
-
   // Run by a full rebuild between reading the live set from the pages and publishing it, so a test can commit in between
   private volatile Runnable afterLiveSetReadForTest;
+  // Run by a full rebuild between parsing the pages and the cross-check of the live set against the records, so a test can commit
+  // a record the pages lack while the records already show it
+  private volatile Runnable afterPagesParsedForTest;
+  // Run by a graph build right after it took its build pool and before it submits anything to it, so a test can close the index
+  // in between (issue #14000)
+  private volatile Runnable afterBuildPoolTakenForTest;
   // Run by a storeVectorsInGraph build between publishing the on-heap graph and swapping in the on-disk one (issue #12380)
   private volatile Runnable beforeOnDiskGraphSwapForTest;
+  // Run by a search before it takes the database and index read locks, after it has read the counts it bounds its allow-list with, so
+  // a test can commit in between (issue #13262)
+  private volatile Runnable beforeSearchLocksForTest;
+  // Run by the load of a persisted graph between its "nothing was deleted" check and the walk that derives the ordinal map, so a
+  // test can commit a re-embed in between (issue #13343)
+  private volatile Runnable beforeOrdinalWalkForTest;
+  // Run by the same load right after that walk, before the publish, so a test can undo what it did before the walk (issue #13343)
+  private volatile Runnable afterOrdinalWalkForTest;
 
   /**
-   * How many entries of {@link #deltaVectors} are currently holding their payload, i.e. what the buffer costs the
-   * heap. Not derivable from the buffer size, which counts entries whose payload was declined too.
+   * The most records {@link #removedDuringRebuild} holds. A rebuild that outlives more removals than this stops recording them and
+   * drops what it cannot vouch for instead (see {@link #publishLocationIndex}), so what a long bulk delete costs a rebuild stays
+   * at about 16 bytes per record up to this bound (16 MB) and is never exceeded.
    */
-  private final AtomicInteger deltaResidentPayloads = new AtomicInteger();
+  private static final int MAX_TRACKED_REMOVALS = 1 << 20;
+
+  private volatile int maxTrackedRemovals = MAX_TRACKED_REMOVALS;
+
+  /**
+   * The records a {@link #remove} replay touched since the full rebuild now running started, or null when none is running. The
+   * rebuild reads the pages and the records without the index lock, and the ids it recovers from the records alone (the minted
+   * ones, see {@link #buildGraphFromScratchExclusively}) are unknown to the location index a commit tombstones by RID, so a
+   * removal that lands after they were read can only be found by the record it removed. Guarded by {@link #lock}'s write lock.
+   */
+  private RidHashSet removedDuringRebuild;
+
+  /** Whether {@link #removedDuringRebuild} stopped recording because it reached {@link #MAX_TRACKED_REMOVALS}. */
+  private boolean removedDuringRebuildOverflowed;
+
+  /**
+   * The replicated entries being applied on this node that carry pages of this index (issue #13369): from before the first page
+   * of the entry is written until the last one is published, see {@link #hasReplicatedApplyInFlight()}.
+   */
+  private final AtomicInteger replicatedAppliesInFlight = new AtomicInteger();
+
+  /**
+   * The records whose vector a commit replay put in this index and whose transaction has not concluded yet (issue #13323), with
+   * how many such replays put one: the vector is in the index, the record pages are published only once the replay concludes. A
+   * RID is added before its vector becomes visible ({@link VectorIndexReplayUndo#recordPut}) and removed after the pages are
+   * published, or after a rollback took the vector back ({@link #putsConcluded}). Per record, not per index: a search hands every
+   * other row on without reading it, however many commits are in flight (issue #10973). Empty whenever no commit is in flight, so
+   * a search asks an empty map. A replay tracks at most {@link VectorIndexReplayUndo#MAX_TRACKED_PUTS} records here, see
+   * {@link #bulkPutsInFlight}.
+   */
+  private final ConcurrentHashMap<RID, Integer> putsInFlight = new ConcurrentHashMap<>();
+
+  /**
+   * The replays in flight that put more records than they track one by one (a bulk load): while one is, every record of the index
+   * counts as put by a commit in flight, so the map above stays bounded whatever the size of a transaction (issue #13323).
+   */
+  private final AtomicInteger bulkPutsInFlight = new AtomicInteger();
 
   /**
    * The ids a replicated page mentions, collected by {@link #applyReplicatedPageUpdate(MutablePage, boolean)} to judge
@@ -570,30 +584,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * serves every page instead of an allocation per page on the replication path.
    */
   private final IntHashSet replicatedPageSeenIds = new IntHashSet();
-
-  /**
-   * What {@link #deltaResidentPayloads} costs the heap, as charged to the ledger the vector indexes of the database
-   * share (issue #12379). Moves with the counter, under the same write lock, until the index stops being the
-   * schema's: {@link #releaseBackgroundResources()} and {@link #onSuperseded()} close it.
-   */
-  private final VectorDeltaPayloadLedger.Account deltaPayloadAccount = new VectorDeltaPayloadLedger.Account();
-
-  /**
-   * The two terms a buffered payload is admitted against, and when they were computed.
-   *
-   * @param ownLimit    payloads this index may hold itself: an explicit {@code deltaCacheSize}, or
-   *                    {@link Integer#MAX_VALUE} when only the heap share bounds it
-   * @param sharedBytes heap the vector indexes of the database may hold in payloads together, or
-   *                    {@link VectorDeltaPayloadLedger#NO_SHARED_BUDGET} when the size is explicit
-   */
-  private record DeltaPayloadBudget(int ownLimit, long sharedBytes, long computedAtMs) {
-  }
-
-  /** Cached answer of {@link #computeDeltaPayloadBudget}. */
-  private volatile DeltaPayloadBudget deltaPayloadBudget;
-
-  /** How long a computed delta payload budget is reused before the heap is measured again. */
-  private static final long DELTA_PAYLOAD_CAPACITY_TTL_MS = 1_000L;
 
   /**
    * Ordinals of the RESIDENT graph that no path from its entry node reaches (issue #5615), or {@code null} when
@@ -607,49 +597,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private volatile int[] graphUnreachableOrdinals = null;
 
-  /**
-   * Exponential moving average of the nodes a graph walk scores per query, from JVector's own
-   * {@code visitedCount}. The denominator of {@link #deltaScanBudget()} (issue #6797); 0 until a search has
-   * actually walked this index's graph. See {@link #recordGraphWalkCost(int)} for why it is measured rather than
-   * derived, and why a plain volatile is enough.
-   */
-  private volatile int graphWalkVisited;
-
-  /**
-   * Similarity computations the brute-force delta scan has performed since the last graph build, summed across
-   * every query. The amortization half of {@link #deltaScanOverBudget()} (issue #6797): a rebuild is only worth
-   * triggering once the scans it would have removed have already cost more than the rebuild itself will, which
-   * is what keeps the extra rebuild CPU this policy introduces bounded by the query CPU it saves.
-   */
-  private final AtomicLong deltaScanWorkSinceRebuild = new AtomicLong();
-
-  // Inactivity rebuild timer (issue #3737): when mutations exist but haven't reached the threshold,
-  // a timer triggers an async rebuild after a period of inactivity.
-  private volatile TimerTask inactivityRebuildTask;
-  private volatile Timer     inactivityTimer;
-
-  /**
-   * {@link System#nanoTime()} of the most recent mutation, which is what the inactivity window is measured
-   * against.
-   * <p>
-   * The window used to be measured by CANCELLING and rescheduling the timer task on every mutation. That is a
-   * monitor acquisition, a {@code Timer.purge()} of the task queue under the timer's own lock, and a fresh
-   * {@code TimerTask} allocation, all on the path that runs once per written record - which on the 4.2M-record
-   * load of issue #7357 is 4.2M of each, to move a deadline. Writing a timestamp costs one volatile store, and
-   * the armed task checks the deadline when it fires and re-arms itself for the remainder if it is early. Same
-   * window, same semantics, one task per quiet period instead of one per write.
-   */
-  private volatile long lastMutationNanos = System.nanoTime();
-
-  /**
-   * How many bulk loads have suspended this index's speculative background maintenance (issue #7357), zero when
-   * none has.
-   * <p>
-   * Counted rather than flagged so overlapping suspensions compose: a caller that suspends must be able to resume
-   * without cancelling somebody else's suspension.
-   */
-  private final AtomicInteger backgroundMaintenanceSuspensions = new AtomicInteger();
-
   // Compaction support
   private final    AtomicInteger           currentMutablePages;
   private final    int                     minPagesToScheduleACompaction;
@@ -658,12 +605,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private volatile BUILD_STATE             buildState = BUILD_STATE.READY;
   /** Guards the decision of the dimensions of an index that takes them from its first vector (issue #10915). */
   private final Object                     dimensionsDecision = new Object();
-  /** The id counter at the last look for the dimensions in the records that found no vector, or -1 (issue #10915). */
-  private volatile int                     derivationMissedAtId = -1;
+  /** The last look for the dimensions in the records of the type that found no vector, or null (issues #10915, #13214). */
+  private volatile DerivationMiss          derivationMiss;
   // A schema reload has published another instance in place of this one (issue #8310): it may still serve a query
   // that resolved it before the swap, but it starts no maintenance of its own any more. Separate from `valid`, which
-  // an in-flight query must keep reading as true. Volatile for runInactivityRebuild(), the one reader outside the
-  // instance monitor.
+  // an in-flight query must keep reading as true. Volatile for runInactivityRebuild() and runInactivityBuild(), which
+  // read it outside the instance monitor.
   private volatile boolean                 superseded;
 
   // Page tracking for inserts (avoids getTotalPages() issue with transaction-local pages)
@@ -763,7 +710,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final long graphFileBytes = safeFileSize(
         gf != null && gf.getComponentFile() != null ?
             Path.of(gf.getComponentFile().getFilePath()) : null);
-    final long pqFileBytes = safeFileSize(pqFile != null ? pqFile.getFilePath() : null);
+    final long pqFileBytes = safeFileSize(productQuantization.pqFile() != null ? productQuantization.pqFile().getFilePath() : null);
     final long compactedFileBytes = safeFileSize(
         compactedSubIndex != null && compactedSubIndex.getComponentFile() != null ?
             Path.of(compactedSubIndex.getComponentFile().getFilePath()) :
@@ -845,6 +792,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
       throw new IllegalStateException("Cannot compact vector index '" + indexName + "': cannot lock file " + oldFileId);
 
     int newFileId = -1;
+    // Whether an HA compaction took over the commit lock of the new file, to keep it until the entry creating the file is accepted
+    boolean newFileLockKept = false;
+    // Whether the schema naming the new file could not be written, so the files it replaces must stay (issue #15351)
+    boolean swapNotPersisted = false;
     LSMVectorIndexMutable previousMutable = null;
     LSMVectorIndexCompacted previousCompacted = null;
 
@@ -963,11 +914,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
         currentInsertPageNum = newPages.size() - 1;
         currentMutablePages.set(1);
 
+        // Issue #13336: the new data file stays locked until the cluster knows it (an HA compaction publishes it later), so a commit
+        // that resolves this index from now on cannot ship its entries into it ahead of the entry creating it: the followers skipped
+        // such a page (the file did not exist there yet), created the file one version behind and refused the next commit on it as
+        // a WAL version gap. Same as the LSM tree split (issue #12236).
+        // Unlike the split, the publication comes after the whole graph build here, so the hold spans it. That costs no new stall:
+        // a leader commit already waits at the recording-session gate for the whole session (up to the HA quorum timeout), and the
+        // only commits this lock adds a wait to are those on this index that passed the gate before the session opened or gave up
+        // on it. One that still finds the lock held after COMMIT_LOCK_TIMEOUT fails with a retryable LockTimeoutException, where
+        // before it shipped its pages ahead of the file and sent every follower into a resync.
+        if (database.getWrappedDatabaseInstance().keepLockedUntilCompactionIsPublished(newFileId))
+          newFileLockKept = true;
+
         // Re-point the location index at the new file in the SAME critical section that swapped it (issue #5568).
         // The entries above already carry their new offsets; leaving the swap to the caller would open a window in
         // which the index answers offsets into a file that no longer exists - a search landing there reads another
         // entry's bytes, or the dropped compacted component through a null reference.
-        publishLocationIndex(liveEntries);
+        publishLocationIndex(liveEntries, oldVectorIds);
 
         // The renumbering reissued every id, and what is resident still speaks the old ones until the graph this build is about
         // to make is published: the resident graph's ordinal map and the pending entries of the delta buffer. Both are
@@ -989,7 +952,26 @@ public class LSMVectorIndex implements Index, IndexInternal {
         ((LocalSchema) database.getSchema()).indexRenamed(previousIndexName, this);
 
         ((LocalSchema) database.getSchema()).setMigratedFileId(oldFileId, newFileId);
-        database.getSchema().getEmbedded().saveConfiguration();
+        // Issue #15351: the files replaced below are dropped only once the schema on disk names the new one, as the LSM tree
+        // compaction does (issue #11240). A save that fails or is postponed leaves the schema dirty, so the next transaction end
+        // or the close writes the swap; until then a crash reopens the index on the old file, which therefore has to stay
+        try {
+          database.getSchema().getEmbedded().saveConfigurationOrThrow();
+        } catch (final IOException e) {
+          swapNotPersisted = true;
+          LogManager.instance().log(this, Level.WARNING,
+              "The schema naming the compacted file of vector index '%s' could not be saved (%s): the replaced files are kept",
+              indexName, e.getMessage());
+        }
+
+        // Issue #14213: the PQ is named after the data file, and an open looks for it under the name of the file it finds, so it
+        // follows the data file once the schema names it (a crash before this point reopens on the old file and finds its PQ).
+        // The on-disk path, not getFilePath(): that one keeps the temporary name the file was created under. The graphBuildLock
+        // this build holds serializes every PQ write, so no write races the move. Not moved while the schema on disk still
+        // names the old data file (issue #15351): an open finds the PQ under the old name then, and under the new one the PQ
+        // is only missing, which a rebuild retrains
+        if (productQuantization.pqFile() != null && !swapNotPersisted)
+          productQuantization.pqFile().relocate(newMutable.getOSFile().getPath());
 
         LogManager.instance().log(this, Level.INFO,
             "Compacted vector index '%s': %d live vectors in %d pages (was file %d, now file %d)",
@@ -1005,12 +987,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // Drop the replaced files OUTSIDE the write lock, as the LSM-tree compaction does: deleteFile also purges
       // their pages from the page cache, and a reader that captured the old component must be able to finish.
-      dropReplacedComponent(previousMutable);
-      dropReplacedComponent(previousCompacted);
+      if (swapNotPersisted)
+        // The schema on disk still names the old data file: a restart reopens the index on it, so it stays (issue #15351)
+        LogManager.instance().log(this, Level.WARNING,
+            "Keeping the files replaced by the compaction of vector index '%s': the schema that replaces them could not be saved",
+            indexName);
+      else {
+        dropReplacedComponent(previousMutable);
+        dropReplacedComponent(previousCompacted);
+      }
 
       return true;
     } finally {
-      if (newFileId > -1)
+      if (newFileId > -1 && !newFileLockKept)
         database.getTransactionManager().unlockFile(newFileId, Thread.currentThread());
       if (locked == LockManager.LOCK_STATUS.YES)
         database.getTransactionManager().unlockFile(oldFileId, Thread.currentThread());
@@ -1042,10 +1031,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
   }
 
-  /** Delete a data file that a compaction replaced, with its pages and its schema registration. */
-  private void dropReplacedComponent(final PaginatedComponent component) {
+  /**
+   * Delete a data file that a compaction replaced, with its pages and its schema registration.
+   *
+   * @return false when the file could not be dropped and is still there (the failure is logged)
+   */
+  private boolean dropReplacedComponent(final PaginatedComponent component) {
     if (component == null)
-      return;
+      return true;
     final DatabaseInternal database = getDatabase();
     try {
       if (database.isOpen()) {
@@ -1054,13 +1047,43 @@ public class LSMVectorIndex implements Index, IndexInternal {
         database.getSchema().getEmbedded().removeFile(component.getFileId());
       } else {
         final File file = component.getOSFile();
-        if (file != null && file.exists() && !file.delete())
+        if (file != null && file.exists() && !file.delete()) {
           LogManager.instance().log(this, Level.WARNING, "Error deleting replaced index file '%s'", file.getPath());
+          return false;
+        }
       }
+      return true;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error dropping the file replaced by the compaction of '%s': %s",
           indexName, e.getMessage());
+      return false;
     }
+  }
+
+  /**
+   * Drops a graph file that {@code replacement} takes over, after recording the swap (issue #14474). A commit locks every file of
+   * the index it wrote to ({@link #getFileIds()} names the graph file), and one that resolved the id of {@code replaced} before
+   * the swap finds it gone when it takes its locks. {@code TransactionContext.lockFilesInOrder} absorbs that only for a file with
+   * a migration on record, as the data file has had since the compaction swaps it: without one the commit of a single writer
+   * failed with "File with id 'N' has been removed", a retryable error that nothing but the compaction had caused.
+   * <p>
+   * The graph file is written by the build's own transaction and never by the commits that lock it, so the migration only
+   * re-points their lock set, and a page of the dropped file in a transaction is still refused by the version check as ever.
+   * Registered in memory only: the graph is persisted without the WAL, so no log entry names the dropped file.
+   * <p>
+   * The manifest ({@code .vecgraphfp}) and the ordinal map ({@code .vecordmap}) of {@code replaced} go with it, the way
+   * {@link #drop()} takes them (issue #14211). They are plain files no component owns, named after the graph file, so dropping
+   * the component alone left both behind for good: neither a later {@code DROP INDEX} (it knows the new graph file only) nor a
+   * reopen reads or removes them. They are removed only once the component is gone: a graph file whose drop failed keeps the
+   * manifest that vouches for it, or refuses it ({@code markUnusable}), since a load reads a missing manifest as a graph of an
+   * older version and judges its pages by their node count alone.
+   */
+  private void dropReplacedGraphFile(final LSMVectorIndexGraphFile replaced, final LSMVectorIndexGraphFile replacement) {
+    final DatabaseInternal database = getDatabase();
+    if (database.isOpen())
+      ((LocalSchema) database.getSchema()).setMigratedFileId(replaced.getFileId(), replacement.getFileId(), false);
+    if (dropReplacedComponent(replaced))
+      replaced.getManifest().invalidate();
   }
 
   private static OrdinalLookup lookupOf(final int[] map) {
@@ -1105,24 +1128,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
       ordinalToVectorId = renumbered;
       // Every ordinal keeps its vector, only the id naming it changes: codes laid out by the old map are the new one's
       // (issue #10786)
-      final PQCodes held = pqCodes;
-      if (held != null && held.ordinalMap() == oldOrdinalMap)
-        pqCodes = held.boundTo(renumbered);
+      productQuantization.carryCodesOverRenumbering(oldOrdinalMap, renumbered);
     }
     // Codes bound to any other map name their vectors by ids that were just reissued to other vectors: unbound, so neither a
     // search nor the next build, which carries codes over by vector id (issue #10847), reads them by the new ids
-    final PQCodes stale = pqCodes;
-    if (stale != null && stale.ordinalMap() != null && stale.ordinalMap() != ordinalToVectorId)
-      pqCodes = stale.boundTo(null);
+    productQuantization.unbindCodesNotLaidOutBy(ordinalToVectorId);
 
-    final List<DeltaVectorEntry> renumberedDelta = new ArrayList<>(deltaVectors.size());
-    for (final DeltaVectorEntry entry : deltaVectors) {
-      final int newId = Arrays.binarySearch(oldVectorIds, entry.vectorId);
-      if (newId >= 0)
-        renumberedDelta.add(new DeltaVectorEntry(newId, entry.rid, entry.vector));
-    }
-    deltaVectors = renumberedDelta;
-    recountDeltaResidentPayloads();
+    deltaBuffer.renumberDeltaEntries(oldVectorIds);
   }
 
   /**
@@ -1159,8 +1171,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *
    * @param liveEntries the live set the index must hold, already pointing at the file that is current now
    */
-  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries) {
-    publishLocationIndex(liveEntries, null, Integer.MAX_VALUE);
+  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final int[] renumberedFrom) {
+    publishLocationIndex(liveEntries, null, Integer.MAX_VALUE, null, renumberedFrom);
   }
 
   /**
@@ -1182,17 +1194,54 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final VectorLocationIndex replaced,
       final int idsFrom) {
+    publishLocationIndex(liveEntries, replaced, idsFrom, null);
+  }
+
+  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final VectorLocationIndex replaced,
+      final int idsFrom, final IntHashSet mintedIds) {
+    publishLocationIndex(liveEntries, replaced, idsFrom, mintedIds, null);
+  }
+
+  /**
+   * {@link #publishLocationIndex(Collection, VectorLocationIndex, int)} for a live set that also holds ids no location index ever
+   * had: the ones the build minted for records it found by scanning them and nowhere else. A commit tombstones the ids its
+   * location index holds for a RID, so a delete or a SET NULL committed after the build read such a record leaves no mark on its
+   * minted id, and the id was published live for a record that has no vector: {@code countEntries()} above the number of records
+   * with one for the life of the session, and a search that answers a record that is gone (issue #13148). The id is judged by
+   * the record instead: it is left out when a removal may have touched the record since the build started (the rebuild records
+   * them, see {@link #removedDuringRebuild}), or when the location index has meanwhile been given an id of its own for it, which
+   * is the one that stands for the record from here on (the loops below carry it over).
+   *
+   * @param mintedIds      the ids of {@code liveEntries} minted by the build, or null when it minted none
+   * @param renumberedFrom the ids the live set had before a compaction renumbered it, ascending, the position of each being its
+   *                       new id; null when the ids are the ones the replaced location index knows them by. Handed to the
+   *                       replaced index, so an id a search result kept can be followed into this one (issue #15392)
+   */
+  private void publishLocationIndex(final Collection<VectorEntryForGraphBuild> liveEntries, final VectorLocationIndex replaced,
+      final int idsFrom, final IntHashSet mintedIds, final int[] renumberedFrom) {
     // The location index never evicts, so it will hold every live entry and is sized for exactly that: the hint is
     // the live count itself, NOT the classic size*4/3 load-factor pre-adjustment. ConcurrentHashMap's constructor
     // argument is an element-count estimate that it divides by the load factor itself (`initialCapacity +
     // (initialCapacity >>> 1) + 1`, rounded up to a power of two), unlike HashMap's, which is a bucket count.
     // Pre-adjusting on top of that provisioned ~1.33x more table than the rebuild can ever use.
     final VectorLocationIndex rebuilt = new VectorLocationIndex(Math.max(16, liveEntries.size()));
+    final boolean judgeMintedIds = replaced != null && mintedIds != null && !mintedIds.isEmpty();
+    int droppedMintedIds = 0;
     for (final VectorEntryForGraphBuild entry : liveEntries) {
+      if (judgeMintedIds && mintedIds.contains(entry.vectorId) && (mayHaveBeenRemovedDuringRebuild(entry.rid)
+          || replaced.getVectorIdsForRid(entry.rid).length > 0)) {
+        // Neither live nor tombstoned: the id was never on a page and no later reader has a use for it
+        droppedMintedIds++;
+        continue;
+      }
       rebuilt.addOrUpdate(entry.vectorId, entry.isCompacted, entry.absoluteFileOffset, entry.rid, false);
       if (replaced != null && replaced.isDeleted(entry.vectorId))
         rebuilt.markDeleted(entry.vectorId);
     }
+    if (droppedMintedIds > 0)
+      LogManager.instance().log(this, Level.FINE,
+          "Rebuild of index %s left %d vector ids out of the location index: minted from records that a commit has removed or given an id since",
+          indexName, droppedMintedIds);
     if (replaced != null)
       for (int id = Math.max(0, idsFrom); id < nextId.get(); id++)
         if (!rebuilt.isLive(id) && !rebuilt.isDeleted(id)) {
@@ -1205,22 +1254,41 @@ public class LSMVectorIndex implements Index, IndexInternal {
           } else if (replaced.isDeleted(id))
             rebuilt.addOrUpdate(id, false, 0L, null, true);
         }
+    // An id below the snapshot that the pages did not yield either: a commit that had replayed its index operations (handing out
+    // the id and recording its location) when the snapshot was taken, and had not yet written its pages when they were read, which
+    // is what a page reader sees of a commit until its second phase. The loop above starts at the snapshot and cannot know it, so
+    // the record would be left with no location while the pages hold its vector (issue #12828). Only a live location of a record the
+    // rebuilt index has no live id for is taken over: an id the pages answered for, or one a record left out of the pages on purpose
+    // shares with another, is never one of those.
+    if (replaced != null) {
+      final int below = Math.min(Math.max(0, idsFrom), nextId.get());
+      final PrimitiveIterator.OfInt replacedLive = replaced.getAllVectorIds().iterator();
+      while (replacedLive.hasNext()) {
+        final int id = replacedLive.nextInt();
+        if (id >= below)
+          break;
+        if (rebuilt.isLive(id) || rebuilt.isDeleted(id))
+          continue;
+        final long offsetAndFlag = replaced.getOffsetAndFlag(id);
+        final RID rid = replaced.getRid(id);
+        if (offsetAndFlag != VectorLocationIndex.ABSENT && rid != null && rebuilt.getVectorIdsForRid(rid).length == 0)
+          rebuilt.addOrUpdate(id, VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag), rid,
+              false);
+      }
+    }
     // The rebuilt index only knows the ids that are still live, so its high-water mark can be lower than the one
     // already handed out. Carry the sequence over, or the next insert would reuse an id a tombstone still refers to.
     // A renumbering compaction (issue #5870) already reset `nextId` to the dense live count before calling this,
     // so on that path the two operands are equal and the max is a no-op - the dense count IS the carried sequence.
     rebuilt.setNextId(Math.max(rebuilt.getNextId(), nextId.get()));
+    // before the swap: a reader that finds the new generation current finds the way to it from the one it holds ids of
+    residentLocations.replacedBy(rebuilt, renumberedFrom);
     residentLocations = rebuilt;
     // The search vector cache is keyed by vector id, and a renumbering compaction (issue #5870) hands every id to a
     // different record: a surviving entry would score graph nodes against the vector of whichever record held that
     // id before (issue #8957). Cleared in the same critical section that publishes the new ids. Every publish clears, not only the
     // renumbering one: rebuilds are rare and heavy, and a single rule is easier to keep correct than a per-caller flag.
-    final FlatVectorCache staleCache = searchVectorCache;
-    if (staleCache != null)
-      staleCache.clear();
-    final BinaryCodeCache staleCodes = searchBinaryCodes;
-    if (staleCodes != null)
-      staleCodes.clear();
+    searchCaches.clearSearchCaches();
     // The replacement is the complete live set, read from the pages by the caller that built it, so it satisfies
     // the deferred load of issue #6722 outright - materialising afterwards would parse the same pages a second
     // time and then overwrite this instance with the result. Ordered after the swap: a reader that sees the flag
@@ -1389,6 +1457,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   public LSMVectorIndex(final DatabaseInternal database, final String name, final String filePath,
       final ComponentFile.MODE mode, final int pageSize, final LSMVectorIndexMetadata metadata) {
+    this.searchCaches = new VectorSearchCaches(this);
+    this.deltaBuffer = new VectorDeltaBuffer(this);
+    this.rebuildPolicy = new VectorRebuildPolicy(this);
+    this.rebuildScheduler = new VectorRebuildScheduler(this);
     try {
       this.indexName = name;
 
@@ -1424,7 +1496,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // Create PQ file handler for Product Quantization (zero-disk-I/O search)
       // Note: PQ file uses direct I/O (not ArcadeDB pages) since it's loaded entirely into memory
-      this.pqFile = createPQFileWithFallback(mutable.getFilePath());
+      this.productQuantization = new VectorProductQuantization(this, mutable.getFilePath());
 
       LogManager.instance()
           .log(this, Level.FINE, "Created LSMVectorIndex: indexName=%s, vectorFileId=%d, graphFileId=%d", indexName,
@@ -1441,6 +1513,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   protected LSMVectorIndex(final DatabaseInternal database, final String name, final String filePath, final int id,
       final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
+    this.searchCaches = new VectorSearchCaches(this);
+    this.deltaBuffer = new VectorDeltaBuffer(this);
+    this.rebuildPolicy = new VectorRebuildPolicy(this);
+    this.rebuildScheduler = new VectorRebuildScheduler(this);
     this.indexName = name;
 
     this.metadata = new LSMVectorIndexMetadata(null, new String[0], -1);
@@ -1468,7 +1544,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
     // Create PQ file handler (for zero-disk-I/O search)
     // PQ data will be loaded after schema loads metadata (see loadVectorsAfterSchemaLoad)
-    this.pqFile = createPQFileWithFallback(mutable.getFilePath());
+    this.productQuantization = new VectorProductQuantization(this, mutable.getFilePath());
 
     // Initialize compaction fields
     this.currentMutablePages = new AtomicInteger(mutable.getTotalPages());
@@ -1490,40 +1566,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // DON'T load vectors here - metadata.dimensions is still -1 at this point!
     // Vector loading is deferred until after schema loads metadata via onAfterSchemaLoad() hook.
     // See loadVectorsAfterSchemaLoad() method which is called by LSMVectorIndexMutable.onAfterSchemaLoad()
-  }
-
-  private LSMVectorIndexPQFile createPQFileWithFallback(final String primaryBasePath) {
-    // Use the component file path as canonical. If legacy PQ exists at a shorter base name, migrate it once.
-    final LSMVectorIndexPQFile pq = new LSMVectorIndexPQFile(primaryBasePath);
-
-    // Derive a legacy base path by stripping the first extension (e.g., drop .4.262144.v0.lsmvecidx)
-    String legacyBasePath = null;
-    final int dot = primaryBasePath.indexOf('.');
-    if (dot > 0) {
-      legacyBasePath = primaryBasePath.substring(0, dot);
-    }
-
-    if (!pq.exists() && legacyBasePath != null) {
-      final LSMVectorIndexPQFile legacyPQ = new LSMVectorIndexPQFile(legacyBasePath);
-      if (legacyPQ.exists()) {
-        try {
-          final var targetParent = pq.getFilePath().getParent();
-          if (targetParent != null && !Files.exists(targetParent)) {
-            Files.createDirectories(targetParent);
-          }
-          Files.move(legacyPQ.getFilePath(), pq.getFilePath(), StandardCopyOption.REPLACE_EXISTING);
-          LogManager.instance().log(this, Level.INFO,
-              "Migrated PQ file from legacy path %s to canonical %s", legacyPQ.getFilePath(), pq.getFilePath());
-        } catch (final Exception e) {
-          LogManager.instance().log(this, Level.WARNING,
-              "Failed to migrate PQ file from legacy path %s to canonical %s: %s", legacyPQ.getFilePath(),
-              pq.getFilePath(),
-              e.getMessage());
-        }
-      }
-    }
-
-    return pq;
   }
 
   /**
@@ -1563,14 +1605,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
       this.metadata.buildState = BUILD_STATE.READY.name();
     }
 
-    // Only load vectors if we have valid metadata (dimensions > 0) and pages exist - and even then, only note
+    // Only load vectors if we have valid metadata (dimensions > 0, or still to be derived) and pages exist - and even then, only note
     // that there is something to read. The parse itself is deferred to the first caller that needs a location
     // (issue #6722): it is one page parse plus one map insert per indexed vector, it produces nothing the page
     // cache can amortise across opens, and a session that opens the database to write one document or to read an
     // unrelated type used to pay all of it. The graph is deferred at this very same call site for the same
     // reason, so this makes the cheap half of the pair behave like the expensive half already does.
-    if (metadata.dimensions > 0 && mutable.getTotalPages() > 0) {
-      this.deferredPQLoad = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
+    // An index that takes its dimensions from its first vector and has none yet (issue #10915) needs them too: it derives them
+    // from the vectors its records hold, through the locations, when the schema was saved before the decision (issue #13214)
+    if ((metadata.dimensions > 0 || metadata.sizeOnFirstVector) && mutable.getTotalPages() > 0) {
+      this.deferredPQLoad = metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.pqFile() != null;
       this.locationsMaterialized = false;
       LogManager.instance()
           .log(this, Level.FINE,
@@ -1592,7 +1636,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *
    * @return the location index, fully populated
    */
-  private VectorLocationIndex vectorIndex() {
+  VectorLocationIndex vectorIndex() {
     if (!locationsMaterialized)
       materializeLocations();
     return residentLocations;
@@ -1661,17 +1705,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // #9892) - the index answers approximate searches exactly instead.
         if (deferredPQLoad)
           try {
-            if (pqFile.loadPQ()) {
-              final PQVectors loaded = pqFile.getPQVectors();
-              // Bound to no map yet: no graph is chosen, and the reopen route that chooses one adopts them only for the
-              // graph their recorded fingerprint names (issues #10698, #10786)
-              this.pqCodes = loaded != null ?
-                  new PQCodes(pqFile.getProductQuantization(), loaded, null, pqFile.codebookStatsOf(loaded)) :
-                  null;
-              LogManager.instance().log(this, Level.INFO,
-                  "PQ data loaded for index %s: %d vectors ready for zero-disk-I/O search",
-                  indexName, loaded != null ? loaded.count() : 0);
-            }
+            productQuantization.loadPersistedCodes();
           } catch (final Exception e) {
             if (LSMVectorIndexPageParser.isInterruption(e))
               throw e;
@@ -1773,7 +1807,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * tombstone, where this one is the conservative direction: it says yes, and the build it lets through finds
    * nothing to do.
    */
-  private boolean hasAnyVectors() {
+  boolean hasAnyVectors() {
     if (locationsMaterialized)
       return residentLocations.size() > 0;
     return mutable.getTotalPages() > 0 || (compactedSubIndex != null && compactedSubIndex.getTotalPages() > 0);
@@ -1989,6 +2023,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         return;
       }
 
+      if (isDatabaseReadOnly())
+        return;
+
       // No persisted graph - build now for new indexes
       // NOTE: buildGraphFromScratch() manages locking internally
       // Don't hold lock here - JVector uses parallel threads during graph build
@@ -2028,7 +2065,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The second disjunct is the one that makes an ingest-then-query session reach the same persisted-graph load and
    * prefix reuse (issue #6655) a query-only session gets. Without it the promotion {@code put()}/{@code putBatch()}
    * /{@code remove()} perform on the first write closes the door on the load for the rest of the session, and the
-   * first search pays a full synchronous rebuild through {@link #rebuildGraphBeforeSearch()}'s null-graph arm
+   * first search pays a full synchronous rebuild through {@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}'s null-graph arm
    * instead.
    * <p>
    * That disjunct is additionally conditioned on {@link #graphIndex} being null, which is the structural half of
@@ -2036,9 +2073,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * {@link #ensureGraphAvailable()} to do, and this is what keeps a publish path that forgets to clear the latch
    * (the chunked initial build reaches one through {@link #buildGraphFromScratchWithRetry}, but nothing forces a
    * future one to) from making every search reload and re-validate a graph that is already resident.
+   * <p>
+   * The third disjunct, {@link #firstGraphBuildRunning}, covers a from-scratch build that runs with no graph resident
+   * (issue #13212): that build clears the latch and promotes the state past LOADING before it publishes the graph, so
+   * without it a search arriving mid-build would answer from the delta buffer alone. It is read AFTER the latch on
+   * purpose: {@link #buildGraphFromScratchWithRetry} raises the flag before it clears the latch, so a read that finds
+   * the latch cleared is guaranteed to find the flag raised (or the build finished and the flag lowered).
    */
-  private boolean graphNotYetMaterialised() {
-    return graphState == GraphState.LOADING || (persistedGraphUnresolved && graphIndex == null);
+  boolean graphNotYetMaterialised() {
+    return graphState == GraphState.LOADING || (persistedGraphUnresolved && graphIndex == null) || firstGraphBuildRunning;
   }
 
   /**
@@ -2137,13 +2180,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // DECIDED here and PERFORMED after this lock is released (issue #7814), the same shape the prefix branch
       // below already has. The build now queues for the JVM-wide REBUILD_SEMAPHORE, and this lock must not be
       // held across that wait: every other acquisition of that permit in this class takes it BEFORE
-      // graphBuildLock - startAsyncGraphRebuild()'s daemon thread does, and so does the inactivity timer's
-      // synchronous arm - and the timer dispatches an async rebuild for an index this session has never loaded
+      // graphBuildLock - startAsyncGraphRebuild()'s daemon thread does, and so does startInactivityBuild()
+      // for a small graph - and the timer dispatches an async rebuild for an index this session has never loaded
       // (issue #6798), which is precisely the state this method is in. Waiting for a permit while holding the
       // lock its holder is blocked on is a deadlock, broken only by the permit timeout ten minutes later.
-      buildFromScratch = prefixReuseCandidate == null;
-      if (buildFromScratch)
-        searchRebuildPending = true;
+      if (prefixReuseCandidate == null && isDatabaseReadOnly())
+        publishScanWithoutGraph();
+      else {
+        buildFromScratch = prefixReuseCandidate == null;
+        if (buildFromScratch)
+          searchRebuildPending = true;
+      }
     } finally {
       // Cleared in a finally rather than on the success paths only, because the latch means "still to be decided",
       // not "decided successfully" (issue #6772): a graph loaded, a rebuild from scratch, and a load that threw and
@@ -2172,7 +2219,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // already false - buildGraphFromScratchWithRetry() clears it as its first act - but a build that never got that
       // far, because queueing for the permit was interrupted, must not leave the latch set against a decision made and
       // abandoned.
-      buildGraphForSearch(this::graphNotYetMaterialised, true, guard);
+      rebuildScheduler.buildGraphForSearch(this::graphNotYetMaterialised, true, guard);
 
     if (prefixReuseCandidate != null) {
       // Unlocked with respect to lock.writeLock(): reuseStalePrefixGraph() does its own graphBuildLock-serialized
@@ -2222,10 +2269,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // with the locations (see materializeLocations). ensureGraphAvailable() has done that by the time it gets here, but
     // the async rebuild path has not: so the locations are materialised first, here, rather than assuming the caller did.
     // Only for a PRODUCT-quantized index, and the walk below needs them anyway.
-    final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
+    final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.pqFile() != null;
     if (productQuantized)
       vectorIndex();
-    final boolean needsGraphRebuildForPQ = productQuantized && !pqFile.hasUsableData();
+    final boolean needsGraphRebuildForPQ = productQuantized && !productQuantization.pqFile().hasUsableData() && !isDatabaseReadOnly();
     if (needsGraphRebuildForPQ) {
       LogManager.instance().log(this, Level.INFO,
           """
@@ -2257,7 +2304,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // arity. The recording cannot answer that question, so replacing the walk with it wholesale would trade a
     // check this index has always made for a faster reopen. Deletions are the case where the walk's answer is
     // WRONG rather than merely slower, and that is the case taken here.
-    if (vectorIndex().getDeletedCount() > 0) {
+    //
+    // ISSUE #13343: the generation is read BEFORE the deleted count, and both before the walk below, which runs without the
+    // index lock. Compared again under the publish lock, it is what proves that no id left the live set while the walk
+    // derived the ordinal map - which the deleted count alone cannot, since a replay that tombstones an id and is undone
+    // brings it back to zero.
+    final VectorLocationIndex locationsBeforeWalk = vectorIndex();
+    final long removalGenerationBeforeWalk = locationsBeforeWalk.getRemovalGeneration();
+    if (locationsBeforeWalk.getDeletedCount() > 0) {
       final PersistedGraphCheck viaOrdinalMap = reusePersistedGraphDespiteDeletions(gf, false);
       if (viaOrdinalMap != null)
         return viaOrdinalMap;
@@ -2282,6 +2336,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final PersistedGraphCheck viaOrdinalMap = reusePersistedGraphDespiteDeletions(gf, true);
     if (viaOrdinalMap != null)
       return viaOrdinalMap;
+
+    final Runnable beforeOrdinalWalk = beforeOrdinalWalkForTest;
+    if (beforeOrdinalWalk != null)
+      beforeOrdinalWalk.run();
 
     try {
       final var loadedGraph = gf.loadGraph();
@@ -2334,6 +2392,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
           }
         }
       }).sorted().toArray();
+
+      final Runnable afterOrdinalWalk = afterOrdinalWalkForTest;
+      if (afterOrdinalWalk != null)
+        afterOrdinalWalk.run();
 
       final int graphSize = loadedGraph != null ? loadedGraph.size() : 0;
       LogManager.instance().log(this, Level.INFO,
@@ -2459,27 +2521,46 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final long graphFingerprint = productQuantized ?
           persistedManifest != null ? persistedManifest.fingerprint() :
               LSMVectorIndexGraphManifest.fingerprintOf(rebuiltOrdinalToVectorId, validationLocations::getRid) : 0L;
-      final PQCodes checkedCodes = pqCodes;
+      final VectorProductQuantization.PQCodes checkedCodes = productQuantization.heldCodes();
       final String pqMismatch = productQuantized ?
-          pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, rebuiltOrdinalToVectorId.length,
+          productQuantization.pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, rebuiltOrdinalToVectorId.length,
               graphFingerprint) : null;
 
       final int queuedUnreachable;
       lock.writeLock().lock();
       try {
+        // ISSUE #13343: the walk above ran without this lock, and the only guard against a tombstone sliding the ordinals down - the
+        // deleted count read at the top of this method - was read before it. A re-embed (a tombstone for the old id and a new id, so
+        // the count does not move) that landed in between leaves an array that lost that id and gained the new one at its end: the
+        // length of the graph, with every ordinal after the removed id paired with the id of the next record. Asked again here,
+        // where no writer can move it. A location index replaced meanwhile (a compaction, issue #5568) is another generation of ids
+        // altogether. A graph with a manifest is judged by the fingerprint above, which covers the ids of the walked array, so a
+        // shifted array cannot pass it. A graph without one has nothing else to stand on: it is rebuilt when any id left the live
+        // set or came back into it since the deleted count was read. The removal generation, not the deleted count, because a
+        // replicated re-embed whose transaction aborted after the walk is undone by forgetting the new id and lifting the old
+        // tombstone, which brings the count back to zero on the same instance while the walked array still holds the shift.
+        final boolean renumbered = validationLocations != vectorIndex();
+        final boolean removedDuringWalk = !renumbered && persistedManifest == null && (validationLocations != locationsBeforeWalk
+            || validationLocations.getRemovalGeneration() != removalGenerationBeforeWalk);
+        if (renumbered || removedDuringWalk) {
+          LogManager.instance().log(this, Level.INFO,
+              "Persisted graph is not usable for index %s: %s while its ordinal map was being derived - rebuilding from scratch "
+                  + "(issue #13343)", indexName, renumbered ? "the vector ids were renumbered" : "a vector left the live set");
+          return PersistedGraphCheck.UNUSABLE;
+        }
         // In the same lock as the graph, so no search walks the new graph through codes built for another one, and the
         // codes that were built for it are bound to its map in the same step (issue #10786)
         if (pqMismatch != null)
-          dropProductQuantizationCodes();
+          productQuantization.dropProductQuantizationCodes();
         else if (productQuantized)
-          adoptPQCodesFor(checkedCodes, rebuiltOrdinalToVectorId);
+          productQuantization.adoptPQCodesFor(checkedCodes, rebuiltOrdinalToVectorId);
         this.graphIndex = loadedGraph;
         // A graph read from the pages has no on-heap twin (issue #12380)
         this.persistedGraphSource = null;
         this.graphUnreachableOrdinals = unreachableOrdinals;
         this.ordinalToVectorId = rebuiltOrdinalToVectorId;
         // Appended, never counted as mutations and never promoting graphState - see readUnreachableEntries().
-        queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
+        queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
         if (graphState == GraphState.LOADING)
           this.graphState = GraphState.IMMUTABLE;
         // else: a concurrent put()/putBatch()/remove() already advanced graphState to MUTABLE while
@@ -2590,9 +2671,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // (a rebuild publishing new codes) leaves these checks answering for the old codes, never for a mixture of old and
     // new, and a wrong answer in either direction is safe - the only outcome a stale snapshot can reach is "no reuse"
     // (the count or the identity no longer matches what the manifest and the map say), and the caller's walk decides.
-    final PQCodes checkedCodes = pqCodes;
+    final VectorProductQuantization.PQCodes checkedCodes = productQuantization.heldCodes();
     final PQVectors codes = checkedCodes != null ? checkedCodes.codes() : null;
-    if (productQuantized && (pqFile == null || !pqFile.isPQReady() || codes == null))
+    if (productQuantized && (productQuantization.pqFile() == null || !productQuantization.pqFile().isPQReady() || codes == null))
       return null;
 
     final LSMVectorIndexGraphManifest.Content manifest = gf.getManifest().read();
@@ -2621,7 +2702,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // old assignment would then be paired with the new graph's vectors without anything failing. The fingerprint of
       // the ordinal -> (vector id, RID) map the codes were built for is recorded with them, and it has to be the one
       // the manifest certifies for this graph. A file written before it was recorded carries none and takes the walk.
-      final Long codesBuiltFor = pqFile.graphFingerprintOf(codes);
+      final Long codesBuiltFor = productQuantization.pqFile().graphFingerprintOf(codes);
       if (codesBuiltFor == null || codesBuiltFor != manifest.fingerprint()) {
         LogManager.instance().log(this, Level.INFO,
             "PQ codes of index %s %s, so the ordinal map is not used to reopen it", indexName,
@@ -2745,13 +2826,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // The codes checked above against the fingerprint the manifest certifies for this map are the ones bound to it
       // (issue #10786); without PRODUCT quantization there are none
       if (productQuantized)
-        adoptPQCodesFor(checkedCodes, mapVectorIds);
+        productQuantization.adoptPQCodesFor(checkedCodes, mapVectorIds);
       this.graphIndex = loadedGraph;
       // A graph read from the pages has no on-heap twin (issue #12380)
       this.persistedGraphSource = null;
       this.graphUnreachableOrdinals = unreachableOrdinals;
       this.ordinalToVectorId = mapVectorIds;
-      queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
+      queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
       if (deadOrdinals > 0) {
         // What the graph owes, made visible to the policies that already decide when to pay it - which all read
         // mutationsSinceSerialize, and all of which rebuildGraphBeforeSearch() gates on MUTABLE. IMMUTABLE here
@@ -2798,7 +2879,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         "Reusing the persisted graph of index %s with %d of its %d nodes tombstoned, instead of rebuilding it from "
             + "scratch (issue #7842). Searches skip those nodes already; a rebuild folds them out once the ordinary "
             + "mutation threshold (%d) is crossed%s",
-        indexName, deadOrdinals, mapVectorIds.length, getEffectiveMutationsBeforeRebuild(),
+        indexName, deadOrdinals, mapVectorIds.length, rebuildPolicy.getEffectiveMutationsBeforeRebuild(),
         queuedUnreachable > 0 ?
             ", plus %d vector(s) its build left unreachable and queued into the delta scan".formatted(
                 queuedUnreachable) : "");
@@ -2875,13 +2956,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * not to protect the read.
    * <p>
    * The vectors past {@code graphSize} are not yet in the graph, and for a session that is only now discovering
-   * them on reopen they are not in {@link #deltaVectors} either: that buffer is in-memory only (issue #3722).
+   * them on reopen they are not in {@link VectorDeltaBuffer#deltaVectors} either: that buffer is in-memory only (issue #3722).
    * Queuing them here - the same re-queue {@link #buildGraphFromScratch()} performs for a node its own build left
    * unreachable - is what keeps every live vector searchable immediately through the ordinary delta scan, rather
    * than trading this fix's latency win for a window where they silently do not come back.
    * <p>
    * A session that WROTE before it searched (issue #6772) reaches this method with some of that gap already in
-   * {@link #deltaVectors} - its own writes, which went into the location index as well - so the gap is filtered
+   * {@link VectorDeltaBuffer#deltaVectors} - its own writes, which went into the location index as well - so the gap is filtered
    * against the buffer twice: once before the read, to avoid fetching back from disk what is already in memory,
    * and once under the publish lock, to catch anything a concurrent writer queued while the read ran unlocked.
    *
@@ -2920,11 +3001,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final IntHashSet alreadyQueued;
       lock.readLock().lock();
       try {
-        // Sized in TABLE SLOTS, not elements: IntHashSet resizes at a 0.75 load factor, so handing it the
-        // element count alone would guarantee one rehash of the whole table on the way in.
-        alreadyQueued = new IntHashSet(deltaVectors.size() * 4 / 3 + 1);
-        for (final DeltaVectorEntry entry : deltaVectors)
-          alreadyQueued.add(entry.vectorId);
+        alreadyQueued = deltaBuffer.queuedDeltaVectorIds();
       } finally {
         lock.readLock().unlock();
       }
@@ -2962,10 +3039,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // loadPersistedGraphOrDecidePrefix() adopts them for its own: only if they are one per ordinal of the prefix and
       // record the graph the manifest certifies for it. Otherwise they are dropped in the publish below and rebuilt
       // for the prefix right after it.
-      final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null;
-      final PQCodes checkedCodes = pqCodes;
+      final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.pqFile() != null;
+      final VectorProductQuantization.PQCodes checkedCodes = productQuantization.heldCodes();
       final String pqMismatch = productQuantized ?
-          pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, graphSize, candidate.graphFingerprint()) : null;
+          productQuantization.pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, graphSize, candidate.graphFingerprint()) : null;
       final int[] graphOrdinalToVectorId = Arrays.copyOf(rebuiltOrdinalToVectorId, graphSize);
 
       // Publish. The graph is not published for the whole unlocked read above - insert() does not wait on it -
@@ -2977,16 +3054,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
       lock.writeLock().lock();
       try {
         if (pqMismatch != null)
-          dropProductQuantizationCodes();
+          productQuantization.dropProductQuantizationCodes();
         else if (productQuantized)
-          adoptPQCodesFor(checkedCodes, graphOrdinalToVectorId);
+          productQuantization.adoptPQCodesFor(checkedCodes, graphOrdinalToVectorId);
         this.graphIndex = loadedGraph;
         // A graph read from the pages has no on-heap twin (issue #12380)
         this.persistedGraphSource = null;
         this.graphUnreachableOrdinals = candidate.unreachableOrdinals();
         this.ordinalToVectorId = graphOrdinalToVectorId;
-        queuedIntoDelta = appendToDeltaBuffer(gapEntries);
-        queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
+        queuedIntoDelta = deltaBuffer.appendToDeltaBuffer(gapEntries);
+        queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
         this.graphState = GraphState.MUTABLE;
         // Only the gap counts as pending work. A node the persisted graph leaves unreachable is not a mutation -
         // it is already in that graph, a rebuild does not remove it, and counting it would let an index whose last
@@ -3050,9 +3127,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // isCoolingDownFromRebuildDeferral()), and as the path that eventually folds in a gap too small to trigger
     // anything here once the index goes quiet.
     if (queuedIntoDelta > 0
-        && (mutationsSinceSerialize.get() >= getEffectiveMutationsBeforeRebuild() || deltaScanOverBudget()))
-      startAsyncGraphRebuild();
-    scheduleInactivityRebuild();
+        && (mutationsSinceSerialize.get() >= rebuildPolicy.getEffectiveMutationsBeforeRebuild() || rebuildPolicy.deltaScanOverBudget()))
+      rebuildScheduler.startAsyncGraphRebuild();
+    rebuildScheduler.scheduleInactivityRebuild();
   }
 
   /**
@@ -3063,7 +3140,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * WITHOUT {@link #lock}'s write lock, exactly like the gap read it was extracted from - holding it here would
    * stall every reader and writer of this index for the duration. The entries are returned rather than appended for
    * the same reason: the append is the only part that needs the lock, and it is
-   * {@link #appendToDeltaBuffer(List)}'s job.
+   * {@link VectorDeltaBuffer#appendToDeltaBuffer(List)}'s job.
    *
    * @param vectorIdsAscending vector ids to read, ascending - the order {@link #snapshotOf} assumes
    * @param vectorProp         the vector property name, for the document-read fallback
@@ -3099,34 +3176,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Appends the entries the buffer does not already hold. <b>The caller must hold {@link #lock}'s write lock.</b>
-   * <p>
-   * The membership test is made against the buffer as it stands NOW, not only against a snapshot taken before the
-   * unlocked read that produced {@code entries}: a concurrent {@code put()} could have queued one of these ids
-   * meanwhile, and queuing it twice would score the same vector twice in every delta scan (issue #6772).
-   *
-   * @return how many entries were actually added
-   */
-  private int appendToDeltaBuffer(final List<DeltaVectorEntry> entries) {
-    if (entries.isEmpty())
-      return 0;
-
-    // Sized in TABLE SLOTS, not elements: IntHashSet resizes at a 0.75 load factor, so handing it the element
-    // count alone would guarantee one rehash of the whole table on the way in.
-    final IntHashSet queued = new IntHashSet((deltaVectors.size() + entries.size()) * 4 / 3 + 1);
-    for (final DeltaVectorEntry entry : deltaVectors)
-      queued.add(entry.vectorId);
-
-    int added = 0;
-    for (final DeltaVectorEntry entry : entries)
-      if (queued.add(entry.vectorId)) {
-        queueDeltaEntry(entry);
-        added++;
-      }
-    return added;
-  }
-
-  /**
    * Reads the vectors of a loaded graph's unreachable ordinals, ready to be queued into the delta buffer so this
    * session serves them exactly the way the session that built the graph did (issue #7190).
    * <p>
@@ -3134,7 +3183,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * part that needs {@link #lock}'s write lock, and doing it in the same write lock that publishes the graph is what
    * keeps a search from ever seeing that graph without the entries which complete it.
    * <p>
-   * The caller must append these with {@link #appendToDeltaBuffer(List)} and touch neither
+   * The caller must append these with {@link VectorDeltaBuffer#appendToDeltaBuffer(List)} and touch neither
    * {@code mutationsSinceSerialize} nor {@link #graphState} on their account: those nodes are not pending work. They
    * are already in the graph on disk, a rebuild does not remove them - a Vamana build orphans a fresh set - and
    * treating them as mutations would make an index whose last build orphaned one node rebuild itself on every open,
@@ -3161,9 +3210,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final IntHashSet alreadyQueued;
     lock.readLock().lock();
     try {
-      alreadyQueued = new IntHashSet(deltaVectors.size() * 4 / 3 + 1);
-      for (final DeltaVectorEntry entry : deltaVectors)
-        alreadyQueued.add(entry.vectorId);
+      alreadyQueued = deltaBuffer.queuedDeltaVectorIds();
     } finally {
       lock.readLock().unlock();
     }
@@ -3384,7 +3431,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * latency-sensitive index that must not feel a rebuild at all - set
    * {@link GlobalConfiguration#VECTOR_INDEX_GRAPH_BUILD_PARALLELISM} explicitly.
    */
-  private synchronized ForkJoinPool getOrCreateGraphBuildPool() {
+  synchronized ForkJoinPool getOrCreateGraphBuildPool() {
     final int wanted = computeGraphBuildParallelism();
 
     ForkJoinPool pool = graphBuildPool;
@@ -3429,7 +3476,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Build graph from scratch by reading all active vectors and constructing the graph index.
    * After building, persists the graph to disk and transitions to IMMUTABLE state.
    */
-  private void buildGraphFromScratch() {
+  void buildGraphFromScratch() {
     buildGraphFromScratch(null, false);
   }
 
@@ -3456,7 +3503,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * <p>
    * <b>All four references have to go, not just {@link #graphIndex}.</b> {@link #persistedGraphSource} is the same
    * object again whenever the resident on-heap graph was persisted and certified, which is the ordinary state of an
-   * index without {@code storeVectorsInGraph} (issue #12380). {@link #searchVectorCache} is the
+   * index without {@code storeVectorsInGraph} (issue #12380). {@link VectorSearchCaches#searchVectorCache} is the
    * obvious third one. The fourth is the searcher pool: a pooled searcher holds the {@code ImmutableGraphIndex}
    * it was pooled under, so a populated pool pins the old graph however many times {@code graphIndex} is nulled.
    * That is not hypothetical on the path this method exists for - {@code LocalDatabase.closeDurableParts()}
@@ -3473,7 +3520,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * around the swap. Degrading rather than corrupting is why this is acceptable on a path where the contract
    * holds, and exactly why it must not be used where it does not.
    * <p>
-   * Deliberately not used by an online rebuild ({@link #rebuildGraphBeforeSearch()}, {@link #startAsyncGraphRebuild()},
+   * Deliberately not used by an online rebuild ({@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}, {@link VectorRebuildScheduler#startAsyncGraphRebuild()},
    * an explicit {@link #buildVectorGraphNow(GraphBuildCallback)}, or {@code compact()}): none of those gate
    * concurrent searches on {@link #status}, so the old graph and cache must stay resident until the new one is
    * ready to swap in.
@@ -3505,8 +3552,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @param buildCacheCapacityCap the most vectors the build cache may hold, or 0 (or less) for no cap: the cache is then
    *                              sized by {@link #computeGraphBuildCacheCapacity(int)} alone
    */
-  private void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
+  void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
+    if (isDatabaseReadOnly())
+      throw new DatabaseIsReadOnlyException("Cannot build the vector graph of index '" + indexName
+          + "': the database is open in read-only mode");
     // A compaction rewrites the data file outside transactional control, so it may not run under a caller's
     // transaction. That guard belongs to rewriteDataFileWithLiveEntries and still stands there, but from here on
     // the build runs with the caller's transaction suspended and would therefore never see one: asked here,
@@ -3520,13 +3570,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // could interleave their vectorIndex re-sync and their ordinal-map publication and leave a searcher with an
     // ordinal map pointing at locations another build had just cleared. Builders wait on this mutex; searches
     // and inserts never touch it, so it does not reintroduce the stall.
+    boolean ownsFirstGraphBuildFlag = false;
     graphBuildLock.lock();
     try {
       // Whatever is on disk is about to be superseded by this build, so there is nothing left for
-      // ensureGraphAvailable() to resolve (issue #6772). Set before the build rather than after it so a search
-      // that arrives mid-build and finds graphState already promoted to MUTABLE does not queue behind this mutex
-      // to re-validate a graph file this build is replacing; a build that fails leaves graphState at LOADING,
-      // which graphNotYetMaterialised() still answers true on, so the retry path is unaffected.
+      // ensureGraphAvailable() to resolve (issue #6772): a search that arrives mid-build does not re-validate a graph file this
+      // build is replacing. Set before the build rather than after it; a build that fails leaves graphState at LOADING, which
+      // graphNotYetMaterialised() still answers true on, so the retry path is unaffected.
+      //
+      // With no graph resident, a search arriving mid-build has nothing to answer from but this build, whatever graphState the
+      // build has promoted to by then: it queues behind graphBuildLock like one that arrived before the build (issue #13212).
+      // The flag is raised BEFORE the latch is cleared, and graphNotYetMaterialised() reads the latch before the flag: a
+      // lock-free search that reads the latch already cleared is then guaranteed to read the flag raised, so there is no
+      // instant at which it can read both false while graphIndex is still null (an index written to before its first search
+      // has graphState already MUTABLE, so the LOADING term does not cover that instant).
+      ownsFirstGraphBuildFlag = graphIndex == null && !firstGraphBuildRunning;
+      if (ownsFirstGraphBuildFlag)
+        firstGraphBuildRunning = true;
       persistedGraphUnresolved = false;
 
       // The graph is derived state: it describes the database as the last COMMITTED transaction left it, it is
@@ -3547,8 +3607,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // follows does not hold writers up.
         compactionFileLock = compactDataFile ? lockDataFileForCompaction() : -1;
         try {
+          startTrackingRemovals();
           buildGraphFromScratchExclusively(graphCallback, compactDataFile, releaseResidentGraphFirst, buildCacheCapacityCap);
         } finally {
+          stopTrackingRemovals();
           // The build cache was local to the build, so it is garbage now, whether the build succeeded or not (issue #12544)
           releaseGraphBuildCacheCharge();
           releaseCompactionFileLock();
@@ -3565,7 +3627,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // effect is bounded by the queries in flight at this instant and biases the next rebuild marginally early -
       // never late - which is the same tolerance graphWalkVisited is documented to have. Closing it would mean
       // holding a lock across the whole build to bracket a counter that only feeds a heuristic.
-      deltaScanWorkSinceRebuild.set(0L);
+      rebuildPolicy.resetDeltaScanWork();
+      // Before the unlock, so a search queued behind this build finds the flag clear and the graph published (or the build failed)
+      if (ownsFirstGraphBuildFlag)
+        firstGraphBuildRunning = false;
       graphBuildLock.unlock();
     }
   }
@@ -3597,6 +3662,58 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return locked == LockManager.LOCK_STATUS.YES ? fileId : -1;
   }
 
+  /**
+   * Starts recording the records a {@link #remove} replay touches, from before the full rebuild takes its snapshot to its publish.
+   * The publish asks which records were removed in between (see {@link #publishLocationIndex}).
+   */
+  private void startTrackingRemovals() {
+    lock.writeLock().lock();
+    try {
+      removedDuringRebuild = new RidHashSet();
+      removedDuringRebuildOverflowed = false;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** Stops the recording {@link #startTrackingRemovals()} started and gives its memory back. Safe to call without one. */
+  private void stopTrackingRemovals() {
+    lock.writeLock().lock();
+    try {
+      discardRemovalTracking();
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** {@link #stopTrackingRemovals()} for a caller that already holds the write lock. */
+  private void discardRemovalTracking() {
+    removedDuringRebuild = null;
+    removedDuringRebuildOverflowed = false;
+  }
+
+  /** Called by a {@link #remove} replay under the write lock: a no-op unless a full rebuild is running. */
+  private void trackRemovalForRebuild(final RID rid) {
+    final RidHashSet tracked = removedDuringRebuild;
+    if (tracked == null)
+      return;
+    if (tracked.size() >= maxTrackedRemovals) {
+      // Past the bound the memory goes back and the publish treats every record as possibly removed
+      removedDuringRebuild = null;
+      removedDuringRebuildOverflowed = true;
+    } else
+      tracked.add(rid);
+  }
+
+  /**
+   * Whether a {@link #remove} replay may have touched {@code rid} since the running rebuild started. Under the write lock. Answers
+   * yes for every record once the recording overflowed, and no for every record when no rebuild is running.
+   */
+  private boolean mayHaveBeenRemovedDuringRebuild(final RID rid) {
+    final RidHashSet tracked = removedDuringRebuild;
+    return tracked != null ? tracked.contains(rid) : removedDuringRebuildOverflowed;
+  }
+
   /** Lets the commits of this index in again. Idempotent: the build releases it after the rewrite and the caller on every exit. */
   private void releaseCompactionFileLock() {
     final int fileId = compactionFileLock;
@@ -3604,6 +3721,114 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return;
     compactionFileLock = -1;
     getDatabase().getTransactionManager().unlockFile(fileId, Thread.currentThread());
+  }
+
+  /**
+   * The score provider a PQ-accelerated graph build scores with: jvector's
+   * {@link BuildScoreProvider#pqBuildScoreProvider(VectorSimilarityFunction, PQVectors)} for every similarity but EUCLIDEAN,
+   * and {@link EuclideanPQScores#buildScoreProvider(PQVectors)} for that one (issue #15216): jvector's PQ score
+   * {@code 1 / (1 + d^2)} saturates where its exact one did, so the build walk and the diversity pruning would tie on it.
+   */
+  private BuildScoreProvider pqBuildScoreProvider(final PQVectors codes) {
+    if (metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN)
+      return BuildScoreProvider.pqBuildScoreProvider(metadata.similarityFunction, codes);
+    return EuclideanPQScores.buildScoreProvider(codes);
+  }
+
+  /**
+   * The memory-resident PQ score function of {@code query} over {@code codes}, on the engine's scale: jvector's
+   * {@link PQVectors#precomputedScoreFunctionFor} for every similarity but EUCLIDEAN, whose scores already are the engine's,
+   * and {@link EuclideanPQScores#scoreFunctionFor} for that one, which scores {@code 1 / d^2} rather than jvector's saturating
+   * {@code 1 / (1 + d^2)} (issue #15216). Every score it gives is read back with {@link #scoreToDistance}.
+   */
+  private ScoreFunction.ApproximateScoreFunction pqScoreFunction(final PQVectors codes, final VectorFloat<?> query) {
+    if (metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN)
+      return codes.precomputedScoreFunctionFor(query, metadata.similarityFunction);
+    return EuclideanPQScores.scoreFunctionFor(codes, query);
+  }
+
+  /**
+   * The score provider a graph build scores with: jvector's
+   * {@link BuildScoreProvider#randomAccessScoreProvider(RandomAccessVectorValues, VectorSimilarityFunction)} for every
+   * similarity but EUCLIDEAN, and {@link #euclideanBuildScoreProvider(RandomAccessVectorValues)} for that one (issue
+   * #14155). The build walks and diversifies on these scores, so scoring it on jvector's {@code 1 / (1 + d^2)} would
+   * build a graph whose edges tie wherever the search ties.
+   */
+  private BuildScoreProvider buildScoreProvider(final RandomAccessVectorValues buildVectors) {
+    if (metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN)
+      return BuildScoreProvider.randomAccessScoreProvider(buildVectors, metadata.similarityFunction);
+    return euclideanBuildScoreProvider(buildVectors);
+  }
+
+  /**
+   * jvector's exact build provider over {@code buildVectors}, with every score function scoring the engine's EUCLIDEAN
+   * score {@link FlatVectorCache#similarity(VectorSimilarityFunction, VectorFloat, VectorFloat)} ({@code 1 / d^2}) in
+   * place of jvector's {@code 1 / (1 + d^2)}, which a float cannot tell apart below a squared distance of about 6e-8.
+   * Exactness and the centroid are delegated to jvector's own provider; only the score functions are the engine's,
+   * because a jvector score that has already saturated cannot be turned back into the distance it lost.
+   * <p>
+   * The anchor of a value-shared source is read on the first comparison and kept as a private copy, as jvector's provider
+   * does: two thread-local views are taken so the diversity check can compare two nodes without one read overwriting the
+   * other. {@code LSMVectorIndexEuclideanOrderingTest} checks it against jvector's provider: same ordering wherever
+   * jvector's score has not saturated, the same centroid, and the same exactness.
+   */
+  static BuildScoreProvider euclideanBuildScoreProvider(final RandomAccessVectorValues buildVectors) {
+    final VectorSimilarityFunction function = VectorSimilarityFunction.EUCLIDEAN;
+    final BuildScoreProvider delegate = BuildScoreProvider.randomAccessScoreProvider(buildVectors, function);
+    final var vectors = buildVectors.threadLocalSupplier();
+    final var vectorsCopy = buildVectors.threadLocalSupplier();
+    return new BuildScoreProvider() {
+      private ScoreFunction.ExactScoreFunction scoreFunctionFor(final int node1) {
+        if (buildVectors.isValueShared()) {
+          return new ScoreFunction.ExactScoreFunction() {
+            private VectorFloat<?> anchor;
+
+            @Override
+            public float similarityTo(final int node2) {
+              VectorFloat<?> a = anchor;
+              if (a == null)
+                anchor = a = vectors.get().getVector(node1).copy();
+              return FlatVectorCache.similarity(function, a, vectorsCopy.get().getVector(node2));
+            }
+          };
+        }
+        final VectorFloat<?> vector = vectors.get().getVector(node1);
+        final RandomAccessVectorValues vc = vectorsCopy.get();
+        return node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2));
+      }
+
+      @Override
+      public boolean isExact() {
+        return delegate.isExact();
+      }
+
+      @Override
+      public VectorFloat<?> approximateCentroid() {
+        return delegate.approximateCentroid();
+      }
+
+      @Override
+      public SearchScoreProvider searchProviderFor(final VectorFloat<?> vector) {
+        final RandomAccessVectorValues vc = vectorsCopy.get();
+        return new DefaultSearchScoreProvider(
+            (ScoreFunction.ExactScoreFunction) node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2)));
+      }
+
+      @Override
+      public SearchScoreProvider searchProviderFor(final int node1) {
+        return new DefaultSearchScoreProvider(scoreFunctionFor(node1));
+      }
+
+      @Override
+      public SearchScoreProvider diversityProviderFor(final int node1) {
+        return new DefaultSearchScoreProvider(scoreFunctionFor(node1));
+      }
+
+      @Override
+      public ScoreFunction diversityScoreFunctionFor(final int node1) {
+        return scoreFunctionFor(node1);
+      }
+    };
   }
 
   private void buildGraphFromScratchExclusively(final GraphBuildCallback graphCallback, final boolean compactDataFile,
@@ -3629,9 +3854,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // released, and a build that then fails would leave getStats() reporting them against no resident graph.
         // The set on disk is untouched, so a later load reads it back from the manifest.
         this.graphUnreachableOrdinals = EMPTY_ORDINALS;
-        this.searchVectorCache = null;
-        this.searchBinaryCodes = null;
-        releasePooledSearchers();
+        searchCaches.releaseSearchCaches();
       } finally {
         lock.writeLock().unlock();
       }
@@ -3746,6 +3969,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
           "Graph build from pages: %d total entries, %d deleted, %d active for graph",
           totalEntriesRead[0], filteredDeletedVectors[0], activeVectorIds.length);
 
+    final Runnable afterPagesParsed = afterPagesParsedForTest;
+    if (afterPagesParsed != null)
+      afterPagesParsed.run();
+
+    // The ids the document scan below minted for records the index knows nothing about. Unlike every other id of the live set they
+    // are known to no location index, so no commit can tombstone them by RID: the publish has to judge them (issue #13148).
+    final IntHashSet mintedIds = new IntHashSet();
+
     // SECONDARY DEFENSE (issue #3722): Cross-check page-parsed vectors against actual document count.
     // If pages have corrupted entries (e.g., old-format tombstones), the parser may miss many vectors.
     // In that case, fall back to scanning documents directly to rebuild the vector list.
@@ -3753,21 +3984,40 @@ public class LSMVectorIndex implements Index, IndexInternal {
       try {
         final Bucket bucket = database.getSchema().getBucketById(metadata.associatedBucketId);
         final long docCount = database.countBucket(bucket.getName());
-        if (ridToLatestVector.size() < docCount * 8 / 10) {
-          LogManager.instance().log(this, Level.WARNING,
+        if (!documentScanFoundNothing && ridToLatestVector.size() < docCount * 8 / 10) {
+          // FINE: an index on a property only some records carry gets here too, and the scan finds nothing to recover there
+          // (issue #11938). What it does recover is reported after it, at WARNING.
+          LogManager.instance().log(this, Level.FINE,
               """
               Page-parsed vectors (%d) significantly less than document count (%d) for index %s. \
               Falling back to document scan to recover missing vectors.""",
               ridToLatestVector.size(), docCount, indexName);
+          final int pageParsed = ridToLatestVector.size();
 
           // Scan all documents in the associated bucket to find vectors missing from the page-parsed set
           final String vectorProp =
               vectorPropertyName();
+          final VectorLocationIndex scanLocations = vectorIndex();
           database.scanBucket(bucket.getName(), record -> {
             final Document doc = (Document) record;
             final RID rid = doc.getIdentity();
             if (!ridToLatestVector.containsKey(rid)) {
-              // Document exists but was not found in pages - add it with a synthetic vector ID.
+              // A record the pages lack and the location index holds is a commit that replayed its vector (its location and its
+              // delta entry) before the pages were read and published its pages and record after: not a vector the index lost.
+              // It keeps the id it has. A second, minted id would be one nobody can tombstone (a delete of the record finds
+              // the first and leaves this one live for good) and would count the record twice when the publish carries the first
+              // over as well (issue #13148). The highest id wins, as everywhere else in the live set.
+              final int[] knownIds = scanLocations.getVectorIdsForRid(rid);
+              if (knownIds.length > 0) {
+                final int knownId = knownIds[knownIds.length - 1];
+                final long offsetAndFlag = scanLocations.getOffsetAndFlag(knownId);
+                // Gone since it was listed: a commit is removing the record, and there is nothing to add for it
+                if (offsetAndFlag != VectorLocationIndex.ABSENT)
+                  ridToLatestVector.put(rid, new VectorEntryForGraphBuild(knownId, rid,
+                      VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag)));
+                return true;
+              }
+              // Document exists but was not found in pages nor in the location index - add it with a synthetic vector ID.
               final Object vectorObj = doc.get(vectorProp);
               if (vectorObj != null) {
                 try {
@@ -3776,6 +4026,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   // it (issue #10938), has a NaN distance to every other vector
                   if (vector.length == metadata.dimensions && !isUnscorable(vector) && VectorUtils.isFinite(vector)) {
                     final int syntheticId = allocateVectorId();
+                    mintedIds.add(syntheticId);
                     ridToLatestVector.put(rid, new VectorEntryForGraphBuild(syntheticId, rid, false, -1));
                   }
                 } catch (final IllegalArgumentException ignored) {
@@ -3789,6 +4040,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
           LogManager.instance().log(this, Level.INFO,
               "After document scan fallback: %d active vectors for graph build (was %d from pages only)",
               ridToLatestVector.size(), activeVectorIds.length);
+          // Only a minted id is a vector the pages lost: a record taken over from the location index is a commit in flight
+          // (issue #13148), which neither calls for a WARNING nor for the scan to run again on the next build
+          if (mintedIds.isEmpty())
+            documentScanFoundNothing = true;
+          else
+            LogManager.instance().log(this, Level.WARNING,
+                "Document scan of index %s recovered %d vectors missing from its pages (%d parsed, %d records in the bucket)",
+                indexName, mintedIds.size(), pageParsed, docCount);
         }
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING,
@@ -3883,7 +4142,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // Update vectorIndex to match what we found on pages (sync it with disk state), keeping the writes committed
         // since the pages were read (issue #11099)
         if (!locationIndexAlreadyPublished)
-          publishLocationIndex(ridToLatestVector.values(), vectorIndex(), deltaSnapshotId);
+          publishLocationIndex(ridToLatestVector.values(), vectorIndex(), deltaSnapshotId, mintedIds);
         vectorIds = finalActiveVectorIdsFromPages; // Use vector IDs from pages (may include doc-scan fallback)
       } else {
         // Build vector IDs from existing vectorIndex
@@ -3899,6 +4158,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
             "No live vector read from the pages of index %s (%d entries parsed): building the graph from the in-memory index instead (%d live of %d entries)",
             indexName, totalEntriesRead[0], vectorIds.length, liveLocations.size());
       }
+      // Published: every commit from here on tombstones through the ids the new location index holds, so the records need no more
+      // watching, and a build that runs on for minutes holds no memory for them
+      discardRemovalTracking();
     } finally {
       lock.writeLock().unlock();
     }
@@ -3945,7 +4207,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // allocations and the preload stay outside, so a search waits for arithmetic only.
       final int graphBuildCacheSize;
       final int quantizedCapacity;
-      synchronized (SEARCH_CACHE_SIZING_LOCK) {
+      synchronized (VectorSearchCaches.SEARCH_CACHE_SIZING_LOCK) {
         final int computedBuildCacheSize = computeGraphBuildCacheCapacity(expectedSize);
         graphBuildCacheSize = buildCacheCapacityCap > 0 ?
             Math.min(computedBuildCacheSize, buildCacheCapacityCap) : computedBuildCacheSize;
@@ -4016,13 +4278,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // sections can append an entry this map misses, and the validation then reads that vector back instead of
         // finding it here; it can delete one, and the validation finds the id tombstoned and skips it. Neither
         // changes what the build produces - only how it got there.
-        deltaSnapshotById = new HashMap<>(deltaVectors.size() * 4 / 3 + 1);
+        deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
         lock.readLock().lock();
         try {
           // Only the entries that still carry a payload: this map exists to save the validation below a record read
           // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
           // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
-          for (final DeltaVectorEntry e : deltaVectors)
+          for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
             if (e.vector != null)
               deltaSnapshotById.put(e.vectorId, e.vector);
         } finally {
@@ -4224,9 +4486,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // path leaves no graph to search, and findNeighborsFromVector() returns on `graphIndex == null` BEFORE
           // it ever borrows - so nothing would ever drain it, and an index whose vectors were all deleted would
           // keep its last full graph resident for the life of the index object.
-          releasePooledSearchers();
+          searchCaches.releasePooledSearchers();
           mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
-          this.graphState = deltaVectors.isEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
+          this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
         } finally {
           lock.writeLock().unlock();
         }
@@ -4287,7 +4549,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       ProductQuantization earlyPq = null;
       LSMVectorIndexPQFile.CodebookStats earlyPqStats = null;
 
-      if (metadata.quantizationType == VectorQuantizationType.PRODUCT && isPQTrainable(vectors.size())) {
+      if (metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.isPQTrainable(vectors.size())) {
         LogManager.instance().log(this, Level.INFO,
             "PQ-accelerated graph build: computing PQ codebooks before graph construction for index: %s", indexName);
         final long pqStart = System.currentTimeMillis();
@@ -4296,7 +4558,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // #10847). An ordinal whose vector cannot be read yields the placeholder, not null, and encoding that would put a
         // PQ code carrying the placeholder's own direction into the table: it gets the all-zero code, "no information
         // here", which keeps the code array dense (issue #5558).
-        final PQEncoding encoding = encodeProductQuantization(vectors, finalActiveVectorIds);
+        final VectorProductQuantization.PQEncoding encoding = productQuantization.encodeProductQuantization(vectors, finalActiveVectorIds);
         earlyPq = encoding.quantization();
         earlyPqVectors = encoding.codes();
         earlyPqStats = encoding.stats();
@@ -4306,7 +4568,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             System.currentTimeMillis() - pqStart, earlyPqVectors.count(), earlyPqVectors.count() - encoding.reused(),
             earlyPq.getSubspaceCount());
 
-        scoreProvider = BuildScoreProvider.pqBuildScoreProvider(metadata.similarityFunction, earlyPqVectors);
+        scoreProvider = pqBuildScoreProvider(earlyPqVectors);
       } else {
         if (metadata.quantizationType == VectorQuantizationType.PRODUCT)
           LogManager.instance().log(this, Level.INFO,
@@ -4314,12 +4576,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   + "without PQ. A later rebuild will enable PQ once the index is large enough (issue #5417)",
               indexName, vectors.size(), metadata.pqClusters);
 
-        scoreProvider = BuildScoreProvider.randomAccessScoreProvider(buildVectors, metadata.similarityFunction);
+        scoreProvider = buildScoreProvider(buildVectors);
       }
 
       // Build the graph index (parallel operation - no lock held)
       // Use a dedicated pool so we can cancel building on shutdown via shutdownNow()
       final ForkJoinPool buildPool = getOrCreateGraphBuildPool();
+      final Runnable afterBuildPoolTaken = afterBuildPoolTakenForTest;
+      if (afterBuildPoolTaken != null)
+        afterBuildPoolTaken.run();
       final ImmutableGraphIndex builtGraph;
       // Not a try-with-resources: releaseBackgroundResources()'s fallback (issue #5872) can force the
       // insertionTask.join() below to unblock with a CancellationException while a straggler worker is still
@@ -4589,13 +4854,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // ordinary shape after an inactivity-timer rebuild. Until that search arrives the pool keeps the whole
         // old graph reachable, and this is the exact moment heap is tightest: the new graph is live and the
         // build's working set has not been collected yet (issue #6503).
-        releasePooledSearchers();
+        searchCaches.releasePooledSearchers();
         // Track graph rebuild metric
         metrics.incrementGraphRebuildCount();
         // A build got through, so whatever heap shortage deferred the last online attempt is no longer in the
         // way: clear the cooldown rather than let a stale deferral keep gating triggers (issue #6503).
-        lastRebuildDeferralMs = 0L;
-        rebuildDeferralStreak.set(0);
+        rebuildPolicy.clearRebuildDeferral();
         // Reset page tracking since we rebuilt from persisted pages
         currentInsertPageNum = -1;
 
@@ -4609,7 +4873,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // not kept: the delta scan would score it as NaN, which is why the graph leaves it out in the first place.
         final VectorLocationIndex liveLocations = vectorIndex();
         final List<DeltaVectorEntry> remaining = new ArrayList<>();
-        for (final DeltaVectorEntry e : deltaVectors)
+        for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
           if (e.vectorId >= deltaSnapshotId || (e.vector != null && Arrays.binarySearch(finalActiveVectorIds, e.vectorId) < 0
               && liveLocations.isLive(e.vectorId) && e.vector.length() == metadata.dimensions && !isUnscorable(e.vector)))
             remaining.add(e);
@@ -4630,17 +4894,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // stale-prefix gap. It is also the worst of the three to leave uncapped: a Vamana build orphans a FRESH
         // set every time, so this count does not converge downwards (issue #7190), and on a corpus that keeps
         // re-triggering rebuilds it would keep adding full payloads to a buffer nothing else was allowed to grow.
-        this.deltaVectors = remaining;
-        recountDeltaResidentPayloads();
+        deltaBuffer.replaceDeltaEntries(remaining);
         for (final DeltaVectorEntry unreachable : unreachableEntries)
-          queueDeltaEntry(unreachable);
+          deltaBuffer.queueDeltaEntry(unreachable);
 
         // Subtract only mutations present at build start, preserving concurrent ones
         mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
 
         // Cancel inactivity timer if all mutations were flushed (issue #3737)
         if (mutationsSinceSerialize.get() <= 0)
-          cancelInactivityRebuildTimer();
+          rebuildScheduler.cancelInactivityRebuildTimer();
 
         // Only transition to IMMUTABLE if no new mutations arrived during rebuild. Nodes this build orphaned are
         // deliberately not consulted here - see hasPendingWrites above.
@@ -4735,7 +4998,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         boolean graphCertified = false;
 
         try {
-          dropPersistedProductQuantizationBeforeGraphWrite();
+          productQuantization.dropPersistedProductQuantizationBeforeGraphWrite();
           gf.writeGraph(graphIndex, vectors, chunkSizeMB, chunkCallback, earlyPq, earlyPqVectors);
 
           // Report persistence completion
@@ -4772,7 +5035,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // write or commit failure above from deleting the one persisted graph the index still has. An uncertified
           // replacement (its pages not on the disk yet) keeps it too, and the catch below can still fall back to it.
           if (staleGraphFileFromCompaction != null && graphCertified)
-            dropReplacedComponent(staleGraphFileFromCompaction);
+            dropReplacedGraphFile(staleGraphFileFromCompaction, gf);
 
           // When storeVectorsInGraph is enabled, reload the graph as OnDiskGraphIndex so the
           // current session benefits from inline vector storage immediately. This is safe because
@@ -4794,8 +5057,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   // A search between the publication above and this swap pooled a searcher on the on-heap graph, which
                   // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
                   // generation before it
-                  releasePooledSearchers();
-                  if (deltaVectors.isEmpty())
+                  searchCaches.releasePooledSearchers();
+                  if (deltaBuffer.isDeltaEmpty())
                     this.graphState = GraphState.IMMUTABLE;
                 } finally {
                   lock.writeLock().unlock();
@@ -4811,14 +5074,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
           }
 
           // Persist Product Quantization if PRODUCT quantization is enabled
-          if (metadata.quantizationType == VectorQuantizationType.PRODUCT && pqFile != null) {
+          if (metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.pqFile() != null) {
             if (earlyPq != null && earlyPqVectors != null) {
               // PQ was already computed for accelerated graph build — just persist it
               LogManager.instance().log(this, Level.INFO,
                   "Persisting PQ computed during accelerated graph build for index: %s", indexName);
               persistProductQuantization(earlyPq, earlyPqVectors, finalActiveVectorIds, certifiedFingerprint, earlyPqStats);
             } else {
-              buildAndPersistPQ(vectors, finalActiveVectorIds,
+              productQuantization.buildAndPersistPQ(vectors, finalActiveVectorIds,
                   vectors.size() == finalActiveVectorIds.length ? certifiedFingerprint : null);
             }
           }
@@ -4867,7 +5130,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // null again and retries under the current one.
             if (staleGraphFileFromCompaction != null) {
               this.graphFile = staleGraphFileFromCompaction;
-              dropReplacedComponent(gf);
+              dropReplacedGraphFile(gf, staleGraphFileFromCompaction);
             }
           }
           // THE EXCEPTION IS THE THROWABLE OF THE CALL, NOT A SURPLUS FORMAT ARGUMENT: THE STACK TRACE GOES WHEREVER THE
@@ -4897,6 +5160,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // SEVERE log, and IndexException would misreport it as one.
       LogManager.instance().log(this, Level.INFO, "Graph build for index %s cancelled: index is closing", indexName);
       throw e;
+    } catch (final RejectedExecutionException e) {
+      // The same close, one step earlier (issue #14000): releaseBackgroundResources() shut the build pool down after this build
+      // took it and before it submitted its next task, so the pool refuses the task instead of cancelling it. That close sets
+      // valid = false before its shutdownNow(), so on an invalid index this is the expected shutdown of the branch above; a pool
+      // refusing work on a valid index is a build failure and is reported as one.
+      if (valid) {
+        LogManager.instance().log(this, Level.SEVERE, "Error building graph from scratch", e);
+        throw new IndexException("Error building graph from scratch", e);
+      }
+      LogManager.instance().log(this, Level.INFO, "Graph build for index %s cancelled: index is closing", indexName);
+      final CancellationException cancelled = new CancellationException("Graph build for index " + indexName + " cancelled: index is closing");
+      cancelled.initCause(e);
+      throw cancelled;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error building graph from scratch", e);
       throw new IndexException("Error building graph from scratch", e);
@@ -5027,6 +5303,90 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * Certifies the graph a replicated compaction has just shipped to this node, when the compaction created this index's
+   * graph file (issue #13484). Called by the replication layer of a follower right after it applied the entry of a
+   * compaction, and before it applies any later entry.
+   * <p>
+   * A compaction rebuilds the graph on the leader and ships its pages with the new data file, but the manifest and the
+   * ordinal map that say which records the graph was built over are plain files next to it, which nothing replicates.
+   * Without them a follower could reuse those pages only while nothing was deleted (the walk of
+   * {@link #loadPersistedGraphOrDecidePrefix()} re-derives the map from the live set): the first deletion that arrived
+   * before its first search sent every compacted piece to a rebuild from scratch, on every follower, which the leader
+   * never pays.
+   * <p>
+   * Here, and only here, the map is known exactly rather than guessed. The compaction rewrote the data file with the live
+   * vectors renumbered densely from 0 (issue #5870) and built the graph over those ids, ascending, minus any its
+   * validation refused; and the change applied just before this call (one entry, or the chunks and instalments a large one
+   * ships in) is the whole content of the new data file. So when
+   * the location index holds no tombstone, its live ids are exactly {@code [0, N)} and the graph has {@code N} nodes,
+   * the build refused nothing and ordinal {@code i} is vector id {@code i}. Any other shape (a refused vector, a write
+   * already on top of the rewrite after a replay, a manifest already present, PRODUCT quantization, whose codes are not
+   * shipped either) leaves the index as it was, to the ordinary load path. The ordinals the leader's build left
+   * unreachable are not shipped either, and are found again here with the same walk the build runs.
+   *
+   * @param addedFileIds the ids of the files the applied change created, over all of its entries
+   *
+   * @return whether the shipped graph is now certified
+   */
+  public boolean certifyGraphShippedByReplicatedCompaction(final Set<Integer> addedFileIds) {
+    final LSMVectorIndexGraphFile gf = graphFile;
+    if (gf == null || addedFileIds == null || !addedFileIds.contains(gf.getFileId()) || !gf.hasPersistedGraph())
+      return false;
+    if (metadata.quantizationType == VectorQuantizationType.PRODUCT)
+      return false;
+    final LSMVectorIndexGraphManifest manifest = gf.getManifest();
+    if (manifest.exists())
+      return false;
+
+    // Never waited for: this runs on the replication apply thread, and a search that already holds the lock is resolving the
+    // graph of this instance itself, possibly with a build that takes minutes
+    if (!graphBuildLock.tryLock())
+      return false;
+    try {
+      if (graphIndex != null)
+        // Something already resolved the graph of this instance: nothing left to certify for it
+        return false;
+
+      // Timed because it runs on the apply thread every database of the node shares. It reads back the data and graph pages the
+      // change has just written (one parse of the locations, one walk of the graph), the same order of work as applying them
+      final long startNanos = System.nanoTime();
+      final VectorLocationIndex locations = vectorIndex();
+      if (locations.getDeletedCount() > 0)
+        return false;
+      final int[] liveIds = locations.getAllVectorIds().filter(locations::isLive).sorted().toArray();
+      // Dense [0, N): the renumbered content of the rewrite and nothing else
+      if (liveIds.length == 0 || liveIds[0] != 0 || liveIds[liveIds.length - 1] != liveIds.length - 1)
+        return false;
+
+      final int[] unreachableOrdinals;
+      try (final OnDiskGraphIndex shipped = gf.loadGraph()) {
+        if (shipped == null || shipped.size() != liveIds.length) {
+          LogManager.instance().log(this, Level.INFO,
+              "The graph a replicated compaction shipped for index %s holds %d nodes against %d live vectors: it is not "
+                  + "certified, and the index rebuilds its graph on first use", indexName, shipped != null ? shipped.size() : 0,
+              liveIds.length);
+          return false;
+        }
+        unreachableOrdinals = findUnreachableOrdinals(shipped);
+      }
+
+      manifest.write(liveIds, locations::getRid, true, unreachableOrdinals, 0L);
+      LogManager.instance().log(this, Level.INFO,
+          "Certified the graph a replicated compaction shipped for index %s: %d nodes over the vector ids [0, %d), %d "
+              + "unreachable, in %d ms (issue #13484)", indexName, liveIds.length, liveIds.length, unreachableOrdinals.length,
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+      return true;
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not certify the graph a replicated compaction shipped for index %s, it is rebuilt on first use: %s", indexName,
+          e.toString());
+      return false;
+    } finally {
+      graphBuildLock.unlock();
+    }
+  }
+
+  /**
    * How long one commit of a bulk graph persist waits for its file locks (issue #7361).
    * <p>
    * {@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT} is sized for an interactive transaction, where giving up fast
@@ -5055,19 +5415,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return graphFile;
   }
 
-  /**
-   * @return where this index keeps its product quantization, or {@code null} when it is not PRODUCT-quantized - the
-   * same condition {@code loadPersistedGraphOrDecidePrefix()} uses to decide that a graph without usable PQ data must
-   * be rebuilt. For {@link LSMVectorIndexGraphSideFiles}, which has to archive the file with the graph it belongs to.
-   */
+  /** @see VectorProductQuantization#getProductQuantizationFilePath() */
   Path getProductQuantizationFilePath() {
-    final LSMVectorIndexPQFile pq = pqFile;
-    return metadata.quantizationType == VectorQuantizationType.PRODUCT && pq != null ? pq.getFilePath() : null;
+    return productQuantization.getProductQuantizationFilePath();
   }
 
-  /** @return whether the PQ file on disk is known to describe an earlier graph than the one persisted next to it */
+  /** @see VectorProductQuantization#isPersistedPQKnownStale() */
   boolean isPersistedPQKnownStale() {
-    return persistedPQKnownStale;
+    return productQuantization.isPersistedPQKnownStale();
   }
 
   /** Test hook: behave as if the resident graph's persist never certified (issue #7260). */
@@ -5142,467 +5497,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Product Quantization can only be trained when the training set holds at least as many vectors as clusters per subspace:
-   * JVector's k-means++ rejects a cluster count larger than the number of points. A freshly created index, a test fixture or
-   * the first seconds of an ingest therefore cannot train a codebook at all (issue #5417).
-   * <p>
-   * Instead of clamping K down to the vector count, the index simply runs without PQ while it is that small. Clamping would
-   * persist a degenerate codebook (one centroid per vector), lose the FusedPQ inline optimization (which requires exactly 256
-   * clusters) and pin the index to that codebook until the next rebuild, all to compress a data set that is trivially small.
-   * Running without PQ costs nothing at this size: graph construction uses exact scores and searches fall back to an exact
-   * scan. The next rebuild from scratch upgrades the index to full PQ as soon as enough vectors are present.
-   *
-   * @param vectorCount number of vectors available for training
-   *
-   * @return true when the training set is large enough to compute the configured codebook
-   */
-  private boolean isPQTrainable(final int vectorCount) {
-    return vectorCount >= metadata.pqClusters;
-  }
-
-  /**
-   * Trains the PQ codebook of this index on at most {@code pqTrainingLimit} vectors (issue #10514).
-   * <p>
-   * The sample is a fixed-seed random subset of the ordinals, so the same data always trains on the same vectors, and it
-   * never has fewer vectors than there are clusters, which JVector's k-means++ refuses. The codebook itself is NOT a
-   * function of the data: JVector seeds k-means++ from {@code ThreadLocalRandom} and runs it in parallel, so two trainings
-   * of one sample give different centroids, and an approximate search over near-ties may rank them differently (#11035). JVector caps whatever it is given at
-   * {@link ProductQuantization#MAX_PQ_TRAINING_SET_SIZE} on its own, so the effective size is capped at that too and
-   * {@link #getLastPqTrainingSampleSize()} reports what the codebook really saw.
-   */
-  private ProductQuantization trainProductQuantization(final RandomAccessVectorValues vectors, final int pqSubspaces,
-      final ForkJoinPool pool) {
-    final int total = vectors.size();
-    final int sample = Math.min(total, Math.min(Math.max(metadata.pqTrainingLimit, metadata.pqClusters),
-        ProductQuantization.MAX_PQ_TRAINING_SET_SIZE));
-    lastPqTrainingSampleSize = sample;
-    final RandomAccessVectorValues training = sample >= total ? vectors : new SampledVectorValues(vectors, sampleOrdinals(total, sample));
-    // On the graph-build pool, not on JVector's default executors, so arcadedb.vectorIndex.graphBuildParallelism bounds the
-    // CPU of the whole rebuild and nothing of it lands on the common pool (issue #10847)
-    return ProductQuantization.compute(training, pqSubspaces, metadata.pqClusters, metadata.pqCenterGlobally,
-        KMeansPlusPlusClusterer.UNWEIGHTED, pool, pool);
-  }
-
-  // How many vectors the reconstruction error of a codebook is measured on: enough for a stable mean, few enough that the
-  // measure costs nothing next to the build (issue #10847)
-  private static final int PQ_ERROR_SAMPLE_SIZE = 1024;
-  // Below this many vectors added since the codebook was trained, their error says nothing yet: the growth factor decides
-  private static final int PQ_ERROR_MIN_NEW_VECTORS = 32;
-  // One chunk of codes is one byte array: below the array limit, with room to spare
-  private static final int PQ_CODES_CHUNK_BYTES = 1 << 30;
-
-  /**
-   * The codebook and the codes a build publishes: the codes of {@code vectors}, one per ordinal of {@code ordinalMap}.
-   *
-   * @param reused how many codes were carried over from the previous build rather than encoded
-   */
-  record PQEncoding(ProductQuantization quantization, PQVectors codes, LSMVectorIndexPQFile.CodebookStats stats, int reused) {
-  }
-
-  /**
-   * Encodes {@code vectors} with Product Quantization, keeping the codebook of the previous build while it still fits the
-   * data (issue #10847). Every rebuild used to train a new codebook and encode every vector again, also when a few percent
-   * of them had changed: at 1M vectors the PQ step alone took 26-37 s of every rebuild.
-   * <p>
-   * The codebook in hand is kept when it was built with the same configuration, it encoded vectors this build still has
-   * (its codes are bound to the ordinal map they were encoded by), and it passes the two tests of
-   * {@link GlobalConfiguration#VECTOR_INDEX_PQ_RETRAIN_GROWTH_FACTOR} and
-   * {@link GlobalConfiguration#VECTOR_INDEX_PQ_RETRAIN_ERROR_RATIO}: the index has not outgrown it, and the vectors added
-   * since are not encoded measurably worse than the ones it was trained on. A kept codebook keeps the code of every vector
-   * it already encoded: a vector id is never reissued for another vector (an update of a record mints a new id, and the
-   * renumbering of a compaction carries the codes over to the new ids), so the same id is the same vector. Only the vectors
-   * added since are encoded. Anything else trains a new codebook, as {@code REBUILD INDEX} does by building a new index.
-   * <p>
-   * Training and encoding run on the graph-build pool.
-   *
-   * @param ordinalMap the ordinal map {@code vectors} is laid out by, or {@code null} when it is laid out by none: then no
-   *                   code can be carried over
-   */
-  PQEncoding encodeProductQuantization(final RandomAccessVectorValues vectors, final int[] ordinalMap) {
-    final ForkJoinPool pool = getOrCreateGraphBuildPool();
-    final int pqSubspaces = resolvePQSubspaces();
-    final int count = vectors.size();
-
-    final PQCodes held = pqCodes;
-    final String keptBecause = reusableCodebookVerdict(held, pqSubspaces, count, ordinalMap);
-    if (keptBecause == null) {
-      final int[] previousOrdinals = previousOrdinalsOf(held.ordinalMap(), ordinalMap);
-      final int[] reused = new int[1];
-      final PQVectors codes = encodeVectors(held.quantization(), vectors, previousOrdinals, held.codes(), pool, reused);
-      final double ratio = getDatabase().getConfiguration().getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_PQ_RETRAIN_ERROR_RATIO);
-      final double error = ratio > 0 ? meanErrorOfNewVectors(held.quantization(), vectors, previousOrdinals) : Double.NaN;
-      final double baseline = held.stats().baselineError();
-      if (Double.isNaN(error) || error <= Math.max(baseline, Double.MIN_NORMAL) * ratio) {
-        lastPqReusedCodes = reused[0];
-        LogManager.instance().log(this, Level.INFO,
-            "PQ codebook of index %s kept (trained at %d vectors, now %d): %d codes carried over, %d vectors encoded%s",
-            indexName, held.stats().trainedAtCount(), count, reused[0], count - reused[0],
-            Double.isNaN(error) ? "" : String.format(Locale.ENGLISH, ", reconstruction error %.4g against %.4g", error, baseline));
-        return new PQEncoding(held.quantization(), codes, held.stats(), reused[0]);
-      }
-      LogManager.instance().log(this, Level.INFO,
-          "PQ codebook of index %s trained again: the vectors added since it was trained are encoded with a reconstruction error of "
-              + "%.4g against %.4g, past the ratio %.2f of %s", indexName, error, baseline, ratio,
-          GlobalConfiguration.VECTOR_INDEX_PQ_RETRAIN_ERROR_RATIO.getKey());
-    } else
-      LogManager.instance().log(this, Level.FINE, "PQ codebook of index %s trained: %s", indexName, keptBecause);
-
-    final ProductQuantization quantization = trainProductQuantization(vectors, pqSubspaces, pool);
-    final PQVectors codes = encodeVectors(quantization, vectors, null, null, pool, new int[1]);
-    lastPqReusedCodes = 0;
-    final double baseline = meanRelativeError(quantization, vectors, sampleOrdinals(count, Math.min(count, PQ_ERROR_SAMPLE_SIZE)));
-    return new PQEncoding(quantization, codes,
-        new LSMVectorIndexPQFile.CodebookStats(count, Double.isNaN(baseline) ? 0D : baseline), 0);
-  }
-
-  /**
-   * {@code null} when the codebook of {@code held} may be kept for a build of {@code count} vectors laid out by
-   * {@code ordinalMap}, else why it may not.
-   */
-  private String reusableCodebookVerdict(final PQCodes held, final int pqSubspaces, final int count, final int[] ordinalMap) {
-    if (held == null || held.quantization() == null || held.codes() == null)
-      return "no codebook in hand";
-    if (held.stats() == null)
-      return "the codebook in hand carries no statistics (written by an older build)";
-    if (held.ordinalMap() == null || ordinalMap == null || held.ordinalMap().length != held.codes().count()
-        || ordinalMap.length != count)
-      return "the codes in hand, or the vectors to encode, are not laid out by an ordinal map";
-    final ProductQuantization quantization = held.quantization();
-    if (quantization.getSubspaceCount() != pqSubspaces || quantization.getClusterCount() != metadata.pqClusters
-        || quantization.getOriginalDimension() != metadata.dimensions
-        || (quantization.getGlobalCentroid() != null) != metadata.pqCenterGlobally)
-      return "the PQ configuration changed";
-    final float growth = getDatabase().getConfiguration().getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_PQ_RETRAIN_GROWTH_FACTOR);
-    if (growth <= 0)
-      return GlobalConfiguration.VECTOR_INDEX_PQ_RETRAIN_GROWTH_FACTOR.getKey() + " retrains on every rebuild";
-    if (count > held.stats().trainedAtCount() * (double) growth)
-      return "the index grew from " + held.stats().trainedAtCount() + " to " + count + " vectors, past the factor " + growth;
-    if (!isAscending(held.ordinalMap()) || !isAscending(ordinalMap))
-      return "an ordinal map is not in vector id order";
-    return null;
-  }
-
-  /**
-   * For each ordinal of {@code current}, the ordinal of {@code previous} holding the same vector id, or -1 when the vector
-   * is new. Both maps list vector ids in ascending order (a dead id of a renumbered map is -1, and matches nothing), so one
-   * merge pass answers, without a lookup structure.
-   */
-  static int[] previousOrdinalsOf(final int[] previous, final int[] current) {
-    final int[] result = new int[current.length];
-    int p = 0;
-    for (int i = 0; i < current.length; i++) {
-      final int id = current[i];
-      while (p < previous.length && previous[p] < id)
-        p++;
-      result[i] = id >= 0 && p < previous.length && previous[p] == id ? p : -1;
-    }
-    return result;
-  }
-
-  private static boolean isAscending(final int[] map) {
-    int last = Integer.MIN_VALUE;
-    for (final int id : map) {
-      // A dead entry of a renumbered map (-1) is skipped: it sorts nowhere and matches nothing
-      if (id < 0)
-        continue;
-      if (id <= last)
-        return false;
-      last = id;
-    }
-    return true;
-  }
-
-  /**
-   * Encodes one code per ordinal of {@code vectors} on {@code pool}, into contiguous chunks rather than one object per code.
-   * An ordinal whose {@code previousOrdinals} entry names a code of {@code previousCodes} gets a copy of it; an unreadable
-   * vector, or a deleted one, gets the all-zero code that means "no information here" (issue #5558); every other one is
-   * encoded. A carried-over all-zero code is encoded again, since it may stand for a vector that could not be read then.
-   *
-   * @param reused set to the number of codes carried over
-   */
-  private static PQVectors encodeVectors(final ProductQuantization quantization, final RandomAccessVectorValues vectors,
-      final int[] previousOrdinals, final PQVectors previousCodes, final ForkJoinPool pool, final int[] reused) {
-    final int count = vectors.size();
-    final int codeSize = quantization.compressedVectorSize();
-    final int perChunk = Math.max(1, Math.min(count, PQ_CODES_CHUNK_BYTES / codeSize));
-    final int chunkCount = (count + perChunk - 1) / perChunk;
-    final ByteSequence<?>[] chunks = new ByteSequence<?>[chunkCount];
-    for (int c = 0; c < chunkCount; c++)
-      chunks[c] = vts.createByteSequence(Math.min(perChunk, count - c * perChunk) * codeSize);
-
-    final Supplier<RandomAccessVectorValues> perThread = vectors.threadLocalSupplier();
-    final LongAdder carried = new LongAdder();
-    // The parallel stream runs on THIS pool only because it is started from one of its tasks: a stream started anywhere else
-    // runs on the common pool, which engine code must not use (see QueryEngineManager). Keep the submit around it.
-    // Each ordinal writes only its own codeSize bytes of its chunk, so the threads never touch the same bytes and need no lock
-    pool.submit(() -> IntStream.range(0, count).parallel().forEach(ordinal -> {
-      final ByteSequence<?> chunk = chunks[ordinal / perChunk];
-      final int offset = (ordinal % perChunk) * codeSize;
-      final int previous = previousOrdinals != null ? previousOrdinals[ordinal] : -1;
-      if (previous >= 0 && copyNonZeroCode(previousCodes.get(previous), chunk, offset, codeSize)) {
-        carried.increment();
-        return;
-      }
-      final RandomAccessVectorValues values = perThread.get();
-      final VectorFloat<?> vector = values.getVector(ordinal);
-      if (vector == null || (values instanceof final ArcadePageVectorValues page && page.isDeletedSentinel(vector)))
-        return; // THE CHUNK IS ZEROED: THE ALL-ZERO CODE
-      quantization.encodeTo(vector, chunk.slice(offset, codeSize));
-    })).join();
-
-    reused[0] = carried.intValue();
-    return new ImmutablePQVectors(quantization, chunks, count, perChunk);
-  }
-
-  /** Copies {@code code} into {@code chunk} at {@code offset} unless it is the all-zero code, and says whether it did. */
-  private static boolean copyNonZeroCode(final ByteSequence<?> code, final ByteSequence<?> chunk, final int offset, final int codeSize) {
-    boolean zero = true;
-    for (int k = 0; k < codeSize && zero; k++)
-      zero = code.get(k) == 0;
-    if (zero)
-      return false;
-    // Element by element: a code read from the codes is a slice, which ByteSequence.copyFrom does not take as a source
-    for (int k = 0; k < codeSize; k++)
-      chunk.set(offset + k, code.get(k));
-    return true;
-  }
-
-  /**
-   * The mean relative reconstruction error of {@code quantization} on a sample of the vectors that are new since the
-   * previous build ({@code previousOrdinals} -1), or {@code NaN} when there are too few of them to say anything.
-   */
-  private static double meanErrorOfNewVectors(final ProductQuantization quantization, final RandomAccessVectorValues vectors,
-      final int[] previousOrdinals) {
-    int added = 0;
-    for (final int previous : previousOrdinals)
-      if (previous < 0)
-        added++;
-    if (added < PQ_ERROR_MIN_NEW_VECTORS)
-      return Double.NaN;
-
-    // Every stride-th new vector, so the sample spans the whole id range rather than its head
-    final int sample = Math.min(added, PQ_ERROR_SAMPLE_SIZE);
-    final int stride = added / sample;
-    final int[] ordinals = new int[sample];
-    for (int ordinal = 0, seen = 0, taken = 0; ordinal < previousOrdinals.length && taken < sample; ordinal++)
-      if (previousOrdinals[ordinal] < 0 && seen++ % stride == 0)
-        ordinals[taken++] = ordinal;
-    return meanRelativeError(quantization, vectors, ordinals);
-  }
-
-  /**
-   * The mean of {@code |v - decode(encode(v))|^2 / |v|^2} over the vectors at {@code ordinals}: relative, so a codebook is
-   * judged the same way whatever the magnitude of the vectors. Unreadable, deleted and zero vectors are not counted;
-   * {@code NaN} when none is left.
-   */
-  static double meanRelativeError(final ProductQuantization quantization, final RandomAccessVectorValues vectors, final int[] ordinals) {
-    final ArcadePageVectorValues page = vectors instanceof final ArcadePageVectorValues p ? p : null;
-    double sum = 0;
-    int counted = 0;
-    for (final int ordinal : ordinals) {
-      final VectorFloat<?> vector = vectors.getVector(ordinal);
-      if (vector == null || (page != null && page.isDeletedSentinel(vector)))
-        continue;
-      final double norm = VectorUtil.dotProduct(vector, vector);
-      if (!(norm > 0))
-        continue;
-      sum += quantization.reconstructionError(vector) / norm;
-      counted++;
-    }
-    return counted > 0 ? sum / counted : Double.NaN;
-  }
-
-  /**
-   * @return {@code sample} distinct ordinals out of {@code [0, total)}, ascending, the same ones for the same arguments. Floyd's algorithm: O(sample)
-   *         memory however large {@code total} is, where shuffling an array of all ordinals costs 4 bytes per vector of the index to train on a few
-   *         thousand of them. Membership is tested in a primitive open-addressing table, so no {@code Integer} is allocated per ordinal.
-   */
-  static int[] sampleOrdinals(final int total, final int sample) {
-    final Random random = new Random(PQ_TRAINING_SAMPLE_SEED);
-    // A power of two of at least twice the sample, so the load factor stays at or below one half; ordinals are never negative, so -1 marks a free slot
-    final int capacity = Integer.highestOneBit(Math.max(sample, 1) * 2 - 1) << 1;
-    final int mask = capacity - 1;
-    final int[] table = new int[capacity];
-    Arrays.fill(table, -1);
-    for (int j = total - sample; j < total; j++) {
-      int candidate = random.nextInt(j + 1);
-      int slot = candidate & mask;
-      boolean seen = false;
-      while (table[slot] != -1) {
-        if (table[slot] == candidate) {
-          seen = true;
-          break;
-        }
-        slot = (slot + 1) & mask;
-      }
-      if (seen) {
-        // Floyd: the ordinal drawn was taken already, so j itself, which no earlier round could have drawn, takes its place
-        candidate = j;
-        slot = candidate & mask;
-        while (table[slot] != -1)
-          slot = (slot + 1) & mask;
-      }
-      table[slot] = candidate;
-    }
-    final int[] ordinals = new int[sample];
-    int i = 0;
-    for (final int ordinal : table)
-      if (ordinal != -1)
-        ordinals[i++] = ordinal;
-    Arrays.sort(ordinals);
-    return ordinals;
-  }
-
-  /** The vectors at the given ordinals of another source, numbered from 0. */
-  private record SampledVectorValues(RandomAccessVectorValues delegate, int[] ordinals) implements RandomAccessVectorValues {
-    @Override
-    public int size() {
-      return ordinals.length;
-    }
-
-    @Override
-    public int dimension() {
-      return delegate.dimension();
-    }
-
-    @Override
-    public VectorFloat<?> getVector(final int ordinal) {
-      return delegate.getVector(ordinals[ordinal]);
-    }
-
-    @Override
-    public boolean isValueShared() {
-      return delegate.isValueShared();
-    }
-
-    @Override
-    public RandomAccessVectorValues copy() {
-      return new SampledVectorValues(delegate.copy(), ordinals);
-    }
-  }
-
-  /**
-   * @return how many vectors the most recent PQ codebook of this index was trained on, or -1 when none was trained yet
-   */
-  int getLastPqTrainingSampleSize() {
-    return lastPqTrainingSampleSize;
-  }
-
-  /**
-   * @return how many PQ codes the most recent build of this index carried over from the previous one, 0 when it trained a
-   * new codebook, -1 when no PQ was built yet (issue #10847)
-   */
-  int getLastPqReusedCodes() {
-    return lastPqReusedCodes;
-  }
-
-  /**
-   * PQ codes, the codebook that encoded them, and the ordinal map they are laid out by: the code of ordinal {@code i}
-   * encodes the vector of {@code ordinalMap[i]} (issue #10786). {@code ordinalMap} is {@code null} for codes read from the
-   * PQ file before a graph was chosen: those are bound to a map only when a reopen route has checked, against the
-   * fingerprint the file records, that they were built for the graph it publishes.
-   */
-  record PQCodes(ProductQuantization quantization, PQVectors codes, int[] ordinalMap, LSMVectorIndexPQFile.CodebookStats stats) {
-    PQCodes boundTo(final int[] map) {
-      return new PQCodes(quantization, codes, map, stats);
-    }
-  }
-
-  /**
-   * The PQ codes a search may score the ordinals of {@code ordinalMap} with: the ones laid out by that very array, or
-   * {@code null} (issue #10786). The only way a search reaches the codes, so pairing a graph with codes built for another
-   * one cannot be written by forgetting to ask.
-   * <p>
-   * Identity, not content and not a count. Every publish of a new map is a new array, and codes are bound to the array
-   * they were encoded with ({@link #persistProductQuantization}), adopted for by a reopen route that checked their
-   * fingerprint, or carried over by the renumbering of a compaction that keeps every ordinal's vector. A count is what was
-   * asked before, and a rebuild that keeps it while reassigning the ordinals (one delete and one insert) passed it, so the
-   * new graph was walked through the previous one's codes for as long as the build took to persist its own. Comparing the
-   * content would cost O(N) per search and still say nothing about a vector id reissued by a compaction.
-   */
-  private PQCodes pqCodesFor(final int[] ordinalMap) {
-    final PQCodes held = pqCodes;
-    return held != null && ordinalMap != null && held.ordinalMap() == ordinalMap ? held : null;
-  }
-
-  /**
-   * The PQ codes in hand whatever map they are bound to, or {@code null}: for the reopen routes that decide whether to
-   * adopt them, and for the statistics. Never for scoring a graph, which is {@link #pqCodesFor(int[])}.
-   */
-  private PQVectors heldPQCodes() {
-    final PQCodes held = pqCodes;
-    return held != null ? held.codes() : null;
-  }
-
-  /**
-   * Binds the codes in hand to {@code ordinalMap}, the map of the graph a reopen route publishes, in the same write lock
-   * as that publish. Only codes the route checked: {@code checked} is the snapshot it compared against the graph, and a
-   * swap since then (which would hold codes it did not check) is left alone.
-   */
-  private void adoptPQCodesFor(final PQCodes checked, final int[] ordinalMap) {
-    if (checked != null && pqCodes == checked)
-      pqCodes = checked.boundTo(ordinalMap);
-    else
-      LogManager.instance().log(this, Level.FINE,
-          "PQ codes of index %s not adopted for the graph a reopen published: %s, so searches stay exact until a build "
-              + "publishes codes for its own map (issue #10786)", indexName,
-          checked == null ? "there were none to check" : "they were replaced while the reopen checked them");
-  }
-
-  /**
-   * Forget any Product Quantization data currently associated with this index, both in memory and on disk.
-   */
-  private void discardProductQuantization() {
-    this.pqCodes = null;
-    if (pqFile != null && pqFile.deletePQFile())
-      persistedPQKnownStale = false;
-  }
-
-  /**
-   * Whether {@code codes} can be paired with a graph of {@code graphOrdinals} ordinals whose ordinal map has the
-   * fingerprint {@code graphFingerprint}: one code per ordinal, recorded as built for that very map (issues #10584,
-   * #10698). A count says how many, not which, so codes that record no graph cannot vouch for this one either.
-   * <p>
-   * Only for a PRODUCT-quantized index: the caller has already established that {@link #pqFile} is not {@code null}.
-   *
-   * @return {@code null} when they can, otherwise why not, worded to follow "PQ codes of index X"
-   */
-  private String pqCodesMismatch(final PQVectors codes, final int graphOrdinals, final long graphFingerprint) {
-    if (codes == null)
-      return "are not available";
-    if (codes.count() != graphOrdinals)
-      return "number %d but the graph has %d ordinals".formatted(codes.count(), graphOrdinals);
-    final Long builtFor = pqFile.graphFingerprintOf(codes);
-    if (builtFor == null)
-      return "record no graph they were built for";
-    if (builtFor.longValue() != graphFingerprint)
-      return "were built for another graph than the persisted one";
-    return null;
-  }
-
-  /**
-   * Stops searching with the PQ codes in hand because they were not built for the graph being published (issue #10698).
-   * Memory only: the file is left for the PQ rebuild that follows to replace, so a rebuild that cannot run does not turn
-   * a graph that is reusable into one the next open has to rebuild from scratch for want of a PQ file. Until it is
-   * replaced the file describes another graph, which is what {@link #persistedPQKnownStale} says to a backup.
-   */
-  private void dropProductQuantizationCodes() {
-    if (pqCodes != null)
-      persistedPQKnownStale = true;
-    this.pqCodes = null;
-    pqFile.clearPQCache();
-  }
-
-  /**
    * Builds and persists PQ codes laid out by {@code ordinals}, recorded as built for {@code graphFingerprint}. For the
    * reopen paths that publish a persisted graph without codes for it; under {@link #graphBuildLock}, like every writer of
    * the PQ file. A failure leaves the index on exact scoring, which is correct, and is logged, never thrown.
    */
   private void rebuildProductQuantizationFor(final int[] ordinals, final String vectorProp, final Long graphFingerprint) {
+    if (isDatabaseReadOnly())
+      return; // Training a codebook reads every vector: a read-only database walks the graph on the stored vectors instead
     try {
       final RandomAccessVectorValues vectors = ArcadePageVectorValues.forGraphBuild(getDatabase(), metadata.dimensions,
           vectorProp, snapshotOf(vectorIndex(), ordinals), ordinals, this, computeGraphBuildCacheCapacity(ordinals.length));
-      buildAndPersistPQ(vectors, ordinals, graphFingerprint);
+      productQuantization.buildAndPersistPQ(vectors, ordinals, graphFingerprint);
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING,
           "Failed to build PQ after graph load for index %s: %s", indexName, e.getMessage());
@@ -5610,219 +5515,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Drops the PQ file before a graph persist rewrites the pages it was computed for (issue #9917), the way
-   * {@link LSMVectorIndexGraphFile#writeGraph} drops the manifest. The PQ is written only AFTER the new graph is
-   * certified ({@link #persistProductQuantization}), so without this the file on disk would keep describing the
-   * previous graph's ordinals from the moment the pages start changing until the new PQ replaces it - across a crash
-   * too. With it, a PQ file on disk was always written for the graph its index has certified since the last persist
-   * began, which is what lets a full backup archive the PQ with the graph's pages without trying to order the two by
-   * their modification times (see {@link LSMVectorIndexGraphSideFiles}). This session keeps searching with the codes it
-   * holds in memory, which are not touched.
-   * <p>
-   * Not a durability cost: a persist that fails or is killed after this point leaves no certified graph either (the
-   * manifest is dropped or marked unusable), so the next open rebuilds graph and PQ together whether or not the old PQ
-   * is still there. Before this, a killed persist left the old PQ beside pages it no longer described.
-   * <p>
-   * Only on the rebuild-and-persist path, which is the one that also writes the PQ. The {@code build()} path re-writes
-   * the pages of the graph that same rebuild has just persisted, and its PQ, so the file stays valid for them.
-   */
-  private void dropPersistedProductQuantizationBeforeGraphWrite() {
-    final LSMVectorIndexPQFile pq = pqFile;
-    if (pq == null || metadata.quantizationType != VectorQuantizationType.PRODUCT || !pq.exists())
-      return;
-    if (!pq.deletePQFile()) {
-      // NOT A REASON TO FAIL THE PERSIST: the new PQ, written once the graph is certified, replaces the file by a rename
-      // whether or not it could be deleted here. Until then the flag keeps a backup from pairing the two
-      persistedPQKnownStale = true;
-      LogManager.instance().log(this, Level.SEVERE,
-          "The PQ file %s of index %s could not be deleted before its graph is rewritten: until the new PQ replaces it, it "
-              + "describes the previous graph. Delete it by hand if the next open pairs it with the new one",
-          pq.getFilePath(), indexName);
-    }
-  }
-
-  /**
-   * Writes the codebook and the codes next to the graph they were built for, and publishes them to searches.
-   * <p>
-   * {@link LSMVectorIndexPQFile#writePQ} never damages the file it replaces, so a failed write leaves the PREVIOUS file
-   * on disk (issue #9796). That file describes the previous graph's ordinals, and this runs after the new graph was
-   * certified: pairing the two on the next open would score the wrong vectors, or, when the old codes are smaller,
-   * leave every query on the exact path with nothing ever rebuilding them (issue #5417). So a failed write drops the
-   * old file, which the next open reads as "no PQ data" and answers by rebuilding graph and PQ together. The codes in
-   * hand are right for the graph in memory, so they are published either way: a disk failure does not cost this
-   * session its approximate search.
-   * <p>
-   * Both callers run under {@link #graphBuildLock} (the post-load PQ build inside
-   * {@link #loadPersistedGraphOrDecidePrefix()}, and the persist at the end of a build), which is what keeps two
-   * writers of the same PQ file from racing on its temporary and its rename.
-   *
-   * @param ordinalMap       the ordinal map the codes were encoded with, which they are published bound to (issue
-   *                         #10786), or {@code null} when they are not laid out by one: searches then never use them
-   * @param graphFingerprint the fingerprint certified for the ordinal map the codes were built with, or {@code null}
-   * @param stats            what the codebook was trained on, which the next build judges it by (issue #10847)
-   */
-  private void persistProductQuantization(final ProductQuantization pq, final PQVectors codes, final int[] ordinalMap,
-      final Long graphFingerprint, final LSMVectorIndexPQFile.CodebookStats stats) {
-    // One code per ordinal, or the codes are not that map's: anything else is published bound to no map
-    final int[] boundTo = ordinalMap != null && ordinalMap.length == codes.count() ? ordinalMap : null;
-    if (boundTo == null)
-      LogManager.instance().log(this, Level.FINE,
-          "PQ codes of index %s (%d) are not one per ordinal of the map they were built with (%d): published bound to no graph, "
-              + "so searches stay exact until a build publishes codes for its own map (issue #10786)", indexName, codes.count(),
-          ordinalMap != null ? ordinalMap.length : -1);
-    try {
-      // Which graph these codes were built for, written into the file (issue #10584): the fingerprint certified for the
-      // very ordinal map the caller encoded them with, handed over by the caller rather than re-read from the manifest
-      // on disk, which would only say which graph is persisted NOW. Recorded only with exactly one code per ordinal: any
-      // other pairing is not that graph's, and codes without an identity send the reopen down the walk.
-      final Long builtFor = graphFingerprint != null && boundTo != null ? graphFingerprint : null;
-      pqFile.writePQ(pq, codes, builtFor, stats);
-      persistedPQKnownStale = false;
-    } catch (final Throwable e) {
-      // Throwable, not IndexException: writePQ wraps every Exception in it, but an Error (an OutOfMemoryError while
-      // streaming) passes straight through, and the stale file must be gone whichever way the write failed. An Error
-      // is not absorbed: it goes on to the build's own handler, which already takes Throwable.
-      LogManager.instance().log(this, Level.WARNING,
-          "PQ data of index %s could not be persisted (%s): the previous PQ file belongs to the previous graph and is "
-              + "dropped, the next open rebuilds the graph and the PQ together. Approximate search stays available "
-              + "until then",
-          indexName, e.getMessage());
-      if (pqFile.deletePQFile())
-        persistedPQKnownStale = false;
-      else {
-        persistedPQKnownStale = true;
-        LogManager.instance().log(this, Level.SEVERE,
-            "The stale PQ file %s of index %s could not be deleted: it describes the previous graph and the next open will "
-                + "pair it with the current one. Delete it by hand to force the PQ to be rebuilt",
-            pqFile.getFilePath(), indexName);
-      }
-      if (e instanceof Error error)
-        throw error;
-    }
-    // Bound to the map they were encoded with: a search pins the map beside the graph, so a graph published since (a
-    // later build, or this build's own graph when the codes are a reopen's) is not walked through them (issue #10786)
-    this.pqCodes = new PQCodes(pq, codes, boundTo, stats);
-  }
-
-  /**
-   * Resolve the number of PQ subspaces (M), auto-calculating it when not configured and always making sure it divides the
-   * vector dimensions evenly, as required by {@link ProductQuantization}.
-   *
-   * @return the number of subspaces to use
-   */
-  private int resolvePQSubspaces() {
-    int pqSubspaces = metadata.pqSubspaces;
-    if (pqSubspaces <= 0) {
-      // Auto-calculate: dimensions/4, capped at 512 subspaces
-      pqSubspaces = Math.min(metadata.dimensions / 4, 512);
-      // Ensure at least 1 subspace and dimensions are divisible
-      pqSubspaces = Math.max(1, pqSubspaces);
-      // Ensure dimensions are divisible by subspaces
-      while (metadata.dimensions % pqSubspaces != 0 && pqSubspaces > 1)
-        pqSubspaces--;
-    }
-
-    if (metadata.dimensions % pqSubspaces != 0) {
-      LogManager.instance().log(this, Level.WARNING,
-          "PQ subspaces (%d) does not divide dimensions (%d) evenly for index %s. Adjusting...",
-          pqSubspaces, metadata.dimensions, indexName);
-
-      // Find the largest divisor <= pqSubspaces
-      for (int m = pqSubspaces; m >= 1; m--) {
-        if (metadata.dimensions % m == 0) {
-          pqSubspaces = m;
-          break;
-        }
-      }
-    }
-
-    return pqSubspaces;
-  }
-
-  /**
-   * Build and persist Product Quantization (PQ) data for zero-disk-I/O search.
-   * <p>
-   * PQ compresses vectors by dividing them into M subspaces and quantizing each
-   * subspace to K clusters. This enables approximate search using only in-memory
-   * compressed vectors, achieving microsecond-level latency.
-   *
-   * @param vectors          The vector values to encode with PQ
-   * @param ordinalMap       the ordinal map {@code vectors} is laid out by, which the codes are published bound to (issue
-   *                         #10786); {@code null} when they are not laid out by one
-   * @param graphFingerprint the fingerprint certified for the ordinal map {@code vectors} is laid out by, recorded with
-   *                         the codes (issue #10584); {@code null} records none
-   */
-  private void buildAndPersistPQ(final RandomAccessVectorValues vectors, final int[] ordinalMap, final Long graphFingerprint) {
-    try {
-      final int vectorCount = vectors.size();
-      if (vectorCount == 0) {
-        LogManager.instance().log(this, Level.WARNING, "No vectors to build PQ for index: %s", indexName);
-        return;
-      }
-
-      if (!isPQTrainable(vectorCount)) {
-        // Drop any codebook left over from a previous, larger build: its ordinals no longer match the graph that was
-        // just rebuilt, so keeping it would make approximate search score the wrong vectors (issue #5417).
-        discardProductQuantization();
-        LogManager.instance().log(this, Level.INFO,
-            "Skipping PQ build for index %s: %d vectors are fewer than the %d configured PQ clusters. Searches use exact "
-                + "scoring until the index grows and is rebuilt (issue #5417)",
-            indexName, vectorCount, metadata.pqClusters);
-        return;
-      }
-
-      LogManager.instance().log(this, Level.INFO,
-          "Building Product Quantization for index %s: %d vectors, %d dimensions",
-          indexName, vectorCount, metadata.dimensions);
-
-      final long startTime = System.currentTimeMillis();
-
-      LogManager.instance().log(this, Level.INFO,
-          "PQ configuration: M=%d subspaces, K=%d clusters, globalCentering=%b",
-          resolvePQSubspaces(), metadata.pqClusters, metadata.pqCenterGlobally);
-
-      // The same encoding as the early PQ of a graph build: the codebook in hand is kept while it fits, and only the
-      // vectors without a code are encoded (issue #10847). The placeholder of an unreadable vector gets the all-zero code,
-      // "no information here", never a code carrying the placeholder's own direction (issue #5558).
-      final PQEncoding encoding = encodeProductQuantization(vectors, ordinalMap);
-      final ProductQuantization pq = encoding.quantization();
-      final int pqSubspaces = pq.getSubspaceCount();
-
-      LogManager.instance().log(this, Level.INFO,
-          "PQ encoding completed in %d ms (%d vectors, %d encoded, %d codes carried over)",
-          System.currentTimeMillis() - startTime, encoding.codes().count(), encoding.codes().count() - encoding.reused(),
-          encoding.reused());
-
-      // Persist PQ data to file and cache it in memory for immediate zero-disk-I/O search
-      persistProductQuantization(pq, encoding.codes(), ordinalMap, graphFingerprint, encoding.stats());
-
-      final long totalTime = System.currentTimeMillis() - startTime;
-      LogManager.instance().log(this, Level.INFO,
-          "Product Quantization built and persisted for index %s: %d vectors, %d subspaces, total time %d ms",
-          indexName, vectorCount, pqSubspaces, totalTime);
-
-    } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error building PQ for index %s: %s", indexName, e.getMessage());
-      // Don't throw - PQ is optional, index can still work with exact search
-    }
-  }
-
-
-  /**
    * Minimum graph size to use async rebuild. Below this, synchronous rebuild is fast enough.
    * Above this threshold, a full rebuild can take seconds to minutes, so async is preferred.
    * <p>
    * Also the threshold {@link #flush()} uses to decide whether a close-time rebuild is cheap enough to run
    * synchronously or should be deferred to the next SEARCH on this index instead (issue #6067) - opening the
-   * database alone never triggers it, only {@link #ensureGraphAvailable()}/{@link #rebuildGraphBeforeSearch()}
+   * database alone never triggers it, only {@link #ensureGraphAvailable()}/{@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}
    * do, and that deferred rebuild is itself still synchronous on whichever search first reaches it, not async.
    */
-  private static final int ASYNC_REBUILD_MIN_GRAPH_SIZE = 1000;
+  static final int ASYNC_REBUILD_MIN_GRAPH_SIZE = 1000;
 
   /**
    * How many vectors' worth of PERMIT-EXEMPT graph building may be in flight across the JVM at once (issue #7930).
    * <p>
-   * {@link #buildGraphFromScratchUnderRebuildPermit} lets a build below {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE} past
+   * {@link VectorRebuildScheduler#buildGraphFromScratchUnderRebuildPermit} lets a build below {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE} past
    * the permit, and on its own terms that is right: queueing a millisecond of work behind a multi-minute rebuild is
    * the wrong trade, and a thousand vectors cannot threaten the heap. But it is a PER-BUILD test, and it therefore
    * says nothing about how many such builds run at once - a database of hundreds of small vector indexes reopening
@@ -5847,97 +5553,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private static final int[] EMPTY_ORDINALS             = new int[0];
 
   /**
-   * Check if the graph needs rebuilding before a search, and trigger the appropriate rebuild strategy.
-   * <ul>
-   *   <li>If graph was never built (graphIndex == null): synchronous build (no existing graph to search).
-   *       {@link #ensureGraphAvailable()} runs immediately before this on every search path, so by the time this
-   *       test is made a null graph really does mean "nothing was persisted either" - it no longer also means
-   *       "a graph is on disk but this session wrote before it searched, so it was never loaded" (issue #6772).</li>
-   *   <li>If threshold reached and graph is small (&lt; 1000 vectors): synchronous rebuild (fast enough).</li>
-   *   <li>If threshold reached and graph is large (&ge; 1000 vectors): async rebuild + search the current graph
-   *       (valid but excludes the newest vectors not yet incorporated into the graph topology).</li>
-   *   <li>Below threshold: no rebuild — search uses current graph.</li>
-   * </ul>
-   *
-   * @see <a href="https://github.com/ArcadeData/arcadedb/issues/3679">Issue #3679</a>
-   */
-  private void rebuildGraphBeforeSearch(final WorkGuard guard) {
-    if (graphState != GraphState.MUTABLE || mutationsSinceSerialize.get() <= 0)
-      return;
-
-    final int mutations = mutationsSinceSerialize.get();
-    final int threshold = getEffectiveMutationsBeforeRebuild();
-    final boolean isSmallGraph = graphIndex == null || graphIndex.size() < ASYNC_REBUILD_MIN_GRAPH_SIZE;
-
-    if (isSmallGraph) {
-      // Small graph or first-ever build: synchronous rebuild (fast enough to not block noticeably).
-      // buildGraphFromScratch() manages its own locking internally - do not wrap in an external
-      // write lock, as that would prevent the internal lock release during graph build (issue #3722).
-      //
-      // "Small" here is the RESIDENT graph, and a null one reaches this arm too - which on a session that
-      // ingested before it searched is not a small build at all but a first build over everything written so far
-      // (issue #7814). Routed through the permit for that case; the permit is skipped below the same
-      // ASYNC_REBUILD_MIN_GRAPH_SIZE threshold, so a genuinely small index still rebuilds inline and unqueued.
-      //
-      // And through the same one-owner protocol ensureGraphAvailable() uses, because this arm is reachable
-      // without it: an index whose graph was already resolved once - an empty one searched before anything was
-      // written to it - leaves graphIndex null with the latch cleared, so every later query walks straight past
-      // ensureGraphAvailable() into this branch and would decide, independently and concurrently, to build the
-      // same corpus. The javadoc on the parameter below reads "already resolved", and graphIndex == null is
-      // precisely not that.
-      if (smallGraphRebuildIsDue())
-        buildGraphFromScratchAsSoleOwner(guard);
-    } else if (!asyncRebuildInProgress && (mutations >= threshold || deltaScanOverBudget()))
-      // Large graph (>= 1000 vectors): async rebuild once either trigger fires - enough mutations have piled up,
-      // or the linear delta scan those mutations left behind has outgrown the graph walk it supplements
-      // (issue #6797). Search uses the current graph (valid, just missing newest vectors) while rebuild runs in
-      // background.
-      startAsyncGraphRebuild();
-  }
-
-  /**
-   * The delta-scan half of {@link #rebuildGraphBeforeSearch()}, for the approximate search path (issue #6797).
-   * <p>
-   * {@link #findNeighborsFromVectorApproximate} has never called {@code rebuildGraphBeforeSearch()} - only the
-   * exact, grouped and {@code get()} paths do - so no search on it has ever triggered a rebuild of any kind. That
-   * is survivable for the mutation-count thresholds, which the other paths and the inactivity timer reach anyway
-   * on any index that sees more than one kind of query. It is not survivable for a bound whose entire subject is
-   * the cost of a delta scan this path performs on every query: leaving it out would mean the one search mode
-   * sold on microsecond latency is the one mode where the scan still grows without limit.
-   * <p>
-   * Only the new trigger is evaluated here, deliberately, and not by calling {@code rebuildGraphBeforeSearch()}
-   * outright. That method's small-graph arm rebuilds <em>synchronously, on the calling thread</em>, and putting a
-   * synchronous full rebuild into a path whose contract is zero disk I/O and microsecond latency is a change of
-   * a different kind from the one this issue is about. Whether the count thresholds should reach this path too
-   * is a real question, and a separate one.
-   * <p>
-   * <b>What the calling query can wait on, and what it cannot.</b> Not {@code graphBuildLock}: that is taken by
-   * the spawned daemon thread, never by the thread that spawned it, so no query here ever waits on a build. The
-   * only lock this can reach is the instance monitor {@link #startAsyncGraphRebuild()} holds while it starts that
-   * thread, briefly, and only on the rare query that actually fires the trigger - the {@code asyncRebuildInProgress}
-   * check above turns the common case away before it. That is the identical exposure the exact search path has
-   * carried through {@code rebuildGraphBeforeSearch()} since issue #3679; it is new to this path, not to the class.
-   */
-  private void boundDeltaScanBeforeApproximateSearch() {
-    if (graphState != GraphState.MUTABLE || asyncRebuildInProgress)
-      return;
-
-    final ImmutableGraphIndex graph = this.graphIndex;
-    if (graph == null || graph.size() < ASYNC_REBUILD_MIN_GRAPH_SIZE)
-      // Same gate the search path applies: below this size a rebuild is cheap, and the only thing that rebuilds
-      // a small graph here is the synchronous arm this method exists to stay out of.
-      return;
-
-    if (deltaScanOverBudget())
-      startAsyncGraphRebuild();
-  }
-
-  /**
-   * The build step of an async graph rebuild (issue #6859). {@link #startAsyncGraphRebuild}'s daemon thread
+   * The build step of an async graph rebuild (issue #6859). {@link VectorRebuildScheduler#startAsyncGraphRebuild}'s daemon thread
    * calls this instead of {@link #buildGraphFromScratch()} directly.
    * <p>
    * When this session has never resolved what is on disk for this index ({@link #graphIndex} still {@code
-   * null} - the large-but-unloaded case {@link #inactivityRebuildScopeSize()} already recognises, issue
+   * null} - the large-but-unloaded case {@link VectorRebuildPolicy#inactivityRebuildScopeSize()} already recognises, issue
    * #6798), the same persisted-graph decision {@link #ensureGraphAvailable()} makes on a search is made here
    * first: a fully up-to-date persisted graph is published outright, with no rebuild needed at all, and a
    * stale-but-verified prefix (issue #6655) is published and its gap queued into the delta buffer before the
@@ -5954,15 +5574,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * on-disk graph over a newer in-memory one would throw away progress.
    * <p>
    * Deliberately NOT implemented by calling {@link #ensureGraphAvailable()} itself: that method's own
-   * prefix-reuse branch calls {@link #startAsyncGraphRebuild()} at its tail to close the gap it just queued,
+   * prefix-reuse branch calls {@link VectorRebuildScheduler#startAsyncGraphRebuild()} at its tail to close the gap it just queued,
    * and this method already runs from inside that very rebuild's daemon thread - the recursive call would find
-   * {@link #asyncRebuildInProgress} still {@code true} and no-op, leaving the gap queued but never folded into
+   * {@link VectorRebuildScheduler#asyncRebuildInProgress} still {@code true} and no-op, leaving the gap queued but never folded into
    * a real graph, and the next inactivity cycle would repeat the same reuse forever without ever finishing one.
    * Calling {@link #loadPersistedGraphOrDecidePrefix()} and {@link #reuseStalePrefixGraph} directly, then
    * falling through to {@code buildGraphFromScratch()} in this same invocation, folds the gap in exactly once,
    * on this rebuild's own dime, the same way an async rebuild always has.
    */
-  private void buildOrReuseGraphForAsyncRebuild() {
+  void buildOrReuseGraphForAsyncRebuild() {
     // Deliberately does NOT consult searchRebuildPending, although it can reach the same "never loaded this
     // session" state a search thread may already have claimed (issue #6798). This method runs holding the
     // JVM-wide permit, and a search that claimed the build is at that moment waiting FOR that permit - so waiting
@@ -6001,131 +5621,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Start an asynchronous graph rebuild in a background daemon thread (issue #3679).
-   * The current graph remains available for searches while the rebuild is in progress.
-   * When the rebuild completes, the new graph is hot-swapped atomically.
-   * If a rebuild is already in progress, this method does nothing (the next search will check again).
-   * <p>
-   * A JVM-wide semaphore limits the number of concurrent rebuilds to prevent OOM kills
-   * when multiple indexes trigger rebuilds simultaneously (issue #3868).
-   */
-  private synchronized void startAsyncGraphRebuild() {
-    if (asyncRebuildInProgress)
-      return; // Another rebuild is already running
-
-    if (superseded)
-      return; // Retired by a schema reload: its successor does this work (issue #8310)
-
-    // Still cooling down from a rebuild that did not fit the heap (issue #6503). Checked HERE, before the thread
-    // is spawned, rather than inside admitOnlineRebuild(): the point is to not pay for the attempt at all - no
-    // daemon thread, no JVM-wide permit acquire and release, no O(allocated chunks) getActiveCount() - on a path
-    // that a search reaches on every single query while the trigger condition stays true.
-    if (isCoolingDownFromRebuildDeferral())
-      return;
-
-    asyncRebuildInProgress = true;
-    final int mutations = mutationsSinceSerialize.get();
-
-    LogManager.instance().log(this, Level.INFO,
-        "Starting async graph rebuild (accumulated %d mutations, threshold: %d, index: %s)",
-        mutations, getEffectiveMutationsBeforeRebuild(), indexName);
-
-    asyncRebuildThread = new Thread(() -> {
-      final boolean acquired;
-      try {
-        // Acquire a rebuild permit to limit concurrent rebuilds across all indexes (issue #3868).
-        // This prevents multiple large graph rebuilds from running simultaneously and exhausting
-        // heap memory. Bounded rather than a plain acquire(): REBUILD_SEMAPHORE is JVM-wide with a
-        // default of a single permit, so one rebuild that never returns it (its ForkJoinPool workers
-        // not responding to shutdownNow()'s interrupt inside a tight JVector compute loop - see
-        // releaseBackgroundResources()) would otherwise starve every OTHER vector index's rebuild,
-        // process-wide, until restart - not just this index's.
-        acquired = REBUILD_SEMAPHORE.tryAcquire(
-            GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong(), TimeUnit.MILLISECONDS);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-        asyncRebuildInProgress = false;
-        asyncRebuildThread = null;
-        return;
-      }
-      if (!acquired) {
-        // Give up this cycle rather than wait longer: the next mutation-threshold or inactivity trigger
-        // (rebuildGraphBeforeSearch()) retries, so nothing is permanently lost, only delayed.
-        LogManager.instance().log(this, Level.WARNING,
-            "Timed out after %dms waiting for a vector index rebuild permit for index %s; skipping this rebuild "
-                + "cycle. Another vector index has been holding the sole JVM-wide REBUILD_SEMAPHORE permit for at "
-                + "least that long - if this recurs, that other index's rebuild is likely stuck",
-            GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong(), indexName);
-        asyncRebuildInProgress = false;
-        asyncRebuildThread = null;
-        return;
-      }
-      boolean completed = false;
-      try {
-        LogManager.instance().log(this, Level.INFO,
-            "Acquired rebuild permit for index: %s (available permits: %d)",
-            indexName, REBUILD_SEMAPHORE.availablePermits());
-        // Measured here, holding the permit, rather than at scheduling time: this is the moment the memory is
-        // actually about to be claimed, and any other index's rebuild has by now released whatever it held.
-        if (!admitOnlineRebuild())
-          return;
-        buildOrReuseGraphForAsyncRebuild();
-        completed = true;
-        LogManager.instance().log(this, Level.INFO,
-            "Async graph rebuild completed for index: %s", indexName);
-      } catch (final Throwable e) {
-        // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits
-        // (issue #6503) is an Error too, and an escaping one would kill this daemon thread past the point where
-        // the in-progress flag is cleared, the same way an escaping AssertionError would.
-        //
-        // Checked by exception type first, not just isInterrupted(): releaseBackgroundResources() cancels
-        // the build's ForkJoinTask directly (issue #5872), which unblocks this thread's join() with a
-        // CancellationException without necessarily having interrupted it yet - its own rebuildThread.interrupt()
-        // call is a separate, later step in that method, so isInterrupted() alone can race false here.
-        if (e instanceof CancellationException || Thread.currentThread().isInterrupted()) {
-          LogManager.instance().log(this, Level.INFO,
-              "Async graph rebuild cancelled for index: %s", indexName);
-        } else {
-          LogManager.instance().log(this, Level.SEVERE,
-              "Error during async graph rebuild for index %s: %s", indexName, e.getMessage());
-        }
-      } finally {
-        REBUILD_SEMAPHORE.release();
-        asyncRebuildInProgress = false;
-        asyncRebuildThread = null;
-      }
-
-      // A rebuild only absorbs the vectors that were already persisted when it started; anything ingested
-      // while it ran stays in the RAM-resident delta buffer. Waiting for the next search to notice leaves the
-      // graph frozen under sustained ingestion - every new vector then piles up in the delta buffer and every
-      // query degrades into a full brute-force scan over it (issue #5391). Chain straight into another rebuild
-      // instead. Only a rebuild that ran to completion chains, so a failing one cannot spin, and each chained
-      // rebuild subtracts the mutations it snapshotted, so the counter cannot be re-served indefinitely without
-      // new writes actually arriving.
-      //
-      // Deliberately NOT also chained on deltaScanOverBudget() (issue #6797): the build that just completed reset
-      // the scan-work counter its amortization half reads, so the condition could only be true here in the race
-      // window between that reset and this line - and it SHOULD be false, because a rebuild whose residue nobody
-      // has queried yet has not been paid for. The next search picks it up once it has been.
-      if (completed && !Thread.currentThread().isInterrupted() && isValid()
-          && mutationsSinceSerialize.get() >= getEffectiveMutationsBeforeRebuild())
-        startAsyncGraphRebuild();
-    }, "VectorIndex-AsyncRebuild-" + indexName);
-    asyncRebuildThread.setDaemon(true);
-    asyncRebuildThread.start();
-  }
-
-  /**
-   * Whether {@link #rebuildGraphBeforeSearch()}'s synchronous arm still has a reason to build, re-asked after a
-   * wait. The build this thread queued behind publishes a graph and subtracts the mutations it absorbed, so the
-   * reason to build is routinely gone by the time this thread is let through.
-   */
-  private boolean smallGraphRebuildIsDue() {
-    return graphState == GraphState.MUTABLE && mutationsSinceSerialize.get() > 0
-        && (graphIndex == null || graphIndex.size() < ASYNC_REBUILD_MIN_GRAPH_SIZE);
-  }
-
-  /**
    * Takes ownership of a from-scratch build so that concurrent searches produce one build between them rather
    * than one each, then runs it under the rebuild permit (issue #7814).
    * <p>
@@ -6136,18 +5631,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * build it waited out has usually removed it - which is the same recheck the owner performs once its permit is
    * in hand.
    */
-  private void buildGraphFromScratchAsSoleOwner(final WorkGuard guard) {
+  void buildGraphFromScratchAsSoleOwner(final WorkGuard guard) {
     lockGraphBuild(guard);
     try {
-      awaitPendingSearchRebuild(this::smallGraphRebuildIsDue, guard);
-      if (!smallGraphRebuildIsDue())
+      awaitPendingSearchRebuild(rebuildPolicy::smallGraphRebuildIsDue, guard);
+      if (!rebuildPolicy.smallGraphRebuildIsDue())
         return; // the build this thread waited out did the work
       searchRebuildPending = true;
     } finally {
       graphBuildLock.unlock();
     }
 
-    buildGraphForSearch(this::smallGraphRebuildIsDue, false, guard);
+    rebuildScheduler.buildGraphForSearch(rebuildPolicy::smallGraphRebuildIsDue, false, guard);
   }
 
   /**
@@ -6185,7 +5680,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @param alsoClearPersistedGraphLatch for {@link #ensureGraphAvailable(WorkGuard)}, which owns
    *                                     {@link #persistedGraphUnresolved} across the same span
    */
-  private void endSearchRebuildOwnership(final boolean alsoClearPersistedGraphLatch) {
+  void endSearchRebuildOwnership(final boolean alsoClearPersistedGraphLatch) {
     graphBuildLock.lock();
     try {
       searchRebuildPending = false;
@@ -6194,142 +5689,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
       searchRebuildPublished.signalAll();
     } finally {
       graphBuildLock.unlock();
-    }
-  }
-
-  /**
-   * Performs the from-scratch build a search took ownership of, and hands the ownership back however it ends - the
-   * only caller of {@link #endSearchRebuildOwnership(boolean)} for a search-decided build.
-   * <p>
-   * <b>A build too small to matter runs inline</b> on the search thread, taking no permit (see
-   * {@link #buildGraphFromScratchUnderRebuildPermit}): it costs milliseconds, and moving it would cost a thread.
-   * <p>
-   * <b>Any other build is handed to a thread of its own, and the search waits for it under its guard</b> (issue #9896).
-   * The build has to outlive the search that decided on it. It is not that search's work: every search of the index
-   * needs it, and the other ones are already waiting for it. And a build abandoned because its search was cancelled
-   * would be decided again by the next search, which can be cancelled in its turn - an index whose build takes longer
-   * than the command timeout would then never get a graph, each query paying for a slice of the build and throwing it
-   * away. The search can only leave while the build runs on if it is not the thread running it, so a cancelled or
-   * expired search stops waiting at once - for the permit (ten minutes by default) as much as for the build - while
-   * the build completes for everyone else.
-   * <p>
-   * The search that is not cancelled gets exactly what it got when it built inline: the build's failure is rethrown to
-   * it, and a build it no longer needed (the async rebuild published a graph first) is skipped by the same recheck.
-   * <p>
-   * <b>A thread of its own, not a pool</b> - the same choice {@link #startAsyncGraphRebuild()} makes. At most one is alive
-   * per index, since only the search that set {@link #searchRebuildPending} starts one, and what makes a build heavy -
-   * its heap - is bounded JVM-wide by the rebuild permit it queues for. A bounded pool would queue a build behind other
-   * indexes' builds that are themselves only waiting for the permit, and its caller-runs fallback would put the build
-   * back on the search thread, which is what this method exists to avoid. The thread carries no database context or
-   * transaction of the search, and needs none: the build reads committed pages and records exactly as the async rebuild
-   * does, so a search inside a transaction gets the graph of the committed index, which is the one the index serves.
-   *
-   * @param stillNeeded                  the search's own reason to build, see
-   *                                     {@link #buildGraphFromScratchUnderRebuildPermit}
-   * @param alsoClearPersistedGraphLatch see {@link #endSearchRebuildOwnership(boolean)}
-   */
-  private void buildGraphForSearch(final BooleanSupplier stillNeeded, final boolean alsoClearPersistedGraphLatch,
-      final WorkGuard guard) {
-    boolean handedOff = false;
-    try {
-      final int scope = rebuildScopeSize();
-      if (scope < ASYNC_REBUILD_MIN_GRAPH_SIZE && chargeSmallRebuildBudget(scope)) {
-        try {
-          // Asked here too, not only after a permit wait. The caller decided under graphBuildLock and released it
-          // before calling, and the async rebuild the inactivity timer dispatches for an index this session has never
-          // loaded (issue #6798) can publish a graph inside that window - so the reason to build can be gone even
-          // though this thread never waited for anything. One volatile read against a redundant build of the whole
-          // corpus.
-          if (stillNeeded.getAsBoolean())
-            buildGraphFromScratch();
-        } finally {
-          releaseSmallRebuildBudget(scope);
-        }
-        return;
-      }
-      if (scope < ASYNC_REBUILD_MIN_GRAPH_SIZE)
-        // Small, but the budget for small builds is already spent: N of them at once ARE the large build the permit
-        // exists for (issue #7930), so this one takes the slow path with the rest. Counted separately from
-        // searchRebuildsQueuedForPermit, which it is about to bump as well, because the cause is different and so is
-        // the remedy: that one says some OTHER index is holding the permit, this one says this database has more
-        // small indexes resolving their graphs at once than the budget covers.
-        metrics.incrementSmallRebuildsOverBudget();
-
-      final CountDownLatch built = new CountDownLatch(1);
-      final AtomicReference<Throwable> failure = new AtomicReference<>();
-      final Thread builder = new Thread(() -> {
-        try {
-          buildGraphFromScratchUnderRebuildPermit(scope, stillNeeded);
-        } catch (final Throwable t) {
-          failure.set(t);
-          // The search that started it may have stopped waiting: this is the one place sure to report it. Except for a
-          // refusal by the heap gate (issue #11497), which reported itself, once per streak, with everything this line
-          // would repeat: logged here as well it would be a WARNING per refused query on a server already short of heap
-          if (!(t instanceof VectorGraphBuildRefusedException))
-            LogManager.instance().log(this, Level.WARNING, "Graph build of vector index %s, started by a search, failed: %s",
-                indexName, t.toString());
-        } finally {
-          try {
-            // A refusal by the heap gate leaves persistedGraphUnresolved SET (issue #11497): the gate refused before the
-            // build cleared it, so nothing about the on-disk graph was settled, and the question is still open for the next
-            // search. Cleared, it would close the door on ensureGraphAvailable() for a session that wrote before it searched
-            // (graphState already MUTABLE): the PQ path, which reaches the build through ensureGraphAvailable() alone, would
-            // then answer from the delta buffer only - the incomplete result the refusal exists to avoid
-            endSearchRebuildOwnership(alsoClearPersistedGraphLatch && !(failure.get() instanceof VectorGraphBuildRefusedException));
-          } finally {
-            if (searchBuildThread == Thread.currentThread())
-              searchBuildThread = null;
-            built.countDown();
-          }
-        }
-      }, "VectorIndex-SearchBuild-" + indexName);
-      builder.setDaemon(true);
-      searchBuildThread = builder;
-      try {
-        builder.start();
-      } catch (final Throwable e) {
-        // No thread to hand the build to (an OutOfMemoryError "unable to create native thread"): the ownership is
-        // handed back below, and the next search decides again
-        searchBuildThread = null;
-        throw e;
-      }
-      handedOff = true;
-
-      awaitSearchBuild(built, guard);
-      final Throwable t = failure.get();
-      if (t != null) {
-        // Rethrown as it is, so a caller still sees the type the build failed with (an OutOfMemoryError stays one), with
-        // this thread's frames attached: the trace itself is the builder thread's
-        t.addSuppressed(new IndexException("Rethrown to the search waiting for the graph of vector index '" + indexName + "'"));
-        if (t instanceof RuntimeException e)
-          throw e;
-        if (t instanceof Error e)
-          throw e;
-        throw new IndexException("Error building the graph of vector index '" + indexName + "'", t);
-      }
-    } finally {
-      if (!handedOff)
-        endSearchRebuildOwnership(alsoClearPersistedGraphLatch);
-    }
-  }
-
-  /**
-   * Waits for the build {@link #buildGraphForSearch} handed off, in slices that check {@code guard}. Leaving early leaves
-   * the build running: that is the point of having handed it off.
-   */
-  private void awaitSearchBuild(final CountDownLatch built, final WorkGuard guard) {
-    try {
-      while (!built.await(guardedWaitSliceNanos(guard), TimeUnit.NANOSECONDS)) {
-        // the next slice checks the guard again
-      }
-    } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException e) {
-      LogManager.instance().log(this, Level.FINE,
-          "A search on vector index %s stopped waiting for the graph build it started (%s); the build goes on in the background",
-          indexName, e.getMessage());
-      throw e;
-    } catch (final InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IndexException("Interrupted while waiting for the graph of vector index '" + indexName + "' to be built", e);
     }
   }
 
@@ -6354,140 +5713,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Checks {@code guard}, then answers how long the next park of a guarded wait may last: {@link #GUARDED_WAIT_SLICE_MS},
    * cut to what is left of the deadline so it is never slept through.
    */
-  private static long guardedWaitSliceNanos(final WorkGuard guard) {
+  static long guardedWaitSliceNanos(final WorkGuard guard) {
     guard.check();
     return TimeUnit.MILLISECONDS.toNanos(Math.max(1L, Math.min(GUARDED_WAIT_SLICE_MS, guard.millisToDeadline())));
-  }
-
-  /**
-   * Runs a from-scratch graph build reached from a SEARCH thread under the same JVM-wide concurrency bound an
-   * async rebuild takes, instead of straight past it (issue #7814).
-   * <p>
-   * {@code VECTOR_INDEX_MAX_CONCURRENT_REBUILDS} exists because concurrent graph builds are what exhaust the heap
-   * (issue #3868), but until this method the only builds that honoured it were the ones with a background thread
-   * to honour it on: {@link #startAsyncGraphRebuild()} and the inactivity timer's small-graph arm. The build a
-   * search falls through to when there is no usable graph on disk took no permit at all - and that is the build
-   * that fires for EVERY index of a database at once, on the first query to reach each of them after a reopen.
-   * Eight large indexes rebuilding concurrently on eight request threads is the reported failure: the heap pinned
-   * at its ceiling, {@link OutOfMemoryError} surfacing in unrelated handlers, and the node restarted under it.
-   * <p>
-   * <b>It waits for a permit, and is refused only by the heap.</b> {@link #admitOnlineRebuild()}'s deferral is not
-   * extended here: a search with no graph does not fail loudly, it answers from the delta buffer alone (see
-   * {@code findNeighborsFromVector}'s {@code graphIndex == null} branch), which for a persisted corpus is an
-   * incomplete result returned as a complete one, so this build is never quietly skipped. Serializing costs latency
-   * and returns the right answer. What the heap gate does instead is {@link #fitSearchBuildToHeap(int)}: reclaim page
-   * cache, then run with a smaller build cache, and only when the graph itself cannot fit, FAIL the search with a
-   * retryable {@link VectorGraphBuildRefusedException} rather than build on a heap that full (issue #11497) - the
-   * build it used to run "anyway" there is what ended in an {@link OutOfMemoryError} that stopped the server.
-   * <p>
-   * <b>A build too small to matter takes no permit</b>, and does not pay {@link #fitSearchBuildToHeap(int)} either:
-   * {@link #buildGraphForSearch} runs it inline and never reaches here. Below {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE} -
-   * the same threshold this class already uses to separate a build cheap enough to run inline from one worth a
-   * background thread - queueing would trade milliseconds of work for however long the permit holder's rebuild takes,
-   * which is the wrong trade for an index that cannot threaten the heap in the first place.
-   * <p>
-   * <b>But the exemption is bounded in aggregate</b> (issue #7930). "Too small to matter" is a per-build test and
-   * says nothing about how many such builds run at once, which is what a database of hundreds of small vector
-   * indexes reopening together produces - one per index, on one request thread each. Each exempt build therefore
-   * charges its scope against {@link #SMALL_REBUILD_BUDGET_VECTORS} for its duration, and one that no longer fits
-   * comes here: N small builds together are the large build the permit exists for, and at that point the queueing
-   * this exemption avoids is the right trade after all. Charging the scope rather than counting builds keeps a
-   * thousand one-vector indexes free while two near-threshold ones already count.
-   * <p>
-   * Runs on the thread {@link #buildGraphForSearch} handed the build to, never on the search's own (issue #9896).
-   * <p>
-   * <b>On timeout it proceeds rather than fails.</b> The bound is
-   * {@code VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS}, ten minutes by default, and it exists for a permit holder
-   * that is stuck rather than slow - the async path documents the same case. Proceeding without the permit is
-   * exactly the pre-issue-#7814 behaviour, so the degraded case is never worse than what it replaces, and it is
-   * counted ({@code searchRebuildsWithoutPermit}) and logged at WARNING so it can be told apart from the
-   * ordinary case, which is the whole point of bounding it.
-   *
-   * @param scope       the vectors the build walks, as {@link #rebuildScopeSize()} measured it when it was decided
-   * @param stillNeeded the caller's own reason to build, re-asked once the permit is in hand. What the permit was
-   *                    being held BY may well have been this index's own async rebuild - the inactivity timer
-   *                    dispatches one for an index this session has never loaded (issue #6798) - and rebuilding
-   *                    what it just published would pay for the same corpus twice.
-   */
-  private void buildGraphFromScratchUnderRebuildPermit(final int scope, final BooleanSupplier stillNeeded) {
-    boolean acquired = REBUILD_SEMAPHORE.tryAcquire();
-    // The wait this thread gave up on, or 0 if it never had to give up. Read past the recheck below, where
-    // whether an unpermitted build actually happens is finally known.
-    long timedOutMs = 0L;
-    try {
-      if (!acquired) {
-        final long timeoutMs = GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong();
-        metrics.incrementSearchRebuildsQueuedForPermit();
-        LogManager.instance().log(this, Level.INFO,
-            """
-                Query on vector index %s needs a graph built over %d vectors and is waiting up to %d ms for one of \
-                the %d JVM-wide rebuild permits that %s allows, so this build does not run alongside every other \
-                index's rebuild""",
-            indexName, scope, timeoutMs, MAX_CONCURRENT_REBUILDS,
-            GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS.getKey());
-        try {
-          acquired = REBUILD_SEMAPHORE.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS);
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IndexException(
-              "Interrupted while waiting for a rebuild permit for vector index '" + indexName + "'", e);
-        }
-        if (!acquired)
-          timedOutMs = timeoutMs; // gave up; whether that means an unpermitted build is settled past the recheck
-      }
-
-      if (!stillNeeded.getAsBoolean())
-        return; // Someone built it while this thread queued - most likely whoever was holding the permit.
-
-      // Counted and warned HERE, past the recheck, rather than where the wait gave up. The two are not the same
-      // moment: the likeliest holder of the permit this thread waited out is this index's own async rebuild, and
-      // that rebuild publishing a graph just as the wait expires is precisely the case the recheck above catches.
-      // Counting at the timeout would report an unpermitted build that never ran - and this counter is the signal
-      // an operator is meant to read as "some other index has held a permit for at least the timeout", which
-      // would send them chasing contention that did not happen.
-      if (timedOutMs > 0) {
-        metrics.incrementSearchRebuildsWithoutPermit();
-        LogManager.instance().log(this, Level.WARNING,
-            """
-                Timed out after %d ms waiting for a rebuild permit for vector index %s, and a query cannot be \
-                answered without the graph, so the build of %d vectors proceeds WITHOUT one. Another vector \
-                index has held a permit for at least that long - if this recurs, that index's rebuild is likely \
-                stuck, and until it is not, concurrent rebuilds are unbounded again (issue #7814)""",
-            timedOutMs, indexName, scope);
-      }
-
-      // Measured here, holding the permit, for the reason the async path measures there: this is the moment the memory
-      // is about to be claimed, and the build this thread may have queued behind has released what it held by now.
-      // Throws when even the smallest build does not fit (issue #11497), with nothing built and the permit returned.
-      buildGraphFromScratchWithRetry(null, false, false, fitSearchBuildToHeap(scope));
-    } finally {
-      if (acquired)
-        REBUILD_SEMAPHORE.release();
-    }
-  }
-
-  /**
-   * How many vectors a from-scratch build would walk right now: the live persisted set plus whatever is still
-   * only in the delta buffer.
-   * <p>
-   * Deliberately not {@link #inactivityRebuildScopeSize()}, which answers 0 whenever nothing is persisted next to
-   * the index so that a first build is never gated by the "is a rebuild worth it" policy. The question here is
-   * the opposite one - how much heap is about to be claimed - and a reopened index with half a million vectors
-   * and no graph file beside them is the most expensive build there is, not a free one.
-   * <p>
-   * {@code size()} rather than {@code getActiveCount()}, for the reason {@link #inactivityRebuildScopeSize()}
-   * gives: on this backend a resident location IS a live vector, and {@code size()} is O(1) where the popcount
-   * walks every allocated chunk.
-   * <p>
-   * Summed as a {@code long} and saturated rather than added as two {@code int}s. Only an index of more than two
-   * billion vectors could overflow, which is not reachable today, but the direction the overflow takes is what
-   * makes the guard worth its two lines: a wrapped sum reads as negative, a negative scope reads as "too small to
-   * bother queueing", and the build that skipped the permit would be the largest one this class can produce -
-   * exactly the case the permit exists for.
-   */
-  private int rebuildScopeSize() {
-    final long scope = (long) Math.max(vectorIndex().size(), 0) + Math.max(deltaVectors.size(), 0);
-    return (int) Math.min(scope, Integer.MAX_VALUE);
   }
 
   /**
@@ -6528,479 +5756,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /** The whole budget, so a test can spend exactly it without restating how it is derived. */
   static long smallRebuildBudgetVectors() {
     return SMALL_REBUILD_BUDGET_VECTORS;
-  }
-
-  /**
-   * The heap gate of a from-scratch build a SEARCH decided on: fits the build to the heap that
-   * {@code VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT} allows it, giving up evictable page cache and then build cache to get
-   * there, and refuses it when even that is not enough (issue #11497).
-   * <p>
-   * The estimate is the OFFLINE one: the caller has no resident graph to keep alive while it builds - that is why it is
-   * building - so charging the online path's extra term would ask for heap nobody is holding. In order:
-   * <ol>
-   *   <li><b>It fits as it is.</b> Built with the cache {@link #computeGraphBuildCacheCapacity(int)} sizes.</li>
-   *   <li><b>It fits once page cache is given up</b> (issue #7814). Exactly as much is reclaimed as closes the gap,
-   *   before the build allocates: the pages are strongly referenced, so no collection would take them on its behalf.</li>
-   *   <li><b>It fits with a smaller build cache.</b> The cache is the one term of the estimate the build can do without:
-   *   a vector it does not hold is read back from the pages it is stored in, which costs time, while the graph being built
-   *   has to be held whole. So the cache is cut down to what fits beside the graph - never below the
-   *   {@link ArcadePageVectorValues#DEFAULT_CACHE_SIZE} floor {@link #computeGraphBuildCacheCapacity(int)} itself applies,
-   *   or the corpus if that is smaller - and the page cache gives up what that smaller build still needs. Counted
-   *   ({@code searchRebuildsWithReducedCache}).</li>
-   *   <li><b>Nothing fits: the search is refused</b> with a {@link VectorGraphBuildRefusedException}, and nothing is built
-   *   or reclaimed. This used to log "It is built anyway" and build, and on a heap whose live set was at 95% of the
-   *   ceiling that build ended in an {@link OutOfMemoryError}, thrown on whichever thread allocated next, that stopped every
-   *   database of the server. The refusal costs this one query instead, with an error that says why and is retryable.
-   *   Counted ({@code searchRebuildsRefusedForMemory}), and logged once per streak.</li>
-   * </ol>
-   * <b>Why a refusal and not the delta scan.</b> Issue #7814 decided this path must never decline, because the search
-   * methods answer a missing graph from the delta buffer, which for a corpus already persisted is an incomplete result
-   * returned as a complete one. That still holds, and it is why this throws rather than returning. What #7814 weighed the
-   * refusal against was a slower answer; past the point where the gate says the build does not fit, the alternative is an
-   * {@link OutOfMemoryError}, and a defined failure of one query is the better trade against that. The retry is the query
-   * itself: no later trigger is needed, because the next search that reaches the missing graph asks the gate again.
-   * <p>
-   * Setting {@code VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT} to 0 disables the gate, as it does for the online path, and the
-   * build then runs with its full cache whatever the heap reads.
-   *
-   * @param nodes how many vectors the build will walk, from {@link #rebuildScopeSize()}
-   *
-   * @return the most vectors the build cache may hold, for
-   * {@link #buildGraphFromScratchWithRetry(GraphBuildCallback, boolean, boolean, int)}, or 0 for no cap
-   *
-   * @throws VectorGraphBuildRefusedException when the build does not fit even with the smallest cache it may run with
-   */
-  private int fitSearchBuildToHeap(final int nodes) {
-    final long pinnedAvailable = pinnedAvailableHeapForTest;
-    final long pinnedReclaimable = pinnedReclaimableCacheForTest;
-    final PageManager pageManager = getDatabase().getPageManager();
-    return fitSearchBuildToHeap(nodes, pinnedAvailable >= 0L ? pinnedAvailable : VectorHeapBudget.availableHeapBytes(),
-        pinnedReclaimable >= 0L ? pinnedReclaimable : pageManager != null ? pageManager.getReadCacheRAM() : 0L);
-  }
-
-  /**
-   * {@link #fitSearchBuildToHeap(int)} against supplied heap figures, so a test can drive the shapes of issue #11497 - a
-   * build of 150,000 vectors at 768 dimensions against a few hundred MB of heap - without a heap that size. Nothing is
-   * reclaimed from the page cache when {@code reclaimableCacheBytes} is 0.
-   *
-   * @param availableHeapReading  what {@link VectorHeapBudget#availableHeapBytes()} would have answered; the database's
-   *                              search caches' plan is taken off it ({@link #availableHeapNetOfSearchCaches(long)})
-   * @param reclaimableCacheBytes what {@code PageManager.getReadCacheRAM()} would have answered
-   */
-  int fitSearchBuildToHeap(final int nodes, final long availableHeapReading, final long reclaimableCacheBytes) {
-    // The search caches' plan is not heap the build may take (issue #12511), here as in computeGraphBuildCacheCapacity()
-    final long availableHeap = availableHeapNetOfSearchCaches(availableHeapReading);
-    final int percent = getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT);
-    // The nodes test is defence in depth rather than a live branch: the only caller reaches this after its own scope
-    // check, so nothing under ASYNC_REBUILD_MIN_GRAPH_SIZE arrives here today. It stands because every term below is
-    // derived from it, and a future caller passing 0 would otherwise be judged against an estimate of nothing.
-    if (percent <= 0 || nodes <= 0)
-      return admitSearchBuild(0); // gate disabled by configuration, or nothing to build: a build gets through all the same
-
-    final int dimensions = metadata.dimensions;
-    final int fullCache = computeGraphBuildCacheCapacity(nodes);
-    final long fullEstimate = VectorHeapBudget.estimateRebuildHeapBytes(nodes, dimensions, fullCache, false);
-    final long fullReclaimNeeded = VectorHeapBudget.reclaimNeededFor(fullEstimate, percent, availableHeap,
-        reclaimableCacheBytes);
-    if (fullReclaimNeeded == 0L)
-      return admitSearchBuild(0); // it already fits
-
-    // The smallest cache the build may run with: the floor computeGraphBuildCacheCapacity() applies whatever the heap
-    // percent says, or the whole of what it asked for when that is less (a small corpus, an explicit cache size)
-    final int floorCache = Math.min(fullCache, ArcadePageVectorValues.DEFAULT_CACHE_SIZE);
-    final int cache = fullReclaimNeeded > 0L ? fullCache :
-        (int) Math.min(fullCache, VectorHeapBudget.largestBuildCacheThatFits(nodes, dimensions, percent, availableHeap,
-            reclaimableCacheBytes));
-    if (cache < floorCache)
-      throw refuseSearchBuild(nodes, floorCache, percent, availableHeap, reclaimableCacheBytes);
-
-    final long estimate = cache == fullCache ? fullEstimate :
-        VectorHeapBudget.estimateRebuildHeapBytes(nodes, dimensions, cache, false);
-    final long reclaimNeeded = VectorHeapBudget.reclaimNeededFor(estimate, percent, availableHeap, reclaimableCacheBytes);
-    final PageManager pageManager = getDatabase().getPageManager();
-    int admittedCache = cache;
-    long freed = 0L;
-    if (reclaimNeeded > 0L && pageManager != null) {
-      freed = pageManager.reclaimReadCacheRAM(reclaimNeeded);
-      if (freed < reclaimNeeded) {
-        // The cache was smaller by the time it was asked than when it was measured a moment earlier: it is a process-wide
-        // LRU, and another database's build or plain eviction can take pages from it in between. The build is then judged
-        // again against what the reclaim actually delivered, never run on heap it was not given (the WARNING that used to
-        // say "proceeds anyway" here is gone with the build it announced)
-        admittedCache = (int) Math.min(cache, VectorHeapBudget.largestBuildCacheThatFits(nodes, dimensions, percent,
-            availableHeap, freed));
-        if (admittedCache < floorCache)
-          throw refuseSearchBuild(nodes, floorCache, percent, availableHeap, freed);
-      }
-    }
-
-    final long admittedEstimate = admittedCache == fullCache ? fullEstimate :
-        VectorHeapBudget.estimateRebuildHeapBytes(nodes, dimensions, admittedCache, false);
-    if (freed > 0L)
-      LogManager.instance().log(this, Level.INFO,
-          """
-              Freed %d MB of the %d MB page read cache so the graph build of vector index %s (about %d MB for %d \
-              vectors) fits the %d MB of available heap that %s allows it. Those pages are read back from disk on \
-              demand, and the cache is process-wide, so some of them may belong to another database""",
-          freed / (1024 * 1024), reclaimableCacheBytes / (1024 * 1024), indexName, admittedEstimate / (1024 * 1024), nodes,
-          availableHeap / (1024 * 1024), GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey());
-
-    if (admittedCache >= fullCache)
-      return admitSearchBuild(0);
-
-    metrics.incrementSearchRebuildsWithReducedCache();
-    LogManager.instance().log(this, Level.INFO,
-        """
-            The graph build of vector index %s over %d vectors does not fit the heap that %s allows it with a build \
-            cache of %d vectors (about %d MB in all), so it runs with a cache of %d vectors (about %d MB in all) and \
-            reads the rest of its vectors back from the pages: slower, with the same graph""",
-        indexName, nodes, GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), fullCache,
-        fullEstimate / (1024 * 1024), admittedCache, admittedEstimate / (1024 * 1024));
-    return admitSearchBuild(admittedCache);
-  }
-
-  /** A search-decided build got through the heap gate: the next refusal starts a new streak, worth its own WARNING. */
-  private int admitSearchBuild(final int buildCacheCapacityCap) {
-    searchBuildRefusalLogged = false;
-    return buildCacheCapacityCap;
-  }
-
-  /**
-   * Counts and reports the refusal of a search-decided build that does not fit the heap (issue #11497), and builds the
-   * exception the search fails with. The message names the estimate, the heap it was judged against and the setting
-   * involved, since it is what the client of the refused query gets to read.
-   *
-   * @param reclaimableBytes the page cache the build was judged with: what could be given up, or what a short reclaim
-   *                         actually gave up
-   */
-  private VectorGraphBuildRefusedException refuseSearchBuild(final int nodes, final int floorCache, final int percent,
-      final long availableHeap, final long reclaimableBytes) {
-    metrics.incrementSearchRebuildsRefusedForMemory();
-    final long smallestEstimate = VectorHeapBudget.estimateRebuildHeapBytes(nodes, metadata.dimensions, floorCache, false);
-    final long reclaimable = Math.max(0L, reclaimableBytes);
-    final long budget = VectorHeapBudget.budgetBytes(percent, Math.max(0L, availableHeap) + reclaimable);
-    final String message = String.format(Locale.ENGLISH, """
-            The query needs the graph of vector index '%s' built over %d vectors, which needs about %d MB of heap even with \
-            its build cache cut to %d vectors, and that does not fit the %d MB that %s=%d allows it of the %d MB of heap \
-            currently available plus the %d MB of page cache that could be given up. The graph is not built, so that the \
-            JVM does not run out of memory building it: retry once the heap has room, give the JVM more heap, or persist \
-            the graph (REBUILD INDEX) so that no query has to build it""",
-        indexName, nodes, smallestEstimate / (1024 * 1024), floorCache, budget / (1024 * 1024),
-        GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), percent, availableHeap / (1024 * 1024),
-        reclaimable / (1024 * 1024));
-    final Level level = searchBuildRefusalLogged ? Level.FINE : Level.WARNING;
-    searchBuildRefusalLogged = true;
-    LogManager.instance().log(this, level,
-        "%s (issue #11497: counted in searchRebuildsRefusedForMemory, further refusals are logged at FINE until a build gets "
-            + "through)", message);
-    return new VectorGraphBuildRefusedException(message);
-  }
-
-  /**
-   * Decides whether an ONLINE rebuild - one that keeps the old graph resident so searches keep working - is going
-   * to fit the heap that is actually available, and declines the cycle when it will not (issue #6503).
-   * <p>
-   * There was no such gate before: {@code REBUILD_SEMAPHORE} bounds how many rebuilds run at once, which is not
-   * the same question, and nothing else consulted memory at all. A rebuild that did not fit was simply attempted,
-   * and died with an {@link OutOfMemoryError}. Declining costs a longer delta scan per query until the next
-   * trigger retries; dying costs the rebuild, and used to cost the manifest's integrity with it.
-   * <p>
-   * Only the online path is gated. A first build, a rebuild on close, {@code REBUILD INDEX} and
-   * {@code COMPACT INDEX} are lifecycle- or operator-driven, have no later trigger to retry them, and in the
-   * close case have already released the old graph - declining one of those would turn "slower" into "never".
-   * That reasoning is why issue #7814 did NOT extend this deferral to the build a search falls through to, whose
-   * caller answers an incomplete result from the delta buffer without a graph. That build has its own gate,
-   * {@link #fitSearchBuildToHeap(int)}, under the concurrency bound of {@code REBUILD_SEMAPHORE}: it reclaims page
-   * cache, then shrinks its build cache, and when the graph itself does not fit it fails the query loudly instead of
-   * deferring quietly (issue #11497) - the query is its own retry.
-   * <p>
-   * <b>What issue #7184 changed, on both sides of the comparison.</b> A deferral costs every subsequent query a
-   * linear scan of a delta buffer that keeps growing, and nothing else bounds that scan, so a gate that refuses a
-   * rebuild which would in fact have fitted is not the conservative choice - it is the unbounded one. Two readings
-   * were producing exactly that at 10M vectors in a 24 GB heap, at every attempt. The COST side charged a second
-   * full on-heap graph for the graph kept resident, which a reopened session does not have: it serves an
-   * {@code OnDiskGraphIndex} whose topology lives in pages, so that term is now measured
-   * ({@code ramBytesUsed()}) instead of assumed. The HEAP side counted ArcadeDB's own page read cache as occupied -
-   * true - without saying it is evictable; the gate now asks how much of it must be given up and gives that up
-   * before admitting, rather than counting it as free and hoping.
-   * <p>
-   * <b>Two indexes do not normally race each other through this gate</b>, which is why the reclaimable figure can be
-   * read as a plain snapshot: {@link #startAsyncGraphRebuild()}'s thread calls this while HOLDING the JVM-wide
-   * {@code REBUILD_SEMAPHORE} permit, so at its default of one permit no other index is inside this method deciding
-   * against the same process-wide page cache. Widen that semaphore and two rebuilds could each be admitted on bytes
-   * only one of them gets - which is what the "did the cache actually give up what it was asked for" check below
-   * exists for, and past that the {@link OutOfMemoryError} handler and the deferral cooldown.
-   * <p>
-   * Package-private so tests can drive the decision directly rather than through a background thread.
-   *
-   * @return true to proceed with the rebuild
-   */
-  boolean admitOnlineRebuild() {
-    final PageManager pageManager = getDatabase().getPageManager();
-    return admitOnlineRebuild(VectorHeapBudget.availableHeapBytes(),
-        pageManager != null ? pageManager.getReadCacheRAM() : 0L,
-        VectorHeapBudget.lastCollectionEndMillis() >= graphPublishedAtMs);
-  }
-
-  /**
-   * {@link #admitOnlineRebuild()} against pinned heap figures, so a test can drive the 24 GB shape of issue #7260
-   * without a 24 GB fixture. Nothing is reclaimed from the page cache when {@code reclaimableCacheBytes} is 0.
-   *
-   * @param availableHeapReading  what {@link VectorHeapBudget#availableHeapBytes()} would have answered; the database's
-   *                              search caches' plan is taken off it ({@link #availableHeapNetOfSearchCaches(long)})
-   * @param reclaimableCacheBytes what {@code PageManager.getReadCacheRAM()} would have answered
-   * @param heapReadingCountsResident whether a tenured-pool collection ended after the resident graph was
-   *                                  published, i.e. whether {@code availableHeap} can have counted it as live
-   */
-  boolean admitOnlineRebuild(final long availableHeapReading, final long reclaimableCacheBytes,
-      final boolean heapReadingCountsResident) {
-    // The search caches' plan is not heap the rebuild may take (issue #12511), here as in computeGraphBuildCacheCapacity()
-    final long availableHeap = availableHeapNetOfSearchCaches(availableHeapReading);
-    final int percent = getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT);
-    if (percent <= 0)
-      return true; // gate disabled by configuration
-
-    final ImmutableGraphIndex resident = graphIndex;
-    if (resident == null)
-      return true; // nothing built yet: this is a first build in all but name, and must not be declined
-
-    final long nodes = Math.max(resident.getIdUpperBound(), vectorIndex().getActiveCount());
-    final long buildCacheCapacity = computeGraphBuildCacheCapacity((int) Math.min(nodes, Integer.MAX_VALUE / 2));
-
-    // What the graph being kept resident actually costs, asked of the graph rather than assumed (issue #7184). A
-    // reopened session serves an OnDiskGraphIndex, whose topology is in pages: charging it a second full on-heap
-    // graph is how a rebuild the close path would run unconditionally came to be refused at every attempt.
-    final long residentGraphBytes = residentGraphHeapBytes(resident);
-    final long estimate = VectorHeapBudget.estimateOnlineRebuildHeapBytes(nodes, metadata.dimensions,
-        buildCacheCapacity, residentGraphBytes, resident.getIdUpperBound(), resident instanceof OnHeapGraphIndex,
-        metadata.neighborOverflowFactor);
-
-    // The page read cache is heap the last collection counted as live and that the engine can hand back on demand,
-    // so the gate asks how much of it has to go rather than pretending the heap is already free (issue #7184).
-    final PageManager pageManager = getDatabase().getPageManager();
-    final long reclaimable = reclaimableCacheBytes;
-    final long reclaimNeeded = VectorHeapBudget.reclaimNeededFor(estimate, percent, availableHeap, reclaimable);
-
-    if (reclaimNeeded == 0L)
-      return true;
-
-    if (reclaimNeeded > 0L) {
-      // Admitted BECAUSE the cache counts as reclaimable, so reclaim it now, before the build allocates: the pages
-      // are strongly referenced and no collection would have taken them on the build's behalf. They are read back
-      // from disk as they are needed again, which is a cost paid in I/O by whoever touches them - against a rebuild
-      // that stops every query paying a linear delta scan.
-      final long freed = pageManager.reclaimReadCacheRAM(reclaimNeeded);
-      if (freed >= reclaimNeeded) {
-        LogManager.instance().log(this, Level.INFO,
-            "Freed %d MB of the %d MB page read cache so the graph rebuild of vector index %s (about %d MB for %d "
-                + "nodes) fits the %d MB of available heap that %s allows it. Those pages are read back from disk on "
-                + "demand, and the cache is process-wide, so some of them may belong to another database",
-            freed / (1024 * 1024), reclaimable / (1024 * 1024), indexName, estimate / (1024 * 1024), nodes,
-            availableHeap / (1024 * 1024), GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey());
-        return true;
-      }
-
-      // The cache was smaller by the time it was asked than when it was measured a moment earlier - it shrank on its
-      // own, or something else reclaimed from the same process-wide LRU first. The admission was conditional on
-      // getting those bytes, so not getting them means declining, not proceeding and relying on the
-      // OutOfMemoryError handler this gate exists to keep out of the picture.
-      LogManager.instance().log(this, Level.INFO,
-          "The page read cache of index %s gave up %d MB of the %d MB the graph rebuild needed, so the rebuild is "
-              + "not admitted as it stands rather than attempted on heap it was not actually given",
-          indexName, freed / (1024 * 1024), reclaimNeeded / (1024 * 1024));
-    }
-
-    // Issue #7260: keeping the resident graph ON the heap is what does not fit, and the gate used to stop there.
-    // Once the buffered writes of a long first rebuild outgrow what a heap of about twice the graph can hold
-    // beside a second one, that refusal repeats at every later trigger, and the delta scan it was protecting
-    // searches from grows without bound. The same graph is on disk: swap it in and price the build again.
-    if (admitByDemotingResidentGraph(resident, nodes, buildCacheCapacity, availableHeap, reclaimableCacheBytes,
-        percent, heapReadingCountsResident))
-      return true;
-
-    metrics.incrementRebuildsDeferredForMemory();
-    // Start the cooldown BEFORE logging, so the timestamp is set no matter what the log call does.
-    lastRebuildDeferralMs = System.currentTimeMillis();
-    final Level deferralLevel = rebuildDeferralStreak.getAndIncrement() == 0 ? Level.WARNING : Level.FINE;
-    LogManager.instance().log(this, deferralLevel,
-        "Deferring the graph rebuild of vector index %s: it needs about %d MB (%d nodes, plus the %d MB the graph "
-            + "it replaces costs to keep resident so searches keep working) against %d MB of the %d MB currently "
-            + "available heap that %s allows it, and the %d MB of evictable page cache that could be given up does "
-            + "not close the gap. The %d pending vectors stay searchable through the delta scan, and the next "
-            + "mutation or inactivity trigger retries - but until one fits, every query pays that scan. Give the JVM "
-            + "more heap, lower %s, or set %s to 0 to attempt the rebuild regardless",
-        indexName, estimate / (1024 * 1024), nodes, residentGraphBytes / (1024 * 1024),
-        VectorHeapBudget.budgetBytes(percent) / (1024 * 1024), availableHeap / (1024 * 1024),
-        GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), reclaimable / (1024 * 1024),
-        mutationsSinceSerialize.get(),
-        GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_MAX_HEAP_PERCENT.getKey(),
-        GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey());
-    return false;
-  }
-
-  /**
-   * The fallback admission of issue #7260: swaps the resident on-heap graph for its persisted on-disk twin and
-   * admits the rebuild when it fits with only the twin kept, instead of deferring.
-   * <p>
-   * The twin is the graph a build persisted right after publishing it, so its ordinals are the ones
-   * {@link #ordinalToVectorId} already describes and nothing else changes hands - the same swap the persist step
-   * makes for {@code storeVectorsInGraph}, only later. {@link #persistedGraphSource} is what proves the resident
-   * graph IS the persisted one; without it (the persist failed, or a later build replaced it) there is no
-   * certified twin and the answer is no. Searches keep working throughout, reading the topology from pages at the
-   * cost of a page access per visited node until the rebuild publishes its replacement, which is the latency price
-   * of the "searches read the old graph from pages while the new one builds" mode the issue asks for.
-   * <p>
-   * Nothing is changed unless the rebuild is admitted: the twin is loaded and measured on the side, and a build
-   * that would not fit even with it leaves the on-heap graph, and the searches that depend on it, alone.
-   * <p>
-   * The heap reading is a post-collection one and still counts the on-heap graph until a collection runs after the
-   * swap, so the graph's own bytes are credited to it for this decision.
-   */
-  private boolean admitByDemotingResidentGraph(final ImmutableGraphIndex resident, final long nodes,
-      final long buildCacheCapacity, final long availableHeap, final long reclaimableCacheBytes, final int percent,
-      final boolean heapReadingCountsResident) {
-    if (!(resident instanceof OnHeapGraphIndex) || resident != persistedGraphSource)
-      return false;
-
-    final LSMVectorIndexGraphFile gf = graphFile;
-    if (gf == null || !gf.hasPersistedGraph())
-      return false;
-    if (graphIndex != resident)
-      return false; // cheap early exit, before anything is loaded or reclaimed; re-checked under the lock below
-
-    OnDiskGraphIndex twin = null;
-    try {
-      twin = gf.loadGraph();
-      // A cheap sanity check only: that the twin IS this graph is guaranteed by persistedGraphSource's identity.
-      if (twin == null || twin.getIdUpperBound() != resident.getIdUpperBound())
-        return false;
-
-      final long onHeapBytes = residentGraphHeapBytes(resident);
-      final long twinBytes = residentGraphHeapBytes(twin);
-      final long estimate = VectorHeapBudget.estimateOnlineRebuildHeapBytes(nodes, metadata.dimensions,
-          buildCacheCapacity, onHeapBytes, resident.getIdUpperBound(), true, metadata.neighborOverflowFactor,
-          twinBytes);
-      // The post-collection reading counts the on-heap graph only if a collection ended after it was published.
-      // When none did, crediting its bytes would count them twice and admit a build that may not fit, so no credit
-      // is given: the estimate then has to fit on its own, which only the twin's smaller footprint can change. The
-      // credit is also capped at the heap ceiling, so it can never promise more than -Xmx holds.
-      final long creditedHeap = heapReadingCountsResident ?
-          Math.min(availableHeap + onHeapBytes, VectorHeapBudget.maxHeapBytes()) : availableHeap;
-      final long reclaimNeeded = VectorHeapBudget.reclaimNeededFor(estimate, percent, creditedHeap,
-          reclaimableCacheBytes);
-      if (reclaimNeeded < 0L)
-        return false;
-
-      if (reclaimNeeded > 0L) {
-        final PageManager pageManager = getDatabase().getPageManager();
-        if (pageManager == null || pageManager.reclaimReadCacheRAM(reclaimNeeded) < reclaimNeeded)
-          return false;
-      }
-
-      lock.writeLock().lock();
-      try {
-        if (graphIndex != resident)
-          return false; // a build published another graph meanwhile: this decision was about the one it replaced
-        // Nothing mutates a published graph in place (graphIndex is only ever assigned a whole new graph, and
-        // deletes are answered by LiveVectorBitsFilter and the orphan set, not by editing the graph), so the twin
-        // is the same graph and ordinalToVectorId and graphUnreachableOrdinals stay valid untouched. Searchers
-        // already checked out keep the old graph until they return and are then dropped by the pool's identity
-        // check, exactly as when a build publishes.
-        // The twin is never closed on replacement, like every OnDiskGraphIndex this index has published (a
-        // reopened session, the storeVectorsInGraph reload): it reads through the page manager and holds no file
-        // handle or other resource that outlives the garbage collector's reach.
-        graphIndex = twin;
-        persistedGraphSource = null;
-        demotionFailureLogged = false;
-        rebuildDeferralStreak.set(0); // admitted: a later deferral is a new problem, worth its own WARNING
-        releasePooledSearchers();
-      } finally {
-        lock.writeLock().unlock();
-      }
-      twin = null; // published: owned by the index now
-
-      metrics.incrementResidentGraphDemotions();
-      LogManager.instance().log(this, Level.INFO,
-          "Vector index %s keeps its graph on disk while it rebuilds: %d nodes did not fit beside the %d MB "
-              + "the on-heap graph occupies, and with that graph counted as freed (%d MB of heap that %s allows "
-              + "it) the build fits next to the persisted copy (%d MB on the heap), with about %d MB for the "
-              + "build. Searches read the topology from pages until a "
-              + "rebuild publishes its replacement; if this one fails the next trigger retries it against the "
-              + "much smaller on-disk graph (issue #7260)",
-          indexName, nodes, onHeapBytes / (1024 * 1024), VectorHeapBudget.budgetBytes(percent, creditedHeap) / (1024 * 1024),
-          GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), twinBytes / (1024 * 1024),
-          estimate / (1024 * 1024));
-      return true;
-    } catch (final Exception e) {
-      // One WARNING per index: a persistent load failure would otherwise repeat at every trigger.
-      final Level level = demotionFailureLogged ? Level.FINE : Level.WARNING;
-      demotionFailureLogged = true;
-      LogManager.instance().log(this, level,
-          "Could not swap the graph of vector index %s for its persisted copy to make room for a rebuild: %s",
-          indexName, e.getMessage());
-      return false;
-    } finally {
-      if (twin != null)
-        try {
-          twin.close();
-        } catch (final Exception e) {
-          // already declining; a close failure of a never-published graph changes nothing
-        }
-    }
-  }
-
-  /**
-   * What the resident graph costs to keep on the heap, from the graph itself. Every {@code ImmutableGraphIndex} is
-   * {@code Accountable}; a future implementation that refuses the question falls back to the flat per-node estimate
-   * this method exists to replace, so a throwing {@code ramBytesUsed()} costs accuracy rather than a rebuild.
-   */
-  private long residentGraphHeapBytes(final ImmutableGraphIndex resident) {
-    try {
-      return Math.max(0L, resident.ramBytesUsed());
-    } catch (final Exception | LinkageError e) {
-      LogManager.instance().log(this, Level.FINE,
-          "Could not measure the resident graph of index %s (%s): falling back to the per-node estimate", indexName,
-          e.getMessage());
-      return VectorHeapBudget.estimateGraphBytes(resident.getIdUpperBound());
-    }
-  }
-
-  /**
-   * Whether an online rebuild declined for lack of heap is still within its retry cooldown (issue #6503).
-   * <p>
-   * The cooldown exists because a deferral leaves its own trigger intact: {@code mutationsSinceSerialize} is only
-   * decremented by a build that actually ran, so the moment the deferred cycle ends the condition
-   * {@link #rebuildGraphBeforeSearch()} tests is true again - and that method runs on every query. Without a
-   * cooldown a large, heap-constrained index spawns a rebuild thread, acquires and releases the JVM-wide permit
-   * and logs a WARNING once per search, adding thread churn and contention exactly when memory is already tight.
-   * <p>
-   * Nothing is lost by waiting: the pending vectors stay searchable through the delta scan throughout, which is
-   * what a deferral costs in the first place.
-   *
-   * @return true when another attempt must be skipped for now
-   */
-  private boolean isCoolingDownFromRebuildDeferral() {
-    final long deferredAt = lastRebuildDeferralMs;
-    if (deferredAt == 0L)
-      return false; // nothing has been deferred yet
-
-    final long cooldownMs = getDatabase().getConfiguration()
-        .getValueAsLong(GlobalConfiguration.VECTOR_INDEX_REBUILD_DEFERRAL_COOLDOWN_MS);
-    if (cooldownMs <= 0)
-      return false; // cooldown disabled: retry on the next trigger, as before
-
-    final long elapsed = System.currentTimeMillis() - deferredAt;
-    // A backwards clock step would otherwise park the index for as long as the step lasted: treat any negative
-    // elapsed time as "the cooldown is over" rather than trusting the arithmetic.
-    if (elapsed < 0 || elapsed >= cooldownMs)
-      return false;
-
-    LogManager.instance().log(this, Level.FINE,
-        "Skipping the rebuild trigger for vector index %s: still %d ms into the %d ms cooldown from the last "
-            + "rebuild deferred for lack of heap", indexName, elapsed, cooldownMs);
-    return true;
   }
 
   /**
@@ -7114,7 +5869,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private void persistVectorWithLocation(final int id, final RID rid, final float[] vector) {
     try {
       // Quantize vector if quantization is enabled
-      final VectorQuantizationMetadata qmeta = (VectorQuantizationMetadata) quantizeVector(vector);
+      final VectorQuantizationMetadata qmeta = VectorQuantizer.quantize(metadata.quantizationType, vector);
 
       // Calculate variable entry size for this specific entry
       final int vectorIdSize = Binary.getNumberSpace(id);
@@ -7353,410 +6108,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   // ========== QUANTIZATION HELPER METHODS ==========
 
-  /**
-   * Quantizes a float vector according to the index's quantization type.
-   * Returns a QuantizationResult containing the quantized data and metadata needed for dequantization.
-   *
-   * @param vector The float vector to quantize
-   *
-   * @return Quantization result with quantized bytes and metadata, or null if quantization is NONE
-   */
-  private Object quantizeVector(final float[] vector) {
-    if (metadata.quantizationType == VectorQuantizationType.NONE)
-      return null; // No quantization
-
-    if (metadata.quantizationType == VectorQuantizationType.PRODUCT)
-      return null; // PQ is handled separately via LSMVectorIndexPQFile, not in page storage
-
-    if (metadata.quantizationType == VectorQuantizationType.INT8)
-      return quantizeToInt8(vector);
-
-    if (metadata.quantizationType == VectorQuantizationType.BINARY)
-      return quantizeToBinary(vector);
-
-    throw new IndexException("Unsupported quantization type: " + metadata.quantizationType);
-  }
-
-  /**
-   * Quantizes a float vector to INT8 using min-max scaling.
-   * Algorithm extracted from SQLFunctionVectorQuantizeInt8.
-   *
-   * @param vector The float vector to quantize
-   *
-   * @return Int8QuantizationMetadata containing quantized bytes and min/max values
-   */
-  private VectorQuantizationMetadata.Int8QuantizationMetadata quantizeToInt8(final float[] vector) {
-    // Find min and max
-    float min = vector[0];
-    float max = vector[0];
-    for (final float value : vector) {
-      if (value < min)
-        min = value;
-      if (value > max)
-        max = value;
-    }
-
-    // Quantize to int8 [-128, 127]
-    final byte[] quantized = new byte[vector.length];
-    if (min == max) {
-      // All values are the same
-      for (int i = 0; i < vector.length; i++) {
-        quantized[i] = 0;
-      }
-    } else {
-      final float range = max - min;
-      for (int i = 0; i < vector.length; i++) {
-        final float normalized = (vector[i] - min) / range; // [0, 1]
-        final int scaled = Math.round(normalized * 255.0f); // [0, 255]
-        final byte shifted = (byte) (scaled - 128); // [-128, 127]
-        quantized[i] = shifted;
-      }
-    }
-
-    return new VectorQuantizationMetadata.Int8QuantizationMetadata(quantized, min, max);
-  }
-
-  /**
-   * Quantizes a float vector to BINARY using median threshold.
-   * Algorithm extracted from SQLFunctionVectorQuantizeBinary.
-   *
-   * @param vector The float vector to quantize
-   *
-   * @return BinaryQuantizationMetadata containing packed bits and median value
-   */
-  private VectorQuantizationMetadata.BinaryQuantizationMetadata quantizeToBinary(final float[] vector) {
-    // Calculate median
-    final float median = VectorUtils.median(vector);
-
-    // Quantize to binary
-    final int byteCount = (vector.length + 7) / 8; // Round up to nearest byte
-    final byte[] packed = new byte[byteCount];
-
-    for (int i = 0; i < vector.length; i++) {
-      if (vector[i] >= median) {
-        // Set bit to 1
-        final int byteIndex = i / 8;
-        final int bitIndex = i % 8;
-        packed[byteIndex] |= 1 << bitIndex;
-      }
-    }
-
-    // All bits set is how a CONSTANT vector (the all-zero one included) is stored. A vector that is not constant but
-    // sits on its minimum for at least half of its components (median == minimum, e.g. [0, 0, 0, 5]) would collide with
-    // it and read back as the origin, so its minimum components are put below the median instead.
-    float min = vector[0];
-    float max = vector[0];
-    for (final float v : vector) {
-      min = Math.min(min, v);
-      max = Math.max(max, v);
-    }
-    if (min != max && median == min) {
-      for (int i = 0; i < vector.length; i++)
-        if (vector[i] == min)
-          packed[i / 8] &= ~(1 << (i % 8));
-    }
-
-    return new VectorQuantizationMetadata.BinaryQuantizationMetadata(packed, median, vector.length);
-  }
-
-  /**
-   * Dequantizes a quantized vector back to float array.
-   * Algorithm extracted from SQLFunctionVectorDequantizeInt8 and similar.
-   *
-   * @param quantized The quantized byte array
-   * @param qmeta     The quantization metadata containing min/max or median
-   *
-   * @return The dequantized float vector
-   */
-  private float[] dequantizeVector(final byte[] quantized, final VectorQuantizationMetadata qmeta) {
-    if (qmeta == null || qmeta.getType() == VectorQuantizationType.NONE)
-      throw new IndexException("Cannot dequantize: no quantization metadata");
-
-    if (qmeta.getType() == VectorQuantizationType.INT8)
-      return dequantizeFromInt8(quantized, (VectorQuantizationMetadata.Int8QuantizationMetadata) qmeta);
-
-    if (qmeta.getType() == VectorQuantizationType.BINARY)
-      return dequantizeFromBinary(quantized, (VectorQuantizationMetadata.BinaryQuantizationMetadata) qmeta);
-
-    throw new IndexException("Unsupported quantization type: " + qmeta.getType());
-  }
-
-  /**
-   * Dequantizes an INT8 quantized vector back to float array.
-   * Algorithm extracted from SQLFunctionVectorDequantizeInt8.
-   *
-   * @param quantized The quantized byte array
-   * @param qmeta     The INT8 quantization metadata with min/max
-   *
-   * @return The dequantized float vector
-   */
-  private float[] dequantizeFromInt8(final byte[] quantized,
-      final VectorQuantizationMetadata.Int8QuantizationMetadata qmeta) {
-    final float[] result = new float[quantized.length];
-    // The one definition of the reconstruction, shared with the graph build's quantized rows (issue #10543)
-    QuantizedBuildVectors.dequantizeInt8(quantized, 0, quantized.length, qmeta.min, qmeta.max, result);
-    return result;
-  }
-
-  /**
-   * Dequantizes a BINARY quantized vector back to float array.
-   * Unpacks bits and converts back to float values using the median threshold.
-   *
-   * @param packed The packed binary data
-   * @param qmeta  The BINARY quantization metadata with median
-   *
-   * @return The dequantized float vector
-   */
-  private float[] dequantizeFromBinary(final byte[] packed,
-      final VectorQuantizationMetadata.BinaryQuantizationMetadata qmeta) {
-    final float[] result = new float[qmeta.originalLength];
-    // One bit per dimension says "at or above the vector's own median" or "below it", i.e. the SIGN of the component
-    // once the vector is centred on its median. The reconstruction is that sign at unit norm, so scoring it with
-    // COSINE is a Hamming distance over the bits (cos = 1 - 2 * hamming / dimensions) and with EUCLIDEAN or DOT_PRODUCT
-    // it ranks the same way. Reconstructing as `bit ? median : 0` instead lost the sign of any data centred on zero
-    // and placed a record on the far side of the sphere from its own vector (issue #8960). The one definition of it is
-    // shared with the graph build's quantized rows (issue #10543).
-    QuantizedBuildVectors.dequantizeBinary(packed, 0, qmeta.originalLength, qmeta.median, result);
-    return result;
-  }
-
-  /**
-   * Appends one entry to the delta buffer, dropping its payload when the buffer's heap budget cannot afford to
-   * keep it (issue #7357), and charging the accounting for what it actually kept.
-   * <b>The caller must hold {@link #lock}'s write lock</b>, which is what makes the read-then-increment below
-   * safe: every path that queues an entry already holds it, and every path that drains the buffer takes it too.
-   * <p>
-   * The single door in, and the single place the budget is applied. It was briefly two - a {@code
-   * retainDeltaPayload()} consulted by {@code put()}/{@code putBatch()} before constructing the entry, plus this
-   * counting the result - and the split had a hole in it (PR #7360 review): {@link #readDeltaEntriesFor} builds
-   * entries with full payloads for the two paths that RE-QUEUE vectors rather than write them, the stale prefix's
-   * gap ({@link #reuseStalePrefixGraph}) and the unreachable-ordinal re-queue, and neither went past the gate. The
-   * gap is "everything written since the persisted graph was built", which on a session reopened after an
-   * interrupted load is the whole load - so the one arrival that most needed the bound was the one exempt from it.
-   * A budget enforced at the door cannot be walked around by a producer added later.
-   * <p>
-   * Declining is always safe and never loses a vector: every entry reaching here has its vector on disk already -
-   * {@code put()} persists before it queues, and a re-queued entry was read off the pages to begin with - so
-   * {@link #deltaVectorOf} can read it again. The cost of declining is a page read per scored entry per query,
-   * which is why the budget is heap-relative rather than a flat count: an index whose whole buffer fits keeps
-   * behaving exactly as it did before this existed.
-   *
-   * @param entry the entry to append
-   */
-  private void queueDeltaEntry(final DeltaVectorEntry entry) {
-    // Asserted rather than merely documented: the invariant is invisible from the call site, and a future caller
-    // that appends without the lock would not fail here - it would corrupt the accounting quietly, which is the
-    // kind of bug this counter exists to prevent (PR #7360 review).
-    //
-    // An assertion and not a hard check because this runs once per written record, and because the audience for it
-    // is the test suite rather than production: Surefire sets enableAssertions by default, so every `mvn test` run
-    // of this repository executes with -ea and a caller added without the lock trips here before it can ship. A
-    // production JVM without -ea would not, which is the accepted trade - the alternative is a lock-state read on
-    // the hot path of every insert, to guard against a mistake that only a code change can introduce.
-    assert lock.isWriteLockedByCurrentThread() : "queueDeltaEntry() without the write lock";
-
-    DeltaVectorEntry queued = entry;
-    if (entry.vector != null && !admitDeltaPayload())
-      // Re-wrapped rather than mutated, so the entry stays immutable and safe to publish to the lock-free readers
-      // of the buffer. Allocated only on the over-budget path, where it replaces a `dimensions * 4` byte retention
-      // with a 32-byte object - the trade is decisively in its favour exactly when it is made.
-      queued = new DeltaVectorEntry(entry.vectorId, entry.rid, null);
-
-    deltaVectors.add(queued);
-    if (queued.vector != null)
-      // Already charged to the ledger by admitDeltaPayload()
-      deltaResidentPayloads.incrementAndGet();
-  }
-
-  /**
-   * Whether one more buffered payload may stay on the heap: this index is under its own limit, and the room is
-   * reserved in the ledger the vector indexes of the database share (issue #12379). Reserving, rather than comparing
-   * against a figure computed a moment ago, is what makes the heap share a bound on all of them together: the room
-   * that is left is handed out once, however many indexes are filling at the same time.
-   * <b>The caller must hold {@link #lock}'s write lock.</b>
-   */
-  private boolean admitDeltaPayload() {
-    final DeltaPayloadBudget budget = deltaPayloadBudget();
-    if (deltaResidentPayloads.get() >= budget.ownLimit)
-      return false;
-    return deltaPayloadAccount.tryCharge(deltaPayloadLedger(), VectorHeapBudget.bytesPerCachedVector(metadata.dimensions),
-        budget.sharedBytes);
-  }
-
-  /**
-   * Records that {@code payloads} buffered payloads were added (positive) or left (negative) without going through
-   * {@link #queueDeltaEntry}, and charges the shared ledger accordingly. Unconditional: an entry put back was
-   * admitted before, and one that left frees its room. <b>The caller must hold {@link #lock}'s write lock.</b>
-   */
-  private void deltaResidentPayloadsChanged(final int payloads) {
-    chargeDeltaResidentPayloads(deltaResidentPayloads.addAndGet(payloads));
-  }
-
-  /**
-   * Recomputes {@link #deltaResidentPayloads} from the buffer, after a rebuild has replaced it wholesale.
-   * <b>The caller must hold {@link #lock}'s write lock.</b>
-   */
-  private void recountDeltaResidentPayloads() {
-    assert lock.isWriteLockedByCurrentThread() : "recountDeltaResidentPayloads() without the write lock";
-    int resident = 0;
-    for (final DeltaVectorEntry e : deltaVectors)
-      if (e.vector != null)
-        resident++;
-    deltaResidentPayloads.set(resident);
-    chargeDeltaResidentPayloads(resident);
-  }
-
-  private void chargeDeltaResidentPayloads(final int resident) {
-    deltaPayloadAccount.set(deltaPayloadLedger(), resident * VectorHeapBudget.bytesPerCachedVector(metadata.dimensions));
-  }
-
-  /** The ledger the vector indexes of this index's database charge their buffered payloads to (issue #12379). */
-  private VectorDeltaPayloadLedger deltaPayloadLedger() {
-    // Not through getSchema(), which refuses a closed or fenced database: a rebuild that finishes while the database
-    // closes still recounts its buffer, and the statistics are read after the close
-    return ((LocalDatabase) mutable.getDatabase().getEmbedded()).getVectorDeltaPayloadLedger();
-  }
-
-  /**
-   * The terms a buffered payload is admitted against, cached for {@value #DELTA_PAYLOAD_CAPACITY_TTL_MS} ms.
-   * <p>
-   * Re-measuring the heap on every insert is not affordable on a path that runs once per written record, and
-   * caching it forever is not correct either - the budget has to fall when a rebuild starts holding the old
-   * graph alongside the new one, which is precisely when the buffer must stop growing. A one-second window is
-   * short next to how long it takes an ingest to fill a budget and long next to the cost of measuring it.
-   * <p>
-   * Only the BUDGET is cached. What the indexes already hold of it is read from the ledger at every admission, so the
-   * window delays noticing that the heap shrank and nothing else (issue #12379).
-   */
-  private DeltaPayloadBudget deltaPayloadBudget() {
-    final long now = System.currentTimeMillis();
-    final DeltaPayloadBudget cached = deltaPayloadBudget;
-    if (cached != null && now - cached.computedAtMs < DELTA_PAYLOAD_CAPACITY_TTL_MS)
-      return cached;
-
-    final DeltaPayloadBudget computed = computeDeltaPayloadBudget(VectorHeapBudget.maxHeapBytes(),
-        availableHeapNetOfVectorCaches(VectorHeapBudget.availableHeapBytes()), now);
-    deltaPayloadBudget = computed;
-    return computed;
-  }
-
-  /**
-   * The available-heap reading less what the database's search caches and the caches of its running graph builds, this
-   * index's own included, plan on (issue #12544): the heap the delta payloads may size their budget against. Both kinds of
-   * cache take their room at once and show in the reading only after a collection of the old generation, so a budget taken
-   * of the raw reading planned on bytes they had just taken. A database that is closed or fenced refuses the walk over its
-   * schema: the statistics still read this budget there, and are answered the raw reading, as before.
-   *
-   * @param availableHeap the heap available now, as {@link VectorHeapBudget#availableHeapBytes()} reads it
-   *
-   * @return the bytes, never negative
-   */
-  long availableHeapNetOfVectorCaches(final long availableHeap) {
-    try {
-      return Math.max(0L, availableHeap - searchCachesPlannedBytes() - graphBuildCachesPlannedBytes(true));
-    } catch (final DatabaseIsClosedException | DatabaseOperationException e) {
-      return availableHeap;
-    }
-  }
-
-  /**
-   * Computes what bounds the payloads this index's delta buffer keeps on the heap.
-   * <p>
-   * An explicit {@code arcadedb.vectorIndex.deltaCacheSize} wins, with a negative value meaning "keep every
-   * payload" - the behaviour before issue #7357, kept reachable because an index whose ingest is bounded by
-   * something else pays a page read per scored entry for a bound it does not need. An explicit size is a number of
-   * vectors PER INDEX, as it is documented, and no heap share applies to it. Otherwise the budget is the
-   * configured share of the heap ceiling, capped at what is currently available: the same arithmetic and the same
-   * denominator {@link #computeGraphBuildCacheCapacity} uses.
-   * <p>
-   * Sharing the denominator with the build cache is NOT a reservation, and nothing here should be read as one (PR
-   * #7360 review): this cache and the build cache each take their percent of the same {@code availableHeapBytes()}
-   * reading, so within one TTL window both can size themselves against heap the other is about to take. What makes
-   * it converge is that a payload kept here becomes live heap, which lowers the next reading for both. The percents
-   * are a margin against that lag, not a partition of the heap - which is why the default is a modest 10 and why the
-   * ceiling that matters is the one an operator sets when they know what else is running. What the search caches and a
-   * running build's cache PLAN on, though, is known, and {@link #deltaPayloadBudget()} takes it off the reading it passes
-   * here (issue #12544, {@link #availableHeapNetOfVectorCaches(long)}): those caches take their room in one go, and the
-   * reading shows it only after a collection of the old generation.
-   * <p>
-   * <b>The heap share is the database's, not the index's (issue #12379).</b> A type has one vector index per bucket,
-   * so a schema with a few vector properties on bucketed types has dozens of them, and each one used to plan on the
-   * whole percent for itself: 66 indexes of a 3 GB heap could keep payloads worth several times the heap, and an
-   * ingest that outran the serialized rebuilds filled it. Among the vector indexes of one database it IS a
-   * reservation: each payload is admitted by {@link #admitDeltaPayload()} against the bytes they hold together
-   * ({@link VectorDeltaPayloadLedger}), so the percent bounds them all whatever their number. Two databases of one JVM
-   * still take their share each.
-   *
-   * @param maxHeap       the heap ceiling to size against
-   * @param availableHeap the heap currently free, which caps the heap share
-   */
-  private DeltaPayloadBudget computeDeltaPayloadBudget(final long maxHeap, final long availableHeap, final long now) {
-    final ContextConfiguration configuration = mutable.getDatabase().getConfiguration();
-
-    final int configured = configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_DELTA_CACHE_SIZE);
-    if (configured < 0)
-      return new DeltaPayloadBudget(Integer.MAX_VALUE, VectorDeltaPayloadLedger.NO_SHARED_BUDGET, now);
-    if (configured > 0)
-      return new DeltaPayloadBudget(configured, VectorDeltaPayloadLedger.NO_SHARED_BUDGET, now);
-
-    final int heapPercent = configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_DELTA_CACHE_MAX_HEAP_PERCENT);
-    if (heapPercent <= 0)
-      return new DeltaPayloadBudget(0, 0L, now);
-
-    return new DeltaPayloadBudget(Integer.MAX_VALUE, VectorHeapBudget.buildCacheBudgetBytes(heapPercent, maxHeap, availableHeap),
-        now);
-  }
-
-  /**
-   * How many payloads this index's buffer may hold as things stand: its explicit size, or what it holds plus the
-   * room the vector indexes of the database have left in their shared heap budget (issue #12379). A reading for the
-   * statistics and for the budget of a transaction's overlay; a payload is admitted by {@link #admitDeltaPayload()},
-   * which reserves the room rather than comparing against this.
-   *
-   * @return the capacity, {@code 0} when nothing may be cached, {@link Integer#MAX_VALUE} when caching is unbounded
-   */
-  private int deltaPayloadCapacity() {
-    return deltaPayloadCapacity(deltaPayloadBudget());
-  }
-
-  /**
-   * Same answer as {@link #deltaPayloadCapacity()}, with the heap figures supplied so a test can pin the
-   * auto-sizing branch instead of relying on whatever the live JVM happens to have free (PR #7360 review).
-   * <p>
-   * The auto-sized branch is what an installation that never touches either new setting gets, so it is the one
-   * that most needs pinning - and it is the only one of the three whose answer a test cannot otherwise predict.
-   * Package-private and mirroring
-   * {@link VectorHeapBudget#buildCacheBudgetBytes(int, long, long)}'s existing seam rather than inventing a new
-   * shape for it.
-   *
-   * @param maxHeap       the heap ceiling to size against
-   * @param availableHeap the heap currently free, which caps the answer
-   *
-   * @return the capacity, never negative
-   */
-  int computeDeltaPayloadCapacity(final long maxHeap, final long availableHeap) {
-    return deltaPayloadCapacity(computeDeltaPayloadBudget(maxHeap, availableHeap, 0L));
-  }
-
-  /**
-   * Pins the heap figures the delta payload budget is sized against, until the index is closed, so a test can fill a
-   * budget of a few vectors through the write path instead of one sized by the JVM it happens to run in.
-   */
-  void pinDeltaPayloadHeapForTest(final long maxHeap, final long availableHeap) {
-    // Stamped at the end of time, so the cached answer never ages out
-    deltaPayloadBudget = computeDeltaPayloadBudget(maxHeap, availableHeap, Long.MAX_VALUE);
-  }
-
-  private int deltaPayloadCapacity(final DeltaPayloadBudget budget) {
-    if (budget.sharedBytes == VectorDeltaPayloadLedger.NO_SHARED_BUDGET)
-      return budget.ownLimit;
-
-    // What the OTHER vector indexes of the database hold is charged first: the rest is this index's to fill
-    final long heldByOthers = Math.max(0L, deltaPayloadLedger().bytes() - deltaPayloadAccount.charged());
-    final long affordable = Math.max(0L, budget.sharedBytes - heldByOthers)
-        / VectorHeapBudget.bytesPerCachedVector(metadata.dimensions);
-    return (int) Math.min(affordable, Math.min(budget.ownLimit, Integer.MAX_VALUE / 2));
-  }
 
   /**
    * The vector of a buffered entry: the payload it carries, or a read of the pages it was persisted to when the
@@ -7996,7 +6347,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           final VectorQuantizationMetadata.Int8QuantizationMetadata qmeta =
               new VectorQuantizationMetadata.Int8QuantizationMetadata(
                   quantized, min, max);
-          return dequantizeFromInt8(quantized, qmeta);
+          return VectorQuantizer.dequantizeFromInt8(quantized, qmeta);
 
         } else if (quantType == VectorQuantizationType.BINARY) {
           // Read original length
@@ -8016,7 +6367,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           final VectorQuantizationMetadata.BinaryQuantizationMetadata qmeta =
               new VectorQuantizationMetadata.BinaryQuantizationMetadata(
                   packed, median, originalLength);
-          return dequantizeFromBinary(packed, qmeta);
+          return VectorQuantizer.dequantizeFromBinary(packed, qmeta);
         }
 
         // quantType is NONE - return null (caller should fetch from document)
@@ -8267,21 +6618,33 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return page;
   }
 
-  /** Map JVector similarity (larger = closer) back to a distance so ascending sort returns nearest first. */
+  /**
+   * Map the engine's similarity score (larger = closer) back to a distance so ascending sort returns nearest first.
+   * <p>
+   * EUCLIDEAN scores as the reciprocal squared distance {@code 1 / d^2} (issue #14155), so the distance is the
+   * reciprocal of the score: identical vectors score {@code +Infinity} and come back at distance {@code 0}, and a
+   * score of {@code 0} - a squared distance that overflowed the float - reads back as {@code Float.MAX_VALUE}, as a
+   * non-positive score did before. A subnormal score (a squared distance within rounding of {@code Float.MAX_VALUE})
+   * whose reciprocal overflows reads back as {@code Float.MAX_VALUE} too, never as {@code +Infinity}.
+   */
   static float scoreToDistance(final VectorSimilarityFunction similarityFunction, final float score) {
     return switch (similarityFunction) {
       case COSINE -> 2.0f * (1.0f - score);
-      case EUCLIDEAN -> score > 0 ? (1.0f / score) - 1.0f : Float.MAX_VALUE;
+      case EUCLIDEAN -> score > 0.0f ? Math.min(1.0f / score, Float.MAX_VALUE) : Float.MAX_VALUE;
       case DOT_PRODUCT -> -score;
     };
   }
 
   /**
-   * Refuses a query vector COSINE cannot score: the all-zero one (the similarity is undefined) and, under the same rule
-   * {@link #isUnscorable(float[])} applies to the indexed vectors, one whose squared norm the float cosine cannot hold
-   * (issue #11635).
+   * Refuses a query vector the similarity cannot score. Under COSINE: the all-zero one (the similarity is undefined) and, under
+   * the same rule {@link #isUnscorable(float[])} applies to the indexed vectors, one whose squared norm the float cosine cannot
+   * hold (issue #11635). Under DOT_PRODUCT: one whose squared norm overflows a float, which scored -Infinity or NaN against
+   * the indexed vectors (issue #15131). A zero query stays accepted under DOT_PRODUCT: it scores every vector the same, finitely.
    */
-  private void checkCosineQueryVector(final float[] queryVector) {
+  private void checkQueryVector(final float[] queryVector) {
+    if (metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT && !VectorUtils.hasDotProductScorableNorm(queryVector))
+      throw new IllegalArgumentException("Query vector magnitude is outside the range DOT_PRODUCT can score: its squared norm "
+          + "must not exceed the largest float");
     if (metadata.similarityFunction != VectorSimilarityFunction.COSINE || VectorUtils.hasCosineScorableNorm(queryVector))
       return;
     if (VectorUtils.isZeroVector(queryVector))
@@ -8293,14 +6656,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /**
    * True for a vector this index cannot score against: an all-zero one under COSINE (the similarity is undefined) and
-   * DOT_PRODUCT (which requires unit vectors). Under EUCLIDEAN the origin is a regular point with a well-defined
+   * DOT_PRODUCT (which requires unit vectors), the latter also when its squared norm overflows a float, which scored
+   * -Infinity or NaN against every other. Under EUCLIDEAN the origin is a regular point with a well-defined
    * distance, so it is indexed and returned like any other (issue #8962). Under COSINE, a vector whose squared norm the
    * float cosine cannot hold either, which scored -Infinity or NaN against every other (issue #11635).
    */
   boolean isUnscorable(final float[] vector) {
     return switch (metadata.similarityFunction) {
       case COSINE -> !VectorUtils.hasCosineScorableNorm(vector);
-      case DOT_PRODUCT -> VectorUtils.isZeroVector(vector);
+      case DOT_PRODUCT -> !VectorUtils.isDotProductScorable(vector);
       case EUCLIDEAN -> false;
     };
   }
@@ -8308,17 +6672,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
   boolean isUnscorable(final VectorFloat<?> vector) {
     return switch (metadata.similarityFunction) {
       case COSINE -> !VectorUtils.hasCosineScorableNorm(vector);
-      case DOT_PRODUCT -> VectorUtils.isZeroVector(vector);
+      case DOT_PRODUCT -> !VectorUtils.isDotProductScorable(vector);
       case EUCLIDEAN -> false;
     };
   }
 
   /**
-   * The similarity handed to a graph node whose vector can no longer be read. Every JVector similarity function has
-   * {@code 0} as its floor: {@code (1 + cosine) / 2} bottoms out there at {@code cosine = -1}, {@code 1 / (1 + d^2)}
-   * approaches it from above, and {@code (1 + dot) / 2} bottoms out there for the unit-length vectors JVector
-   * documents as the precondition for using {@code DOT_PRODUCT} at all. A node scored this way therefore sorts at or
-   * behind every real candidate.
+   * The similarity handed to a graph node whose vector can no longer be read. Every score the engine hands out has
+   * {@code 0} as its floor: {@code (1 + cosine) / 2} bottoms out there at {@code cosine = -1}, the EUCLIDEAN
+   * {@code 1 / d^2} (issue #14155) approaches it from above as the squared distance grows, and {@code (1 + dot) / 2}
+   * bottoms out there for the unit-length vectors JVector documents as the precondition for using
+   * {@code DOT_PRODUCT} at all. A node scored this way therefore sorts at or behind every real candidate.
    */
   private static final float UNREADABLE_NODE_SCORE = 0.0f;
 
@@ -8360,17 +6724,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
   ScoreFunction.ExactScoreFunction liveOnlyScoreFunction(final VectorFloat<?> queryVector,
       final RandomAccessVectorValues vectors) {
     final VectorSimilarityFunction function = metadata.similarityFunction;
-    if (vectors instanceof final ArcadePageVectorValues pageValues)
-      // Scored where the vector lies, without materializing it (issue #11003)
+    if (vectors instanceof final ArcadePageVectorValues pageValues) {
+      // Scored where the vector lies, without materializing it (issue #11003), against a query whose norm is worked out once
+      final FlatVectorCache.Query query = FlatVectorCache.Query.of(queryVector);
       return node -> {
-        final float similarity = pageValues.similarity(node, queryVector, function);
+        final float similarity = pageValues.similarity(node, query, function);
         return Float.isNaN(similarity) ? UNREADABLE_NODE_SCORE : similarity;
       };
+    }
     return node -> {
       final VectorFloat<?> vector = vectors.getVector(node);
       if (vector == null)
         return UNREADABLE_NODE_SCORE;
-      return function.compare(queryVector, vector);
+      return FlatVectorCache.similarity(function, queryVector, vector);
     };
   }
 
@@ -8390,6 +6756,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /** The scorer of every search but a BINARY one: the configured similarity against the vectors {@code vectors} reads. */
   private CandidateScorer exactScorer(final VectorFloat<?> queryVector, final RandomAccessVectorValues vectors) {
     final ArcadePageVectorValues pageValues = vectors instanceof final ArcadePageVectorValues p ? p : null;
+    final FlatVectorCache.Query query = pageValues != null ? FlatVectorCache.Query.of(queryVector) : null;
     return new CandidateScorer() {
       @Override
       public float ordinal(final int ordinal) {
@@ -8397,18 +6764,38 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // removed or has the wrong type comes back as the placeholder, not as a vector. Scoring it would pair a real
         // RID with a meaningless distance, and under COSINE with a distance of minus infinity, i.e. first place.
         if (pageValues != null)
-          return pageValues.similarity(ordinal, queryVector, metadata.similarityFunction);
+          return pageValues.similarity(ordinal, query, metadata.similarityFunction);
         final VectorFloat<?> vector = vectors != null ? vectors.getVector(ordinal) : null;
         if (vector == null)
           return Float.NaN;
-        return metadata.similarityFunction.compare(queryVector, vector);
+        return FlatVectorCache.similarity(metadata.similarityFunction, queryVector, vector);
       }
 
       @Override
       public float delta(final DeltaVectorEntry entry) {
         // Read back when the buffer declined to keep the payload (issue #7357), skipped when even that fails
         final VectorFloat<?> vector = deltaVectorOf(entry);
-        return vector == null ? Float.NaN : metadata.similarityFunction.compare(queryVector, vector);
+        return vector == null ? Float.NaN : FlatVectorCache.similarity(metadata.similarityFunction, queryVector, vector);
+      }
+    };
+  }
+
+  /**
+   * The scorer of the graph ordinals of a PQ search without a re-rank (issue #14506): the walk's own memory-resident PQ score
+   * function, so the rows a {@link #bruteForceScan} adds to the walk's answer are on the walk's scale and read no vector. Graph
+   * ordinals only: the delta rows of a PQ search are put on the PQ scale by {@link #mergeWithDeltaScanApproximate}, which
+   * quantizes them through the codebook pinned with the codes, and the scan never scores the buffer.
+   */
+  private static CandidateScorer approximateScorer(final ScoreFunction.ApproximateScoreFunction scoreFunction) {
+    return new CandidateScorer() {
+      @Override
+      public float ordinal(final int ordinal) {
+        return scoreFunction.similarityTo(ordinal);
+      }
+
+      @Override
+      public float delta(final DeltaVectorEntry entry) {
+        throw new IllegalStateException("The PQ scorer of a graph scan scores graph ordinals only");
       }
     };
   }
@@ -8431,9 +6818,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * vector and score that.
    * <p>
    * The query is quantized by the same rule as the rows, so the number is exactly what the configured similarity gives
-   * the two reconstructions ({@link BinaryCodeCache#similarity}): every path that still scores reconstructions (a delta
-   * row read back from its page, {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta
-   * buffer rank their rows on one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
+   * the two reconstructions ({@link BinaryCodeCache#similarity}, the engine's scale, so the reciprocal squared distance
+   * for EUCLIDEAN, issue #14155): every path that still scores reconstructions (a delta row read back from its page,
+   * {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta buffer rank their rows on
+   * one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
    * reranks what this scorer selected on the stored vectors, and that rerank is the answer.
    * <p>
    * Codes come from the index-scoped {@link BinaryCodeCache}, and a miss reads the row from its page into a scratch this
@@ -8456,7 +6844,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       this.row = new byte[QuantizedBuildVectors.rowBytes(VectorQuantizationType.BINARY, metadata.dimensions)];
       this.ordinalMap = ordinalMap;
       this.locations = vectorIndex();
-      this.cache = getSearchBinaryCodes();
+      this.cache = searchCaches.getSearchBinaryCodes();
       encode(queryVector, query);
     }
 
@@ -8516,9 +6904,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return distance < 0 ? Float.NaN : BinaryCodeCache.similarity(metadata.similarityFunction, distance, metadata.dimensions);
     }
 
-    /** The code of a float vector: {@link #quantizeToBinary}, the rule the pages are written with, packed. */
+    /** The code of a float vector: {@link VectorQuantizer#quantizeToBinary}, the rule the pages are written with, packed. */
     private void encode(final float[] vector, final long[] destination) {
-      final VectorQuantizationMetadata.BinaryQuantizationMetadata quantized = quantizeToBinary(vector);
+      final VectorQuantizationMetadata.BinaryQuantizationMetadata quantized = VectorQuantizer.quantizeToBinary(vector);
       BinaryCodeCache.pack(quantized.packed, 0, metadata.dimensions, quantized.median, destination, 0);
     }
   }
@@ -8536,7 +6924,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final String vectorProp =
         vectorPropertyName();
     return ArcadePageVectorValues.forSearch(getDatabase(), metadata.dimensions, vectorProp, vectorIndex(), ordinalMap,
-        this, getSearchVectorCache());
+        this, searchCaches.getSearchVectorCache());
   }
 
   /** Visible for tests: the ordinal-to-vector-id map the next search would capture. */
@@ -8848,23 +7236,40 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return gf != null && reusePersistedGraphDespiteDeletions(gf, true) != null;
   }
 
-  /**
-   * Visible for tests: the graph fingerprint recorded for the PQ codes this index searches with now, or {@code null} when
-   * it has none or they record no graph (issue #10698).
-   */
+  /** Visible for tests: see {@link VectorProductQuantization#pqCodesGraphFingerprintForTest()}. */
   Long pqCodesGraphFingerprintForTest() {
-    final LSMVectorIndexPQFile pq = pqFile;
-    return pq != null ? pq.graphFingerprintOf(heldPQCodes()) : null;
+    return productQuantization.pqCodesGraphFingerprintForTest();
   }
 
-  /** Visible for tests: the PQ codes in hand with the codebook and the ordinal map they are bound to (issue #10786). */
-  PQCodes pqCodesForTest() {
-    return pqCodes;
+  /** Visible for tests: see {@link VectorProductQuantization#pqCodesForTest()}. */
+  VectorProductQuantization.PQCodes pqCodesForTest() {
+    return productQuantization.pqCodesForTest();
   }
 
-  /** Visible for tests: installs PQ codes as a build or a reopen would publish them (issue #10786). */
-  void setPqCodesForTest(final PQCodes codes) {
-    this.pqCodes = codes;
+  /** Visible for tests: see {@link VectorProductQuantization#setPqCodesForTest}. */
+  void setPqCodesForTest(final VectorProductQuantization.PQCodes codes) {
+    productQuantization.setPqCodesForTest(codes);
+  }
+
+  /** @see VectorProductQuantization#getLastPqTrainingSampleSize() */
+  int getLastPqTrainingSampleSize() {
+    return productQuantization.getLastPqTrainingSampleSize();
+  }
+
+  /** @see VectorProductQuantization#getLastPqReusedCodes() */
+  int getLastPqReusedCodes() {
+    return productQuantization.getLastPqReusedCodes();
+  }
+
+  /** The product quantization of this index. */
+  VectorProductQuantization productQuantization() {
+    return productQuantization;
+  }
+
+  /** For tests: see {@link VectorProductQuantization#persistProductQuantization}. */
+  void persistProductQuantization(final ProductQuantization pq, final PQVectors codes, final int[] ordinalMap,
+      final Long graphFingerprint, final LSMVectorIndexPQFile.CodebookStats stats) {
+    productQuantization.persistProductQuantization(pq, codes, ordinalMap, graphFingerprint, stats);
   }
 
   /**
@@ -8872,7 +7277,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * would take the exact path for want of codes laid out by that graph's ordinal map (issue #10786).
    */
   PQVectors pqCodesForPublishedGraphForTest() {
-    final PQCodes codes = pqCodesFor(ordinalToVectorId);
+    final VectorProductQuantization.PQCodes codes = productQuantization.pqCodesFor(ordinalToVectorId);
     return codes != null ? codes.codes() : null;
   }
 
@@ -8910,7 +7315,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         final VectorFloat<?> vector = values.getVector(ordinal);
         if (vector == null)
           return -1;
-        queueDeltaEntry(new DeltaVectorEntry(vectorId, rid, vector));
+        deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(vectorId, rid, vector));
         return ordinal;
       }
       return -1;
@@ -9069,7 +7474,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       if (anyDeleted && isTombstoned(delta.vectorId, locations))
         continue;
 
-      best.add(new Pair<>(bindRid(delta.rid), distance));
+      best.add(scoredNeighbor(delta.rid, delta.vectorId, locations, distance));
       if (best.size() > k)
         best.poll();
       heapFull = best.size() >= k;
@@ -9082,7 +7487,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // and charging the amortization guard for work no core performed would make it rebuild sooner than the CPU
     // it is trading against justifies. The prune above is not subtracted - it skips the allocation, not the
     // comparison, which is the expensive half.
-    recordDeltaScanWork(compared);
+    rebuildPolicy.recordDeltaScanWork(compared);
 
     if (added) {
       results.clear();
@@ -9107,8 +7512,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * <b>The fix, and why it is shaped this way.</b> Both sides must carry the same error, and only the delta side can
    * be moved: making the graph side exact means reading the real vectors, which is precisely the disk I/O this path
    * exists to avoid. So a delta row is quantized with the index's own codebooks and then scored through the
-   * <em>same</em> {@link PQVectors#precomputedScoreFunctionFor} decoder the graph rows were scored by, over a
-   * scratch store holding just those rows. Going through that decoder rather than reconstructing the vector and
+   * <em>same</em> {@link #pqScoreFunction} decoder the graph rows were scored by, over a scratch store holding just
+   * those rows. Going through that decoder rather than reconstructing the vector and
    * comparing it directly is deliberate: the two are the same quantity in exact arithmetic, but the decoder
    * assembles it from a partial-sums table in a different order and - for {@code COSINE}, against the global
    * centroid - so a hand-rolled equivalent lands a few parts in ten thousand away and puts the two sides back on
@@ -9232,12 +7637,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     for (int j = 0; j < rescored; j++)
       pq.encodeTo(vectors[j], scratch.get(j));
 
-    final ScoreFunction.ApproximateScoreFunction pqScore =
-        scratch.precomputedScoreFunctionFor(queryVectorFloat, metadata.similarityFunction);
+    final ScoreFunction.ApproximateScoreFunction pqScore = pqScoreFunction(scratch, queryVectorFloat);
     for (int j = 0; j < rescored; j++) {
       final int position = positions[j];
-      results.set(position, new Pair<>(results.get(position).getFirst(),
-          scoreToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
+      results.set(position, rescored(results.get(position), scoreToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
     }
 
     // Re-sort: rescoring moved rows on the axis the list is ordered by, so the ascending-distance contract this
@@ -9367,7 +7770,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final List<Pair<RID, Float>> results, final int[] ordinalMap, final RidHashSet seenRIDs,
       final TransactionVectorOverlay overlay) {
     final int vectorId = ordinalMap[ordinal];
-    final RID rid = vectorIndex().getRid(vectorId);
+    final VectorLocationIndex locations = vectorIndex();
+    final RID rid = locations.getRid(vectorId);
     if (rid == null)
       return false;
     if (seenRIDs.contains(rid))
@@ -9387,7 +7791,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (Float.isNaN(score))
       return false;
 
-    results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, score)));
+    results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, score)));
     return true;
   }
 
@@ -9402,7 +7806,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final int[] ordinalMap, final RidHashSet seenRIDs,
       final TransactionVectorOverlay overlay) {
     final int vectorId = ordinalMap[ordinal];
-    final RID rid = vectorIndex().getRid(vectorId);
+    final VectorLocationIndex locations = vectorIndex();
+    final RID rid = locations.getRid(vectorId);
     if (rid == null)
       return false;
     if (seenRIDs.contains(rid))
@@ -9414,7 +7819,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return false;
 
     final float score = scoreFunction.similarityTo(ordinal);
-    results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, score)));
+    results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, score)));
     return true;
   }
 
@@ -9515,17 +7920,27 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final int availableVectors = Math.min(ordinalToVectorId.length, vectorIndex().size());
     final int cap = Math.max(rows, (int) (availableVectors * maxSelectivity));
 
-    final Set<RID> share = new HashSet<>();
+    // COUNTED FIRST: A LIST WHOSE EVERY MEMBER IS IN THIS BUCKET (A TYPE WITH ONE BUCKET, THE COMMON CASE) IS USED AS IT IS, AND A COPY
+    // OF IT BUILT ON THE WAY AND THEN DISCARDED COST A HASH NODE PER RID PER SEARCH
     int examined = 0;
+    int inBucket = 0;
     for (final RID rid : allowedRIDs) {
       guard.checkPeriodically(++examined);
-      if (rid.getBucketId() == bucketId) {
-        if (share.size() == cap)
-          return allowedRIDs;
-        share.add(rid);
-      }
+      if (rid.getBucketId() == bucketId && ++inBucket > cap)
+        return allowedRIDs;
     }
-    return share.size() == allowedRIDs.size() ? allowedRIDs : share;
+    if (inBucket == allowedRIDs.size())
+      return allowedRIDs;
+    if (inBucket == 0)
+      return Collections.emptySet();
+
+    final Set<RID> share = new HashSet<>((int) (inBucket / 0.75f) + 1);
+    for (final RID rid : allowedRIDs) {
+      guard.checkPeriodically(++examined);
+      if (rid.getBucketId() == bucketId)
+        share.add(rid);
+    }
+    return share;
   }
 
   /**
@@ -9553,6 +7968,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (metadata.efSearchConfigured)
       return Math.max(k, metadata.efSearch);
     return graphSize < 10_000 ? Math.max(k, DEFAULT_SEARCH_BEAM_FLOOR) : Math.max(k * 2, DEFAULT_SEARCH_BEAM_FLOOR);
+  }
+
+  /**
+   * Whether the full answer of a walk over {@code ordinalMap} is completed by an exact scan (issues #14272, #15423): on a graph of
+   * at most {@link #EXACT_SCAN_MAX_VECTORS} ordinals, when neither the query nor the index sets {@code efSearch}. Shared by the
+   * plain, the PQ and the grouped search so the three decide alike. A predicate is not scanned: it decides its members one record
+   * at a time, and the scan would load every record of the index to evaluate it.
+   */
+  private boolean completesWithExactScan(final int efSearch, final int[] ordinalMap, final Set<RID> allowedRIDs) {
+    return efSearch <= 0 && !metadata.efSearchConfigured && ordinalMap.length <= EXACT_SCAN_MAX_VECTORS
+        && !(allowedRIDs instanceof PredicateRidSet);
   }
 
   /**
@@ -9591,8 +8017,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private List<Pair<RID, Float>> answerApproximateByPreFilter(final PreFilterPlan preFilter, final boolean rerank,
       final VectorFloat<?> queryVectorFloat, final int k, final ScoreFunction.ApproximateScoreFunction scoreFunction,
-      final RandomAccessVectorValues exactVectors, final int[] ordinalMap, final PQCodes codes, final TransactionVectorOverlay overlay,
-      final WorkGuard guard) {
+      final RandomAccessVectorValues exactVectors, final int[] ordinalMap, final VectorProductQuantization.PQCodes codes,
+      final TransactionVectorOverlay overlay, final WorkGuard guard) {
     if (rerank)
       return answerByPreFilter(preFilter, exactScorer(queryVectorFloat, exactVectors), k, ordinalMap, overlay, guard);
     metrics.incrementPreFilterSearches();
@@ -9616,16 +8042,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private SearchResult walkApproximateGraph(final ImmutableGraphIndex pinnedGraph, final VectorFloat<?> queryVectorFloat,
       final ScoreFunction.ApproximateScoreFunction scoreFunction, final ScoreFunction.ExactScoreFunction reranker, final int k,
       final int rerankK, final boolean wideBeam, final Bits bitsFilter) {
-    final GraphSearcherPool pool = getSearcherPool();
+    final GraphSearcherPool pool = searchCaches.getSearcherPool();
     final long poolEpoch = searcherPoolEpoch();
     final GraphSearcher searcher = pool.borrow(pinnedGraph, poolEpoch);
     boolean walked = false;
     try {
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pinnedGraph, queryVectorFloat, scoreFunction, reranker);
-      // JVector 4.0's search method uses (scoreProvider, topK, Bits) signature
-      final SearchResult searchResult = wideBeam ?
-          searcher.search(ssp, k, rerankK, 0.0f, 0.0f, bitsFilter) :
-          searcher.search(ssp, k, bitsFilter);
+      // No score floor (issue #14506): see NO_SCORE_FLOOR. The narrow beam is the same walk with rerankK = k
+      final SearchResult searchResult = searcher.search(ssp, k, wideBeam ? rerankK : k, NO_SCORE_FLOOR, NO_SCORE_FLOOR, bitsFilter);
       walked = true;
       return searchResult;
     } finally {
@@ -9643,7 +8067,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private SearchResult walkGraph(final VectorFloat<?> queryVectorFloat, final ScoreFunction.ExactScoreFunction scoreFunction,
       final int k, final int beam, final Bits bitsFilter) {
-    final GraphSearcherPool pool = getSearcherPool();
+    final GraphSearcherPool pool = searchCaches.getSearcherPool();
     final long poolEpoch = searcherPoolEpoch();
     // Pin the graph reference: a concurrent rebuild may swap the volatile field, and borrow/release must agree on which
     // graph the searcher belongs to.
@@ -9655,7 +8079,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // are scored again on the stored vectors; any other graph is walked on the stored vectors (issue #10514), or on the
       // one-bit codes of a BINARY index (issue #10968)
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pooledGraph, queryVectorFloat, scoreFunction);
-      final SearchResult searchResult = searcher.search(ssp, k, beam, 0.0f, 0.0f, bitsFilter);
+      final SearchResult searchResult = searcher.search(ssp, k, beam, NO_SCORE_FLOOR, NO_SCORE_FLOOR, bitsFilter);
       walked = true;
       return searchResult;
     } finally {
@@ -9708,8 +8132,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k) {
     return findNeighborsFromVector(queryVector, k, -1, null);
@@ -9731,8 +8156,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k,
       final Set<RID> allowedRIDs) {
@@ -9750,8 +8176,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k, final int efSearch,
       final Set<RID> allowedRIDs) {
@@ -9805,7 +8232,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
     List<Pair<RID, Float>> reranked = List.of();
     for (int attempt = 0; attempt < BINARY_RERANK_MAX_ATTEMPTS; attempt++) {
       final List<Pair<RID, Float>> candidates = searchNeighbors(queryVector, candidatesToFetch, efSearch, allowedRIDs, guard);
-      reranked = rerankOnStoredVectors(queryVector, candidates, k, guard);
+      final boolean[] rankAgain = new boolean[1];
+      reranked = rerankOnStoredVectors(queryVector, candidates, k, guard, rankAgain);
+      // A candidate whose record was replaced by one that took its RID since the walk scored it is dropped, and the record that is
+      // there now has a vector of its own: the same walk again ranks it by that one (issue #15392)
+      if (rankAgain[0] && attempt + 1 < BINARY_RERANK_MAX_ATTEMPTS)
+        continue;
 
       final boolean answeredK = reranked.size() >= k;
       // The graph had fewer than the budget and none of them was dropped: the index simply holds fewer than k.
@@ -9815,7 +8247,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // A budget that already covers every vector of the index cannot be widened into more candidates. Evaluated only
       // once the answer is known to be short. searchNeighbors sizes its beam to max(k, efSearch), so a wider budget
       // is always searched with at least that beam.
-      if (candidatesToFetch >= vectorIndex().size() + deltaVectors.size())
+      if (candidatesToFetch >= vectorIndex().size() + deltaBuffer.deltaSize())
         break;
       // Short of k because candidates were dropped (record gone). A commit removes the records before their index
       // entries, so the stale stretch is as wide as the commit's deletes: the budget grows geometrically to step over it.
@@ -9834,7 +8266,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * whole record and a new array per candidate, for the {@code k * rerankOversample} candidates of every search.
    */
   private List<Pair<RID, Float>> rerankOnStoredVectors(final float[] queryVector, final List<Pair<RID, Float>> candidates, final int k,
-      final WorkGuard guard) {
+      final WorkGuard guard, final boolean[] rankAgain) {
     if (candidates.isEmpty())
       return candidates;
 
@@ -9848,10 +8280,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // One stored-vector read per candidate, and the candidates are k * oversample of them
         guard.checkPeriodically(++checked);
         final float[] stored = readRecordVectorArray(reader, candidate.getFirst(), scratch);
-        if (stored == null)
+        // A BINARY graph keeps one bit per dimension, so the build cannot see a vector whose norm the float cosine cannot hold
+        // (issue #11635): it is dropped here, where the stored vector is first scored as it is
+        if (stored == null || isUnscorable(stored))
           continue;
-        reranked.add(new Pair<>(candidate.getFirst(),
-            scoreToDistance(metadata.similarityFunction, metadata.similarityFunction.compare(query, vts.createFloatVector(stored)))));
+        // The stored vector is read by RID: one of a record that took the RID since the walk scored the candidate is the vector
+        // of another record, and the candidate goes as one whose record is gone does (issue #15392). A record re-embedded since
+        // stays, at the distance of the vector just read
+        final Pair<RID, Float> ranked = followRankedRecord(candidate);
+        if (ranked == null) {
+          rankAgain[0] |= canBeRankedAgain(candidate);
+          continue;
+        }
+        reranked.add(rescored(ranked, FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored))));
       }
       return null;
     });
@@ -9916,23 +8357,112 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * build reads through the database while it holds {@code graphBuildLock}, so a search waiting for that lock under the
    * database read lock would deadlock with it behind a queued schema change.
    *
-   * @param failure what a failure of the search is reported as
+   * @param failure    what a failure of the search is reported as
+   * @param fromMemory the graph the search could answer from memory when it started, see {@link #graphAnsweringFromMemory()}
    */
-  private <T> T underSearchLocks(final String failure, final Callable<T> search) {
-    return getDatabase().executeInReadLock(() -> {
+  private <T> T underSearchLocks(final String failure, final ImmutableGraphIndex fromMemory, final Callable<T> search) {
+    failIfFileRetired(fromMemory);
+    final Runnable beforeLocks = beforeSearchLocksForTest;
+    if (beforeLocks != null)
+      beforeLocks.run();
+    final T answered = getDatabase().executeInReadLock(() -> {
       lock.readLock().lock();
       try {
         return search.call();
-      } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException e) {
-        // The guard stopped the search (issue #9896): the statement's own answer, not a failure of the index
+      } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException | NeedRetryException
+          | QueryNotIdempotentException e) {
+        // The guard stopped the search (issue #9896), or the engine reported a conflict its caller retries, such as a page of a file
+        // dropped under the read (issue #12139): the statement's own answer, not a failure of the index. Wrapped, it would reach the
+        // client as an IndexException, which no retry loop retries. So is the refusal of a write the condition of the search asked
+        // for while a query runs it (issue #15253): the caller's mistake, which is neither logged nor reported as the index's
         throw e;
       } catch (final Exception e) {
+        // Whatever a search reads from a file a schema change has just retired fails in a way that says nothing about the index:
+        // the caller retries, as for the check before it (issue #13296)
+        final int fileId = getFileId();
+        if (isFileRetired(fileId))
+          throw retiredBySchemaChange(fileId, e);
         LogManager.instance().log(this, Level.SEVERE, failure, e);
         throw new IndexException(failure, e);
       } finally {
         lock.readLock().unlock();
       }
     });
+    // Also afterwards: a search that had to load or build the graph, or the locations, from a file retired while it ran has what it
+    // could read of it, which is nothing
+    failIfFileRetired(fromMemory);
+    return answered;
+  }
+
+  /**
+   * The graph a search started now can answer from memory: the locations are resident and complete and a graph is resident, so
+   * nothing it needs is read from a file; null when it has to load or build one of them.
+   * <p>
+   * Never for a BINARY index: its scorer reads the code of every candidate the code cache does not hold from the pages, with no
+   * record to fall back on, and drops a candidate it cannot read. The cache can be absent (disabled, or refused by the heap
+   * budget) or miss (an id evicted, a lost race on a slot), so a warm BINARY search over a retired file answered short.
+   */
+  private ImmutableGraphIndex graphAnsweringFromMemory() {
+    return locationsMaterialized && locationLoadIncomplete == null && metadata.quantizationType != VectorQuantizationType.BINARY ?
+        graphIndex :
+        null;
+  }
+
+  /**
+   * Refuses a search that reads the data file of its index, which a schema change has retired (issue #13296). A Raft follower applies
+   * a replicated {@code COMPACT INDEX} by deleting the superseded files (the data file and the graph file of each sub-index) and only
+   * then reloading the schema, which publishes the new index objects, so a search that resolved the previous generation in between
+   * reads files that are gone. Those index objects were made by the previous entry of the same statement, so they are cold: the
+   * location load logs the failure and carries on with no entries, or, with the locations loaded, the graph, whose persisted file is
+   * gone too, is rebuilt from the pages of the data file, which cannot be read, and the search answered normally without the rows of
+   * that sub-index. An exhaustive search lacked whole buckets for the 1 to 2 seconds the apply takes. The
+   * caller retries, as for any other conflict with a schema change.
+   * <p>
+   * Only a search that reads the files is refused. One that started with the locations resident and complete and the graph resident
+   * answers from memory, and reads the vectors it scores from the records when a page is not there, so its answer is complete and
+   * refusing it would turn a correct answer into an error. It is refused all the same when the graph it used is not the one it
+   * started with (a rebuild replaced it, and a rebuild reads the files), and when the location load failed. A graph that is not
+   * resident is not "warm": with its persisted graph and its data file gone it is rebuilt from nothing.
+   * <p>
+   * The leader's own compaction is not affected: it swaps {@code mutable}, and so {@link #getFileId()}, before it drops the old file,
+   * which {@link #isFileRetired(int)} takes into account.
+   *
+   * @param fromMemory the graph the search could answer from memory when it started, or null if it could not
+   */
+  private void failIfFileRetired(final ImmutableGraphIndex fromMemory) {
+    if (fromMemory != null && fromMemory == graphIndex && locationsMaterialized && locationLoadIncomplete == null)
+      return;
+    final int fileId = getFileId();
+    if (isFileRetired(fileId))
+      throw retiredBySchemaChange(fileId, null);
+  }
+
+  /**
+   * Whether the file {@code seenFileId}, which this index owned when the caller read {@link #getFileId()}, is gone and is still the
+   * one it owns. Two reads cannot be atomic, so the id is read again once the file is found missing: a compaction swaps {@code mutable}
+   * and only then drops the file it replaced (that is what a leader does to a healthy index), so an id that is no longer the index's
+   * is a swap and not a retirement. The drop the first read observes follows the swap, and the file manager's map orders the two, so
+   * the second read sees the new id.
+   */
+  boolean isFileRetired(final int seenFileId) {
+    return !getDatabase().getFileManager().existsFile(seenFileId) && seenFileId == getFileId();
+  }
+
+  private ConcurrentModificationException retiredBySchemaChange(final int fileId, final Throwable cause) {
+    final String message =
+        "Vector index '" + indexName + "' was retired by a schema change (its file " + fileId + " is gone): retry the search";
+    return cause == null ? new ConcurrentModificationException(message) : new ConcurrentModificationException(message, cause);
+  }
+
+  /**
+   * The most rows a search can ask of this index: {@code requested} bounded by the candidates it can address, the persisted vectors
+   * plus the delta buffer plus the rows of the calling transaction (issue #5924). Read under the index read lock it is exact, because
+   * a commit applies its vectors under the write lock. Read without it, as the allow-list's bound is, a commit can land afterwards, and
+   * a search run with the stale value answers only the nearest rows it names, cutting the farthest live ones off an exhaustive
+   * answer (issue #13262).
+   */
+  private int addressableRows(final int requested, final TransactionVectorOverlay overlay) {
+    return Math.min(requested, Math.max(vectorIndex().size(), 0) + deltaBuffer.deltaSize() + pendingCount(overlay));
   }
 
   private List<Pair<RID, Float>> searchNeighbors(final float[] queryVector, final int requestedK, final int efSearch,
@@ -9942,6 +8472,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     metrics.incrementSearchOperations();
 
     try {
+      // What this search can answer from memory, before it loads or builds anything (issue #13296)
+      final ImmutableGraphIndex fromMemory = graphAnsweringFromMemory();
+      failIfFileRetired(fromMemory);
       if (queryVector == null)
         throw new IllegalArgumentException("Query vector cannot be null");
       if (requestedK < 0)
@@ -9956,7 +8489,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           throw new IllegalArgumentException("Query vector components must be finite numbers: got " + component);
 
       // Check if query vector is all zeros (would cause NaN with cosine similarity)
-      checkCosineQueryVector(queryVector);
+      checkQueryVector(queryVector);
 
       // Issue #6531 follow-up: k == 0 is a valid "no results wanted" request, but letting it reach
       // GraphSearcher.search() with topK == 0 throws a NullPointerException deep inside JVector's
@@ -9973,7 +8506,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       ensureGraphAvailable(guard);
 
       // Issue #3679: rebuild graph if needed (sync for first build or small graphs, async for large graphs)
-      rebuildGraphBeforeSearch(guard);
+      rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
       // What the calling transaction has written to this index and not yet committed (issue #7378). Null - and
       // free - on every search that is not inside a transaction that has written here, which is every read-only
@@ -9985,9 +8518,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // of trusting the caller's raw value. Several call sites below treat k as an eager allocation size
       // - the ArrayList results buffers, and mergeWithDeltaScan's own `new PriorityQueue<>(k, ...)` - so a
       // caller-controlled k near Integer.MAX_VALUE (reachable once an overflowing Cypher/SQL argument
-      // saturates instead of wrapping) would otherwise attempt a multi-GB allocation. A stale read of
-      // vectorIndex.size()/deltaVectors.size() here only makes the clamp slightly conservative, never
-      // unsafe, so it deliberately isn't taken under the read lock below.
+      // saturates instead of wrapping) would otherwise attempt a multi-GB allocation.
+      //
+      // Issue #13262: this value is read before the read lock and is only the bound of the allow-list's copy below. A commit can land
+      // between here and the lock, so as the k of the search it was short of the live count, and an exhaustive search (k at or above
+      // the live count) answered the nearest k rows and silently left the farthest live ones out. The search takes its k again under
+      // the read lock, where no writer can move the counts. The bound of the allow-list's copy may then be lower than the live count
+      // (the count grew since): allowListShare keeps a list with more members here than the bound as it is instead of copying it,
+      // so a lower bound costs a copy, never a row of the answer.
       // The overlay's rows count toward the addressable candidates too: without them a search inside a transaction
       // that wrote the only rows there are would clamp k to zero and return nothing.
       //
@@ -9997,20 +8535,25 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Integer.MAX_VALUE, not a k one larger than the live count. Subtracting would cost a pass over the
       // superseded set on every search to tighten an allocation by a handful of entries, and an under-estimate
       // here would drop rows the caller asked for.
-      final int k = Math.min(requestedK, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
+      final int rowsBound = addressableRows(requestedK, overlay);
 
       // The members of the allow-list in this bucket (issue #11765), taken before the read lock: a list with none answers here
       // with nothing, where an empty one would be no filter at all
-      final Set<RID> allowedRIDs = allowListShare(allowList, k, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, guard);
+      final Set<RID> allowedRIDs = allowListShare(allowList, rowsBound, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
 
-      return underSearchLocks("Error performing vector search", () -> {
+      return underSearchLocks("Error performing vector search", fromMemory, () -> {
+        // The counts of this index cannot change under the read lock, so the k of the search is exact here (issue #13262)
+        final int k = addressableRows(requestedK, overlay);
+        if (scansWithoutGraph())
+          return scanWithoutGraph(queryVector, k, allowedRIDs, guard);
+
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
           // uncommitted rows are such results too (issue #7378): an empty index written to inside one transaction
           // has nothing anywhere else.
-          if (!deltaVectors.isEmpty() || pendingCount(overlay) > 0) {
+          if (!deltaBuffer.isDeltaEmpty() || pendingCount(overlay) > 0) {
             final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
             mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
@@ -10076,7 +8619,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
               new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard));
         }
 
-        recordGraphWalkCost(searchResult.getVisitedCount());
+        rebuildPolicy.recordGraphWalkCost(searchResult.getVisitedCount());
 
         LogManager.instance()
             .log(this, Level.FINE, "GraphSearcher returned %d nodes, graphSize=%d, vectorsSize=%d, ordinalToVectorIdLength=%d",
@@ -10090,7 +8633,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
           final int ordinal = nodeScore.node;
           if (ordinal >= 0 && ordinal < ordinalMap.length) {
             final int vectorId = ordinalMap[ordinal];
-            final RID rid = vectorIndex().getRid(vectorId);
+            final VectorLocationIndex locations = vectorIndex();
+            final RID rid = locations.getRid(vectorId);
             if (rid != null) {
               // Post-filter by allowed RIDs (JVector may include entry node despite Bits filter)
               if (allowedRIDs != null && !allowedRIDs.isEmpty() && !allowedRIDs.contains(rid))
@@ -10100,7 +8644,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
               if (overlay != null && overlay.supersedes(rid))
                 continue;
 
-              results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, nodeScore.score)));
+              results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, nodeScore.score)));
             } else {
               skippedDeletedOrNull++;
             }
@@ -10109,45 +8653,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
           }
         }
 
-        // Merge with delta vectors inserted since last graph rebuild
-        mergeWithDeltaScan(scorer, k, allowedRIDs, results, overlay, guard);
+        // Merge with delta vectors inserted since last graph rebuild. The buffer is taken once: the shortfall check below
+        // counts its rows again, and has to count the ones this merge saw
+        final List<DeltaVectorEntry> deltaView = mergedDelta(overlay);
+        mergeWithDeltaScan(scorer, k, allowedRIDs, results, deltaView, guard);
 
         // Issue #3722: if graph search + delta merge could not fill the request, fall back to a brute-force scan.
-        // This handles degraded graph quality after rebuilds with corrupted pages.
-        // The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
-        // no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
-        // closes the case of a single surviving vector, where the old "less than 80% of what is available" guard
-        // evaluated to `0 < 0` and suppressed the fallback that was the only thing left to answer the query.
-        // VectorLocationIndex.size() is the live count only while the map does not evict, which since #5568 it never
-        // does. On a bounded backend it is a lower bound, so this would under-estimate the budget and could leave the
-        // fallback unfired when it should run - acceptable, since an evicting location map already makes the whole
-        // index approximate, and the same assumption is what the auto-compaction ratio rests on.
-        // It also counts vectors still in the delta buffer, which the scan below cannot reach because it walks graph
-        // ordinals - mergeWithDeltaScan has already covered those. So a search left short only by delta vectors can
-        // still pay for a scan that finds nothing new. Bounded, rare, and now visible through bruteForceScans.
-        //
-        // Issue #8057: the rows the calling transaction removed or rewrote are still in vectorIndex().size() - the
-        // tombstones are written only when commit() replays the queued REMOVEs - but the walk, the loop above and the
-        // scan below all exclude them, so counting them expected rows no search can return, and every search of the
-        // transaction paid a full scan that found nothing and logged a WARNING about a healthy graph. They are netted
-        // out only once a shortfall is seen, so a search that is not short never pays for resolving them.
-        int availableVectors = Math.min(ordinalMap.length, vectorIndex().size());
-        int expectedResults = Math.min(k, availableVectors);
-        if (results.size() < expectedResults && overlay != null) {
-          // Counting stops at the rows the answer is short of: past that the netted budget can no longer exceed it
-          final int live = vectorIndex().size();
-          availableVectors = Math.min(ordinalMap.length, live - countSupersededLive(overlay, live - results.size()));
-          expectedResults = Math.min(k, availableVectors);
-        }
-        // A plain allow-list answers with no more rows than it holds (issue #11765). The search narrowed it to the members in
-        // this bucket (allowListShare), so a filter spread over a type's buckets no longer leaves every sub-index short of the
-        // rows that are in the other buckets, with a scan of every bucket after its walk and a WARNING about a healthy graph
-        final int requested = expectedResults;
-        if (allowedRIDs != null && !allowedRIDs.isEmpty() && !(allowedRIDs instanceof PredicateRidSet))
-          expectedResults = Math.min(expectedResults, allowedRIDs.size());
-        if (results.size() < expectedResults) {
-          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested);
+        // This handles degraded graph quality after rebuilds with corrupted pages. What the answer is short of is worked out by
+        // answerBudget, which the PQ search shares
+        final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, ordinalMap, () -> deltaView, guard);
+        if (results.size() < budget.expectedResults()) {
+          logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
+              budget.answerableMembers());
           metrics.incrementBruteForceScans();
+          bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
+        } else if (completesWithExactScan(efSearch, ordinalMap, allowedRIDs)) {
+          // The answer is full, but the walk may have left out a row nearer than one it kept (issue #14272). Not counted as a
+          // shortfall scan: nothing was short
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
 
@@ -10165,12 +8687,88 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * What a complete answer of one search holds, and the figures the log line of a shortfall quotes: {@code expectedResults} is
+   * the rows the answer must have for the search not to be short, {@code availableVectors} the live rows the budget was
+   * counted on, {@code requested} the rows asked of this index before the allow-list capped them, {@code answerableMembers}
+   * the members of a plain allow-list this index can answer, or -1 when they were not counted.
+   */
+  private record AnswerBudget(int expectedResults, int availableVectors, int requested, int answerableMembers) {
+  }
+
+  /**
+   * The rows a search of {@code k} neighbours has to return for its answer to be complete, given the {@code found} rows its graph
+   * walk and delta merge produced; a search that found fewer is short, and the caller completes it with a brute-force scan of the
+   * graph, scored as its walk scored its rows (the PQ search on the PQ codes when it does not re-rank).
+   * <p>
+   * The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
+   * no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
+   * closes the case of a single surviving vector, where the old "less than 80% of what is available" guard
+   * evaluated to `0 < 0` and suppressed the fallback that was the only thing left to answer the query.
+   * VectorLocationIndex.size() is the live count only while the map does not evict, which since #5568 it never
+   * does. On a bounded backend it is a lower bound, so this would under-estimate the budget and could leave the
+   * fallback unfired when it should run - acceptable, since an evicting location map already makes the whole
+   * index approximate, and the same assumption is what the auto-compaction ratio rests on.
+   * <p>
+   * Issue #8057: the rows the calling transaction removed or rewrote are still in vectorIndex().size() - the
+   * tombstones are written only when commit() replays the queued REMOVEs - but the walk, the merge and the
+   * scan all exclude them, so counting them expected rows no search can return, and every search of the
+   * transaction paid a full scan that found nothing and logged a WARNING about a healthy graph. They are netted
+   * out only once a shortfall is seen, so a search that is not short never pays for resolving them. The rows the
+   * transaction wrote are added to the budget in the same step: the merge returns them, so leaving them out
+   * lets each one hide a row of the graph the walk did not reach.
+   * <p>
+   * Issue #13128: the live count also holds the vectors still in the delta buffer that no graph build has absorbed
+   * (no ordinal), which the scan cannot reach - it walks graph ordinals, and the merge has already
+   * covered the buffer. The budget used to be capped by the number of ordinals to keep a search left short only by
+   * delta vectors from paying for a scan that finds nothing new, but the cap also let each delta-only row, which the
+   * answer does count, hide a node of the graph the walk had not reached: an exhaustive search answered one record
+   * short after one insert. The cap is now the ordinals plus the delta-only rows the search can return, which is
+   * what the answer can hold when the graph is complete, and it is worked out only once the answer is short of
+   * the live count, so a search that is not short pays nothing for it.
+   *
+   * @param found      the rows the answer holds
+   * @param deltaView  the delta buffer the merge saw, asked for only once the answer is short
+   */
+  private AnswerBudget answerBudget(final int found, final int k, final Set<RID> allowedRIDs, final TransactionVectorOverlay overlay,
+      final int[] ordinalMap, final Supplier<List<DeltaVectorEntry>> deltaView, final WorkGuard guard) {
+    final int live = vectorIndex().size();
+    final int pending = pendingCount(overlay);
+    int availableVectors = live + pending;
+    int requested = Math.min(k, availableVectors);
+    int expectedResults = capByAllowList(requested, allowedRIDs);
+    if (found < expectedResults && overlay != null) {
+      // Counting stops at the rows the answer is short of: past that the netted budget can no longer exceed it
+      availableVectors = live + pending - countSupersededLive(overlay, live + pending - found);
+      requested = Math.min(k, availableVectors);
+      expectedResults = capByAllowList(requested, allowedRIDs);
+    }
+    if (found < expectedResults) {
+      // Still short of the rows the index holds: the scan can complete only the nodes of the graph, so the budget
+      // is what the graph and the buffer can hold between them
+      availableVectors = Math.min(availableVectors, ordinalMap.length + countDeltaOnlyRows(deltaView.get(), ordinalMap, guard));
+      requested = Math.min(k, availableVectors);
+      expectedResults = capByAllowList(requested, allowedRIDs);
+    }
+    // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
+    // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
+    // members the index can answer, counted only up to the budget itself
+    int answerableMembers = -1;
+    if (found < expectedResults && isPlainAllowList(allowedRIDs)) {
+      answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
+      expectedResults = Math.min(expectedResults, answerableMembers);
+    }
+    return new AnswerBudget(expectedResults, availableVectors, requested, answerableMembers);
+  }
+
+  /**
    * The log line of the issue #3722 shortfall fallback, before the scan that completes the answer. Issue #6502: see
    * {@link #shortfallIsAllowListDriven}'s javadoc for why it is split. {@code requested} is the rows asked of this index
-   * before the allow-list's size capped them (issue #11765).
+   * before the allow-list's size capped them (issue #11765). {@code answerableMembers} is how many members of a plain allow-list
+   * this index can answer, counted up to the budget, or -1 when they were not counted (issue #13149): a list whose members with a
+   * vector here are fewer than requested is as narrow as a list that short, whatever its size.
    */
   private void logShortfallCompletion(final int found, final int expectedResults, final int availableVectors,
-      final Set<RID> allowedRIDs, final int requested) {
+      final Set<RID> allowedRIDs, final int requested, final int answerableMembers) {
     if (allowedRIDs instanceof PredicateRidSet)
       LogManager.instance().log(this, Level.FINE, """
               Graph search returned only %d results (expected %d, available %d) for index %s - the allow-list is a \
@@ -10183,6 +8781,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
               allow-list has only %d entries for this index, which is fewer than requested, so completing the answer \
               with a brute-force scan of the allow-list is expected, not a sign the graph needs rebuilding""", found,
           expectedResults, availableVectors, indexName, allowedRIDs.size());
+    else if (answerableMembers >= 0 && answerableMembers < requested)
+      LogManager.instance().log(this, Level.FINE, """
+              Graph search returned only %d results (expected %d, available %d) for index %s - only %d of the %d \
+              entries of the RID allow-list have a vector in this index, which is fewer than requested, so completing the \
+              answer with a brute-force scan of the allow-list is expected, not a sign the graph needs rebuilding""", found,
+          expectedResults, availableVectors, indexName, answerableMembers, allowedRIDs.size());
     else
       LogManager.instance().log(this, Level.WARNING, """
               Graph search returned only %d results (expected %d, available %d) for index %s - \
@@ -10365,12 +8969,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * the walk already resolved, so no record is resolved twice for it, and the exact distances are ranked in primitive
    * arrays through a {@link ScoredCandidateCursor}, which allocates nothing per candidate.
    * <p>
+   * The widened caps alone still pick the wrong members when a group holds many more candidates than its widened cap: they
+   * are admitted first-come in the one-bit order, which is a poor order, so the nearest member of all could be turned away
+   * (issue #14916). So the candidates the widened caps turn away are kept too, up to the rows the ungrouped search reranks,
+   * and the walk does not stop on filled caps before it was offered that many ({@link GroupedCandidates#minRows}), which
+   * a restricted search with its few groups would otherwise do: the candidates then hold the rows the ungrouped search
+   * would rerank, plus the widened members of each group past them, so grouping costs no recall the plain search has on
+   * the rows the walk reaches (only the plain search falls back to a scan for a row the graph leaves unreachable, issue
+   * #3722).
+   * <p>
    * A restricted search (issue #8002) is asked to fill a fixed set of groups, so there is no group count to widen: only
    * the members per group are.
    * <p>
-   * Cost: one stored-vector read per candidate, at most {@code BINARY_RERANK_OVERSAMPLE} times the rows the ungrouped search
-   * reranks, and {@code limit * groupSize * BINARY_RERANK_OVERSAMPLE^2} at the least, on the first attempt (the walk clamps its
-   * rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened.
+   * Cost: one stored-vector read per candidate, at most {@code BINARY_RERANK_OVERSAMPLE + 1} times the rows the ungrouped
+   * search reranks, and {@code limit * groupSize * BINARY_RERANK_OVERSAMPLE^2} at the least, on the first attempt (the walk
+   * clamps its rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened. A restricted
+   * search also walks, and resolves the group key of, at least the rows the ungrouped search reranks.
    * <p>
    * A candidate whose record is gone by the time it is rescored is dropped, and when that leaves the answer short of
    * its groups while the widened walk stopped before it had seen everything it could reach (see
@@ -10390,11 +9004,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     for (int attempt = 0; attempt < BINARY_RERANK_MAX_ATTEMPTS; attempt++) {
       // A restricted search (issue #8002) fills a fixed set of groups: only the members per group can be widened.
       final long widening = oversample / BINARY_RERANK_OVERSAMPLE;
-      final int candidateGroups = onlyGroups != null ? limit :
-          (int) Math.min(Integer.MAX_VALUE, groupsForRows > Long.MAX_VALUE / widening ? Long.MAX_VALUE : groupsForRows * widening);
+      final int candidateGroups = onlyGroups != null ? limit : saturatedIntProduct(groupsForRows, widening);
       final int candidateGroupSize = (int) Math.min(Integer.MAX_VALUE, groupSize * oversample);
 
-      final GroupedCandidates candidates = new GroupedCandidates(limit);
+      final GroupedCandidates candidates = new GroupedCandidates(limit, saturatedIntProduct(rows, widening));
       // In admission order, aligned with candidates.groupKeys: the walk leaves them unsorted for this caller
       final List<Pair<RID, Float>> approximate = groupedSearch(queryVector, candidateGroups, candidateGroupSize, efSearch,
           allowedRIDs, groupKeyResolver, onlyGroups, Float.POSITIVE_INFINITY, candidates, guard);
@@ -10405,15 +9018,25 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Read in place into one reused array, under one acquisition of the read lock, as the ungrouped rerank (issue #11298)
       final StoredVectorReader reader = storedVectorReader();
       final float[] scratch = new float[metadata.dimensions];
+      final boolean[] rankAgain = new boolean[1];
       final int rescored = getDatabase().executeInReadLock(() -> {
         int scored = 0;
         for (int i = 0; i < total; i++) {
           guard.checkPeriodically(i);
           final float[] stored = readRecordVectorArray(reader, approximate.get(i).getFirst(), scratch);
-          if (stored == null)
-            continue; // the record is gone: its approximate distance cannot be ranked against the exact ones
-          distances[scored] = scoreToDistance(metadata.similarityFunction,
-              metadata.similarityFunction.compare(query, vts.createFloatVector(stored)));
+          // the record is gone, or its vector is one the index never scores (see rerankOnStoredVectors): its approximate distance
+          // cannot be ranked against the exact ones. Nor can that of a record that took the RID since the walk scored the
+          // candidate (issue #15392)
+          if (stored == null || isUnscorable(stored))
+            continue;
+          final Pair<RID, Float> ranked = followRankedRecord(approximate.get(i));
+          if (ranked == null) {
+            rankAgain[0] |= canBeRankedAgain(approximate.get(i));
+            continue;
+          }
+          if (ranked != approximate.get(i))
+            approximate.set(i, ranked);
+          distances[scored] = FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored));
           positions[scored] = i;
           scored++;
         }
@@ -10430,20 +9053,28 @@ public class LSMVectorIndex implements Index, IndexInternal {
           break;
         final int position = exact.poll();
         if (groups.admit(candidates.groupKeys.get(position)))
-          answer.add(new Pair<>(approximate.get(position).getFirst(), distance));
+          answer.add(rescored(approximate.get(position), distance));
       }
 
       // Short only because rescoring dropped records the widened walk had found: ask again past them. A walk that saw
       // everything it could reach already gave every candidate there is, and a wider cap would not add one.
       final boolean dropped = rescored < total;
+      // A dropped candidate whose RID another record took is ranked by the vector of that one by the same walk again (issue #15392)
+      if (rankAgain[0] && attempt + 1 < BINARY_RERANK_MAX_ATTEMPTS)
+        continue;
       if (groups.isFull() || !candidates.truncated || !dropped || oversample > Integer.MAX_VALUE / BINARY_RERANK_OVERSAMPLE)
         break;
       // Caps that already cover every vector of the index cannot be widened into more candidates, as in findNeighborsFromVector
-      if ((long) candidateGroups * candidateGroupSize >= (long) vectorIndex().size() + deltaVectors.size())
+      if ((long) candidateGroups * candidateGroupSize >= (long) vectorIndex().size() + deltaBuffer.deltaSize())
         break;
       oversample *= BINARY_RERANK_OVERSAMPLE;
     }
     return answer;
+  }
+
+  /** {@code a * b} for non-negative operands, saturated at {@link Integer#MAX_VALUE} instead of overflowing. */
+  private static int saturatedIntProduct(final long a, final long b) {
+    return (int) Math.min(Integer.MAX_VALUE, b != 0 && a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b);
   }
 
   /**
@@ -10456,14 +9087,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
     private final List<Object> groupKeys = new ArrayList<>();
     /**
      * Whether the walk stopped before it had seen every candidate it could reach: a widened cap turned away a candidate
-     * of a group it could have held, the caps filled, or the candidate budget ended the walk. Only then can a wider walk
-     * find candidates this one did not offer. Not set by a cap alone that is not the reason: a key outside the groups of a
-     * restricted search is refused whatever the cap.
+     * of a group it could have held once the {@link #spareRows} ran out, the caps filled, or the candidate budget ended
+     * the walk. Only then can a wider walk find candidates this one did not offer. Not set by a cap alone that is not
+     * the reason: a key outside the groups of a restricted search is refused whatever the cap.
      */
     private       boolean      truncated;
+    /**
+     * The rows the ungrouped search reranks (issue #14916). The walk is offered at least as many before it stops on
+     * filled caps, and keeps up to as many of the candidates the widened caps turn away, so that a group whose nearest
+     * members come late in the one-bit order still has them reranked.
+     */
+    private final int          minRows;
+    /** What is left of {@link #minRows} for candidates the widened caps turn away. */
+    private       int          spareRows;
 
-    private GroupedCandidates(final int requestedGroups) {
+    private GroupedCandidates(final int requestedGroups, final int minRows) {
       this.requestedGroups = requestedGroups;
+      this.minRows = minRows;
+      this.spareRows = minRows;
     }
   }
 
@@ -10488,12 +9129,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
         throw new IllegalArgumentException(
             "Query vector dimension " + queryVector.length + " does not match index dimension " + metadata.dimensions);
 
-      checkCosineQueryVector(queryVector);
+      checkQueryVector(queryVector);
+
+      // What this search can answer from memory, before it loads or builds anything (issue #13296)
+      final ImmutableGraphIndex fromMemory = graphAnsweringFromMemory();
 
       // A statement already terminated, or already past its deadline, gets no search at all (issue #9896)
       guard.check();
       ensureGraphAvailable(guard);
-      rebuildGraphBeforeSearch(guard);
+      rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
       // Rows the caller can receive at most: limit groups of groupSize each. Used as the floor on the
       // beam exactly the way the ungrouped path uses k, so the two efSearch policies stay in step.
@@ -10515,20 +9159,29 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final TransactionVectorOverlay overlay = transactionOverlay();
 
       final int maxRows = (int) Math.min((long) limit * groupSize,
-          Math.max(vectorIndex().size(), 0) + (long) deltaVectors.size() + pendingCount(overlay));
+          Math.max(vectorIndex().size(), 0) + (long) deltaBuffer.deltaSize() + pendingCount(overlay));
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors
       final Set<RID> allowedRIDs = allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
           guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
-      return underSearchLocks("Error performing grouped vector search", () -> {
+      return underSearchLocks("Error performing grouped vector search", fromMemory, () -> {
         final VectorFloat<?> queryVectorFloat = vts.createFloatVector(queryVector);
 
         // Volatile read pinned for the whole query, taken under the read lock because writers mutate this list in
         // place under the write lock. Every candidate the cursor built below points back into it by position.
         // The buffer as this transaction sees it, taken once and used by every plan below: the cursors the
         // GroupedSearchState builds point back into it by position, so the two must be the same list.
-        final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaVectors : overlay.augment(deltaVectors);
+        final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaBuffer.deltaEntries() : overlay.augment(deltaBuffer.deltaEntries());
+
+        if (scansWithoutGraph()) {
+          // The read-only database has no writes, so no delta row or overlay is left out of the ordinal map the scan reads
+          final GroupedSearchState scanned = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
+              allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), deltaSnapshot, candidates,
+              guard);
+          scanGroupedWithoutGraph(scanned, queryVector, allowedRIDs, maxDistance, guard);
+          return scanned.finish();
+        }
 
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph to walk yet - but the delta buffer can still answer, which is the same courtesy
@@ -10575,6 +9228,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
           return answerGroupedByPreFilter(preFilter, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
               groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
 
+        // On a small graph at the default beam the walk is replaced by an exact scan of every ordinal, offered to the group cap
+        // nearest first (issue #15423): the cap is first-come-first-served, so a walk that leaves out a row nearer than one it
+        // offers (exact copies of the query, issue #14272) hands that row's slot to a farther one, and no completion after the
+        // walk can take the slot back
+        if (completesWithExactScan(efSearch, ordinalMap, allowedRIDs)) {
+          final int[] everyOrdinal = allowedRIDs != null && !allowedRIDs.isEmpty() && allowedRIDs.size() < ordinalMap.length ?
+              collectAllowedOrdinals(allowedRIDs, ordinalMap) :
+              allOrdinals(ordinalMap.length);
+          return scanGrouped("exact-scan", scorer, limit, groupSize, onlyGroups, maxDistance, maxRows, everyOrdinal, allowedRIDs,
+              allowedRIDs, groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
+        }
+
         // Liveness-only Bits filter. Unlike the first grouped implementation, we do NOT apply
         // group-aware filtering during traversal: Bits is score-blind, so doing so lets the HNSW walk
         // hand the per-group budget to whatever cluster the entry-point descent happened to land in
@@ -10589,7 +9254,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             liveOnlyScoreFunction(queryVectorFloat, vectors);
         final DefaultSearchScoreProvider ssp = new DefaultSearchScoreProvider(exactScoreFunction, exactScoreFunction);
 
-        final GraphSearcherPool pool = getSearcherPool();
+        final GraphSearcherPool pool = searchCaches.getSearcherPool();
         final long poolEpoch = searcherPoolEpoch();
         // Pin the graph reference: a concurrent rebuild may swap the volatile field, and borrow/release must
         // agree on which graph the searcher belongs to.
@@ -10696,7 +9361,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           else
             pool.discard(searcher);
         }
-        recordGraphWalkCost(visited);
+        rebuildPolicy.recordGraphWalkCost(visited);
         // examined can never exceed graphSize - every pass contributes only nodes resume() had not already visited -
         // so reaching it here means every reachable node was walked, whichever break fired.
         final boolean graphExhausted = walkRanDry || examined >= graphSize;
@@ -10793,7 +9458,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Defensive post-filter: JVector may include the entry node despite Bits, and the LiveVectorBitsFilter has
       // already enforced the liveness + RID-whitelist contract, so we only need to re-check the RID whitelist here
       // for parity with findNeighborsFromVector.
-      state.admit(rid, distance);
+      state.admit(rid, vectorId, distance);
     }
   }
 
@@ -10824,24 +9489,49 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final Set<Object> onlyGroups, final float maxDistance, final int maxRows, final PreFilterPlan preFilter,
       final Function<RID, Object> groupKeyResolver, final int[] ordinalMap, final List<DeltaVectorEntry> deltaSnapshot,
       final TransactionVectorOverlay overlay, final GroupedCandidates rerankCandidates, final WorkGuard guard) {
-    final int[] candidates = collectAllowedOrdinals(preFilter.scored(), ordinalMap);
+    return scanGrouped("pre-filter", scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
+        collectAllowedOrdinals(preFilter.scored(), ordinalMap), preFilter.scored(), preFilter.members(), groupKeyResolver, ordinalMap,
+        deltaSnapshot, overlay, rerankCandidates, guard);
+  }
+
+  /** The ordinals {@code 0..count-1}, ascending: the candidates of a scan of the whole graph. */
+  private static int[] allOrdinals(final int count) {
+    final int[] ordinals = new int[count];
+    for (int i = 0; i < count; i++)
+      ordinals[i] = i;
+    return ordinals;
+  }
+
+  /**
+   * The grouped search answered by scoring {@code candidates} directly instead of walking the graph, shared by the pre-filter
+   * plan ({@link #preFilterGrouped}) and the exact scan of a small graph (issue #15423): every candidate in {@code scored} is
+   * scored, the rows are sorted once, and offered nearest first to the group cap, with the delta buffer merged into the same
+   * stream. {@code members} is the set a row must belong to to be admitted.
+   *
+   * @param plan the name of the plan, for the log
+   */
+  private List<Pair<RID, Float>> scanGrouped(final String plan, final CandidateScorer scorer, final int limit, final int groupSize,
+      final Set<Object> onlyGroups, final float maxDistance, final int maxRows, final int[] candidates, final Set<RID> scoredRIDs,
+      final Set<RID> members, final Function<RID, Object> groupKeyResolver, final int[] ordinalMap,
+      final List<DeltaVectorEntry> deltaSnapshot, final TransactionVectorOverlay overlay, final GroupedCandidates rerankCandidates,
+      final WorkGuard guard) {
     final RidHashSet seenRIDs = new RidHashSet(candidates.length);
     final List<Pair<RID, Float>> scored = new ArrayList<>(candidates.length);
     for (int i = 0; i < candidates.length; i++) {
       guard.checkPeriodically(i);
-      scoreOrdinal(candidates[i], scorer, preFilter.scored(), scored, ordinalMap, seenRIDs, overlay);
+      scoreOrdinal(candidates[i], scorer, scoredRIDs, scored, ordinalMap, seenRIDs, overlay);
     }
     scored.sort(Comparator.comparing(Pair::getSecond));
 
-    final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
-        preFilter.members(), groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
+    final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, members,
+        groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
     for (final Pair<RID, Float> candidate : scored) {
       if (state.isFull() || candidate.getSecond() >= maxDistance)
         break;
       state.drainDeltaUpTo(candidate.getSecond());
       if (state.isFull())
         break;
-      state.admit(candidate.getFirst(), candidate.getSecond());
+      state.admit(candidate.getFirst(), scoredVectorIdOf(candidate), candidate.getSecond());
     }
     // Whatever the allow-list still has in the delta buffer is further away than every ordinal scored above, so it
     // comes last - the same place the graph-walk plan puts it.
@@ -10863,21 +9553,21 @@ public class LSMVectorIndex implements Index, IndexInternal {
       LogManager.instance()
           .log(this, Level.FINE,
               """
-              Vector grouped pre-filter search on index %s filled only %d of %d groups from %d allow-listed \
-              candidate(s) (%d scored from the graph, %d from the delta buffer) - either the allow-list itself is \
-              narrower than %d distinct groups, or its candidates cluster into fewer than %d groups; see the result \
+              Vector grouped %s search on index %s filled only %d of %d groups from %d \
+              candidate(s) (%d scored from the graph, %d from the delta buffer) - either the candidates themselves are \
+              fewer than %d distinct groups, or they cluster into fewer than %d groups; see the result \
               summary below for which""",
-              indexName, state.distinctGroups(), requestedGroups, scored.size() + state.deltaCandidates(), scored.size(),
+              plan, indexName, state.distinctGroups(), requestedGroups, scored.size() + state.deltaCandidates(), scored.size(),
               state.deltaCandidates(), requestedGroups, requestedGroups);
     }
 
     LogManager.instance()
         .log(this, Level.FINE,
             """
-            Vector grouped pre-filter search returned %d results in %d group(s) over %d graph candidate(s) and \
+            Vector grouped %s search returned %d results in %d group(s) over %d graph candidate(s) and \
             %d delta candidate(s) (limit=%d, groupSize=%d, %d row(s) merged from the delta buffer, skipped: \
             %d group full, %d unresolved group, %d duplicate)""",
-            state.results().size(), state.distinctGroups(), scored.size(), state.deltaCandidates(), limit, groupSize,
+            plan, state.results().size(), state.distinctGroups(), scored.size(), state.deltaCandidates(), limit, groupSize,
             state.mergedFromDelta(), state.groupFull, state.unresolvedGroup, state.duplicates);
     return state.finish();
   }
@@ -10926,6 +9616,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     private int unresolvedGroup;
     private int duplicates;
     private int fromDelta;
+    /** Candidates with a resolved group key offered to the cap, admitted or not. */
+    private int offered;
 
     private GroupedSearchState(final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance,
         final int maxRows, final Set<RID> allowedRIDs, final Function<RID, Object> groupKeyResolver,
@@ -10947,7 +9639,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
 
     private boolean isFull() {
-      return groups.isFull();
+      // The BINARY rerank walks on past filled caps until it was offered the rows the ungrouped search would rerank: a
+      // restricted search fills its few groups long before that (issue #14916)
+      return groups.isFull() && (rerankCandidates == null || offered >= rerankCandidates.minRows);
     }
 
     private int distinctGroups() {
@@ -10978,7 +9672,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
      * pre-filter plans cannot answer the same grouped query differently depending only on which one a narrow
      * allow-list happened to route to.
      */
-    private void admit(final RID rid, final float distance) {
+    private void admit(final RID rid, final int vectorId, final float distance) {
       if (distance >= maxDistance)
         return;
       // Redundant for two of the three sources - scoreDeltaCandidates filters the cursor on the way in, and
@@ -11011,17 +9705,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
         unresolvedGroup++;
         return;
       }
+      offered++;
       if (!groups.admit(groupKey)) {
-        groupFull++;
-        // A cap, not the restriction to a group set, turned the candidate away: a wider cap would have kept it
-        if (rerankCandidates != null && (onlyGroups == null || onlyGroups.contains(groupKey)))
-          rerankCandidates.truncated = true;
-        return;
+        // A cap, not the restriction to a group set, turned the candidate away: a wider cap would have kept it. The BINARY
+        // rerank keeps it while it has spare rows, since the one-bit order may have sent a group's nearest members past
+        // its widened cap (issue #14916)
+        final boolean capped = rerankCandidates != null && (onlyGroups == null || onlyGroups.contains(groupKey));
+        if (!capped || rerankCandidates.spareRows == 0) {
+          groupFull++;
+          if (capped)
+            rerankCandidates.truncated = true;
+          return;
+        }
+        rerankCandidates.spareRows--;
       }
 
       if (admitted != null)
         admitted.add(rid);
-      results.add(new Pair<>(bindRid(rid), distance));
+      results.add(scoredNeighbor(rid, vectorId, vectorIndex(), distance));
       if (rerankCandidates != null)
         rerankCandidates.groupKeys.add(groupKey);
     }
@@ -11036,11 +9737,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
       if (deltaCursor == null)
         return;
       while (!deltaCursor.isEmpty() && deltaCursor.peekDistance() <= distance) {
-        if (groups.isFull())
+        if (isFull())
           return;
         final float candidateDistance = deltaCursor.peekDistance();
         final int before = results.size();
-        admit(deltaSnapshot.get(deltaCursor.poll()).rid, candidateDistance);
+        final DeltaVectorEntry entry = deltaSnapshot.get(deltaCursor.poll());
+        admit(entry.rid, entry.vectorId, candidateDistance);
         if (results.size() > before)
           fromDelta++;
       }
@@ -11062,7 +9764,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
      */
     private List<Pair<RID, Float>> finish() {
       if (rerankCandidates != null) {
-        if (groups.isFull())
+        if (isFull())
           rerankCandidates.truncated = true;
         // Left in admission order, aligned with rerankCandidates.groupKeys: the rerank orders them on exact distances
         return results;
@@ -11126,7 +9828,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
     // `kept`, not `buffered`: the entries an allow-list or a tombstone rejected were never compared, and the
     // amortization guard has to be charged for comparisons actually performed - see mergeWithDeltaScan.
-    recordDeltaScanWork(kept);
+    rebuildPolicy.recordDeltaScanWork(kept);
     return kept == 0 ? null : new ScoredCandidateCursor(distances, positions, kept);
   }
 
@@ -11149,8 +9851,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its approximate <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int k) {
     return findNeighborsFromVectorApproximate(queryVector, k, null);
@@ -11173,8 +9876,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its approximate <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int k,
       final Set<RID> allowedRIDs) {
@@ -11254,11 +9958,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (rerankOversample < 0)
       throw new IllegalArgumentException("rerankOversample must be >= 0, got " + rerankOversample);
     final boolean rerank = rerankOversample > 0;
+    // What this search can answer from memory, before it loads anything (issue #13296): the PQ check below materialises the
+    // locations, from a retired file too
+    final ImmutableGraphIndex fromMemory = graphAnsweringFromMemory();
     // Check if PQ is available. Through isPQSearchAvailable(), not the two fields directly: the codebooks are
     // loaded with the locations and both are deferred to first use (issue #6722), so reading the fields here -
     // ahead of the ensureGraphAvailable() below that would have materialised them - would see null on the first
     // approximate search after a reopen and silently downgrade it to an exact one.
     if (!isPQSearchAvailable()) {
+      // The exact search takes its own snapshot after the locations were loaded just above
+      failIfFileRetired(fromMemory);
       // Fall back to exact search
       LogManager.instance().log(this, Level.FINE,
           "PQ not available for index %s, falling back to exact search", indexName);
@@ -11285,7 +9994,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             "Query vector dimension " + queryVector.length + " does not match index dimension " + metadata.dimensions);
 
       // Check if query vector is all zeros (would cause NaN with cosine similarity)
-      checkCosineQueryVector(queryVector);
+      checkQueryVector(queryVector);
 
       // Issue #6531 follow-up: see findNeighborsFromVector's matching short-circuit - k == 0 must not
       // reach GraphSearcher.search() with topK == 0, which NPEs inside JVector's reranking.
@@ -11301,25 +10010,30 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // This path scans the delta buffer too - mergeWithDeltaScanApproximate delegates the scan itself to
       // mergeWithDeltaScan - so the bound on that scan has to apply here as well, or the one search mode sold on
       // microsecond latency is the one mode where the linear scan still grows without limit (issue #6797).
-      boundDeltaScanBeforeApproximateSearch();
+      rebuildScheduler.boundDeltaScanBeforeApproximateSearch();
 
       // What the calling transaction has written to this index and not yet committed (issue #7378); see
       // findNeighborsFromVector for why it is resolved here and why its rows count toward the clamp below.
       final TransactionVectorOverlay overlay = transactionOverlay();
 
       // Issue #5924: see findNeighborsFromVector's matching clamp - k drives the same eager
-      // ArrayList/PriorityQueue allocation sizes below, so it needs the same bound.
-      final int k = Math.min(requestedK, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
+      // ArrayList/PriorityQueue allocation sizes below, so it needs the same bound. Read before the read lock it only bounds the
+      // allow-list's copy: the k of the search is taken again under the lock (issue #13262).
+      final int rowsBound = addressableRows(requestedK, overlay);
 
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors. The setting is the one the pre-filter
       // plan below is gated by
-      final Set<RID> allowedRIDs = allowListShare(allowList, k, rerank ?
+      final Set<RID> allowedRIDs = allowListShare(allowList, rowsBound, rerank ?
           GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY :
           GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY, guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
 
-      final List<Pair<RID, Float>> answered = underSearchLocks("Error performing PQ approximate search", () -> {
+      final List<Pair<RID, Float>> answered = underSearchLocks("Error performing PQ approximate search", fromMemory, () -> {
+        final int k = addressableRows(requestedK, overlay);
+        if (scansWithoutGraph())
+          return scanWithoutGraph(queryVector, k, allowedRIDs, guard);
+
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet - still return delta-only results if available.
           //
@@ -11327,7 +10041,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // is no graph here, so every row in this answer comes from the buffer and is already on one scale. The
           // reason to quantize a delta row is to make it comparable to a PQ-scored graph row, and there are none to
           // be comparable to - degrading these scores would lose accuracy to buy a consistency that already holds.
-          if (!deltaVectors.isEmpty() || pendingCount(overlay) > 0) {
+          if (!deltaBuffer.isDeltaEmpty() || pendingCount(overlay) > 0) {
             final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
             mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
@@ -11369,7 +10083,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // nothing.
         final ImmutableGraphIndex pinnedGraph      = graphIndex;
         final int[]               pinnedOrdinalMap = this.ordinalToVectorId;
-        final PQCodes             pinnedCodes      = pqCodesFor(pinnedOrdinalMap);
+        final VectorProductQuantization.PQCodes             pinnedCodes      = productQuantization.pqCodesFor(pinnedOrdinalMap);
         final PQVectors           pinnedPq         = pinnedCodes != null ? pinnedCodes.codes() : null;
         // The codes are one per ordinal of the map they are bound to; the graph's id space is asked as well, since a graph
         // and its map are published together but nothing but that publish ties their sizes
@@ -11379,8 +10093,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
           // Build the memory-resident PQ score function (uses SIMD/Panama if available). It scores the walk unless the graph file
           // carries the fused codes (scoreProviderFor below), and it is what the PQ-scores-only reranker and the pre-filter plan read
-          final ScoreFunction.ApproximateScoreFunction scoreFunction =
-              pinnedPq.precomputedScoreFunctionFor(queryVectorFloat, metadata.similarityFunction);
+          final ScoreFunction.ApproximateScoreFunction scoreFunction = pqScoreFunction(pinnedPq, queryVectorFloat);
 
           // Without a re-rank, a ReRanker that does NOT pull from disk - just returns PQ similarity. With one (issue
           // #10514) the walk is still steered by the PQ codes, and JVector scores the best rerankK of them with the
@@ -11409,53 +10122,64 @@ public class LSMVectorIndex implements Index, IndexInternal {
             return answerApproximateByPreFilter(preFilter, rerank, queryVectorFloat, k, scoreFunction, exactVectors, pinnedOrdinalMap,
                 pinnedCodes, overlay, guard);
 
-          // Live-only (plus the optional RID allow-list): PQ scores a tombstone as happily as a live vector, so
-          // without this the beam fills with nodes the post-filter below then drops (issue #5558).
-          // The guard as on the exact path (issue #9896): a selective allow-list keeps this walk going over most of the
-          // graph, testing a record per candidate, and the filter is the one place inside it ArcadeDB code runs (#10782).
-          // The walk of a predicate an index can list is given up for the listing once it proves the predicate selective,
-          // as on the exact path (issue #10921)
-          SearchResult searchResult;
-          try {
-            searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
-                rerank || efSearch > k,
-                walkFilter(allowedRIDs, pinnedOrdinalMap, overlay, guard, rerank || efSearch > k ? rerankK : k, selectivitySetting));
-          } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
-            final PreFilterPlan listed = preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, e.listingCap);
-            if (listed != null)
-              return answerApproximateByPreFilter(listed, rerank, queryVectorFloat, k, scoreFunction, exactVectors, pinnedOrdinalMap,
-                  pinnedCodes, overlay, guard);
-            // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
-            searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
-                rerank || efSearch > k, new LiveVectorBitsFilter(allowedRIDs, pinnedOrdinalMap, vectorIndex(), supersededRIDs(overlay),
-                    guard));
-          }
-
-          recordGraphWalkCost(searchResult.getVisitedCount());
-
-          // Extract RIDs and scores from search results
-          final List<Pair<RID, Float>> results = new ArrayList<>(k);
+          // A small graph at the default beam is scanned instead of walked (issue #15423), for the reason the exact path completes
+          // its walk with a scan there (issue #14272): the walk can leave out rows nearer than the ones it keeps, exact copies of
+          // the query among them. The scan reads no more stored vectors than the walk re-ranks
+          final List<Pair<RID, Float>> results;
           int skippedOutOfBounds = 0;
           int skippedDeletedOrNull = 0;
-          for (final SearchResult.NodeScore nodeScore : searchResult.getNodes()) {
-            final int ordinal = nodeScore.node;
-            if (ordinal >= 0 && ordinal < pinnedOrdinalMap.length) {
-              final int vectorId = pinnedOrdinalMap[ordinal];
-              final RID rid = vectorIndex().getRid(vectorId);
-              if (rid != null) {
-                // The same parity re-check the exact path applies, for the rows the calling transaction
-                // superseded (issue #7378).
-                if (overlay != null && overlay.supersedes(rid)) {
+          if (completesWithExactScan(efSearch, pinnedOrdinalMap, allowedRIDs)) {
+            results = scanApproximateGraph(approximateScorer(scoreFunction),
+                rerank ? exactScorer(queryVectorFloat, exactVectors) : null, k, rerankK, allowedRIDs, pinnedOrdinalMap, overlay, guard);
+          } else {
+            // Live-only (plus the optional RID allow-list): PQ scores a tombstone as happily as a live vector, so
+            // without this the beam fills with nodes the post-filter below then drops (issue #5558).
+            // The guard as on the exact path (issue #9896): a selective allow-list keeps this walk going over most of the
+            // graph, testing a record per candidate, and the filter is the one place inside it ArcadeDB code runs (#10782).
+            // The walk of a predicate an index can list is given up for the listing once it proves the predicate selective,
+            // as on the exact path (issue #10921)
+            SearchResult searchResult;
+            try {
+              searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
+                  rerank || efSearch > k,
+                  walkFilter(allowedRIDs, pinnedOrdinalMap, overlay, guard, rerank || efSearch > k ? rerankK : k, selectivitySetting));
+            } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
+              final PreFilterPlan listed = preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, e.listingCap);
+              if (listed != null)
+                return answerApproximateByPreFilter(listed, rerank, queryVectorFloat, k, scoreFunction, exactVectors, pinnedOrdinalMap,
+                    pinnedCodes, overlay, guard);
+              // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
+              searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
+                  rerank || efSearch > k, new LiveVectorBitsFilter(allowedRIDs, pinnedOrdinalMap, vectorIndex(), supersededRIDs(overlay),
+                      guard));
+            }
+
+            rebuildPolicy.recordGraphWalkCost(searchResult.getVisitedCount());
+
+            // Extract RIDs and scores from search results
+            results = new ArrayList<>(k);
+            for (final SearchResult.NodeScore nodeScore : searchResult.getNodes()) {
+              final int ordinal = nodeScore.node;
+              if (ordinal >= 0 && ordinal < pinnedOrdinalMap.length) {
+                final int vectorId = pinnedOrdinalMap[ordinal];
+                final VectorLocationIndex locations = vectorIndex();
+                final RID rid = locations.getRid(vectorId);
+                if (rid != null) {
+                  // The same parity re-check the exact path applies, for the rows the calling transaction
+                  // superseded (issue #7378).
+                  if (overlay != null && overlay.supersedes(rid)) {
+                    skippedDeletedOrNull++;
+                    continue;
+                  }
+                  // With a reranker the node score is the exact engine score; without one it is the PQ approximate score,
+                  // on the engine's scale as well (issue #15216)
+                  results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, nodeScore.score)));
+                } else {
                   skippedDeletedOrNull++;
-                  continue;
                 }
-                final float distance = scoreToDistance(metadata.similarityFunction, nodeScore.score);
-                results.add(new Pair<>(bindRid(rid), distance));
               } else {
-                skippedDeletedOrNull++;
+                skippedOutOfBounds++;
               }
-            } else {
-              skippedOutOfBounds++;
             }
           }
 
@@ -11466,6 +10190,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
             mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, overlay, guard);
           else
             mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, overlay, pinnedCodes.quantization(), guard);
+
+          // A walk that does not reach every node leaves the answer short of the rows the index holds (a graph over many identical
+          // vectors has nodes a beam as wide as the graph still does not return). The exact search completes such an answer with
+          // a brute-force scan of the graph (issue #3722) and this walk has no scan of its own, so a request for more rows than
+          // the walk found, which the index holds, was answered short and silently (issue #14506). The answer is completed here,
+          // under the same pinned graph, map and codes, with a scan of the graph's ordinals scored as the walk scored its rows: on
+          // the stored vectors when the search re-ranks, on the PQ codes otherwise, which keeps the rerank-0 answer on one scale
+          // and free of vector reads, and pays no second walk
+          final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, pinnedOrdinalMap, () -> mergedDelta(overlay),
+              guard);
+          if (results.size() < budget.expectedResults()) {
+            logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
+                budget.answerableMembers());
+            metrics.incrementBruteForceScans();
+            bruteForceScan(rerank ? exactScorer(queryVectorFloat, exactVectors) : approximateScorer(scoreFunction), k, allowedRIDs,
+                results, pinnedOrdinalMap, overlay, guard);
+          }
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is
           // microsecond latency, so an unconditional per-query INFO line - on the query rate this path is built for -
@@ -11491,7 +10232,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // Reached only when the guard above refused the graph/PQ pair - every other path returns from inside the
       // block. Outside the locks on purpose: this can rebuild, which takes the write lock.
-      return findNeighborsFromVector(queryVector, k, efSearch, allowedRIDs, guard);
+      return findNeighborsFromVector(queryVector, requestedK, efSearch, allowedRIDs, guard);
     } finally {
       if (!handedOffToExactSearch) {
         // Track search latency (convert nanos to ms for consistency)
@@ -11509,7 +10250,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   public boolean isPQSearchAvailable() {
     vectorIndex(); // the PQ codebooks are loaded with the locations (issue #6722)
-    final PQCodes held = pqCodes;
+    final VectorProductQuantization.PQCodes held = productQuantization.heldCodes();
     return held != null && held.quantization() != null;
   }
 
@@ -11520,7 +10261,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   public int getPQVectorCount() {
     vectorIndex(); // the PQ codebooks are loaded with the locations (issue #6722)
-    final PQVectors held = heldPQCodes();
+    final PQVectors held = productQuantization.heldPQCodes();
     return held != null ? held.count() : 0;
   }
 
@@ -11556,11 +10297,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // thread bounds it (issue #9896)
     final WorkGuard guard = WorkGuard.forCommandDeadline(null);
 
+    // What this search can answer from memory, taken before the graph is loaded or built below (issue #13296): the search this
+    // delegates to takes its own only after that, when a graph built from retired files would already look resident
+    final ImmutableGraphIndex fromMemory = graphAnsweringFromMemory();
+    failIfFileRetired(fromMemory);
+
     // Ensure graph is available (lazy-load from disk if needed)
     ensureGraphAvailable(guard);
 
     // Issue #3679: rebuild graph if needed (sync for first build or small graphs, async for large graphs)
-    rebuildGraphBeforeSearch(guard);
+    rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
     // Not under this index's lock: findNeighborsFromVector takes the database lock and then this one around its walk (issue
     // #11836), and held across the call this lock would be held while the search takes the database lock and while it waits
@@ -11568,7 +10314,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     try {
       // Perform scored search via findNeighborsFromVector (includes delta scan)
       final List<RID> resultRIDs;
-      if (graphIndex == null && deltaVectors.isEmpty()) {
+      if (graphIndex == null && deltaBuffer.isDeltaEmpty() && !scansWithoutGraph()) {
         resultRIDs = Collections.emptyList();
       } else {
         final List<Pair<RID, Float>> scoredResults = findNeighborsFromVector(queryVector, k, -1, null, guard);
@@ -11576,6 +10322,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
         for (final Pair<RID, Float> p : scoredResults)
           resultRIDs.add(p.getFirst());
       }
+      // A graph loaded or built from a file retired while this ran holds what could be read of it
+      failIfFileRetired(fromMemory);
 
       return new IndexCursor() {
         private int position = 0;
@@ -11631,6 +10379,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
           return this;
         }
       };
+    } catch (final NeedRetryException | QueryNotIdempotentException e) {
+      // A conflict the caller retries (a retired file, issue #13296), or a write refused under a query (issue #15253): not a failure
+      // of the index. Wrapped, no retry loop retries the first and the second is reported as the index's own
+      throw e;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error performing vector search", e);
       throw new IndexException("Error performing vector search", e);
@@ -11646,7 +10398,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // heap, and a pending row is one more resident `dimensions * 4` byte copy exactly like a buffered one. Whole,
     // not halved: the two populations are charged separately and an overlay is bounded by the transaction's write
     // set, while the buffer is bounded by nothing - so the buffer is where the pressure actually comes from.
-    return TransactionVectorOverlay.open(getDatabase(), this, vts, deltaPayloadCapacity());
+    return TransactionVectorOverlay.open(getDatabase(), this, vts, deltaBuffer.deltaPayloadCapacity());
   }
 
   /**
@@ -11663,9 +10415,135 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * the record, so a caller that hands a search result on without reading its record asks this instead, and reads no page for
    * it. It cannot see a record removed from its bucket behind the index's back (a crash, a restore): only reading the record
    * notices that one, and {@code REBUILD INDEX} repairs it.
+   * <p>
+   * A "no" is checked again under the read lock: the replay of an update tombstones the old vector and adds the new one while it
+   * holds the write lock ({@link #replayRemovalsAndBatch}), and the first read is lock-free, so it can land between the two and a record
+   * that is in the index before and after the commit would be dropped from a search result as stale.
    */
   public boolean hasLiveVector(final RID rid) {
-    return vectorIndex().getVectorIdsForRid(rid).length > 0;
+    return liveVectorIdsOf(rid).length > 0;
+  }
+
+  /**
+   * An opaque token naming the numbering the ids {@link #liveVectorIdsOf} answers are in: the location index they are read from.
+   * Every publication of the locations (a compaction, which renumbers every id, issue #5870, or a rebuild) puts in a new one, so
+   * two id sets are comparable only under the same token (issue #14881). The data file id does not tell: a compaction swaps the
+   * file before it publishes the new ids. A search result does not compare ids itself: it remembers the id it was scored by and
+   * {@link #isStillRanked} follows it across the publications (issue #15392).
+   */
+  public Object vectorIdNumbering() {
+    return vectorIndex();
+  }
+
+  /**
+   * The ids of the live vectors of {@code rid} in the committed index, empty when it holds none, under the same rules as
+   * {@link #hasLiveVector(RID)}. A delete takes the ids of its record out of the index in the commit that deletes it, and an
+   * insert is given ids of its own, so the ids tell a record from one that took its RID later (issue #14881); a search result is
+   * told so by the id it was scored by ({@link #isStillRanked}), not by these. A compaction renumbers every id (issue #5870),
+   * so ids are comparable only under one {@link #vectorIdNumbering()}.
+   */
+  public int[] liveVectorIdsOf(final RID rid) {
+    final int[] ids = vectorIndex().getVectorIdsForRid(rid);
+    if (ids.length > 0)
+      return ids;
+    lock.readLock().lock();
+    try {
+      return vectorIndex().getVectorIdsForRid(rid);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /**
+   * Whether a replicated entry that carries pages of this index is being applied on this node (issue #13369): the entry's pages reach
+   * the read cache one by one and the index learns of each vector page as it is applied, so a vector it answers can be of a record
+   * whose page the entry has not written yet (an insert), or already removed (a delete). Only reading the record tells that from a
+   * record that is there, so a caller that hands a search result on without reading its record (issue #10973) reads it while this
+   * holds. An entry that concluded published all its pages first.
+   */
+  public boolean hasReplicatedApplyInFlight() {
+    return replicatedAppliesInFlight.get() > 0;
+  }
+
+  /**
+   * Marks the start of the apply of a replicated entry that carries pages of this index, before its first page is written. Every
+   * call must be paired with one {@link #replicatedApplyConcluded()} in a finally: a mark left open keeps
+   * {@link #hasReplicatedApplyInFlight()} true for the life of the process.
+   */
+  @Override
+  public void replicatedApplyStarted() {
+    replicatedAppliesInFlight.incrementAndGet();
+  }
+
+  /**
+   * Ends the mark of {@link #replicatedApplyStarted()}, once the last page of the entry is published or the apply failed. Called from
+   * the finally that pairs it with the start.
+   */
+  @Override
+  public void replicatedApplyConcluded() {
+    replicatedAppliesInFlight.decrementAndGet();
+  }
+
+  /**
+   * Whether a commit that has not concluded yet put the vector of {@code rid} in this index (issue #13323): the vector is answered
+   * by a search, the record page is published only once that commit concludes, so the record may not be readable yet. A caller
+   * that hands a search result on without reading its record (issue #10973) reads this one now, and drops it when the read finds
+   * nothing. Ask it before {@link #hasLiveVector}: a "no" here means the commit has concluded, with its pages published or its
+   * vector taken back, so a vector that is still live is of a record that can be read.
+   */
+  public boolean isPutByCommitInFlight(final RID rid) {
+    return bulkPutsInFlight.get() > 0 || putsInFlight.containsKey(rid);
+  }
+
+  /**
+   * Whether a read of the record {@code rid}, about to be made by the calling thread, reads the state of the record a vector id
+   * of it stands for, so that what it reads may be kept in the index-scoped search cache under that id (issue #13396). Asked
+   * BEFORE the read, by a caller that has just seen the id live. Two reads do not:
+   * <ul>
+   * <li>one of a record whose vector a commit that has not concluded put: the id is live from the commit's first phase, the
+   * record page is published in its second, so the read can find the version before. Concluded, its pages are published (or its
+   * vector taken back, the id with it), and a read that starts after that finds the version the id stands for, or a later one
+   * whose commit has already tombstoned the id;</li>
+   * <li>one through a transaction that holds the record's page or a copy of the record: the page a transaction wrote, or pinned
+   * under {@code REPEATABLE_READ}, is its own image, which hides what other transactions commit there afterwards (issue #12644),
+   * so a search inside a transaction that wrote a record of its own next to the record reads the record as it was then.</li>
+   * </ul>
+   * The read still answers the search that makes it: only the cache, shared by every later search, is denied it.
+   */
+  boolean readsCommittedStateOf(final RID rid) {
+    if (isPutByCommitInFlight(rid))
+      return false;
+    final DatabaseInternal database = getDatabase();
+    final TransactionContext transaction = database.getTransactionIfExists();
+    if (transaction == null || !transaction.isActive())
+      return true;
+    if (transaction.holdsRecordCopy(rid))
+      return false;
+    if (!(database.getSchema().getBucketByIdIfExists(rid.getBucketId()) instanceof LocalBucket bucket))
+      return false;
+    return transaction.getPinnedPage(new PageId(database, bucket.getFileId(), (int) (rid.getPosition() / bucket.getMaxRecordsInPage())))
+        == null;
+  }
+
+  /** Marks {@code rid} as put by a commit in flight, before its vector becomes visible. See {@link #isPutByCommitInFlight}. */
+  void putInFlight(final RID rid) {
+    putsInFlight.merge(rid, 1, Integer::sum);
+  }
+
+  /** Marks every record as put by a commit in flight, for a replay that puts more records than it tracks. */
+  void bulkPutInFlight() {
+    bulkPutsInFlight.incrementAndGet();
+  }
+
+  /**
+   * Ends the in-flight marks of one journal, once: the first {@code count} RIDs of {@code rids}, and the index-wide mark when
+   * {@code bulk}. After the publication or the rollback.
+   */
+  void putsConcluded(final RID[] rids, final int count, final boolean bulk) {
+    for (int i = 0; i < count; i++)
+      putsInFlight.computeIfPresent(rids[i], (rid, replays) -> replays > 1 ? replays - 1 : null);
+    if (bulk)
+      bulkPutsInFlight.decrementAndGet();
   }
 
   /**
@@ -11674,7 +10552,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The result is read-only to the caller - see {@code TransactionVectorOverlay.augment}.
    */
   private List<DeltaVectorEntry> mergedDelta(final TransactionVectorOverlay overlay) {
-    final List<DeltaVectorEntry> committed = deltaVectors; // volatile snapshot
+    final List<DeltaVectorEntry> committed = deltaBuffer.deltaEntries(); // volatile snapshot
     return overlay == null ? committed : overlay.augment(committed);
   }
 
@@ -11702,9 +10580,147 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return count;
   }
 
+  /**
+   * Issue #13128: how many rows of {@code delta}, the buffer as a search merged it, the search can return although the graph
+   * {@code ordinalMap} describes has no node for them - the rows the delta merge contributes and the brute-force completion
+   * cannot, because it walks graph ordinals only. Together with the ordinals they are the most the graph and the buffer can
+   * answer between them, which is the budget the shortfall fallback has to be judged against.
+   * <p>
+   * Not counted: a row with an ordinal (a node of the graph, which a build left unreachable queued again in the buffer), a row
+   * tombstoned since it was queued, and a row whose vector the similarity cannot score (the all-zero one under COSINE), which no
+   * search returns, so the answer is not short of it. A row whose payload the buffer declined is counted: reading it back to ask
+   * would cost a page per row. A pending row of the calling transaction has no id and no ordinal, and counts like any other.
+   * <p>
+   * Linear in the buffer, with a binary search per row, so the caller asks only once the answer is short of the live count.
+   *
+   * @param guard the bound of the search, or {@code null}
+   */
+  int countDeltaOnlyRows(final List<DeltaVectorEntry> delta, final int[] ordinalMap, final WorkGuard guard) {
+    final VectorLocationIndex locations = vectorIndex();
+    final OrdinalLookup lookup = renumberedLookups.get(ordinalMap);
+    final boolean anyDeleted = locations.getDeletedCount() > 0;
+    int count = 0;
+    int scanned = 0;
+    for (final DeltaVectorEntry entry : delta) {
+      if (guard != null)
+        guard.checkPeriodically(++scanned);
+      if (entry.vectorId != TransactionVectorOverlay.PENDING_VECTOR_ID && ((anyDeleted && locations.isDeleted(entry.vectorId))
+          || ordinalMapHolds(ordinalMap, lookup, entry.vectorId)))
+        continue;
+      if (entry.vector != null && isUnscorable(entry.vector))
+        continue;
+      count++;
+    }
+    return count;
+  }
+
+  /**
+   * A plain allow-list answers with no more rows than it holds (issue #11765). The search narrowed it to the members in this
+   * bucket (allowListShare), so a filter spread over a type's buckets no longer leaves every sub-index short of the rows that are
+   * in the other buckets, with a scan of every bucket after its walk and a WARNING about a healthy graph. A predicate says
+   * nothing about how many rows it accepts, so it caps nothing.
+   */
+  private static int capByAllowList(final int expectedResults, final Set<RID> allowedRIDs) {
+    if (isPlainAllowList(allowedRIDs))
+      return Math.min(expectedResults, allowedRIDs.size());
+    return expectedResults;
+  }
+
+  /** An allow-list that names its members, which a predicate does not: the only kind whose members can be counted. */
+  private static boolean isPlainAllowList(final Set<RID> allowedRIDs) {
+    return allowedRIDs != null && !allowedRIDs.isEmpty() && !(allowedRIDs instanceof PredicateRidSet);
+  }
+
+  /**
+   * Issue #13149: how many rows a search restricted to the plain allow-list {@code allowedRIDs} can return from this index,
+   * counted up to {@code cap}: the live vectors of its members, without the ones the calling transaction superseded, plus the rows
+   * of its members the transaction wrote. A member with no vector here (a sparse property: the record does not carry it) is never
+   * answered, so a list mostly made of such members left every search short of the list's size, paying a completion scan that
+   * found nothing and logging a WARNING about a healthy graph.
+   * <p>
+   * The pending rows are counted, not left out: the answer holds them, so a budget without them would let each one hide a
+   * committed member the walk did not reach (the issue #13128 trap). Linear in the list, and asked only of a search already
+   * short, whose completion scan is linear in the list as well. Called under the search's read lock.
+   *
+   * @param guard the bound of the search
+   */
+  private int countAnswerableMembers(final Set<RID> allowedRIDs, final TransactionVectorOverlay overlay, final int cap,
+      final WorkGuard guard) {
+    int count = overlay == null ? 0 : overlay.pendingCountIn(allowedRIDs, cap);
+    final VectorLocationIndex locations = vectorIndex();
+    int examined = 0;
+    for (final RID rid : allowedRIDs) {
+      if (count >= cap)
+        break;
+      if (guard != null)
+        guard.checkPeriodically(++examined);
+      if (overlay != null && overlay.supersedes(rid))
+        continue;
+      count += locations.getVectorIdsForRid(rid).length;
+    }
+    return count;
+  }
+
   /** {@code overlay.supersededRIDs()}, or {@code null} when there is no overlay. */
   private static Set<RID> supersededRIDs(final TransactionVectorOverlay overlay) {
     return overlay == null ? null : overlay.supersededRIDs();
+  }
+
+  @Override
+  public boolean isReplayedAsBatch() {
+    return true;
+  }
+
+  /**
+   * Commit replay of one transaction's entries for this index: tombstones the vectors of {@code removedRids}, then adds the
+   * winners of the batch, in ONE section under the write lock, so that the removal of a record's old vector and the add of its new
+   * one are a single step for searches (issue #13229). Replayed apart, each under the lock on its own, a search taking the read
+   * lock between the two saw neither vector, and a record that is in the index before and after the commit was missing from it.
+   * <p>
+   * Only this index's own removals and adds are inside the section: the replay of the transaction's other indexes does not hold
+   * it, and a transaction that only adds, or only removes, takes the lock as it always did. Everything that must not run under the
+   * index lock is done before it, as {@link #putBatch} does: the locations are materialised (issue #6722) and the dimensions of an
+   * index sized on its first vector are derived from its records (issue #11141).
+   *
+   * @param removedRids the RIDs whose vectors this transaction retires, replayed first
+   * @param keysList    the key arrays of the vectors to add, as for {@link #putBatch}
+   * @param ridsList    the RIDs of the vectors to add
+   */
+  @Override
+  public void replayRemovalsAndBatch(final List<RID> removedRids, final List<Object[]> keysList, final List<RID> ridsList) {
+    if (removedRids.isEmpty()) {
+      putBatch(keysList, ridsList);
+      return;
+    }
+    if (keysList.isEmpty()) {
+      for (int i = 0; i < removedRids.size(); i++)
+        remove(null, removedRids.get(i), true);
+      return;
+    }
+
+    final long startTime = System.currentTimeMillis();
+    checkIdAllocatorIsComplete();
+    if (metadata.dimensions < 1)
+      deriveDimensionsFromData();
+
+    lock.writeLock().lock();
+    try {
+      // A removed record that the batch gives a vector again is re-embedded, not gone: its RID stays its own (issue #15392)
+      final RidHashSet replaced = new RidHashSet(ridsList.size());
+      for (int i = 0; i < ridsList.size(); i++)
+        replaced.add(ridsList.get(i));
+      replacedInReplay = replaced;
+      // the write lock is reentrant: each removal takes it again, and finds the locations materialised above
+      for (int i = 0; i < removedRids.size(); i++)
+        remove(null, removedRids.get(i), true);
+      putBatchUnderLock(keysList, ridsList);
+    } finally {
+      replacedInReplay = null;
+      lock.writeLock().unlock();
+    }
+
+    rebuildScheduler.scheduleInactivityRebuild();
+    metrics.addInsertLatency(System.currentTimeMillis() - startTime);
   }
 
   @Override
@@ -11758,7 +10774,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // index, not size the index a second time (issue #10993). Outside the decision lock: it reads records
         deriveDimensionsFromData();
         if (metadata.dimensions < 1)
-          sizeOnVector(vector.length);
+          sizeOnVector(vector.length, !replay);
       }
 
       if (vector.length != metadata.dimensions)
@@ -11809,8 +10825,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
           final int id = allocateVectorId();
           // Recorded as soon as the id is minted, not after the writes below succeed: forgetting an id that never
           // reached the location index is a no-op, while missing one that did is the leak this exists to close.
-          if (undo != null)
+          if (undo != null) {
             undo.recordAllocated(id);
+            // Before the vector is visible: a search that finds it finds it marked (issue #13323)
+            undo.recordPut(rid);
+          }
 
           // Persist vector to page (will be added to vectorIndex inside persistVectorWithLocation)
           persistVectorWithLocation(id, rid, vector);
@@ -11821,7 +10840,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // Skipping expensive O(log n) HNSW graph inserts during commit replay (issue #3864):
           // the inactivity rebuild timer will incorporate delta vectors into the graph.
           // The already-converted VectorFloat is reused so the search path never re-converts (issue #5391).
-          queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
+          deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
 
           if (graphState == GraphState.IMMUTABLE || graphState == GraphState.LOADING) {
             if (undo != null)
@@ -11838,7 +10857,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         }
 
         // Schedule inactivity rebuild timer outside the lock (issue #3737)
-        scheduleInactivityRebuild();
+        rebuildScheduler.scheduleInactivityRebuild();
       }
     } finally {
       // Track insert latency (only for actual writes, not transaction registration)
@@ -11858,14 +10877,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * learn it from this call, nor from a schema the leader ships (a commit of records ships none, only a schema change does): it
    * learns it from the vectors it replicates ({@link #deriveDimensionsFromData}), before its first search, graph build or put.
    *
-   * @param length the length of the vector being put
+   * <p>
+   * A first vector wider than {@code arcadedb.vectorIndex.maxDimensions} is refused like the same number declared when the
+   * index is created (issue #12822), and the index goes on waiting for its size. Only where the vector is first offered: a
+   * replayed one was accepted already, here or on another node, and {@link #deriveDimensionsFromData} takes whatever the
+   * records hold, so an index that got its size before the bound existed, or while it was higher, keeps it.
+   *
+   * @param length       the length of the vector being put
+   * @param checkedBound whether the length is held to the bound: false on a replay
    */
-  private void sizeOnVector(final int length) {
+  private void sizeOnVector(final int length, final boolean checkedBound) {
     synchronized (dimensionsDecisionLock()) {
       if (metadata.dimensions > 0 || !metadata.sizeOnFirstVector)
         return;
       if (length < 1)
         throw new IllegalArgumentException("A vector must have at least one component to size index '" + indexName + "'");
+      if (checkedBound)
+        LSMVectorIndexMetadata.checkDimensionsBound(length, getDatabase().getConfiguration());
       decideDimensions(length);
     }
   }
@@ -11919,24 +10947,93 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Takes the dimensions of an index still waiting for them from the first vector its records hold, and returns them, or 0
-   * when it holds none. A node that did not run the put (a follower applying replicated pages, a database reopened after a crash
-   * before the schema was saved) sees entries for vectors that lie in records, and needs the size to search or to build.
+   * Takes the dimensions of an index still waiting for them from the first vector its records hold, or the records of its
+   * siblings on the other buckets of the type, and returns them, or 0 when none of them holds one. A node that did not run the
+   * put (a follower applying replicated pages, a database reopened after a crash before the schema was saved) sees entries for
+   * vectors that lie in records, and needs the size to search or to build.
    */
   private int deriveDimensionsFromData() {
     if (metadata.dimensions > 0 || !metadata.sizeOnFirstVector)
       return metadata.dimensions;
 
+    // The size is one for the whole type, and the vectors that fix it may all lie in the buckets of the siblings: a bucket that
+    // holds none (empty, or only tombstones) must take it from them, or the first vector written into it sizes every sibling,
+    // the ones whose records hold vectors of another length included (issue #13214). This materialises the locations of every
+    // bucket index of the type, which the deferral of issue #6722 otherwise leaves to the first use of each: it is paid only
+    // while the size is undecided, once per bucket index, and it is what knowing whether the type holds a vector costs
+    final TypeIndex typeIndex = getTypeIndex();
+    final IndexInternal[] lookedAt = typeIndex != null ? typeIndex.getIndexesOnBuckets() : new IndexInternal[] { this };
+    for (final IndexInternal index : lookedAt)
+      if (index != this && index instanceof LSMVectorIndex other && other.metadata.dimensions > 0)
+        return takeDimensions(other.metadata.dimensions);
+
     // Nothing was added since the last look that found no vector: the answer is the same, and a search must not read the records
-    // again to be told so
+    // again to be told so. One id counter per index, not their sum: a compaction hands the ids of an index out again from 0
     // Materialised first: the id counter is only meaningful once the deferred load has run
-    final VectorLocationIndex locations = vectorIndex();
-    final int idsAtThisLook = nextId.get();
-    if (derivationMissedAtId == idsAtThisLook)
+    final int[] idsAtThisLook = new int[lookedAt.length];
+    boolean anyId = false;
+    for (int i = 0; i < lookedAt.length; i++)
+      if (lookedAt[i] instanceof LSMVectorIndex index) {
+        idsAtThisLook[i] = index.idsSeenByTheDerivation();
+        anyId |= idsAtThisLook[i] > 0;
+      }
+    final DerivationMiss lastMiss = derivationMiss;
+    if (lastMiss != null && lastMiss.isSameLook(lookedAt, idsAtThisLook))
       return 0;
 
     // Read BEFORE the decision lock is taken, and decided under it alone: the records are read through the location index and
     // the database, which a thread holding the lock of this index may be waiting on while it waits for the decision (putBatch)
+    int length = lengthOfAHeldVector();
+    for (int i = 0; length < 1 && i < lookedAt.length; i++)
+      if (lookedAt[i] != this && lookedAt[i] instanceof LSMVectorIndex other)
+        length = other.lengthOfAHeldVector();
+
+    if (length < 1) {
+      // said once: a search against an index that holds entries but no vector to size it on answers as an empty one
+      if (lastMiss == null && anyId)
+        LogManager.instance().log(this, Level.WARNING,
+            "Vector index '%s' waits for its dimensions and none of the first %d entries of its buckets leads to a vector: "
+                + "searches return no result until a vector is written", indexName, DIMENSIONS_DERIVATION_LIMIT);
+      derivationMiss = new DerivationMiss(lookedAt, idsAtThisLook);
+      return 0;
+    }
+
+    return takeDimensions(length);
+  }
+
+  /** The bucket indexes a look for the dimensions that found no vector read, and the id counter of each at that look. */
+  private record DerivationMiss(IndexInternal[] indexes, int[] ids) {
+    boolean isSameLook(final IndexInternal[] otherIndexes, final int[] otherIds) {
+      if (indexes.length != otherIndexes.length)
+        return false;
+      for (int i = 0; i < indexes.length; i++)
+        if (indexes[i] != otherIndexes[i] || ids[i] != otherIds[i])
+          return false;
+      return true;
+    }
+  }
+
+  /** Decides {@code length} unless a put decided in the meantime, whose answer wins, and returns the dimensions. */
+  private int takeDimensions(final int length) {
+    synchronized (dimensionsDecisionLock()) {
+      if (metadata.dimensions < 1 && metadata.sizeOnFirstVector)
+        decideDimensions(length);
+      return metadata.dimensions;
+    }
+  }
+
+  /** The vector ids this index handed out so far, once its locations are materialised: what a derivation that found nothing saw. */
+  private int idsSeenByTheDerivation() {
+    vectorIndex();
+    return nextId.get();
+  }
+
+  /**
+   * The length of the first vector a record of this index holds, among its first {@link #DIMENSIONS_DERIVATION_LIMIT} live
+   * entries, or 0. Decides nothing, and takes no lock but the one that materialises the locations.
+   */
+  private int lengthOfAHeldVector() {
+    final VectorLocationIndex locations = vectorIndex();
     final String vectorProperty = vectorPropertyName();
     final PrimitiveIterator.OfInt ids = locations.getAllVectorIds().filter(locations::isLive).iterator();
     int length = 0;
@@ -11954,23 +11051,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             e.getMessage());
       }
     }
-
-    if (length < 1) {
-      // said once: a search against an index that holds entries but no vector to size it on answers as an empty one
-      if (derivationMissedAtId == -1 && idsAtThisLook > 0)
-        LogManager.instance().log(this, Level.WARNING,
-            "Vector index '%s' waits for its dimensions and none of its first %d entries leads to a vector: searches return no "
-                + "result until a vector is written", indexName, DIMENSIONS_DERIVATION_LIMIT);
-      derivationMissedAtId = idsAtThisLook;
-      return 0;
-    }
-
-    synchronized (dimensionsDecisionLock()) {
-      // a put may have decided in the meantime, and its answer wins
-      if (metadata.dimensions < 1 && metadata.sizeOnFirstVector)
-        decideDimensions(length);
-      return metadata.dimensions;
-    }
+    return length;
   }
 
   /**
@@ -12071,7 +11152,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * lives in another class: were it to break, forgetting an allocated id and then restoring its tombstoned
    * location would publish an offset into a page the rollback has just discarded. (Assertions are on under
    * Surefire, whose {@code enableAssertions} defaults to true and which this build does not turn off, so the
-   * tripwire is live in every {@code mvn test} run - the same basis {@link #queueDeltaEntry} relies on.)
+   * tripwire is live in every {@code mvn test} run - the same basis {@link VectorDeltaBuffer#queueDeltaEntry} relies on.)
    * <p>
    * The second implicit dependency is in {@link #remove}: it resolves the ids to tombstone purely by RID through
    * {@code getVectorIdsForRid}, and {@code markDeleted} clears the id's presence bit before returning, so a RID
@@ -12130,13 +11211,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
           locations.forget(id);
           // A search that ran between the replay and the abort could have pulled the uncommitted vector into the
           // shared cache, where it would outlive the id itself (the same reason the delete path evicts, #5412).
-          evictFromSearchCaches(id);
+          searchCaches.evictFromSearchCaches(id);
         }
 
-        if (!deltaVectors.isEmpty()) {
+        if (!deltaBuffer.isDeltaEmpty()) {
           // Counted inside the predicate rather than by a recount afterwards, for the reason given in remove().
           final int[] releasedPayloads = new int[1];
-          deltaVectors.removeIf(entry -> {
+          deltaBuffer.removeDeltaEntriesIf(entry -> {
             if (!allocated.contains(entry.vectorId))
               return false;
             if (entry.vector != null)
@@ -12144,7 +11225,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             return true;
           });
           if (releasedPayloads[0] > 0)
-            deltaResidentPayloadsChanged(-releasedPayloads[0]);
+            deltaBuffer.deltaResidentPayloadsChanged(-releasedPayloads[0]);
         }
       }
 
@@ -12185,14 +11266,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
         for (final DeltaVectorEntry entry : undo.droppedDeltaEntries) {
           if (!locations.isLocationOf(entry.vectorId, entry.rid))
             continue;
-          deltaVectors.add(entry);
+          deltaBuffer.addDeltaEntryAsIs(entry);
           if (entry.vector != null)
             ++restoredPayloads;
           if (lifted != null)
             buffered.add(entry.vectorId);
         }
         if (restoredPayloads > 0)
-          deltaResidentPayloadsChanged(restoredPayloads);
+          deltaBuffer.deltaResidentPayloadsChanged(restoredPayloads);
       }
 
       // A full rebuild that published since the replay built its graph without the ids it read as deleted, so a lifted id
@@ -12202,7 +11283,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         for (int i = 0; i < undo.tombstonedCount; i++) {
           final int id = undo.tombstonedIds[i];
           if (lifted.contains(id) && !buffered.contains(id) && !graphHolds(id)) {
-            deltaVectors.add(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
+            deltaBuffer.addDeltaEntryAsIs(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
             buffered.add(id);
           }
         }
@@ -12288,78 +11369,88 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
     lock.writeLock().lock();
     try {
-      // See put(): opened before the first page write so the insert cursor is captured (issue #7931).
-      final VectorIndexReplayUndo undo = openReplayUndo();
-
-      for (int i = 0; i < keysList.size(); i++) {
-        final Object[] keys = keysList.get(i);
-        final RID rid = ridsList.get(i);
-
-        if (keys == null || keys.length == 0 || keys[0] == null)
-          continue;
-
-        final float[] vector;
-        if (keys[0] instanceof ComparableVector c)
-          vector = c.vector;
-        else {
-          try {
-            vector = VectorUtils.toFloatArray(keys[0], metadata.encoding);
-          } catch (final IllegalArgumentException e) {
-            // Drop the row but log loudly: putBatch runs during commit replay where the originating
-            // call site has long returned, so a swallowed conversion failure is the only thing
-            // separating an operator from silent index drift. The cause is preserved for triage.
-            LogManager.instance().log(this, Level.WARNING,
-                "Vector index '%s' skipping batch entry for %s: unsupported key type %s (%s)",
-                indexName, rid, keys[0].getClass().getSimpleName(), e.getMessage());
-            continue;
-          }
-        }
-
-        // The first vector of an index created to take its dimensions from it (issue #10915) - the one an index built over
-        // existing records meets first. Not in the lock-free part of put(): the lock order is the decision's, then the index's
-        if (metadata.dimensions < 1)
-          sizeOnVector(vector.length);
-
-        if (vector.length != metadata.dimensions) {
-          LogManager.instance().log(this, Level.WARNING,
-              "Vector index '%s' skipping batch entry for %s: %s of length %d does not match index dimension %d",
-              indexName, rid, keys[0].getClass().getSimpleName(), vector.length, metadata.dimensions);
-          continue;
-        }
-
-        final int id = allocateVectorId();
-        if (undo != null)
-          undo.recordAllocated(id);
-
-        persistVectorWithLocation(id, rid, vector);
-
-        final VectorFloat<?> vf = vts.createFloatVector(vector);
-
-        // Add to delta buffer for search visibility via mergeWithDeltaScan, reusing the already-converted
-        // VectorFloat so the search path never re-converts the whole buffer per query (issue #5391).
-        queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
-
-        mutationsSinceSerialize.incrementAndGet();
-        if (undo != null)
-          ++undo.mutationsCharged;
-      }
-
-      if (graphState == GraphState.IMMUTABLE || graphState == GraphState.LOADING) {
-        if (undo != null)
-          undo.recordGraphFlip(graphState);
-        this.graphState = GraphState.MUTABLE;
-      }
-
-      metrics.incrementInsertOperations(keysList.size());
+      putBatchUnderLock(keysList, ridsList);
     } finally {
       lock.writeLock().unlock();
     }
 
     // Schedule ONE inactivity rebuild for the entire batch (outside the lock)
-    scheduleInactivityRebuild();
+    rebuildScheduler.scheduleInactivityRebuild();
 
     final long elapsed = System.currentTimeMillis() - startTime;
     metrics.addInsertLatency(elapsed);
+  }
+
+  /** The body of {@link #putBatch}, run by a caller that holds the write lock and did the steps that precede it. */
+  private void putBatchUnderLock(final List<Object[]> keysList, final List<RID> ridsList) {
+    // See put(): opened before the first page write so the insert cursor is captured (issue #7931).
+    final VectorIndexReplayUndo undo = openReplayUndo();
+
+    for (int i = 0; i < keysList.size(); i++) {
+      final Object[] keys = keysList.get(i);
+      final RID rid = ridsList.get(i);
+
+      if (keys == null || keys.length == 0 || keys[0] == null)
+        continue;
+
+      final float[] vector;
+      if (keys[0] instanceof ComparableVector c)
+        vector = c.vector;
+      else {
+        try {
+          vector = VectorUtils.toFloatArray(keys[0], metadata.encoding);
+        } catch (final IllegalArgumentException e) {
+          // Drop the row but log loudly: putBatch runs during commit replay where the originating
+          // call site has long returned, so a swallowed conversion failure is the only thing
+          // separating an operator from silent index drift. The cause is preserved for triage.
+          LogManager.instance().log(this, Level.WARNING,
+              "Vector index '%s' skipping batch entry for %s: unsupported key type %s (%s)",
+              indexName, rid, keys[0].getClass().getSimpleName(), e.getMessage());
+          continue;
+        }
+      }
+
+      // The first vector of an index created to take its dimensions from it (issue #10915) - the one an index built over
+      // existing records meets first. Not in the lock-free part of put(): the lock order is the decision's, then the index's
+      // The bound on the dimensions is not asked here: this is the replay of a commit, whose first vector put() already sized
+      // the index on, or the copy of one another node accepted
+      if (metadata.dimensions < 1)
+        sizeOnVector(vector.length, false);
+
+      if (vector.length != metadata.dimensions) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Vector index '%s' skipping batch entry for %s: %s of length %d does not match index dimension %d",
+            indexName, rid, keys[0].getClass().getSimpleName(), vector.length, metadata.dimensions);
+        continue;
+      }
+
+      final int id = allocateVectorId();
+      if (undo != null) {
+        undo.recordAllocated(id);
+        // Before the vector is visible: a search that finds it finds it marked (issue #13323)
+        undo.recordPut(rid);
+      }
+
+      persistVectorWithLocation(id, rid, vector);
+
+      final VectorFloat<?> vf = vts.createFloatVector(vector);
+
+      // Add to delta buffer for search visibility via mergeWithDeltaScan, reusing the already-converted
+      // VectorFloat so the search path never re-converts the whole buffer per query (issue #5391).
+      deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
+
+      mutationsSinceSerialize.incrementAndGet();
+      if (undo != null)
+        ++undo.mutationsCharged;
+    }
+
+    if (graphState == GraphState.IMMUTABLE || graphState == GraphState.LOADING) {
+      if (undo != null)
+        undo.recordGraphFlip(graphState);
+      this.graphState = GraphState.MUTABLE;
+    }
+
+    metrics.incrementInsertOperations(keysList.size());
   }
 
   /**
@@ -12367,8 +11458,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * be read from the key it passed (issue #7971).
    * <p>
    * The removal itself never needed a key - {@link #remove(Object[], Identifiable, boolean)} resolves what to
-   * tombstone through the RID reverse index and ignores the key entirely - so this used to queue an all-zero
-   * placeholder. That placeholder could never equal the real vector of the {@code ADD} it was meant to retire, so
+   * tombstone through the RID reverse index and ignores the key entirely - so this used to queue a placeholder. That
+   * placeholder could never equal the real vector of the {@code ADD} it was meant to retire, so
    * {@code TransactionIndexContext}'s per-key dedup never collapsed the pair, and a transaction that rewrote one
    * record's embedding twice left TWO live {@code ADD} entries behind, under two different keys.
    * <p>
@@ -12383,10 +11474,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * <p>
    * {@code DocumentIndexer.updateDocument} already hands the previous key tuple to {@code remove()}, so the
    * truthful key is right there. Queuing it lets the existing dedup retire the superseding {@code ADD} exactly the
-   * way it does for every other index. The placeholder stays as the fallback for the callers that have no usable
-   * old value (a property that was not set, an unconvertible one): the {@code REMOVE} must still be queued, it just
-   * has nothing to coalesce with, and {@code TransactionIndexContext.commit()} drops the superseded entries by
-   * write order anyway.
+   * way it does for every other index. The placeholder, {@link #NO_VECTOR_REMOVAL_KEY}, stays as the fallback for the
+   * callers that have no usable old value (a property that was not set, an unconvertible one): the {@code REMOVE} must
+   * still be queued, it just has nothing to coalesce with, and {@code TransactionIndexContext.commit()} drops the
+   * superseded entries by write order anyway. The transaction keeps one entry per (key, RID) on this non-unique index,
+   * so the removals of different records under the shared placeholder stay distinct, and the placeholder is zero
+   * floats long, so it can never equal the key of an {@code ADD}, which always carries {@code dimensions} of them.
    */
   private ComparableVector removalKey(final Object[] keys) {
     if (keys != null && keys.length > 0 && keys[0] != null) {
@@ -12409,7 +11502,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // some future encoding therefore costs the dedup, not the delete.
         }
     }
-    return new ComparableVector(new float[metadata.dimensions]);
+    return NO_VECTOR_REMOVAL_KEY;
   }
 
   @Override
@@ -12462,7 +11555,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // a vector-indexed type O(index size), so bulk updates degraded quadratically.
         final List<Integer> deletedIds = new ArrayList<>();
         final VectorLocationIndex locations = vectorIndex();
-        for (final int vectorId : locations.getVectorIdsForRid(rid)) {
+        // Whatever ids it finds: a record whose vector a rebuild recovered from the record alone has no id here to find (issue #13148)
+        trackRemovalForRebuild(rid);
+        final int[] removedIds = locations.getVectorIdsForRid(rid);
+        // Before the tombstones: the RID is free for another record once this commit concludes, unless the same replay gives the
+        // record its new vector (issue #15392)
+        if (removedIds.length > 0 && (replacedInReplay == null || !replacedInReplay.contains(rid)))
+          recordVacated(rid);
+        for (final int vectorId : removedIds) {
           if (locations.isLocationOf(vectorId, rid)) {
             // Read the location BEFORE the tombstone releases it: un-tombstoning has to restore the exact offset,
             // and after markDeleted() it is no longer readable from the index (issue #7931).
@@ -12471,7 +11571,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             locations.markDeleted(vectorId);
             deletedIds.add(vectorId);
             // Do not let the shared search cache pin a vector that no longer exists (issue #5412)
-            evictFromSearchCaches(vectorId);
+            searchCaches.evictFromSearchCaches(vectorId);
           }
         }
 
@@ -12480,7 +11580,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           persistDeletionTombstones(deletedIds, rid);
 
           // Remove matching entries from delta buffer
-          if (!deltaVectors.isEmpty()) {
+          if (!deltaBuffer.isDeltaEmpty()) {
             // The payloads those entries held are gone with them, so the heap accounting has to give them back:
             // leaving it high would keep declining payloads for writes the buffer now has room for (issue #7357).
             // Counted inside the predicate rather than by a recount afterwards, because this runs on every delete
@@ -12488,7 +11588,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // removeIf() has already walked it (PR #7360 review). The holder array is what a lambda needs to
             // accumulate; the write lock is held throughout, so nothing else is reading the counter meanwhile.
             final int[] releasedPayloads = new int[1];
-            deltaVectors.removeIf(entry -> {
+            deltaBuffer.removeDeltaEntriesIf(entry -> {
               if (!entry.rid.equals(rid))
                 return false;
               if (entry.vector != null)
@@ -12498,7 +11598,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
               return true;
             });
             if (releasedPayloads[0] > 0)
-              deltaResidentPayloadsChanged(-releasedPayloads[0]);
+              deltaBuffer.deltaResidentPayloadsChanged(-releasedPayloads[0]);
           }
 
           // Phase 5+: Periodic rebuild strategy (amortizes cost over many operations)
@@ -12516,7 +11616,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             undo.mutationsCharged += deletedIds.size();
 
           // Schedule inactivity rebuild timer (issue #3737)
-          scheduleInactivityRebuild();
+          rebuildScheduler.scheduleInactivityRebuild();
         }
       } finally {
         lock.writeLock().unlock();
@@ -12546,7 +11646,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // scheduleCompaction() inside async().compact() flips AVAILABLE -> COMPACTION_SCHEDULED, so a second commit
       // arriving while one is still pending is a no-op instead of a queue of redundant rewrites.
-      ((DatabaseAsyncExecutorImpl) getDatabase().async()).compact(this);
+      DatabaseAsyncExecutorImpl.compactUnlessClosing(getDatabase(), this);
     } catch (final Exception e) {
       // Scheduling must never fail the commit that just succeeded - the file simply stays as it is and the next
       // commit, or an explicit COMPACT INDEX, picks it up. On a closing database (the async executor is already
@@ -12723,6 +11823,195 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return rid instanceof DatabaseRID ? rid : getDatabase().newRID(rid.getBucketId(), rid.getPosition());
   }
 
+  /**
+   * A neighbour that remembers the vector the search scored for it (issue #15392): its id, and the generation of the location
+   * index the id was read from. The generation and not the location index: a caller can keep a neighbour for as long as it
+   * likes, and must not keep a replaced location index, and through it every later one, alive with it. The search maps the vector to its RID while it holds the read lock, and the caller reads the record later: a
+   * commit in between can delete the record and give its RID to another, or give the record another vector, and the RID alone
+   * cannot tell. {@link #isStillRanked} can, from the id. To every other reader it is the pair it always was.
+   */
+  private static final class ScoredNeighbor extends Pair<RID, Float> {
+    private final LSMVectorIndex                 index;
+    private final VectorLocationIndex.Generation generation;
+    private final int                            vectorId;
+    /** {@link #vacancies} when the vector was scored: a RID vacated later is of another record, see {@link #recordVacated}. */
+    private final long                           vacanciesWhenScored;
+
+    private ScoredNeighbor(final RID rid, final Float distance, final LSMVectorIndex index,
+        final VectorLocationIndex.Generation generation, final int vectorId, final long vacanciesWhenScored) {
+      super(rid, distance);
+      this.index = index;
+      this.generation = generation;
+      this.vectorId = vectorId;
+      this.vacanciesWhenScored = vacanciesWhenScored;
+    }
+  }
+
+  /** Slots of {@link #vacatedAt}: a power of two. 8 KB an index, and a false "vacated" for one RID in 1024 vacated meanwhile. */
+  private static final int VACANCY_SLOTS = 1024;
+
+  /**
+   * Counts the times a record left this index for good: its vectors tombstoned by a commit that gives its RID no new one (a
+   * delete, or an update that takes the vector away), as opposed to an update that replaces the vector, where the record stays.
+   * With {@link #vacatedAt} it tells, for a search result whose scored vector is no longer live, a record an update re-embedded
+   * (the RID still names the record the search ranked, issue #13229) from a RID that was freed and can have been taken by another
+   * record since (issue #15392). The two cannot be told from the locations: both leave the RID with a vector of another id.
+   * <p>
+   * Kept by the index and not by the location index, so it runs on across a compaction or a rebuild. Never persisted: a search
+   * result does not outlive the process.
+   */
+  private final AtomicLong      vacancies = new AtomicLong();
+  /**
+   * For each slot a RID hashes to, the value {@link #vacancies} took when a RID of the slot was last vacated; 0 for never. A
+   * RID whose slot holds a value above the one a search result was scored at may have been vacated since: the answer is exact
+   * for "not vacated" and errs to "vacated" when another RID of the slot was, which costs the result a new search and never a
+   * wrong record. Written with the write lock held, BEFORE the tombstone, so a lock-free reader that finds the vector gone
+   * finds the stamp.
+   */
+  private final AtomicLongArray vacatedAt = new AtomicLongArray(VACANCY_SLOTS);
+  /** The RIDs the commit replay in progress gives a new vector to, so their removal is no vacancy. Guarded by the write lock. */
+  private RidHashSet            replacedInReplay;
+
+  private static int vacancySlot(final RID rid) {
+    return rid.hashCode() & (VACANCY_SLOTS - 1);
+  }
+
+  /**
+   * Notes that the vectors of {@code rid} are about to be tombstoned and the RID given no new one, see {@link #vacancies}.
+   * Called with the write lock held, before the first tombstone.
+   */
+  private void recordVacated(final RID rid) {
+    vacatedAt.set(vacancySlot(rid), vacancies.incrementAndGet());
+  }
+
+  private boolean mayHaveBeenVacatedSince(final RID rid, final long vacanciesThen) {
+    return vacatedAt.get(vacancySlot(rid)) > vacanciesThen;
+  }
+
+  /**
+   * The neighbour of a search for the vector {@code vectorId} of {@code locations}. A row the calling transaction has queued and
+   * not committed has no id in the committed index and nothing to be told from: it is a plain pair.
+   */
+  private Pair<RID, Float> scoredNeighbor(final RID rid, final int vectorId, final VectorLocationIndex locations,
+      final float distance) {
+    final RID bound = bindRid(rid);
+    return vectorId < 0 ? new Pair<>(bound, distance) : new ScoredNeighbor(bound, distance, this, locations.generation(), vectorId, vacancies.get());
+  }
+
+  /** {@code neighbor} at another distance (a rerank, a score on another scale): the same vector, so it keeps what it remembers. */
+  private static Pair<RID, Float> rescored(final Pair<RID, Float> neighbor, final float distance) {
+    return neighbor instanceof final ScoredNeighbor scored ?
+        new ScoredNeighbor(scored.getFirst(), distance, scored.index, scored.generation, scored.vectorId, scored.vacanciesWhenScored) :
+        new Pair<>(neighbor.getFirst(), distance);
+  }
+
+  /** The id of the vector the search scored for {@code neighbor}, or {@link TransactionVectorOverlay#PENDING_VECTOR_ID}. */
+  private static int scoredVectorIdOf(final Pair<RID, Float> neighbor) {
+    return neighbor instanceof final ScoredNeighbor scored ? scored.vectorId : TransactionVectorOverlay.PENDING_VECTOR_ID;
+  }
+
+  /**
+   * Whether the vector a search scored for {@code neighbor} is still the live vector of its RID (issue #15392). Asked AFTER the
+   * record was read: a delete takes the vector of its record out of the index in the commit that deletes it, and an update that
+   * gives the record another vector tombstones the old one, so a vector still live after the read proves the read found the
+   * record the search ranked, with the vector it was ranked by. A "no" means the distance of the neighbour is that of no vector
+   * the record at the RID has: the record was deleted, replaced by one that took its RID, or re-embedded.
+   * <p>
+   * The id is followed through every publication of the locations since the search: a compaction renumbers it (issue #5870), a
+   * rebuild keeps it. Only locations replaced by ones that cannot be reached from them (an index dropped, a load started over)
+   * tell nothing, and the neighbour is then taken as ranked, as it was before the check existed.
+   * <p>
+   * True for a neighbour that remembers no vector: a row the calling transaction wrote, which is answered from the transaction,
+   * or a pair no search of an {@code LSMVectorIndex} made.
+   */
+  public static boolean isStillRanked(final Pair<RID, Float> neighbor) {
+    return !(neighbor instanceof final ScoredNeighbor scored) || scored.index.holdsScoredVector(scored);
+  }
+
+  /**
+   * {@code neighbor} as long as its RID names the record the search ranked, or null once it may not (issue #15392). Asked AFTER
+   * the record was read, by whoever answers the record with the distance of the neighbour:
+   * <ul>
+   *   <li>the vector the search scored is still the live vector of the RID ({@link #isStillRanked}): the neighbour itself;</li>
+   *   <li>an update gave the record another vector since: the record is the one ranked, and is not dropped from an answer for
+   *   having been re-embedded while it was searched (issue #13229). The neighbour comes back bound to the vector the record has
+   *   now, at the distance it was ranked by, so a later {@link #isStillRanked} is asked of that one;</li>
+   *   <li>the vectors of the RID were tombstoned and the RID given no new one in the same commit (a delete), whatever holds the
+   *   RID now, or the index holds no vector for it: null. The record read is gone, or is another one that took the RID, and
+   *   its content must not be answered under this distance. See {@link #canBeRankedAgain}.</li>
+   * </ul>
+   * A neighbour that remembers no vector is answered as it is.
+   * <p>
+   * On a node that applies replicated pages every tombstone reads as a delete: the pages do not say which commit wrote them, so
+   * a record re-embedded there is searched again ({@link #canBeRankedAgain}) instead of followed.
+   */
+  public static Pair<RID, Float> followRankedRecord(final Pair<RID, Float> neighbor) {
+    return neighbor instanceof final ScoredNeighbor scored ? scored.index.follow(scored) : neighbor;
+  }
+
+  private Pair<RID, Float> follow(final ScoredNeighbor neighbor) {
+    if (holdsScoredVectorNow(neighbor))
+      return neighbor;
+    // Under the read lock: a commit replaces a vector, and a rebuild fills the generation it publishes, with the write lock held
+    lock.readLock().lock();
+    try {
+      if (holdsScoredVectorNow(neighbor))
+        return neighbor;
+      final RID rid = neighbor.getFirst();
+      final VectorLocationIndex locations = vectorIndex();
+      final int[] ids = locations.getVectorIdsForRid(rid);
+      if (ids.length == 0 || mayHaveBeenVacatedSince(rid, neighbor.vacanciesWhenScored))
+        return null;
+      int latest = ids[0];
+      for (int i = 1; i < ids.length; i++)
+        latest = Math.max(latest, ids[i]);
+      return new ScoredNeighbor(rid, neighbor.getSecond(), this, locations.generation(), latest, vacancies.get());
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /**
+   * Whether a new search can rank the record at the RID of {@code neighbor}, which {@link #followRankedRecord} just refused: the
+   * index holds a vector for the RID, of a record that took it (or of the record itself, where a re-embedding cannot be told from
+   * a delete). A search that drops the neighbour asks this to tell it from a record that is simply gone, and searches again
+   * instead of answering without a record that is there, by the distance of the vector it has.
+   */
+  public static boolean canBeRankedAgain(final Pair<RID, Float> neighbor) {
+    return neighbor instanceof final ScoredNeighbor scored && scored.index.hasLiveVector(scored.getFirst());
+  }
+
+  private boolean holdsScoredVector(final ScoredNeighbor neighbor) {
+    if (holdsScoredVectorNow(neighbor))
+      return true;
+    // A "no" is asked again under the read lock, as in hasLiveVector: a commit moves the locations while it holds the write lock,
+    // and a rebuild publishes a generation it is still filling from the one it replaces
+    lock.readLock().lock();
+    try {
+      return holdsScoredVectorNow(neighbor);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  private boolean holdsScoredVectorNow(final ScoredNeighbor neighbor) {
+    // read first: the generations only move forward, so the walk from the neighbour's own reaches this one or a later one
+    final VectorLocationIndex current = vectorIndex();
+    final VectorLocationIndex.Generation currentGeneration = current.generation();
+    VectorLocationIndex.Generation generation = neighbor.generation;
+    int vectorId = neighbor.vectorId;
+    while (generation != currentGeneration) {
+      final VectorLocationIndex.Succession succession = generation.succession();
+      if (succession == null)
+        return true;
+      vectorId = succession.idOf(vectorId);
+      if (vectorId < 0)
+        return false;
+      generation = succession.successor();
+    }
+    return current.isLocationOf(vectorId, neighbor.getFirst());
+  }
+
   public String getComponentName() {
     return mutable.getName();
   }
@@ -12735,6 +12024,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   ImmutableGraphIndex getGraphIndex() {
     return graphIndex;
+  }
+
+  /**
+   * Visible for tests: publishes {@code graph} as the resident graph, with no lock and no other state, so a test can release the
+   * graph under a reader the way a build that makes heap room, or the publish of an emptied index, does (issue #15710).
+   */
+  void setGraphIndexForTest(final ImmutableGraphIndex graph) {
+    this.graphIndex = graph;
   }
 
   @Override
@@ -13126,6 +12423,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
             indexName, vectorIndex().size(), ASYNC_REBUILD_MIN_GRAPH_SIZE);
         flushDeferredRebuild = true;
         markCloseTimeRebuildDeferred(gf);
+      } else if (needsBuild && getDatabase().getEmbedded() instanceof LocalDatabase local && local.isClosedForReopen()) {
+        // A close for reopen (HA snapshot install, idle close) refuses begin(), which the from-scratch build needs: the
+        // build would burn its whole CPU cost and then fail with DatabaseIsReopeningException, logging two SEVERE traces
+        // and persisting nothing. Defer to the next search on the reopened index instead, as the large-index arm does.
+        LogManager.instance().log(this, Level.FINE,
+            "Deferring graph build on close for index %s: the database is closing for reopen and refuses the build's transaction",
+            indexName);
+        flushDeferredRebuild = true;
+        markCloseTimeRebuildDeferred(gf);
       } else if (needsBuild) {
         try {
           LogManager.instance()
@@ -13150,6 +12456,160 @@ public class LSMVectorIndex implements Index, IndexInternal {
                 graphState);
       }
     }
+  }
+
+  boolean isDatabaseReadOnly() {
+    return getDatabase().getMode() == ComponentFile.MODE.READ_ONLY;
+  }
+
+  /**
+   * Settles a read-only database on having no graph (issue #15517): only the ordinal map is published, and searches compare the
+   * query with every vector in it. Called under {@link #graphBuildLock}.
+   */
+  private void publishScanWithoutGraph() {
+    final VectorLocationIndex locations = vectorIndex();
+    final int[] liveIds = locations.getAllVectorIds().filter(locations::isLive).sorted().toArray();
+    lock.writeLock().lock();
+    try {
+      ordinalToVectorId = liveIds;
+      graphState = GraphState.IMMUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+    if (liveIds.length > 0)
+      LogManager.instance().log(this, Level.WARNING,
+          "Vector index %s of database %s has no usable saved graph and the database is read-only: every search compares the "
+              + "query with all %d vectors. Open the database read-write and search the index once to build the graph",
+          indexName, getDatabase().getName(), liveIds.length);
+  }
+
+  private boolean scansWithoutGraph() {
+    return graphIndex == null && ordinalToVectorId.length > 0 && isDatabaseReadOnly();
+  }
+
+  /** The nearest {@code k} of all the vectors, nearest first. */
+  private List<Pair<RID, Float>> scanWithoutGraph(final float[] queryVector, final int k, final Set<RID> allowedRIDs,
+      final WorkGuard guard) {
+    final int[] ordinalMap = ordinalToVectorId;
+    final VectorLocationIndex locations = vectorIndex();
+    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
+    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(k, nearest.size()));
+    while (results.size() < k && !nearest.isEmpty()) {
+      final float distance = nearest.peekDistance();
+      final int vectorId = ordinalMap[nearest.poll()];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        results.add(scoredNeighbor(rid, vectorId, locations, distance));
+    }
+    return results;
+  }
+
+  /**
+   * Offers every vector to the group cap, nearest first. A full group turns rows away, so no number of nearest rows is known to
+   * be enough: the cap decides how far into them the search walks.
+   */
+  private void scanGroupedWithoutGraph(final GroupedSearchState state, final float[] queryVector, final Set<RID> allowedRIDs,
+      final float maxDistance, final WorkGuard guard) {
+    final int[] ordinalMap = ordinalToVectorId;
+    final VectorLocationIndex locations = vectorIndex();
+    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
+    for (int polled = 0; !nearest.isEmpty() && !state.isFull(); polled++) {
+      guard.checkPeriodically(polled);
+      final float distance = nearest.peekDistance();
+      if (distance >= maxDistance)
+        break;
+      final int vectorId = ordinalMap[nearest.poll()];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        state.admit(rid, vectorId, distance);
+    }
+  }
+
+  /**
+   * The PQ search of a graph small enough to be scanned (issue #15423): every live ordinal is scored on its PQ codes, which reads
+   * no stored vector, and the nearest are answered the way the walk answers its candidates. Without {@code reranker} they are
+   * the nearest {@code k} on the PQ scale; with it the nearest {@code rerankK} are scored again by it and the nearest {@code k}
+   * of those are kept, so the scan reads no more stored vectors than the walk re-ranks. Identical vectors have identical codes,
+   * so rows that tie with the query on the PQ scale are offered ahead of every farther row, which a walk does not guarantee
+   * (issue #14272).
+   *
+   * @param reranker the exact scorer of a re-ranked search, or null for the PQ scores alone
+   */
+  private List<Pair<RID, Float>> scanApproximateGraph(final CandidateScorer pqScorer, final CandidateScorer reranker, final int k,
+      final int rerankK, final Set<RID> allowedRIDs, final int[] ordinalMap, final TransactionVectorOverlay overlay,
+      final WorkGuard guard) {
+    final VectorLocationIndex locations = vectorIndex();
+    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
+    final float[] distances = new float[ordinalMap.length];
+    final int[] ordinals = new int[ordinalMap.length];
+    int size = 0;
+    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
+      guard.checkPeriodically(ordinal);
+      final RID rid = locations.getRid(ordinalMap[ordinal]);
+      if (rid == null || (overlay != null && overlay.supersedes(rid)) || (filtered && !allowedRIDs.contains(rid)))
+        continue;
+      final float score = pqScorer.ordinal(ordinal);
+      if (Float.isNaN(score))
+        continue;
+      distances[size] = scoreToDistance(metadata.similarityFunction, score);
+      ordinals[size++] = ordinal;
+    }
+    final ScoredCandidateCursor nearest = new ScoredCandidateCursor(distances, ordinals, size);
+
+    final int candidates = reranker != null ? Math.max(k, rerankK) : k;
+    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(candidates, size));
+    while (results.size() < candidates && !nearest.isEmpty()) {
+      float distance = nearest.peekDistance();
+      final int ordinal = nearest.poll();
+      if (reranker != null) {
+        // An unreadable vector (see exactScorer) is skipped rather than scored
+        final float score = reranker.ordinal(ordinal);
+        if (Float.isNaN(score))
+          continue;
+        distance = scoreToDistance(metadata.similarityFunction, score);
+      }
+      final int vectorId = ordinalMap[ordinal];
+      final RID rid = locations.getRid(vectorId);
+      if (rid != null)
+        results.add(scoredNeighbor(rid, vectorId, locations, distance));
+    }
+    if (reranker != null) {
+      results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
+      if (results.size() > k)
+        results.subList(k, results.size()).clear();
+    }
+    return results;
+  }
+
+  /**
+   * The distance of every vector from the query, payload being the ordinal. Kept in primitive arrays, so a row is built only for
+   * the candidates a search takes off the cursor.
+   */
+  private ScoredCandidateCursor scoreAllVectors(final float[] queryVector, final int[] ordinalMap, final Set<RID> allowedRIDs,
+      final WorkGuard guard) {
+    metrics.incrementBruteForceScans();
+    final VectorLocationIndex locations = vectorIndex();
+    final CandidateScorer scorer = candidateScorer(queryVector, vts.createFloatVector(queryVector), searchVectorValues(ordinalMap),
+        ordinalMap);
+    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
+    final float[] distances = new float[ordinalMap.length];
+    final int[] ordinals = new int[ordinalMap.length];
+    int size = 0;
+    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
+      guard.checkPeriodically(ordinal);
+      if (filtered) {
+        final RID rid = locations.getRid(ordinalMap[ordinal]);
+        if (rid == null || !allowedRIDs.contains(rid))
+          continue;
+      }
+      // An unreadable vector (see exactScorer) is skipped rather than scored
+      final float score = scorer.ordinal(ordinal);
+      if (Float.isNaN(score))
+        continue;
+      distances[size] = scoreToDistance(metadata.similarityFunction, score);
+      ordinals[size++] = ordinal;
+    }
+    return new ScoredCandidateCursor(distances, ordinals, size);
   }
 
   /**
@@ -13242,10 +12702,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
   @Override
   public synchronized void onSuperseded() {
     superseded = true;
-    cancelInactivityRebuildTimer();
+    rebuildScheduler.cancelInactivityRebuildTimer();
     // The buffer goes with this instance once the queries still holding it are done, and its successor charges its
     // own: left open, the payloads of every retired instance would be counted against the database for good (#12379)
-    deltaPayloadAccount.close();
+    deltaBuffer.closeDeltaPayloadAccount();
   }
 
   /**
@@ -13255,15 +12715,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   @Override
   public void releaseBackgroundResources() {
-    // Invalidate first so a concurrent timer thread that wins the monitor after
-    // cancelInactivityRebuildTimer() nulls inactivityTimer cannot bypass the isValid()
-    // guard and resurrect a fresh Timer.
+    // Invalidate first so a task already running on the inactivity scheduler, which wins the monitor after
+    // cancelInactivityRebuildTimer() cleared the armed one, cannot bypass the isValid() guard and arm another.
     valid = false;
-    cancelInactivityRebuildTimer();
+    rebuildScheduler.cancelInactivityRebuildTimer();
 
     // This instance is no longer the schema's (a close, a drop, a simulated crash): whatever its buffer still holds
     // stops counting against the heap share the vector indexes of the database have together (issue #12379)
-    deltaPayloadAccount.close();
+    deltaBuffer.closeDeltaPayloadAccount();
 
     // Shut down the dedicated graph build pool to cancel any in-progress build operations.
     // This interrupts ForkJoinPool workers inside jvector's GraphIndexBuilder.build(),
@@ -13310,50 +12769,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
       }
     }
 
-    // Cancel any in-progress async graph rebuild
-    final Thread rebuildThread = asyncRebuildThread;
-    if (rebuildThread != null && rebuildThread.isAlive()) {
-      rebuildThread.interrupt();
-      try {
-        rebuildThread.join(5000); // Wait up to 5 seconds for clean shutdown
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      if (rebuildThread.isAlive())
-        // The pool shutdownNow() above and this interrupt() are best-effort: if JVector's build code was in a
-        // stretch that does not check interruption, the thread outlives this close() call. It still holds its
-        // REBUILD_SEMAPHORE permit - only released in startAsyncGraphRebuild()'s own finally block once
-        // buildGraphFromScratch() actually returns - so surface that here rather than let it show up minutes
-        // later as an unrelated rebuild-permit timeout on a completely different index.
-        LogManager.instance().log(this, Level.WARNING,
-            "Async graph rebuild thread for index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold the JVM-wide REBUILD_SEMAPHORE permit until it finishes",
-            indexName);
-      asyncRebuildThread = null;
-      asyncRebuildInProgress = false;
-    }
+    rebuildScheduler.stopAsyncRebuildThread();
 
-    // The same for a build a search handed off (issue #9896): it may be queued for a rebuild permit, which an interrupt
-    // ends, or building on the pool shut down above. Ending it hands the ownership back and fails the search still
-    // waiting for it, if any, with the build's own error.
-    final Thread searchBuilder = searchBuildThread;
-    if (searchBuilder != null && searchBuilder.isAlive()) {
-      searchBuilder.interrupt();
-      try {
-        searchBuilder.join(5000);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      if (searchBuilder.isAlive())
-        LogManager.instance().log(this, Level.WARNING,
-            "Graph build thread started by a search on index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold a JVM-wide rebuild permit until it finishes", indexName);
-    }
+    rebuildScheduler.stopSearchBuildThread();
 
     // Release the pooled graph searchers (and the graph views they hold) - issue #5413.
-    final GraphSearcherPool searchers = searcherPool;
-    if (searchers != null)
-      searchers.clear();
+    searchCaches.releasePooledSearchers();
 
     // Issue #6657, closing a false-negative gap in the deferral flag above: flush() runs BEFORE this method, so
     // an async rebuild that flush() found already holding graphBuildLock - and therefore skipped marking, trusting
@@ -13371,7 +12792,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // closeDeferredRebuild=false via markUnusable()) or because new mutations arrived mid-build. Neither of those
     // is "flush() chose to defer", and rechecking unconditionally would overwrite that correct false with a
     // misleading true - mislabeling "close attempted a rebuild and it failed" as "close skipped the rebuild for
-    // performance". flushDeferredRebuild is set only inside flush()'s two skip branches and reset at the top of
+    // performance". flushDeferredRebuild is set only inside flush()'s three skip branches and reset at the top of
     // every flush(), so it answers exactly the question this recheck needs: did THIS close's flush() skip, not
     // just "is a rebuild still owed for some reason". As a side effect this also keeps the recheck from ever
     // firing on a path that never called flush() at all - LocalDatabase.closeInternal(true) (whole-database
@@ -13405,11 +12826,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // file rather than produce anything useful.
       residentLocations.clear();
       locationsMaterialized = true;
-      searchVectorCache = null; // Release the shared search cache (issue #5412)
-      searchBinaryCodes = null;
-      final GraphSearcherPool searchers = searcherPool;
-      if (searchers != null)
-        searchers.clear(); // Release the pooled graph searchers (issue #5413)
+      searchCaches.releaseSearchCaches(); // Release the shared search caches (issue #5412) and the pooled graph searchers (issue #5413)
       ordinalToVectorId = new int[0];
       currentInsertPageNum = -1;
 
@@ -13481,7 +12898,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // And the Product Quantization file next to it, which no component owns: left behind by every DROP INDEX of a PRODUCT
       // index, and by the load sweep of a replaced one (issue #11568 review)
-      discardProductQuantization();
+      productQuantization.discardProductQuantization();
 
       // NOTE: Metadata is now embedded in the schema JSON via toJSON() and is automatically
       // deleted when the schema is updated. We no longer need to delete separate .metadata.json files.
@@ -13515,7 +12932,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     stats.put("graphState", (long) graphState.ordinal()); // LOADING=0, IMMUTABLE=1, MUTABLE=2
     stats.put("graphNodeCount", graphIndex != null ? (long) graphIndex.getIdUpperBound() : 0L);
     stats.put("mutationsSinceRebuild", (long) mutationsSinceSerialize.get());
-    stats.put("asyncRebuildInProgress", asyncRebuildInProgress ? 1L : 0L);
+    rebuildScheduler.populateSchedulerStats(stats);
     stats.put("rebuildSnapshotGeneration", rebuildSnapshotGeneration);
     // The build cache the last graph build of this session ran with, in vectors, 0 before the first one. Below the corpus
     // size a build read the rest of its vectors back from pages; below what the configuration asks for, the heap gate of a
@@ -13546,18 +12963,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         (long) metadata.mutationsBeforeRebuild : (long) defaultMutationsThreshold);
     // The threshold actually used: the absolute one above, raised to a fraction of the graph size so a large
     // index is not fully rebuilt for a trickle of inserts (issue #5391).
-    stats.put("effectiveMutationsThreshold", (long) getEffectiveMutationsBeforeRebuild());
+    stats.put("effectiveMutationsThreshold", (long) rebuildPolicy.getEffectiveMutationsBeforeRebuild());
 
-    // Delta vectors cached in RAM for brute-force scan between rebuilds
-    stats.put("deltaVectorsCount", (long) deltaVectors.size());
-    // What the buffer costs the heap, as opposed to how many entries it holds: the two diverge once ingest
-    // outruns the rebuilds and the payload budget starts declining vectors (issue #7357).
-    stats.put("deltaResidentVectors", (long) deltaResidentPayloads.get());
-    stats.put("deltaResidentVectorsCapacity", (long) deltaPayloadCapacity());
+    deltaBuffer.populateDeltaStats(stats);
     // Bulk loads currently holding this index's speculative rebuild off (issue #7357). Exposed because a
     // suspension that is never lifted is otherwise invisible: the index simply stops rebuilding, with nothing in
     // the logs and no gauge moving, until the database is reopened.
-    stats.put("backgroundMaintenanceSuspensions", (long) backgroundMaintenanceSuspensions.get());
 
     // Nodes the build that produced the current graph could not link, which no beam search can return at any
     // efSearch and which the delta scan therefore has to serve (issues #5615, #7190). Answered from the field
@@ -13572,37 +12983,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         (long) unreachableOrdinals.length :
         manifestContent != null ? (long) manifestContent.unreachableOrdinals().length : 0L);
 
-    // The size-independent bound on that scan and the measured walk cost it is derived from (issue #6797).
-    // deltaScanBudget is Long.MAX_VALUE when the policy is off or no search has walked this graph yet, which is
-    // the same thing the engine means by it: nothing here will trigger a rebuild.
-    stats.put("graphWalkVisitedAvg", (long) graphWalkVisited);
-    final int scanBudget = deltaScanBudget();
-    stats.put("deltaScanBudget", scanBudget == Integer.MAX_VALUE ? Long.MAX_VALUE : (long) scanBudget);
-    // The amortization half of the same trigger: how much brute-force work the scans have cost since the last
-    // build, and what the next build is estimated to cost. The trigger needs BOTH the budget above to be
-    // exceeded and the first of these to have reached the second.
-    stats.put("deltaScanWorkSinceRebuild", deltaScanWorkSinceRebuild.get());
-    final ImmutableGraphIndex statsGraph = graphIndex;
-    stats.put("estimatedRebuildWork", statsGraph != null ? estimateRebuildWork(statsGraph.size()) : 0L);
-    stats.put("deltaScanWorkTarget",
-        statsGraph != null ? deltaScanWorkTarget(statsGraph.size(), maxDeltaScanRatio()) : 0L);
+    rebuildPolicy.populateRebuildPolicyStats(stats);
 
     // Populate metrics from LSMVectorIndexMetrics
     metrics.populateStats(stats);
 
-    // Index-scoped search cache shared by every query (issue #5412), and the only authority on the vector cache
-    // counters. A hit ratio well below 1 on a steady workload means the working set does not fit: raise
-    // arcadedb.vectorIndex.searchCacheSize. The counters are striped per thread and so are approximate under
-    // concurrency - see VectorCache for why they cannot be atomic (issue #5577).
-    final FlatVectorCache searchCache = searchVectorCache;
-    stats.put("searchVectorCacheCapacity", searchCache != null ? (long) searchCache.capacity() : 0L);
-    // The one-bit codes a BINARY index scores its searches on (issue #10968): 0 for every other quantization
-    final BinaryCodeCache searchCodes = searchBinaryCodes;
-    stats.put("searchBinaryCodeCacheCapacity", searchCodes != null ? (long) searchCodes.capacity() : 0L);
-    final GraphSearcherPool searchers = searcherPool;
-    stats.put("pooledGraphSearchers", searchers != null ? (long) searchers.size() : 0L);
-    stats.put("vectorCacheHits", searchCache != null ? searchCache.getHits() : 0L);
-    stats.put("vectorCacheMisses", searchCache != null ? searchCache.getMisses() : 0L);
+    searchCaches.populateSearchCacheStats(stats);
 
     // Width of the pool that builds the graph (issue #5577). Report the width the next build would use, not the
     // one of the live pool, so the effect of changing the setting is visible before a rebuild rather than after.
@@ -13746,7 +13132,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   public void compactAfterRebuild() throws IOException, InterruptedException {
     if (metadata.quantizationType == VectorQuantizationType.PRODUCT)
-      discardProductQuantization();
+      productQuantization.discardProductQuantization();
     if (scheduleCompaction())
       compact();
   }
@@ -13788,7 +13174,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (live != 1)
       return false;
 
-    final VectorQuantizationMetadata qmeta = (VectorQuantizationMetadata) quantizeVector(vector);
+    final VectorQuantizationMetadata qmeta = VectorQuantizer.quantize(metadata.quantizationType, vector);
     if (qmeta == null)
       return true;
     final long offsetAndFlag = locations.getOffsetAndFlag(liveId);
@@ -13798,7 +13184,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         VectorLocationIndex.isCompactedOf(offsetAndFlag));
     final byte[] written = qmeta instanceof VectorQuantizationMetadata.Int8QuantizationMetadata int8 ? int8.quantized :
         ((VectorQuantizationMetadata.BinaryQuantizationMetadata) qmeta).packed;
-    return stored != null && Arrays.equals(stored, dequantizeVector(written, qmeta));
+    return stored != null && Arrays.equals(stored, VectorQuantizer.dequantize(written, qmeta));
   }
 
   /**
@@ -14205,7 +13591,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * <p>
    * The transaction keeps one entry per (key, RID), so a {@code REMOVE} queued under the same key as the {@code ADD} that
    * follows it is displaced by that {@code ADD} and never reaches the index. The record's own vector is therefore the
-   * wrong key, and so is {@link #removalKey}'s all-zero placeholder: an all-zero vector is a valid embedding under
+   * wrong key, and so would an all-zero one be: an all-zero vector is a valid embedding under
    * EUCLIDEAN (issue #8962). NaN components are refused by {@code put()} before anything is queued, so no {@code ADD}
    * key can equal this one. The key is otherwise unused: {@code remove()} resolves what to tombstone by RID alone.
    */
@@ -14279,7 +13665,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // index comes out of a rebuild with its working set already resident instead of cold (issue #5412).
       final RandomAccessVectorValues vectors = ArcadePageVectorValues.forSearch(getDatabase(), metadata.dimensions,
           vectorProp,
-          vectorIndex(), ordinalToVectorId, this, getSearchVectorCache());
+          vectorIndex(), ordinalToVectorId, this, searchCaches.getSearchVectorCache());
 
       // Single read, not a check-then-use, and this runs on the thread that owns the initial build while the
       // index is UNAVAILABLE (no concurrent COMPACT INDEX possible) - intentionally left out of #6536's
@@ -14370,6 +13756,100 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return locationsMaterialized;
   }
 
+  /** Whether the deferred location load of issue #6722 has already happened. */
+  boolean areLocationsMaterialized() {
+    return locationsMaterialized;
+  }
+
+  /** Whether the current thread holds this index's write lock. */
+  boolean isWriteLockedByCurrentThread() {
+    return lock.isWriteLockedByCurrentThread();
+  }
+
+  /**
+   * The drop half of the demotion of the resident graph (#15592, spec note 4): swaps the on-heap graph for its persisted
+   * twin under the write lock, unless a build published another graph meanwhile. The caller has decided and holds no lock.
+   *
+   * @return false when the resident graph is no longer {@code resident}, and nothing was changed
+   */
+  boolean demoteResidentGraph(final ImmutableGraphIndex resident, final OnDiskGraphIndex twin) {
+    lock.writeLock().lock();
+    try {
+      if (graphIndex != resident)
+        return false; // a build published another graph meanwhile: this decision was about the one it replaced
+      // Nothing mutates a published graph in place (graphIndex is only ever assigned a whole new graph, and
+      // deletes are answered by LiveVectorBitsFilter and the orphan set, not by editing the graph), so the twin
+      // is the same graph and ordinalToVectorId and graphUnreachableOrdinals stay valid untouched. Searchers
+      // already checked out keep the old graph until they return and are then dropped by the pool's identity
+      // check, exactly as when a build publishes.
+      // The twin is never closed on replacement, like every OnDiskGraphIndex this index has published (a
+      // reopened session, the storeVectorsInGraph reload): it reads through the page manager and holds no file
+      // handle or other resource that outlives the garbage collector's reach.
+      graphIndex = twin;
+      persistedGraphSource = null;
+      rebuildPolicy.onResidentGraphDemoted();
+      searchCaches.releasePooledSearchers();
+      return true;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** The counters of this index. */
+  LSMVectorIndexMetrics metrics() {
+    return metrics;
+  }
+
+  /** The mutations since the graph was last built or serialized. */
+  int mutationsSinceSerializeValue() {
+    return mutationsSinceSerialize.get();
+  }
+
+  /** The state of the graph: whether it is being built, needs a build, or is published. */
+  GraphState graphState() {
+    return graphState;
+  }
+
+  /** Whether {@code graph} is the graph whose persisted copy is certified to be the same graph. */
+  boolean isPersistedGraphSource(final ImmutableGraphIndex graph) {
+    return graph == persistedGraphSource;
+  }
+
+  /** When the resident graph was published, in milliseconds. */
+  long graphPublishedAtMs() {
+    return graphPublishedAtMs;
+  }
+
+  /** Whether a schema reload retired this instance (issue #8310). */
+  boolean isSuperseded() {
+    return superseded;
+  }
+
+  /** The rebuild thresholds, the delta-scan budget and the heap admission of the builds (#15592). */
+  VectorRebuildPolicy rebuildPolicy() {
+    return rebuildPolicy;
+  }
+
+  /** The async, search-started and inactivity builds, and the permit waits of their threads (#15592). */
+  VectorRebuildScheduler rebuildScheduler() {
+    return rebuildScheduler;
+  }
+
+  /** The delta buffer, the count of its resident payloads and their share of the heap (#15592). */
+  VectorDeltaBuffer deltaBuffer() {
+    return deltaBuffer;
+  }
+
+  /** The search caches, the pool of graph searchers and their share of the heap (#15592). */
+  VectorSearchCaches searchCaches() {
+    return searchCaches;
+  }
+
+  /** The next vector id this index hands out: one past the highest id ever assigned. */
+  int nextIdValue() {
+    return nextId.get();
+  }
+
   /** The location index as it stands, WITHOUT materialising it - the one raw read a test needs (issue #6722). */
   VectorLocationIndex residentLocationsForTest() {
     return residentLocations;
@@ -14379,17 +13859,60 @@ public class LSMVectorIndex implements Index, IndexInternal {
     afterLiveSetReadForTest = hook;
   }
 
+  void setBeforeOrdinalWalkForTest(final Runnable hook) {
+    beforeOrdinalWalkForTest = hook;
+  }
+
+  void setAfterOrdinalWalkForTest(final Runnable hook) {
+    afterOrdinalWalkForTest = hook;
+  }
+
+  void setAfterPagesParsedForTest(final Runnable hook) {
+    afterPagesParsedForTest = hook;
+  }
+
+  void setAfterBuildPoolTakenForTest(final Runnable hook) {
+    afterBuildPoolTakenForTest = hook;
+  }
+
+  /** The pool graph builds run on, or null before the first build created it (issue #14000). */
+  ForkJoinPool getGraphBuildPoolForTest() {
+    return graphBuildPool;
+  }
+
+  /**
+   * Visible for tests: re-arms the issue #3722 document scan as a fresh load of the index does. A test that makes the pages lose
+   * an entry after the index was loaded models what a load would find (issue #11938).
+   */
+  void rearmDocumentScanForTest() {
+    documentScanFoundNothing = false;
+  }
+
+  /** The bound of {@link #removedDuringRebuild}, which a test cannot reach with a million removals. */
+  void setMaxTrackedRemovalsForTest(final int max) {
+    maxTrackedRemovals = max;
+  }
+
   void setBeforeOnDiskGraphSwapForTest(final Runnable hook) {
     beforeOnDiskGraphSwapForTest = hook;
+  }
+
+  void setBeforeSearchLocksForTest(final Runnable hook) {
+    beforeSearchLocksForTest = hook;
   }
 
   /** Whether the resident graph has a node for {@code vectorId}. */
   private boolean graphHolds(final int vectorId) {
     final int[] ordinalMap = ordinalToVectorId;
-    if (ordinalMap == null)
-      return false;
-    // A map a renumbering compaction translated holds -1 entries and is not sorted (issue #9241)
-    final OrdinalLookup lookup = renumberedLookups.get(ordinalMap);
+    return ordinalMap != null && ordinalMapHolds(ordinalMap, renumberedLookups.get(ordinalMap), vectorId);
+  }
+
+  /**
+   * Whether {@code ordinalMap} has an ordinal for {@code vectorId}. {@code lookup} is the one of {@code ordinalMap} when a
+   * renumbering compaction translated it, {@code null} otherwise: such a map holds -1 entries and is not sorted, so it cannot be
+   * binary searched (issue #9241).
+   */
+  private static boolean ordinalMapHolds(final int[] ordinalMap, final OrdinalLookup lookup, final int vectorId) {
     return (lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId)) >= 0;
   }
 
@@ -14397,14 +13920,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
   DeltaVectorEntry takeDeltaEntryForTest(final int vectorId) {
     lock.writeLock().lock();
     try {
-      for (final DeltaVectorEntry entry : deltaVectors)
-        if (entry.vectorId == vectorId) {
-          deltaVectors.remove(entry);
-          if (entry.vector != null)
-            deltaResidentPayloadsChanged(-1);
-          return entry;
-        }
-      return null;
+      return deltaBuffer.takeDeltaEntry(vectorId);
     } finally {
       lock.writeLock().unlock();
     }
@@ -14451,6 +13967,58 @@ public class LSMVectorIndex implements Index, IndexInternal {
     applyReplicatedPageUpdate(page, true);
   }
 
+  @Override
+  public boolean needsAppliedPages() {
+    return true;
+  }
+
+  /** After the posting logs of the sparse indexes. */
+  @Override
+  public int applyOrder() {
+    return 1;
+  }
+
+  @Override
+  public void entryApplied(final List<MutablePage> pages, final boolean recovery) {
+    applyReplicatedPageUpdates(pages, !recovery);
+  }
+
+  /**
+   * Applies the pages of this index that one replicated or recovered transaction wrote, in the order a parse of the files
+   * reads them: the compacted file first, then the mutable one, each by ascending page number (issue #13216).
+   * <p>
+   * The order matters because the location index applies an entry over whatever it holds, and a live entry read after a
+   * tombstone of the same id lifts it (LSM merge-on-read, see {@link VectorLocationIndex#addOrUpdate}). A transaction lists
+   * its pages in no particular order, so a page holding the live entry of an id applied after the later page holding its
+   * tombstone brought the superseded vector back. Ids are only ever appended, so page order is write order.
+   *
+   * @param pages    the pages of this index the transaction wrote; reordered in place
+   * @param fromPeer see {@link #applyReplicatedPageUpdate(MutablePage, boolean)}
+   */
+  public void applyReplicatedPageUpdates(final List<MutablePage> pages, final boolean fromPeer) {
+    if (pages.size() > 1) {
+      final LSMVectorIndexCompacted compacted = compactedSubIndex;
+      sortInParseOrder(pages, compacted != null ? compacted.getFileId() : -1);
+    }
+    for (int i = 0; i < pages.size(); i++)
+      applyReplicatedPageUpdate(pages.get(i), fromPeer);
+  }
+
+  /**
+   * Sorts the pages of one index in the order a parse of its files reads them: the pages of the compacted file first, then the
+   * others, each by ascending page number.
+   *
+   * @param compactedFileId the file id of the compacted sub-index, or -1 when the index has none
+   */
+  static void sortInParseOrder(final List<MutablePage> pages, final int compactedFileId) {
+    pages.sort((a, b) -> {
+      final boolean aCompacted = a.getPageId().getFileId() == compactedFileId;
+      if (aCompacted != (b.getPageId().getFileId() == compactedFileId))
+        return aCompacted ? -1 : 1;
+      return Integer.compare(a.getPageId().getPageNumber(), b.getPageId().getPageNumber());
+    });
+  }
+
   /**
    * @param page     The page that was just replicated or recovered and written
    * @param fromPeer true for a page written on another node, false for this database's own WAL replayed while it opens.
@@ -14459,6 +14027,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *                 counting them here would charge them twice
    */
   public void applyReplicatedPageUpdate(final MutablePage page, final boolean fromPeer) {
+    // The WAL replay of an open runs before anything has read the locations, and the deferred parse of issue #6722 reads
+    // every page once the replay is over, in page order, which is what the entries mean (issue #13216). Materialising them
+    // here instead parsed pages the replay had not reached yet, and patching that map page by page in the order the WAL
+    // entries list their pages let a page holding the live entry of an id, applied after the page holding its tombstone,
+    // bring the superseded vector back: the first open counted it as live, the next one did not. The parse also derives the
+    // id allocator from every id it reads, so nothing is owed here.
+    if (!fromPeer && !locationsMaterialized)
+      return;
+
     try {
       final int pageNum = page.getPageId().getPageNumber();
       final int fileId = page.getPageId().getFileId();
@@ -14582,6 +14159,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
             }
           }
 
+          // A tombstone is the removal of the record on a node that does not replay the commit itself: a rebuild running here
+          // must know it as remove() lets it know (issue #13148)
+          if (deleted) {
+            trackRemovalForRebuild(rid);
+            // Before the tombstone. A page does not say whether the commit that wrote it gave the record another vector, so a
+            // tombstone that takes a live vector away reads as a delete here (issue #15392, see followRankedRecord)
+            if (locations.isLive(id))
+              recordVacated(rid);
+          }
+
           // Update VectorLocationIndex with this entry's absolute file offset
           // LSM semantics: later entries override earlier ones
           locations.addOrUpdate(id, isCompacted, entryFileOffset, rid, deleted);
@@ -14593,7 +14180,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
               if (queued.add(id)) {
                 // No payload: deltaVectorOf() reads the vector back when a search scores the entry, and skips the entry
                 // when it cannot - the record this transaction carries may not be applied yet, or already deleted
-                queueDeltaEntry(new DeltaVectorEntry(id, rid, null));
+                deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, null));
                 ++inserted;
               }
             }
@@ -14602,19 +14189,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
               tombstoned = new IntHashSet();
             if (tombstoned.add(id)) {
               // Do not let the shared search cache pin a vector that no longer exists (issue #5412)
-              evictFromSearchCaches(id);
+              searchCaches.evictFromSearchCaches(id);
             }
           }
         }
 
         final int removed = tombstoned == null ? 0 : tombstoned.size();
-        if (removed > 0 && !deltaVectors.isEmpty()) {
+        if (removed > 0 && !deltaBuffer.isDeltaEmpty()) {
           // The delta entries of the ids this page tombstoned leave the buffer, as remove() drops them: otherwise every
           // search scans and skips them, and they hold their payload until the next rebuild (issue #7357). One pass for
           // the whole page, where remove() makes one per deleted record; the buffer it walks is bounded by the rebuilds.
           final IntHashSet dropped = tombstoned;
           final int[] releasedPayloads = new int[1];
-          deltaVectors.removeIf(entry -> {
+          deltaBuffer.removeDeltaEntriesIf(entry -> {
             if (!dropped.contains(entry.vectorId))
               return false;
             if (entry.vector != null)
@@ -14622,7 +14209,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             return true;
           });
           if (releasedPayloads[0] > 0)
-            deltaResidentPayloadsChanged(-releasedPayloads[0]);
+            deltaBuffer.deltaResidentPayloadsChanged(-releasedPayloads[0]);
         }
 
         if (inserted + removed > 0) {
@@ -14639,7 +14226,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // on a node nobody searches, which keeps the buffer bounded there, and a follower promoted to leader takes over a
       // graph that already holds everything it replicated.
       if (mutated)
-        scheduleInactivityRebuild();
+        rebuildScheduler.scheduleInactivityRebuild();
 
       LogManager.instance()
           .log(this, Level.FINE, "Applied replicated page update: pageNum=%d, fileId=%d, isCompacted=%b, entries=%d",
@@ -14728,9 +14315,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * the last collection of the old generation. The build cache used to take those bytes, the searches running next to the
    * build then filled their caches into them, and a 2 GB heap ran out while a server built the graphs of a 768-dimension
    * corpus. The whole capacity of the database's search caches is now taken off the available heap before the 90% cap
-   * applies ({@link #availableHeapNetOfSearchCaches(long)}), as {@link #affordableSearchCacheEntries} charges it among the
-   * search caches (issue #12391). The heap gates of a build ({@link #fitSearchBuildToHeap(int, long, long)},
-   * {@link #admitOnlineRebuild(long, long, boolean)}) take the same charge. The share of the ceiling is left as it is, so an
+   * applies ({@link VectorSearchCaches#availableHeapNetOfSearchCaches(long)}), as {@link VectorSearchCaches#affordableSearchCacheEntries} charges it among the
+   * search caches (issue #12391). The heap gates of a build ({@link VectorRebuildPolicy#fitSearchBuildToHeap(int, long, long)},
+   * {@link VectorRebuildPolicy#admitOnlineRebuild(long, long, boolean)}) take the same charge. The share of the ceiling is left as it is, so an
    * embedded and a served build still agree (issue #7146).
    *
    * @param expectedSize number of vectors the build will walk
@@ -14766,270 +14353,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return ArcadePageVectorValues.DEFAULT_CACHE_SIZE;
 
     final long heapBudget = VectorHeapBudget.buildCacheBudgetBytes(heapPercent, maxHeap,
-        availableHeapNetOfSearchCaches(availableHeap));
+        searchCaches.availableHeapNetOfSearchCaches(availableHeap));
     final long affordable = Math.max(ArcadePageVectorValues.DEFAULT_CACHE_SIZE,
         heapBudget / VectorHeapBudget.bytesPerCachedVector(metadata.dimensions));
     final long wanted = Math.max(1, expectedSize);
 
     return (int) Math.min(Math.min(affordable, wanted), Integer.MAX_VALUE / 2);
-  }
-
-  /**
-   * Returns the cache of materialized vectors shared by every search on this index (issue #5412), growing it
-   * when the corpus has outgrown the current capacity. Capacity only ever moves in powers of two, so a growing
-   * index reallocates O(log n) times over its whole lifetime.
-   *
-   * @return the shared cache, or {@code null} when caching is disabled by configuration
-   */
-  FlatVectorCache getSearchVectorCache() {
-    return getSearchVectorCache(VectorHeapBudget::availableHeapBytes);
-  }
-
-  /**
-   * {@link #getSearchVectorCache()} against the heap reading the caller supplies, so a test can pin it.
-   *
-   * @param availableHeap read only when the cache may grow, as {@link VectorHeapBudget#availableHeapBytes()}
-   */
-  FlatVectorCache getSearchVectorCache(final LongSupplier availableHeap) {
-    final FlatVectorCache cache = searchVectorCache;
-    final int wanted = searchCacheCapacity(FlatVectorCache.bytesPerVector(metadata.dimensions), FlatVectorCache.MAX_CAPACITY,
-        cache != null ? cache.capacity() : 0, false, availableHeap);
-    if (wanted <= 0)
-      return null;
-
-    if (cache != null && cache.capacity() >= wanted)
-      return cache;
-
-    // Decided again under the lock every sizing takes (issue #12391): two indexes growing at once each read a budget the
-    // other was about to take, and both caches went past it
-    synchronized (SEARCH_CACHE_SIZING_LOCK) {
-      final FlatVectorCache current = searchVectorCache;
-      final int decided = searchCacheCapacity(FlatVectorCache.bytesPerVector(metadata.dimensions),
-          FlatVectorCache.MAX_CAPACITY, current != null ? current.capacity() : 0, false, availableHeap);
-      if (decided <= 0)
-        return current;
-      if (current != null && current.capacity() >= decided)
-        return current;
-      final FlatVectorCache grown = new FlatVectorCache(metadata.dimensions, decided);
-      searchVectorCache = grown;
-      return grown;
-    }
-  }
-
-  /**
-   * Drops {@code vectorId} from both search caches: the materialized vectors and the BINARY codes (issue #10968). Called
-   * wherever a vector stops existing, so neither cache pins it.
-   */
-  private void evictFromSearchCaches(final int vectorId) {
-    final FlatVectorCache cache = searchVectorCache;
-    if (cache != null)
-      cache.remove(vectorId);
-    final BinaryCodeCache codes = searchBinaryCodes;
-    if (codes != null)
-      codes.remove(vectorId);
-  }
-
-  /**
-   * Returns the one-bit codes shared by every search on a BINARY index (issue #10968), growing them when the vector ids
-   * have outgrown the current capacity, the way {@link #getSearchVectorCache} grows its cache.
-   *
-   * @return the shared codes, or {@code null} when the index is not BINARY or caching is disabled by configuration, in
-   * which case every search reads the codes it scores from the pages
-   */
-  BinaryCodeCache getSearchBinaryCodes() {
-    return getSearchBinaryCodes(VectorHeapBudget::availableHeapBytes);
-  }
-
-  /**
-   * {@link #getSearchBinaryCodes()} against the heap reading the caller supplies, so a test can pin it.
-   *
-   * @param availableHeap read only when the codes may grow, as {@link VectorHeapBudget#availableHeapBytes()}
-   */
-  BinaryCodeCache getSearchBinaryCodes(final LongSupplier availableHeap) {
-    if (metadata.quantizationType != VectorQuantizationType.BINARY)
-      return null;
-    final BinaryCodeCache codes = searchBinaryCodes;
-    final int wanted = searchCacheCapacity(BinaryCodeCache.bytesPerCode(metadata.dimensions),
-        BinaryCodeCache.maxCapacity(metadata.dimensions), codes != null ? codes.capacity() : 0, true, availableHeap);
-    if (wanted <= 0)
-      return null;
-
-    if (codes != null && codes.capacity() >= wanted)
-      return codes;
-
-    synchronized (SEARCH_CACHE_SIZING_LOCK) {
-      final BinaryCodeCache current = searchBinaryCodes;
-      final int decided = searchCacheCapacity(BinaryCodeCache.bytesPerCode(metadata.dimensions),
-          BinaryCodeCache.maxCapacity(metadata.dimensions), current != null ? current.capacity() : 0, true, availableHeap);
-      if (decided <= 0)
-        return current;
-      if (current != null && current.capacity() >= decided)
-        return current;
-      final BinaryCodeCache grown = new BinaryCodeCache(metadata.dimensions, decided);
-      searchBinaryCodes = grown;
-      return grown;
-    }
-  }
-
-  /**
-   * How many entries a search cache addressed by vector id holds - the vectors of {@link #getSearchVectorCache} and the
-   * BINARY codes of {@link #getSearchBinaryCodes} - and the only place both are sized.
-   * <p>
-   * An explicit {@code arcadedb.vectorIndex.searchCacheSize} wins. Otherwise the cache is sized to hold the whole corpus -
-   * which is the point: a working set that fits never touches disk again - but capped at the configured share of the heap
-   * actually AVAILABLE (issue #6503, see {@link VectorHeapBudget}) so a corpus larger than RAM degrades to eviction instead of
-   * OOM. The cache only ever grows, so a reading taken while the heap is tight simply declines to grow it further rather than
-   * shrinking what is already there.
-   * <p>
-   * <b>The share is the database's, not the index's (issue #12391).</b> A type has one vector index per bucket, and each
-   * of them used to plan on the whole percent of what was free when it grew: 48 caches of a 3 GB heap held 2.1 GB and had
-   * planned on 3.4 GB, and the heap ran out. See {@link #affordableSearchCacheEntries(int, long, long, boolean)} for the
-   * rule. A cache grows only under one JVM-wide lock, where the budget is read again: sizing happens O(log n) times over an
-   * index's life, and two indexes deciding at once each took the room the other was about to.
-   * <p>
-   * The corpus is the vector ID range rather than the live count: both caches are direct-mapped by id (issues #10968 and
-   * #11003), so a capacity at least the range is what keeps every vector in a slot of its own, and a deleted id keeps its
-   * place in the range. See {@link #searchCacheCapacity(long, long, int)} for the rule.
-   * <p>
-   * This runs on every search, and the heap reading polls every memory pool of the JVM. A cache that already has a slot for
-   * every vector id cannot grow, so it is answered without the reading, and so is one the budget refused less than a second
-   * ago (issue #12391): both the reading and the walk over the database's indexes are paid again only after that.
-   *
-   * @param bytesPerEntry   heap one entry costs
-   * @param maxCapacity     the most entries the cache can hold: a capacity asked past it would never be reached, and the
-   *                        cache rebuilt on every search for it
-   * @param currentCapacity capacity of the cache the index holds, 0 for none
-   * @param sizingCodes     whether the cache sized is the BINARY codes rather than the vectors
-   *
-   * @return the number of entries to hold, or 0 when caching is disabled
-   */
-  private int searchCacheCapacity(final long bytesPerEntry, final int maxCapacity, final int currentCapacity,
-      final boolean sizingCodes, final LongSupplier availableHeap) {
-    final int configured = mutable.getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_SIZE);
-    if (configured < 0)
-      return 0;
-    if (configured > 0)
-      return Math.min(configured, maxCapacity);
-
-    final int heapPercent = mutable.getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_MAX_HEAP_PERCENT);
-    if (heapPercent <= 0)
-      return 0;
-
-    final long idRange = Math.max(MIN_SEARCH_CACHE_SIZE, Math.max(nextId.get(), vectorIndex().size()));
-    if (currentCapacity >= idRange)
-      return currentCapacity;
-
-    // Refused room a moment ago: the answer is the same until the budget moves, and moving it takes a collection or another
-    // index's cache going away. This is what an index left with no cache pays on every search, so it costs neither the
-    // heap reading nor the walk over the schema's indexes
-    final long declinedAt = sizingCodes ? searchBinaryCodesDeclinedAt : searchVectorCacheDeclinedAt;
-    if (declinedAt != 0L && System.nanoTime() - declinedAt < SEARCH_CACHE_DECLINE_NANOS)
-      return currentCapacity;
-
-    final long affordable = affordableSearchCacheEntries(heapPercent, bytesPerEntry, availableHeap.getAsLong(), sizingCodes);
-    final int capacity = searchCacheCapacity(idRange, Math.min(affordable, maxCapacity), currentCapacity);
-    if (capacity <= currentCapacity) {
-      // A range the cache does not cover and no room to grow it: what the budget, or the most the cache can hold, allows
-      final long nanoTime = System.nanoTime();
-      // 0 is "never", and the clock has an arbitrary origin: it may read 0, or be negative
-      final long now = nanoTime != 0L ? nanoTime : 1L;
-      if (sizingCodes)
-        searchBinaryCodesDeclinedAt = now;
-      else
-        searchVectorCacheDeclinedAt = now;
-    }
-    return capacity;
-  }
-
-  /**
-   * How many entries one search cache of this index may plan on, given what every other search cache of the database's
-   * vector indexes already plans on (issue #12391), the other cache of this same index included: a BINARY index holds both
-   * the vectors and the codes.
-   * <p>
-   * The percent applies to the heap available now, and what the others plan on - their whole capacity, filled or not, since
-   * a cache fills up to it without asking again - is charged against it first. Together the caches therefore never plan on
-   * more than the percent, however many indexes the schema has. What the others already hold is NOT credited back to the
-   * available heap: the reading is the one of the last collection, and a cache filled since then is in neither it nor any
-   * other figure this method can trust, so a credit would count it twice. The filled part of the others' caches is thus
-   * charged twice instead - once as missing from the available heap, once in their plan - which errs toward smaller caches.
-   * <p>
-   * The cache of a graph build running on any vector index of the database is charged the same way (issue #12544): the build
-   * sizes it against what the search caches leave ({@link #availableHeapNetOfSearchCaches(long)}) and preloads it at once, and
-   * a search cache sized next to it used to plan on the very bytes the build had just taken. A database with a build running
-   * therefore has no "first cache" either: the floor below applies only when nothing else plans on the budget.
-   * <p>
-   * {@code MIN_SEARCH_CACHE_SIZE} is the floor of the database's first cache only, so that a small index is still fully
-   * resident from its first query on a small heap. Applied to every one of dozens of bucket indexes, the floor alone was
-   * 25 MB each at 768 dimensions; past the first, an index gets what the shared budget leaves, and none when it leaves
-   * less than that many entries: its searches read the vectors from the pages.
-   * <p>
-   * The share is the database's, and only the database's: the walk sees the caches of this schema, while the heap reading is
-   * the JVM's. The caches of another database in the same JVM reach this budget only once they are filled and a collection
-   * has counted them in the reading, so each database may still plan on up to the percent.
-   *
-   * @param heapPercent   the share of the heap the search caches of the database may use together
-   * @param bytesPerEntry heap one entry of the cache sized costs
-   * @param availableHeap heap currently available, as {@link VectorHeapBudget#availableHeapBytes()} reads it
-   * @param sizingCodes   whether the cache sized is this index's BINARY codes rather than its vectors: only that one cache
-   *                      is left out of the charge, since it is the one being replaced
-   *
-   * @return the entries the cache may hold: at least {@code MIN_SEARCH_CACHE_SIZE}, or 0 when the budget leaves no useful
-   * cache after the caches the database already has
-   */
-  long affordableSearchCacheEntries(final int heapPercent, final long bytesPerEntry, final long availableHeap,
-      final boolean sizingCodes) {
-    long othersPlan = 0L;
-    for (final Index index : getDatabase().getSchema().getIndexes()) {
-      if (!(index instanceof LSMVectorIndex owner))
-        continue;
-      final FlatVectorCache vectors = owner.searchVectorCache;
-      if (vectors != null && (owner != this || sizingCodes))
-        othersPlan += vectors.capacity() * FlatVectorCache.bytesPerVector(vectors.dimensions());
-      final BinaryCodeCache codes = owner.searchBinaryCodes;
-      if (codes != null && (owner != this || !sizingCodes))
-        othersPlan += codes.capacity() * BinaryCodeCache.bytesPerCode(owner.metadata.dimensions);
-    }
-    // The graph builds running on any index of the database, this one included: a build's cache is preloaded as soon as it
-    // is sized, before any collection can show it in the available-heap reading (issue #12544). Read from the database's
-    // ledger rather than from the indexes walked above, which no longer list an index a schema reload has replaced while its
-    // build still runs
-    othersPlan += graphBuildCachesPlannedBytes(true);
-    final long budget = VectorHeapBudget.budgetBytes(heapPercent, availableHeap);
-    if (othersPlan == 0L)
-      return Math.max(MIN_SEARCH_CACHE_SIZE, budget / bytesPerEntry);
-
-    final long entries = Math.max(0L, budget - othersPlan) / bytesPerEntry;
-    // A few slots are no cache: direct-mapped by id, each id of a range far larger than them evicts the one it shares its slot
-    // with on every search, which costs a write per miss and saves next to no page read
-    return entries < MIN_SEARCH_CACHE_SIZE ? 0L : entries;
-  }
-
-  /**
-   * The heap the search caches of the database's vector indexes plan on, filled or not (issue #12511): the whole capacity
-   * of each vector cache and of each BINARY code cache, as {@link #affordableSearchCacheEntries} charges it.
-   * <p>
-   * What a cache already holds is charged too, although the available-heap reading may already count it as live. That
-   * reading is the one of the last collection of the old generation: a {@link FlatVectorCache} allocates its chunks on first
-   * use, and a chunk filled since that collection is in neither the reading nor any other figure this method can trust.
-   * Crediting it back would let a build take the bytes a search filled a moment earlier, so the filled part errs toward a
-   * smaller build cache instead.
-   *
-   * @return the bytes, 0 when the database has no search cache
-   */
-  long searchCachesPlannedBytes() {
-    long planned = 0L;
-    for (final Index index : getDatabase().getSchema().getIndexes())
-      if (index instanceof LSMVectorIndex owner) {
-        final FlatVectorCache vectors = owner.searchVectorCache;
-        if (vectors != null)
-          planned += vectors.capacity() * FlatVectorCache.bytesPerVector(vectors.dimensions());
-        final BinaryCodeCache codes = owner.searchBinaryCodes;
-        if (codes != null)
-          planned += codes.capacity() * BinaryCodeCache.bytesPerCode(owner.metadata.dimensions);
-      }
-    return planned;
   }
 
   /**
@@ -15045,95 +14374,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
   long graphBuildCachesPlannedBytes(final boolean includingThis) {
     final long all = graphBuildCacheLedger().bytes();
     return includingThis ? all : Math.max(0L, all - graphBuildCachePlannedBytes);
-  }
-
-  /**
-   * The available-heap reading less what the database's search caches plan on ({@link #searchCachesPlannedBytes()}): the
-   * heap a graph build and its cache may size themselves against without landing on bytes a search is about to fill
-   * (issue #12511). The cache of a build running on ANOTHER vector index of the database is taken off too (issue #12544):
-   * it is preloaded as soon as it is sized, and the reading shows it only after a collection of the old generation.
-   *
-   * @param availableHeap the heap available now, as {@link VectorHeapBudget#availableHeapBytes()} reads it
-   *
-   * @return the bytes, never negative
-   */
-  long availableHeapNetOfSearchCaches(final long availableHeap) {
-    return Math.max(0L, availableHeap - searchCachesPlannedBytes() - graphBuildCachesPlannedBytes(false));
-  }
-
-  /**
-   * The capacity rule of the search caches, apart from the readings it is taken over.
-   * <p>
-   * The capacity is the id range rounded up to a power of two, which leaves room for the index to grow and makes a growing
-   * index reallocate O(log n) times over its life - but never more than the budget affords. A round-up that does not fit
-   * the budget is cut to the budget itself, which still covers the whole range when the budget does: the caches take any
-   * capacity, an id below it is its own slot. Rounding it DOWN to a power of two instead, as before issue #11071, gave a
-   * 100,000-vector index of 1536 dimensions 65,536 slots under a budget of 120,000, and the ids past them evicted the ids they
-   * shared a slot with on every search: about 1.3x the search time.
-   * <p>
-   * A capacity cut to the budget can no longer double, so it could grow by a few slots every time the heap reading moves,
-   * and every growth starts the cache over empty. It only grows by an eighth or more, unless the eighth would leave
-   * the range uncovered while the budget covers it.
-   *
-   * @param idRange         the vector ids to hold, at least {@code MIN_SEARCH_CACHE_SIZE}
-   * @param affordable      the entries the budget affords, 0 when it affords none (issue #12391) and otherwise at least
-   *                        {@code MIN_SEARCH_CACHE_SIZE}, and at most what the cache can hold
-   * @param currentCapacity capacity of the cache the index holds, 0 for none
-   *
-   * @return the number of entries to hold
-   */
-  static int searchCacheCapacity(final long idRange, final long affordable, final int currentCapacity) {
-    if (currentCapacity >= idRange)
-      return currentCapacity;
-    final long roundUp = Long.highestOneBit(idRange - 1) << 1;
-    final long wanted = Math.min(Math.min(roundUp, affordable), Integer.MAX_VALUE / 2);
-    if (currentCapacity > 0 && wanted < currentCapacity + (currentCapacity >>> 3) && wanted < idRange)
-      return currentCapacity;
-    return (int) Math.max(wanted, currentCapacity);
-  }
-
-  /**
-   * Returns the pool of JVector graph searchers shared by every search on this index (issue #5413), creating it
-   * on first use.
-   */
-  GraphSearcherPool getSearcherPool() {
-    GraphSearcherPool pool = searcherPool;
-    if (pool != null)
-      return pool;
-
-    synchronized (searcherPoolLock) {
-      pool = searcherPool;
-      if (pool == null) {
-        final int configured = mutable.getDatabase().getConfiguration()
-            .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_SEARCHER_POOL_SIZE);
-        // 0 = auto: two searchers per core, so every core can keep one checked out while another request is
-        // between borrow and release, without retaining one per (potentially 500) HTTP worker thread.
-        final int maxIdle = configured == 0 ? Math.max(4, Runtime.getRuntime().availableProcessors() * 2) : configured;
-        pool = new GraphSearcherPool(maxIdle);
-        searcherPool = pool;
-      }
-      return pool;
-    }
-  }
-
-  /**
-   * Drops every pooled searcher, and with them the references they hold to the graph they were pooled under.
-   * <p>
-   * Call this wherever {@link #graphIndex} stops pointing at the graph the pool was populated for. Nulling or
-   * replacing that field frees nothing on its own: a pooled searcher keeps its own reference to the graph, so
-   * the outgoing generation stays reachable until something empties the pool (issue #6503). {@code borrow()}
-   * does empty it on the next search that notices the identity moved, which is why this is a memory concern and
-   * never a correctness one - but "the next search" is not a promise, and on the two paths that call this it is
-   * either far away (an index that rebuilt and went idle) or never (an index emptied of vectors, where the
-   * search path returns before it borrows).
-   * <p>
-   * Cheap enough to call under the write lock: the pool is bounded at a small multiple of the core count, and
-   * closing an on-heap searcher's view is a documented no-op.
-   */
-  private void releasePooledSearchers() {
-    final GraphSearcherPool searchers = searcherPool;
-    if (searchers != null)
-      searchers.clear();
   }
 
   /**
@@ -15154,254 +14394,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Get the mutations before rebuild threshold from configuration (per-index metadata or global default).
-   *
-   * @return Number of mutations before rebuilding graph index
-   */
-  private int getMutationsBeforeRebuild() {
-    if (metadata != null && metadata.mutationsBeforeRebuild > 0) {
-      return metadata.mutationsBeforeRebuild;
-    }
-    return mutable.getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_MUTATIONS_BEFORE_REBUILD);
-  }
-
-  /**
-   * Threshold actually used to decide whether the graph should be rebuilt.
-   * <p>
-   * A rebuild always re-indexes the whole graph, so triggering one every fixed number of mutations means
-   * spending O(index size) to absorb a handful of vectors: at 200K vectors the engine rebuilds a 200K-node graph
-   * for every 100 inserts, which is the escalating GC and CPU load reported in issue #5391 and makes bulk
-   * ingestion quadratic. Scaling the threshold with the current graph size amortizes rebuilds geometrically
-   * (a constant number of full rebuilds per doubling), while pending vectors stay exactly searchable through the
-   * delta buffer in the meantime. The result is capped so the delta buffer's RAM stays bounded.
-   *
-   * @return Number of pending mutations that trigger a graph rebuild
-   */
-  private int getEffectiveMutationsBeforeRebuild() {
-    final ImmutableGraphIndex graph = this.graphIndex;
-    final int absolute = getMutationsBeforeRebuild();
-    if (graph == null)
-      return absolute;
-
-    final ContextConfiguration configuration = mutable.getDatabase().getConfiguration();
-    return computeRebuildThreshold(absolute, graph.size(),
-        configuration.getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO),
-        configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_MAX_PENDING_MUTATIONS));
-  }
-
-  /**
-   * The arithmetic of {@link #getEffectiveMutationsBeforeRebuild()}, as a pure function of its four inputs.
-   * <p>
-   * Extracted so the shape of the threshold across graph sizes no engine test can build - a million vectors, ten
-   * million - can be asserted directly instead of inferred (issue #6797). The behaviour is unchanged: the
-   * ratio-derived term is capped by {@code maxPending} and the absolute floor is applied last, so an explicit
-   * {@code mutationsBeforeRebuild} above the ceiling still wins.
-   *
-   * @param absolute   the absolute {@code mutationsBeforeRebuild} floor
-   * @param graphSize  number of nodes in the graph the rebuild would re-index
-   * @param ratio      fraction of {@code graphSize} that may accumulate as pending mutations, 0 to disable scaling
-   * @param maxPending ceiling on the ratio-derived term, 0 for no ceiling
-   *
-   * @return number of pending mutations that trigger a graph rebuild
-   */
-  static int computeRebuildThreshold(final int absolute, final long graphSize, final float ratio, final int maxPending) {
-    if (ratio <= 0f)
-      return absolute;
-
-    final long scaled = (long) (graphSize * (double) ratio);
-    final long capped = maxPending > 0 ? Math.min(scaled, maxPending) : scaled;
-    return (int) Math.max(absolute, capped);
-  }
-
-  /**
-   * Records what one graph walk actually cost, in nodes whose similarity it computed.
-   * <p>
-   * This is the denominator {@link #deltaScanBudget()} measures the brute-force delta scan against, and it is
-   * taken from JVector's own {@code visitedCount} rather than estimated from {@code efSearch}, {@code
-   * maxConnections} and the graph size: the beam is chosen adaptively per query, a {@code Bits} filter can make a
-   * walk visit far more nodes than the beam suggests, and a degraded graph can make it visit far fewer. Only the
-   * measurement knows.
-   * <p>
-   * Smoothed as an exponential moving average with a weight of 1/4 on the new sample, so a single unusually wide
-   * or narrow query cannot move the rebuild policy on its own, and kept in a plain volatile int rather than an
-   * atomic: this is on the hot path of every search, samples are all of the same order, and a lost update under
-   * concurrency costs nothing but a slightly staler average.
-   *
-   * The unit is node visits, not nanoseconds, and it is compared against a buffered-vector count that is also a
-   * node visit - which is what makes the two comparable at all. It is not a perfect exchange rate: a visit on the
-   * PQ-scored approximate path is cheaper than the exact compare a buffered vector costs, so a query mix that
-   * includes that path raises this average relative to the wall-clock it stands for and leaves the budget more
-   * generous than the ratio literally asks for. That is the side to err on - a too-generous budget only leaves
-   * the engine nearer the behaviour it had before this policy existed, whereas a too-tight one would spend
-   * rebuild CPU nobody asked for - and {@code maxDeltaScanRatio} is there to move it either way.
-   *
-   * @param visited number of nodes the walk scored, from {@link SearchResult#getVisitedCount()}
-   */
-  private void recordGraphWalkCost(final int visited) {
-    if (visited <= 0)
-      return;
-    final int previous = graphWalkVisited;
-    // Integer division, deliberately: a sample within three visits of the current average truncates to no change
-    // at all. That is a feature at this resolution - the average is a denominator for a rebuild decision, not a
-    // measurement anyone reads - and it keeps the whole update to one add, one subtract and one shift on a path
-    // every query takes. A float would track those last three visits and buy nothing with them.
-    graphWalkVisited = previous <= 0 ? visited : previous + (visited - previous) / 4;
-  }
-
-  /**
-   * The largest delta buffer a query is willing to scan before a rebuild is triggered to drain it, or
-   * {@link Integer#MAX_VALUE} when the policy is disabled or has nothing measured to work from (issue #6797).
-   * <p>
-   * <b>Why a second trigger at all.</b> Every other rebuild trigger is denominated in mutations, and no number of
-   * mutations bounds what a query pays. The delta buffer is answered by a linear scan, so its cost is
-   * {@code O(buffer)}; the graph walk it supplements is {@code O(log corpus)}. {@code rebuildGraphRatio} makes the
-   * buffer a fixed <em>fraction of the corpus</em>, which is asymptotically the wrong shape - 20% of the corpus
-   * scanned linearly dominates a logarithmic walk at every scale - and {@code maxPendingMutations} caps it at a
-   * fixed count, which stops scaling entirely (at the defaults, from 250,000 vectors upward the same absolute scan
-   * cost lands on an index of any size). Measured at that cap on a 200,000-vector index, the scan was roughly four
-   * fifths of query time.
-   * <p>
-   * <b>Why it does not simply cost bulk ingest more rebuilds.</b> The two goals genuinely conflict - a full rebuild
-   * is {@code O(corpus)}, so bounding the buffer by a constant makes ingestion quadratic, which is exactly what
-   * {@code rebuildGraphRatio} exists to prevent - and no single threshold can serve both. What breaks the tie is
-   * that only one of the two workloads is paying: this budget is evaluated on the search path, against a walk cost
-   * that only searches produce. An ingest-only workload never reaches it and keeps the geometric amortization
-   * untouched; a query-heavy workload trades rebuild CPU it has to spare for the latency it is actually losing.
-   * The floor applied on top is the <em>absolute</em> {@code mutationsBeforeRebuild}, deliberately, and not the
-   * ratio-scaled {@link #getEffectiveMutationsBeforeRebuild()} the count trigger uses. Flooring at the effective
-   * threshold would make this policy inert by construction: the count trigger already fires there, so a budget
-   * that could never bind below it could never fire first, and firing below it is the entire point. What the
-   * absolute floor buys is the guarantee that no configuration of this setting rebuilds more eagerly than
-   * {@code mutationsBeforeRebuild} already permits, which is the promise an operator tuning that knob is owed.
-   * <p>
-   * <b>One workload it cannot see.</b> The issue #6502 and #6514 pre-filter plans answer a narrow allow-list by
-   * scanning it directly and return without walking the graph at all, so they produce no {@code visitedCount} to
-   * feed {@link #recordGraphWalkCost(int)}. An index queried <em>only</em> that way therefore keeps a
-   * {@link Integer#MAX_VALUE} budget and this policy stays inert for it, however long its delta buffer gets. That
-   * is deliberate rather than an oversight: the budget's whole claim is that the scan is measured against a walk
-   * this index actually performs, and there is no walk on that path to measure it against. Inventing a
-   * denominator from {@code efSearch} and the corpus size is exactly the assumed-not-measured estimate this
-   * design rejects. Such a workload still has the count thresholds, and its pre-filter scan is bounded by the
-   * allow-list rather than by the corpus.
-   *
-   * @return buffered-vector count at which the scan is judged to have outgrown the walk
-   */
-  private int deltaScanBudget() {
-    return deltaScanBudget(maxDeltaScanRatio());
-  }
-
-  private int deltaScanBudget(final float ratio) {
-    if (ratio <= 0f)
-      return Integer.MAX_VALUE;
-
-    final int walkCost = graphWalkVisited;
-    if (walkCost <= 0)
-      // Nothing measured yet: no search has walked this graph, so there is no query latency to protect.
-      return Integer.MAX_VALUE;
-
-    final long budget = (long) Math.max(1.0d, walkCost * (double) ratio);
-    return (int) Math.min(Integer.MAX_VALUE, Math.max(getMutationsBeforeRebuild(), budget));
-  }
-
-  private float maxDeltaScanRatio() {
-    return mutable.getDatabase().getConfiguration()
-        .getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_MAX_DELTA_SCAN_RATIO);
-  }
-
-  /**
-   * Whether the delta buffer has outgrown {@link #deltaScanBudget()} <em>and</em> the scans have paid for the
-   * rebuild that would drain it. Split out so the search path and the inactivity timer decide it identically: it
-   * would be odd for a search to judge the scan too expensive and the timer, looking at the same buffer with the
-   * machine idle, to decline.
-   */
-  private boolean deltaScanOverBudget() {
-    // Buffer size first, before the setting is read: this runs on the search path of every query whose pending
-    // mutations have not reached the count threshold, and an empty buffer - the state an index spends most of its
-    // life in - can be answered with one field read and no configuration lookup at all.
-    final int buffered = deltaVectors.size();
-    if (buffered <= 0)
-      return false;
-
-    final float ratio = maxDeltaScanRatio();
-    if (buffered < deltaScanBudget(ratio))
-      return false;
-
-    final ImmutableGraphIndex graph = this.graphIndex;
-    return graph != null
-        && deltaScanPaysForARebuild(deltaScanWorkSinceRebuild.get(), deltaScanWorkTarget(graph.size(), ratio));
-  }
-
-  /**
-   * The second half of the trigger, and the one that keeps it honest.
-   * <p>
-   * {@link #deltaScanBudget()} says the scan has outgrown the walk. It is denominated in the cost of ONE query
-   * and knows nothing about what draining the buffer costs, so on its own it would ask for a rebuild the moment
-   * the buffer refilled - seconds after a rebuild that took minutes on a large index, and again after that,
-   * turning a background thread into a permanently busy one. That would be a worse problem than the one being
-   * fixed.
-   * <p>
-   * What decides it instead is the amortized argument, in the one currency both sides can be counted in:
-   * similarity computations. The scan work already spent since the last rebuild is measured
-   * ({@code deltaScanWorkSinceRebuild}); what a rebuild will cost is estimated from the graph. A rebuild is
-   * triggered only once the first has reached the second - so the extra rebuild CPU this policy can introduce is
-   * bounded by the query CPU it removes, whatever the budget or the ingest rate. It also needs no clock and no
-   * arbitrary duty-cycle constant, and self-tunes in both directions at once: a bigger index makes the rebuild
-   * side larger, and a busier query load makes the scan side fill faster.
-   * <p>
-   * The two conditions are complementary, and each blocks a case the other admits: a 50-entry buffer scanned a
-   * million times satisfies this one and buys nothing, which the budget rejects; a buffer far over the budget on
-   * an index nobody is querying satisfies that one and is not worth a rebuild, which this rejects.
-   *
-   * @param scanWorkSinceRebuild similarity computations the delta scan has performed since the last build
-   * @param rebuildWork          similarity computations the next build is expected to perform
-   */
-  static boolean deltaScanPaysForARebuild(final long scanWorkSinceRebuild, final long rebuildWork) {
-    return scanWorkSinceRebuild >= rebuildWork;
-  }
-
-  /**
-   * Order-of-magnitude estimate of the similarity computations a from-scratch build of a graph this size will
-   * perform: one beam search per node, at the construction beam width. The real figure is a few times higher -
-   * JVector's diversity pruning compares each node's candidate neighbours against each other on top of the
-   * search - and deliberately not modelled, because this feeds a policy rather than a report and the factor it
-   * is off by is exactly what {@code ratio} is there to absorb. Erring low makes the amortization guard slightly
-   * more willing to rebuild than a perfect estimate would.
-   * <p>
-   * {@code maxDeltaScanRatio} scales this as well as the per-query budget, so the setting reads the same way on
-   * both halves of the trigger: raising it makes the engine more tolerant of the scan and rebuild less often,
-   * lowering it does the opposite.
-   */
-  private long estimateRebuildWork(final int graphSize) {
-    return (long) Math.max(0, graphSize) * Math.max(1, metadata.beamWidth);
-  }
-
-  /**
-   * {@link #estimateRebuildWork(int)} scaled by {@code maxDeltaScanRatio}: the number the accumulated scan work is
-   * actually compared against, so the setting reads the same way on both halves of the trigger - raising it makes
-   * the engine more tolerant of the scan and rebuild less often, lowering it does the opposite.
-   * <p>
-   * Kept apart from the estimate rather than folded into it so that neither number lies. {@code getStats()}
-   * reports both, and an operator reading {@code estimatedRebuildWork} to answer "how expensive is my next
-   * rebuild" gets an answer that depends on the graph alone - not one that moves when a latency-tuning knob does,
-   * which would make two databases differing only in {@code maxDeltaScanRatio} appear to have differently
-   * expensive rebuilds.
-   */
-  private long deltaScanWorkTarget(final int graphSize, final float ratio) {
-    return (long) Math.min(Long.MAX_VALUE, (double) estimateRebuildWork(graphSize) * Math.max(0f, ratio));
-  }
-
-  /**
-   * Visible for tests: the amortization counter, without the manifest read {@link #getStats()} performs. A test
-   * that has to poll this after every query in a loop cannot afford the full snapshot.
-   */
-  long deltaScanWorkForTest() {
-    return deltaScanWorkSinceRebuild.get();
-  }
-
-  /**
    * Test-only hook: saturates the JVM-wide {@link #REBUILD_SEMAPHORE} so that any async graph rebuild dispatched
-   * afterwards parks in {@link #startAsyncGraphRebuild()} before it touches anything, letting a test assert on the
+   * afterwards parks in {@link VectorRebuildScheduler#startAsyncGraphRebuild()} before it touches anything, letting a test assert on the
    * state a search left behind - {@code deltaVectorsCount}, {@code mutationsSinceRebuild}, {@code graphState},
    * {@code graphRebuildCount} - instead of racing the rebuild that consumes it.
    * <p>
@@ -15435,7 +14429,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Test-only hook: whether {@link #graphBuildLock} is currently held by anyone.
    * <p>
    * Pins the ordering invariant issue #7814 rests on. A rebuild permit is taken BEFORE this lock everywhere in
-   * this class, never after, because {@link #startAsyncGraphRebuild()}'s thread holds the permit while it waits
+   * this class, never after, because {@link VectorRebuildScheduler#startAsyncGraphRebuild()}'s thread holds the permit while it waits
    * for this lock - so a search that waited for a permit while holding it would deadlock the pair until the
    * permit timeout expired ten minutes later. Nothing in the type system says so, and the failure is a stall
    * rather than an exception, so a test asserts it directly: while a search is parked on the permit, this must
@@ -15458,153 +14452,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Test-only hook: pins the heap figures the heap gate of a search-decided build reads ({@link #fitSearchBuildToHeap(int)},
-   * issue #11497), so a test can make that gate refuse, or cut the build cache, through a real search without filling a
-   * real heap. A negative figure goes back to the live reading.
-   *
-   * @param availableHeap         what {@link VectorHeapBudget#availableHeapBytes()} answers for the gate
-   * @param reclaimableCacheBytes what the page read cache answers for the gate as the bytes it could give up
-   */
-  void pinSearchBuildHeapReadingForTest(final long availableHeap, final long reclaimableCacheBytes) {
-    pinnedAvailableHeapForTest = availableHeap;
-    pinnedReclaimableCacheForTest = reclaimableCacheBytes;
-  }
-
-  /** Charges one query's brute-force scan of {@code scanned} buffered vectors to the amortization window. */
-  private void recordDeltaScanWork(final int scanned) {
-    if (scanned > 0)
-      deltaScanWorkSinceRebuild.addAndGet(scanned);
-  }
-
-  /**
-   * Get the inactivity rebuild timeout from configuration (per-index metadata or global default).
-   *
-   * @return Inactivity timeout in milliseconds, or 0 if disabled
-   */
-  private int getInactivityRebuildTimeoutMs() {
-    if (metadata != null && metadata.inactivityRebuildTimeoutMs >= 0)
-      return metadata.inactivityRebuildTimeoutMs;
-    return mutable.getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS);
-  }
-
-  /**
-   * Decide whether the inactivity rebuild timer should actually rebuild the graph.
-   * <p>
-   * A rebuild is only expensive - O(current graph size) - once the graph has grown past
-   * {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE}; below that, {@link #rebuildGraphBeforeSearch()} itself
-   * rebuilds synchronously on every threshold check with no threshold gate at all, because doing so
-   * is already fast enough not to matter. The timer used to mirror only the top half of that: it
-   * rebuilt on {@code pending > 0} alone regardless of graph size, so a single insert into a large
-   * settled index cost a full O(N) rebuild on the next quiet period (issue #6496). The fix is not to
-   * gate small graphs too - that would defer a rebuild that was never expensive to begin with, taking
-   * away the guarantee that a handful of buffered vectors get flushed out of the linear-scan delta
-   * buffer promptly - but to apply the same threshold the search path uses, and only where the search
-   * path would also apply it: once the graph is large enough that a rebuild is no longer free.
-   * <p>
-   * "How large is the graph" is asked through {@link #inactivityRebuildScopeSize()} rather than off
-   * {@link #graphIndex} directly, because on this path a null graph does not mean what it means on the search
-   * path (issue #6798).
-   *
-   * Package-private so a test can put the index into a given state and ask the timer's question directly. Driving
-   * it through a real timer instead would have to race the search path, which evaluates the same condition on
-   * every query and would usually get there first (issue #6797).
-   *
-   * @return {@code true} when pending mutations justify (or exceed) a rebuild
-   */
-  boolean inactivityRebuildIsWorthIt() {
-    final int pending = mutationsSinceSerialize.get();
-    if (pending <= 0)
-      return false;
-
-    if (inactivityRebuildScopeSize() < ASYNC_REBUILD_MIN_GRAPH_SIZE)
-      // Small graph (or none yet): a rebuild is cheap regardless of how many mutations are
-      // pending, same as rebuildGraphBeforeSearch()'s unconditional synchronous rebuild for this
-      // case. Any pending mutation is worth flushing promptly.
-      return true;
-
-    final int threshold = getEffectiveMutationsBeforeRebuild();
-    // Rebuild once the mutation-driven threshold is reached...
-    if (pending >= threshold)
-      return true;
-
-    // ...or when the buffer those mutations left behind has outgrown what a query can afford to scan
-    // (issue #6797). A quiet period is the best possible moment to pay for that rebuild, and the two policies
-    // have to agree: it would be odd for the search path to judge the scan too expensive and the timer, looking
-    // at the same buffer with the machine idle, to decline.
-    if (deltaScanOverBudget())
-      return true;
-
-    // ...or when enough of it has accumulated to justify a full rebuild.
-    // The floor prevents a single insert from triggering a full O(N) rebuild
-    // on every quiet period while still eventually absorbing a trickle of writes.
-    final int floor = Math.max(threshold / 10, 1);
-    return pending >= floor;
-  }
-
-  /**
-   * How many vectors a rebuild triggered by the inactivity timer would actually have to cover - which is the
-   * question both {@link #inactivityRebuildIsWorthIt()} and the timer task's sync/async arm choice are really
-   * asking when they compare against {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE}.
-   * <p>
-   * They used to ask it of {@link #graphIndex} alone, and {@code graphIndex == null} counted as "small". Null
-   * carries three meanings, though, and only two of them are small (issue #6798):
-   * <ol>
-   *   <li>no graph has ever been built for this index - a first build, which must run whatever it costs, since
-   *       nothing else will ever produce a graph;</li>
-   *   <li>a graph was built and is genuinely tiny (or emptied out by deletions) - cheap by definition;</li>
-   *   <li><b>a large graph is fully persisted and this session has simply never loaded it</b>, because the load
-   *       is lazy on the first search and this session has not searched.</li>
-   * </ol>
-   * The third is the ordinary shape of a loader process - open, write, go quiet - and it was being read as the
-   * first two: the mutation threshold was skipped entirely and one insert rebuilt every vector in the index,
-   * synchronously, on the timer thread. It is the same conflation issue #6772 fixed for a session that searches;
-   * that fix works by loading the persisted graph inside {@link #ensureGraphAvailable()}, which the timer never
-   * calls, so it does not reach here.
-   * <p>
-   * The answer for that third case is the <b>live</b> vector count rather than the persisted graph's node count,
-   * because {@link #buildGraphFromScratch()} covers the live set, not the graph it replaces - so the live count
-   * is the direct measure of the cost being gated, where a graph size is only ever a proxy for it. It also gives
-   * the right answer where the two diverge: a large persisted graph whose vectors have since been deleted really
-   * is cheap to rebuild, and gets flushed promptly like any other small index.
-   * <p>
-   * Deliberately confined to the case {@link #graphNotYetMaterialised()} identifies - this session has not yet
-   * resolved what is on disk - so that everything downstream of a resolution keeps answering exactly as before,
-   * including the window inside {@code buildGraphFromScratchExclusively()} where a rebuild nulls the resident
-   * graph before publishing its replacement. {@link #rebuildGraphBeforeSearch()} is left reading
-   * {@link #graphIndex} directly for a related reason: {@link #ensureGraphAvailable()} always runs immediately
-   * before it, so a null there really is case 1 or 2, and routing a search down the large-graph arm would hand
-   * it the async rebuild and an empty result set instead of a slow but correct one.
-   *
-   * @return the number of vectors a rebuild would build over, or 0 when that is a first build
-   */
-  private int inactivityRebuildScopeSize() {
-    final ImmutableGraphIndex resident = this.graphIndex;
-    if (resident != null)
-      return resident.size();
-
-    if (!graphNotYetMaterialised())
-      // Already resolved: nothing is on disk that this session has not accounted for, so a null graph here is a
-      // first build or an emptied index, and both are cheap.
-      return 0;
-
-    final LSMVectorIndexGraphFile gf = graphFile;
-    if (gf == null || !gf.hasPersistedGraph())
-      return 0; // Case 1: no graph anywhere. A first build must not be gated - see the javadoc above.
-
-    // Case 3. size(), not getActiveCount(): the two agree on this backend - markDeleted() drops the location and
-    // keeps only the id in the tombstone set, so a resident location IS a live vector, the same equivalence
-    // estimatePagesForLiveSet() relies on - but size() is O(1) where getActiveCount() popcounts every allocated
-    // chunk. That matters here specifically: inactivityRebuildIsWorthIt() runs from scheduleInactivityRebuild(),
-    // which put() calls after EVERY single insert, and graphNotYetMaterialised() stays true for a whole
-    // ingest-then-idle load - so a per-chunk scan here would make an O(N) load O(N^2), on exactly the workload
-    // this fix exists to protect, and would do it inside the instance monitor every other insert serializes on.
-    // The location index is already materialised: this is only reached with pending mutations, and recording
-    // those materialised it.
-    return vectorIndex().size();
-  }
-
-  /**
    * {@inheritDoc}
    * <p>
    * On this index the maintenance in question is the speculative graph rebuild the inactivity timer starts
@@ -15620,7 +14467,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   @Override
   public void suspendBackgroundMaintenance() {
-    backgroundMaintenanceSuspensions.incrementAndGet();
+    rebuildScheduler.suspendBackgroundMaintenance();
   }
 
   /**
@@ -15631,188 +14478,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   @Override
   public void resumeBackgroundMaintenance() {
-    final int before = backgroundMaintenanceSuspensions.getAndUpdate(current -> current > 0 ? current - 1 : 0);
-
-    // Only the call that lifts the LAST suspension arms anything. The two other cases return without touching the
-    // timer, and the first of them is why this reads the count BEFORE the decrement rather than after (PR #7360
-    // review): an unpaired resume must be a true no-op, and arming here would reset lastMutationNanos and so push
-    // the inactivity deadline out by a whole window - a side effect the javadoc promises this does not have.
-    if (before != 1)
-      return;
-
-    // The window starts now: what the load left behind is exactly what a rebuild should cover, and the timer is
-    // measuring quiet from the last write, which may be some way back.
-    if (mutationsSinceSerialize.get() > 0)
-      scheduleInactivityRebuild();
+    rebuildScheduler.resumeBackgroundMaintenance();
   }
 
-  /**
-   * Records a mutation against the inactivity rebuild window (issue #3737), arming the timer if it is not already.
-   * Called after each mutation.
-   * <p>
-   * The window is measured from {@link #lastMutationNanos} rather than by rescheduling the task, so this costs one
-   * volatile store on the write path and touches the timer only when nothing is armed - see that field for why the
-   * difference matters at ingest scale (issue #7357). The gate that decides whether a rebuild is worth running at
-   * all has moved to the moment the task fires for the same reason: asked here it ran once per written record,
-   * asked there it runs once per quiet period, and the answer that counts is the one at fire time anyway.
-   * <p>
-   * When the task fires it triggers a rebuild for any pending mutation count on a small graph, or once pending
-   * mutations reach {@link #inactivityRebuildIsWorthIt() a threshold-derived floor} on a large one (issue #6496) -
-   * see that method for why the two cases are treated differently.
-   */
-  private void scheduleInactivityRebuild() {
-    lastMutationNanos = System.nanoTime();
-    if (inactivityRebuildTask == null)
-      armInactivityRebuild(getInactivityRebuildTimeoutMs());
-  }
-
-  /**
-   * Arms the inactivity rebuild task to fire in {@code delayMs}, unless one is already armed.
-   *
-   * @param delayMs delay in milliseconds; a non-positive value means the feature is disabled and arms nothing
-   */
-  private synchronized void armInactivityRebuild(final long delayMs) {
-    if (inactivityRebuildTask != null)
-      return; // Already armed: it re-arms itself for the remainder if it fires early
-
-    if (!isValid())
-      return; // Index closed or dropped - no point scheduling
-
-    if (superseded)
-      return; // Retired by a schema reload: a write landing here after the swap must not arm it again (issue #8310)
-
-    if (delayMs <= 0)
-      return; // Disabled
-
-    final TimerTask task = new TimerTask() {
-      @Override
-      public void run() {
-        try {
-          runInactivityRebuild(this);
-        } catch (final Throwable e) {
-          // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits
-          // (issue #6503) is an Error too. AssertionError already mattered here because JVector validates with
-          // `assert`, so a build over an index whose vectors can no longer be read (a closing database, say)
-          // throws one straight through - either way, letting it escape kills this index's own TimerThread, and
-          // every inactivity rebuild after it silently stops firing until the database is reopened.
-          LogManager.instance().log(this, Level.WARNING,
-              "Error during inactivity rebuild for index %s: %s", indexName, e.getMessage());
-        }
-      }
-    };
-
-    inactivityRebuildTask = task;
-
-    if (inactivityTimer == null)
-      inactivityTimer = new Timer("VectorIndex-InactivityTimer-" + indexName, true);
-    inactivityTimer.schedule(task, delayMs);
-  }
-
-  /**
-   * Clears {@code task} as the armed one, so the index is free to arm another. A no-op when a later task has
-   * already replaced it, which is what makes a task cancelled by {@link #cancelInactivityRebuildTimer()} and
-   * running anyway unable to disarm its successor.
-   *
-   * @param task the task that is standing down
-   */
-  private synchronized void disarmInactivityRebuild(final TimerTask task) {
-    if (inactivityRebuildTask == task)
-      inactivityRebuildTask = null;
-  }
-
-  /**
-   * The inactivity rebuild task's body, running on the shared timer thread.
-   *
-   * @param self the task that fired, so it can stand down before deciding whether to arm a successor
-   */
-  private void runInactivityRebuild(final TimerTask self) {
-    final int timeoutMs = getInactivityRebuildTimeoutMs();
-
-    // Spent from here on, whatever this call decides: every arm below goes through armInactivityRebuild(), which
-    // declines while a task is still armed.
-    disarmInactivityRebuild(self);
-
-    if (timeoutMs <= 0)
-      return; // Disabled since this task was armed
-
-    if (superseded)
-      return; // Retired by a schema reload while this task was already running: cancel() cannot stop it (issue #8310)
-
-    // The deadline is read here, not enforced by the scheduling: a write that landed after this task was armed
-    // moved it, and the remaining wait is what is left of the window from that write (issue #7357).
-    final long quietMs = (System.nanoTime() - lastMutationNanos) / 1_000_000L;
-    if (quietMs < timeoutMs) {
-      armInactivityRebuild(timeoutMs - quietMs);
-      return;
-    }
-
-    // A bulk load is open on this index, so the quiet window means nothing: a loader pauses for a compaction, a
-    // page-flush burst or a long GC, and reading that as "the load is over" is what made an inactivity rebuild
-    // start over a partial corpus and then be superseded by the next one, over and over, for a load that never
-    // completed (issue #7357). Keep waiting instead; resumeBackgroundMaintenance() arms this again at the end.
-    if (backgroundMaintenanceSuspensions.get() > 0) {
-      armInactivityRebuild(timeoutMs);
-      return;
-    }
-
-    // Only rebuild if there are enough pending mutations to justify a full O(N) rebuild (issue #6496). Staying
-    // disarmed on a "no" is deliberate: nothing about the answer changes until the next mutation, and that
-    // mutation arms this again.
-    if (!inactivityRebuildIsWorthIt())
-      return;
-
-    LogManager.instance().log(this, Level.INFO,
-        "Inactivity timeout expired (%d ms), triggering graph rebuild for %d pending mutations (index: %s)",
-        timeoutMs, mutationsSinceSerialize.get(), indexName);
-
-    // Asked again rather than reusing what inactivityRebuildIsWorthIt() just computed: the two questions
-    // are "is a rebuild worth it" and "which arm", and answering the second from a value read before the
-    // first would pin the arm to a graph size that a concurrent rebuild may already have moved on from.
-    // O(1) either way - see inactivityRebuildScopeSize() on why it does not walk anything.
-    if (inactivityRebuildScopeSize() >= ASYNC_REBUILD_MIN_GRAPH_SIZE) {
-      // Large graph: async rebuild (semaphore acquired inside the async thread).
-      // Asked through inactivityRebuildScopeSize() so a large graph this session has never loaded takes
-      // this arm rather than the synchronous one below (issue #6798) - the timer thread is shared with
-      // every other index's inactivity task, and a full O(N) build on it stalls all of them.
-      startAsyncGraphRebuild();
-    } else {
-      // Small graph: synchronous rebuild on the timer thread.
-      // Use tryAcquire to avoid blocking the timer thread indefinitely.
-      // If another rebuild holds the permit, re-arm the timer so this index
-      // retries at the next interval rather than staying stuck with pending mutations.
-      if (REBUILD_SEMAPHORE.tryAcquire()) {
-        try {
-          // Asked again right before the build, not only at the top: a retirement landing in between would
-          // otherwise still pay for one full build on the retired instance (issue #8310). What is left after this
-          // read is the same case as a build already running when the retirement arrives - bounded and finished.
-          if (!superseded)
-            buildGraphFromScratch();
-        } finally {
-          REBUILD_SEMAPHORE.release();
-        }
-      } else {
-        LogManager.instance().log(this, Level.FINE,
-            "Skipping inactivity rebuild for index %s: another rebuild is already in progress, will retry in %d ms",
-            indexName, timeoutMs);
-        armInactivityRebuild(timeoutMs);
-      }
-    }
-  }
-
-  /**
-   * Cancel the inactivity rebuild timer if one is scheduled.
-   */
-  private synchronized void cancelInactivityRebuildTimer() {
-    final TimerTask task = inactivityRebuildTask;
-    if (task != null) {
-      task.cancel();
-      inactivityRebuildTask = null;
-    }
-    final Timer timer = inactivityTimer;
-    if (timer != null) {
-      timer.cancel();
-      inactivityTimer = null;
-    }
+  /** Whether an inactivity rebuild is waiting for its window. For tests: there is no other sign of it from outside. */
+  public boolean isInactivityRebuildArmed() {
+    return rebuildScheduler.isInactivityRebuildArmed();
   }
 
   /**
@@ -15826,6 +14497,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private void checkIsValid() {
     if (!valid)
-      throw new IndexException("Index '" + indexName + "' is not valid. Probably has been drop or rebuilt");
+      throw new StaleIndexException("Index '" + indexName + "' is not valid. Probably has been drop or rebuilt");
   }
 }

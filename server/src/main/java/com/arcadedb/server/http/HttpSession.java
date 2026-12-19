@@ -182,39 +182,75 @@ public class HttpSession implements QuerySession {
   }
 
   /**
-   * Rolls back the session's transaction only if no command is currently executing on it. Used by the
-   * idle-timeout sweep ({@link HttpSessionManager#checkSessionsValidity}), which runs on a background timer
-   * thread and must never tear down a transaction while a worker thread is still inside {@link #execute}
-   * mutating it - doing so raced {@code TransactionContext.rollback()} against in-flight page mutations and
-   * could surface as an NPE on a just-nulled transaction field (issue #4857). If a command is in-flight, this
-   * is a no-op; the session is re-evaluated on the sweep's next tick once the command finishes and refreshes
-   * {@link #lastUpdate}.
+   * Ends the session if no command is currently executing on it: unregisters it from the manager and rolls back its
+   * transaction. Used by the idle-timeout sweep ({@link HttpSessionManager#checkSessionsValidity}), which runs on a background
+   * timer thread and must never tear down a transaction while a worker thread is still inside {@link #execute} mutating it -
+   * doing so raced {@code TransactionContext.rollback()} against in-flight page mutations and could surface as an NPE on a
+   * just-nulled transaction field (issue #4857). If a command is in-flight, this is a no-op; the session is re-evaluated on the
+   * sweep's next tick once the command finishes and refreshes {@link #lastUpdate}.
+   * <p>
+   * Both happen under the session lock (issue #12115): a request that resolved the session before the sweep and takes the lock
+   * after it finds the session unregistered in {@link #execute} and runs nothing, the same guarantee the manager's write lock
+   * gave when it covered the whole sweep.
+   * <p>
+   * The rollback comes first, the unregistration after it, on purpose: a transaction session's transaction is attached to no
+   * thread, so the registration is all that tells the server closing idle databases
+   * ({@link HttpSessionManager#hasSessionOnDatabase}) that the database is still in use. Unregistering first would let it close
+   * the database while this rollback is still running on it. The session goes in a {@code finally}, so one whose rollback
+   * fails is not left registered either.
    *
-   * @return {@link IdleCancelOutcome#BUSY} if a command is currently in-flight and the sweep must retry
-   * later, {@link IdleCancelOutcome#ROLLED_BACK} if idle and an active transaction was rolled back, or
-   * {@link IdleCancelOutcome#ALREADY_IDLE} if idle but there was no active transaction to roll back
+   * @return what was done with the session:
+   * <ul>
+   * <li>{@link IdleCancelOutcome#BUSY}: a command is in flight on it, on another thread or on the calling one, and it was left
+   * alone. The sweep looks again on its next tick</li>
+   * <li>{@link IdleCancelOutcome#ENDED}: another request (commit, rollback, close, terminate) already unregistered it and ends
+   * it itself</li>
+   * <li>{@link IdleCancelOutcome#NOT_EXPIRED}: a request refreshed it after the caller saw it idle, and it was left alone</li>
+   * <li>{@link IdleCancelOutcome#ROLLED_BACK}: it was idle and its active transaction was rolled back</li>
+   * <li>{@link IdleCancelOutcome#ALREADY_IDLE}: it was idle and had no active transaction to roll back</li>
+   * </ul>
    */
   IdleCancelOutcome cancelIfIdle() {
-    if (!lock.tryLock())
+    // The lock is reentrant: the worker that runs a command on the session would take it again below and roll back the very
+    // transaction it is working in. That happens when the worker looks its own session up (HttpSessionManager.getSessionById)
+    // after the command outlasted the timeout - a /commit that took that long and then unregisters the session, a load that
+    // waited for the admission gate inside this lock. A command in flight is BUSY, whichever thread asks (issue #13943)
+    if (lock.isHeldByCurrentThread() || !lock.tryLock())
       return IdleCancelOutcome.BUSY;
 
     try {
-      // ends the session's transaction: what a bounded cancel that gave up asked for is done here (issue #9774)
-      rollbackOnRelease = false;
-      return rollbackIfActive() ? IdleCancelOutcome.ROLLED_BACK : IdleCancelOutcome.ALREADY_IDLE;
+      // Whoever unregistered it ends its transaction too. Every request of the session that unregisters it holds this lock or
+      // waits for it before it touches the transaction, so the answer cannot turn under the rollback below
+      if (!manager.isSessionRegistered(id))
+        return IdleCancelOutcome.ENDED;
+      // The caller saw the session idle before it had the lock: a request may have used it and refreshed the clock since, and
+      // that request's work is not to be rolled back
+      if (!manager.isIdleBeyondTimeout(this))
+        return IdleCancelOutcome.NOT_EXPIRED;
+      try {
+        // ends the session's transaction: what a bounded cancel that gave up asked for is done here (issue #9774)
+        rollbackOnRelease = false;
+        return rollbackIfActive() ? IdleCancelOutcome.ROLLED_BACK : IdleCancelOutcome.ALREADY_IDLE;
+      } finally {
+        // AFTER the rollback: until here the idle-database check still sees a session on the database (issue #12115)
+        manager.unregister(this);
+      }
     } finally {
       lock.unlock();
     }
   }
 
-  enum IdleCancelOutcome {BUSY, ROLLED_BACK, ALREADY_IDLE}
+  enum IdleCancelOutcome {BUSY, ENDED, NOT_EXPIRED, ROLLED_BACK, ALREADY_IDLE}
 
   private void restartTransaction() {
     try {
       transaction.begin(transaction.getIsolationLevel());
+      // THE END OF THE LAST TRANSACTION RESET THE FLAG THAT /begin SET: THE CLIENT STILL ENDS THIS ONE WITH /commit OR /rollback, AND AN
+      // HA REPLICA RUNS ITS WRITES IN IT (issue #10040)
+      transaction.setClientManaged(true);
     } catch (final Exception ex) {
       // THE SESSION CANNOT GO ON IN A TRANSACTION: IT IS REFUSED RATHER THAN RUN IN AUTOCOMMIT
-      LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction after a failed command", ex, id);
+      LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction", ex, id);
       rolledBackByFailure = true;
     }
   }
@@ -306,7 +342,18 @@ public class HttpSession implements QuerySession {
               + "' was rolled back after a failed command and cannot run anything more. Send /rollback to end the session");
 
         LogManager.instance().log(this, Level.FINE, "Executing session %s for user %s", id, user.getName());
+        // THIS WORKER CARRIES THE SESSION'S TRANSACTION UNTIL IT LETS GO OF THE LOCK: A ROLLBACK IT RUNS (THE /rollback ROUTE, A FAILED
+        // COMMAND) RUNS THE WORK THE TRANSACTION OWES WHICHEVER WAY IT ENDS, REGISTERED BY THE WORKER OF AN EARLIER REQUEST (issue #12805)
+        if (transaction != null)
+          transaction.transferToCurrentThread();
         callback.call();
+        // A COMMIT OR ROLLBACK STATEMENT ENDED THE SESSION'S TRANSACTION (issue #14671): THE SESSION GOES ON IN A NEW ONE, AS AFTER A
+        // BATCH BOUNDARY (#8062). WITHOUT IT EVERY LATER WRITE COMMITTED ON ITS OWN AND /rollback UNDID NOTHING
+        // NOT FOR A SESSION THE COMMAND ITSELF ENDED (SESSION CLOSE, WHICH UNREGISTERS IT AND ROLLS IT BACK): NOTHING WOULD EVER END A
+        // TRANSACTION BEGUN ON IT NOW
+        if (!endsSession && !rolledBackByFailure && transaction != null && !transaction.isActive()
+            && manager.isSessionRegistered(id))
+          restartTransaction();
         // REFRESH WHILE STILL HOLDING THE LOCK: OTHERWISE THE IDLE-TIMEOUT SWEEP COULD tryLock() SUCCESSFULLY
         // IN THE GAP BETWEEN UNLOCK AND THIS ASSIGNMENT, SEE A STALE lastUpdate, AND ROLL BACK A TRANSACTION
         // WHOSE COMMAND JUST FINISHED
@@ -328,9 +375,9 @@ public class HttpSession implements QuerySession {
           if (!wasActive || hadChanges)
             // WORK THE CLIENT WROTE BEFORE THE FAILURE IS GONE (OR ITS ROLLBACK FAILED): THE SESSION MUST NOT PRETEND OTHERWISE (issue #9006)
             rolledBackByFailure = true;
-          else if (rolledBack)
+          else if (rolledBack && manager.isSessionRegistered(id))
             // NOTHING WAS LOST (A FAILED READ, AN ERROR BEFORE THE FIRST WRITE): THE SESSION GOES ON IN A FRESH TRANSACTION
-            // INSTEAD OF FALLING BACK TO AUTOCOMMIT
+            // INSTEAD OF FALLING BACK TO AUTOCOMMIT. NOT ONE THE COMMAND UNREGISTERED BEFORE IT FAILED: NOTHING WOULD END IT
             restartTransaction();
         }
         throw e;

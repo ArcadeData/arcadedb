@@ -284,6 +284,9 @@ class ExpressionTypeDetector {
     // and the recursive list finder would incorrectly match the inner list.
     final Cypher25Parser.Expression1Context vecExpr1 = findExpression1OnSpine(ctx);
     if (vecExpr1 != null) {
+      final Expression nonFinite = CypherExpressionBuilder.parseNonFiniteLiteral(vecExpr1);
+      if (nonFinite != null)
+        return nonFinite;
       if (vecExpr1.vectorFunction() != null)
         return builder.parseVectorFunction(vecExpr1.vectorFunction());
       if (vecExpr1.vectorNormFunction() != null)
@@ -298,6 +301,9 @@ class ExpressionTypeDetector {
         return builder.parseTrimFunction(vecExpr1.trimFunction());
       if (vecExpr1.normalizeFunction() != null)
         return builder.parseNormalizeFunction(vecExpr1.normalizeFunction());
+      // A pattern expression is a boolean: whether the pattern has a match (issue #11888)
+      if (vecExpr1.patternExpression() != null)
+        return builder.parsePatternPredicate(vecExpr1.patternExpression());
     }
 
     // Check for top-level list literals BEFORE function invocations.

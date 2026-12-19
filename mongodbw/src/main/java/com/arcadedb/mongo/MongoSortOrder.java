@@ -122,12 +122,12 @@ final class MongoSortOrder implements Comparator<Object[]> {
         final Object value = values[i];
         final String segment = path[depths[i]];
         if (value instanceof Document document) {
-          values[i] = document.get(segment);
+          values[i] = MongoQueryMatcher.arrayOf(document.get(segment));
           ++depths[i];
         } else if (value instanceof List<?> list && position(segment) >= 0) {
           // a numeric segment reads the element at that position, the array is not expanded
           final int position = position(segment);
-          values[i] = position < list.size() ? list.get(position) : null;
+          values[i] = position < list.size() ? MongoQueryMatcher.arrayOf(list.get(position)) : null;
           ++depths[i];
         } else if (value instanceof List)
           break;
@@ -296,10 +296,12 @@ final class MongoSortOrder implements Comparator<Object[]> {
       return heap.size() < limit || sortOrder.compare(keys, heap.peek().keys) < 0;
     }
 
-    void offer(final Entry<T> entry) {
+    /**
+     * @return the entry the offered one took the place of, or {@code null} when the buffer had room for it
+     */
+    Entry<T> offer(final Entry<T> entry) {
       heap.add(entry);
-      if (heap.size() > limit)
-        heap.poll();
+      return heap.size() > limit ? heap.poll() : null;
     }
 
     List<Entry<T>> sorted() {

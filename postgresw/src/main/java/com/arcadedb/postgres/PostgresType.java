@@ -19,15 +19,22 @@
 package com.arcadedb.postgres;
 
 import com.arcadedb.database.Binary;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.NumberUtils;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
@@ -40,7 +47,9 @@ import java.io.StringReader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -63,6 +72,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -84,7 +94,7 @@ public enum PostgresType {
   DOUBLE(701, "float8", 0, 1022, Double.class, 8, value -> Double.parseDouble(value)),
   CHAR(18, "char", 0, 1002, Character.class, 1, value -> value.charAt(0)),
   BOOLEAN(16, "bool", 0, 1000, Boolean.class, 1, value -> parseBooleanText(value)),
-  DATE(1082, "date", 0, 1182, Date.class, 4, value -> parseDateText(value)),
+  DATE(1082, "date", 0, 1182, LocalDate.class, 4, value -> parseDateText(value)),
   TIMESTAMP(1114, "timestamp", 0, 1115, LocalDateTime.class, 8, value -> parseTimestampText(value)),
   VARCHAR(1043, "varchar", 0, 1015, String.class, -1, value -> value),
   TEXT(25, "text", 0, 1009, String.class, -1, value -> value),
@@ -109,7 +119,7 @@ public enum PostgresType {
   // path (lossy for a BigDecimal outside float64's range/precision) and as VARCHAR by the value path (forces a
   // client to treat the column as text) - neither was right, and the two disagreeing meant a column's OID also
   // depended on whether the result set was empty. NUMERIC is the honest answer PostgreSQL already has for this.
-  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, BigDecimal::new),
+  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, NumberUtils::parseBoundedDecimal),
   // Adding array types with PostgreSQL array type codes
   ARRAY_INT(1007, "_int4", 23, 0, Collection.class, -1, value -> parseArrayFromString(value, Integer::parseInt)),
   // 1002 is "char"[], the array of the single-byte CHAR (OID 18) this enum pairs it with. It used to be
@@ -123,7 +133,7 @@ public enum PostgresType {
   ARRAY_JSON(199, "_json", 114, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   ARRAY_BOOLEAN(1000, "_bool", 16, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseBooleanText)),
   // numeric[]: the one array type that holds every integer, long, float, double and BigDecimal exactly (issue #9008)
-  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, BigDecimal::new)),
+  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, NumberUtils::parseBoundedDecimal)),
   // The array types of the scalars above that had none (issue #10592): each scalar's typarray named one of these OIDs, and a client
   // resolving it - pgjdbc's createArrayOf("varchar", ...) binds a parameter of type 1015 - found no type behind it. This protocol
   // never announces them for a column, it reads them as parameters and lists them in pg_type.
@@ -215,6 +225,18 @@ public enum PostgresType {
       .appendOffset("+HH:mm", "+00").toFormatter();
   private static final DateTimeFormatter POSTGRES_TIMESTAMPTZ_OUTPUT = new DateTimeFormatterBuilder().appendPattern("uuuu-MM-dd ")
       .append(POSTGRES_TIMETZ_OUTPUT).toFormatter();
+  // PostgreSQL's uuid, which only a bound parameter carries here: no column is announced under it (issue #11838)
+  private static final int               UUID_CODE                   = 2950;
+
+  /**
+   * Renders a record, a row, a map or a path of a json column as the HTTP API does (issue #11958), vertex edge counts left out as
+   * {@code toJSON(true)} left them out. One instance serves every connection: it is configured here and never again, and a
+   * serialization keeps no state in the serializer (the date patterns and type hints it needs live in locals of each call).
+   */
+  private static final JsonSerializer JSON_DOCUMENT_SERIALIZER = JsonSerializer.createJsonSerializer()
+      .setIncludeVertexEdges(false)
+      .setUseCollectionSize(false)
+      .setUseCollectionSizeForEdges(false);
 
   /**
    * A timestamptz parameter (issue #11960): {@code 2024-02-29 13:14:15.123456+02} as PostgreSQL and pgjdbc write it, or the ISO
@@ -539,11 +561,16 @@ public enum PostgresType {
     };
   }
 
-  private static Date parseDateText(final String value) {
+  /**
+   * A DATE parameter as the {@link LocalDate} it names, the engine's default DATE value (arcadedb.dateImplementation) and what
+   * a Bolt date decodes to. A {@link Date} at UTC midnight was a datetime to the engine: a Cypher equality on a DATE property
+   * never matched it and an undeclared property stored it as a DATETIME (issue #11956).
+   */
+  private static LocalDate parseDateText(final String value) {
     if (value == null)
       throw new PostgresProtocolException("Cannot parse null DATE text value");
     try {
-      return Date.from(LocalDate.parse(value).atStartOfDay(ZoneOffset.UTC).toInstant());
+      return LocalDate.parse(value);
     } catch (final DateTimeParseException e) {
       throw unparsableTemporal("DATE", value, e);
     }
@@ -882,7 +909,9 @@ public enum PostgresType {
     return PostgresArrayLiteral.parse(arrayStr, elementParser);
   }
 
-  public static PostgresType getTypeForValue(Object val) {
+  public static PostgresType getTypeForValue(final Object value) {
+    // a Cypher date, time or datetime is typed as the java.time value it wraps, as SQL reads the same property (issue #11955)
+    final Object val = CypherTemporalValue.toJavaTime(value);
     if (val == null) {
       return PostgresType.VARCHAR;
     } else if (val instanceof Float) {
@@ -1098,7 +1127,8 @@ public enum PostgresType {
    * column in text format, and what {@code COPY ... TO STDOUT} in text or CSV format escapes and delimits
    * (issue #7188). Null for a SQL NULL.
    */
-  public String toText(final PostgresType pgType, final Object value) {
+  public String toText(final PostgresType pgType, final Object rawValue) {
+    final Object value = CypherTemporalValue.toJavaTime(rawValue);
     String serializedValue = null;
     final byte[] byteaValue = pgType == BYTEA ? byteaValueOf(value) : null;
     final String temporalText = temporalText(pgType, value);
@@ -1139,16 +1169,8 @@ public enum PostgresType {
       serializedValue = ldt.format(POSTGRES_DATETIME_FORMATTER);
     } else if (value instanceof JSONObject json) {
       serializedValue = json.toString();
-    } else if (value instanceof Map<?, ?> map) {
-      serializedValue = new JSONObject(map).toString();
-    } else if (value instanceof TraversalPath path) {
-      serializedValue = new JSONObject(path.toMap()).toString();
-    } else if (value instanceof Record record) {
-      serializedValue = record.toJSON(true).toString();
-    } else if (value instanceof Result result) {
-      serializedValue = result.toJSON().toString();
-    } else if (value instanceof EmbeddedDocument embeddedDocument) {
-      serializedValue = embeddedDocument.toJSON(true).toString();
+    } else if (isJsonDocument(value)) {
+      serializedValue = toJsonDocument(value).toString();
     } else if (value != null) {
       serializedValue = value.toString();
     }
@@ -1233,7 +1255,8 @@ public enum PostgresType {
    * Used when a client requests binary results via Bind message format codes. Types without a
    * binary mapping fall back to {@link #serializeAsText}.
    */
-  public void serializeAsBinary(final PostgresType pgType, final Binary typeBuffer, final Object value) {
+  public void serializeAsBinary(final PostgresType pgType, final Binary typeBuffer, final Object rawValue) {
+    final Object value = CypherTemporalValue.toJavaTime(rawValue);
     if (value == null) {
       typeBuffer.putInt(-1);
       return;
@@ -1445,7 +1468,9 @@ public enum PostgresType {
   }
 
   /** The text of one element of a text[] or json[] array: what {@link #serializeArrayToString} writes, without the literal quoting. */
-  private String arrayElementToText(final Object element) {
+  private String arrayElementToText(final Object rawElement) {
+    // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
+    final Object element = CypherTemporalValue.toJavaTime(rawElement);
     return switch (element) {
       case String str -> str;
       case Float f -> String.valueOf(f.floatValue());
@@ -1453,15 +1478,15 @@ public enum PostgresType {
       case Date date -> LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
       case LocalDateTime ldt -> ldt.format(POSTGRES_DATETIME_FORMATTER);
       case Binary binary -> binary.getString();
-      case Collection<?> nested -> new JSONArray(nested).toString();
-      case Result result -> result.toJSON().toString();
+      case Collection<?> nested -> serializeNestedAsJsonArray(nested).toString();
+      case Result result -> toJsonDocument(result).toString();
       case JSONObject json -> json.toString();
-      case Map<?, ?> map -> new JSONObject(map).toString();
+      case Map<?, ?> map -> toJsonDocument(map).toString();
       // a Cypher path as the same JSON object the text array carries, not its toString() (issue #9913)
-      case TraversalPath path -> new JSONObject(path.toMap()).toString();
-      case EmbeddedDocument embeddedDocument -> embeddedDocument.toJSON(true).toString();
-      case Record record -> record.toJSON(true).toString();
-      default -> element.getClass().isArray() ? new JSONArray(convertPrimitiveArrayToCollection(element)).toString() : element.toString();
+      case TraversalPath path -> toJsonDocument(path).toString();
+      case Record record -> toJsonDocument(record).toString();
+      default -> element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)).toString()
+          : element.toString();
     };
   }
 
@@ -1487,11 +1512,13 @@ public enum PostgresType {
     // the element of a time[], timetz[], timestamptz[] or interval[] is written as the scalar is (issue #12449)
     final PostgresType elementType = pgType != null && pgType.isArrayType() ? byCode(pgType.elementCode) : null;
     boolean first = true;
-    for (Object element : collection) {
+    for (final Object rawElement : collection) {
       if (!first) {
         sb.append(",");
       }
       first = false;
+      // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
+      final Object element = CypherTemporalValue.toJavaTime(rawElement);
       if (element == null) {
         sb.append("NULL");
         continue;
@@ -1503,6 +1530,10 @@ public enum PostgresType {
       } else if (element instanceof BigDecimal bd) {
         // as the scalar is written: toString() switches to scientific notation, which a numeric[] element is never written in
         sb.append(bd.toPlainString());
+      } else if (element instanceof Boolean b && pgType == ARRAY_BOOLEAN) {
+        // PostgreSQL writes a bool[] as {t,f}, as the scalar is written: a client that reads the element by its first character
+        // (lib/pq's BoolArray wants exactly one) refuses "true" (issue #12994)
+        sb.append(b ? 't' : 'f');
       } else if (element instanceof Number || element instanceof Boolean) {
         sb.append(element);
       } else if (pgType == ARRAY_BYTEA && byteaValueOf(element) != null) {
@@ -1533,22 +1564,15 @@ public enum PostgresType {
       } else if (element instanceof Collection<?> subCollection) {
         // A nested list is carried as a JSON document (issue #5365): the column is advertised as json[], so the
         // element must be a quoted JSON array. Emitting a nested "{...}" literal instead made the announced OID
-        // and the payload disagree, and clients re-parsed the inner braces as a second array dimension.
-        appendQuoted(sb, new JSONArray(subCollection).toString());
+        // and the payload disagree, and clients re-parsed the inner braces as a second array dimension. A record or a map inside
+        // it is rendered as the scalar json column renders it (issue #11958).
+        appendQuoted(sb, serializeNestedAsJsonArray(subCollection).toString());
       } else if (element.getClass().isArray()) {
-        appendQuoted(sb, new JSONArray(convertPrimitiveArrayToCollection(element)).toString());
-      } else if (element instanceof Result result) {
-        appendQuoted(sb, result.toJSON().toString());
+        appendQuoted(sb, serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)).toString());
       } else if (element instanceof JSONObject json) {
         appendQuoted(sb, json.toString());
-      } else if (element instanceof Map<?, ?> map) {
-        appendQuoted(sb, new JSONObject(map).toString());
-      } else if (element instanceof TraversalPath path) {
-        appendQuoted(sb, new JSONObject(path.toMap()).toString());
-      } else if (element instanceof Record record) {
-        appendQuoted(sb, record.toJSON(true).toString());
-      } else if (element instanceof EmbeddedDocument embeddedDocument) {
-        appendQuoted(sb, embeddedDocument.toJSON(true).toString());
+      } else if (isJsonDocument(element)) {
+        appendQuoted(sb, toJsonDocument(element).toString());
       } else if (element instanceof String str) {
         appendQuoted(sb, str);
       } else {
@@ -1582,21 +1606,49 @@ public enum PostgresType {
    * Converts a single collection element into a value the JSON serializer renders natively. Documents keep
    * their "@type" attribute, temporal values use the Postgres text format, and nested collections recurse.
    */
-  private Object toJsonElement(final Object element) {
+  private Object toJsonElement(final Object rawElement) {
+    // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
+    final Object element = CypherTemporalValue.toJavaTime(rawElement);
     return switch (element) {
       case null -> null;
       case JSONObject json -> json;
       case JSONArray json -> json;
-      case Result result -> result.toJSON();
-      case EmbeddedDocument embeddedDocument -> embeddedDocument.toJSON(true);
-      case Record record -> record.toJSON(true);
-      case Map<?, ?> map -> new JSONObject(map);
+      case Result result -> toJsonDocument(result);
+      case Record record -> toJsonDocument(record);
+      case Map<?, ?> map -> toJsonDocument(map);
+      case TraversalPath path -> toJsonDocument(path);
       case Collection<?> nested -> serializeNestedAsJsonArray(nested);
       case Binary binary -> binary.getString();
       case Date date -> LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
       case LocalDateTime ldt -> ldt.format(POSTGRES_DATETIME_FORMATTER);
       default -> element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)) : element;
     };
+  }
+
+  /** A record, a row, a map or a path: the values a json column carries as one JSON document. */
+  private static boolean isJsonDocument(final Object value) {
+    return value instanceof Map || value instanceof TraversalPath || value instanceof Record || value instanceof Result;
+  }
+
+  /**
+   * A record, a row, a map or a path as the JSON the HTTP API sends for it (issue #11958). {@code toJSON()} and {@code new
+   * JSONObject(map)} wrote a temporal as an epoch number whose unit depended on where it sat (a DATE was days in a record and
+   * milliseconds in a map) and dropped the zone of a ZONED_DATETIME and the sub-millisecond digits of a DATETIME_NANOS inside a map.
+   * The date patterns are those of the database the value comes from (the record's, or the row's when it knows one; each node and
+   * relationship of a path uses its own); a value no database owns (a map literal, a row built without one) gets the defaults.
+   */
+  private static Object toJsonDocument(final Object value) {
+    // A record that is not a document (an edge segment, a stripe directory, the payload of an EXTERNAL property) is engine
+    // infrastructure the serializer has no form for: it would hand the record back and the column would carry its toString().
+    // Its own toJSON(true) stays the rendering, as before.
+    if (value instanceof Record record && !(record instanceof Document))
+      return record.toJSON(true);
+    final Database database = switch (value) {
+      case Document document -> document.getDatabase();
+      case Result result -> result.isElement() ? result.toElement().getDatabase() : result.getDatabase();
+      default -> null;
+    };
+    return JSON_DOCUMENT_SERIALIZER.serializeValue(database, value);
   }
 
   private JSONArray serializeNestedAsJsonArray(final Collection<?> collection) {
@@ -1809,6 +1861,65 @@ public enum PostgresType {
   }
 
   /**
+   * A parameter bound under a type OID this protocol does not decode (issue #12312): a type the server does not implement, which
+   * PostgreSQL answers {@code 0A000} feature_not_supported, not a server fault ({@code XX000} internal_error, what it was answered
+   * with before). The message names only the OID the client sent: every built-in type pg_type lists here is one of this enum's
+   * constants, which this method decodes, so a built-in type refused here has no pg_type row to take a name from. The row type of a
+   * relation (issue #10873) is the exception: pg_type names it, but this method has no database to resolve it from, so the Bind
+   * that has one names it through {@link #withRowType} (issue #13978). Text the protocol layer wrote, with no stored value in it -
+   * at most the name of a relation the session's user may read, which pg_type would answer that user with anyway - so production
+   * mode does not conceal it.
+   */
+  public static final class UnsupportedTypeException extends PostgresProtocolException {
+    public static final String SQLSTATE = "0A000";
+
+    private final long code;
+
+    UnsupportedTypeException(final long code) {
+      super("Parameter type with OID " + code + " is not supported");
+      this.code = code;
+    }
+
+    private UnsupportedTypeException(final long code, final String rowTypeName) {
+      super("Parameter type with OID " + code + " (row type " + rowTypeName + ") is not supported");
+      this.code = code;
+    }
+
+    /**
+     * The same refusal naming the relation row type the OID is, as {@code format_type} prints it (issue #13978), or this one
+     * when {@code rowTypeName} is null: an OID that is no row type the session may see.
+     */
+    public UnsupportedTypeException withRowType(final String rowTypeName) {
+      return rowTypeName == null ? this : new UnsupportedTypeException(code, rowTypeName);
+    }
+  }
+
+  /**
+   * A parameter value the client sent that is no value of the type it bound the parameter under: text that is not a literal of the
+   * type, or binary data whose length or layout is not the type's. PostgreSQL answers {@code 22P02} invalid_text_representation and
+   * {@code 22P03} invalid_binary_representation, a data exception of the client; the decoders used to let the failure out as it
+   * came, so a buffer that ran out ({@code null} as the message), a boolean, uuid, bytea, json or array literal that is not one, and
+   * every other refusal of a decoder with no classification of its own answered {@code XX000} internal_error, which reads as a
+   * server fault. The message is the decoder's own, with at most the text the client sent in it and no stored value, so production
+   * mode does not conceal it.
+   */
+  public static final class MalformedValueException extends PostgresProtocolException {
+    public static final String INVALID_TEXT_REPRESENTATION   = "22P02";
+    public static final String INVALID_BINARY_REPRESENTATION = "22P03";
+
+    public final String sqlState;
+
+    MalformedValueException(final String sqlState, final String message, final Throwable cause) {
+      super(message, cause);
+      this.sqlState = sqlState;
+    }
+
+    static MalformedValueException binary(final String message) {
+      return new MalformedValueException(INVALID_BINARY_REPRESENTATION, message, null);
+    }
+  }
+
+  /**
    * Deserializes a value based on the PostgreSQL type code and format code.
    *
    * @param code         The PostgreSQL type code
@@ -1818,13 +1929,35 @@ public enum PostgresType {
    * @return The deserialized object
    *
    * @throws PostgresProtocolException if the type or format is not supported
+   * @throws MalformedValueException   if the value is not a value of the type
    */
   public static Object deserialize(final long code, final int formatCode, final byte[] valueAsBytes) {
-    return switch (formatCode) {
-      case 0 -> deserializeText(code, valueAsBytes);
-      case 1 -> deserializeBinary(code, valueAsBytes);
-      default -> throw new PostgresProtocolException("Invalid format code " + formatCode);
-    };
+    if (formatCode != 0 && formatCode != 1)
+      throw new PostgresProtocolException("Invalid format code " + formatCode);
+    try {
+      return formatCode == 0 ? deserializeText(code, valueAsBytes) : deserializeBinary(code, valueAsBytes);
+    } catch (final UnsupportedTypeException | MalformedValueException e) {
+      throw e;
+    } catch (final PostgresProtocolException | BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
+        | ArithmeticException | DateTimeException | JSONException e) {
+      // Only what a decoder raises on the bytes it was given: its own refusal, a buffer or a text that ends early, a literal
+      // that is not one, a binary time or zone offset out of range (java.time refuses those with a DateTimeException the engine
+      // does not classify). What the engine classifies keeps its own code (a number out of range, a date that is not one), and
+      // any other failure (a NullPointerException, a ClassCastException) is a fault of the decoder itself, which stays XX000
+      if (ErrorCategory.of(e) != ErrorCategory.SERVER)
+        throw e;
+      throw malformed(formatCode, e);
+    }
+  }
+
+  private static MalformedValueException malformed(final int formatCode, final RuntimeException cause) {
+    final boolean text = formatCode == 0;
+    String message = cause.getMessage();
+    if (message == null)
+      message = text ? "invalid input syntax for the type" : "incorrect binary data format: insufficient data left in the value";
+    return new MalformedValueException(
+        text ? MalformedValueException.INVALID_TEXT_REPRESENTATION : MalformedValueException.INVALID_BINARY_REPRESENTATION, message,
+        cause);
   }
 
   private static Object deserializeText(final long code, final byte[] valueAsBytes) {
@@ -1841,22 +1974,84 @@ public enum PostgresType {
       return str;
     }
 
-    PostgresType type = CODE_MAP.get((int) code);
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
-    }
+    if (code == UUID_CODE)
+      return parseUuidText(str);
+
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return type.textParser.apply(str);
   }
 
+  /**
+   * A uuid parameter (issue #11838), which psycopg binds for a {@code uuid.UUID} and pgjdbc for a {@code java.util.UUID}. ArcadeDB
+   * has no uuid type and stores one as its text, so the parameter is read as the canonical text PostgreSQL itself prints, lower
+   * case with hyphens, from exactly the spellings PostgreSQL's uuid input accepts (string_to_uuid() in
+   * src/backend/utils/adt/uuid.c, documented in "UUID Type"): 32 hex digits of either case, an optional hyphen after any group of
+   * four digits but the last ({@code a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11} is valid), the whole optionally between a MATCHED
+   * pair of braces, and nothing else, no surrounding blank either. Parsed in place, without a copy of the text.
+   */
+  static String parseUuidText(final String value) {
+    final int length = value.length();
+    final boolean braces = length > 0 && value.charAt(0) == '{';
+    int position = braces ? 1 : 0;
+    long mostSignificant = 0;
+    long leastSignificant = 0;
+    for (int digit = 0; digit < 32; digit++) {
+      final int nibble = position < length ? hexDigit(value.charAt(position++)) : -1;
+      if (nibble < 0)
+        throw invalidUuid(value);
+      if (digit < 16)
+        mostSignificant = mostSignificant << 4 | nibble;
+      else
+        leastSignificant = leastSignificant << 4 | nibble;
+      if ((digit & 3) == 3 && digit < 31 && position < length && value.charAt(position) == '-')
+        position++;
+    }
+    if (braces) {
+      if (position >= length || value.charAt(position) != '}')
+        throw invalidUuid(value);
+      position++;
+    }
+    if (position != length)
+      throw invalidUuid(value);
+    return new UUID(mostSignificant, leastSignificant).toString();
+  }
+
+  /** An ASCII hex digit's value, or -1: PostgreSQL reads uuid digits with isxdigit(), so no other script's digits count. */
+  private static int hexDigit(final char c) {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+    return -1;
+  }
+
+  private static PostgresProtocolException invalidUuid(final String value) {
+    return new PostgresProtocolException("Invalid input syntax for type uuid: '" + value + "'");
+  }
+
   private static Object deserializeBinary(final long code, final byte[] valueAsBytes) {
     ByteBuffer buffer = ByteBuffer.wrap(valueAsBytes);
-    PostgresType type = CODE_MAP.get((int) code);
-
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
+    if (code == UUID_CODE) {
+      // the 16 bytes of the uuid, most significant first
+      if (valueAsBytes.length != 16)
+        throw new PostgresProtocolException("Invalid binary uuid of " + valueAsBytes.length + " bytes");
+      return new UUID(buffer.getLong(), buffer.getLong()).toString();
     }
 
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
+    requireBinaryWidth(type, binaryWidth(type), valueAsBytes.length);
+    return deserializeBinary(type, valueAsBytes, buffer);
+  }
+
+  /** The binary value of a type whose width the caller has checked already (see {@link #requireBinaryWidth}). */
+  private static Object deserializeBinary(final PostgresType type, final byte[] valueAsBytes, final ByteBuffer buffer) {
     return switch (type) {
       case VARCHAR, TEXT, BPCHAR -> {
         // In PostgreSQL binary format, VARCHAR/TEXT/BPCHAR is just the raw bytes
@@ -1871,16 +2066,16 @@ public enum PostgresType {
       case DATE -> {
         // PostgreSQL binary DATE: int32 days since 2000-01-01
         final int days = buffer.getInt();
-        yield Date.from(LocalDate.ofEpochDay(POSTGRES_EPOCH_DAYS + days).atStartOfDay(ZoneOffset.UTC).toInstant());
+        yield LocalDate.ofEpochDay(POSTGRES_EPOCH_DAYS + days);
       }
       // PostgreSQL binary TIMESTAMP: int64 microseconds since 2000-01-01T00:00:00Z
       case TIMESTAMP -> fromPostgresEpochMicros(buffer.getLong());
       // timestamptz is the same count of an instant, with no zone on the wire: read at UTC (issue #11960)
       case TIMESTAMPTZ -> fromPostgresEpochMicros(buffer.getLong()).atZone(ZoneOffset.UTC);
       // time: int64 microseconds since midnight; timetz adds an int32 zone offset in seconds WEST of UTC (the sign PostgreSQL stores)
-      case TIME -> LocalTime.ofNanoOfDay(buffer.getLong() * 1_000L);
+      case TIME -> timeOfDayMicros(buffer.getLong());
       case TIMETZ -> {
-        final LocalTime time = LocalTime.ofNanoOfDay(buffer.getLong() * 1_000L);
+        final LocalTime time = timeOfDayMicros(buffer.getLong());
         yield OffsetTime.of(time, ZoneOffset.ofTotalSeconds(-buffer.getInt()));
       }
       // interval: int64 microseconds, int32 days, int32 months
@@ -1894,7 +2089,8 @@ public enum PostgresType {
       case NUMERIC -> parseNumericBinary(buffer);
       // "char" is one UNSIGNED byte: a bare (char) cast sign-extends, and 'é' (0xE9) came back as '￩'
       case CHAR -> (char) (buffer.get() & 0xFF);
-      case BOOLEAN -> buffer.get() == 1;
+      // one byte, and any value but 0 is true, as boolrecv reads it (the elements of a bool[] below read it so already)
+      case BOOLEAN -> buffer.get() != 0;
       case JSON -> {
         // In PostgreSQL binary format, json is the raw UTF-8 text with no inner length prefix
         // (json_send emits it verbatim); the length is already provided by the Bind message.
@@ -1916,6 +2112,16 @@ public enum PostgresType {
       // int2vectorsend writes the array format of int2[], and the text format reads it as its "1 2 3" text: read the same way
       case INT2VECTOR -> deserializeBinaryArray(buffer).stream().map(String::valueOf).collect(Collectors.joining(" "));
     };
+  }
+
+  /**
+   * A PostgreSQL binary time, microseconds since midnight. The range is checked on the microseconds: the count of nanoseconds a
+   * LocalTime is built from overflows a long for a large one, and some of those wrap to a time of day that would be read as the value.
+   */
+  private static LocalTime timeOfDayMicros(final long microseconds) {
+    if (microseconds < 0 || microseconds >= 86_400_000_000L)
+      throw MalformedValueException.binary("incorrect binary data format: time out of range: " + microseconds + " microseconds");
+    return LocalTime.ofNanoOfDay(microseconds * 1_000L);
   }
 
   /** A PostgreSQL binary timestamp, microseconds since 2000-01-01T00:00:00 UTC, as the UTC wall time it names. */
@@ -1951,6 +2157,10 @@ public enum PostgresType {
     if (totalElements > buffer.remaining() / 4L)
       throw new PostgresProtocolException("Array element count exceeds remaining buffer bytes");
 
+    // The element type and its width are those of the whole array: resolved once, not once per element (the lookup boxes the OID)
+    final PostgresType elemType = CODE_MAP.get(elemOid);
+    final int elemWidth = elemType != null ? binaryWidth(elemType) : -1;
+
     final int count = (int) totalElements;
     final ArrayList<Object> result = new ArrayList<>(count);
     for (int i = 0; i < count; i++) {
@@ -1958,15 +2168,45 @@ public enum PostgresType {
       if (elemLen == -1) {
         result.add(null);
       } else {
+        // The element is read out of the bytes this value holds: a length past them, or below the null marker, is no element
+        if (elemLen < -1 || elemLen > buffer.remaining())
+          throw new PostgresProtocolException("Invalid array element length: " + elemLen);
+        // array_recv hands each element to the receive function of its type, which refuses another width than its own
+        requireBinaryWidth(elemType, elemWidth, elemLen);
         final byte[] elemBytes = new byte[elemLen];
         buffer.get(elemBytes);
-        result.add(deserializeBinaryElement(elemOid, elemBytes));
+        result.add(deserializeBinaryElement(elemOid, elemType, elemBytes));
       }
     }
     return result;
   }
 
-  private static Object deserializeBinaryElement(final int elemOid, final byte[] bytes) {
+  /**
+   * The bytes the binary format of {@code type} takes when it has a fixed width, as PostgreSQL's receive functions read it, or -1
+   * when its width varies. The receive function of a fixed-width type ends with a check that nothing is left of the value
+   * ({@code pq_getmsgend}), and runs out of bytes with {@code insufficient data left in message}: both are {@code 22P03}.
+   */
+  private static int binaryWidth(final PostgresType type) {
+    return switch (type) {
+      case BOOLEAN, CHAR -> 1;
+      case SMALLINT -> 2;
+      case INTEGER, REAL, DATE, OID -> 4;
+      case LONG, DOUBLE, TIMESTAMP, TIMESTAMPTZ, TIME -> 8;
+      case TIMETZ -> 12;
+      case INTERVAL -> 16;
+      default -> -1;
+    };
+  }
+
+  /** Refuses a binary value that is not as wide as its fixed-width type: its leading bytes would be read as the value otherwise. */
+  private static void requireBinaryWidth(final PostgresType type, final int width, final int length) {
+    if (width >= 0 && length != width)
+      throw MalformedValueException.binary(
+          "incorrect binary data format: the binary format of " + type.typeName + " is " + width + " bytes, got " + length);
+  }
+
+  /** An element of a binary array, of the width its type takes: {@link #deserializeBinaryArray} checks it before the bytes are copied. */
+  private static Object deserializeBinaryElement(final int elemOid, final PostgresType elemType, final byte[] bytes) {
     final ByteBuffer buf = ByteBuffer.wrap(bytes);
     if (elemOid == BOOLEAN.code)
       return buf.get() != 0;
@@ -1990,7 +2230,7 @@ public enum PostgresType {
     // arrays (issue #12449): read as the scalar is, not as its bytes' text
     if (elemOid == DATE.code || elemOid == TIMESTAMP.code || elemOid == BYTEA.code || elemOid == TIMESTAMPTZ.code || elemOid == TIME.code
         || elemOid == TIMETZ.code || elemOid == INTERVAL.code || elemOid == OID.code || elemOid == INT2VECTOR.code)
-      return deserializeBinary(elemOid, bytes);
+      return deserializeBinary(elemType, bytes, buf);
     // a jsonb[] element is its json text, as a json[] element and the text format of both read it, after jsonb_send's version byte
     if (elemOid == JSONB.code) {
       if (bytes.length == 0 || bytes[0] != 1)

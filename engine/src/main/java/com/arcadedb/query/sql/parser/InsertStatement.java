@@ -30,11 +30,15 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.utility.CollectionUtils;
 
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
 public class InsertStatement extends Statement {
+  /** The keywords that open a statement nested between parentheses. */
+  private static final String[] SUB_QUERY_KEYWORDS = { "SELECT", "MATCH", "TRAVERSE", "INSERT", "CREATE" };
 
   public Identifier      targetType;
   public Identifier      targetBucketName;
@@ -51,6 +55,28 @@ public class InsertStatement extends Statement {
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
+    toStringWithoutSourceQuery(params, builder);
+    if (selectStatement != null) {
+      builder.append(" ");
+      if (selectWithFrom) {
+        builder.append("FROM ");
+      }
+      if (selectInParentheses) {
+        builder.append("(");
+      }
+      selectStatement.toString(params, builder);
+      if (selectInParentheses) {
+        builder.append(")");
+      }
+
+    }
+    if (unsafe) {
+      builder.append(" UNSAFE");
+    }
+  }
+
+  /** Every part of the statement but the source query of an INSERT ... SELECT and the UNSAFE flag that follows it. */
+  private void toStringWithoutSourceQuery(final Map<String, Object> params, final StringBuilder builder) {
     builder.append("INSERT INTO ");
     if (targetType != null) {
       targetType.toString(params, builder);
@@ -72,27 +98,108 @@ public class InsertStatement extends Statement {
       builder.append(" RETURN ");
       returnStatement.toString(params, builder);
     }
-    if (selectStatement != null) {
-      builder.append(" ");
-      if (selectWithFrom) {
-        builder.append("FROM ");
-      }
-      if (selectInParentheses) {
-        builder.append("(");
-      }
-      selectStatement.toString(params, builder);
-      if (selectInParentheses) {
-        builder.append(")");
-      }
-
-    }
-    if (unsafe) {
-      builder.append(" UNSAFE");
-    }
   }
 
+  /**
+   * Correlated when the INSERT reads the record of the enclosing query (issue #15255).
+   * <p>
+   * Where a {@code $parent} lands depends on the contexts between it and the enclosing query, and on whether they hold a row:
+   * {@code $parent} climbs one context per name, and {@code $current} is then looked up from there through the parent chain
+   * ({@code BasicCommandContext}). The INSERT's own context holds no row, so a {@code $parent} in its body, or in a sub-query
+   * right inside its body, reads the enclosing row. Its source query runs in that same context but holds the row it projects,
+   * so a {@code $parent} in a sub-query of the source query reads that row:
+   * {@code INSERT INTO Log SELECT (SELECT $parent.$current.name AS n) AS nested FROM Person} keeps running once.
+   */
   @Override
   public boolean refersToParent() {
+    if (selectStatement == null)
+      return readsEnclosingRow(toString(), false);
+
+    final StringBuilder builder = new StringBuilder();
+    toStringWithoutSourceQuery(null, builder);
+    return readsEnclosingRow(builder.toString(), false) || readsEnclosingRow(selectStatement.toString(), true);
+  }
+
+  /**
+   * True when {@code text}, a rendered part of an INSERT, reads the record of the query that encloses the INSERT.
+   * {@code holdsRow} tells whether the context the text runs in holds a row (the source query does, the rest of the INSERT
+   * does not); every sub-query does. A {@code $parent} chain at sub-query depth {@code d} therefore reaches the enclosing
+   * row when it names {@code $parent} more than {@code d} times in a row, or exactly {@code d} times when it lands on a
+   * context with no row. A sub-query is a parenthesis that opens with a statement keyword (none of them can be an
+   * identifier, so a parenthesized expression never reads as one); literals and back-quoted identifiers are skipped as
+   * {@link #namesParentVariable(String)} skips them. A literal left open means the text was not read the way the parser reads
+   * it: the answer is then the cautious one.
+   */
+  static boolean readsEnclosingRow(final String text, final boolean holdsRow) {
+    final int length = text.length();
+    final int reach = holdsRow ? 0 : 1;
+    // one entry per open parenthesis: whether it opens a sub-query
+    boolean[] subQueryParentheses = new boolean[8];
+    int open = 0;
+    int depth = 0;
+    char quote = 0;
+    for (int i = 0; i < length; i++) {
+      final char c = text.charAt(i);
+      if (quote == '\'' || quote == '"') {
+        if (c == '\\')
+          i++;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '`')
+        quote = quote == '`' ? 0 : '`';
+      else if (quote != 0)
+        continue;
+      else if (c == '\'' || c == '"')
+        quote = c;
+      else if (c == '(') {
+        if (open == subQueryParentheses.length)
+          subQueryParentheses = Arrays.copyOf(subQueryParentheses, open * 2);
+        final boolean subQuery = opensStatement(text, i + 1);
+        subQueryParentheses[open++] = subQuery;
+        if (subQuery)
+          depth++;
+      } else if (c == ')') {
+        if (open > 0 && subQueryParentheses[--open])
+          depth--;
+      } else if (c == '$') {
+        int end = parentVariableEnd(text, i);
+        if (end < 0)
+          continue;
+        int chain = 1;
+        while (end < length && text.charAt(end) == '.') {
+          final int next = parentVariableEnd(text, end + 1);
+          if (next < 0)
+            break;
+          chain++;
+          end = next;
+        }
+        if (chain + reach > depth)
+          return true;
+        i = end - 1;
+      }
+    }
+    return (quote == '\'' || quote == '"') && text.toLowerCase(Locale.ROOT).contains(PARENT_VARIABLE);
+  }
+
+  /** The end of the {@code $parent} variable named at {@code start}, or -1 when the text there names another thing. */
+  private static int parentVariableEnd(final String text, final int start) {
+    if (!text.regionMatches(true, start, PARENT_VARIABLE, 0, PARENT_VARIABLE.length()))
+      return -1;
+    final int end = start + PARENT_VARIABLE.length();
+    return end == text.length() || !Character.isJavaIdentifierPart(text.charAt(end)) ? end : -1;
+  }
+
+  /** Whether the text after an open parenthesis starts a statement: a sub-query. */
+  private static boolean opensStatement(final String text, int from) {
+    final int length = text.length();
+    while (from < length && Character.isWhitespace(text.charAt(from)))
+      from++;
+    for (final String keyword : SUB_QUERY_KEYWORDS) {
+      final int end = from + keyword.length();
+      if (text.regionMatches(true, from, keyword, 0, keyword.length()) && (end == length || !Character.isJavaIdentifierPart(
+          text.charAt(end))))
+        return true;
+    }
     return false;
   }
 

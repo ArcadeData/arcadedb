@@ -27,9 +27,11 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -207,6 +209,14 @@ public class BaseExpression extends MathExpression {
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Identifiable currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -227,12 +237,22 @@ public class BaseExpression extends MathExpression {
       result = inputParam.getValue(context.getInputParameters());
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Result currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -259,7 +279,9 @@ public class BaseExpression extends MathExpression {
     }
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
@@ -380,6 +402,15 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isPlainMemberRead()
+   */
+  @Override
+  public boolean isPlainMemberRead() {
+    return identifier != null && modifier == null && identifier.levelZero == null && identifier.suffix != null
+        && identifier.suffix.isMemberAccess();
+  }
+
+  /**
    * @see Expression#isEarlyCalculated(CommandContext) for what "early calculated" does and does not promise.
    */
   @Override
@@ -402,6 +433,28 @@ public class BaseExpression extends MathExpression {
       return true;
 
     return identifier != null && identifier.isEarlyCalculated(context);
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the modifier is part of the expression: `'Mr.'.append(surname)` is a literal only up to the dot, and
+    // evaluating the whole of it without a record silently resolves `surname` to null (issue #6179)
+    if (modifier != null && !modifier.isEarlyCalculated(context))
+      return false;
+
+    if (number != null || inputParam != null || string != null)
+      return true;
+
+    if (expression != null)
+      return expression.isIndexKeyResolvable(context);
+
+    if (isPostgresPositionalParameter(context))
+      return true;
+
+    return identifier != null && identifier.isIndexKeyResolvable(context);
   }
 
   /**
@@ -588,9 +641,36 @@ public class BaseExpression extends MathExpression {
         identifier.applyRemove(result, context);
       } else {
         final Object val = identifier.execute(result, context);
-        modifier.applyRemove(val, result, context);
+        // REMOVE l[0] on a list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES: the array cannot lose items in place, so the list of
+        // its items loses them and, when it lost any, is stored where the array was. It is stored after the removal and not
+        // before: a declared ARRAY_OF_* property turns the list it is given into a new array (issue #12896)
+        if (identifier.getSuffix() != null && modifier.removesItemsOf(val)) {
+          final List<Object> items = new ArrayList<>(MultiValue.getMultiValueAsList(val));
+          final int size = items.size();
+          modifier.applyRemove(items, result, context);
+          if (items.size() != size)
+            identifier.getSuffix().setValue(result, items, context);
+        } else
+          modifier.applyRemove(val, result, context);
       }
     }
+  }
+
+  /**
+   * Stores {@code value} where this expression reads from: the property of the record, or the property or the item reached by
+   * the modifiers that follow it. Answers false, and stores nothing, when the expression does not name a place that can be
+   * written (a function call, a method call, a filter), so a REMOVE of an item out of an array it reads can be written back
+   * (issue #12896).
+   */
+  @Override
+  public boolean writeBack(final ResultInternal result, final Object value, final CommandContext context) {
+    if (identifier == null || identifier.getSuffix() == null)
+      return false;
+    if (modifier == null) {
+      identifier.getSuffix().setValue(result, value, context);
+      return true;
+    }
+    return modifier.writeBack(result, identifier.execute(result, context), value, context);
   }
 
   @Override
@@ -615,6 +695,11 @@ public class BaseExpression extends MathExpression {
   public void extractSubQueries(final SubQueryCollector collector) {
     if (this.identifier != null)
       this.identifier.extractSubQueries(collector);
+    // A PARENTHESIZED EXPRESSION ((SELECT max(x) FROM U)[0].m + 1) OR A MAP LITERAL: ITS
+    // SUB-QUERIES RAN ONCE PER ROW, UNSEEN BY THE PLANNER (ISSUE #12714). CASE BRANCHES AND ARRAY ITEMS ARE NOT REACHED
+    // THROUGH HERE: THEIR NODES DO NOT LIFT, SO A BRANCH NOT TAKEN STILL RUNS NOTHING
+    if (this.expression != null)
+      this.expression.extractSubQueries(collector);
   }
 
   /**
@@ -725,8 +810,9 @@ public class BaseExpression extends MathExpression {
           buffer.append('\t');
         else if (c == 'r')
           buffer.append('\r');
-        else if (c == '%')
-          buffer.append("\\%");
+        else if (c == '%' || c == '?')
+          // KEPT AS WRITTEN: THE BACKSLASH IS THE ESCAPE OF THE LIKE WILDCARDS % AND ?, WHICH THE OPERATOR RESOLVES ITSELF
+          buffer.append('\\').append(c);
         else if (c == 'u' && i + 4 < textSize) {
           // Unicode escape sequence (backslash-u followed by 4 hex digits)
           final String hex = iText.substring(i + 1, i + 5);

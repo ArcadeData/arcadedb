@@ -23,7 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
@@ -33,7 +33,9 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IntegralKeyBound;
+import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
@@ -52,12 +54,15 @@ import com.arcadedb.query.sql.parser.GeOperator;
 import com.arcadedb.query.sql.parser.GtOperator;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.InCondition;
+import com.arcadedb.query.sql.parser.IsNotNullCondition;
 import com.arcadedb.query.sql.parser.IsNullCondition;
 import com.arcadedb.query.sql.parser.LeOperator;
 import com.arcadedb.query.sql.parser.LtOperator;
 import com.arcadedb.query.sql.parser.PCollection;
 import com.arcadedb.query.sql.parser.ValueExpression;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -65,10 +70,11 @@ import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
+import com.arcadedb.utility.RidHashSet;
 
-import java.time.LocalDate;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -88,10 +94,18 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private static final byte   SLOT_FIRST_ITEM              = 2;
   /** A CONTAINS over items that can nest: a one-item operand is its item and also the nested list it spells (issue #11730). */
   private static final byte   SLOT_ITEM_OR_WHOLE           = 3;
+  /** An IN: a multi-value slot whose sub-query rows are read like the scan reads them (issue #14743). */
+  private static final byte   SLOT_IN                      = 4;
+  /** {@link #scalarsAsSingletonLists} answer for a scalar no element of the declared type equals: the seek matches nothing. */
+  private static final Object[] NO_KEY                     = new Object[0];
 
   protected final String                                         indexName;
-  /** Package-private so a test can observe that a restart released them instead of only dropping the references. */
-  final           List<IndexCursor>                              nextCursors = new ArrayList<>();
+  /**
+   * Package-private so a test can observe that a restart released them instead of only dropping the references. A deque, as the
+   * cursors are taken from the head: an {@code IN} list of m values opens m cursors, and to take each one from the head of an
+   * ArrayList shifted all the others, m * m / 2 copies in total (issue #14564).
+   */
+  final           ArrayDeque<IndexCursor>                        nextCursors = new ArrayDeque<>();
   /**
    * The per-value cursors an {@code IN} condition opens ({@link #processInCondition()} hands each to
    * {@code customIterator} rather than to {@code nextCursors}). Held here only so {@link #releaseCursors()} can close
@@ -106,6 +120,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   protected       BooleanExpression                              condition;
   private       BinaryCondition additionalRangeCondition;
   private final boolean         orderAsc;
+  /**
+   * True for an {@code INDEX:} target: the rows of this step are the entries themselves and no step loads the records they
+   * name, so the read grant is asked on every bucket the index holds entries of.
+   */
+  private final boolean         entriesAreRows;
   private       long            count       = 0;
   private         boolean                                        inited      = false;
   /**
@@ -120,6 +139,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private         boolean                                        verifyKeys  = false;
   /** Whether {@link #widenLossyFloatingBounds} can apply to this index, see {@link #FLOATING_KEYS_UNKNOWN}. */
   private         byte                                           floatingKeys = FLOATING_KEYS_UNKNOWN;
+  /**
+   * The records already handed on, only when a widened seek runs beside others: the seeks around two bounds close to each other overlap,
+   * as does a widened seek and an exact one for the same value (a DOUBLE and a DECIMAL of an IN list), and an entry in both would be
+   * answered twice (null for every other run: one seek, or exact seeks that share no key).
+   */
+  private         RidHashSet                                     widenedEntries;
   /** The row {@link #keysSatisfyCondition} fills for each entry, one per run, and the property names it is filled with. */
   private         ResultInternal                                 keyRow;
   private         List<String>                                   keyPropertyNames;
@@ -144,12 +169,24 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   public FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
       final BinaryCondition additionalRangeCondition, final boolean orderAsc,
       final CommandContext context) {
+    this(index, condition, additionalRangeCondition, orderAsc, false, context);
+  }
+
+  private FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
+      final BinaryCondition additionalRangeCondition, final boolean orderAsc, final boolean entriesAreRows,
+      final CommandContext context) {
     super(context);
     this.index = index;
     this.indexName = index.getName();
     this.condition = condition;
     this.additionalRangeCondition = additionalRangeCondition;
     this.orderAsc = orderAsc;
+    this.entriesAreRows = entriesAreRows;
+  }
+
+  /** The step of an {@code INDEX:} target, whose rows are the entries of the index themselves. */
+  static FetchFromIndexStep ofEntries(final RangeIndex index, final BooleanExpression condition, final CommandContext context) {
+    return new FetchFromIndexStep(index, condition, null, true, true, context);
   }
 
   @Override
@@ -159,7 +196,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     pullPrevious(context, nRecords);
 
     try {
-      init(context.getDatabase());
+      if (!inited)
+        init(context.getDatabase());
+      else if (index != null)
+        // A cursor kept open between two pulls asks for the grant again: init() asked it when the cursor was opened
+        checkReadAccess((DatabaseInternal) context.getDatabase());
     } catch (final IllegalArgumentException e) {
       throw staleIndexOr(e);
     }
@@ -454,7 +495,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    */
   private RuntimeException staleIndexOr(final IllegalArgumentException e) {
     if (TypeIndex.isStaleRead(index, e))
-      return new IndexException("Index '" + indexName + "' was dropped or rebuilt while it was being read", e);
+      return new StaleIndexException("Index '" + indexName + "' was dropped or rebuilt while it was being read", e);
     return e;
   }
 
@@ -489,7 +530,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
             // only started counts too (issue #9615): it may already have taken the sub-indexes away, and an empty answer is the
             // one a statement planned again can still replace at no cost to the caller
             if (index instanceof TypeIndex typeIndex && (typeIndex.isDropped() || (count == 0 && typeIndex.isDropping())))
-              throw new IndexException("Index '" + indexName + "' was dropped or rebuilt while it was being read");
+              throw new StaleIndexException("Index '" + indexName + "' was dropped or rebuilt while it was being read");
             updateIndexStats();
           } else
             count++;
@@ -503,6 +544,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           final Object value = cursor.next();
           final Object[] keys = cursor.getKeys();
           if (verifyKeys && !keysSatisfyCondition(keys))
+            continue;
+          if (widenedEntries != null && value instanceof Identifiable entry && !widenedEntries.add(entry.getIdentity()))
             continue;
           nextEntry = new Pair(keys, value);
           nextEntryScore = cursor.getFloatScore();
@@ -600,15 +643,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       try {
         index = (RangeIndex) db.getSchema().getIndexByName(indexName);
       } catch (final SchemaException e) {
-        throw new IndexException("Index '" + indexName + "' was dropped while it was being read", e);
+        throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
       }
     }
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
-    SecurityHelper.checkAccessOnIndex((DatabaseInternal) db, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    checkReadAccess((DatabaseInternal) db);
     indexUnique = index.isUnique();
     try {
-      if (condition == null) {
+      if (condition == null || isNotNullKey(condition)) {
         processFlatIteration();
       } else if (condition instanceof BinaryCondition) {
         processBinaryCondition();
@@ -622,7 +665,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         processIsNullCondition();
       } else {
         //TODO process containsAny
-        throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+        throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
       }
     } finally {
       if (context.isProfiling()) {
@@ -631,63 +674,77 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     }
   }
 
+  private void checkReadAccess(final DatabaseInternal database) {
+    if (entriesAreRows)
+      SecurityHelper.checkAccessOnIndexEntries(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    else
+      SecurityHelper.checkAccessOnIndex(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
   private void processInCondition() {
     final InCondition inCondition = (InCondition) condition;
 
     final Expression left = inCondition.getLeft();
     if (!"key".equalsIgnoreCase(left.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Object rightValue = inCondition.evaluateRight((Result) null, context);
     final EqualsCompareOperator equals = new EqualsCompareOperator();
     if (MultiValue.isMultiValue(rightValue)) {
       customIterator = new MultiIterator<>();
-      for (final Object item : MultiValue.getMultiValueIterable(rightValue)) {
-        final IndexCursor localCursor = createCursor(equals, unwrapSubQueryResult(item), context);
-        if (localCursor == null)
-          // This IN-list item has no defined ordering against the index's declared key type (e.g. a non-numeric
-          // String item against a numeric column): it matches no indexed row, consistent with the other operators
-          // (#5900). Skip it rather than adding a cursor-less sub-iterator that NPEs on the first hasNext()/close().
-          continue;
-        customCursors.add(localCursor);
-
-        customIterator.addIterator(new Iterator<Map.Entry>() {
-          @Override
-          public boolean hasNext() {
-            return localCursor.hasNext();
-          }
-
-          @Override
-          public Map.Entry next() {
-            if (!localCursor.hasNext()) {
-              throw new NoSuchElementException();
-            }
-            final Identifiable value = localCursor.next();
-            return new Map.Entry() {
-
-              @Override
-              public Object getKey() {
-                return item;
-              }
-
-              @Override
-              public Object getValue() {
-                return value;
-              }
-
-              @Override
-              public Object setValue(final Object value) {
-                return null;
-              }
-            };
-          }
-        });
-      }
+      // A sub-query row is read as the type-target path reads it (issue #14743). The items of a list row are keys of their own on
+      // a single-property index only: on a composite index a list is the key, one item per indexed property
+      final boolean expandItems = index.getPropertyNames().size() == 1;
+      final Consumer<Object> lookUp = key -> addInCursor(equals, key);
+      for (final Object item : MultiValue.getMultiValueIterable(rightValue))
+        forEachInKey(item, expandItems, lookUp);
       customIterator.reset();
     } else {
       cursor = createCursor(equals, unwrapSubQueryResult(rightValue), context);
     }
     fetchNextEntry();
+  }
+
+  private void addInCursor(final EqualsCompareOperator equals, final Object key) {
+    final IndexCursor localCursor = createCursor(equals, key, context);
+    if (localCursor == null)
+      // This IN-list item has no defined ordering against the index's declared key type (e.g. a non-numeric
+      // String item against a numeric column): it matches no indexed row, consistent with the other operators
+      // (#5900). Skip it rather than adding a cursor-less sub-iterator that NPEs on the first hasNext()/close().
+      return;
+    customCursors.add(localCursor);
+
+    customIterator.addIterator(new Iterator<Map.Entry>() {
+      @Override
+      public boolean hasNext() {
+        return localCursor.hasNext();
+      }
+
+      @Override
+      public Map.Entry next() {
+        if (!localCursor.hasNext()) {
+          throw new NoSuchElementException();
+        }
+        final Identifiable value = localCursor.next();
+        return new Map.Entry() {
+
+          @Override
+          public Object getKey() {
+            return key;
+          }
+
+          @Override
+          public Object getValue() {
+            return value;
+          }
+
+          @Override
+          public Object setValue(final Object value) {
+            return null;
+          }
+        };
+      }
+    });
   }
 
   /**
@@ -732,6 +789,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       return SLOT_ITEM_OR_WHOLE;
     if (exp instanceof ContainsAllCondition || exp instanceof ContainsCondition)
       return SLOT_FIRST_ITEM;
+    if (exp instanceof InCondition)
+      return SLOT_IN;
     return SLOT_MULTI_VALUE;
   }
 
@@ -826,7 +885,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       }
     }
 
-    cursor = index.get(keys);
+    // The lookup reads the postings of every word before it answers its first entry, so the check per emitted row of the step is
+    // too late: the deadline of the statement is checked inside the read
+    cursor = index instanceof final TypeIndex typeIndex ?
+        typeIndex.get(keys, -1, WorkGuard.forCommandDeadline(context)) :
+        index.get(keys);
     fetchNextEntry();
     return true;
   }
@@ -836,6 +899,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final Object[] nullKeys = new Object[keyCount];
     cursor = index.get(nullKeys);
     fetchNextEntry();
+  }
+
+  /**
+   * The key the planner builds for {@code property IS NOT NULL} on an index that holds no null key (issue #12285): every entry of
+   * the index is a record whose property is not null, so it is answered by iterating the whole index.
+   */
+  private static boolean isNotNullKey(final BooleanExpression condition) {
+    return condition instanceof AndBlock and && and.getSubBlocks().size() == 1
+        && and.getSubBlocks().getFirst() instanceof IsNotNullCondition;
   }
 
   /**
@@ -861,7 +933,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     final boolean[] fromNullRejectingSlots = nullRejectingSlotMask(true);
     final boolean[] toNullRejectingSlots = nullRejectingSlotMask(false);
+    final byte[] listKeyTypes = listKeyTypes();
+    final Type[] listElementTypes = listKeyTypes != null ? listElementTypes(listKeyTypes) : null;
     final List<Object[][]> seeks = new ArrayList<>(secondValueCombinations.size());
+    int widenedSeeks = 0;
     for (int i = 0; i < secondValueCombinations.size(); i++) {
 
       Object secondValue = secondValueCombinations.get(i).execute((Result) null, context);
@@ -870,12 +945,19 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       secondValue = convertToIndexDefinitionTypes(secondValue);
       thirdValue = convertToIndexDefinitionTypes(thirdValue);
 
-      Object[] convertedFrom = convertToObjectArray(secondValue);
+      Object[] convertedFrom = dateTimesAsEpochMillis(convertToObjectArray(secondValue));
       if (convertedFrom.length == 0)
         convertedFrom = null;
-      Object[] convertedTo = convertToObjectArray(thirdValue);
+      Object[] convertedTo = dateTimesAsEpochMillis(convertToObjectArray(thirdValue));
       if (convertedTo.length == 0)
         convertedTo = null;
+
+      if (listKeyTypes != null) {
+        convertedFrom = scalarsAsSingletonLists(convertedFrom, listKeyTypes, listElementTypes);
+        convertedTo = scalarsAsSingletonLists(convertedTo, listKeyTypes, listElementTypes);
+        if (convertedFrom == NO_KEY || convertedTo == NO_KEY)
+          continue;
+      }
 
       // A comparison with null is never true (issue #8812): a null range bound matches nothing, it must not read as "no bound"
       // (the other endpoint of a prefix range is shorter than the range slot, and may end with such an equality null)
@@ -891,13 +973,24 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       // A bound no integral key equals (12.5, 1e19) is moved onto the key that bounds the same keys, or matches none (#9021).
       // First: the conversion check below refuses a bound past the range of the key type, which this maps into it
       final Object[][] seek = { convertedFrom, convertedTo, { fromKeyIncluded, toKeyIncluded } };
+      // A numeric string bound of a DATETIME key is the epoch count the scan's comparison reads it as (#12936), not a bound no key
+      // can be compared with. Checked again on every entry, as the scan would: the key holds a coarser precision than the bound can
+      if (mapNumericStringDateTimeBounds(seek, rangeKeySize))
+        verifyKeys = true;
+
       if (!mapInexactIntegralBounds(seek, rangeKeySize))
+        continue;
+
+      // An infinity or NaN has no decimal form: on a DECIMAL key it bounds every key or none, as it does in a scan (#12694)
+      if (!mapNonFiniteDecimalBounds(seek, rangeKeySize))
         continue;
 
       // A bound a DOUBLE or FLOAT key cannot hold is rounded by the index: the seek covers the keys around it and the entries are
       // checked afterwards (#8970). Decided per run, as the plan is reused with other parameter values
-      if (widenLossyFloatingBounds(seek))
+      if (widenLossyFloatingBounds(seek)) {
         verifyKeys = true;
+        ++widenedSeeks;
+      }
 
       if (!valuesConvertToIndexKeyTypes(seek[0]) || !valuesConvertToIndexKeyTypes(seek[1]))
         // This combination's bound has no defined ordering against the index's declared key type: it matches no
@@ -909,6 +1002,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     if (seeks.size() > 1)
       sortSeeksInIndexOrder(seeks);
+    // a widened seek reads the keys around its bound, which another seek of the list can read too, an exact one included
+    widenedEntries = widenedSeeks > 0 && seeks.size() > 1 ? new RidHashSet() : null;
 
     for (final Object[][] seek : seeks) {
       Object[] convertedFrom = seek[0];
@@ -919,9 +1014,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
       // Null keys sort lowest: start past them, a comparison with null is never true (issue #8833). A NULL_STRATEGY SKIP index
       // holds them too when it is composite, as it drops a key only when every property is null (issue #8978)
-      if (convertedTo != null && (convertedFrom == null || convertedTo.length > convertedFrom.length)
-          && index.supportsOrderedIterations() && (index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX
-          || (index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP && index.getPropertyNames().size() > 1))) {
+      if (convertedTo != null && (convertedFrom == null || convertedTo.length > convertedFrom.length) && nullKeysAreOrdered()) {
         final int prefix = convertedFrom == null ? 0 : convertedFrom.length;
         final Object[] extended = new Object[prefix + 1];
         if (prefix > 0)
@@ -953,11 +1046,86 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * Whether the index holds the records whose key is null, ordered below every other key: an index keeping its nulls, and a
+   * composite one that skips them, since it drops a key only when every property is null (issue #8978). Such an entry has to be
+   * stepped over by a range that has no lower bound, as a comparison with null is never true.
+   */
+  private boolean nullKeysAreOrdered() {
+    return index.supportsOrderedIterations() && (index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX
+        || (index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP && index.getPropertyNames().size() > 1));
+  }
+
+  /**
+   * Maps the bounds of one seek that a DECIMAL key cannot hold, an infinite or NaN {@code double}/{@code float}, onto the keys that
+   * bound the same set (issue #12694). The index would refuse to convert such a bound and so match no row, where a scan orders it
+   * against a decimal in {@code double}: every decimal is above negative infinity and below positive infinity and NaN. The range
+   * slot of a range condition therefore loses the bound that holds for every key (no lower bound for negative infinity, no upper
+   * bound for positive infinity or NaN), keeping the null keys out, and the seek matches none when the bound holds for no key. A
+   * slot matched exactly (an equality, or the prefix before the range) has no key equal to such a bound, and the seek matches none.
+   *
+   * @return false when no key can match the seek
+   */
+  private boolean mapNonFiniteDecimalBounds(final Object[][] seek, final int rangeKeySize) {
+    if (!(index instanceof IndexInternal internalIndex))
+      return true;
+    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
+    if (keyTypes == null)
+      return true;
+    final int rangeSlot = isRangeCondition() ? rangeKeySize - 1 : -1;
+    boolean noLowerBound = false;
+    boolean noUpperBound = false;
+    for (int side = 0; side < 2; side++) {
+      final Object[] key = seek[side];
+      if (key == null)
+        continue;
+      for (int i = 0; i < key.length && i < keyTypes.length; i++) {
+        if (keyTypes[i] != BinaryTypes.TYPE_DECIMAL || !(key[i] instanceof Number number) || Type.isFinite(number))
+          continue;
+        if (i != rangeSlot)
+          return false;
+        final boolean negativeInfinity = number.doubleValue() == Double.NEGATIVE_INFINITY;
+        // a lower bound holds for every decimal only when it is negative infinity, an upper one only when it is not
+        if ((side == 0) != negativeInfinity)
+          return false;
+        if (side == 0)
+          noLowerBound = true;
+        else
+          noUpperBound = true;
+      }
+    }
+    if (!noLowerBound && !noUpperBound)
+      return true;
+
+    final Object[] from = seek[0];
+    final Object[] to = seek[1];
+    // The keys before the range slot, which both sides share
+    final Object[] prefix = Arrays.copyOf(from != null && from.length >= rangeSlot ? from : to, rangeSlot);
+    final boolean fromHasRangeSlot = !noLowerBound && from != null && from.length > rangeSlot;
+    if (noUpperBound) {
+      seek[1] = prefix.length == 0 ? null : prefix;
+      seek[2][1] = Boolean.TRUE;
+    }
+    if (noLowerBound || !fromHasRangeSlot) {
+      // the null keys sort lowest and are no match: start past them where the index holds them, else at the prefix
+      if (nullKeysAreOrdered()) {
+        seek[0] = Arrays.copyOf(prefix, rangeSlot + 1);
+        seek[2][0] = Boolean.FALSE;
+      } else {
+        seek[0] = prefix.length == 0 ? null : prefix;
+        seek[2][0] = Boolean.TRUE;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Widens the bounds of one seek that a DOUBLE or FLOAT key cannot hold (issue #8970), see {@link FloatingKeyBound}: the index
    * rounds such a bound to the nearest key, which is not the bound a scan compares with. The lower side becomes the key below the
    * rounded one and the upper side the key above it, both inclusive, so the seek holds every key the exact comparison can select;
    * {@link #keysSatisfyCondition} drops the others. An index with no key order (a hash one) cannot be widened, it keeps the rounded
-   * key and its entries are checked all the same.
+   * key and its entries are checked all the same. A DECIMAL key read against a DOUBLE or FLOAT bound is widened the same way (issue
+   * #14700): the scan calls every decimal of at most 17 digits that narrows to the bound equal to it, where the index converts the
+   * bound to one decimal. A hash index on a DECIMAL keeps that one key.
    *
    * @return true when a bound is one the key type cannot hold, and so the entries of the seek have to be checked
    */
@@ -982,6 +1150,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       for (int i = 0; i < key.length && i < keyTypes.length; i++) {
         if (!FloatingKeyBound.isLossy(keyTypes[i], key[i]))
           continue;
+        // An index with no key order cannot hold the decimals around a bound, and what it reports back for a DECIMAL is the key it was
+        // asked for: it keeps the exact key the bound converts to
+        if (!ordered && keyTypes[i] == BinaryTypes.TYPE_DECIMAL)
+          continue;
         lossy = true;
         if (widened == null)
           // a copy: the array can be the one the other side, or another seek, holds
@@ -1000,9 +1172,89 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return lossy;
   }
 
+  /** The key types of the index when one of them is a whole LIST value, else null: the only case {@link #scalarsAsSingletonLists} rewrites. */
+  private byte[] listKeyTypes() {
+    if (!(index instanceof IndexInternal internalIndex))
+      return null;
+    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
+    if (keyTypes != null)
+      for (final byte keyType : keyTypes)
+        if (keyType == BinaryTypes.TYPE_LIST)
+          return keyTypes;
+    return null;
+  }
+
+  /**
+   * For each whole LIST key of the index, the scalar element type its property declares ({@code LIST OF INTEGER}), or null for a
+   * key with none (a plain {@code LIST}, a type that is not a scalar, a key that is not a LIST).
+   */
+  private Type[] listElementTypes(final byte[] keyTypes) {
+    final Type[] elementTypes = new Type[keyTypes.length];
+    final Schema schema = context.getDatabase().getSchema();
+    final String typeName = index.getTypeName();
+    final DocumentType type = typeName != null && schema.existsType(typeName) ? schema.getType(typeName) : null;
+    if (type == null)
+      return elementTypes;
+    final List<String> propertyNames = index.getPropertyNames();
+    for (int i = 0; i < keyTypes.length && i < propertyNames.size(); i++) {
+      if (keyTypes[i] != BinaryTypes.TYPE_LIST)
+        continue;
+      final Property property = type.getPolymorphicPropertyIfExists(propertyNames.get(i));
+      final Type elementType = property != null && property.getOfType() != null ? Type.getTypeByName(property.getOfType()) : null;
+      // getJavaImplementation, not the default: a LIST OF DATE holds what the database materialises a DATE as (#9111)
+      if (elementType != null && Type.isScalarKeyClass(elementType.getJavaImplementation(context.getDatabase())))
+        elementTypes[i] = elementType;
+    }
+    return elementTypes;
+  }
+
+  /**
+   * A value that is not a list, in the slot of a whole LIST key, as the singleton list the SQL scan compares it as (issue #12792):
+   * {@code li = 5} converts 5 to the class of the list it is compared with ({@link QueryOperatorEquals}, through
+   * {@link Type#convert}), so it matches a stored {@code [5]}, the same singleton a {@code LIST OF} property stores for a scalar
+   * (#9028). The index has to look up that list, not the scalar, which no LIST key equals. The element is read as the declared
+   * element type, the way the scan's element comparison reads {@code '5'} as 5; one that type cannot hold, or holds only rounded
+   * (5.5 for a LIST OF INTEGER), equals no element, and the key comparison is not handed what it cannot order. SQL only: openCypher
+   * keeps a scalar apart from a list ({@code [5] = 5} is false) and does not reach this step.
+   *
+   * @return the key, a copy of it with the singletons, or {@link #NO_KEY} when no row can match
+   */
+  private Object[] scalarsAsSingletonLists(final Object[] key, final byte[] keyTypes, final Type[] elementTypes) {
+    if (key == null)
+      return null;
+    final Database database = context.getDatabase();
+    Object[] converted = null;
+    for (int i = 0; i < key.length && i < keyTypes.length; i++) {
+      final Object value = key[i];
+      if (keyTypes[i] != BinaryTypes.TYPE_LIST || value == null || value instanceof Collection || MultiValue.isSequenceArray(value))
+        continue;
+      Object element = value;
+      final Type elementType = elementTypes[i];
+      if (elementType != null) {
+        if (IntegralKeyBound.isInexact(IntegralKeyBound.binaryTypeOf(elementType), value))
+          return NO_KEY;
+        final Class<?> elementClass = elementType.getJavaImplementation(database);
+        try {
+          element = Type.convertIndexKeyOrNull(database, value, elementClass);
+        } catch (final IllegalArgumentException e) {
+          return NO_KEY;
+        }
+        if (!Type.isReadAsIndexKey(value, element, elementClass))
+          return NO_KEY;
+      }
+      if (converted == null)
+        // a copy: the array can be the one the other side, or another seek, holds
+        converted = key.clone();
+      final List<Object> singleton = new ArrayList<>(1);
+      singleton.add(element);
+      converted[i] = singleton;
+    }
+    return converted != null ? converted : key;
+  }
+
   private static boolean hasFloatingKeyType(final byte[] keyTypes) {
     for (final byte keyType : keyTypes)
-      if (FloatingKeyBound.isFloating(keyType))
+      if (FloatingKeyBound.isWidenable(keyType))
         return true;
     return false;
   }
@@ -1092,48 +1344,88 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return true;
   }
 
-  /** {@link #mapInexactIntegralBound} outcomes. */
-  private static final int NO_MATCH = -1, BOUND_KEPT = 0, BOUND_MAPPED = 1;
-
   /**
-   * Maps the last element of {@code key}, in place, when an integral key cannot hold it (issue #9021): to the smallest key above
-   * it for a {@code lower} bound and the largest below it otherwise, both to be read inclusive. The elements before it are an
-   * exact prefix, and one of them no key equals makes the key match nothing.
+   * Converts, in the copies {@code seek} holds, a numeric string bound of the range slot of a DATETIME key into the date-time
+   * {@link DateUtils#numericStringAsDateTime} reads it as, the reading of the scan's {@code <}, {@code <=}, {@code >},
+   * {@code >=} and {@code BETWEEN}. The index has no key for the string itself and answered nothing (issue #12936). Only a range
+   * slot: an equality compares such a string with no date-time on either path.
+   * <p>
+   * Only a key of a DATETIME type: a DATE key converts the string to a day, as the scan's comparison does, and the scan compares
+   * no numeric string with a ZONED_DATETIME (nor with a DATETIME held as a {@code ZonedDateTime}), so there the index declines as
+   * the scan does, rather than reading every key of the range only to drop it.
    *
-   * @return {@link #NO_MATCH} when no key can match, {@link #BOUND_MAPPED} when the last element was replaced, else
-   * {@link #BOUND_KEPT}
+   * @return true when a bound was converted
    */
-  private int mapInexactIntegralBound(final Object[] key, final boolean lower) {
-    if (key.length == 0 || !(index instanceof IndexInternal internalIndex))
-      return BOUND_KEPT;
+  private boolean mapNumericStringDateTimeBounds(final Object[][] seek, final int rangeKeySize) {
+    if (!isRangeCondition() || !(index instanceof IndexInternal internalIndex))
+      return false;
     final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
-    if (keyTypes == null)
-      return BOUND_KEPT;
-    for (int i = 0; i < key.length && i < keyTypes.length; i++) {
-      final byte boundType = IntegralKeyBound.boundTypeOf(keyTypes[i]);
-      if (!IntegralKeyBound.isInexact(boundType, key[i]))
+    final int rangeSlot = rangeKeySize - 1;
+    if (keyTypes == null || rangeSlot < 0 || rangeSlot >= keyTypes.length)
+      return false;
+    final byte keyType = keyTypes[rangeSlot];
+    if (keyType != BinaryTypes.TYPE_DATETIME && keyType != BinaryTypes.TYPE_DATETIME_SECOND
+        && keyType != BinaryTypes.TYPE_DATETIME_MICROS && keyType != BinaryTypes.TYPE_DATETIME_NANOS)
+      return false;
+    boolean mapped = false;
+    for (int side = 0; side < 2; side++) {
+      final Object[] key = seek[side];
+      if (key == null || key.length <= rangeSlot)
         continue;
-      if (i < key.length - 1)
-        return NO_MATCH;
-      final Object mapped = lower ? IntegralKeyBound.ceilingKey(boundType, key[i]) : IntegralKeyBound.floorKey(boundType, key[i]);
-      if (mapped == null)
-        return NO_MATCH;
-      key[i] = mapped;
-      return BOUND_MAPPED;
+      final Object dateTime = DateUtils.numericStringAsDateTime(context.getDatabase(), key[rangeSlot],
+          BinaryTypes.getClassFromType(keyType));
+      if (dateTime == null)
+        continue;
+      // a copy: the array can be the one the other side, or another seek, holds
+      final Object[] mappedKey = key.clone();
+      mappedKey[rangeSlot] = dateTime;
+      seek[side] = mappedKey;
+      mapped = true;
     }
-    return BOUND_KEPT;
+    return mapped;
   }
 
-  /** True when the key at {@code position} is BYTE, SHORT, INTEGER or LONG, so a bound in range reads as a long exactly. */
-  private boolean isIntegralKey(final int position) {
-    if (!(index instanceof IndexInternal internalIndex))
-      return false;
-    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
-    if (keyTypes == null || position >= keyTypes.length)
-      return false;
-    final byte keyType = IntegralKeyBound.boundTypeOf(keyTypes[position]);
-    return keyType == BinaryTypes.TYPE_BYTE || keyType == BinaryTypes.TYPE_SHORT || keyType == BinaryTypes.TYPE_INT
-        || keyType == BinaryTypes.TYPE_LONG;
+  /**
+   * Reads a datetime in a slot of a numeric key (BYTE, SHORT, INTEGER, LONG, FLOAT, DOUBLE, DECIMAL) as the exact count of epoch
+   * milliseconds the scan's comparison reads it as (issue #10560), {@link DateUtils#epochMillisOf}. The key conversion has no such
+   * reading for the other numeric types, so the lookup matched nothing where the scan matched the record holding that count, and it
+   * truncated the datetime to its millisecond for a LONG key, so a datetime with a fraction of a millisecond matched the key the
+   * scan finds below it (issue #14658). The number then takes the path of any other numeric operand: an inexact one equals no
+   * integral key and bounds a range by the key next to it, one past the range of the key type bounds every key or none.
+   * <p>
+   * A DATE ({@code LocalDate}) is left as it is, as the scan's comparison leaves it.
+   *
+   * @return {@code key} when no slot holds such a datetime, otherwise a copy with each one replaced
+   */
+  private Object[] dateTimesAsEpochMillis(final Object[] key) {
+    if (key == null)
+      return null;
+    final byte[] keyTypes = binaryKeyTypes();
+    if (keyTypes == null)
+      return key;
+    // a copy, made at the first datetime found: the array can be the one another seek, or the other side of this one, holds
+    Object[] mapped = null;
+    for (int i = 0; i < key.length && i < keyTypes.length; i++) {
+      switch (keyTypes[i]) {
+      case BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT, BinaryTypes.TYPE_INT, BinaryTypes.TYPE_LONG, BinaryTypes.TYPE_FLOAT,
+           BinaryTypes.TYPE_DOUBLE, BinaryTypes.TYPE_DECIMAL -> {
+        final Number millis = DateUtils.epochMillisOf(key[i]);
+        if (millis != null) {
+          if (mapped == null)
+            mapped = key.clone();
+          mapped[i] = millis;
+        }
+      }
+      default -> {
+      }
+      }
+    }
+    return mapped != null ? mapped : key;
+  }
+
+  /** The binary key types of the index, or null when they are not known. */
+  private byte[] binaryKeyTypes() {
+    return index instanceof IndexInternal internalIndex ? internalIndex.getBinaryKeyTypes() : null;
   }
 
   /**
@@ -1330,7 +1622,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final boolean firstItem = slotKind == SLOT_FIRST_ITEM || slotKind == SLOT_ITEM_OR_WHOLE;
     Object value = firstItem ? unwrapSubQueryResult(ContainsAllCondition.firstLookupItem(keyValue)) : keyValue;
     final Expression nextElementInKey = firstItem ? toExpression(value) : keyExpression;
-    boolean expand = slotKind == SLOT_MULTI_VALUE && !(value instanceof Identifiable) && MultiValue.isMultiValue(value);
+    boolean expand = (slotKind == SLOT_MULTI_VALUE || slotKind == SLOT_IN) && !(value instanceof Identifiable) && MultiValue.isMultiValue(value);
     if (slotKind == SLOT_ITEM_OR_WHOLE && (keyValue instanceof Collection || MultiValue.isSequenceArray(keyValue))) {
       // `tags CONTAINS [3]` holds for the element 3 and for the element [3], which the index keys apart: one lookup each. The
       // planner hands a one-item operand only; a sub-query row stays one lookup, as it was (a link held in a nested list is keyed
@@ -1351,14 +1643,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       // element count (#6640: a 15,000-value IN() on an indexed property took ~10s here alone).
       final PCollection tail = key.copy();
       tail.getExpressions().removeFirst();
-      for (final Object elemInKey : MultiValue.getMultiValueIterable(value)) {
-        final PCollection newHead = new PCollection();
-        for (final Expression exp : head.getExpressions())
-          newHead.add(exp.copy());
-
-        newHead.add(toExpression(unwrapSubQueryResult(elemInKey)));
-        result.addAll(cartesianProduct(newHead, tail, slotKinds));
-      }
+      if (slotKind == SLOT_IN) {
+        // A sub-query row of an IN is read the way the scan reads it: its first column and, for a list, each item (issue #14743)
+        final Consumer<Object> lookUp = inKey -> result.addAll(cartesianProduct(withKey(head, inKey), tail, slotKinds));
+        for (final Object elemInKey : MultiValue.getMultiValueIterable(value))
+          forEachInKey(elemInKey, true, lookUp);
+      } else
+        for (final Object elemInKey : MultiValue.getMultiValueIterable(value))
+          result.addAll(cartesianProduct(withKey(head, unwrapSubQueryResult(elemInKey)), tail, slotKinds));
       return result;
     } else {
       final PCollection newHead = new PCollection();
@@ -1377,14 +1669,56 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return new ValueExpression(value);
   }
 
+  private PCollection withKey(final PCollection head, final Object keyValue) {
+    final PCollection newHead = new PCollection();
+    for (final Expression exp : head.getExpressions())
+      newHead.add(exp.copy());
+    newHead.add(toExpression(keyValue));
+    return newHead;
+  }
+
   /**
-   * Unwraps a Result object from a subquery when it has exactly one property.
+   * Hands {@code action} every index key one value of the right side of an {@code IN} stands for, read the way the scan reads it
+   * ({@code QueryOperatorEquals.comparesValues}), so that the answer does not depend on whether the property is indexed (issue
+   * #14743). A record row of a sub-query is its record (issue #14255). A projection row is the value of its first column, whatever
+   * the other columns hold, and also each non-null item of that value when it is a list or an array and {@code expandItems} is
+   * set: the scan matches a list row item by item. A map stays one value (#14729). A row with no column, or whose first column is
+   * null, matches nothing on the scan and has no key. Any other value (a literal or a parameter item) is its own key.
+   */
+  private static void forEachInKey(final Object value, final boolean expandItems, final Consumer<Object> action) {
+    if (!(value instanceof Result row)) {
+      action.accept(value);
+      return;
+    }
+    if (row.isElement()) {
+      action.accept(row.getElement().get());
+      return;
+    }
+    final Set<String> propertyNames = row.getPropertyNames();
+    if (propertyNames.isEmpty())
+      return;
+    final Object first = row.getProperty(propertyNames.iterator().next());
+    if (first == null)
+      return;
+    action.accept(first);
+    if (expandItems && (first instanceof Collection || MultiValue.isSequenceArray(first)))
+      for (final Object item : MultiValue.getMultiValueIterable(first))
+        if (item != null)
+          action.accept(item);
+  }
+
+  /**
+   * Unwraps a Result object from a subquery: an element to its record, a projection when it has exactly one property.
    * This is needed when IN (SELECT ...) results are used as index keys: the index stores
    * the raw property value (e.g. "hello"), but the subquery returns Result objects like
    * {name: "hello"}. Without unwrapping, the index lookup would fail to find any match.
    */
   private static Object unwrapSubQueryResult(final Object item) {
-    if (item instanceof Result result && !result.isElement()) {
+    if (item instanceof Result result) {
+      // a record of the subquery (IN (SELECT FROM Target)) is the record a LINK key holds: the Result around it is no key
+      // of any type and matched nothing, while the scan compares the record (issue #14255)
+      if (result.isElement())
+        return result.getElement().get();
       final Set<String> propertyNames = result.getPropertyNames();
       if (propertyNames.size() == 1)
         return result.getProperty(propertyNames.iterator().next());
@@ -1471,25 +1805,35 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private void processBetweenCondition() {
     final Expression key = ((BetweenCondition) condition).getFirst();
     if (!"key".equalsIgnoreCase(key.toString()))
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
+
+    if (!index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
 
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
-    final Object[] from = { second.execute((Result) null, context) };
-    final Object[] to = { third.execute((Result) null, context) };
+    // A bound no integral key equals moves onto the key that bounds the same keys, item by item for a composite key (#9021, #14522)
+    final byte[] keyTypes = binaryKeyTypes();
+    final Object[] fromKey = dateTimesAsEpochMillis(indexKeyOf(index, second.execute((Result) null, context)));
+    final Object[] toKey = dateTimesAsEpochMillis(indexKeyOf(index, third.execute((Result) null, context)));
+    if (namesNoKey(keyTypes, fromKey) || namesNoKey(keyTypes, toKey)) {
+      cursor = null;
+      return;
+    }
+    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes, fromKey, true, true);
+    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes, toKey, false, true);
 
-    if (mapInexactIntegralBound(from, true) == NO_MATCH || mapInexactIntegralBound(to, false) == NO_MATCH
-        || ((from[0] instanceof Number && isIntegralKey(0) || from[0] instanceof LocalDate) && IntegralKeyBound.isEmptyRange(from[0], to[0])))
+    if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key()))
       // no integral key lies between the bounds an inexact bound maps to (#9021)
       cursor = null;
-    else if (!valuesConvertToIndexKeyTypes(from) || !valuesConvertToIndexKeyTypes(to))
+    else if (!valuesConvertToIndexKeyTypes(from.key()) || !valuesConvertToIndexKeyTypes(to.key()))
       // A bound has no defined ordering against the index's declared key type: no indexed row can match (#5900).
       cursor = null;
     else if (isOrderAsc())
-      cursor = index.range(true, from, true, to, true);
+      cursor = index.range(true, from.key(), from.inclusive(), to.key(), to.inclusive());
     else
-      cursor = index.range(false, to, true, from, true);
+      cursor = index.range(false, to.key(), to.inclusive(), from.key(), from.inclusive());
 
     if (cursor != null)
       fetchNextEntry();
@@ -1499,7 +1843,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final BinaryCompareOperator operator = ((BinaryCondition) condition).getOperator();
     final Expression left = ((BinaryCondition) condition).getLeft();
     if (!"key".equalsIgnoreCase(left.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Object rightValue = ((BinaryCondition) condition).getRight().execute((Result) null, context);
     cursor = createCursor(operator, rightValue, context);
@@ -1542,43 +1886,71 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object value, final CommandContext context) {
     // TODO: WHAT TO DO WITH ASC ORDER?
-
-    final Object[] values;
-    if (!(value instanceof Object[]))
-      values = new Object[] { value };
-    else
-      values = (Object[]) value;
-
-    // A bound no integral key equals (issue #9021): an equality matches no key, and a range bound moves onto the key that bounds
-    // the same keys, inclusive. Before the conversion check, which refuses a bound past the range of the key type
     final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
     final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
-    final Object[] key = values.clone();
-    final int mapping = mapInexactIntegralBound(key, lower);
-    // an equality on a bound no key equals matches none
-    if (mapping == NO_MATCH || (mapping == BOUND_MAPPED && !(lower || upper)))
-      return null;
-    // a mapped bound is the key that bounds the same keys inclusively, whatever the operator
-    final boolean boundMapped = mapping == BOUND_MAPPED;
+    // refused before the bound is read, so the statement is refused whatever its value is. Any other operator than a range keeps
+    // its own answer below (issue #14523)
+    if ((lower || upper) && !index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
 
-    if (!valuesConvertToIndexKeyTypes(key))
-      // A bound has no defined ordering against the index's declared key type (e.g. a non-numeric String bound on
-      // a numeric column): no indexed row can match, consistent with the row-scan operators (#5900).
-      return null;
+    final Object[] values = dateTimesAsEpochMillis(indexKeyOf(index, value));
 
-    if (operator instanceof EqualsCompareOperator) {
-      return index.get(values);
-    } else if (operator instanceof GeOperator) {
-      return index.iterator(true, key, true);
-    } else if (operator instanceof GtOperator) {
-      return index.iterator(true, key, boundMapped);
-    } else if (operator instanceof LeOperator) {
-      return index.iterator(false, key, true);
-    } else if (operator instanceof LtOperator) {
-      return index.iterator(false, key, boundMapped);
-    } else {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+    // A bound no integral key equals (issue #9021): an equality matches no key, and a range bound moves onto the key that bounds
+    // the same keys, item by item for a composite key (issue #14522). Before the conversion check, which refuses a bound past the
+    // range of the key type
+    final byte[] keyTypes = binaryKeyTypes();
+    if (namesNoKey(keyTypes, values))
+      return null;
+    if (!(lower || upper)) {
+      if (IntegralKeyBound.hasInexactItem(keyTypes, values) || !valuesConvertToIndexKeyTypes(values))
+        // no key equals it, or it has no defined ordering against the index's declared key type (#5900)
+        return null;
+      if (operator instanceof EqualsCompareOperator)
+        return index.get(values);
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
+
+    final RangeBound bound = IntegralKeyBound.mapRangeBound(keyTypes, values, lower,
+        operator instanceof GeOperator || operator instanceof LeOperator);
+    if (bound == null || !valuesConvertToIndexKeyTypes(bound.key()))
+      // No key lies on the bounded side, or the bound has no defined ordering against the index's declared key type (e.g. a
+      // non-numeric String bound on a numeric column): no indexed row can match, consistent with the row-scan operators (#5900).
+      return null;
+    // ascending from a lower bound, descending from an upper one
+    return index.iterator(lower, bound.key(), bound.inclusive());
+  }
+
+  /**
+   * The key a value of an index-target condition ({@code key = value}, a bound, an {@code IN} item) names: an array is the key,
+   * and so is a list on a composite index, one item per indexed property. Any other value, a list on a single-property index
+   * (a whole-value LIST key) included, is one key component. A list read as one component matched no composite key (issue #14522).
+   * An empty list names no item, and stays one component, which no key equals.
+   */
+  static Object[] indexKeyOf(final Index index, final Object value) {
+    if (value instanceof Object[] array)
+      return array;
+    if (value instanceof List<?> list && !list.isEmpty() && index.getPropertyNames().size() > 1)
+      return list.toArray();
+    return new Object[] { value };
+  }
+
+  /**
+   * True when {@code key} has more items than the index has properties: it names no key of the index, as a condition or as a bound,
+   * and the index's key conversion would read a key type past its last one. {@code keyTypes} are the binary key types of the index,
+   * null when not known.
+   */
+  static boolean namesNoKey(final byte[] keyTypes, final Object[] key) {
+    return keyTypes != null && key != null && key.length > keyTypes.length;
+  }
+
+  /**
+   * A range on an index without ordered iterations (a HASH index) is the statement's error, as the index target without a
+   * condition is, not a server error (issue #14523).
+   */
+  static CommandSemanticException rangeNotSupported(final Index index) {
+    // the condition is not quoted: a SELECT holds it with its literals already replaced by internal parameters
+    return new CommandSemanticException("Index " + index.getName() + " (" + index.getType()
+        + ") does not support a range condition on key (>, >=, <, <=, BETWEEN): it has no ordered iterations");
   }
 
   /**
@@ -1601,7 +1973,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     for (int i = 0; i < values.length && i < keyTypes.length; i++)
       // Also a value the conversion leaves as it was or answers null for (a LocalDate for a BOOLEAN key, a List for an INTEGER one):
       // no key either, and a range reads a null bound as "no bound" (issue #10541)
-      if (!Type.canBeIndexLookupKey(database, values[i], BinaryTypes.getClassFromType(keyTypes[i])))
+      if (!Type.canBeIndexLookupKey(database, values[i], keyTypes[i]))
         return false;
     return true;
   }
@@ -1657,6 +2029,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return result;
   }
 
+  /** The index and the condition this step searches it for, on one line: how an {@link IndexIntersection} names its searches. */
+  String describeSearch() {
+    if (condition == null)
+      return indexName;
+    return indexName + " " + condition + (additionalRangeCondition == null ? "" : " and " + additionalRangeCondition);
+  }
+
   /**
    * Restarts the step: {@code inited} goes back to false and {@code init()} rebuilds the whole cursor set from scratch
    * (that is what {@code UpdateExecutionPlan.reset()} relies on - it re-runs the plan straight after). So the cursors of
@@ -1687,6 +2066,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     indexUnique = false;
     verifyKeys = false;
     floatingKeys = FLOATING_KEYS_UNKNOWN;
+    widenedEntries = null;
     keyRow = null;
     keyPropertyNames = null;
     checkedKey = NOT_CHECKED;
@@ -1704,7 +2084,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   @Override
   public ExecutionStep copy(final CommandContext context) {
-    return new FetchFromIndexStep(index, this.condition == null ? null : this.condition.copy(),
-        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, context);
+    // `index` is null between a reset() and the next init(): an IndexIntersection copies the search of a plan run again (#13289)
+    RangeIndex current = index;
+    if (current == null)
+      try {
+        current = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
+      } catch (final SchemaException e) {
+        throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
+      }
+    return new FetchFromIndexStep(current, this.condition == null ? null : this.condition.copy(),
+        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, this.entriesAreRows,
+        context);
   }
 }

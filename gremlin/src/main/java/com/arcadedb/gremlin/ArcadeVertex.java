@@ -27,7 +27,6 @@ import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.LightEdge;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.schema.EdgeType;
 import org.apache.tinkerpop.gremlin.structure.Direction;
@@ -108,10 +107,10 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
 
     final com.arcadedb.graph.Vertex baseElement = getBaseElement();
 
-    final MutableEdge edge = baseElement.newEdge(label, vertex.getBaseElement());
-    final ArcadeEdge arcadeEdge = new ArcadeEdge(graph, edge, keyValues);
-    edge.save();
-    return arcadeEdge;
+    // THE EDGE IS CREATED WITH ITS PROPERTIES IN ONE SAVE (ISSUE #15443): CREATED BARE AND THEN UPDATED, IT WAS REFUSED ON A PARTITIONED
+    // EDGE TYPE (THE UPDATE CHANGES THE KEY OF A STORED RECORD) AND ON A MANDATORY PROPERTY (THE CREATE HAS NONE)
+    final Object[] properties = propertiesOfNewElement(graph.features().edge().supportsNullPropertyValues(), keyValues);
+    return new ArcadeEdge(graph, baseElement.newEdge(label, vertex.getBaseElement(), properties));
   }
 
   @Override
@@ -204,8 +203,9 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
           props.add(new ArcadeVertexProperty<>(this, p, value));
       }
     } else {
-      props = new ArrayList<>(propertyKeys.length);
-      for (final String p : propertyKeys) {
+      final String[] keys = distinctKeys(propertyKeys);
+      props = new ArrayList<>(keys.length);
+      for (final String p : keys) {
         final V value = (V) baseElement.get(p);
         if (value != null)
           props.add(new ArcadeVertexProperty<>(this, p, value));

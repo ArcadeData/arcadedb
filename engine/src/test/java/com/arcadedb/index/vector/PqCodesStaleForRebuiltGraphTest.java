@@ -104,7 +104,7 @@ class PqCodesStaleForRebuiltGraphTest extends TestHelper {
         .as("the approximate path must work normally when the pair agrees").isNotEmpty();
 
     // The codes as they stand for THIS graph - the snapshot a rebuild is about to make stale.
-    final LSMVectorIndex.PQCodes staleCodes = index.pqCodesForTest();
+    final VectorProductQuantization.PQCodes staleCodes = index.pqCodesForTest();
     assertThat(staleCodes).as("the fixture must actually have PQ codes to go stale").isNotNull();
     final int staleCount = staleCodes.codes().count();
 
@@ -125,6 +125,20 @@ class PqCodesStaleForRebuiltGraphTest extends TestHelper {
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO, 100f);
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MAX_PENDING_MUTATIONS, 0);
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 0);
+
+    // The settings above only stop a NEW rebuild from being scheduled. The one that grew the graph publishes the graph
+    // first and its PQ codes afterwards, outside the lock (the very window this test is about), so the wait above can
+    // end while that rebuild is still encoding. Its codes would then land after the injection below and replace the
+    // stale ones with codes covering the whole graph, failing the fixture precondition instead of testing the guard
+    // (issue #15540). So wait for the rebuild to end and for its codes to cover the graph it published: from there
+    // nothing is left in flight that could overwrite the injection. No search in this loop, so it triggers nothing.
+    Awaitility.await("the rebuild that grew the graph has published its own PQ codes and ended")
+        .atMost(SETTLE_TIMEOUT)
+        .pollInterval(Duration.ofMillis(50))
+        .untilAsserted(() -> {
+          assertThat(index.getStats().get("asyncRebuildInProgress")).isZero();
+          assertThat((long) index.getPQVectorCount()).isGreaterThanOrEqualTo(index.getStats().get("graphNodeCount"));
+        });
 
     // Install the state the race produces: the new, larger graph paired with the codes of the old, smaller one.
     index.setPqCodesForTest(staleCodes);

@@ -68,10 +68,8 @@ public class CollRemove extends AbstractCollFunction {
 
     // Issue #10850: a whole number or a type error - intValue() read 1.9 as 1 and 4294967297 as 1
     final long longIndex = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "index");
-    if (longIndex < 0)
-      throw new CommandSemanticException(getName() + "() does not support negative index: " + longIndex);
-    if (longIndex >= list.size())
-      throw new CommandSemanticException(getName() + "() index " + longIndex + " is out of range for list of size " + list.size());
+    if (longIndex < 0 || longIndex >= list.size())
+      return indexOutOfRange(list, longIndex);
     final int index = (int) longIndex;
     if (args.length > 2 && args[2] == null)
       return null;
@@ -81,7 +79,7 @@ public class CollRemove extends AbstractCollFunction {
         1;
     final LongRangeList range = asRange(list);
     if (range != null) {
-      // The loop below stops at the end of the list, so it removes min(count, size - index) elements.
+      // The removal below stops at the end of the list, so it removes min(count, size - index) elements.
       final int removed = Math.min(Math.max(count, 0), range.size() - index);
       if (index == 0)
         return range.subList(removed, range.size());
@@ -89,8 +87,20 @@ public class CollRemove extends AbstractCollFunction {
         return range.subList(0, index);
     }
     final List<Object> result = new ArrayList<>(list);
-    for (int i = 0; i < count && index < result.size(); i++)
-      result.remove(index);
+    // The elements behind the span move once, whatever the count: removing them one at a time moves them once per element removed
+    final int removed = Math.min(Math.max(count, 0), result.size() - index);
+    if (removed > 0)
+      result.subList(index, index + removed).clear();
     return result;
+  }
+
+  /**
+   * The answer for an index outside the list ({@code index < 0} or {@code index >= size}): coll.remove refuses it (issue #6403),
+   * apoc.coll.remove answers the list unchanged ({@link ApocCollRemove}, issue #13795).
+   */
+  protected Object indexOutOfRange(final List<Object> list, final long index) {
+    if (index < 0)
+      throw new CommandSemanticException(getName() + "() does not support negative index: " + index);
+    throw new CommandSemanticException(getName() + "() index " + index + " is out of range for list of size " + list.size());
   }
 }

@@ -21,7 +21,8 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
@@ -31,7 +32,10 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
@@ -222,10 +226,24 @@ public class AlterTypeStatement extends DDLStatement {
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
+    return !hasRepartitionSetting();
+  }
+
+  /**
+   * With a {@code repartition} setting the chained rebuild clears {@code needsRepartition} only when it owns its transaction
+   * (#14703), so the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it: inside the wrapper the flag
+   * would stay set. Run as the embedded API runs it, with no transaction of the caller.
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return hasRepartitionSetting();
+  }
+
+  private boolean hasRepartitionSetting() {
     for (final Identifier key : settings.keySet())
       if ("repartition".equalsIgnoreCase(key.getStringValue()))
-        return false;
-    return true;
+        return true;
+    return false;
   }
 
   @Override
@@ -241,16 +259,12 @@ public class AlterTypeStatement extends DDLStatement {
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
 
-    // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
-    // the statement held one property rather than a list (issue #7920).
-    for (final Item item : items)
-      applyItem(context, type, item, result);
-
     // Trailing settings clause. `WITH repartition = true` (issue #4087) means the partition mapping is now
     // stale (bucket add/drop or strategy change), so chain a rebuild before returning; the DDL surfaces the
     // moved-record count alongside the ALTER result so operators see the rebuild happened. `lightweight` and
     // `unique` are the edge-type declarations. Unknown settings throw - the supported list grows with
-    // explicit additions in this method.
+    // explicit additions in this method. Read BEFORE the items are applied, so every refusal they can give comes
+    // before the first change (issue #12033)
     boolean repartitionRequested = false;
     Boolean lightweightRequested = null;
     Boolean uniqueRequested = null;
@@ -268,11 +282,47 @@ public class AlterTypeStatement extends DDLStatement {
             + "' in ALTER TYPE statement (supported: repartition, lightweight, unique)");
     }
 
+    // A repartition the chained rebuild is going to refuse, refused before the items change the type: the strategy or the bucket
+    // they set used to stay applied behind the 400 (issue #12033)
+    if (repartitionRequested)
+      RebuildTypeStatement.checkCanRepartition(type);
+    if ((lightweightRequested != null || uniqueRequested != null) && !(type instanceof LocalEdgeType))
+      throw new CommandExecutionException(
+          "Settings 'lightweight' and 'unique' apply to edge types only, and '" + type.getName() + "' is not one");
+
+    // The names the items refer to are looked up BEFORE the first one is applied: an item that names a super type or a bucket that does
+    // not exist used to be refused after the items in front of it had changed the type (a rename, a custom value, a link to a super
+    // type), and the statement was refused and half done (issue #14335)
+    checkItemsResolve(context.getDatabase().getSchema(), type);
+
+    // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
+    // the statement held one property rather than a list (issue #7920).
+    // The CUSTOM items next to each other are set together, in one copy of the type's map and one schema frame: set one by one, each
+    // copied the values before it and saved the schema, under the write lock (#14831). A later item sees them all applied
+    Map<String, Object> customRun = null;
+    for (final Item item : items) {
+      if (item.property == null) {
+        if (customRun == null)
+          customRun = new LinkedHashMap<>();
+        final String key = item.customKey.getStringValue();
+        final Object value = item.customValue != null ? PropertyAttributeValues.evaluateConstant(item.customValue, context) : null;
+        // A key written twice takes its last value, as setting them one by one did
+        customRun.put(key, value);
+        result.setProperty("custom", key + "=" + value);
+        continue;
+      }
+      if (customRun != null) {
+        setCustomValues(type, customRun);
+        customRun = null;
+      }
+      applyItem(context, type, item, result);
+    }
+    if (customRun != null)
+      setCustomValues(type, customRun);
+
     if (lightweightRequested != null || uniqueRequested != null) {
-      if (!(type instanceof LocalEdgeType edgeType))
-        throw new CommandExecutionException(
-            "Settings 'lightweight' and 'unique' apply to edge types only, and '" + type.getName()
-                + "' is not one");
+      // An edge type: refused above, before the items, when it is not one
+      final LocalEdgeType edgeType = (LocalEdgeType) type;
 
       // One schema change for the storage shape, the UNIQUE flag and the index that enforces it (issue #9848): they used to
       // change in separate critical sections, with a window between them for a concurrent DROP INDEX of the very index
@@ -292,21 +342,20 @@ public class AlterTypeStatement extends DDLStatement {
       // Construct a RebuildTypeStatement and invoke its rebuild loop directly. This avoids
       // serialising the type name back into a SQL string (which would otherwise need a
       // defence-in-depth quoting guard and re-parse), keeping a zero-injection surface for the
-      // chained command. Atomic across the ALTER + REBUILD as far as the caller is concerned:
-      // a failure in either half throws and surfaces the boundary.
+      // chained command. NOT atomic across the ALTER + REBUILD: the items above are schema changes
+      // no rollback takes back, and a failure of the rebuild throws and surfaces the boundary.
       // <p>
-      // <b>Transaction-scope limitation.</b> DDL statements run inside the caller's transaction
-      // (the SQL command pipeline opens one before {@code executeDDL}), so
-      // {@code RebuildTypeStatement.executeRebuild} sees {@code db.isTransactionActive() == true}
-      // and takes the {@code implicitTx == false} branch: no intermediate batch commits fire and
-      // the entire scan + move phase runs inside one transaction. That is the correct contract -
-      // committing inside a caller-supplied transaction would leak the user's writes prematurely
-      // and break the "atomic ALTER + REBUILD" guarantee surfaced to the operator. For
-      // multi-million-record types this can grow the transaction past memory or WAL-size limits.
-      // Operators repartitioning very large types should run an explicit
-      // {@code REBUILD TYPE <name> WITH repartition = true} as a standalone command (which takes
-      // the {@code implicitTx == true} branch and commits in {@code DEFAULT_BATCH_SIZE} chunks),
-      // and then issue the bare {@code ALTER TYPE ...} without {@code WITH repartition = true}.
+      // <b>Transaction scope.</b> The SQL command pipeline opens no transaction around a DDL
+      // statement, so the rebuild runs in whatever the caller has. With none (the embedded API,
+      // a plain {@code POST /api/v1/command}, see {@link #managesItsOwnTransactions()})
+      // {@code RebuildTypeStatement.executeRebuild} owns its transaction: it commits in
+      // {@code DEFAULT_BATCH_SIZE} chunks and clears {@code needsRepartition} at the end. Inside
+      // a transaction of the caller (an explicit {@code begin()}, an HTTP session, a wire
+      // protocol that opens one around the statement) no intermediate commit fires, since
+      // committing there would leak the caller's writes prematurely, the whole scan + move phase
+      // is one transaction that can outgrow memory or the WAL on a multi-million-record type,
+      // and the flag stays set, with a warning in the result, until a rebuild outside a
+      // transaction clears it (#14703).
       final RebuildTypeStatement rebuild = new RebuildTypeStatement();
       // The live name, not the one the statement was written with: a NAME item in the same statement has already
       // renamed the type by now, and rebuilding the name it used to have would fail with "type not found".
@@ -326,6 +375,9 @@ public class AlterTypeStatement extends DDLStatement {
             result.setProperty("repartitionVisited", rebuildRow.<Long>getProperty("recordsRebuilt"));
           if (rebuildRow.getProperty("recordsMoved") != null)
             result.setProperty("repartitionMoved", rebuildRow.<Long>getProperty("recordsMoved"));
+          // In a caller's transaction the rebuild keeps needsRepartition set and says why (#14703)
+          if (rebuildRow.getProperty("warning") != null)
+            result.setProperty("warning", rebuildRow.<String>getProperty("warning"));
         }
       }
     }
@@ -341,24 +393,154 @@ public class AlterTypeStatement extends DDLStatement {
   }
 
   /**
+   * Refuses, with the exception the item would give and before the first item changes anything, an item that names a type or a
+   * bucket the statement would not find when it reaches that item (issue #14335). Changes nothing.
+   * <p>
+   * The names are resolved against the state the items IN FRONT of each one leave, not against the schema as it stands, because
+   * that is what {@link #applyItem} resolves them against: a {@code NAME} gives the old name up and moves the type's own buckets
+   * named after it under the new name ({@code T_1} becomes {@code Z_1}), a {@code BUCKET +} creates or attaches a bucket, a
+   * {@code BUCKET -} detaches one and an {@code ALIASES} replaces the aliases. So {@code NAME Z, BUCKET -Z_1} and
+   * {@code BUCKET +b, BUCKET -b} still run, while {@code NAME Z, BUCKET -T_1} and {@code NAME Z, SUPERTYPE +T} are refused here
+   * instead of after the rename was applied and published.
+   * <p>
+   * Only the refusals that depend on names are anticipated. Those that depend on the rest of the schema or on the stored records
+   * (a super type that would close a cycle, store another kind of record or clash on a property, a bucket another type owns, an
+   * index or a view the rename would conflict with) still come from the item itself, after the items in front of it.
+   */
+  private void checkItemsResolve(final Schema schema, final DocumentType type) {
+    // Not final: the name the type has once the NAME items in front ran
+    String typeName = type.getName();
+    // Exact-match sets, as the schema's own type and bucket maps are: names are case-sensitive.
+    // The names the type answers to, its aliases included, as the items in front leave them
+    final Set<String> ownNames = new HashSet<>(type.getAliases());
+    ownNames.add(typeName);
+    // The type's own buckets, and the bucket names the items in front made appear or disappear in the schema
+    final Set<String> ownBuckets = new HashSet<>();
+    for (final Bucket bucket : type.getBuckets(false))
+      ownBuckets.add(bucket.getName());
+    final Set<String> bucketsAdded = new HashSet<>();
+    final Set<String> bucketsReleased = new HashSet<>();
+
+    for (final Item item : items) {
+      if (item.property == null)
+        continue; // CUSTOM names nothing
+
+      switch (item.property.toLowerCase(Locale.ENGLISH)) {
+      case "name" -> {
+        final String newName = item.identifierValue.getStringValue();
+        if (resolvesType(schema, type, ownNames, newName))
+          throw new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "Type with name '" + newName + "' already exists");
+
+        // LocalDocumentType.checkBucketRenameTargets, over the projected bucket names: every target is checked before any moves
+        final Map<String, String> renamedBuckets = new HashMap<>();
+        for (final String bucketName : ownBuckets) {
+          final String target = LocalSchema.rebaseComponentName(bucketName, typeName, newName, schema.getEncoding());
+          if (target == null)
+            continue; // attached under a name of its own: it does not follow the type name
+          if (resolvesBucket(schema, bucketsAdded, bucketsReleased, target))
+            throw new AlreadyExistsException(AlreadyExistsException.Kind.BUCKET,
+                "Cannot rename type '" + typeName + "' to '" + newName + "': its bucket '" + bucketName + "' would be named '" + target
+                    + "', which is the name of an existing bucket");
+          renamedBuckets.put(bucketName, target);
+        }
+        for (final Map.Entry<String, String> renamed : renamedBuckets.entrySet()) {
+          ownBuckets.remove(renamed.getKey());
+          bucketsAdded.remove(renamed.getKey());
+          bucketsReleased.add(renamed.getKey());
+        }
+        for (final String target : renamedBuckets.values()) {
+          ownBuckets.add(target);
+          bucketsReleased.remove(target);
+          bucketsAdded.add(target);
+        }
+
+        ownNames.remove(typeName);
+        ownNames.add(newName);
+        typeName = newName;
+      }
+      case "bucket" -> {
+        // The parser fills both lists together, one sign per bucket name
+        for (int i = 0; i < item.identifierListValue.size(); i++) {
+          final Identifier named = item.identifierListValue.get(i);
+          if (named == null)
+            continue;
+          final String bucketName = named.getStringValue();
+          final Boolean add = item.identifierListAddRemove.get(i);
+          if (Boolean.TRUE.equals(add)) {
+            // Created when missing, then attached
+            bucketsAdded.add(bucketName);
+            bucketsReleased.remove(bucketName);
+            ownBuckets.add(bucketName);
+          } else if (Boolean.FALSE.equals(add)) {
+            if (!ownBuckets.contains(bucketName)) {
+              // The messages of LocalSchema.getBucketByName and LocalDocumentType.removeBucketInternal
+              if (!resolvesBucket(schema, bucketsAdded, bucketsReleased, bucketName))
+                throw new SchemaException("Bucket with name '" + bucketName + "' was not found");
+              throw new SchemaException("Cannot remove the bucket '" + bucketName + "' to the type '" + typeName
+                  + "', because the bucket is not associated to the type '" + typeName + "'");
+            }
+            // Detached, not dropped: the bucket keeps its name in the schema
+            ownBuckets.remove(bucketName);
+          }
+        }
+      }
+      case "supertype" -> {
+        for (final Identifier named : item.identifierListValue)
+          if (named != null && !resolvesType(schema, type, ownNames, named.getStringValue()))
+            // The message of LocalSchema.getType, which doSetSuperType resolves the name with
+            throw new SchemaException("Type with name '" + named.getStringValue() + "' was not found");
+      }
+      case "aliases" -> {
+        ownNames.clear();
+        ownNames.add(typeName);
+        for (final Identifier alias : item.identifierListValue)
+          if (alias != null)
+            ownNames.add(alias.getStringValue());
+      }
+      default -> {
+        // names nothing the items in front can change
+      }
+      }
+    }
+  }
+
+  /**
+   * Whether {@code name} names a type once the items in front ran: one of the names the altered type answers to then, or a name of
+   * another type. A name the altered type gave up (its old name, a replaced alias) no longer resolves.
+   */
+  private static boolean resolvesType(final Schema schema, final DocumentType type, final Set<String> ownNames, final String name) {
+    if (ownNames.contains(name))
+      return true;
+    final DocumentType holder = schema.getTypeOrNull(name);
+    // Identity, not equals(): LocalDocumentType compares names
+    return holder != null && holder != type;
+  }
+
+  private static boolean resolvesBucket(final Schema schema, final Set<String> added, final Set<String> released, final String name) {
+    return added.contains(name) || (!released.contains(name) && schema.existsBucket(name));
+  }
+
+  /** Sets {@code values} on {@code type}, all in one step when the type can take them together (#14831). */
+  private static void setCustomValues(final DocumentType type, final Map<String, Object> values) {
+    if (type instanceof LocalDocumentType local)
+      local.setCustomValues(values);
+    else
+      for (final Map.Entry<String, Object> entry : values.entrySet())
+        type.setCustomValue(entry.getKey(), entry.getValue());
+  }
+
+  /**
    * Applies one {@code alterTypeItem} to {@code type}, recording what it did on {@code result}.
    * <p>
    * {@code type} is the live schema object, so an item that follows a {@code NAME} rename in the same statement
    * operates on the renamed type rather than on a stale lookup of the name the statement was written with.
+   * <p>
+   * {@link #checkItemsResolve} anticipates, before the first item runs, every refusal of a name this method can give: an item that
+   * starts resolving a name differently here, or changes which names a later item can see, has to be followed there too.
    */
   private void applyItem(final CommandContext context, final DocumentType type, final Item item,
       final ResultInternal result) {
-    if (item.property == null) {
-      // The CUSTOM arm: no named property, a key/value pair instead.
-      Object value = null;
-      if (item.customValue != null)
-        value = item.customValue.execute((Identifiable) null, context);
-
-      type.setCustomValue(item.customKey.getStringValue(), value);
-      result.setProperty("custom", item.customKey.getStringValue() + "=" + value);
-      return;
-    }
-
+    // The CUSTOM arm (no named property, a key/value pair instead) is set by the caller, with the CUSTOM items next to it
     switch (item.property.toLowerCase(Locale.ENGLISH)) {
     case "name":
       final String newTypeName = item.identifierValue.getStringValue();

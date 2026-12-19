@@ -201,9 +201,10 @@ final class TransactionVectorOverlay {
           }
 
           final float[] vector = vectorOf(entry.keyValues);
-          if (vector == null)
+          if (vector == null || (index instanceof final LSMVectorIndex vectorIndex && vectorIndex.isUnscorable(vector)))
             // Not a vector this index can score. Nothing to contribute, and deliberately not an exception: commit
-            // replay is where a malformed queued key is diagnosed, and a search must not be the thing that fails.
+            // replay is where a malformed queued key is diagnosed, and a search must not be the thing that fails. One whose
+            // squared norm the float cosine cannot hold (issue #11635) is such a vector: the commit leaves it out of the buffer.
             continue;
 
           // The committed copy of a re-embedded row must not be ranked alongside the pending one, so an ADD
@@ -311,6 +312,21 @@ final class TransactionVectorOverlay {
   /** How many rows this transaction contributes, for the callers that size an allocation on the candidate count. */
   int pendingCount() {
     return pending.size();
+  }
+
+  /**
+   * How many of this transaction's rows are of a member of {@code rids} (issue #13149), counted up to {@code cap}: the rows a
+   * search restricted to {@code rids} can return from the transaction's own writes.
+   */
+  int pendingCountIn(final Set<RID> rids, final int cap) {
+    int count = 0;
+    for (final DeltaVectorEntry entry : pending) {
+      if (count >= cap)
+        break;
+      if (rids.contains(entry.rid))
+        count++;
+    }
+    return count;
   }
 
   /**

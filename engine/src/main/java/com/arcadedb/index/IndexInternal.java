@@ -332,7 +332,10 @@ public interface IndexInternal extends Index {
     return false;
   }
 
-  /** See {@link #isAwaitingFill()}. */
+  /**
+   * See {@link #isAwaitingFill()}. A kind that starts or stops keeping the flag must change
+   * {@code InPlaceRebuildStrategy.repairsMissingBucketIndexes()} with it (issue #13350).
+   */
   default void setAwaitingFill(final boolean awaitingFill) {
     if (awaitingFill)
       throw new UnsupportedOperationException("Index '" + getName() + "' of kind " + getType() + " cannot await a fill");
@@ -426,6 +429,29 @@ public interface IndexInternal extends Index {
    */
   default boolean isTransactionKeyOrderRequired() {
     return true;
+  }
+
+  /**
+   * Whether the commit replays a transaction's changes of this index in one {@link #replayRemovalsAndBatch} call instead of one
+   * {@link #removeReplay} and {@link #putReplay} call per key. For an index that keeps a single live entry per record: the commit
+   * keeps only the last write of each RID, so an index holding several keys per record must leave this {@code false}.
+   * <p>
+   * Concerns the key-ordered lane only, see {@link #isTransactionKeyOrderRequired()}.
+   */
+  default boolean isReplayedAsBatch() {
+    return false;
+  }
+
+  /**
+   * Commit replay of one transaction's changes of this index, called only when {@link #isReplayedAsBatch()}. The removals go first,
+   * and a concurrent reader must see them and the additions as a single step (issue #13229).
+   *
+   * @param removedRids the RIDs whose entries the transaction retires, possibly repeated
+   * @param keysList    the keys to add, at most one per RID
+   * @param ridsList    the RIDs to add, parallel to {@code keysList}
+   */
+  default void replayRemovalsAndBatch(final List<RID> removedRids, final List<Object[]> keysList, final List<RID> ridsList) {
+    throw new UnsupportedOperationException("Index '" + getName() + "' does not replay its changes as a batch");
   }
 
   /**
