@@ -67,7 +67,7 @@ public class BackupRetentionManager {
    */
   public static final String DIGEST_SUFFIX = ".sha256";
 
-  /** The length of a SHA-256 in hex, which is all a digest file holds. */
+  /** The length of a SHA-256 in hex, which is what a digest file starts with. */
   public static final int DIGEST_LENGTH = 64;
 
   /** How long a partial archive must have gone unwritten before it is taken for what a backup cut by a crash left. */
@@ -156,10 +156,8 @@ public class BackupRetentionManager {
    */
   public int applyRetention(final String databaseName, final DatabaseBackupConfig config) {
     final File dbBackupDir = Paths.get(backupDirectory, databaseName).toFile();
-    if (dbBackupDir.isDirectory()) {
-      deleteStalePartialArchives(dbBackupDir);
-      deleteStaleOrphanDigests(dbBackupDir);
-    }
+    if (dbBackupDir.isDirectory())
+      sweepLeftovers(dbBackupDir, databaseName);
 
     final DatabaseBackupConfig.RetentionConfig retention = config.getRetention();
     if (retention == null) {
@@ -301,8 +299,10 @@ public class BackupRetentionManager {
    * Deletes the digest files whose archive is gone: deleted by hand, or with a digest that could not be removed (issue #15629). Left
    * there, one would be taken for the digest of an archive copied in later under the same name. A backup writes the digest right
    * before its archive gets its name, so a recent one may belong to a running backup and is kept, as
-   * {@link #deleteStalePartialArchives} keeps a recent partial archive. A file that does not have the length of a digest was not
-   * written as one and is kept too.
+   * {@link #deleteStalePartialArchives} keeps a recent partial archive.
+   * <p>
+   * Only the digest of an archive with a generated name is swept, the name retention reads the age of an archive from. The format is
+   * the one of {@code sha256sum}, so beside an archive the caller named the file may be the operator's own, and is kept.
    *
    * @param dbBackupDir the backup directory of ONE database; a missing one is nothing to sweep
    */
@@ -314,11 +314,32 @@ public class BackupRetentionManager {
     final long staleBefore = System.currentTimeMillis() - STALE_PARTIAL_MILLIS;
     for (final File digestFile : digestFiles) {
       final String name = digestFile.getName();
-      final Path archive = new File(dbBackupDir, name.substring(0, name.length() - DIGEST_SUFFIX.length())).toPath();
+      final String archiveName = name.substring(0, name.length() - DIGEST_SUFFIX.length());
+      final Path archive = new File(dbBackupDir, archiveName).toPath();
       // notExists, NOT !exists: AN ARCHIVE THAT CANNOT BE REACHED RIGHT NOW IS NOT GONE
-      if (digestFile.lastModified() < staleBefore && digestFile.length() == DIGEST_LENGTH && digestFile.isFile()
-          && Files.notExists(archive))
+      if (digestFile.lastModified() < staleBefore && BackupCoordinator.parseArchiveTimestamp(archiveName) != null
+          && digestFile.isFile() && Files.notExists(archive))
         deleteDigestOf(archive);
+    }
+  }
+
+  /**
+   * Runs {@link #deleteStalePartialArchives} and {@link #deleteStaleOrphanDigests}. Neither may fail the backup they run after, nor
+   * keep the other from running, so a failure is logged.
+   */
+  public static void sweepLeftovers(final File dbBackupDir, final String databaseName) {
+    try {
+      deleteStalePartialArchives(dbBackupDir);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(BackupRetentionManager.class, Level.WARNING,
+          "Cannot sweep the partial archives left by a backup that did not complete for database '%s': %s", databaseName,
+          e.getMessage());
+    }
+    try {
+      deleteStaleOrphanDigests(dbBackupDir);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(BackupRetentionManager.class, Level.WARNING,
+          "Cannot sweep the digest files whose backup archive is gone for database '%s': %s", databaseName, e.getMessage());
     }
   }
 

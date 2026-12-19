@@ -112,8 +112,9 @@ public class FullBackupFormat extends AbstractBackupFormat {
   public static final String PARTIAL_SUFFIX = ".partial";
 
   /**
-   * The suffix a backup adds to the name of its archive to name the file that holds the SHA-256 of the archive, as 64 lowercase hex
-   * characters (issue #15629). An archive written by an older version has none.
+   * The suffix a backup adds to the name of its archive to name the file that holds the SHA-256 of the archive, in the format of
+   * {@code sha256sum}: 64 lowercase hex characters, two spaces, the name of the archive and a newline (issue #15629), so
+   * {@code sha256sum -c} in the directory of the archive verifies it. An archive written by an older version has none.
    */
   public static final String DIGEST_SUFFIX = ".sha256";
 
@@ -236,7 +237,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
    */
   private boolean writeDigestFile(final File digestFile, final String digest, final File backupFile) {
     try {
-      Files.writeString(digestFile.toPath(), digest);
+      Files.writeString(digestFile.toPath(), digest + "  " + backupFile.getName() + "\n");
       FileUtils.syncFile(digestFile);
       return true;
     } catch (final IOException | RuntimeException e) {

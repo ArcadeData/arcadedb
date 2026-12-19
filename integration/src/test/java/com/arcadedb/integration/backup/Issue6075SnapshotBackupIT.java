@@ -221,7 +221,8 @@ class Issue6075SnapshotBackupIT {
         assertThat(new File(BACKUP_FILE)).exists();
         // ISSUE #15629: THE DIGEST IS THE ONE OF THE SECOND ATTEMPT ALONE, NOT OF THE BYTES THE ABANDONED ONE WROTE TOO
         assertThat(Files.readString(Path.of(BACKUP_FILE + FullBackupFormat.DIGEST_SUFFIX))).isEqualTo(
-            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(Path.of(BACKUP_FILE)))));
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(Path.of(BACKUP_FILE)))) + "  "
+                + new File(BACKUP_FILE).getName() + "\n");
         new Restore(BACKUP_FILE, RESTORED_PATH).setVerboseLevel(0).restoreDatabase();
 
         try (final Database restored = new DatabaseFactory(RESTORED_PATH).open()) {

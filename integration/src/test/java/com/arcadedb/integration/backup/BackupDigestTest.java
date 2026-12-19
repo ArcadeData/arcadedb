@@ -35,6 +35,8 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipFile;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -73,8 +75,19 @@ class BackupDigestTest extends TestHelper {
   void digestFileMatchesTheArchive() throws Exception {
     backup(ARCHIVE_NAME).backupDatabase();
 
-    assertThat(Files.readString(DIGEST)).matches("[0-9a-f]{64}").isEqualTo(sha256(ARCHIVE));
+    assertDigestFileIsOf(ARCHIVE);
     assertDirectoryHolds(ARCHIVE_NAME, ARCHIVE_NAME + ".sha256");
+  }
+
+  /** What {@code (cd dir && sha256sum -c digest.zip.sha256)} does: the file named in the line has the digest in the line. */
+  @Test
+  void digestFileIsAcceptedBySha256sum() throws Exception {
+    backup(ARCHIVE_NAME).backupDatabase();
+
+    final Matcher line = Pattern.compile("([0-9a-f]{64}) [ *]([^\n]+)\n").matcher(Files.readString(DIGEST));
+    assertThat(line.matches()).isTrue();
+    assertThat(line.group(2)).as("the published archive, relative to the directory of the digest file").isEqualTo(ARCHIVE_NAME);
+    assertThat(sha256(DIRECTORY.resolve(line.group(2)))).isEqualTo(line.group(1));
   }
 
   /** SQL BACKUP DATABASE accepts any name. */
@@ -82,7 +95,7 @@ class BackupDigestTest extends TestHelper {
   void digestFileIsNamedAfterAnArchiveWithoutZipExtension() throws Exception {
     backup("nightly").backupDatabase();
 
-    assertThat(Files.readString(DIRECTORY.resolve("nightly.sha256"))).isEqualTo(sha256(DIRECTORY.resolve("nightly")));
+    assertDigestFileIsOf(DIRECTORY.resolve("nightly"));
   }
 
   /** 0 is the single threaded archive writer, 2 the parallel one. */
@@ -91,7 +104,7 @@ class BackupDigestTest extends TestHelper {
   void digestOfAPlainArchiveIsTheOneOfTheFileOnDisk(final int compressionThreads) throws Exception {
     backup(ARCHIVE_NAME).setCompressionThreads(compressionThreads).backupDatabase();
 
-    assertThat(Files.readString(DIGEST)).isEqualTo(sha256(ARCHIVE));
+    assertDigestFileIsOf(ARCHIVE);
   }
 
   /** The salt and the IV in front of the encrypted bytes are part of the file, so they are part of its digest. */
@@ -102,7 +115,7 @@ class BackupDigestTest extends TestHelper {
     backup.settings.encryptionKey = "secret15629";
     backup.backupDatabase();
 
-    assertThat(Files.readString(DIGEST)).isEqualTo(sha256(ARCHIVE));
+    assertDigestFileIsOf(ARCHIVE);
   }
 
   /**
@@ -233,6 +246,25 @@ class BackupDigestTest extends TestHelper {
     assertDirectoryHolds(ARCHIVE_NAME, ARCHIVE_NAME + ".sha256");
   }
 
+  /**
+   * The name is taken after the last check that it is free, while the digest is being written: only the rename refuses it then, and
+   * the digest already written must not stay beside the archive of the winner.
+   */
+  @Test
+  void aBackupThatLosesTheNameWhileItWritesItsDigestLeavesNone() throws Exception {
+    final AtomicBoolean published = new AtomicBoolean();
+    onDigestSync(() -> {
+      Files.writeString(ARCHIVE, "published by another backup");
+      published.set(true);
+    });
+
+    assertThatThrownBy(() -> backup(ARCHIVE_NAME).backupDatabase()).hasStackTraceContaining("already exist");
+
+    assertThat(published).as("the fixture must have run, or this proves nothing").isTrue();
+    assertThat(Files.readString(ARCHIVE)).isEqualTo("published by another backup");
+    assertDirectoryHolds(ARCHIVE_NAME);
+  }
+
   @Test
   void overwriteReplacesTheDigest() throws Exception {
     backup(ARCHIVE_NAME).backupDatabase();
@@ -243,7 +275,8 @@ class BackupDigestTest extends TestHelper {
     overwriting.settings.overwriteFile = true;
     overwriting.backupDatabase();
 
-    assertThat(Files.readString(DIGEST)).isEqualTo(sha256(ARCHIVE)).isNotEqualTo(previous);
+    assertDigestFileIsOf(ARCHIVE);
+    assertThat(Files.readString(DIGEST)).isNotEqualTo(previous);
   }
 
   /** An archive deleted by hand leaves its digest behind: the next archive of that name gets its own. */
@@ -253,7 +286,7 @@ class BackupDigestTest extends TestHelper {
 
     backup(ARCHIVE_NAME).backupDatabase();
 
-    assertThat(Files.readString(DIGEST)).isEqualTo(sha256(ARCHIVE));
+    assertDigestFileIsOf(ARCHIVE);
   }
 
   /** The name of a digest file is not available to an archive, or the digest of another backup would replace it. */
@@ -282,6 +315,10 @@ class BackupDigestTest extends TestHelper {
           throw new UncheckedIOException(e);
         }
     };
+  }
+
+  private static void assertDigestFileIsOf(final Path archive) throws Exception {
+    assertThat(Files.readString(Path.of(archive + ".sha256"))).isEqualTo(sha256(archive) + "  " + archive.getFileName() + "\n");
   }
 
   private static void assertDirectoryHolds(final String... names) {

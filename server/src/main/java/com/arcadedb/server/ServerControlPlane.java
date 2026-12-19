@@ -62,6 +62,7 @@ import com.arcadedb.utility.SystemVariableResolver;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -83,6 +84,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -2047,6 +2049,9 @@ public class ServerControlPlane {
    * The SHA-256 of {@code archive} as its backup wrote it beside the archive, 64 lowercase hex characters, or {@code null} when there
    * is none: an archive written by an older version, or a file that holds anything else (issue #15629).
    * <p>
+   * The file is in the format of {@code sha256sum}. The digest alone is accepted too, and so is upper case. The name after the digest
+   * is ignored: an archive that was renamed together with its digest file is still the same archive.
+   * <p>
    * Also {@code null} when the archive was modified after its digest file was. A backup writes the digest last, so such an archive
    * was put under the name later, by hand or by an older server, and the digest is the one of the archive it replaced. Reporting no
    * digest is harmless, reporting a wrong one makes a good archive look damaged.
@@ -2055,20 +2060,21 @@ public class ServerControlPlane {
     final Path digestFile = BackupRetentionManager.digestFileOf(archive);
     try {
       final BasicFileAttributes attributes = Files.readAttributes(digestFile, BasicFileAttributes.class);
-      if (!attributes.isRegularFile() || attributes.size() != BackupRetentionManager.DIGEST_LENGTH
-          || attributes.lastModifiedTime().compareTo(Files.getLastModifiedTime(archive)) < 0)
+      if (!attributes.isRegularFile() || attributes.lastModifiedTime().compareTo(Files.getLastModifiedTime(archive)) < 0)
         return null;
 
-      // ISO_8859_1 decodes any byte, so a file that is not text is refused below and not by an exception
-      final String digest = Files.readString(digestFile, StandardCharsets.ISO_8859_1);
-      if (digest.length() != BackupRetentionManager.DIGEST_LENGTH)
-        return null;
-      for (int i = 0; i < digest.length(); i++) {
-        final char c = digest.charAt(i);
-        if ((c < '0' || c > '9') && (c < 'a' || c > 'f'))
-          return null;
+      // The digest and the character after it, whatever the size of the file
+      final byte[] start;
+      try (final InputStream in = Files.newInputStream(digestFile)) {
+        start = in.readNBytes(BackupRetentionManager.DIGEST_LENGTH + 1);
       }
-      return digest;
+      if (start.length < BackupRetentionManager.DIGEST_LENGTH
+          || start.length > BackupRetentionManager.DIGEST_LENGTH && !Character.isWhitespace(start[BackupRetentionManager.DIGEST_LENGTH]))
+        return null;
+      for (int i = 0; i < BackupRetentionManager.DIGEST_LENGTH; i++)
+        if (!HexFormat.isHexDigit(start[i]))
+          return null;
+      return new String(start, 0, BackupRetentionManager.DIGEST_LENGTH, StandardCharsets.US_ASCII).toLowerCase(Locale.ROOT);
     } catch (final NoSuchFileException e) {
       return null;
     } catch (final IOException e) {
@@ -2146,23 +2152,15 @@ public class ServerControlPlane {
    * statement reaches this through {@code BackupDirectoryResolver.applyRetention()} from inside the
    * BACKUP slot it holds, for the same reason (issue #9844).
    * <p>
-   * The partial archives that a backup killed mid-write left behind are swept here, before the plugin is consulted, so the
-   * sweep runs whatever the auto-backup state is (issue #12530): the plugin's retention does nothing while auto-backup is
-   * disabled, which is the default, yet the on-demand backups write partial archives just the same and no other command can
-   * reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
+   * The partial archives that a backup killed mid-write left behind, and the digest files of archives that are gone, are swept here,
+   * before the plugin is consulted, so the sweep runs whatever the auto-backup state is (issue #12530): the plugin's
+   * retention does nothing while auto-backup is disabled, which is the default, yet the on-demand backups write partial
+   * archives just the same and no other command can reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
    *
    * @return the number of archives deleted
    */
   int pruneBackups(final Path backupDirectory, final String databaseName) {
-    try {
-      final File dbBackupDir = backupDirectory.resolve(databaseName).toFile();
-      BackupRetentionManager.deleteStalePartialArchives(dbBackupDir);
-      BackupRetentionManager.deleteStaleOrphanDigests(dbBackupDir);
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.WARNING,
-          "Cannot sweep the partial archives left by a backup that did not complete for database '%s': %s", databaseName,
-          e.getMessage());
-    }
+    BackupRetentionManager.sweepLeftovers(backupDirectory.resolve(databaseName).toFile(), databaseName);
 
     final AutoBackupSchedulerPlugin plugin = getBackupPlugin();
     if (plugin == null)
@@ -2317,7 +2315,8 @@ public class ServerControlPlane {
       if (digest != null)
         response.put("sha256", digest);
     } catch (final IOException | RuntimeException e) {
-      LogManager.instance().log(ServerControlPlane.class, Level.WARNING, "Cannot describe the backup archive '%s', the answer omits its size and digest", e, archive);
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING,
+          "Cannot describe the backup archive '%s', the answer omits its size and digest", e, archive);
     }
   }
 

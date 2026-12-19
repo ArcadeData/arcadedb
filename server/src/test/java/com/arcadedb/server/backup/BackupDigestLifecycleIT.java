@@ -122,7 +122,7 @@ class BackupDigestLifecycleIT extends BaseGraphServerTest {
     assertThat(backup.has("sha256")).isFalse();
   }
 
-  /** A digest that is cut short, or is anything else than 64 lowercase hex characters, is no digest. */
+  /** A digest that is cut short, or does not start with exactly 64 hex characters, is no digest. */
   @Test
   void listBackupsOmitsADigestThatIsNotOne() throws Exception {
     final Path archive = triggerBackup();
@@ -187,19 +187,21 @@ class BackupDigestLifecycleIT extends BaseGraphServerTest {
     final Path directory = Files.createDirectories(backupDir.toPath().resolve(getDatabaseName()));
     final FileTime stale = FileTime.fromMillis(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000);
 
-    final Path orphan = Files.writeString(directory.resolve("gone.zip.sha256"), OTHER_DIGEST);
-    final Path fresh = Files.writeString(directory.resolve("being-published.zip.sha256"), OTHER_DIGEST);
-    final Path notADigest = Files.writeString(directory.resolve("notes.sha256"), "an archive the caller named like this");
-    final Path kept = Files.writeString(directory.resolve("kept.zip"), "x");
+    final Path orphan = Files.writeString(directory.resolve(getDatabaseName() + "-backup-20200101-000000000.zip.sha256"),
+        OTHER_DIGEST + "  " + getDatabaseName() + "-backup-20200101-000000000.zip\n");
+    final Path fresh = Files.writeString(directory.resolve(getDatabaseName() + "-backup-20200102-000000000.zip.sha256"),
+        OTHER_DIGEST);
+    final Path ofTheOperator = Files.writeString(directory.resolve("weekly.zip.sha256"), OTHER_DIGEST + "  weekly.zip\n");
+    final Path kept = Files.writeString(directory.resolve("kept-backup-20200103-000000000.zip"), "x");
     final Path digestOfKept = Files.writeString(digestOf(kept), OTHER_DIGEST);
-    for (final Path file : new Path[] { orphan, notADigest, kept, digestOfKept })
+    for (final Path file : new Path[] { orphan, ofTheOperator, kept, digestOfKept })
       Files.setLastModifiedTime(file, stale);
 
     triggerBackup();
 
     assertThat(orphan).doesNotExist();
     assertThat(fresh).as("a running backup may be about to publish its archive").exists();
-    assertThat(notADigest).as("not written by a backup as a digest").exists();
+    assertThat(ofTheOperator).as("not named after an archive the server generated").exists();
     assertThat(digestOfKept).as("its archive is there").exists();
   }
 
