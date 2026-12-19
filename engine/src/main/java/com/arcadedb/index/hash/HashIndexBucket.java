@@ -27,6 +27,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
@@ -1279,13 +1280,16 @@ public class HashIndexBucket extends PaginatedComponent {
    * {@link #checkSupportedPageSize}, which is evaluated in the {@code super()} argument list and therefore before the
    * file exists, this one can only run after {@code super()} has already created and registered it. Refusing in the
    * handler is what keeps the ordinary creation path from leaving an empty file behind.
+   * <p>
+   * The refusal is an {@link IndexBuildRefusedException}, an {@link IndexException}: the definition is the caller's to correct
+   * (HTTP 400), not a server fault (issue #15439).
    */
   static Type[] checkSupportedKeyTypes(final String indexName, final Type[] keyTypes) {
     if (keyTypes == null)
       return null;
     for (final Type keyType : keyTypes)
       if (keyType == null || !isSupportedKeyType(keyType.getBinaryType()))
-        throw new IndexException(
+        throw new IndexBuildRefusedException(
             "Cannot create index '" + indexName + "' of type HASH because "
                 // name(), not toString(): the supported set below is built from name(), and an implicit dependency on
                 // Type not overriding toString() would silently report the two in different spellings.
