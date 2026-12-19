@@ -272,6 +272,25 @@ a:visited {
   background-color: var(--bg-hover-alt) !important;
 }
 
+/* Bootstrap turns the label of an active/hovered/focused .btn white while the !important background above stays pale */
+#graphFilterBtn:hover,
+#graphFilterBtn:focus,
+#graphFilterBtn:focus-visible,
+#graphFilterBtn:active,
+#graphFilterBtn.active {
+  color: var(--text-primary);
+}
+
+#graphFilterBtn.active {
+  background-color: var(--bg-hover-alt) !important;
+  box-shadow: inset 0 0 0 1px var(--text-muted);
+}
+
+#graphFilterBadge {
+  background-color: var(--text-primary) !important;
+  color: var(--btn-secondary-bg) !important;
+}
+
 .btn-outline-primary {
   padding: 0rem 0.3rem;
 }
@@ -503,6 +522,83 @@ div.dt-search {
 
 #graphMainPanel {
   transition: width 0.3s ease;
+}
+
+/* Graph Filters panel: floats over the top-left corner of the canvas, under the record editor overlay */
+.graph-filter-panel {
+  position: absolute;
+  top: 8px;
+  left: 20px;
+  z-index: 10;
+  width: 340px;
+  max-width: calc(100% - 40px);
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  padding: 10px 12px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px var(--shadow-dropdown);
+}
+
+.graph-filter-title {
+  margin: 8px 0 2px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.graph-filter-row,
+.graph-filter-condition {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 1px 0;
+  font-size: 0.85rem;
+}
+
+.graph-filter-row {
+  cursor: pointer;
+}
+
+.graph-filter-swatch {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid var(--border-main);
+}
+
+.graph-filter-swatch-edge {
+  border-radius: 2px;
+}
+
+.graph-filter-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-filter-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.graph-filter-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.graph-filter-form input,
+.graph-filter-form button {
+  grid-column: auto;
 }
 
 .collapsed {
