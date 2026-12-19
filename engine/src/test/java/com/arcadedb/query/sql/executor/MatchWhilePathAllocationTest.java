@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.ToLongBiFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -56,25 +57,15 @@ class MatchWhilePathAllocationTest extends TestHelper {
 
   @Test
   void aWhileWalkDownAChainAllocatesInProportionToItsLength() {
-    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-    assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled(),
-        "this JVM does not count the bytes a thread allocates");
+    assertAllocationIsLinear((type, length) -> count(
+        "MATCH {type: " + type + ", as: a, where: (k = 0)}.out('" + type + "Next'){as: b, while: (true)} RETURN count(*) AS c"), 0);
+  }
 
-    final int small = 4_000;
-    createChain("Small", small);
-    createChain("Large", 2 * small);
-
-    // THE FIRST RUN SETTLES THE CLASS LOADING AND THE PLAN CACHE
-    count("Small", "while: (true)");
-    final long smallBytes = allocated(threads, () -> assertThat(count("Small", "while: (true)")).isEqualTo(small));
-    final long largeBytes = allocated(threads, () -> assertThat(count("Large", "while: (true)")).isEqualTo(2L * small));
-    assertThat(largeBytes).as("while: bytes allocated by a chain of %d against one of %d (%d against %d)", 2 * small, small, largeBytes,
-        smallBytes).isLessThan(smallBytes * 13 / 5);
-
-    final long smallMax = allocated(threads, () -> assertThat(count("Small", "maxDepth: " + small)).isEqualTo(small));
-    final long largeMax = allocated(threads, () -> assertThat(count("Large", "maxDepth: " + small * 2)).isEqualTo(2L * small));
-    assertThat(largeMax).as("maxDepth: bytes allocated by a chain of %d against one of %d (%d against %d)", 2 * small, small, largeMax,
-        smallMax).isLessThan(smallMax * 13 / 5);
+  @Test
+  void aMaxDepthWalkDownAChainAllocatesInProportionToItsLength() {
+    assertAllocationIsLinear((type, length) -> count(
+        "MATCH {type: " + type + ", as: a, where: (k = 0)}.out('" + type + "Next'){as: b, maxDepth: " + length
+            + "} RETURN count(*) AS c"), 0);
   }
 
   /**
@@ -84,20 +75,26 @@ class MatchWhilePathAllocationTest extends TestHelper {
    */
   @Test
   void aWhileSubItemOfAMultiHopItemAllocatesInProportionToItsLength() {
-    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-    assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled(),
-        "this JVM does not count the bytes a thread allocates");
+    assertAllocationIsLinear((type, length) -> count(
+        "MATCH {type: " + type + ", as: a, where: (k = 0)}.(out('" + type + "Next'){while: (true)}){as: b} RETURN count(*) AS c"), 0);
+  }
 
-    final int small = 4_000;
-    createChain("Small", small);
-    createChain("Large", 2 * small);
+  /** The {@code pathAlias:} reads the rows of the last sub-item only: the paths of an earlier one are still not built. */
+  @Test
+  void aWhileSubItemThatIsNotTheLastAllocatesInProportionToItsLengthUnderAPathAlias() {
+    // THE LAST VERTEX OF THE CHAIN HAS NO NEXT ONE
+    assertAllocationIsLinear((type, length) -> count(
+        "MATCH {type: " + type + ", as: a, where: (k = 0)}.(out('" + type + "Next'){while: (true)}.out('" + type
+            + "Next')){as: b, pathAlias: p} RETURN count(*) AS c"), 1);
+  }
 
-    // THE FIRST RUN SETTLES THE CLASS LOADING AND THE PLAN CACHE
-    countMulti("Small");
-    final long smallBytes = allocated(threads, () -> assertThat(countMulti("Small")).isEqualTo(small));
-    final long largeBytes = allocated(threads, () -> assertThat(countMulti("Large")).isEqualTo(2L * small));
-    assertThat(largeBytes).as("multi-hop while: bytes allocated by a chain of %d against one of %d (%d against %d)", 2 * small,
-        small, largeBytes, smallBytes).isLessThan(smallBytes * 13 / 5);
+  /** A multi-hop item with its own {@code maxDepth:} reports the path of its own walk, never the one of its last sub-item. */
+  @Test
+  void aWhileSubItemOfARecursiveMultiHopItemAllocatesInProportionToItsLengthUnderAPathAlias() {
+    // DEPTH 0 IS THE START ITSELF, DEPTH 1 EVERY VERTEX THE SUB-ITEM REACHES: ONE ROW MORE THAN THE CHAIN
+    assertAllocationIsLinear((type, length) -> count(
+        "MATCH {type: " + type + ", as: a, where: (k = 0)}.(out('" + type
+            + "Next'){while: (true)}){as: b, maxDepth: 1, pathAlias: p} RETURN count(*) AS c"), -1);
   }
 
   @Test
@@ -135,11 +132,20 @@ class MatchWhilePathAllocationTest extends TestHelper {
     return ks;
   }
 
-  private long countMulti(final String type) {
+  @Test
+  void aPathAliasOfARecursiveMultiHopItemReportsTheVerticesOfItsOwnWalk() {
+    createChain("Short", 6);
+
+    final List<String> rows = new ArrayList<>();
     try (final ResultSet rs = database.query("sql",
-        "MATCH {type: " + type + ", as: a, where: (k = 0)}.(out('" + type + "Next'){while: (true)}){as: b} RETURN count(*) AS c")) {
-      return rs.next().<Number>getProperty("c").longValue();
+        "MATCH {type: Short, as: a, where: (k = 0)}.(out('ShortNext').out('ShortNext'){while: ($depth < 1)}){as: b, maxDepth: 1, "
+            + "pathAlias: p} RETURN b.k AS k, p")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.<Integer>getProperty("k") + "," + keys(row.getProperty("p")));
+      }
     }
+    assertThat(rows).containsExactly("0,[]", "1,[1]", "2,[2]");
   }
 
   @Test
@@ -152,19 +158,36 @@ class MatchWhilePathAllocationTest extends TestHelper {
             + "RETURN b.k AS k, d, p")) {
       while (rs.hasNext()) {
         final Result row = rs.next();
-        final List<?> path = row.getProperty("p");
-        final List<Integer> ks = new ArrayList<>();
-        for (final Object rid : path)
-          ks.add(database.lookupByRID((RID) rid, true).asVertex().getInteger("k"));
-        rows.add(row.<Integer>getProperty("k") + "," + row.<Integer>getProperty("d") + "," + ks);
+        rows.add(row.<Integer>getProperty("k") + "," + row.<Integer>getProperty("d") + "," + keys(row.getProperty("p")));
       }
     }
     assertThat(rows).containsExactly("0,0,[]", "1,1,[1]", "2,2,[1, 2]", "3,3,[1, 2, 3]", "4,4,[1, 2, 3, 4]");
   }
 
-  private long count(final String type, final String walk) {
-    try (final ResultSet rs = database.query("sql",
-        "MATCH {type: " + type + ", as: a, where: (k = 0)}.out('" + type + "Next'){as: b, " + walk + "} RETURN count(*) AS c")) {
+  /**
+   * Runs {@code walk} (chain type, chain length -> rows) over a chain and over one of twice its length, each expected to return
+   * its length minus {@code missingRows}, and compares the bytes the two allocate.
+   */
+  private void assertAllocationIsLinear(final ToLongBiFunction<String, Integer> walk, final int missingRows) {
+    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled(),
+        "this JVM does not count the bytes a thread allocates");
+
+    final int small = 4_000;
+    final int large = 2 * small;
+    createChain("Small", small);
+    createChain("Large", large);
+
+    // THE FIRST RUN SETTLES THE CLASS LOADING AND THE PLAN CACHE
+    walk.applyAsLong("Small", small);
+    final long smallBytes = allocated(threads, () -> assertThat(walk.applyAsLong("Small", small)).isEqualTo(small - missingRows));
+    final long largeBytes = allocated(threads, () -> assertThat(walk.applyAsLong("Large", large)).isEqualTo(large - missingRows));
+    assertThat(largeBytes).as("bytes allocated by a chain of %d against one of %d (%d against %d)", large, small, largeBytes,
+        smallBytes).isLessThan(smallBytes * 13 / 5);
+  }
+
+  private long count(final String match) {
+    try (final ResultSet rs = database.query("sql", match)) {
       return rs.next().<Number>getProperty("c").longValue();
     }
   }
