@@ -70,18 +70,18 @@ class RemoteNewEdgeUnidirectionalIT extends BaseGraphServerTest {
 
   @Test
   void aUnidirectionalEdgeIsCreatedWhenTheTypeAllowsIt() {
-    assertEdge(from.newEdge(UNIDIRECTIONAL_TYPE, to, false, "weight", 3), UNIDIRECTIONAL_TYPE);
+    assertEdge(from.newEdge(UNIDIRECTIONAL_TYPE, to, false, new Object[] { "weight", 3 }), UNIDIRECTIONAL_TYPE);
     assertThat(to.countEdges(Vertex.DIRECTION.IN, UNIDIRECTIONAL_TYPE)).isZero();
   }
 
   @Test
   void aMutableVertexCreatesAUnidirectionalEdgeWhenTheTypeAllowsIt() {
-    assertEdge(from.modify().newEdge(UNIDIRECTIONAL_TYPE, to, false, "weight", 3), UNIDIRECTIONAL_TYPE);
+    assertEdge(from.modify().newEdge(UNIDIRECTIONAL_TYPE, to, false, new Object[] { "weight", 3 }), UNIDIRECTIONAL_TYPE);
   }
 
   @Test
   void aBidirectionalEdgeIsCreated() {
-    assertEdge(from.newEdge(BIDIRECTIONAL_TYPE, to, true, "weight", 3), BIDIRECTIONAL_TYPE);
+    assertEdge(from.newEdge(BIDIRECTIONAL_TYPE, to, true, new Object[] { "weight", 3 }), BIDIRECTIONAL_TYPE);
     assertThat(to.countEdges(Vertex.DIRECTION.IN, BIDIRECTIONAL_TYPE)).isEqualTo(1);
   }
 
