@@ -74,6 +74,14 @@ final class MetaConfig {
     return (includeLabels.isEmpty() || includeLabels.contains(label)) && !excludeLabels.contains(label);
   }
 
+  /**
+   * Whether {@code apoc.meta.subGraph} keeps a relationship type: only {@code includeRels} narrows it; APOC 5.26 lets {@code excludeRels}
+   * through there (issue #13994).
+   */
+  boolean includesRelType(final String type) {
+    return includeRels.isEmpty() || includeRels.contains(type);
+  }
+
   boolean acceptsRelType(final String type) {
     return (includeRels.isEmpty() || includeRels.contains(type)) && !excludeRels.contains(type);
   }
