@@ -335,7 +335,10 @@ public class CypherOptimizer {
               needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, edgeSeed.relationship());
           // A single hop that starts nowhere but in a scan of every vertex always starts from the relationship, as the step-based plan
           // did (#15730): the seek or the scan of one type reads what the walk reaches after every vertex of the database
-          final boolean walksEveryVertex = rest.isEmpty() && nodeAnchorOperator instanceof AllNodesScan;
+          // So does one whose source has no label, where only a scan of the target's label is there to start from instead
+          final boolean walksEveryVertex = rest.isEmpty() && (nodeAnchorOperator instanceof AllNodesScan
+              || (edgeSeed.operator() instanceof EdgeTypeScan && isUnlabelled(logicalPlan, edgeSeed.relationship().getSourceVariable())
+              && (nodeAnchorOperator instanceof NodeByLabelScan || nodeAnchorOperator instanceof NodeByLabelDisjunctionScan)));
           if (nodeExpansion == null || walksEveryVertex
               || seeded.root().getEstimatedCost() < nodeExpansion.root().getEstimatedCost()) {
             componentAnchor = edgeSeed.anchor();
@@ -345,13 +348,6 @@ public class CypherOptimizer {
         }
         if (nodeExpansion == null)
           return decline(OptimizerDecline.LABEL_DISJUNCTION_OFF_ANCHOR);
-        // An unlabelled node is planned here for the index a labelled node offers the pattern (issue #11904). Started from a
-        // scan of a whole label, the pattern walks every vertex of it on either plan, and the step-based plan walked such an
-        // expansion as fast or faster (a two-hop chain from a 60,000-vertex label: 382 ms, against 413 ms for the same chain
-        // labelled on the optimizer's plan), so that plan is kept for it
-        if ((nodeAnchorOperator instanceof NodeByLabelScan || nodeAnchorOperator instanceof NodeByLabelDisjunctionScan)
-            && hasUnlabelledNode(logicalPlan, component.variables()))
-          return decline(OptimizerDecline.UNLABELLED_NODE_FROM_LABEL_SCAN);
 
         final PhysicalOperator componentAnchorOperator = nodeAnchorOperator;
         final ExpansionPlan expansion = nodeExpansion;
@@ -1044,16 +1040,6 @@ public class CypherOptimizer {
     return false;
   }
 
-  /** Whether some node of a component has no label (issue #11904). */
-  private static boolean hasUnlabelledNode(final LogicalPlan logicalPlan, final Set<String> componentVariables) {
-    for (final String variable : componentVariables) {
-      final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node != null && node.getLabels().isEmpty())
-        return true;
-    }
-    return false;
-  }
-
   /**
    * A relationship the plan can start from by its type's index (issue #11481) or by a scan of its types (issue #11874), the operator
    * doing it and the anchor it stands for.
@@ -1234,9 +1220,12 @@ public class CypherOptimizer {
   }
 
   private static boolean hasUnlabelledEndpoint(final LogicalPlan logicalPlan, final LogicalRelationship rel) {
-    final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
-    final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
-    return source == null || source.getLabels().isEmpty() || target == null || target.getLabels().isEmpty();
+    return isUnlabelled(logicalPlan, rel.getSourceVariable()) || isUnlabelled(logicalPlan, rel.getTargetVariable());
+  }
+
+  private static boolean isUnlabelled(final LogicalPlan logicalPlan, final String variable) {
+    final LogicalNode node = logicalPlan.getPatternNode(variable);
+    return node == null || node.getLabels().isEmpty();
   }
 
   /**

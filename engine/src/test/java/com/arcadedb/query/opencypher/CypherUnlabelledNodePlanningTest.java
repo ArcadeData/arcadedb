@@ -163,15 +163,15 @@ class CypherUnlabelledNodePlanningTest {
 
     // Regression: #11904
     /**
-     * A pattern with an unlabelled node that the optimizer would start from a scan of a whole label, which walks every vertex of it
-     * on either plan, keeps the traditional plan.
+     * A pattern with an unlabelled node and no index to start from is planned by the optimizer too, from the scan of its label
+     * (issue #15730).
      */
     @Test
-    void aPatternStartedFromALabelScanKeepsTheTraditionalPlan() {
+    void aPatternWithNoIndexStartsFromAScanOfItsLabel() {
       for (final String query : List.of("MATCH (p:P)-[:K]->(q), (z) RETURN count(*) AS a",
           "MATCH (p:P)-[:K]->(q)-[:K]->(r) RETURN id(p) AS a, id(r) AS b",
           "MATCH (p:P)-[:K]->(q) WHERE p.x < 3 RETURN id(p) AS a, id(q) AS b")) {
-        assertThat(explainOf(query, Map.of())).as(query).doesNotContain("Cost-Based");
+        assertThat(explainOf(query, Map.of())).as(query).contains("Cost-Based").contains("NodeByLabelScan(p:P)");
         assertSameRows(query, Map.of());
       }
     }
@@ -196,13 +196,9 @@ class CypherUnlabelledNodePlanningTest {
       final List<String> strings = List.of("a", "ab", "", "1", "Z");
       for (final String shape : shapes)
         for (final String predicate : predicates) {
-          // the statement under test is the optimizer's where the predicate offers an index, so the comparison is between the
-          // two plans; on the unindexed x it is the traditional plan on both sides, unless q.g has an index to start from (#15730)
-          final String plan = explainOf(String.format(shape, predicate), Map.of("v", 5, "s", "a"));
-          if (predicate.startsWith("p.x") && !shape.contains("{g: 3}"))
-            assertThat(plan).as(shape + " " + predicate).doesNotContain("Cost-Based");
-          else
-            assertThat(plan).as(shape + " " + predicate).contains("Cost-Based");
+          // the statement under test is the optimizer's, so the comparison is between the two plans
+          assertThat(explainOf(String.format(shape, predicate), Map.of("v", 5, "s", "a"))).as(shape + " " + predicate)
+              .contains("Cost-Based");
           for (int i = 0; i < values.size(); i++) {
             final Map<String, Object> params = new HashMap<>();
             params.put("v", values.get(i));

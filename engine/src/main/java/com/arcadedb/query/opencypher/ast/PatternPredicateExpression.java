@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -41,6 +42,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
@@ -633,32 +635,94 @@ public class PatternPredicateExpression implements BooleanExpression {
   }
 
   /**
-   * Asks the current user's permission to read what a walk from the first node of the pattern reads, when that node carries no
-   * label and only a later one is bound: every vertex type, and the relationship types of the pattern (every one when it names
-   * none). The plan starts from the bound node and reads neither (issue #15730), so left to itself it would tell a user who may not
-   * read a type whether a vertex has a neighbour or a relationship of that type (issue #11891). Asked up front, the refusal does not
-   * depend on what the graph holds.
+   * Asks the current user's permission to read what a walk from the first node of the pattern reads, when only a later node is
+   * bound: the vertex types the first node can be of, the relationship types the pattern names, and for one that names none the
+   * relationships it would match. The plan starts from the bound node and reads neither the first node nor the relationship (issue
+   * #15730), so left to itself it would tell a user who may not read a type whether a vertex has a neighbour or a relationship of
+   * that type (issue #11891). A pattern the step-based plan still answers loads what it walks, which asks by itself.
    */
   private void checkScanOfTheFirstNodeReadable(final Result result, final CommandContext context) {
-    if (result == null || pathPattern.getNode(0).hasLabels() || !isUncorrelatedStart(result) || !bindsANode(result))
+    if (result == null || !isUncorrelatedStart(result) || !bindsANode(result))
       return;
+    final NodePattern first = pathPattern.getNode(0);
+    if (first.hasDynamicLabels() || first.hasWhereExpression())
+      return;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
+      if (pathPattern.getRelationship(i).hasWhereExpression())
+        return;
     final DatabaseInternal database = context.getDatabase();
     if (SecurityHelper.currentUser(database) == null)
       return;
 
     final Schema schema = database.getSchema();
-    boolean everyEdgeType = false;
-    for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
-      final List<String> types = pathPattern.getRelationship(i).getTypes();
-      if (types == null || types.isEmpty())
-        everyEdgeType = true;
-      else
-        for (final String type : types)
-          SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(type));
-    }
     for (final DocumentType type : schema.getTypes())
-      if (type instanceof VertexType || (everyEdgeType && type instanceof EdgeType))
-        SecurityHelper.checkReadOnTypeAndSubTypes(database, type);
+      if (type instanceof VertexType && (!first.hasLabels() || Labels.matches(type, first.getLabels(), first.isLabelDisjunction())))
+        checkReadable(database, type);
+
+    boolean untyped = false;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
+      final RelationshipPattern relationship = pathPattern.getRelationship(i);
+      untyped |= !relationship.hasTypes();
+      for (final String type : relationship.getTypes())
+        SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(type));
+    }
+    if (untyped && !readsEveryEdgeType(database))
+      checkUntypedRelationshipsReadable(result, context, database);
+  }
+
+  private static boolean readsEveryEdgeType(final DatabaseInternal database) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof EdgeType)
+        for (final int bucketId : type.getBucketIds(false))
+          if (!SecurityHelper.canAccessFile(database, bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+            return false;
+    return true;
+  }
+
+  /**
+   * The relationships of one hop are read off the edge list of the bound vertex, and each that leads to a first node the pattern
+   * accepts is asked of its bucket. A longer or variable-length pattern, or one over a type whose incoming side is not stored, is
+   * asked every relationship type.
+   */
+  private void checkUntypedRelationshipsReadable(final Result result, final CommandContext context, final DatabaseInternal database) {
+    final Schema schema = database.getSchema();
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    final Vertex.DIRECTION direction = switch (relationship.getDirection()) {
+      case OUT -> Vertex.DIRECTION.IN;
+      case IN -> Vertex.DIRECTION.OUT;
+      default -> Vertex.DIRECTION.BOTH;
+    };
+    final String[] anyType = new String[0];
+    if (pathPattern.getRelationshipCount() > 1 || relationship.isVariableLength()
+        || !(getVertexFromPattern(pathPattern.getNode(1), result) instanceof VertexInternal bound)
+        || IncomingEdgeLookup.isNeeded(context, database, direction, anyType)) {
+      for (final DocumentType type : schema.getTypes())
+        if (type instanceof EdgeType)
+          checkReadable(database, type);
+      return;
+    }
+
+    final NodePattern first = pathPattern.getNode(0);
+    final RID identity = bound.getIdentity();
+    long walked = 0;
+    WorkGuard guard = null;
+    final Iterator<Edge> edges = database.getGraphEngine().getEdgesKnowingEndpoints(bound, direction, anyType);
+    while (edges.hasNext()) {
+      guard = checkWalk(++walked, guard, context);
+      final Edge edge = edges.next();
+      final RID far = direction == Vertex.DIRECTION.IN || (direction == Vertex.DIRECTION.BOTH && !identity.equals(edge.getOut())) ?
+          edge.getOut() :
+          edge.getIn();
+      // A light edge has no record to read
+      if (edge.getIdentity().getPosition() >= 0 && (!first.hasLabels()
+          || Labels.matches(schema.getTypeByBucketId(far.getBucketId()), first.getLabels(), first.isLabelDisjunction())))
+        database.checkPermissionsOnFile(edge.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    }
+  }
+
+  private static void checkReadable(final DatabaseInternal database, final DocumentType type) {
+    for (final int bucketId : type.getBucketIds(false))
+      database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   private boolean bindsANode(final Result result) {

@@ -26,7 +26,5 @@ public enum OptimizerDecline {
   /** A variable's labels, merged over its occurrences, are a set no operator represents (#6322). */
   UNREPRESENTABLE_LABEL_SET,
   /** A label disjunction lands on a node that is not the anchor, and no edge index seed binds it (#6482). */
-  LABEL_DISJUNCTION_OFF_ANCHOR,
-  /** An unlabelled node in a component the plan would start from a scan of a whole label (#11904). */
-  UNLABELLED_NODE_FROM_LABEL_SCAN
+  LABEL_DISJUNCTION_OFF_ANCHOR
 }

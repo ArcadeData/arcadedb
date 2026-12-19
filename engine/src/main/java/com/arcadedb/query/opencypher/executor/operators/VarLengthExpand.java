@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.PathMode;
@@ -145,6 +146,45 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
    */
   @Override
   public long countDistinct(final CommandContext context, final boolean excludeSource, final boolean countSources) {
+    return countDistinct(context, excludeSource, countSources, null);
+  }
+
+  /**
+   * This expansion counting only the end vertices that satisfy a condition reading nothing but them, which the rows would be
+   * filtered by.
+   */
+  public DistinctEndpointCountStep.Walk withEndCondition(final BooleanExpression condition) {
+    final VarLengthExpand expand = this;
+    return new DistinctEndpointCountStep.Walk() {
+      @Override
+      public long countDistinct(final CommandContext context, final boolean excludeSource, final boolean countSources) {
+        return expand.countDistinct(context, excludeSource, countSources, condition);
+      }
+
+      @Override
+      public String getSourceVariable() {
+        return expand.getSourceVariable();
+      }
+
+      @Override
+      public String getTargetVariable() {
+        return expand.getTargetVariable();
+      }
+
+      @Override
+      public String getWalkName() {
+        return expand.getWalkName();
+      }
+
+      @Override
+      public BooleanExpression getEndCondition() {
+        return condition;
+      }
+    };
+  }
+
+  private long countDistinct(final CommandContext context, final boolean excludeSource, final boolean countSources,
+      final BooleanExpression endCondition) {
     if (!distinctEndpoints)
       throw new IllegalStateException("Only a distinct-endpoint expansion counts its end vertices itself");
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
@@ -161,26 +201,34 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
         if (countSources) {
           if (counted.contains(source))
             continue;
-          final int fromView = viewTraverser != null && boundTarget == null ? viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
-          if (fromView == 1 || (fromView < 0 && nextEnd(createTraverser(input, context).traverseDistinctEndpoints(source), source,
-              boundTarget, excludeSource) != null))
+          final int fromView = viewTraverser != null && boundTarget == null && endCondition == null ? viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
+          if (fromView == 1 || (fromView < 0 && nextEnd(endsOf(input, source, endCondition != null ? viewTraverser : null, context), source,
+              boundTarget, excludeSource, endCondition, context) != null))
             counted.add(source);
           continue;
         }
-        if (boundTarget == null && counted.countThroughView(source, excludeSource, targetLabel))
+        if (boundTarget == null && endCondition == null && counted.countThroughView(source, excludeSource, targetLabel))
           continue;
-        final Iterator<Vertex> endpoints = createTraverser(input, context).traverseDistinctEndpoints(source);
-        for (Vertex target = nextEnd(endpoints, source, boundTarget, excludeSource); target != null;
-            target = nextEnd(endpoints, source, boundTarget, excludeSource))
+        final Iterator<Vertex> endpoints = endsOf(input, source, endCondition != null ? viewTraverser : null, context);
+        for (Vertex target = nextEnd(endpoints, source, boundTarget, excludeSource, endCondition, context); target != null;
+            target = nextEnd(endpoints, source, boundTarget, excludeSource, endCondition, context))
           counted.add(target);
       }
     }
     return counted.getCount();
   }
 
-  /** The next end vertex of a walk through the records that the row would keep, or null when there is none. */
+  /** The end vertices the walk of a row reaches, through the view when there is one that maps its start, else through the records. */
+  private Iterator<Vertex> endsOf(final Result input, final Vertex source, final GAVDistinctEndpointTraverser viewTraverser,
+      final CommandContext context) {
+    final Iterator<Vertex> fromView = viewTraverser != null ? viewTraverser.traverse(source) : null;
+    return fromView != null ? fromView : createTraverser(input, context).traverseDistinctEndpoints(source);
+  }
+
+  /** The next end vertex of a walk that the row would keep, or null when there is none. */
   private Vertex nextEnd(final Iterator<Vertex> endpoints, final Vertex source, final Vertex boundTarget,
-      final boolean excludeSource) {
+      final boolean excludeSource, final BooleanExpression endCondition, final CommandContext context) {
+    ResultInternal end = null;
     while (endpoints.hasNext()) {
       final Vertex target = endpoints.next();
       if (excludeSource && target.getIdentity().equals(source.getIdentity()))
@@ -189,6 +237,13 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
         continue;
       if (targetLabel != null && !target.getType().instanceOf(targetLabel))
         continue;
+      if (endCondition != null) {
+        if (end == null)
+          end = new ResultInternal();
+        end.setProperty(targetVariable, target);
+        if (!endCondition.evaluate(end, context))
+          continue;
+      }
       return target;
     }
     return null;

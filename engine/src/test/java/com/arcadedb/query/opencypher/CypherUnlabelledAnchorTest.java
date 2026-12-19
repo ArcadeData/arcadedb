@@ -31,7 +31,6 @@ import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.paths.BothPaths;
-import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
@@ -45,7 +44,6 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -89,10 +87,6 @@ class CypherUnlabelledAnchorTest extends TestHelper {
     });
   }
 
-  /** The optimizer still leaves a pattern with an unlabelled node to the steps when it would start it from a scan of a label. */
-  private static final Set<String> STARTED_FROM_A_LABEL_SCAN = Set.of("MATCH (a:A)-[:R]->(b) RETURN a.id, b.id",
-      "MATCH (a:A)-[:R*1..3]->(b) RETURN b.id", "MATCH (a:A)-[:R*1..3]->(b) RETURN count(DISTINCT b) AS c");
-
   static Stream<Arguments> reads() {
     return Stream.of(//
         Arguments.of("MATCH (n) RETURN n.id", List.of("1", "2", "3", "4", "5")),//
@@ -128,10 +122,7 @@ class CypherUnlabelledAnchorTest extends TestHelper {
   void readsAnswerTheRowsOfTheGraph(final String query, final List<String> expected) {
     createGraph();
     assertThat(rows(query)).as(query).containsExactlyInAnyOrderElementsOf(expected);
-    if (STARTED_FROM_A_LABEL_SCAN.contains(query))
-      assertThat(BothPaths.compare((DatabaseInternal) database, query, Map.of()).verdict()).as(query).isEqualTo(Verdict.NOT_OPTIMIZED);
-    else
-      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    BothPaths.assertBothPathsAgree(database, query, Map.of());
   }
 
   @Test

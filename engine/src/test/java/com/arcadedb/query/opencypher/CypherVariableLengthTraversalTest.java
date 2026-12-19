@@ -722,7 +722,11 @@ class CypherVariableLengthTraversalTest {
           vertices.get(i).newEdge("E", vertices.get(i == 4 ? 1 : i + 1)).save();
         vertices.get(3).newEdge("F", vertices.get(5)).save();
       });
-      final String query = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
+      final String optimized = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
+      assertThat(profileOf(optimized)).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContainIgnoringCase("aggregat");
+      assertThat(rows(optimized)).containsExactly("c=3");
+      // a label conjunction keeps the step-based plan
+      final String query = optimized.replace("(a:V ", "(a:V&V ");
       final String reference = query.replace("MATCH ", "MATCH p = ");
 
       assertThat(profileOf(query)).contains(FUSED_COUNT).contains(STEP_WALK).doesNotContainIgnoringCase("aggregat");
@@ -831,7 +835,9 @@ class CypherVariableLengthTraversalTest {
       createView();
       final String[] fused = {
           "MATCH (a:V)-[r:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
-          "MATCH (a:V)-[:E*0..2]-(b {id: 2}) WHERE a <> b RETURN count(DISTINCT a) AS c" };
+          "MATCH (a:V)-[:E*0..2]-(b {id: 2}) WHERE a <> b RETURN count(DISTINCT a) AS c",
+          // a condition that reads only the end the walk reaches is tested on it, wherever it is written (issue #15730)
+          "MATCH (a:V)-[:E*1..3]->(b) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c" };
       // planned either way, depending on which end the planner anchors: b is bound by the first pattern before the walk reaches it
       final String[] either = {
           "MATCH (b:V)-[:F]->(c), (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
@@ -845,7 +851,6 @@ class CypherVariableLengthTraversalTest {
       assertThat(rows(correlated)).isEqualTo(rows(correlated.replace("MATCH (x)-", "MATCH p = (x)-")))
           .anyMatch(row -> !row.endsWith("c=0"));
       final String[] notFused = {
-          "MATCH (a:V)-[:E*1..3]->(b) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b) WHERE b.id <> a.id RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c, count(DISTINCT a) AS d",
           "MATCH (a:V)-[:E*1..3]->(b) RETURN count(b) AS c",

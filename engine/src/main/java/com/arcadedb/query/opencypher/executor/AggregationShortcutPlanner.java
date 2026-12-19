@@ -711,7 +711,8 @@ final class AggregationShortcutPlanner {
    * <p>
    * Only where nothing but that count reads the rows: the statement is the MATCH and the RETURN, the RETURN is one
    * {@code count(DISTINCT)} of one end of the expansion, and the physical plan is the {@link VarLengthExpand} itself or a
-   * filter over it testing nothing but {@code b <> a} between its two ends. The expansion is in distinct-endpoint mode, so each row it would produce is a distinct (start, end) pair.
+   * filter over it testing nothing but {@code b <> a} between its two ends and conditions that read only the end the walk reaches,
+   * an inline property map included. The expansion is in distinct-endpoint mode, so each row it would produce is a distinct (start, end) pair.
    *
    * @return the counting step, or null to keep the rows and aggregate them
    */
@@ -727,13 +728,19 @@ final class AggregationShortcutPlanner {
 
     PhysicalOperator root = physicalPlan.getRootOperator();
     boolean excludeSource = false;
+    BooleanExpression endCondition = null;
     if (root instanceof FilterOperator filter && filter.getChild() instanceof VarLengthExpand expand) {
-      if (!(filter.getPredicate() instanceof ComparisonExpression comparison)
-          || comparison.getOperator() != ComparisonExpression.Operator.NOT_EQUALS
-          || !(comparison.getLeft() instanceof VariableExpression left) || !(comparison.getRight() instanceof VariableExpression right)
-          || !isPairOfEnds(expand, left.getVariableName(), right.getVariableName()))
-        return null;
-      excludeSource = true;
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(filter.getPredicate()))
+        if (conjunct instanceof ComparisonExpression comparison
+            && comparison.getOperator() == ComparisonExpression.Operator.NOT_EQUALS
+            && comparison.getLeft() instanceof VariableExpression left && comparison.getRight() instanceof VariableExpression right
+            && isPairOfEnds(expand, left.getVariableName(), right.getVariableName()))
+          excludeSource = true;
+        else if (WhereClause.collectVariables(conjunct).equals(Set.of(expand.getTargetVariable())))
+          endCondition = endCondition == null ? conjunct :
+              new LogicalExpression(LogicalExpression.Operator.AND, endCondition, conjunct);
+        else
+          return null;
       root = expand;
     }
     if (!(root instanceof VarLengthExpand expand) || !expand.isDistinctEndpoints() || expand.getSourceVariable().equals(expand.getTargetVariable()))
@@ -742,7 +749,8 @@ final class AggregationShortcutPlanner {
     final boolean countSources = expand.getSourceVariable().equals(counted);
     if (!countSources && !expand.getTargetVariable().equals(counted))
       return null;
-    return new DistinctEndpointCountStep(expand, excludeSource, countSources, items.getFirst().getOutputName(), context);
+    return new DistinctEndpointCountStep(endCondition != null ? expand.withEndCondition(endCondition) : expand, excludeSource,
+        countSources, items.getFirst().getOutputName(), context);
   }
 
   private static boolean isPairOfEnds(final DistinctEndpointCountStep.Walk expand, final String left, final String right) {
