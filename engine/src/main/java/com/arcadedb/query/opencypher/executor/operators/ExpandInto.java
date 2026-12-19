@@ -124,8 +124,11 @@ public class ExpandInto extends AbstractPhysicalOperator {
       private       Result         currentInputResult       = null;
       private       Iterator<Edge> edgeIterator             = null;
       // Edge RIDs already bound by same-clause preceding rel vars in the current input row.
-      // Computed once per input row, queried per edge.
+      // Computed at most once per input row, when the pair yields its first relationship, and queried per edge:
+      // most rows of a pattern closing a cycle join no relationship at all, and collecting the set for each of
+      // them cost about a fifth of the hop (issue #15427).
       private       EdgeIdentitySet currentInputUsedEdgeRids = null;
+      private       boolean         usedEdgeRidsCollected    = false;
       private final List<Result>   buffer                   = new ArrayList<>();
       private       int            bufferIndex              = 0;
       private       boolean        finished                 = false;
@@ -176,11 +179,17 @@ public class ExpandInto extends AbstractPhysicalOperator {
             edgeIterator = fromEachSource ?
                 connectingEdgesFromEachSource(sourceVertex, targetVertex) :
                 connectingEdges(sourceVertex, targetVertex);
-            currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
+            currentInputUsedEdgeRids = null;
+            usedEdgeRidsCollected = false;
             continue;
           }
 
           final Edge edge = edgeIterator.next();
+
+          if (!usedEdgeRidsCollected) {
+            currentInputUsedEdgeRids = collectUsedEdgeRids(currentInputResult);
+            usedEdgeRidsCollected = true;
+          }
 
           // Cypher path isomorphism: each relationship of a MATCH pattern must be a distinct edge.
           // The set is null when no same-clause rel var is bound, so the check is free.

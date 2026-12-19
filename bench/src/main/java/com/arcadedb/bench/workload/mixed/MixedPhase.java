@@ -316,16 +316,20 @@ public final class MixedPhase {
       final long deadline = end + joinBound.toNanos();
       for (final Thread thread : threads)
         interrupted |= joinUntil(thread, deadline);
+      // The threads that outlived the first bound are noted when they are interrupted: one that ends at the interrupt is still one
+      // that outlived the window, and a thread that is checked again after it may already be gone
       boolean anyAlive = false;
-      for (final Thread thread : threads)
-        if (thread.isAlive()) {
-          thread.interrupt();
+      final boolean[] outlived = new boolean[total];
+      for (k = 0; k < total; k++)
+        if (threads[k].isAlive()) {
+          outlived[k] = true;
+          threads[k].interrupt();
           anyAlive = true;
         }
       if (anyAlive) {
         final long second = System.nanoTime() + joinBound.toNanos();
         for (k = 0; k < total; k++) {
-          if (!threads[k].isAlive())
+          if (!outlived[k])
             continue;
           interrupted |= joinUntil(threads[k], second);
           failures.add(running[k].name() + ": still running " + joinBound.toMillis() + " ms after the window ended, interrupted"

@@ -26,6 +26,7 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.backup.BackupCoordinator;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.InstallApplyGate;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -96,6 +97,9 @@ final class DropDatabaseApplier {
     // Nor the term of its last materialized view recovery (issue #11555): a database recreated under the same name in this
     // leadership gets the full recovery at its open, not the partial one the dropped database had earned
     sm.viewRecovery.materializedViewsRecoveredInTerm.remove(databaseName);
+    // Nor the marker of a schema session (issue #14592): it spoke of the copy being dropped, and a start that found it would
+    // quarantine the database created under the same name since
+    sm.appliedIndexes.closeSchemaSession(databaseName);
     // Nor the files of a schema change whose publishing entry never came (issue #13484)
     sm.schemaEntries.forgetUnpublishedChange(databaseName);
     // The copy the served index described is going away with it (issue #8579): a database recreated under the same
@@ -209,6 +213,12 @@ final class DropDatabaseApplier {
       else
         sm.server.markClosedByCommand(databaseName);
     }
+    // The meters tagged with the name go with a dropped database (issue #15083); a copy left behind keeps them, like the copy
+    // itself. Outside the lock: the removal walks the meter caches and takes the lock of the registry for each meter, and this
+    // is the apply thread, holding the lock every open of every database of the node takes. Nothing can create the name in
+    // between: a create is an entry this thread applies after this one.
+    if (undeleted == null)
+      DroppedDatabaseMetrics.remove(databaseName);
     if (undeleted != null)
       // Before the baseline is evicted and the quarantine retired below: this database was not dropped here
       throw holdUndeletedDrop(databaseName, index, undeleted);
@@ -317,6 +327,8 @@ final class DropDatabaseApplier {
       // Ends the close mark the failed drop left
       sm.server.removeDatabase(databaseName);
     }
+    // The meters of the database the failed drop left with it (issue #15083), outside the lock like those of the apply
+    DroppedDatabaseMetrics.remove(databaseName);
     if (staged != null)
       deferredDatabaseDeleter.deleteInBackground(staged);
 

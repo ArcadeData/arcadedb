@@ -220,7 +220,7 @@ class VectorGraphHeapReleaseTest {
       final AtomicInteger pooledBeforeSwap = new AtomicInteger(-1);
       index.setBeforeOnDiskGraphSwapForTest(() -> {
         assertThat(index.findNeighborsFromVector(vector(3), 5)).isNotEmpty();
-        pooledBeforeSwap.set(index.getSearcherPool().size());
+        pooledBeforeSwap.set(index.searchCaches().getSearcherPool().size());
       });
       try {
         index.buildVectorGraphNow();
@@ -230,7 +230,7 @@ class VectorGraphHeapReleaseTest {
 
       assertThat(pooledBeforeSwap.get()).as("precondition: the search pooled a searcher on the on-heap graph").isPositive();
       assertThat(index.getGraphIndex()).isInstanceOf(OnDiskGraphIndex.class);
-      assertThat(index.getSearcherPool().size()).as("searchers left in the pool after the swap").isZero();
+      assertThat(index.searchCaches().getSearcherPool().size()).as("searchers left in the pool after the swap").isZero();
     }
 
     // Regression: #12380

@@ -42,13 +42,13 @@ class ImportDatabaseSecurityIT extends BaseGraphServerTest {
   @Test
   void nonAdminUserCannotImportLocalFile() throws Exception {
     testEachServer(serverIndex -> {
-      final String userAuth = createNonAdminUser(serverIndex, "pwn", "pwn123secret");
+      final String userAuth = createNonAdminUser(serverIndex, "pwn1", "pwn123secret");
       try {
         final int status = commandStatus(serverIndex, getDatabaseName(), userAuth,
             "IMPORT DATABASE WITH vertices = \"file:///etc/passwd\", verticesFileType = \"csv\", vertexType = \"PwLeak\"");
         assertThat(status).as("non-admin user must not read local files via IMPORT DATABASE").isEqualTo(403);
       } finally {
-        dropUser(serverIndex, "pwn");
+        dropUser(serverIndex, "pwn1");
       }
     });
   }

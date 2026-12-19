@@ -12,7 +12,7 @@ function openRecordEditor(rid, type, properties, source) {
   globalRecordEditorState.rid = rid;
   globalRecordEditorState.type = type;
   globalRecordEditorState.properties = properties || {};
-  globalRecordEditorState.originalProperties = JSON.parse(JSON.stringify(globalRecordEditorState.properties));
+  globalRecordEditorState.originalProperties = studioParseJson(JSON.stringify(globalRecordEditorState.properties));
   globalRecordEditorState.source = source;
 
   renderRecordEditorContent();
@@ -21,6 +21,12 @@ function openRecordEditor(rid, type, properties, source) {
     showTableRecordEditor();
   else
     showGraphRecordEditor();
+}
+
+// A lightweight edge has no record: the graph shows it under its element id, #<bucket>:-1/<out>/<in> (issue #14915), which no
+// UPDATE or DELETE FROM can address, and it holds no properties to edit. Its editor offers no write.
+function isRecordWritable(rid) {
+  return String(rid).indexOf("/") < 0;
 }
 
 // The text a stored value is shown as in the form. A null is an empty field, an object or an array is pretty-printed JSON.
@@ -46,6 +52,7 @@ function renderRecordEditorContent() {
   var type = globalRecordEditorState.type;
   var properties = globalRecordEditorState.properties;
   var source = globalRecordEditorState.source;
+  var writable = isRecordWritable(rid);
 
   var html = "";
 
@@ -87,16 +94,19 @@ function renderRecordEditorContent() {
       html += "<input type='text' class='form-control record-editor-field' data-prop='" + escapeHtml(p) + "' value='" + escapeHtml(displayValue) + "'" + (isMetadata ? " disabled" : "") + " />";
     html += "</div>";
   }
-  html += "<button class='btn btn-sm btn-outline-secondary w-100 mt-1'" + studioAction("addPropertyToRecord") + "><i class='fa fa-plus'></i> Add Property</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-outline-secondary w-100 mt-1'" + studioAction("addPropertyToRecord") + "><i class='fa fa-plus'></i> Add Property</button>";
   html += "</div>";
 
   // Action buttons
   html += "<div class='record-editor-buttons'>";
-  html += "<button class='btn btn-sm btn-primary'" + studioAction("saveRecordEditor") + "><i class='fa fa-save'></i> Save</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-primary'" + studioAction("saveRecordEditor") + "><i class='fa fa-save'></i> Save</button>";
   html += "<button class='btn btn-sm btn-secondary'" + studioAction("cancelRecordEditor") + ">Cancel</button>";
   if (source === "table")
     html += "<button class='btn btn-sm btn-outline-primary'" + studioAction("showRecordInGraph") + "><i class='fa fa-project-diagram'></i> Graph</button>";
-  html += "<button class='btn btn-sm btn-outline-danger ms-auto'" + studioAction("deleteRecord") + "><i class='fa fa-trash'></i> Delete</button>";
+  if (writable)
+    html += "<button class='btn btn-sm btn-outline-danger ms-auto'" + studioAction("deleteRecord") + "><i class='fa fa-trash'></i> Delete</button>";
   html += "</div>";
 
   // Graph appearance + actions (only for graph source)
@@ -209,7 +219,8 @@ function renderGraphAppearanceSection(type, rid) {
     html += "</div></div>";
 
     // Border
-    var borderSize = getOrCreateStyleTypeAttrib(type, "borderSize") || "1";
+    // the styles can come from an imported file: a number is the only thing that goes into the markup
+    var borderSize = parseInt(getOrCreateStyleTypeAttrib(type, "borderSize"), 10) || 1;
     var borderColor = getOrCreateStyleTypeAttrib(type, "borderColor") || "gray";
     html += "<div class='record-editor-appearance-row'>";
     html += "<label class='form-label'>Border</label>";
@@ -220,7 +231,7 @@ function renderGraphAppearanceSection(type, rid) {
     html += "</div></div>";
   } else {
     // Edge: line width + color
-    var shapeSize = getOrCreateStyleTypeAttrib(type, "shapeSize") || 1;
+    var shapeSize = parseInt(getOrCreateStyleTypeAttrib(type, "shapeSize"), 10) || 1;
     var shapeColor = getOrCreateStyleTypeAttrib(type, "shapeColor") || "gray";
     html += "<div class='record-editor-appearance-row'>";
     html += "<label class='form-label'>Line</label>";
@@ -437,7 +448,7 @@ function saveRecordEditor() {
     cancelRecordEditor();
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
@@ -463,7 +474,7 @@ function refreshRecordAfterSave() {
       }
 
       globalRecordEditorState.properties = newProps;
-      globalRecordEditorState.originalProperties = JSON.parse(JSON.stringify(newProps));
+      globalRecordEditorState.originalProperties = studioParseJson(JSON.stringify(newProps));
 
       // Update Cytoscape node data if in graph
       if (globalCy) {
@@ -476,7 +487,7 @@ function refreshRecordAfterSave() {
     }
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", "Failed to refresh record: " + escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
@@ -522,7 +533,7 @@ function deleteRecord() {
           hideGraphRecordEditor();
       })
       .fail(function (jqXHR) {
-        globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+        globalNotifyError(jqXHR.responseText);
       });
     }
   );
@@ -600,7 +611,7 @@ function openRecordEditorFromTable(rid) {
     }
   })
   .fail(function (jqXHR) {
-    globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+    globalNotifyError(jqXHR.responseText);
   });
 }
 
