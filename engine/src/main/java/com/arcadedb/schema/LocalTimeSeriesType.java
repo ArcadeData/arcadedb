@@ -366,6 +366,22 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   }
 
   /**
+   * The rename moves the files inside the session that publishes it, under the database write lock (issue #15037), and a shard's
+   * files move under that shard's rewrite mutex ({@link TimeSeriesEngine#renameFiles}). A compaction, a merge or a downsample holds
+   * that mutex while it takes a database lock, so a rename that took the mutex under the write lock would wait for a compaction
+   * that waits for it. The mutex of every shard is therefore owned first, before the session, the order every rewrite of the sealed
+   * files already follows (issue #13344); the moves inside the session then take it again at no cost.
+   */
+  @Override
+  protected void runRenameHoldingFileRewrites(final Runnable rename) {
+    final TimeSeriesEngine current = engine;
+    if (current == null)
+      rename.run();
+    else
+      current.runOwningEveryShardRewrite(rename);
+  }
+
+  /**
    * The rename steps of a TIMESERIES type (issue #10749): the document part, then the files of the engine, which hold every sample
    * and are named after the type - per shard a mutable bucket and the sealed file beside it, and one tag dictionary. The rename used
    * to move the document part only: the session kept reading the engine still open on the old files, and the next open built an

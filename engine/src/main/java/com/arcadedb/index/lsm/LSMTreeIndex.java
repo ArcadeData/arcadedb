@@ -44,6 +44,8 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexReplacedException;
+import com.arcadedb.index.IntegralKeyBound;
+import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
@@ -788,6 +790,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public IndexCursor iterator(final boolean ascendingOrder, final Object[] fromKeys, final boolean inclusive) {
     checkIsValid();
+    if (IntegralKeyBound.hasInexactNumberItem(mutable.binaryKeyTypes, fromKeys)) {
+      // A fractional bound of an integral key was truncated to it, so >= 4.5 answered the 4 (issue #14393): it becomes the key that
+      // bounds the same keys, a lower bound when ascending, an upper one when descending
+      final RangeBound from = IntegralKeyBound.mapNumberRangeBound(mutable.binaryKeyTypes, fromKeys, ascendingOrder, inclusive);
+      return from == null ? EMPTY_CURSOR : iterator(ascendingOrder, from.key(), from.inclusive());
+    }
+
     // A bound of a kind the key type cannot hold bounds no entry (issue #10541): it used to be read as "no bound" and answer every one
     if (!canReadAsKeys(fromKeys))
       return EMPTY_CURSOR;
@@ -798,6 +807,19 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   public IndexCursor range(final boolean ascendingOrder, final Object[] beginKeys, final boolean beginKeysInclusive,
                            final Object[] endKeys, final boolean endKeysInclusive) {
     checkIsValid();
+    final byte[] keyTypes = mutable.binaryKeyTypes;
+    if (IntegralKeyBound.hasInexactNumberItem(keyTypes, beginKeys) || IntegralKeyBound.hasInexactNumberItem(keyTypes, endKeys)) {
+      // A fractional bound of an integral key was truncated to it (issue #14393): each becomes the key that bounds the same keys. The
+      // begin bound is the lower one when ascending, the upper one when descending. A range from 5.5 to 5.5, the shape several callers
+      // look one key up with, maps to [6, 5] and answers no key, as the equality does
+      final RangeBound begin = IntegralKeyBound.mapNumberRangeBound(keyTypes, beginKeys, ascendingOrder, beginKeysInclusive);
+      final RangeBound end = IntegralKeyBound.mapNumberRangeBound(keyTypes, endKeys, !ascendingOrder, endKeysInclusive);
+      if (begin == null || end == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, ascendingOrder ? begin.key() : end.key(),
+          ascendingOrder ? end.key() : begin.key()))
+        return EMPTY_CURSOR;
+      return range(ascendingOrder, begin.key(), begin.inclusive(), end.key(), end.inclusive());
+    }
+
     if (!canReadAsKeys(beginKeys) || !canReadAsKeys(endKeys))
       return EMPTY_CURSOR;
     return readLive(() -> mutable.range(ascendingOrder, beginKeys, beginKeysInclusive, endKeys, endKeysInclusive));
@@ -818,12 +840,17 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return true;
   }
 
-  /** The same question for a key that was converted already, so that a lookup does not convert it twice. */
+  /**
+   * The same question for a key that was converted already, so that a lookup does not convert it twice. A number no integral key
+   * equals is no key either: the conversion truncated it, 5.9 read as 5 (issue #14393).
+   */
   private boolean areReadAsKeys(final Object[] keys, final Object[] convertedKeys) {
     if (keys == null || convertedKeys == null)
       return true;
 
     final byte[] keyTypes = mutable.binaryKeyTypes;
+    if (IntegralKeyBound.hasInexactNumberItem(keyTypes, keys))
+      return false;
     for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
       if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
         return false;
