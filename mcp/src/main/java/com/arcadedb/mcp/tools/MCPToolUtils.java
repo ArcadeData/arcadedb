@@ -288,6 +288,25 @@ public class MCPToolUtils {
   }
 
   /**
+   * Returns an optional array-of-integers argument, {@code null} when it is absent or null. A member that is not an array, or an
+   * element that is not a whole number, raises an {@link MCPToolArgumentException} with {@code refusal}, for the reason
+   * {@link #optionalStringArray} does (issue #11622). The elements are not checked further: what a number must be is the tool's to say.
+   */
+  public static int[] optionalIntArray(final JSONObject args, final String field, final String refusal) {
+    final JSONArray array = optionalArray(args, field);
+    if (array == null)
+      return null;
+    final int[] values = new int[array.length()];
+    for (int i = 0; i < values.length; i++)
+      if (!(array.get(i) instanceof Number number) || number.doubleValue() != Math.rint(number.doubleValue())
+          || number.doubleValue() < Integer.MIN_VALUE || number.doubleValue() > Integer.MAX_VALUE)
+        throw new MCPToolArgumentException(refusal);
+      else
+        values[i] = number.intValue();
+    return values;
+  }
+
+  /**
    * Returns a required object argument that must contain at least one property, throwing an
    * {@link MCPToolArgumentException} that names the field otherwise.
    */
