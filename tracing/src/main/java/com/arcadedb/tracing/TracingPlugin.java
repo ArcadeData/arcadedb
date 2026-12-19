@@ -96,7 +96,7 @@ public class TracingPlugin implements ServerPlugin {
       LogManager.instance().log(this, Level.WARNING, "OpenTelemetry tracing endpoint not configured, tracing disabled");
       return;
     }
-    samplingRate = configuration.getValueAsFloat(GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE);
+    samplingRate = resolveSamplingRate(configuration);
 
     // Export off the request thread: BatchSpanProcessor buffers spans and ships them on a background
     // worker, so observation.stop() in the HTTP handler never blocks on a network call. A malformed
@@ -197,6 +197,35 @@ public class TracingPlugin implements ServerPlugin {
         return null;
       return new String[] { traceId, context.spanId() };
     });
+  }
+
+  /**
+   * The ratio {@link #configure} builds the sampler from: {@link GlobalConfiguration#SERVER_METRICS_TRACING_SAMPLING_RATE}
+   * clamped to [0.0,1.0], with a WARNING naming the setting, the configured value and the ratio used when the value is outside
+   * that range (issue #15087). Before, such a value reached the sampler without a word.
+   */
+  double resolveSamplingRate(final ContextConfiguration configuration) {
+    final float configuredRate = configuration.getValueAsFloat(GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE);
+    final double rate = clampedSamplingRate(configuredRate);
+    if (!isValidSamplingRate(configuredRate))
+      LogManager.instance().log(this, Level.WARNING, "Setting '%s' is %s, outside its range [0.0,1.0]: sampling %s of the traces",
+          GlobalConfiguration.SERVER_METRICS_TRACING_SAMPLING_RATE.getKey(), configuredRate, rate);
+    return rate;
+  }
+
+  /** Whether {@code rate} is in the documented range [0.0,1.0]. */
+  static boolean isValidSamplingRate(final float rate) {
+    return rate >= 0f && rate <= 1f;
+  }
+
+  /**
+   * The ratio the sampler is given: {@code rate} inside [0.0,1.0], the nearest end of the range for a value outside it, and 0 for NaN.
+   * The sampler used to be built from the raw value, where -1 silently meant "never" and 5 silently meant "always".
+   */
+  static double clampedSamplingRate(final float rate) {
+    if (Float.isNaN(rate))
+      return 0.0;
+    return Math.max(0.0, Math.min(1.0, rate));
   }
 
   /**
