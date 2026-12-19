@@ -1055,6 +1055,8 @@ class HierarchyManagerTest extends TestHelper {
   @Test
   void aDeferredReconcileStillRetiresTheManagerOfTheReplacedIndex() throws Exception {
     final ColumnarIndexManager columnar = columnar();
+    // the first reconcile has recorded the bucket before the pass is held, so the deferred one has something to defer
+    assertThat(columnar.awaitCaughtUp(HANG_MS)).isTrue();
     try (final AutoCloseable ignored = columnar.suspendApply()) {
       database.command("sql", "DROP INDEX `" + INDEX_NAME + "`");
       database.command("sql",
