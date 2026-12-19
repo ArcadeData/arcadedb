@@ -561,8 +561,8 @@ public class ResultInternal implements Result {
       final Type type = val instanceof LocalDate ? Type.DATE : row.getPropertyType(name);
       if (type == Type.DATE)
         return DateUtils.dateToEpochDays(val);
-      // a DATETIME held as a Date or a Calendar is epoch milliseconds, as JsonSerializer writes it
-      if (type == Type.DATETIME && !(val instanceof Temporal))
+      // a DATETIME is epoch milliseconds whatever class holds it, as JsonSerializer writes it
+      if (type == Type.DATETIME)
         return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
     }
     return row.valueToJSON(val);

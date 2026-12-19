@@ -29,6 +29,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -576,15 +577,17 @@ class ResultToJsonTest extends TestHelper {
   }
 
   @Test
-  void aDatetimeColumnHeldAsADateIsEpochMillisInAProjectionRow() {
-    ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(Date.class);
+  void aDatetimeColumnIsEpochMillisInAProjectionRowWhateverClassHoldsIt() {
     database.command("sql", "CREATE DOCUMENT TYPE T13129d");
     database.command("sql", "CREATE PROPERTY T13129d.ts DATETIME");
     database.transaction(() -> database.newDocument("T13129d").set("ts", LocalDateTime.of(2026, 1, 2, 3, 4, 5, 678_000_000)).save());
 
-    final JSONObject record = json("SELECT FROM T13129d");
-    assertThat(record.getLong("ts")).isEqualTo(MILLIS);
-    assertThat(json("SELECT ts FROM T13129d").get("ts")).isEqualTo(record.get("ts"));
+    for (final Class<?> held : List.of(Date.class, Calendar.class, LocalDateTime.class, ZonedDateTime.class, Instant.class)) {
+      ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(held);
+      final JSONObject record = json("SELECT FROM T13129d");
+      assertThat(record.getLong("ts")).as(held.getSimpleName()).isEqualTo(MILLIS);
+      assertThat(json("SELECT ts FROM T13129d").get("ts")).as(held.getSimpleName()).isEqualTo(record.get("ts"));
+    }
   }
 
   @Test
