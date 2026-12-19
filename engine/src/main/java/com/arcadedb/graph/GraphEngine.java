@@ -116,7 +116,7 @@ public class GraphEngine {
   private static final boolean[]        SKIP_SELF_LOOPS  = { true };
 
   // THE ENTRIES THE EDGE LIST OF THE NEAR END OF A BOUND PAIR IS WALKED ALONE BEFORE THE FAR END IS LOOKED AT, SEE
-  // shorterFarEnd(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
+  // farEndIfShorter(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
   private static final int              BOUND_PAIR_HEAD_START = 64;
   private static final String[]           ANY_EDGE_TYPE = new String[0];
   private static final Vertex.DIRECTION[] ONLY_OUT      = { Vertex.DIRECTION.OUT };
@@ -3070,7 +3070,7 @@ public class GraphEngine {
    * shorter (issue #11699): the walk costs O(min(degree(vertex), degree(target))) entries in the hop's direction rather
    * than the degree of the end the caller named first, which on a super-node is the difference between a probe about
    * one edge and a scan of hundreds of thousands. No list keeps a count, so the two lists are stepped in turn and the
-   * first one to run out is the shorter (see {@link #shorterFarEnd}). The edges returned are the same either way;
+   * first one to run out is the shorter (see {@link #farEndIfShorter}). The edges returned are the same either way;
    * read from the target's list they come in the order that list holds them. A self-loop and a hop over an edge type
    * declared unidirectional, whose incoming side no vertex stores (issue #8625), are always read off {@code vertex}.
    * <p>
@@ -3096,9 +3096,29 @@ public class GraphEngine {
     // resolution belongs here.
     final VertexInternal source = getMostUpdatedVertex(vertex);
 
-    final VertexInternal farEnd = shorterFarEnd(source, direction, targetRID, edgeTypes);
-    if (farEnd != null)
-      return edgesConnectedTo(farEnd, mirror(direction), source.getIdentity(), edgeTypes, true);
+    if (canReadOffEitherEnd(source, targetRID, edgeTypes)) {
+      final MultiIterator<RID> nearEntries = probedEntriesOf(source, direction, targetRID);
+      if (nearEntries != null) {
+        // THE HEAD START STEPS THE VERY ENTRIES THE WALK OF source WOULD READ, SO IT LOOKS AT THEM ON THE WAY: A LIST THAT
+        // ENDS INSIDE IT WITHOUT NAMING THE TARGET HOLDS NO EDGE TO RETURN AND IS NOT WALKED A SECOND TIME (ISSUE #15427)
+        boolean reachesTarget = false;
+        int stepped = 0;
+        while (stepped < BOUND_PAIR_HEAD_START && nearEntries.hasNext()) {
+          if (targetRID.equals(nearEntries.next()))
+            reachesTarget = true;
+          ++stepped;
+        }
+
+        if (stepped < BOUND_PAIR_HEAD_START) {
+          if (!reachesTarget)
+            return Collections.emptyIterator();
+        } else {
+          final VertexInternal farEnd = farEndIfShorter(source, direction, targetRID, nearEntries);
+          if (farEnd != null)
+            return edgesConnectedTo(farEnd, mirror(direction), source.getIdentity(), edgeTypes, true);
+        }
+      }
+    }
     return edgesConnectedTo(source, direction, targetRID, edgeTypes, false);
   }
 
@@ -3135,6 +3155,13 @@ public class GraphEngine {
     }
   }
 
+  /** Whether the edges joining {@code source} to {@code targetRID} sit in the lists of both ends, so either can answer. */
+  private boolean canReadOffEitherEnd(final VertexInternal source, final RID targetRID, final String[] edgeTypes) {
+    // A SELF-LOOP HAS ONE VERTEX TO READ IT OFF, AND A UNIDIRECTIONAL TYPE IS STORED ON ITS SOURCE ONLY (#8625)
+    return targetRID != null && !targetRID.equals(source.getIdentity()) && !IncomingEdgeLookup.isAnyUnidirectional(
+        database.getSchema(), edgeTypes);
+  }
+
   /**
    * The far end of a hop between two bound vertices when its edge list is the shorter of the two, so the edges joining
    * them are read off it; null when they are read off {@code source}, as they always were (issue #11699).
@@ -3142,8 +3169,10 @@ public class GraphEngine {
    * No edge list keeps a count of its entries, and walking one to count it costs what the walk it would save costs. So
    * the lists are stepped entry by entry in turn, the far one in the mirrored direction, and the first to run out is the
    * shorter: the race costs at most twice the shorter list, plus {@link #BOUND_PAIR_HEAD_START} entries the near list
-   * walks alone first so that the common short list answers without loading the far vertex or its list at all. Every
-   * entry counts, whatever its type: the type filter of the walk that follows reads them all the same.
+   * walks alone first so that the common short list answers without loading the far vertex or its list at all. The
+   * callers step that head start themselves, because it reads the entries the walk of {@code source} would and so can
+   * answer on the way (issues #14851, #15427): {@code nearEntries} arrives positioned past it. Every entry counts,
+   * whatever its type: the type filter of the walk that follows reads them all the same.
    * <p>
    * Each end counts only the entries a neighbour-keyed walk of its list reads ({@link EdgeLinkedList#containsVertex},
    * {@link EdgeLinkedList#edgeIteratorConnectedTo}, both selecting through {@link EdgeLinkedList#chainsForNeighbourProbe}): on a
@@ -3161,29 +3190,6 @@ public class GraphEngine {
    * race and hide the edges the unreadable part holds. The walk that follows is strict about the same heads (a retryable
    * {@link ConcurrentModificationException}, see {@code StripedEdgeList.chainsForNeighbour}), so staying on {@code source}
    * never turns an unreadable stripe of it into a missing edge either.
-   */
-  private VertexInternal shorterFarEnd(final VertexInternal source, final Vertex.DIRECTION direction, final RID targetRID,
-      final String[] edgeTypes) {
-    if (!canReadOffEitherEnd(source, targetRID, edgeTypes))
-      return null;
-
-    final MultiIterator<RID> nearEntries = probedEntriesOf(source, direction, targetRID);
-    if (nearEntries == null || !skipEntries(nearEntries, BOUND_PAIR_HEAD_START))
-      return null;
-
-    return farEndIfShorter(source, direction, targetRID, nearEntries);
-  }
-
-  /** Whether the edges joining {@code source} to {@code targetRID} sit in the lists of both ends, so either can answer. */
-  private boolean canReadOffEitherEnd(final VertexInternal source, final RID targetRID, final String[] edgeTypes) {
-    // A SELF-LOOP HAS ONE VERTEX TO READ IT OFF, AND A UNIDIRECTIONAL TYPE IS STORED ON ITS SOURCE ONLY (#8625)
-    return targetRID != null && !targetRID.equals(source.getIdentity()) && !IncomingEdgeLookup.isAnyUnidirectional(
-        database.getSchema(), edgeTypes);
-  }
-
-  /**
-   * The race of {@link #shorterFarEnd} once the near end has walked its head start: {@code nearEntries} is positioned past
-   * it. Null when the near end is not the longer one, or when the far end cannot be read.
    */
   private VertexInternal farEndIfShorter(final VertexInternal source, final Vertex.DIRECTION direction, final RID targetRID,
       final Iterator<RID> nearEntries) {
@@ -3208,16 +3214,6 @@ public class GraphEngine {
         return far;
       farEntries.next();
     }
-  }
-
-  /** Steps {@code entries} {@code count} times: false when it runs out first, so it holds fewer than {@code count} entries. */
-  private static boolean skipEntries(final Iterator<RID> entries, final int count) {
-    for (int i = 0; i < count; i++) {
-      if (!entries.hasNext())
-        return false;
-      entries.next();
-    }
-    return true;
   }
 
   /**
