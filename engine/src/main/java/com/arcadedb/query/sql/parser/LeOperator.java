@@ -21,9 +21,6 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.schema.Type;
-import com.arcadedb.serializer.BinaryComparator;
-import com.arcadedb.utility.DateUtils;
 
 public class LeOperator extends SimpleNode implements BinaryCompareOperator {
   public LeOperator() {
@@ -35,51 +32,27 @@ public class LeOperator extends SimpleNode implements BinaryCompareOperator {
   }
 
   @Override
-  public boolean execute(final DatabaseInternal database, Object left, Object right, final ConstantOperandConversion rightConversion) {
+  public boolean execute(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion) {
+    return compare(database, left, right, rightConversion, false);
+  }
+
+  @Override
+  public boolean executeAgainstConstant(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion) {
+    return compare(database, left, right, rightConversion, true);
+  }
+
+  private static boolean compare(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion, final boolean againstConstant) {
     if (left == right)
       return true;
 
-    if (left == null || right == null)
-      return false;
-
-    if (!left.getClass().equals(right.getClass())) {
-      if (left instanceof Number number && right instanceof Number number1) {
-        // a FLOAT is equal to the double that narrows to it (issue #8882), so it is neither below nor above it (issue #8919)
-        if (Type.floatNarrowsToOperand(number, number1))
-          return true;
-        final Number[] couple = Type.castComparableNumber(number, number1);
-        left = couple[0];
-        right = couple[1];
-      } else {
-        // A number against a datetime is compared as epoch milliseconds, exactly, on whichever side it stands (issue #10560)
-        final int order = DateUtils.compareNumberAndTemporal(left, right);
-        if (order != DateUtils.NOT_NUMBER_AND_TEMPORAL)
-          return order <= 0;
-        // Comparing across incompatible types has no defined ordering: report "not less-or-equal" rather than
-        // let the raw parse/conversion failure (e.g. NumberFormatException on a non-numeric String) escape (#5900).
-        // A DATE against a datetime is that day at midnight, not the datetime narrowed to its day (issue #10206).
-        left = DateUtils.dateAsMidnightAgainst(left, right);
-        right = ConstantOperandConversion.convertOrNull(rightConversion, database, right, left.getClass());
-      }
-    }
-
-    if (right == null)
-      return false;
-
-    try {
-      return BinaryComparator.compareTo(left, right) <= 0;
-    } catch (final IllegalArgumentException | IndexOutOfBoundsException e) {
-      // A right-hand String that Type.convertOrNull() above could not coerce (e.g. a DatabaseRID-typed left,
-      // which is not the exact RID.class the conversion special-cases) reaches Comparable#compareTo() as a bare
-      // String. RID#compareTo(Object) then tries to parse it as "#bucket:position" itself, and a string that
-      // isn't RID-shaped throws - IllegalArgumentException/NumberFormatException for a missing "#" or
-      // non-numeric parts, IndexOutOfBoundsException for a missing ":" separator (#6188 review follow-up). Same
-      // "no defined ordering" contract as the conversion-failure case just above (#5900): report "not
-      // less-or-equal" instead of letting whichever parse failure the malformed input happens to trigger escape
-      // mid-scan.
-      return false;
-    }
+    // one rule for the four ordering operators, so that a < b and b > a agree whichever side each value stands on (issue #14487)
+    final int order = OperandComparison.compare(database, left, right, rightConversion, againstConstant);
+    return order != OperandComparison.INCOMPARABLE && order <= 0;
   }
+
 
   @Override
   public String toString() {

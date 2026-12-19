@@ -78,8 +78,8 @@ public class FileManager {
   private volatile     Map<Integer, String>                      unshippedCreates  = null;
   /**
    * The component renames the active session has to publish, file id to the new component name (issue #9762). A
-   * create or a drop is recorded by the file layer itself; a rename is not, because the files are moved before the
-   * session opens - see {@link #recordRename}. {@code null} exactly when no session is open.
+   * create or a drop is recorded by the file layer itself; a rename is not, because a bucket or index file is moved by
+   * the type rename, which records it - see {@link #recordRename}. {@code null} exactly when no session is open.
    */
   private volatile     Map<Integer, String>                      recordedRenames   = null;
   /**
@@ -313,18 +313,22 @@ public class FileManager {
 
   /**
    * Records, in the active session, that the file {@code fileId} now belongs to the component {@code newComponentName}
-   * (issue #9762). A type rename moves its bucket and index files one by one OUTSIDE any session - each move waits for
-   * the whole database's page flush queue, which is not something to do under the database write lock - and then opens
-   * a session only to publish the result, so the renames reach that session through here rather than from the file
-   * layer. Under HA the session ships them in its {@code SCHEMA_ENTRY}, so a follower moves the same files before it
-   * loads a schema that names them by their new names.
+   * (issue #9762). A type rename moves its bucket and index files one by one inside the session that publishes it (issue
+   * #15037), and the renames reach the session through here rather than from the file layer. Under HA the session ships them in
+   * its {@code SCHEMA_ENTRY}, so a follower moves the same files before it loads a schema that names them by their new names.
    * <p>
    * A no-op when no session is open: an embedded database has nothing to ship, and its schema is saved by the same frame.
    * A second rename of the same file in one session replaces the first, the last name being the one the schema names.
    */
   public synchronized void recordRename(final int fileId, final String newComponentName) {
     final Map<Integer, String> renames = recordedRenames;
-    if (renames != null)
+    if (renames == null)
+      return;
+    // A file this session created and no instalment announced yet (#6142): no other node holds it, so it is announced under the
+    // name it has now. Shipped as a rename beside the create, a follower was asked to move a file it did not have (issue #14585)
+    if (unshippedCreates != null && unshippedCreates.containsKey(fileId))
+      refreshRecordedFileName(fileIdMap.get(fileId));
+    else
       renames.put(fileId, newComponentName);
   }
 
