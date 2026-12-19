@@ -24,6 +24,7 @@ import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.Parser;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
+import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.Vocabulary;
 import org.antlr.v4.runtime.atn.ATN;
 import org.antlr.v4.runtime.misc.IntervalSet;
@@ -49,13 +50,41 @@ public class CypherErrorListener extends BaseErrorListener {
   private static final int    MAX_LISTED_ALTERNATIVES = 8;
   private static final String EXPECTING               = " expecting ";
 
+  private final String text;
+
+  /**
+   * A listener that names no position: for a parse of a text the failure of which a caller has no use to place.
+   */
+  public CypherErrorListener() {
+    this(null);
+  }
+
+  /**
+   * @param text the text this listener is attached to a parse of: a failure says where it is in this text, see
+   *             {@link CommandParsingException#rebaseTo(String)}
+   */
+  public CypherErrorListener(final String text) {
+    this.text = text;
+  }
+
   @Override
   public void syntaxError(final Recognizer<?, ?> recognizer, final Object offendingSymbol, final int line,
       final int charPositionInLine, final String msg, final RecognitionException e) {
 
     final String errorMsg = String.format(Locale.ROOT, "Syntax error at line %d:%d - %s", line, charPositionInLine,
         describe(recognizer, msg, e));
-    throw new CommandParsingException(errorMsg, e);
+    final CommandParsingException exception = new CommandParsingException(errorMsg, e);
+    if (text != null)
+      exception.setPosition(text, line, charPositionInLine, lengthOf(offendingSymbol));
+    throw exception;
+  }
+
+  /**
+   * The code points of the token the parser stopped at: 0 for the end of the input, 1 when ANTLR names no token (a
+   * lexer error).
+   */
+  private static int lengthOf(final Object offendingSymbol) {
+    return offendingSymbol instanceof final Token token ? Math.max(0, token.getStopIndex() - token.getStartIndex() + 1) : 1;
   }
 
   /**

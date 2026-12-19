@@ -206,6 +206,14 @@ function filterByAttribute(elements, attribute, value) {
   });
 }
 
+/**
+ * Whether the `<select>` holds an option whose value is exactly `value`. The value is a database or type name, so it is
+ * compared as it is and never spliced into an `option[value="..."]` selector (see filterByAttribute).
+ */
+function hasOptionWithValue(select, value) {
+  return filterByAttribute(select.find("option"), "value", value).length > 0;
+}
+
 function arrayRemove(array, predicate) {
   for (var i = 0; i < array.length; i++) {
     if (predicate(array[i])) {

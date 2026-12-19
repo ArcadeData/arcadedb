@@ -19,9 +19,34 @@
 package com.arcadedb.exception;
 
 /**
+ * A command the parser could not accept.
+ * <p>
+ * A failure of the grammar (the two ANTLR error listeners of SQL and OpenCypher) also says where it is, as numbers, so a
+ * client can mark the failing token without reading it out of the message text, and a server that conceals the message
+ * (production mode) can still send the position, which names nothing but a place in the caller's own text:
+ * <ul>
+ *   <li>{@link #getLine()}: 1-based;</li>
+ *   <li>{@link #getColumn()}: 0-based, counted in code points of that line (the parser's own unit, not UTF-16 chars);</li>
+ *   <li>{@link #getLength()}: the code points of the offending token, 0 at the end of the input.</li>
+ * </ul>
+ * Any other parsing failure (a statement that parsed and was then refused) has no position: {@link #hasPosition()} is
+ * what tells a syntax error from the rest.
+ * <p>
+ * The position is where the PARSER saw the failure, in the text it was given, and that is not always the text the caller
+ * typed: the server trims the command and the Cypher engine strips comments, {@code EXPLAIN} / {@code PROFILE} and the
+ * {@code CYPHER} preparser before it parses; and a statement a procedure runs from a string, or a fragment the engine
+ * parses on its own, has a position in that string. So the exception remembers the text it refers to, and
+ * {@link #rebaseTo(String)} is what a caller that holds the text the user typed calls: it moves the position onto that
+ * text, or drops it when the position names no place in it.
+ *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class CommandParsingException extends ArcadeDBException {
+  private String parsedText;
+  private int    line   = -1;
+  private int    column = -1;
+  private int    length = 0;
+
   public CommandParsingException(final String message) {
     super(message);
   }
@@ -32,5 +57,108 @@ public class CommandParsingException extends ArcadeDBException {
 
   public CommandParsingException(final Throwable cause) {
     super(cause);
+  }
+
+  /**
+   * Records where the grammar failed.
+   *
+   * @param parsedText the text the parser was given, which the position refers to; without it the position can never be
+   *                   moved onto another text, so {@link #rebaseTo(String)} drops it
+   * @param line       1-based line
+   * @param column     0-based column, in code points
+   * @param length     code points of the offending token, 0 at the end of the input
+   */
+  public CommandParsingException setPosition(final String parsedText, final int line, final int column, final int length) {
+    this.parsedText = parsedText;
+    this.line = line;
+    this.column = column;
+    this.length = Math.max(0, length);
+    return this;
+  }
+
+  /**
+   * Whether the grammar said where it failed, which is what makes a parsing failure a syntax error.
+   */
+  public boolean hasPosition() {
+    return line > 0 && column >= 0;
+  }
+
+  /**
+   * The 1-based line of the failure, -1 when unknown.
+   */
+  public int getLine() {
+    return line;
+  }
+
+  /**
+   * The 0-based column of the failure in code points, -1 when unknown.
+   */
+  public int getColumn() {
+    return column;
+  }
+
+  /**
+   * The code points of the offending token, 0 at the end of the input or when unknown.
+   */
+  public int getLength() {
+    return length;
+  }
+
+  /**
+   * Moves the position onto {@code text}, the command as the caller typed it, or drops it when it names no place in it.
+   * <p>
+   * The parser saw {@code text} without what the engine strips in front of a statement (blank lines, comments,
+   * {@code EXPLAIN}, {@code PROFILE}, the {@code CYPHER} preparser) and without the trailing blanks and semicolon, so a
+   * position that refers to the text of the caller is one whose parsed text is the TAIL of {@code text}: the line and
+   * the column are then moved by what was in front of it. Anything else (a statement a procedure runs from a string, a
+   * fragment parsed on its own, no text to compare with) is a place in some other text, and marking it in {@code text}
+   * would point at the wrong token, so the position is dropped and the failure is reported without one.
+   * <p>
+   * Idempotent: once rebased, the exception refers to {@code text} and rebasing onto it again changes nothing.
+   *
+   * @param text the command as the caller typed it, null when it is not known
+   */
+  public void rebaseTo(final String text) {
+    if (!hasPosition())
+      return;
+
+    if (parsedText == null || text == null) {
+      clearPosition();
+      return;
+    }
+
+    if (parsedText.equals(text))
+      return;
+
+    int end = text.length();
+    while (end > 0 && (text.charAt(end - 1) <= ' ' || text.charAt(end - 1) == ';'))
+      --end;
+
+    final int offset = end - parsedText.length();
+    if (offset < 0 || !text.startsWith(parsedText, offset)) {
+      clearPosition();
+      return;
+    }
+
+    // what is in front of the parsed text: the lines it adds, and on the first line the code points before the text
+    int addedLines = 0;
+    int lastLineStart = 0;
+    for (int i = 0; i < offset; i++)
+      if (text.charAt(i) == '\n') {
+        ++addedLines;
+        lastLineStart = i + 1;
+      }
+
+    if (line == 1)
+      column += text.codePointCount(lastLineStart, offset);
+    line += addedLines;
+    parsedText = text;
+  }
+
+  private void clearPosition() {
+    parsedText = null;
+    line = -1;
+    column = -1;
+    length = 0;
   }
 }

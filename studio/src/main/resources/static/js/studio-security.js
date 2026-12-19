@@ -675,6 +675,9 @@ function loadTypesForTokenDatabase() {
       var records = data.result || [];
       for (var i = 0; i < records.length; i++)
         select.append('<option value="' + escapeHtml(records[i].name) + '">' + escapeHtml(records[i].name) + "</option>");
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
     });
 }
 
@@ -861,7 +864,7 @@ function loadGroups() {
           filterSelect.append('<option value="' + escapeHtml(dbNames[i]) + '">' + escapeHtml(dbNames[i]) + '</option>');
       }
 
-      if (currentVal && filterSelect.find('option[value="' + currentVal + '"]').length > 0)
+      if (currentVal && hasOptionWithValue(filterSelect, currentVal))
         filterSelect.val(currentVal);
       else
         filterSelect.val("*");
@@ -1087,6 +1090,9 @@ function loadTypesForGroupDatabase() {
       var records = data.result || [];
       for (var i = 0; i < records.length; i++)
         select.append('<option value="' + escapeHtml(records[i].name) + '">' + escapeHtml(records[i].name) + '</option>');
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
     });
 }
 
