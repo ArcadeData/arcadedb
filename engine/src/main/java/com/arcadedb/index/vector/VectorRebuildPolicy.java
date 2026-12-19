@@ -91,7 +91,7 @@ final class VectorRebuildPolicy {
   }
 
   /**
-   * Whether {@link LSMVectorIndex#rebuildGraphBeforeSearch()}'s synchronous arm still has a reason to build, re-asked after a
+   * Whether {@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}'s synchronous arm still has a reason to build, re-asked after a
    * wait. The build this thread queued behind publishes a graph and subtracts the mutations it absorbed, so the
    * reason to build is routinely gone by the time this thread is let through.
    */
@@ -335,7 +335,7 @@ final class VectorRebuildPolicy {
    * before admitting, rather than counting it as free and hoping.
    * <p>
    * <b>Two indexes do not normally race each other through this gate</b>, which is why the reclaimable figure can be
-   * read as a plain snapshot: {@link LSMVectorIndex#startAsyncGraphRebuild()}'s thread calls this while HOLDING the JVM-wide
+   * read as a plain snapshot: {@link VectorRebuildScheduler#startAsyncGraphRebuild()}'s thread calls this while HOLDING the JVM-wide
    * {@code REBUILD_SEMAPHORE} permit, so at its default of one permit no other index is inside this method deciding
    * against the same process-wide page cache. Widen that semaphore and two rebuilds could each be admitted on bytes
    * only one of them gets - which is what the "did the cache actually give up what it was asked for" check below
@@ -563,7 +563,7 @@ final class VectorRebuildPolicy {
    * <p>
    * The cooldown exists because a deferral leaves its own trigger intact: {@code mutationsSinceSerialize} is only
    * decremented by a build that actually ran, so the moment the deferred cycle ends the condition
-   * {@link LSMVectorIndex#rebuildGraphBeforeSearch()} tests is true again - and that method runs on every query. Without a
+   * {@link VectorRebuildScheduler#rebuildGraphBeforeSearch()} tests is true again - and that method runs on every query. Without a
    * cooldown a large, heap-constrained index spawns a rebuild thread, acquires and releases the JVM-wide permit
    * and logs a WARNING once per search, adding thread churn and contention exactly when memory is already tight.
    * <p>
@@ -919,7 +919,7 @@ final class VectorRebuildPolicy {
    * <p>
    * The two paths now deliberately differ on a small graph (issue #12342). The timer rebuilds it on any pending
    * mutation, because it runs after a quiet period and off the search thread, so the build delays no query. The
-   * search path does not: {@link LSMVectorIndex#rebuildGraphBeforeSearch()} rebuilds a resident small graph only once the
+   * search path does not: {@link VectorRebuildScheduler#rebuildGraphBeforeSearch()} rebuilds a resident small graph only once the
    * mutation threshold is reached ({@link #smallGraphRebuildIsDue()}), because the build runs on the calling
    * thread under {@link LSMVectorIndex#graphBuildLock} and a rebuild per search after every write made every other search of
    * the bucket queue behind it, while the new vectors are searched exactly through the delta buffer anyway.
@@ -993,7 +993,7 @@ final class VectorRebuildPolicy {
    * Deliberately confined to the case {@link LSMVectorIndex#graphNotYetMaterialised()} identifies - this session has not yet
    * resolved what is on disk - so that everything downstream of a resolution keeps answering exactly as before,
    * including the window inside {@code buildGraphFromScratchExclusively()} where a rebuild nulls the resident
-   * graph before publishing its replacement. {@link LSMVectorIndex#rebuildGraphBeforeSearch()} is left reading
+   * graph before publishing its replacement. {@link VectorRebuildScheduler#rebuildGraphBeforeSearch()} is left reading
    * {@link LSMVectorIndex#graphIndex} directly for a related reason: {@link LSMVectorIndex#ensureGraphAvailable()} always runs immediately
    * before it, so a null there really is case 1 or 2, and routing a search down the large-graph arm would hand
    * it the async rebuild and an empty result set instead of a slow but correct one.
