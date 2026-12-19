@@ -670,7 +670,8 @@ public class BoltStructureMapper {
    * plain values, and a bulk write of 500 rows of 1024 floats was copied whole, every map and every list of it, to
    * hand on the same values (issue #12641).
    */
-  @SuppressWarnings("unchecked")
+  // identity says whether a value was converted: a copy is built only then, and equals() would walk every list of floats
+  @SuppressWarnings({ "unchecked", "PMD.CompareObjectsWithEquals" })
   public static Object fromPackStreamValue(final Object value) {
     if (value instanceof PackStreamReader.StructureValue structure)
       return fromInboundStructure(structure);
