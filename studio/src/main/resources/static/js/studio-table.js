@@ -1,3 +1,29 @@
+// The metadata columns, which the table shows at the start (@rid, @type) and at the end (@in, @out) of a row.
+var TABLE_METADATA_COLUMNS = ["@rid", "@type", "@cat", "@props", "@in", "@out"];
+
+// The column names of a result, in the order the table shows them: @rid and @type first, the other columns in the order they
+// first appear in a row, @in and @out last. A column is a property name, which is free-form: it may be `constructor`,
+// `toString` or `__proto__`, so the names are kept in a Set: in a plain object the members of Object.prototype already answer
+// truthy, and a column with one of those names was never created.
+function tableColumnNames(records) {
+  const seen = new Set();
+  for (const row of records) for (const name of Object.keys(row)) seen.add(name);
+
+  const ordered = [];
+  if (seen.has("@rid")) ordered.push("@rid");
+  if (seen.has("@type")) ordered.push("@type");
+  for (const name of seen) if (!TABLE_METADATA_COLUMNS.includes(name)) ordered.push(name);
+  if (seen.has("@in")) ordered.push("@in");
+  if (seen.has("@out")) ordered.push("@out");
+  return ordered;
+}
+
+// The value a row holds under a column name, or undefined when the row has no such column: a row that lacks `constructor`
+// must not answer with Object's constructor function.
+function tableCellValue(row, name) {
+  return Object.prototype.hasOwnProperty.call(row, name) ? row[name] : undefined;
+}
+
 function renderTable() {
   if (globalResultset == null) return;
 
@@ -35,28 +61,9 @@ function renderTable() {
 
   var tableColumns = [];
   var tableRecords = [];
-  var metadataColumns = ["@rid", "@type", "@cat", "@props", "@in", "@out"];
 
   if (globalResultset.records.length > 0) {
-    let columns = {};
-    for (let i in globalResultset.records) {
-      let row = globalResultset.records[i];
-
-      for (let p in row) {
-        if (!columns[p]) columns[p] = true;
-      }
-    }
-
-    let orderedColumns = [];
-    if (columns["@rid"]) orderedColumns.push("@rid");
-    if (columns["@type"]) orderedColumns.push("@type");
-
-    for (let colName in columns) {
-      if (!metadataColumns.includes(colName)) orderedColumns.push(colName);
-    }
-
-    if (columns["@in"]) orderedColumns.push("@in");
-    if (columns["@out"]) orderedColumns.push("@out");
+    let orderedColumns = tableColumnNames(globalResultset.records);
 
     for (let i in orderedColumns) {
       if (orderedColumns[i] == "@rid" || orderedColumns[i] == "@in" || orderedColumns[i] == "@out")
@@ -82,7 +89,7 @@ function renderTable() {
         });
     }
 
-    if (Object.keys(columns).length == 0) return;
+    if (orderedColumns.length == 0) return;
 
     for (let i in globalResultset.records) {
       let row = globalResultset.records[i];
@@ -90,7 +97,7 @@ function renderTable() {
       let record = [];
       for (let i in orderedColumns) {
         let colName = orderedColumns[i];
-        let value = row[colName];
+        let value = tableCellValue(row, colName);
 
         if (colName == "@rid" && value != null) {
           //RID
