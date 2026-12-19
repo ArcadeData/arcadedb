@@ -31,6 +31,7 @@ import com.arcadedb.query.facet.FacetMemoryBudget;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.IntHashSet;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -38,6 +39,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -1046,6 +1048,24 @@ class HierarchyManagerTest extends TestHelper {
     assertThat(columnar().awaitCaughtUp(HANG_MS)).isTrue();
     try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM " + ColumnarTestData.TYPE)) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo(40L);
+    }
+  }
+
+  /** A pass whose schema read missed the index recreated since must still retire the manager of the index it replaced. */
+  @Test
+  void aDeferredReconcileStillRetiresTheManagerOfTheReplacedIndex() throws Exception {
+    final ColumnarIndexManager columnar = columnar();
+    // the first reconcile has recorded the bucket before the pass is held, so the deferred one has something to defer
+    assertThat(columnar.awaitCaughtUp(HANG_MS)).isTrue();
+    try (final AutoCloseable ignored = columnar.suspendApply()) {
+      database.command("sql", "DROP INDEX `" + INDEX_NAME + "`");
+      database.command("sql",
+          "CREATE INDEX ON " + ColumnarTestData.TYPE + " (tags BY ITEM) COLUMNAR METADATA " + new JSONObject().put("hierarchy", hierarchyJSON()));
+      // the pass read the schema between the drop and the create: no COLUMNAR index, and nothing registered
+      columnar.reconcile(Map.of(), Map.of(), new IntHashSet());
+      final HierarchyManager current = columnar.hierarchy(ColumnarTestData.TYPE, "tags");
+      assertThat(current).isNotNull().isNotSameAs(manager);
+      assertThat(manager.isAvailable()).isFalse();
     }
   }
 
