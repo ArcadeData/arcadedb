@@ -3394,6 +3394,7 @@ function executeCommandTable() {
       globalCy = null;
       renderTable();
       queryChartResultChanged();
+      splitViewResultChanged();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
       globalNotifyError(jqXHR.responseText);
@@ -3459,6 +3460,8 @@ function executeCommandGraph() {
         if (activeTab == "tab-graph-sel") renderGraph();
         else globalActivateTab("tab-graph");
       }
+
+      splitViewResultChanged();
 
       // FORCE RESET OF THE SEARCH FIELD
       $("#inputGraphSearch").val("");
