@@ -462,7 +462,7 @@ function appendDatabaseRow(dbName, selectedGroup) {
 function addUserDatabaseRow() {
   var dbName = $("#userNewDatabase").val();
   if (!dbName) return;
-  if ($("#userDatabasesTable tbody tr[data-db='" + dbName + "']").length > 0) return;
+  if (filterByAttribute($("#userDatabasesTable tbody tr"), "data-db", dbName).length > 0) return;
   appendDatabaseRow(dbName, "admin");
   $("#userNewDatabase").val("");
 }
@@ -681,7 +681,7 @@ function loadTypesForTokenDatabase() {
 function addTokenTypeRow() {
   var typeName = $("#tokenNewType").val();
   if (!typeName) return;
-  if ($("#tokenPermissionsTable tbody tr[data-type='" + typeName + "']").length > 0) return;
+  if (filterByAttribute($("#tokenPermissionsTable tbody tr"), "data-type", typeName).length > 0) return;
 
   var row =
     '<tr data-type="' + escapeHtml(typeName) + '">' +
@@ -1093,7 +1093,7 @@ function loadTypesForGroupDatabase() {
 function addGroupTypeRow() {
   var typeName = $("#groupNewType").val();
   if (!typeName) return;
-  if ($("#groupPermissionsTable tbody tr[data-type='" + typeName + "']").length > 0) return;
+  if (filterByAttribute($("#groupPermissionsTable tbody tr"), "data-type", typeName).length > 0) return;
   appendGroupTypeRow(typeName, ["readRecord"]);
   $("#groupNewType").val("");
 }
