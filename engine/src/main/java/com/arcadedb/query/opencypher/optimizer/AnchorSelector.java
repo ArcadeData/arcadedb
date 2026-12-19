@@ -171,6 +171,12 @@ public class AnchorSelector {
   }
 
   private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
+    // No label: every vertex type is scanned (#15730)
+    if (node.getLabels().isEmpty()) {
+      final long vertices = statisticsProvider.getReadableVertexCardinality();
+      return new AnchorSelection(node.getVariable(), node, costModel.estimateScanCostForRows(vertices), vertices);
+    }
+
     // A label disjunction with no per-root index (issue #6397) is served by NodeByLabelDisjunctionScan, which
     // visits every type any alternative accepts. Costing it here from the first label alone described a scan
     // that never runs (issue #6363), so the estimate is summed over exactly the types that scan will walk.

@@ -35,6 +35,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -298,6 +299,24 @@ public class StatisticsProvider {
     long total = 0;
     for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), labels, disjunction))
       total += database.countType(type.getName(), false);
+    return total;
+  }
+
+  /**
+   * The number of vertices a scan of a node pattern with no label visits, over the types the current user may read. A type the user
+   * may not read, in whole or in part, is left out: the statement does not name it, so its planning must not be refused for it.
+   */
+  public long getReadableVertexCardinality() {
+    if (database == null)
+      return 0L;
+    long total = 0;
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof VertexType && SecurityHelper.isReadable(database, type))
+        try {
+          total += database.countType(type.getName(), false);
+        } catch (final SecurityException e) {
+          // readable in part only: one of its buckets refuses the count
+        }
     return total;
   }
 
