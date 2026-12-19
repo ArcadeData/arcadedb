@@ -464,7 +464,7 @@ public class CypherOptimizer {
     if (ascending == null)
       return null;
 
-    if (!(database.getSchema().getType(label) instanceof VertexType type))
+    if (!(database.getSchema().getTypeOrNull(label) instanceof VertexType type))
       return null;
     for (final String property : orderedProperties) {
       final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
@@ -1075,20 +1075,18 @@ public class CypherOptimizer {
       final String relVar = rel.getVariable();
       if (rel.isVariableLength() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
         continue;
-      // An undirected hop is sought by the index only (issue #13268), which binds each edge in both orders of its endpoints: the seek
-      // by id and the scan of the types stay for a directed one
+      // An undirected hop is sought by the index (issue #13268) or by id (issue #15225), both binding each edge in both orders of its
+      // endpoints: the scan of the types stays for a directed one
       final boolean undirected = rel.getDirection() == Direction.BOTH;
       if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN && !undirected)
         continue;
       final RelationshipPattern pattern = rel.getPattern();
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
         continue;
-      if (undirected && !rel.hasTypes())
-        continue;
 
       // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134). It is costed against the index
       // of the relationship's type below rather than taken outright: a list of ids can name more edges than a unique key finds
-      final EdgeSeedPlan byId = undirected ? null : edgeIdSeedFor(logicalPlan, rel);
+      final EdgeSeedPlan byId = edgeIdSeedFor(logicalPlan, rel);
       if (byId != null && (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
         best = byId;
       if (!rel.hasTypes())
@@ -1155,9 +1153,11 @@ public class CypherOptimizer {
     if (ids == null || !IdSeekValues.relationshipsHaveRecords(database.getSchema(), rel.getTypes()))
       return null;
 
-    // A list parameter is costed as a handful of ids; each is a record read with its two endpoints
-    final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
-    final double cost = rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);
+    // A list parameter is costed as a handful of ids; each is a record read with its two endpoints, and an undirected hop answers it
+    // in both orders of its endpoints
+    final long edges = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+    final long rows = edges * (rel.getDirection() == Direction.BOTH ? 2 : 1);
+    final double cost = edges * CostModel.INDEX_LOOKUP_COST_PER_ROW + rows * CostModel.EXPAND_COST_PER_ROW;
     final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
     final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
     final EdgeIndexSeek operator = EdgeIndexSeek.byIds(ids, rel.getTypes(), rel.getDirection(), rel.getSourceVariable(),

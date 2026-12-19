@@ -23,16 +23,12 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.fail;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * A database burned on an optical disc image and loop-mounted with the kernel's ISO9660 or UDF driver (issue #15513). Needs
  * privileged containers: a host that cannot mount the image skips these tests, except in CI where that is a failure.
  */
 class ReadOnlyOpticalMediaIT {
-  private static final int MOUNT_UNSUPPORTED = 42;
-
   private static String fixture;
 
   @BeforeAll
@@ -62,13 +58,7 @@ class ReadOnlyOpticalMediaIT {
   }
 
   private static ProbeContainers.Result burnAndCheck(final String variant) {
-    final ProbeContainers.Result result = ProbeContainers.runOnDisc(fixture, variant);
-    if (result.exitCode() == MOUNT_UNSUPPORTED) {
-      if (System.getenv("CI") != null)
-        fail("this CI host cannot loop-mount the %s image:\n%s", variant, result.log());
-      assumeTrue(false, "this host cannot loop-mount the " + variant + " image");
-    }
-    return result;
+    return ProbeContainers.skipOrFailIfUnsupported(ProbeContainers.runOnDisc(fixture, variant), "loop-mounted " + variant);
   }
 
   private static void assertPassed(final ProbeContainers.Result result, final String fileSystem) {

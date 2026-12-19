@@ -121,6 +121,17 @@
                     </execution>
                 </executions>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- Added to the properties the parent sets -->
+                    <systemPropertyVariables>
+                        <!-- #15585: an exception of the openCypher optimizer fails the test instead of being hidden by the fallback -->
+                        <arcadedb.opencypher.optimizerStrict>true</arcadedb.opencypher.optimizerStrict>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
             <!-- JavaCC plugin removed - now using ANTLR4 for SQL parsing -->
             <plugin>
                 <artifactId>maven-resources-plugin</artifactId>

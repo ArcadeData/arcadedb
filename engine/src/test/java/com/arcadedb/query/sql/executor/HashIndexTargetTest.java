@@ -21,7 +21,6 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -88,9 +87,9 @@ class HashIndexTargetTest extends TestHelper {
   void anOperatorThatIsNoRangeIsNotRefusedAsARange() {
     for (final String condition : new String[] { "key <> 'a'", "key LIKE 'a%'" }) {
       assertThatThrownBy(() -> database.query("sql", "SELECT FROM index:`T[s]` WHERE " + condition).close())
-          .isInstanceOf(CommandExecutionException.class).hasMessageNotContaining("range condition");
+          .isInstanceOf(CommandSemanticException.class).hasMessageNotContaining("range condition");
       assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "DELETE FROM index:`T[s]` WHERE " + condition).close()))
-          .isInstanceOf(CommandExecutionException.class).hasMessageNotContaining("range condition");
+          .isInstanceOf(CommandSemanticException.class).hasMessageNotContaining("range condition");
     }
     assertThat(keys()).containsExactlyInAnyOrder("a", "b");
   }

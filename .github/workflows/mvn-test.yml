@@ -997,6 +997,11 @@ jobs:
       - name: Load Docker image
         run: docker load < /tmp/arcadedb-image.tar
 
+      # ReadOnlyVhdxIT attaches a VHDX image through the host's nbd driver from a privileged container, which has no
+      # /lib/modules of its own. A runner without the module makes that test fail on CI, with its log.
+      - name: Load the nbd kernel module
+        run: sudo modprobe nbd max_part=0 || echo "nbd module not available on this runner"
+
       - name: E2E Tests
         run: ./mvnw verify -Pintegration -pl e2e
         env:

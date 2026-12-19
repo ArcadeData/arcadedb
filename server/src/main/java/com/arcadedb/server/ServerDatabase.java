@@ -56,6 +56,7 @@ import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
@@ -412,6 +413,11 @@ public class ServerDatabase implements DatabaseInternal {
 
   public TransactionManager getTransactionManager() {
     return current().getTransactionManager();
+  }
+
+  @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return current().getColumnarIndexManager();
   }
 
   @Override
