@@ -38,6 +38,7 @@ import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
+import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 
@@ -73,6 +74,8 @@ abstract class InPlaceRebuildStrategy {
       return HashStrategy.INSTANCE;
     if (index.getClass() == LSMVectorIndex.class && index.getType() == Schema.INDEX_TYPE.LSM_VECTOR)
       return VectorStrategy.INSTANCE;
+    if (index.getClass() == LSMSparseVectorIndex.class && index.getType() == Schema.INDEX_TYPE.LSM_SPARSE_VECTOR)
+      return SparseVectorStrategy.INSTANCE;
     return null;
   }
 
@@ -498,6 +501,44 @@ abstract class InPlaceRebuildStrategy {
     @Override
     void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
       // a vector index is never unique
+    }
+  }
+
+  /**
+   * An LSM_SPARSE_VECTOR index keeps its postings in segment files beside a memtable and two posting logs, not in an LSM tree. It is
+   * rebuilt by writing the postings of the records of the bucket into new segments and swapping them in for every previous segment
+   * in one step ({@link LSMSparseVectorIndex#rebuildInPlace}), so the index answers from its previous content until the swap and a
+   * stop on the way reopens with an index. Dropping it first, as an index of a kind this class does not know is, left a stop between
+   * the drop and the end of the build with no index at all.
+   */
+  static final class SparseVectorStrategy extends InPlaceRebuildStrategy {
+    static final SparseVectorStrategy INSTANCE = new SparseVectorStrategy();
+
+    @Override
+    String kindName() {
+      return "LSM_SPARSE_VECTOR";
+    }
+
+    @Override
+    boolean repairsMissingBucketIndexes() {
+      return false;
+    }
+
+    @Override
+    void scanAndSwap(final DatabaseInternal database, final IndexInternal index, final Bucket bucket,
+        final Index.BuildIndexCallback callback, final AtomicLong indexed) {
+      final long records = ((LSMSparseVectorIndex) index).rebuildInPlace(bucket, (document, total) -> {
+        final long all = indexed.incrementAndGet();
+        if (callback != null)
+          callback.onDocumentIndexed(document, all);
+      });
+      LogManager.instance().log(InPlaceRebuildStrategy.class, Level.INFO, "Rebuilt sparse vector index '%s' in place: %,d records",
+          index.getName(), records);
+    }
+
+    @Override
+    void verifyUniqueAcrossBuckets(final DatabaseInternal database, final TypeIndex typeIndex, final int maxAttempts) {
+      // a sparse vector index is never unique
     }
   }
 }
