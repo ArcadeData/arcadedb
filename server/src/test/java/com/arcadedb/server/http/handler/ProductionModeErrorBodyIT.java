@@ -31,6 +31,7 @@ import java.io.DataOutputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
@@ -126,7 +127,36 @@ class ProductionModeErrorBodyIT extends BaseGraphServerTest {
   void aSyntaxErrorOfANestedStatementSendsNoPosition() throws Exception {
     final JSONObject body = errorBodyOf(post("opencypher", "CALL apoc.cypher.run('MATCH (n RETURN n', {}) YIELD value RETURN value"));
 
-    assertThat(body.has("position")).isFalse();
+    // dropped on purpose, and said so: a client must not read the nested coordinates from the message instead
+    assertThat(body.has("position")).isTrue();
+    assertThat(body.isNull("position")).isTrue();
+  }
+
+  // The server adds the closing semicolon of a script to what it parses, and the caller's text has none
+  @Test
+  void aScriptWithoutItsClosingSemicolonKeepsThePositionOfTheSyntaxError() throws Exception {
+    final JSONObject body = errorBodyOf(post("sqlscript", "\n  SELECT FROM ) V"));
+
+    final JSONObject position = body.getJSONObject("position");
+    assertThat(position.getInt("line")).isEqualTo(2);
+    assertThat(position.getInt("column")).isEqualTo("  SELECT FROM ".length());
+  }
+
+  // The GET endpoint runs the command too: its position is in the text of the URL, as it is for a POST
+  @Test
+  void aQueryRunByGetSendsThePositionOfItsSyntaxErrorToo() throws Exception {
+    final String command = "\n\n  EXPLAIN MATCH (n RETURN n";
+    final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(
+        "/api/v1/query/graph/opencypher/" + URLEncoder.encode(command, StandardCharsets.UTF_8).replace("+", "%20"))).toURL()
+        .openConnection();
+    connection.setRequestMethod("GET");
+    connection.setRequestProperty("Authorization",
+        "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+
+    final JSONObject position = errorBodyOf(connection).getJSONObject("position");
+    assertThat(position.getInt("line")).isEqualTo(3);
+    assertThat(position.getInt("column")).isEqualTo("  EXPLAIN MATCH (n ".length());
+    assertThat(position.getInt("length")).isEqualTo("RETURN".length());
   }
 
   // A command the parser accepted and the engine then refused is no syntax error: no position, so Studio keeps its toast

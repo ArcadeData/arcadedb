@@ -3333,7 +3333,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. A syntax error also
    * carries its {@code position} ({@code line}, {@code column}, {@code length}, see {@link CommandParsingException}) in
    * every mode: it is bounded, names nothing but a place in the caller's own text, and is what lets a client mark the
-   * failing token where the message is concealed. Package-private for direct unit testing.
+   * failing token where the message is concealed. A parsing failure that has no position (it was refused after the grammar
+   * accepted it, or the position names no place in the caller's text) sends {@code "position": null}, so a client can tell it
+   * from a server that predates the member. Package-private for direct unit testing.
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
                         final String correlationId) {
@@ -3349,10 +3351,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
     // Where the grammar failed (issue #15691): three bounded numbers about the caller's own text, so they are sent in
     // every mode, unlike the message that carries them in 'detail'. A client marks the failing token from them.
+    // A parsing failure that has none says so with a null: a server that predates the member sends nothing, which a client
+    // may still read from the message, while this one has dropped it on purpose (a statement a procedure runs from a string)
     final CommandParsingException syntaxError = e != null ? CauseChain.find(e, CommandParsingException.class) : null;
-    if (syntaxError != null && syntaxError.hasPosition())
-      json.put("position", new JSONObject().put("line", syntaxError.getLine()).put("column", syntaxError.getColumn())
-          .put("length", syntaxError.getLength()));
+    if (syntaxError != null)
+      json.put("position", syntaxError.hasPosition() ? new JSONObject().put("line", syntaxError.getLine())
+          .put("column", syntaxError.getColumn()).put("length", syntaxError.getLength()) : JSONObject.NULL);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
     // internal file paths and engine errors to a client probing endpoints.

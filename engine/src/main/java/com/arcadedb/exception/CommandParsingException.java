@@ -112,7 +112,12 @@ public class CommandParsingException extends ArcadeDBException {
    * position that refers to the text of the caller is one whose parsed text is the TAIL of {@code text}: the line and
    * the column are then moved by what was in front of it. Anything else (a statement a procedure runs from a string, a
    * fragment parsed on its own, no text to compare with) is a place in some other text, and marking it in {@code text}
-   * would point at the wrong token, so the position is dropped and the failure is reported without one.
+   * would point at the wrong token, so the position is dropped and the failure is reported without one. The comparison is of
+   * text, not of which parse failed: a nested statement that is also the tail of the caller's text (inside a trailing comment)
+   * is taken for the failure of that text, and the mark then lands on that comment, never on text the caller did not send.
+   * <p>
+   * The parsed text may also carry what the server adds to a script, a closing semicolon the caller did not type: it is
+   * matched without it, and the positions before it do not move.
    * <p>
    * Idempotent: once rebased, the exception refers to {@code text} and rebasing onto it again changes nothing.
    *
@@ -130,12 +135,15 @@ public class CommandParsingException extends ArcadeDBException {
     if (parsedText.equals(text))
       return;
 
+    // The text as it is, then without the blanks and the semicolon the engine strips from its end
     int end = text.length();
-    while (end > 0 && (text.charAt(end - 1) <= ' ' || text.charAt(end - 1) == ';'))
-      --end;
-
-    final int offset = end - parsedText.length();
-    if (offset < 0 || !text.startsWith(parsedText, offset)) {
+    int offset = tailOffset(text, end);
+    if (offset < 0) {
+      while (end > 0 && (text.charAt(end - 1) <= ' ' || text.charAt(end - 1) == ';'))
+        --end;
+      offset = tailOffset(text, end);
+    }
+    if (offset < 0) {
       clearPosition();
       return;
     }
@@ -153,6 +161,24 @@ public class CommandParsingException extends ArcadeDBException {
       column += text.codePointCount(lastLineStart, offset);
     line += addedLines;
     parsedText = text;
+  }
+
+  /**
+   * Where the parsed text starts in {@code text} when it is what ends at {@code end}, or -1. A closing semicolon of the parsed
+   * text that {@code text} does not have there is the one the server adds to a script: the rest is compared without it.
+   */
+  private int tailOffset(final String text, final int end) {
+    int offset = end - parsedText.length();
+    if (offset >= 0 && text.startsWith(parsedText, offset))
+      return offset;
+
+    final int core = parsedText.length() - 1;
+    if (core > 0 && parsedText.charAt(core) == ';') {
+      offset = end - core;
+      if (offset >= 0 && text.regionMatches(offset, parsedText, 0, core))
+        return offset;
+    }
+    return -1;
   }
 
   private void clearPosition() {

@@ -204,6 +204,41 @@ class SyntaxErrorPositionTest {
     assertThat(e.getColumn()).isEqualTo("  SELECT FROM V wher ".length());
   }
 
+  // the server adds the closing semicolon of a script to the text it parses, so the parsed text is one character longer
+  @Test
+  void aScriptTerminatorTheServerAddedDoesNotMoveThePositionNorDropsIt() {
+    final String typed = "SELECT FROM V wher x";
+    final CommandParsingException e = parsingFailureOf("sql", typed + ";");
+
+    e.rebaseTo(typed);
+
+    assertThat(e.hasPosition()).isTrue();
+    assertThat(e.getLine()).isEqualTo(1);
+    assertThat(e.getColumn()).isEqualTo("SELECT FROM V wher ".length());
+  }
+
+  @Test
+  void anSqlStatementWithLeadingBlanksAndItsOwnSemicolonKeepsItsPosition() {
+    final String typed = "\n\n  SELECT FROM V wher x;\n";
+    final CommandParsingException e = parsingFailureOf("sql", typed.trim());
+
+    e.rebaseTo(typed);
+
+    assertThat(e.getLine()).isEqualTo(3);
+    assertThat(e.getColumn()).isEqualTo("  SELECT FROM V wher ".length());
+  }
+
+  @Test
+  void aScriptTerminatorAfterLeadingBlankLinesAddsBackTheLines() {
+    final String typed = "\n\n  SELECT FROM V wher x";
+    final CommandParsingException e = parsingFailureOf("sql", typed.trim() + ";");
+
+    e.rebaseTo(typed);
+
+    assertThat(e.getLine()).isEqualTo(3);
+    assertThat(e.getColumn()).isEqualTo("  SELECT FROM V wher ".length());
+  }
+
   @Test
   void aSyntaxErrorOfAnestedStatementIsNotAPlaceInTheOuterOne() {
     // the failure is in the string the procedure runs, not in the caller's text: no mark in the caller's text can be right

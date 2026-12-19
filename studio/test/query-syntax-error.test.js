@@ -51,7 +51,7 @@ function extractFn(name) {
 function load(globals) {
   const code = [
     'var QUERY_ERROR_AT = /line (\\d+)(?::|,\\s*column\\s*)(\\d+)/i;',
-    ...["queryErrorMessage", "queryParsingFailure", "queryErrorUnits", "queryErrorMarkEditor", "queryErrorShow", "queryErrorClear", "queryErrorOrigin"].map(extractFn),
+    ...["queryErrorMessage", "queryParsingFailure", "queryErrorUnits", "queryErrorMarkEditor", "queryErrorShow", "queryErrorClearMarks", "queryErrorClear", "queryErrorOrigin"].map(extractFn),
   ].join("\n");
   const sandbox = { queryErrorMark: null, queryErrorLine: null, ...globals };
   vm.runInNewContext(code, sandbox);
@@ -126,6 +126,20 @@ test("the position wins over the message, and the message is still cleaned of wh
 
 test("the end of the input has a token length of 0: one character is marked", () => {
   assert.equal(queryParsingFailure(withPosition({ line: 1, column: 19, length: 0 }), "MATCH (n) RETURN n.").length, 1);
+});
+
+// A server that predates "position" sends nothing and the message is all there is. One that has dropped the position on purpose
+// (the failure is in a statement a procedure runs from a string) sends null: the line and column of its message are places in
+// that string, and marking them in the editor would mark an unrelated token.
+test("a position the server dropped on purpose is not read from the message instead", () => {
+  const detail = "Syntax error at line 1:9 - mismatched input 'RETURN' expecting {')', WHERE} -> InputMismatchException";
+  const command = "CALL apoc.cypher.run('MATCH (n RETURN n', {}) YIELD value RETURN value";
+
+  assert.equal(queryParsingFailure(withPosition(null, detail), command), null);
+  // the same body from a server that does not send the member at all is a legacy one: its message is read
+  const legacy = queryParsingFailure(body("com.arcadedb.exception.CommandParsingException", detail), command);
+  assert.equal(legacy.line, 0);
+  assert.equal(legacy.ch, 9);
 });
 
 test("a position that is not a position is not trusted", () => {
@@ -204,6 +218,28 @@ test("the end of the line is marked on its last character, and a line the editor
 
   queryErrorMarkEditor({ line: 5, ch: 0, length: 1 }, { line: 0, ch: 0 }, "x");
   assert.equal(editor.marks.length, 1);
+});
+
+test("the end of the input of a selection is marked inside the selection, not on the text after it", () => {
+  // "MATCH (n) RETURN n." is selected and run; the editor's line goes on with "RETURN 2". The input ends at column 19.
+  const editor = fakeEditor(["MATCH (n) RETURN n.RETURN 2"]);
+  const { queryErrorMarkEditor } = load({ editor });
+
+  queryErrorMarkEditor({ line: 0, ch: 19, length: 1 }, { line: 0, ch: 0 }, "MATCH (n) RETURN n.");
+
+  assert.deepEqual(marksOf(editor), [[{ line: 0, ch: 18 }, { line: 0, ch: 19 }]]);
+});
+
+test("a second failure with no edit in between replaces the marks of the first one", () => {
+  const editor = fakeEditor(["MATCH (e"]);
+  const { queryErrorMarkEditor } = load({ editor });
+
+  queryErrorMarkEditor({ line: 0, ch: 6, length: 1 }, { line: 0, ch: 0 }, "MATCH (e");
+  queryErrorMarkEditor({ line: 0, ch: 6, length: 1 }, { line: 0, ch: 0 }, "MATCH (e");
+
+  assert.equal(editor.marks.length, 2);
+  assert.equal(editor.marks[0].cleared, true, "the mark of the first failure is gone, or the next edit leaves it on the page");
+  assert.equal(editor.marks[1].cleared, false);
 });
 
 test("the panel says where, with the message, or that the server does not give it", () => {

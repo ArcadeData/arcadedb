@@ -129,9 +129,12 @@ class AbstractServerHttpHandlerErrorBodyTest {
   }
 
   @Test
-  void aParsingFailureThatIsNotASyntaxErrorAndAnyOtherFailureSendNoPosition() {
+  void aParsingFailureWithoutAPositionSaysSoAndAnyOtherFailureSaysNothing() {
+    // a null says the server knows the member and has none, which tells a current server from one that predates it
     final CommandParsingException validation = new CommandParsingException("Unknown function 'nosuchfunction'");
-    assertThat(new JSONObject(handler.buildErrorBody(false, "Cannot execute command", validation, null, null)).has("position")).isFalse();
+    final JSONObject body = new JSONObject(handler.buildErrorBody(false, "Cannot execute command", validation, null, null));
+    assertThat(body.has("position")).isTrue();
+    assertThat(body.isNull("position")).isTrue();
 
     final IllegalArgumentException other = new IllegalArgumentException("not a syntax error");
     assertThat(new JSONObject(handler.buildErrorBody(true, "Cannot execute command", other, null, null)).has("position")).isFalse();

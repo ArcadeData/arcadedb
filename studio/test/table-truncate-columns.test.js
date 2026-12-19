@@ -120,7 +120,7 @@ test("with truncation on the cell is marked for the stylesheet to cut by its wid
   assert.equal(td.title, LONG);
   td = cell();
   short.createdCell(td, "abc");
-  assert.equal(td.title, "", "a value that is not long needs no tooltip");
+  assert.equal(td.title, "abc");
   // the data holds the escaped value: the tooltip is its text, not its markup
   td = cell();
   const escaped = calls.dataTable.data[0][2];
@@ -128,16 +128,24 @@ test("with truncation on the cell is marked for the stylesheet to cut by its wid
   assert.equal(td.title, "it's <b>" + "x".repeat(40));
 });
 
-test("a value that is short once unescaped has no tooltip, though its escaped text is longer than 30 characters", () => {
-  // 12 characters of "<&>" escape to 4 + 5 + 4 = 13 each: 39 characters of markup for 12 of text
-  const value = "<&>".repeat(4);
-  const calls = render(true, [{ name: value }]);
+test("every string cell has its value as tooltip: the cut is by width, so a short value of wide glyphs is cut too", () => {
+  // "W" is wider than the "0" that 30ch is measured in: 25 of them can be cut though they are fewer than 30 characters
+  const wide = "W".repeat(25);
+  // 12 characters of "<&>" escape to 4 + 5 + 4 = 13 each: the tooltip is the text, not the markup
+  const markup = "<&>".repeat(4);
+  const calls = render(true, [{ wide, markup, count: 5 }]);
+  const [wideColumn, markupColumn, countColumn] = calls.dataTable.columns;
+  const row = calls.dataTable.data[0];
 
-  const escaped = calls.dataTable.data[0][0];
-  assert.ok(escaped.length > 30, "the escaped text is long");
-  const td = { title: "" };
-  calls.dataTable.columns[0].createdCell(td, escaped);
-  assert.equal(td.title, "");
+  let td = { title: "" };
+  wideColumn.createdCell(td, row[0]);
+  assert.equal(td.title, wide);
+  td = { title: "" };
+  markupColumn.createdCell(td, row[1]);
+  assert.equal(td.title, markup);
+  td = { title: "" };
+  countColumn.createdCell(td, 5);
+  assert.equal(td.title, "", "what is not a string is not cut by the stylesheet");
 });
 
 test("with truncation off nothing is cut and no cell is marked", () => {

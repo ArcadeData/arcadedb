@@ -344,8 +344,10 @@ function queryParsingFailure(responseText, command) {
     failure.line = position.line - 1;
     failure.ch = position.column;
     failure.length = Math.max(1, Number.isInteger(position.length) ? position.length : 1);
-  } else if (at != null && typeof json.exception === "string" && /\.Command(SQL)?ParsingException$/.test(json.exception)) {
-    // A server that predates "position" (the leader of a cluster that is being upgraded) says it only in the message
+  } else if (!("position" in json) && at != null && typeof json.exception === "string" && /\.Command(SQL)?ParsingException$/.test(json.exception)) {
+    // A server that predates "position" (the leader of a cluster that is being upgraded) says it only in the message. One that
+    // sends "position": null has dropped it on purpose (the failure is in a statement a procedure runs from a string): the
+    // message then names a place in that text, not in the editor
     failure.line = parseInt(at[1], 10) - 1;
     failure.ch = parseInt(at[2], 10);
 
@@ -365,15 +367,21 @@ function queryErrorUnits(text, codePoints) {
   return i;
 }
 
-function queryErrorClear() {
+// The marks of the editor, not the panel: two failures that arrive without an edit in between leave the handles of the first
+function queryErrorClearMarks() {
   if (queryErrorMark != null) queryErrorMark.clear();
   if (queryErrorLine != null && editor != null) editor.removeLineClass(queryErrorLine, "background", "query-error-line");
   queryErrorMark = null;
   queryErrorLine = null;
+}
+
+function queryErrorClear() {
+  queryErrorClearMarks();
   $("#queryError").hide();
 }
 
 function queryErrorMarkEditor(failure, origin, command) {
+  queryErrorClearMarks();
   var line = failure.line + origin.line;
   if (failure.line < 0 || line >= editor.lineCount()) return;
 
@@ -383,9 +391,10 @@ function queryErrorMarkEditor(failure, origin, command) {
   // At the end of the input there is no token: the last character is marked
   var units = Math.max(1, queryErrorUnits(run.substring(start), failure.length));
   var shift = failure.line === 0 ? origin.ch : 0;
-  var text = editor.getLine(line);
-  var from = Math.min(start + shift, Math.max(text.length - 1, 0));
-  var to = Math.min(from + units, text.length);
+  // Not past what was run on that line: a selection ends before the rest of the editor's line, which is not part of the query
+  var end = Math.min(shift + run.length, editor.getLine(line).length);
+  var from = Math.min(start + shift, Math.max(end - 1, 0));
+  var to = Math.min(from + units, end);
   if (to > from) queryErrorMark = editor.markText({ line: line, ch: from }, { line: line, ch: to }, { className: "query-error-mark" });
   // The handle follows the line when text above it is deleted, and the change handler clears it after the edit is applied
   queryErrorLine = editor.addLineClass(line, "background", "query-error-line");
