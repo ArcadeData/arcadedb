@@ -62,6 +62,7 @@ import com.arcadedb.utility.SystemVariableResolver;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -69,6 +70,7 @@ import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -82,6 +84,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1968,6 +1971,9 @@ public class ServerControlPlane {
    * with a size and a modification time of 0, a zero-byte archive dated 1970 that a retention or monitoring tool takes
    * for a broken or the oldest backup (issue #10880). The common cause is the retention sweep deleting it under the
    * listing, which is logged at FINE; any other failure (permissions, a broken mount) is logged as a WARNING.
+   * <p>
+   * {@code sha256} is the digest the backup wrote beside the archive, and is left out when there is none to trust, see
+   * {@link #readBackupDigest} (issue #15629).
    */
   public JSONObject listBackups(final String databaseName) {
     requireBackupDatabaseName(databaseName);
@@ -2014,6 +2020,10 @@ public class ServerControlPlane {
       final LocalDateTime timestamp = BackupCoordinator.parseArchiveTimestamp(p.getFileName().toString());
       backup.put("timestamp", timestamp != null ? timestamp.toString() : JSONObject.NULL);
 
+      final String digest = readBackupDigest(p);
+      if (digest != null)
+        backup.put("sha256", digest);
+
       backups.put(backup);
     }
 
@@ -2033,6 +2043,44 @@ public class ServerControlPlane {
   private void requireBackupDatabaseName(final String databaseName) {
     requireDatabaseName(databaseName);
     server.checkDatabaseNameIsValid(databaseName);
+  }
+
+  /**
+   * The SHA-256 of {@code archive} as its backup wrote it beside the archive, 64 lowercase hex characters, or {@code null} when there
+   * is none: an archive written by an older version, or a file that holds anything else (issue #15629).
+   * <p>
+   * The file is in the format of {@code sha256sum}. The digest alone is accepted too, and so is upper case. The name after the digest
+   * is ignored: an archive that was renamed together with its digest file is still the same archive.
+   * <p>
+   * Also {@code null} when the archive was modified after its digest file was. A backup writes the digest last, so such an archive
+   * was put under the name later, by hand or by an older server, and the digest is the one of the archive it replaced. Reporting no
+   * digest is harmless, reporting a wrong one makes a good archive look damaged.
+   */
+  public static String readBackupDigest(final Path archive) {
+    final Path digestFile = BackupRetentionManager.digestFileOf(archive);
+    try {
+      final BasicFileAttributes attributes = Files.readAttributes(digestFile, BasicFileAttributes.class);
+      if (!attributes.isRegularFile() || attributes.lastModifiedTime().compareTo(Files.getLastModifiedTime(archive)) < 0)
+        return null;
+
+      // The digest and the character after it, whatever the size of the file
+      final byte[] start;
+      try (final InputStream in = Files.newInputStream(digestFile)) {
+        start = in.readNBytes(BackupRetentionManager.DIGEST_LENGTH + 1);
+      }
+      if (start.length < BackupRetentionManager.DIGEST_LENGTH
+          || start.length > BackupRetentionManager.DIGEST_LENGTH && !Character.isWhitespace(start[BackupRetentionManager.DIGEST_LENGTH]))
+        return null;
+      for (int i = 0; i < BackupRetentionManager.DIGEST_LENGTH; i++)
+        if (!HexFormat.isHexDigit(start[i]))
+          return null;
+      return new String(start, 0, BackupRetentionManager.DIGEST_LENGTH, StandardCharsets.US_ASCII).toLowerCase(Locale.ROOT);
+    } catch (final NoSuchFileException e) {
+      return null;
+    } catch (final IOException e) {
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING, "Cannot read the digest of the backup archive '%s'", e, archive);
+      return null;
+    }
   }
 
   /** Whether a file of a database's backup folder is an archive the backup commands address: any .zip, see {@link #resolveBackupFile}. */
@@ -2057,7 +2105,8 @@ public class ServerControlPlane {
   }
 
   /**
-   * Runs a full backup inline and returns {@code {"result":"ok","backupFile":...}}.
+   * Runs a full backup inline and returns {@code {"result":"ok","backupFile":...,"server":...,"fileName":...,"size":...}} and, when the
+   * archive has a digest, {@code "sha256"} (issue #15629).
    *
    * @throws BackupInProgressException    when another backup of the same database is already running.
    *                                      This command runs the backup inline, so it is one of the entry points that
@@ -2103,21 +2152,15 @@ public class ServerControlPlane {
    * statement reaches this through {@code BackupDirectoryResolver.applyRetention()} from inside the
    * BACKUP slot it holds, for the same reason (issue #9844).
    * <p>
-   * The partial archives that a backup killed mid-write left behind are swept here, before the plugin is consulted, so the
-   * sweep runs whatever the auto-backup state is (issue #12530): the plugin's retention does nothing while auto-backup is
-   * disabled, which is the default, yet the on-demand backups write partial archives just the same and no other command can
-   * reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
+   * The partial archives that a backup killed mid-write left behind, and the digest files of archives that are gone, are swept here,
+   * before the plugin is consulted, so the sweep runs whatever the auto-backup state is (issue #12530): the plugin's
+   * retention does nothing while auto-backup is disabled, which is the default, yet the on-demand backups write partial
+   * archives just the same and no other command can reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
    *
    * @return the number of archives deleted
    */
   int pruneBackups(final Path backupDirectory, final String databaseName) {
-    try {
-      BackupRetentionManager.deleteStalePartialArchives(backupDirectory.resolve(databaseName).toFile());
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.WARNING,
-          "Cannot sweep the partial archives left by a backup that did not complete for database '%s': %s", databaseName,
-          e.getMessage());
-    }
+    BackupRetentionManager.sweepLeftovers(backupDirectory.resolve(databaseName).toFile(), databaseName);
 
     final AutoBackupSchedulerPlugin plugin = getBackupPlugin();
     if (plugin == null)
@@ -2166,6 +2209,7 @@ public class ServerControlPlane {
     } catch (final IOException e) {
       throw new CommandExecutionException("Error deleting backup file '" + fileName + "'", e);
     }
+    BackupRetentionManager.deleteDigestOf(backupFile);
 
     return new JSONObject().put("result", "ok");
   }
@@ -2241,6 +2285,13 @@ public class ServerControlPlane {
       final JSONObject response = new JSONObject();
       response.put("result", "ok");
       response.put("backupFile", backupFile);
+
+      // Where the archive is and what it is, so a client can download it from this node and verify it (issue #15629). Additive: the
+      // gRPC TriggerBackup reads backupFile only. The archive is in the directory the backup was told to write to
+      final String archiveName = new File(backupFile).getName();
+      response.put("server", server.getServerName());
+      response.put("fileName", archiveName);
+      addArchiveDetails(response, dbBackupPath.resolve(archiveName));
       return response;
 
     } catch (final ClassNotFoundException e) {
@@ -2248,6 +2299,24 @@ public class ServerControlPlane {
     } catch (final Exception e) {
       final Throwable cause = e.getCause() != null ? e.getCause() : e;
       throw new RuntimeException("Error triggering backup for database '" + databaseName + "': " + cause.getMessage(), cause);
+    }
+  }
+
+  /**
+   * Adds {@code size} and, when the archive has one, {@code sha256} to the answer of {@code trigger backup} (issue #15629). The backup
+   * is finished when this runs, so an archive that cannot be read now (deleted meanwhile, unreadable) costs the answer these fields
+   * and nothing else: a finished backup is never reported as failed because of them.
+   */
+  static void addArchiveDetails(final JSONObject response, final Path archive) {
+    try {
+      final long size = Files.size(archive);
+      final String digest = readBackupDigest(archive);
+      response.put("size", size);
+      if (digest != null)
+        response.put("sha256", digest);
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING,
+          "Cannot describe the backup archive '%s', the answer omits its size and digest", e, archive);
     }
   }
 

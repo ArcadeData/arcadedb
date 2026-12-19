@@ -56,10 +56,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.spec.KeySpec;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -105,6 +111,13 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * {@code *-backup-*.zip}.
    */
   public static final String PARTIAL_SUFFIX = ".partial";
+
+  /**
+   * The suffix a backup adds to the name of its archive to name the file that holds the SHA-256 of the archive, in the format of
+   * {@code sha256sum}: 64 lowercase hex characters, two spaces, the name of the archive and a newline (issue #15629), so
+   * {@code sha256sum -c} in the directory of the archive verifies it. An archive written by an older version has none.
+   */
+  public static final String DIGEST_SUFFIX = ".sha256";
 
   private interface BackupCallback {
     void backup(BackupArchiveWriter archive) throws Exception;
@@ -155,8 +168,8 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // THE PARTIALLY WRITTEN FILE ON DISK. THE FILE DELETED IS THE PARTIAL ONE, NEVER THE ARCHIVE AT THE FINAL NAME: WITH -o
     // THAT IS THE PREVIOUS BACKUP, WHICH A FAILED ONE NOW LEAVES AS IT WAS
     try {
-      writeBackup(partialFile, backupFile, compressionLevel, compressionThreads, maxMBPerSecond);
-      publishBackupFile(partialFile, backupFile);
+      final String digest = writeBackup(partialFile, backupFile, compressionLevel, compressionThreads, maxMBPerSecond);
+      publishBackupFile(partialFile, backupFile, digest);
     } catch (final Throwable t) {
       deletePartialArchive(partialFile, t);
       throw t;
@@ -168,26 +181,138 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * archive a machine crash can still cut, and the directory after the rename, so the name itself survives one. Without
    * {@code -o} the move refuses a name that another backup took since the claim (issue #6753), and this backup fails; with
    * {@code -o} it replaces the previous archive in one rename.
+   * <p>
+   * A crash at any point may leave an archive with no digest, never one with the digest of another archive (issue #15629). Without
+   * {@code -o} nothing holds the name yet, so the digest file is written first. With {@code -o} the name holds the previous archive
+   * until the rename, so the previous digest is removed before it and the new one is written after it.
+   * <p>
+   * The digest is auxiliary: an archive whose digest cannot be written is published without one. Only a digest file that cannot be
+   * removed before the archive takes the name fails the backup, because it could be the one of another archive. What is there but is
+   * not a digest is not touched, see {@link #isOtherContent}, and the archive is published without one.
+   * <p>
+   * Two processes that overwrite the same archive with {@code -o} at the same time are not coordinated: the digest of the one can end
+   * up beside the archive of the other. The verification of that archive then fails, it never passes for the wrong one.
    */
-  private void publishBackupFile(final File partialFile, final File backupFile) throws IOException {
+  private void publishBackupFile(final File partialFile, final File backupFile, final String digest) throws IOException {
     FileUtils.syncFile(partialFile);
-    if (settings.overwriteFile)
+
+    final Path directory = backupFile.toPath().toAbsolutePath().getParent();
+    final File digestFile = new File(backupFile.getPath() + DIGEST_SUFFIX);
+    final boolean withDigest = !isOtherContent(digestFile);
+    if (!withDigest)
+      LogManager.instance().log(this, Level.WARNING,
+          "The file '%s' is not a digest, it could be a backup of an older version, and is kept: the backup file '%s' has no digest", digestFile,
+          backupFile);
+
+    if (settings.overwriteFile) {
+      if (withDigest && removeDigestFile(digestFile))
+        FileUtils.forceDirectory(directory);
       FileUtils.publishAtomically(partialFile.toPath(), backupFile.toPath().toAbsolutePath(), true);
-    else {
+      try {
+        if (withDigest && writeDigestFile(digestFile, digest, backupFile))
+          FileUtils.forceDirectory(directory);
+      } catch (final BackupException e) {
+        // THE ARCHIVE HAS ALREADY REPLACED THE PREVIOUS ONE, SO THE BACKUP DID NOT FAIL. THE PREVIOUS DIGEST IS GONE, SO WHAT IS LEFT
+        // IS THIS ARCHIVE'S OWN, WHOLE OR CUT, AND NO READER TAKES A CUT ONE FOR A DIGEST
+        LogManager.instance().log(this, Level.WARNING, e.getMessage(), e);
+      }
+    } else {
+      // ASKED AGAIN BEFORE THE DIGEST FILE IS TOUCHED: AN ARCHIVE PUBLISHED SINCE THE CLAIM KEEPS ITS OWN
+      if (backupFile.exists())
+        throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+      if (withDigest) {
+        removeDigestFile(digestFile);
+        writeDigestFile(digestFile, digest, backupFile);
+      }
+      boolean published = false;
       try {
         Files.move(partialFile.toPath(), backupFile.toPath());
+        published = true;
       } catch (final FileAlreadyExistsException e) {
         throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+      } finally {
+        if (!published && withDigest)
+          removeDigestOfAFailedMove(digestFile);
       }
-      FileUtils.forceDirectory(backupFile.toPath().toAbsolutePath().getParent());
+      FileUtils.forceDirectory(directory);
+    }
+  }
+
+  /** Logs a refusal instead of throwing it: it runs while the failure of the move is on its way to the caller. */
+  private void removeDigestOfAFailedMove(final File digestFile) {
+    try {
+      removeDigestFile(digestFile);
+    } catch (final BackupException e) {
+      LogManager.instance().log(this, Level.WARNING, e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Whether there is a file at {@code digestFile} that is not a digest. Before issue #15629 a backup could be given a name that ends in
+   * {@link #DIGEST_SUFFIX}, so the file can be an archive, which must not be deleted. A digest cut by a crash is still hex as far as it
+   * goes, while an archive starts with "PK" or, encrypted, with random bytes. A file that cannot be read is not known to be a digest.
+   */
+  private static boolean isOtherContent(final File digestFile) {
+    if (!digestFile.isFile())
+      return false;
+    try (final InputStream in = Files.newInputStream(digestFile.toPath())) {
+      for (final byte b : in.readNBytes(64))
+        if (!HexFormat.isHexDigit(b))
+          return true;
+      return false;
+    } catch (final NoSuchFileException e) {
+      return false;
+    } catch (final IOException e) {
+      return true;
+    }
+  }
+
+  /**
+   * Writes the digest file, or leaves none and logs why.
+   *
+   * @return whether the digest file was written
+   *
+   * @throws BackupException when it could not be written, and what is at its path cannot be removed either
+   */
+  private boolean writeDigestFile(final File digestFile, final String digest, final File backupFile) {
+    try {
+      Files.writeString(digestFile.toPath(), digest + "  " + backupFile.getName() + "\n");
+      FileUtils.syncFile(digestFile);
+      return true;
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "The digest file '%s' cannot be written: the backup file '%s' has none", e,
+          digestFile, backupFile);
+      removeDigestFile(digestFile);
+      return false;
+    }
+  }
+
+  /** @return whether there was a digest file to remove */
+  private static boolean removeDigestFile(final File digestFile) {
+    try {
+      return Files.deleteIfExists(digestFile.toPath());
+    } catch (final IOException e) {
+      throw new BackupException(
+          "The digest file '%s' cannot be removed: delete it, or it could be taken for the digest of another backup".formatted(digestFile), e);
+    }
+  }
+
+  private static MessageDigest newDigest() {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (final NoSuchAlgorithmException e) {
+      // EVERY JAVA PLATFORM IS REQUIRED TO PROVIDE IT
+      throw new IllegalStateException("SHA-256 is not available", e);
     }
   }
 
   /**
    * @param output     the file the archive is written to, which takes the name {@code backupFile} only once it is complete
    * @param backupFile the name the archive is published under, the one the log line tells the operator about
+   *
+   * @return the SHA-256 of the archive, in hex
    */
-  private void writeBackup(final File output, final File backupFile, final int compressionLevel, final int compressionThreads,
+  private String writeBackup(final File output, final File backupFile, final int compressionLevel, final int compressionThreads,
       final int maxMBPerSecond) throws Exception {
     logger.logLine(0, "Executing full backup of database to '%s' (compression level %d, %s%s)...", backupFile,
         compressionLevel, compressionThreads > 0 ? compressionThreads + " threads" : "single threaded",
@@ -195,6 +320,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
 
     final long beginTime = System.currentTimeMillis();
     final AtomicLong databaseOrigSize = new AtomicLong();
+    String digest;
 
     // #6075: READ THE PAGE FILES THROUGH A POINT-IN-TIME SNAPSHOT INSTEAD OF FREEZING THEM. THE OLD PATH SUSPENDED
     // PAGE FLUSHING FOR THE WHOLE BACKUP, SO DIRTY PAGES PILED UP IN RAM UNTIL FLUSH_SUSPEND_MAX_DEFERRED_RAM AND
@@ -211,7 +337,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
       final boolean snapshotAttempt = useSnapshot;
 
       try (final TimeSeriesCompactionPause pause = pauseCompaction()) {
-        writeArchive(output, compressionLevel, compressionThreads, maxMBPerSecond, failure, archive -> {
+        digest = writeArchive(output, compressionLevel, compressionThreads, maxMBPerSecond, failure, archive -> {
           if (snapshotAttempt)
             // #6114: NO DATABASE READ LOCK OVER THE TRANSFER. The lock this path used to hold for its WHOLE duration
             // existed only to keep the two configuration files consistent with the page files, by excluding the DDL that
@@ -273,6 +399,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
     logger.logLine(0, "Full backup completed in %d seconds %s -> %s (%,d%% compressed)", elapsedInSecs,
         FileUtils.getSizeAsString(origSize), FileUtils.getSizeAsString(databaseCompressedSize),
         origSize > 0 ? (origSize - databaseCompressedSize) * 100 / origSize : 0);
+    return digest;
   }
 
   /**
@@ -806,14 +933,15 @@ public class FullBackupFormat extends AbstractBackupFormat {
     }
   }
 
-  private void writeArchive(final File backupFile, final int compressionLevel, final int compressionThreads,
+  /** @return the SHA-256 of the archive this attempt wrote, in hex */
+  private String writeArchive(final File backupFile, final int compressionLevel, final int compressionThreads,
       final int maxMBPerSecond, final AtomicReference<Throwable> failure, final BackupCallback callback) throws Exception {
     // PER ATTEMPT, NOT PER BACKUP. A snapshot attempt that archived schema.json and then lost its window retries
     // on the frozen-files path (see the PageSnapshotException branch in backupDatabase), and that second attempt
     // writes a brand new archive from scratch - so what the abandoned one contained says nothing about it
     schemaArchived = false;
 
-    encryptFile(backupFile, out -> {
+    return encryptFile(backupFile, out -> {
       final IoThrottler throttler = new IoThrottler(maxMBPerSecond, settings.abortCheck);
       final BackupArchiveWriter archive = compressionThreads > 0 ?
           new ParallelZipArchiveWriter(out, compressionLevel, compressionThreads, throttler) :
@@ -893,8 +1021,16 @@ public class FullBackupFormat extends AbstractBackupFormat {
     void write(OutputStream out) throws Exception;
   }
 
-  private void encryptFile(final File backupFile, final StreamCallback callback) throws Exception {
-    try (final FileOutputStream fos = new FileOutputStream(backupFile)) {
+  /**
+   * Opens {@code backupFile}, hands the callback the stream to write the archive to, and returns the SHA-256 of the bytes that
+   * reached the file, in hex. The digest is taken below the cipher, so it covers the salt and the IV too, and while the file is
+   * written: reading it again would leave the partial archive unwritten for as long as that takes, and the sweep of stale partial
+   * archives of another server on a shared directory takes such a file for what a crash left (issue #15629). Every call truncates the
+   * file and starts a new digest, so an attempt that was abandoned counts for nothing. The archive is only ever appended to.
+   */
+  private String encryptFile(final File backupFile, final StreamCallback callback) throws Exception {
+    final MessageDigest digest = newDigest();
+    try (final OutputStream fos = new DigestOutputStream(new FileOutputStream(backupFile), digest)) {
       final OutputStream archiveStream;
       if (settings.encryptionKey != null) {
         // Generate a random salt (e.g., 16 bytes)
@@ -944,5 +1080,6 @@ public class FullBackupFormat extends AbstractBackupFormat {
         throw e;
       }
     }
+    return HexFormat.of().formatHex(digest.digest());
   }
 }
