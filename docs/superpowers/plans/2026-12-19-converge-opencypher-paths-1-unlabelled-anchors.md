@@ -24,6 +24,10 @@ A naive all-vertex scan behind an open gate, over the openCypher suite in shadow
 - **Plan choice:** the edge-type scan was taken for a source the `WHERE` narrows (Task 3).
 - **The gate alone moves little:** 23,770 statements went from `UNLABELLED_ANCHOR` to the decline `UNLABELLED_NODE_FROM_LABEL_SCAN`, so that decline is part of this step (Task 5).
 
+## Prerequisite: #15725
+
+On a ghost entry (an adjacency entry whose edge record is gone), the legacy variable-length walk drops the row and the optimizer keeps it, which is the decided behaviour (#10809). The spec says such a mismatch blocks the move of its shape. #15725 is fixed first, in its own PR, and this branch is rebased on it before Task 4. Otherwise moving variable-length paths would change rows in this PR.
+
 ## Scope
 
 | Constant | Statements in the #15728 census | In this PR |
@@ -169,7 +173,7 @@ The decline exists because #11904 measured the legacy chain a little faster on a
 ### Task 6: Prove it, and measure
 
 - [ ] **Step 1: Full openCypher suite.** `mvn -o test -pl engine -am -Dtest='com.arcadedb.query.opencypher.**' -DexcludedGroups=benchmark,slow -Dsurefire.failIfNoSpecifiedTests=false`. Expected: 0 failures.
-- [ ] **Step 2: The same in shadow mode**, then the TCK suite in shadow mode. Expected: only the known counter tests fail; no mismatch beyond #13559, #15725 and concurrent-writer noise; `ROUTE:UNLABELLED_ANCHOR` and the removed declines are gone from the census. A new counter-test failure is explained by the second run of the statement, or it is a bug.
+- [ ] **Step 2: The same in shadow mode**, then the TCK suite in shadow mode. Expected: only the known counter tests fail; no mismatch beyond #13559 and concurrent-writer noise; `ROUTE:UNLABELLED_ANCHOR` and the removed declines are gone from the census. A new counter-test failure is explained by the second run of the statement, or it is a bug.
 - [ ] **Step 3: Other users of openCypher.** Run the `bolt`, `graphql` and `server` tests that run Cypher, with `-am`.
 - [ ] **Step 4: Final benchmark, twice.** Expected: every shape within the baseline spread, or faster.
 - [ ] **Step 5: Dead code.** Search for legacy code only the moved shapes reached (`startsFromUniquelyKeyedTarget`, `tryCountDistinctEndpointsOfSteps`, the edge-type scan seed). Delete what nothing reaches; list in the PR what another shape still uses.
