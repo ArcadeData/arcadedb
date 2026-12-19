@@ -42,8 +42,17 @@ final class RowComparison {
 
   static Outcome compare(final List<Map<String, Object>> legacy, final List<Map<String, Object>> optimized, final boolean ordered,
       final boolean countOnly) {
-    final List<Object> legacyRows = normalizeRows(legacy);
-    final List<Object> optimizedRows = normalizeRows(optimized);
+    return compare(legacy, optimized, ordered, countOnly, true);
+  }
+
+  /**
+   * @param listsOrdered whether a list value compares element by element: without an ORDER BY in the statement, a list built from
+   *                     the rows ({@code collect()}) holds them in whichever order a path met them, so it compares as a multiset
+   */
+  static Outcome compare(final List<Map<String, Object>> legacy, final List<Map<String, Object>> optimized, final boolean ordered,
+      final boolean countOnly, final boolean listsOrdered) {
+    final List<Object> legacyRows = normalizeRows(legacy, listsOrdered);
+    final List<Object> optimizedRows = normalizeRows(optimized, listsOrdered);
 
     if (countOnly) {
       if (legacyRows.size() != optimizedRows.size())
@@ -88,19 +97,23 @@ final class RowComparison {
     return rows.size() <= SHOWN ? rows : rows.subList(0, SHOWN);
   }
 
-  private static List<Object> normalizeRows(final List<Map<String, Object>> rows) {
+  private static List<Object> normalizeRows(final List<Map<String, Object>> rows, final boolean listsOrdered) {
     final List<Object> normalized = new ArrayList<>(rows.size());
     for (final Map<String, Object> row : rows)
-      normalized.add(normalize(row));
+      normalized.add(normalize(row, listsOrdered));
     return normalized;
   }
 
   static Object normalize(final Object value) {
+    return normalize(value, true);
+  }
+
+  private static Object normalize(final Object value, final boolean listsOrdered) {
     if (value == null)
       return null;
     // An embedded document has no RID: it is its content
     if (value instanceof Document document && document.getIdentity() == null)
-      return normalize(document.toMap(false));
+      return normalize(document.toMap(false), listsOrdered);
     if (value instanceof Identifiable identifiable)
       return identifiable.getIdentity().toString();
     if (value instanceof TraversalPath path) {
@@ -115,20 +128,26 @@ final class RowComparison {
     if (value instanceof Map<?, ?> map) {
       final Map<Object, Object> normalized = new HashMap<>();
       for (final Map.Entry<?, ?> entry : map.entrySet())
-        normalized.put(entry.getKey(), normalize(entry.getValue()));
+        normalized.put(entry.getKey(), normalize(entry.getValue(), listsOrdered));
       return normalized;
     }
     if (value instanceof Collection<?> collection) {
+      if (!listsOrdered) {
+        final Map<Object, Integer> counts = new HashMap<>();
+        for (final Object element : collection)
+          counts.merge(normalize(element, false), 1, Integer::sum);
+        return new Bag(counts);
+      }
       final List<Object> normalized = new ArrayList<>(collection.size());
       for (final Object element : collection)
-        normalized.add(normalize(element));
+        normalized.add(normalize(element, true));
       return normalized;
     }
     if (value.getClass().isArray()) {
       final int length = Array.getLength(value);
       final List<Object> normalized = new ArrayList<>(length);
       for (int i = 0; i < length; i++)
-        normalized.add(normalize(Array.get(value, i)));
+        normalized.add(normalize(Array.get(value, i), listsOrdered));
       return normalized;
     }
     if (value instanceof Byte || value instanceof Short || value instanceof Integer)
@@ -136,5 +155,9 @@ final class RowComparison {
     if (value instanceof Float f)
       return f.doubleValue();
     return value;
+  }
+
+  /** A list compared without its order: each element with the number of times it occurs. */
+  private record Bag(Map<Object, Integer> counts) {
   }
 }

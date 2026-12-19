@@ -32,9 +32,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.regex.Pattern;
@@ -45,9 +48,15 @@ import java.util.regex.Pattern;
  * Installed for a whole run by {@link ShadowSessionListener}. It never fails a test: whatever it finds goes to the report.
  */
 public final class ShadowObserver implements CypherPlanningObserver {
-  /** Functions whose value differs between two runs of one statement: such a statement is counted, never compared. */
-  private static final Pattern NONDETERMINISTIC = Pattern.compile(
-      "(?i)\\b(rand|randomUUID|timestamp)\\s*\\(|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*\\)");
+  /**
+   * Functions whose value differs between two runs of one statement: such a statement is counted, never compared. The clock of a
+   * statement or a transaction is one of them: each path is a statement of its own.
+   */
+  private static final Pattern NONDETERMINISTIC = Pattern.compile("(?i)"//
+      + "\\b(rand|randomUUID|timestamp|sysdate|uuid|apoc\\.create\\.uuid|apoc\\.text\\.random|apoc\\.coll\\.shuffle|apoc\\.coll\\.randomItems?"
+      + "|apoc\\.date\\.currentTimestamp)\\s*\\("//
+      + "|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*(\\)|\\{\\s*timezone\\s*:[^,}]*\\})"//
+      + "|\\b(datetime|date|time|localdatetime|localtime)\\.(realtime|statement|transaction)\\s*\\(");
   private static final int     SAMPLES          = 5;
   /** How long each path of one comparison may run: a legacy path can take far longer than a test run can wait (#15432). */
   private static final long    BUDGET_MILLIS    = 10_000;
@@ -56,6 +65,14 @@ public final class ShadowObserver implements CypherPlanningObserver {
   private final Map<String, Set<String>>             samples   = new ConcurrentHashMap<>();
   private final Map<String, LongAdder>               verdicts  = new ConcurrentHashMap<>();
   private final Map<String, Set<String>>             findings  = new ConcurrentHashMap<>();
+  /**
+   * The routes already counted, one per statement text: the optimizer's plans are cached and planned once, every other plan is
+   * planned again at each execution, so counting plannings would rank the legacy routes by how often a test repeats them. The
+   * comparison still runs at every planning: the same text meets other data in another test.
+   */
+  private final Set<String>                          counted   = ConcurrentHashMap.newKeySet();
+  /** The same for the plans built without the gate, by the statement object, which a body planned once per row repeats. */
+  private final Map<CypherStatement, Set<GatelessPlan>> gateless = Collections.synchronizedMap(new WeakHashMap<>());
 
   @Override
   public void routed(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
@@ -75,8 +92,11 @@ public final class ShadowObserver implements CypherPlanningObserver {
       key = "OPTIMIZER";
     else
       key = "NO_PLAN_NO_REASON";
-    count(routes, key);
-    sample(key, queryText);
+    final String text = queryText != null ? withoutBranchKey(queryText) : null;
+    if (counted.add(key + "\t" + (text != null ? text : System.identityHashCode(statement)))) {
+      count(routes, key);
+      sample(key, text);
+    }
 
     if (physicalPlan == null)
       return;
@@ -88,26 +108,42 @@ public final class ShadowObserver implements CypherPlanningObserver {
       count(verdicts, "NO_QUERY_TEXT");
       return;
     }
-    if (NONDETERMINISTIC.matcher(queryText).find()) {
+    if (isNondeterministic(text)) {
       count(verdicts, "NONDETERMINISTIC");
       return;
     }
 
     try {
-      final Outcome outcome = BothPaths.compare(database, queryText, parameters, BUDGET_MILLIS);
+      // The statement as planned: the text of a UNION branch or of a conditional branch is the whole statement
+      final Outcome outcome = BothPaths.compare(database, statement, parameters, text, BUDGET_MILLIS);
       count(verdicts, outcome.verdict().name());
       if (outcome.verdict() != Verdict.AGREE && outcome.verdict() != Verdict.COUNT_ONLY && outcome.verdict() != Verdict.BOTH_FAILED)
         findings.computeIfAbsent(outcome.verdict().name(), k -> ConcurrentHashMap.newKeySet())
-            .add(oneLine(queryText) + "\t" + oneLine(outcome.detail()));
+            .add(oneLine(text) + "\t" + oneLine(outcome.detail()));
     } catch (final RuntimeException e) {
       count(verdicts, "SHADOW_ERROR");
-      findings.computeIfAbsent("SHADOW_ERROR", k -> ConcurrentHashMap.newKeySet()).add(oneLine(queryText) + "\t" + oneLine(e.toString()));
+      findings.computeIfAbsent("SHADOW_ERROR", k -> ConcurrentHashMap.newKeySet()).add(oneLine(text) + "\t" + oneLine(e.toString()));
     }
+  }
+
+  /**
+   * The text of a branch of a conditional query is its plan-cache key, {@code "\0WHEN#<i>\0<query>"} or {@code "\0ELSE\0<query>"}:
+   * the query, behind the key's prefix.
+   */
+  private static String withoutBranchKey(final String queryText) {
+    if (queryText.isEmpty() || queryText.charAt(0) != '\u0000')
+      return queryText;
+    final int end = queryText.indexOf('\u0000', 1);
+    return end < 0 ? queryText : queryText.substring(end + 1);
+  }
+
+  static boolean isNondeterministic(final String queryText) {
+    return NONDETERMINISTIC.matcher(queryText).find();
   }
 
   @Override
   public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
-    if (!BothPaths.isComparing())
+    if (!BothPaths.isComparing() && gateless.computeIfAbsent(statement, s -> EnumSet.noneOf(GatelessPlan.class)).add(site))
       count(routes, "GATELESS:" + site);
   }
 

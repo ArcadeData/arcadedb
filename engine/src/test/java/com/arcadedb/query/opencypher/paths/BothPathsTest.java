@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -95,6 +96,41 @@ class BothPathsTest extends TestHelper {
   void aQueryBothPathsRefuseAgrees() {
     final Outcome outcome = BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) WHERE a.id IN 5 RETURN a", Map.of());
     assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.BOTH_FAILED);
+  }
+
+  @Test
+  void aUnionIsComparedOnBothPaths() {
+    final Outcome outcome = BothPaths.compare((DatabaseInternal) database, "MATCH (a:A) RETURN a.id AS x UNION MATCH (b:B) RETURN b.id AS x",
+        Map.of());
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.AGREE);
+  }
+
+  @Test
+  void aLimitOfAWithComparesCountsOnly() {
+    assertThat(BothPaths.comparesCountsOnly(new Cypher25AntlrParser().parse("MATCH (a:A) WITH a LIMIT 3 RETURN a.id"))).isTrue();
+    assertThat(BothPaths.comparesCountsOnly(new Cypher25AntlrParser().parse("MATCH (a:A) WITH a SKIP 1 RETURN a.id"))).isTrue();
+  }
+
+  @Test
+  void listsCompareInOrderOnlyUnderAnOrderBy() {
+    assertThat(BothPaths.listsAreOrdered(new Cypher25AntlrParser().parse("MATCH (a:A) RETURN collect(a.id) AS c"))).isFalse();
+    assertThat(BothPaths.listsAreOrdered(new Cypher25AntlrParser().parse("MATCH (a:A) WITH a ORDER BY a.id RETURN collect(a.id) AS c")))
+        .isTrue();
+  }
+
+  @Test
+  void aBudgetedRunIsATopLevelReadOnlyStatement() {
+    // A budget is passed as the outer context of the plan: it must not make the plan run as a nested one (#12565)
+    assertThat(BothPaths.budget((DatabaseInternal) database, new Cypher25AntlrParser().parse("MATCH (a:A) RETURN a"), 1000)
+        .isCurrentRecordsOnly()).isTrue();
+  }
+
+  @Test
+  void twoFailuresAgreeOnlyWithTheSameCause() {
+    final RuntimeException typeError = new CommandExecutionException("x", new IllegalArgumentException("a type error"));
+    final RuntimeException npe = new CommandExecutionException("x", new NullPointerException());
+    assertThat(BothPaths.sameRefusal(typeError, npe)).isFalse();
+    assertThat(BothPaths.sameRefusal(typeError, new CommandExecutionException("y", new IllegalArgumentException("a type error")))).isTrue();
   }
 
   @Test

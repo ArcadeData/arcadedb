@@ -21,7 +21,10 @@ package com.arcadedb.query.opencypher.paths;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
+import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
@@ -37,6 +40,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,6 +92,17 @@ public final class BothPaths {
         new CypherExecutionPlanner(database, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), budgetMillis);
   }
 
+  /**
+   * The statement as the engine planned it, not as its text parses: a branch of a UNION or of a conditional query is planned on its
+   * own, while its text is the whole statement (shadow mode).
+   */
+  static Outcome compare(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+      final String query, final long budgetMillis) {
+    final Map<String, Object> params = parameters != null ? parameters : Map.of();
+    return compare(database, statement, params, query,
+        new CypherExecutionPlanner(database, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), budgetMillis);
+  }
+
   /** {@link #compare(DatabaseInternal, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
   static Outcome compare(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
       final String query, final CypherExecutionPlanner optimizerPlanner) {
@@ -112,9 +127,9 @@ public final class BothPaths {
     RuntimeException optimizerFailure = null;
     try {
       final CypherExecutionPlan plan = optimizerPlanner.createExecutionPlan(database.getConfiguration());
-      if (plan.getPhysicalPlan() == null)
+      if (!isOptimized(database, statement, parameters, query, plan))
         return new Outcome(Verdict.NOT_OPTIMIZED, "");
-      optimized = rows(plan, budget(database, budgetMillis));
+      optimized = rows(plan, budget(database, statement, budgetMillis));
     } catch (final TimeoutException e) {
       return new Outcome(Verdict.OPTIMIZER_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
@@ -126,7 +141,7 @@ public final class BothPaths {
     RuntimeException legacyFailure = null;
     try {
       legacy = rows(new LegacyPlanner(database, statement, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query)
-          .createExecutionPlan(database.getConfiguration()), budget(database, budgetMillis));
+          .createExecutionPlan(database.getConfiguration()), budget(database, statement, budgetMillis));
     } catch (final TimeoutException e) {
       return new Outcome(Verdict.LEGACY_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
@@ -134,7 +149,7 @@ public final class BothPaths {
     }
 
     if (optimizerFailure != null && legacyFailure != null)
-      return optimizerFailure.getClass() == legacyFailure.getClass() ?
+      return sameRefusal(optimizerFailure, legacyFailure) ?
           new Outcome(Verdict.BOTH_FAILED, optimizerFailure.toString()) :
           new Outcome(Verdict.MISMATCH, "optimizer threw " + optimizerFailure + ", legacy threw " + legacyFailure);
     if (optimizerFailure != null)
@@ -142,7 +157,8 @@ public final class BothPaths {
     if (legacyFailure != null)
       return new Outcome(Verdict.LEGACY_FAILED, legacyFailure + "; optimizer answered " + optimized.size() + " rows");
 
-    return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement));
+    return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
+        listsAreOrdered(statement));
   }
 
   /**
@@ -150,15 +166,81 @@ public final class BothPaths {
    * an ORDER BY too, the rows tied on its keys may be cut differently by each path.
    */
   static boolean comparesCountsOnly(final CypherStatement statement) {
-    return statement.getSkip() != null || statement.getLimit() != null;
+    if (statement instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (comparesCountsOnly(branch))
+          return true;
+      return false;
+    }
+    if (statement.getSkip() != null || statement.getLimit() != null)
+      return true;
+    // A SKIP or a LIMIT of a WITH cuts the rows of the clauses after it the same way
+    for (final ClauseEntry entry : statement.getClausesInOrder())
+      if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+        final WithClause with = entry.getTypedClause();
+        if (with.getSkip() != null || with.getLimit() != null)
+          return true;
+      }
+    return false;
   }
 
-  /** The context that carries the budget of one path to the plan, null (a top-level statement) without one. */
-  private static CommandContext budget(final DatabaseInternal database, final long budgetMillis) {
+  /** Whether the optimizer plans the statement, or for a UNION at least one of its branches. */
+  private static boolean isOptimized(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+      final String query, final CypherExecutionPlan plan) {
+    if (plan.getPhysicalPlan() != null)
+      return true;
+    if (!(statement instanceof UnionStatement union))
+      return false;
+    for (final CypherStatement branch : union.getQueries())
+      if (new CypherExecutionPlanner(database, branch, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query).createExecutionPlan(
+          database.getConfiguration()).getPhysicalPlan() != null)
+        return true;
+    return false;
+  }
+
+  /** Whether a list in the rows holds them in a defined order: only an ORDER BY of the statement, in a WITH or the RETURN, gives one. */
+  static boolean listsAreOrdered(final CypherStatement statement) {
+    if (statement instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (!listsAreOrdered(branch))
+          return false;
+      return true;
+    }
+    if (statement.getOrderByClause() != null)
+      return true;
+    for (final ClauseEntry entry : statement.getClausesInOrder())
+      if (entry.getType() == ClauseEntry.ClauseType.WITH && entry.<WithClause>getTypedClause().getOrderByClause() != null)
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether two failures are the same refusal: the engine wraps most of them in one exception class, so it is their root causes that
+   * have to agree, class and message.
+   */
+  static boolean sameRefusal(final RuntimeException a, final RuntimeException b) {
+    final Throwable rootA = rootCause(a);
+    final Throwable rootB = rootCause(b);
+    return rootA.getClass() == rootB.getClass() && Objects.equals(rootA.getMessage(), rootB.getMessage());
+  }
+
+  private static Throwable rootCause(final Throwable throwable) {
+    Throwable root = throwable;
+    while (root.getCause() != null && root.getCause() != root)
+      root = root.getCause();
+    return root;
+  }
+
+  /**
+   * The context that carries the budget of one path to the plan, null (a top-level statement) without one. A plan given an outer
+   * context runs as a nested one unless the context says otherwise, so it says what a top-level run of the statement would.
+   */
+  static BasicCommandContext budget(final DatabaseInternal database, final CypherStatement statement, final long budgetMillis) {
     if (budgetMillis < 0)
       return null;
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
+    context.setCurrentRecordsOnly(statement.isReadOnly());
     context.setCommandDeadline(System.currentTimeMillis() + budgetMillis, "the budget of a both-paths comparison", false);
     return context;
   }

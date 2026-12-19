@@ -71,6 +71,15 @@ class RowComparisonTest {
   }
 
   @Test
+  void unorderedListsCompareAsMultisets() {
+    final List<Map<String, Object>> a = List.of(Map.of("c", List.of(1, 2, 2)));
+    final List<Map<String, Object>> b = List.of(Map.of("c", List.of(2, 1, 2)));
+    assertThat(RowComparison.compare(a, b, false, false, false).verdict()).isEqualTo(Verdict.AGREE);
+    assertThat(RowComparison.compare(a, b, false, false, true).verdict()).isEqualTo(Verdict.MISMATCH);
+    assertThat(RowComparison.compare(a, List.of(Map.of("c", List.of(1, 2))), false, false, false).verdict()).isEqualTo(Verdict.MISMATCH);
+  }
+
+  @Test
   void nanEqualsNan() {
     assertThat(RowComparison.compare(List.of(Map.of("x", Double.NaN)), List.of(Map.of("x", Double.NaN)), false, false).verdict())
         .isEqualTo(Verdict.AGREE);

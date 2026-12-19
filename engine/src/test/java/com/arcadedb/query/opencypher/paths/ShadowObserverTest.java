@@ -68,6 +68,31 @@ class ShadowObserverTest extends TestHelper {
   }
 
   @Test
+  void aRouteIsCountedOncePerStatementWhateverItsExecutions() {
+    // The optimizer's plans are cached and the legacy route's are not: per execution, the census would rank the legacy routes high
+    for (int i = 0; i < 3; i++) {
+      query("MATCH (n) RETURN n");
+      query("MATCH (a:A)-[:R]->(b:B) RETURN a");
+    }
+    assertThat(shadow.count("ROUTE:UNLABELLED_ANCHOR")).isEqualTo(1);
+    assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
+  }
+
+  @Test
+  void eachBranchOfAUnionIsCompared() {
+    query("MATCH (a:A) RETURN a.id AS x UNION MATCH (b:B) RETURN b.id AS x");
+    assertThat(shadow.count("AGREE")).isEqualTo(2);
+    assertThat(shadow.count("NOT_OPTIMIZED")).isZero();
+  }
+
+  @Test
+  void aConditionalBranchIsCompared() {
+    query("WHEN true THEN MATCH (a:A) RETURN a.id AS x ELSE RETURN 1 AS x");
+    assertThat(shadow.count("SHADOW_ERROR")).isZero();
+    assertThat(shadow.count("AGREE")).isEqualTo(1);
+  }
+
+  @Test
   void comparesAcceptedReadOnlyStatements() {
     query("MATCH (a:A)-[:R]->(b:B) RETURN a");
     assertThat(shadow.count("AGREE")).isEqualTo(1);
@@ -85,6 +110,16 @@ class ShadowObserverTest extends TestHelper {
     query("MATCH (a:A) RETURN a, rand() AS r");
     assertThat(shadow.count("NONDETERMINISTIC")).isEqualTo(1);
     assertThat(shadow.count("AGREE")).isZero();
+  }
+
+  @Test
+  void everyClockAndRandomFunctionIsNondeterministic() {
+    for (final String call : new String[] { "sysdate()", "uuid()", "apoc.create.uuid()", "apoc.text.random(5)", "apoc.coll.shuffle([1, 2])",
+        "apoc.coll.randomItem([1, 2])", "apoc.date.currentTimestamp()", "datetime.realtime()", "datetime.statement()", "date.transaction()",
+        "datetime({timezone: 'UTC'})" })
+      assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN a, " + call + " AS r")).as(call).isTrue();
+    assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN datetime({year: 2020, timezone: 'UTC'}) AS r")).isFalse();
+    assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN a.uuidOf AS r")).isFalse();
   }
 
   @Test
