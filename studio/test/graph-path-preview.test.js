@@ -526,3 +526,24 @@ test("a retry after a failure succeeds: nothing from the failed attempt was left
   assert.deepEqual(result, { ok: true, vertices: 1, edges: 2 });
   assert.equal(cy.elements().length, 5);
 });
+
+test("a one-hop route does not open the editor of its lone edge: the edge handler honours the batch guard", () => {
+  var openRecordEditor = (rid) => opened.push(rid);
+  var cancelRecordEditor = () => {};
+  var opened = [];
+  eval(extractFn(widget, "displaySelectedEdge"));
+  const cy = page([ENTITY, CHUNK], []);
+  cy.on("select", "edge", () => displaySelectedEdge());
+  const oneHop = preview([V(ENTITY), E(MENTIONS, false), V(CHUNK)], "#1:0", "#5:0");
+
+  const result = commitPathPreview(oneHop);
+
+  assert.deepEqual(result, { ok: true, vertices: 0, edges: 1 });
+  assert.equal(cy.elements(":selected").length, 3, "the route is highlighted");
+  assert.deepEqual(opened, [], "no record editor opened for the single edge");
+
+  // outside a batch, selecting exactly one edge still opens it, as before
+  cy.elements().unselect();
+  cy.getElementById("#11:0").select();
+  assert.equal(opened.length, 1);
+});
