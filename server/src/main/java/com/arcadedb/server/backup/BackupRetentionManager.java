@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.FilenameFilter;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.DayOfWeek;
 import java.time.Instant;
@@ -60,6 +61,15 @@ public class BackupRetentionManager {
    */
   static final String PARTIAL_SUFFIX = ".partial";
 
+  /**
+   * The suffix a backup adds to the name of its archive to name the file with the SHA-256 of the archive (issue #15629). The
+   * integration module writes it ({@code FullBackupFormat.DIGEST_SUFFIX}); this module does not depend on that one, hence the copy.
+   */
+  public static final String DIGEST_SUFFIX = ".sha256";
+
+  /** The length of a SHA-256 in hex, which is all a digest file holds. */
+  public static final int DIGEST_LENGTH = 64;
+
   /** How long a partial archive must have gone unwritten before it is taken for what a backup cut by a crash left. */
   static final long STALE_PARTIAL_MILLIS = TimeUnit.HOURS.toMillis(1);
 
@@ -73,6 +83,8 @@ public class BackupRetentionManager {
    * whatever the backup file is called, so the suffix is the only thing that tells a partial archive apart (issue #15237).
    */
   private static final FilenameFilter PARTIAL_FILE_FILTER = (dir, name) -> name.endsWith(PARTIAL_SUFFIX);
+
+  private static final FilenameFilter DIGEST_FILE_FILTER = (dir, name) -> name.endsWith(DIGEST_SUFFIX);
 
   private final String                            backupDirectory;
   private final Map<String, DatabaseBackupConfig> databaseConfigs;
@@ -144,8 +156,10 @@ public class BackupRetentionManager {
    */
   public int applyRetention(final String databaseName, final DatabaseBackupConfig config) {
     final File dbBackupDir = Paths.get(backupDirectory, databaseName).toFile();
-    if (dbBackupDir.isDirectory())
+    if (dbBackupDir.isDirectory()) {
       deleteStalePartialArchives(dbBackupDir);
+      deleteStaleOrphanDigests(dbBackupDir);
+    }
 
     final DatabaseBackupConfig.RetentionConfig retention = config.getRetention();
     if (retention == null) {
@@ -180,6 +194,7 @@ public class BackupRetentionManager {
       if (!filesToKeep.contains(info.file)) {
         try {
           Files.delete(info.file.toPath());
+          deleteDigestOf(info.file.toPath());
           deletedCount++;
           LogManager.instance().log(this, Level.INFO,
               "Deleted old backup: %s", info.file.getName());
@@ -259,6 +274,52 @@ public class BackupRetentionManager {
       }
     }
     return deleted;
+  }
+
+  /**
+   * The path of the digest file of {@code archive}, whether or not it exists (issue #15629).
+   */
+  public static Path digestFileOf(final Path archive) {
+    return archive.resolveSibling(archive.getFileName() + DIGEST_SUFFIX);
+  }
+
+  /**
+   * Removes the digest file of an archive that was just deleted (issue #15629). The archive is gone, which is what the caller asked
+   * for, so a refusal is logged and not thrown: {@link #deleteStaleOrphanDigests} tries again after a later backup.
+   */
+  public static void deleteDigestOf(final Path archive) {
+    final Path digestFile = digestFileOf(archive);
+    try {
+      Files.deleteIfExists(digestFile);
+    } catch (final IOException e) {
+      LogManager.instance().log(BackupRetentionManager.class, Level.WARNING, "Failed to delete '%s', the digest of a deleted backup: %s",
+          digestFile, e.getMessage());
+    }
+  }
+
+  /**
+   * Deletes the digest files whose archive is gone: deleted by hand, or with a digest that could not be removed (issue #15629). Left
+   * there, one would be taken for the digest of an archive copied in later under the same name. A backup writes the digest right
+   * before its archive gets its name, so a recent one may belong to a running backup and is kept, as
+   * {@link #deleteStalePartialArchives} keeps a recent partial archive. A file that does not have the length of a digest was not
+   * written as one and is kept too.
+   *
+   * @param dbBackupDir the backup directory of ONE database; a missing one is nothing to sweep
+   */
+  public static void deleteStaleOrphanDigests(final File dbBackupDir) {
+    final File[] digestFiles = dbBackupDir.listFiles(DIGEST_FILE_FILTER);
+    if (digestFiles == null)
+      return;
+
+    final long staleBefore = System.currentTimeMillis() - STALE_PARTIAL_MILLIS;
+    for (final File digestFile : digestFiles) {
+      final String name = digestFile.getName();
+      final Path archive = new File(dbBackupDir, name.substring(0, name.length() - DIGEST_SUFFIX.length())).toPath();
+      // notExists, NOT !exists: AN ARCHIVE THAT CANNOT BE REACHED RIGHT NOW IS NOT GONE
+      if (digestFile.lastModified() < staleBefore && digestFile.length() == DIGEST_LENGTH && digestFile.isFile()
+          && Files.notExists(archive))
+        deleteDigestOf(archive);
+    }
   }
 
   /**

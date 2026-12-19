@@ -56,10 +56,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.spec.KeySpec;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -105,6 +109,14 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * {@code *-backup-*.zip}.
    */
   public static final String PARTIAL_SUFFIX = ".partial";
+
+  /**
+   * The suffix a backup adds to the name of its archive to name the file that holds the SHA-256 of the archive, as 64 lowercase hex
+   * characters (issue #15629). An archive written by an older version has none.
+   */
+  public static final String DIGEST_SUFFIX = ".sha256";
+
+  private static final int DIGEST_BUFFER_SIZE = 256 * 1024;
 
   private interface BackupCallback {
     void backup(BackupArchiveWriter archive) throws Exception;
@@ -156,7 +168,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // THAT IS THE PREVIOUS BACKUP, WHICH A FAILED ONE NOW LEAVES AS IT WAS
     try {
       writeBackup(partialFile, backupFile, compressionLevel, compressionThreads, maxMBPerSecond);
-      publishBackupFile(partialFile, backupFile);
+      publishBackupFile(partialFile, backupFile, computeDigest(partialFile, maxMBPerSecond));
     } catch (final Throwable t) {
       deletePartialArchive(partialFile, t);
       throw t;
@@ -168,18 +180,80 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * archive a machine crash can still cut, and the directory after the rename, so the name itself survives one. Without
    * {@code -o} the move refuses a name that another backup took since the claim (issue #6753), and this backup fails; with
    * {@code -o} it replaces the previous archive in one rename.
+   * <p>
+   * A crash at any point may leave an archive with no digest, never one with the digest of another archive (issue #15629). Without
+   * {@code -o} nothing holds the name yet, so the digest file is written first and a published archive always has one. With
+   * {@code -o} the name holds the previous archive until the rename, so the previous digest is removed before it and the new one is
+   * written after it.
    */
-  private void publishBackupFile(final File partialFile, final File backupFile) throws IOException {
+  private void publishBackupFile(final File partialFile, final File backupFile, final String digest) throws IOException {
     FileUtils.syncFile(partialFile);
-    if (settings.overwriteFile)
+
+    final Path directory = backupFile.toPath().toAbsolutePath().getParent();
+    final File digestFile = new File(backupFile.getPath() + DIGEST_SUFFIX);
+    if (settings.overwriteFile) {
+      if (Files.deleteIfExists(digestFile.toPath()))
+        FileUtils.forceDirectory(directory);
       FileUtils.publishAtomically(partialFile.toPath(), backupFile.toPath().toAbsolutePath(), true);
-    else {
       try {
-        Files.move(partialFile.toPath(), backupFile.toPath());
-      } catch (final FileAlreadyExistsException e) {
-        throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+        writeDigestFile(digestFile, digest);
+        FileUtils.forceDirectory(directory);
+      } catch (final IOException e) {
+        // THE ARCHIVE IS COMPLETE AND HAS ALREADY REPLACED THE PREVIOUS ONE: REPORTING A FAILED BACKUP WOULD BE WRONG
+        LogManager.instance().log(this, Level.WARNING, "The backup file '%s' is complete, but its digest file '%s' could not be written",
+            e, backupFile, digestFile);
       }
-      FileUtils.forceDirectory(backupFile.toPath().toAbsolutePath().getParent());
+    } else {
+      // ASKED AGAIN BEFORE THE DIGEST FILE IS TOUCHED: AN ARCHIVE PUBLISHED SINCE THE CLAIM KEEPS ITS OWN
+      if (backupFile.exists())
+        throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+      try {
+        writeDigestFile(digestFile, digest);
+        Files.move(partialFile.toPath(), backupFile.toPath());
+      } catch (final Throwable t) {
+        deleteDigestFile(digestFile, t);
+        if (t instanceof FileAlreadyExistsException)
+          throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+        throw t;
+      }
+      FileUtils.forceDirectory(directory);
+    }
+  }
+
+  /** The SHA-256 of {@code file}, read in chunks under the same rate cap and stop request as the backup itself. */
+  private String computeDigest(final File file, final int maxMBPerSecond) throws IOException {
+    final MessageDigest digest;
+    try {
+      digest = MessageDigest.getInstance("SHA-256");
+    } catch (final NoSuchAlgorithmException e) {
+      // EVERY JAVA PLATFORM IS REQUIRED TO PROVIDE IT
+      throw new IllegalStateException("SHA-256 is not available", e);
+    }
+
+    final IoThrottler throttler = new IoThrottler(maxMBPerSecond, settings.abortCheck);
+    final byte[] buffer = new byte[DIGEST_BUFFER_SIZE];
+    try (final InputStream input = Files.newInputStream(file.toPath())) {
+      int read;
+      while ((read = input.read(buffer)) > -1) {
+        digest.update(buffer, 0, read);
+        throttler.throttle(read);
+      }
+    }
+    return HexFormat.of().formatHex(digest.digest());
+  }
+
+  private static void writeDigestFile(final File digestFile, final String digest) throws IOException {
+    Files.writeString(digestFile.toPath(), digest);
+    FileUtils.syncFile(digestFile);
+  }
+
+  /** Removes the digest file of an archive that was not published, recording a refusal on the failure in flight. */
+  private void deleteDigestFile(final File digestFile, final Throwable failure) {
+    try {
+      Files.deleteIfExists(digestFile.toPath());
+    } catch (final IOException | RuntimeException e) {
+      failure.addSuppressed(e);
+      LogManager.instance().log(this, Level.WARNING, "The digest file '%s' left by the failed backup could not be deleted", e, digestFile);
     }
   }
 

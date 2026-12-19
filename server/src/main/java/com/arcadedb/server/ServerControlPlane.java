@@ -69,6 +69,7 @@ import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -1968,6 +1969,9 @@ public class ServerControlPlane {
    * with a size and a modification time of 0, a zero-byte archive dated 1970 that a retention or monitoring tool takes
    * for a broken or the oldest backup (issue #10880). The common cause is the retention sweep deleting it under the
    * listing, which is logged at FINE; any other failure (permissions, a broken mount) is logged as a WARNING.
+   * <p>
+   * {@code sha256} is the digest the backup wrote beside the archive, and is left out when there is none to trust, see
+   * {@link #readBackupDigest} (issue #15629).
    */
   public JSONObject listBackups(final String databaseName) {
     requireBackupDatabaseName(databaseName);
@@ -2014,6 +2018,10 @@ public class ServerControlPlane {
       final LocalDateTime timestamp = BackupCoordinator.parseArchiveTimestamp(p.getFileName().toString());
       backup.put("timestamp", timestamp != null ? timestamp.toString() : JSONObject.NULL);
 
+      final String digest = readBackupDigest(p);
+      if (digest != null)
+        backup.put("sha256", digest);
+
       backups.put(backup);
     }
 
@@ -2033,6 +2041,40 @@ public class ServerControlPlane {
   private void requireBackupDatabaseName(final String databaseName) {
     requireDatabaseName(databaseName);
     server.checkDatabaseNameIsValid(databaseName);
+  }
+
+  /**
+   * The SHA-256 of {@code archive} as its backup wrote it beside the archive, 64 lowercase hex characters, or {@code null} when there
+   * is none: an archive written by an older version, or a file that holds anything else (issue #15629).
+   * <p>
+   * Also {@code null} when the archive was modified after its digest file was. A backup writes the digest last, so such an archive
+   * was put under the name later, by hand or by an older server, and the digest is the one of the archive it replaced. Reporting no
+   * digest is harmless, reporting a wrong one makes a good archive look damaged.
+   */
+  public static String readBackupDigest(final Path archive) {
+    final Path digestFile = BackupRetentionManager.digestFileOf(archive);
+    try {
+      final BasicFileAttributes attributes = Files.readAttributes(digestFile, BasicFileAttributes.class);
+      if (!attributes.isRegularFile() || attributes.size() != BackupRetentionManager.DIGEST_LENGTH
+          || attributes.lastModifiedTime().compareTo(Files.getLastModifiedTime(archive)) < 0)
+        return null;
+
+      // ISO_8859_1 decodes any byte, so a file that is not text is refused below and not by an exception
+      final String digest = Files.readString(digestFile, StandardCharsets.ISO_8859_1);
+      if (digest.length() != BackupRetentionManager.DIGEST_LENGTH)
+        return null;
+      for (int i = 0; i < digest.length(); i++) {
+        final char c = digest.charAt(i);
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f'))
+          return null;
+      }
+      return digest;
+    } catch (final NoSuchFileException e) {
+      return null;
+    } catch (final IOException e) {
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING, "Cannot read the digest of the backup archive '%s'", e, archive);
+      return null;
+    }
   }
 
   /** Whether a file of a database's backup folder is an archive the backup commands address: any .zip, see {@link #resolveBackupFile}. */
@@ -2112,7 +2154,9 @@ public class ServerControlPlane {
    */
   int pruneBackups(final Path backupDirectory, final String databaseName) {
     try {
-      BackupRetentionManager.deleteStalePartialArchives(backupDirectory.resolve(databaseName).toFile());
+      final File dbBackupDir = backupDirectory.resolve(databaseName).toFile();
+      BackupRetentionManager.deleteStalePartialArchives(dbBackupDir);
+      BackupRetentionManager.deleteStaleOrphanDigests(dbBackupDir);
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING,
           "Cannot sweep the partial archives left by a backup that did not complete for database '%s': %s", databaseName,
@@ -2166,6 +2210,7 @@ public class ServerControlPlane {
     } catch (final IOException e) {
       throw new CommandExecutionException("Error deleting backup file '" + fileName + "'", e);
     }
+    BackupRetentionManager.deleteDigestOf(backupFile);
 
     return new JSONObject().put("result", "ok");
   }
