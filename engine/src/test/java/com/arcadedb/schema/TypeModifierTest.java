@@ -246,6 +246,21 @@ class TypeModifierTest extends TestHelper {
   }
 
   @Test
+  void aSkippedRowIsNotValidatedOutsideItsKey() {
+    final DocumentType type = database.getSchema().createDocumentType("people");
+    type.createProperty("id", Type.INTEGER);
+    type.createProperty("nick", Type.STRING).setCustomValue(TypeModifier.CUSTOM_KEY, "3");
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "people", "id");
+    command("sql", "INSERT INTO people SET id = 1, nick = 'ann'");
+
+    // the row clashes on id, so it is skipped, though its nick is too long for a row that is saved
+    command("sql", "INSERT INTO people SET id = 1, nick = 'annabel' ON DUPLICATE KEY SKIP");
+    assertThat(database.countType("people", false)).isEqualTo(1);
+    assertThatThrownBy(() -> command("sql", "INSERT INTO people SET id = 2, nick = 'annabel' ON DUPLICATE KEY SKIP")).satisfies(
+        TypeModifierTest::assertTooLongAnyLimit);
+  }
+
+  @Test
   void aTimeSeriesTypeRefusesTheDeclarationNobodyApplies() {
     command("sql", "CREATE TIMESERIES TYPE metrics TIMESTAMP ts FIELDS (label STRING) SHARDS 1");
     final Property label = database.getSchema().getType("metrics").getProperty("label");
@@ -359,6 +374,12 @@ class TypeModifierTest extends TestHelper {
     assertThat(refused).isNotNull();
     assertThat(refused.getKind()).isEqualTo(ValidationException.Kind.MAX_LENGTH);
     assertThat(refused.getMessage()).startsWith("value too long for type character varying(3)");
+  }
+
+  private static void assertTooLongAnyLimit(final Throwable error) {
+    final ValidationException refused = CauseChain.find(error, ValidationException.class);
+    assertThat(refused).isNotNull();
+    assertThat(refused.getKind()).isEqualTo(ValidationException.Kind.MAX_LENGTH);
   }
 
   private static void assertOverflow(final Throwable error) {

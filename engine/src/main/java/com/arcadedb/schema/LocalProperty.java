@@ -621,11 +621,15 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       return current;
     }
 
-    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> replaceCustomValue(key, value));
-    // AFTER THE VALUE IS VISIBLE: THE ANSWER OF EVERY TYPE TO "DOES ANY OF MY PROPERTIES DECLARE A MODIFIER" IS RETIRED, THAT OF A
-    // TYPE BELOW THE OWNER INCLUDED (see LocalDocumentType#mayHaveTypeModifiers)
-    if (TypeModifier.CUSTOM_KEY.equals(key))
-      owner.getSchema().getEmbedded().typesChanged();
+    final Object previous = owner.getSchema().getEmbedded().recordFileChanges(() -> {
+      final Object replaced = replaceCustomValue(key, value);
+      // AFTER THE VALUE IS VISIBLE, UNDER THE SCHEMA LOCK AND BEFORE THE SAVE: THE ANSWER OF EVERY TYPE TO "DOES ANY OF MY PROPERTIES
+      // DECLARE A MODIFIER" IS RETIRED, THAT OF A TYPE BELOW THE OWNER INCLUDED, WHETHER OR NOT THE SAVE SUCCEEDS
+      // (see LocalDocumentType#mayHaveTypeModifiers)
+      if (TypeModifier.CUSTOM_KEY.equals(key))
+        owner.getSchema().getEmbedded().typesChanged();
+      return replaced;
+    });
     forgetUnrestoredCustomValue(key);
     return previous;
   }
@@ -696,15 +700,14 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       try {
         owner.getSchema().getEmbedded().recordFileChanges(() -> {
           replaceCustomValues(accepted);
+          if (accepted.containsKey(TypeModifier.CUSTOM_KEY))
+            owner.getSchema().getEmbedded().typesChanged();
           return null;
         });
       } catch (final RuntimeException e) {
         refuseAll(accepted.keySet(), e, onRefused);
         return;
       }
-    // AFTER THE VALUES ARE VISIBLE, as in setCustomValue
-    if (changed && accepted.containsKey(TypeModifier.CUSTOM_KEY))
-      owner.getSchema().getEmbedded().typesChanged();
     forgetUnrestoredCustomValues(accepted.keySet());
   }
 
