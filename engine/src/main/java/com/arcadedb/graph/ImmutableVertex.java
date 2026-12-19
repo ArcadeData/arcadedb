@@ -68,9 +68,7 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
   private void parseEdgePointers(final Binary content) {
     checkEdgePointersPrefix(content, rid);
     content.position(1); // SKIP RECORD TYPE
-    // THE BUCKET ID IS READ BEFORE THE RID IS BUILT: A VERTEX WITH NO EDGE LIST ON THAT SIDE HAS A BUCKET ID OF -1, AND
-    // THE RID THAT WOULD CARRY IT IS THROWN AWAY RIGHT AFTER - A READ OF EVERY VERTEX IN A SCAN ALLOCATED TWO OF THEM
-    // (#14033)
+    // A bucket id of -1 means no edge list on that side: build the RID only when there is one (#14033)
     final int outBucketId = content.getInt();
     final long outPosition = content.getLong();
     outEdges = outBucketId == -1 ? null : new RID(outBucketId, outPosition);

@@ -51,8 +51,6 @@ class RecordReadAllocationTest {
 
   @Test
   void aViewOfABufferAllocatesOneBufferNotTwo() {
-    assumeTrue(allocatedBytesAreAvailable());
-
     final ByteBuffer page = ByteBuffer.wrap(new byte[4096]);
     final Binary binary = new Binary(page);
 
@@ -113,10 +111,11 @@ class RecordReadAllocationTest {
 
     assertThatThrownBy(() -> binary.slice(-1)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> binary.slice(65)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> binary.slice(60, 5)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> binary.slice(60, 5)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("length=5");
     assertThatThrownBy(() -> binary.slice(65, 0)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> binary.slice(-1, 1)).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> binary.slice(0, -1)).isInstanceOf(IllegalArgumentException.class);
+    // THE MESSAGE CARRIES THE LENGTH: THE POSITION ALONE IS VALID
+    assertThatThrownBy(() -> binary.slice(0, -1)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("length=-1");
     // POSITION + LENGTH OVERFLOWS AN INT: STILL THE SAME REFUSAL, NOT AN INDEX OUT OF BOUNDS FROM THE JDK
     assertThatThrownBy(() -> binary.slice(10, Integer.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
   }
@@ -142,8 +141,6 @@ class RecordReadAllocationTest {
 
   @Test
   void aVertexWithNoEdgeListsBuildsNoRecordIdForThem() {
-    assumeTrue(allocatedBytesAreAvailable());
-
     final Binary withEdges = vertexPrefix(3, 7L, 4, 9L);
     final Binary withoutEdges = vertexPrefix(-1, -1L, -1, -1L);
 
@@ -166,27 +163,33 @@ class RecordReadAllocationTest {
 
   /**
    * The bytes one call allocates on this thread. The results are kept, so the JIT cannot replace the allocations with
-   * values.
+   * values. The counter is a HotSpot extension a JVM may report as unsupported or disabled (-1): a delta of two such samples
+   * is 0, which would pass for the wrong reason, so the test is skipped instead.
    */
   private static double bytesPerCall(final Supplier<Object> call) {
-    final Object[] kept = new Object[MEASURED_ROUNDS];
-    for (int i = 0; i < WARMUP_ROUNDS; i++)
-      kept[i] = call.get();
+    assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean, "the extended thread bean is not available");
+    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    assumeTrue(threads.isThreadAllocatedMemorySupported(), "thread allocation measurement is not supported");
+    final boolean wasEnabled = threads.isThreadAllocatedMemoryEnabled();
+    if (!wasEnabled)
+      threads.setThreadAllocatedMemoryEnabled(true);
+    try {
+      final Object[] kept = new Object[MEASURED_ROUNDS];
+      for (int i = 0; i < WARMUP_ROUNDS; i++)
+        kept[i] = call.get();
 
-    final long before = allocatedBytes();
-    for (int i = 0; i < MEASURED_ROUNDS; i++)
-      kept[i] = call.get();
-    final long after = allocatedBytes();
+      final long before = threads.getCurrentThreadAllocatedBytes();
+      assumeTrue(before >= 0L, "thread allocation measurement is disabled");
+      for (int i = 0; i < MEASURED_ROUNDS; i++)
+        kept[i] = call.get();
+      final long after = threads.getCurrentThreadAllocatedBytes();
 
-    assertThat(kept[MEASURED_ROUNDS - 1]).isNotNull();
-    return (after - before) / (double) MEASURED_ROUNDS;
-  }
-
-  private static boolean allocatedBytesAreAvailable() {
-    return ManagementFactory.getThreadMXBean() instanceof ThreadMXBean;
-  }
-
-  private static long allocatedBytes() {
-    return ((ThreadMXBean) ManagementFactory.getThreadMXBean()).getCurrentThreadAllocatedBytes();
+      assertThat(kept[MEASURED_ROUNDS - 1]).isNotNull();
+      assertThat(after).as("allocated bytes after the calls").isGreaterThan(before);
+      return (after - before) / (double) MEASURED_ROUNDS;
+    } finally {
+      if (!wasEnabled)
+        threads.setThreadAllocatedMemoryEnabled(false);
+    }
   }
 }

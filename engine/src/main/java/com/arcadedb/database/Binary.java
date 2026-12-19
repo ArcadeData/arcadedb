@@ -835,8 +835,8 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice() {
-    // THE ABSOLUTE SLICE GIVES A VIEW WITH ITS OWN POSITION AND LIMIT, SO THE DUPLICATE THAT USED TO KEEP THE SHARED
-    // BUFFER'S POSITION OUT OF IT IS NOT NEEDED (#1509): THE SHARED BUFFER IS NOT TOUCHED AT ALL
+    // The absolute slice allocates one buffer and never touches the position of the shared one, so concurrent readers do not
+    // interfere with each other (#1509, #14033)
     return new Binary(buffer.slice(0, buffer.limit()));
   }
 
@@ -848,10 +848,8 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position) {
-    // THE ABSOLUTE SLICE, AS ABOVE: ONE BUFFER INSTEAD OF TWO
     if (position < 0 || position > buffer.limit())
-      // THE SAME REFUSAL THE POSITION OF A DUPLICATE GAVE
-      throw new IllegalArgumentException("new position (" + position + ") is not less than or equal to limit (" + buffer.limit() + ")");
+      throw new IllegalArgumentException("Invalid slice: position=" + position + " limit=" + buffer.limit());
     return new Binary(buffer.slice(position, buffer.limit() - position));
   }
 
@@ -864,10 +862,10 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position, final int length) {
-    // THE ABSOLUTE SLICE, AS ABOVE: ONE BUFFER INSTEAD OF TWO, AND THE SHARED BUFFER'S POSITION IS NOT MOVED
+    // Written as a subtraction because position + length can overflow
     if (position < 0 || length < 0 || length > buffer.limit() - position)
-      // THE SAME REFUSAL THE POSITION AND THE LIMIT OF A DUPLICATE GAVE
-      throw new IllegalArgumentException("new position (" + position + ") is not less than or equal to limit (" + buffer.limit() + ")");
+      throw new IllegalArgumentException(
+          "Invalid slice: position=" + position + " length=" + length + " limit=" + buffer.limit());
     return new Binary(buffer.slice(position, length));
   }
 
