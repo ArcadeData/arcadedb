@@ -256,6 +256,41 @@ class StalePartialBackupSweepIT {
       for (final File archive : archives)
         assertThat(archive).as("a complete archive is never swept").exists();
     }
+
+    /**
+     * Issue #15387: a caller name that ends in the partial suffix shared one name space with the partials, and the sweep deleted
+     * the complete archive written under it once it was an hour old. Such a name is refused now, and an archive written under one
+     * before (26.12.1 accepted it) survives the sweep of the next backup: it is a complete zip, which no cut backup leaves.
+     */
+    @Test
+    void aCompleteArchiveNamedWithThePartialSuffixIsNeverSwept() throws Exception {
+      final File databaseBackupDir = new File(serverBackupDir, getDatabaseName());
+
+      final HttpResponse<String> refused = postSqlCommand("BACKUP DATABASE 'weekly.partial'");
+      assertThat(refused.statusCode()).as(refused.body()).isNotEqualTo(200);
+      assertThat(refused.body()).contains(".partial");
+      assertThat(new File(databaseBackupDir, "weekly.partial")).as("nothing written under the refused name").doesNotExist();
+
+      // What 26.12.1 left: a complete archive the caller named weekly.partial, taken earlier in the day
+      final HttpResponse<String> written = postSqlCommand("BACKUP DATABASE 'weekly.zip'");
+      assertThat(written.statusCode()).as(written.body()).isEqualTo(200);
+      final File weekly = new File(databaseBackupDir, "weekly" + BackupRetentionManager.PARTIAL_SUFFIX);
+      Files.move(new File(databaseBackupDir, "weekly.zip").toPath(), weekly.toPath());
+      final long size = weekly.length();
+      assertThat(weekly.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+
+      // and what a crash in the middle of a backup left, as old
+      final File cut = new File(databaseBackupDir, "nightly.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+      Files.writeString(cut.toPath(), "PK");
+      assertThat(cut.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+
+      final HttpResponse<String> response = postSqlCommand("BACKUP DATABASE");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+
+      assertThat(weekly).as("a complete archive is never swept, whatever its name").exists();
+      assertThat(weekly.length()).isEqualTo(size);
+      assertThat(cut).as("the partial a crashed backup left").doesNotExist();
+    }
   }
 
   /** The plugin is registered, and its own {@code config/backup.json} says {@code "enabled": false}: its retention is a no-op. */

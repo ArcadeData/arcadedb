@@ -124,18 +124,15 @@ public class CreateEdgesStep extends AbstractExecutionStep {
             throw new CommandExecutionException("Invalid TO vertex for edge");
 
           if (ifNotExists) {
-            if (context.getDatabase().getGraphEngine()
-                .isVertexConnectedTo((VertexInternal) currentFrom, currentTo, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-              for (Edge existingEdge : context.getDatabase().getGraphEngine()
-                  .getEdges((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, targetClass.getStringValue())) {
-
-                if (existingEdge.getIn().equals(currentTo)) {
-                  currentTo = null;
-                  currentBatch++;
-                  return new UpdatableResult(existingEdgeAsResult(existingEdge));
-                }
-              }
+            // getEdgesConnectedTo reads the edge list of the FROM vertex this transaction holds: currentFrom was loaded before the
+            // edges this statement created for the previous TO vertices, and when the first of them created the vertex's first
+            // edge-list chunk, currentFrom still has no OUT head and would hide it, so a repeated TO got a second edge (#14809)
+            final Iterator<Edge> existingEdges = context.getDatabase().getGraphEngine()
+                .getEdgesConnectedTo((VertexInternal) currentFrom, Vertex.DIRECTION.OUT, currentTo, targetClass.getStringValue());
+            if (existingEdges.hasNext()) {
+              currentTo = null;
+              currentBatch++;
+              return new UpdatableResult(existingEdgeAsResult(existingEdges.next()));
             }
           }
 

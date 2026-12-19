@@ -347,6 +347,8 @@ final class FunctionArgumentValidator {
         if (literal != null)
           throw CypherFunctionHelper.staticTypeMismatch("range", "an INTEGER", literal);
       }
+    if ("point.distance".equals(name) || "point.withinbbox".equals(name))
+      checkStaticallyKnownPointArgs("point.distance".equals(name) ? "point.distance" : "point.withinBBox", args);
     if (args.size() == 1) {
       final Expression arg = args.get(0);
       if (numeric == null)
@@ -383,6 +385,21 @@ final class FunctionArgumentValidator {
             break;
         }
       }
+    }
+  }
+
+  /**
+   * Refuses a point function argument whose type the query text already gives and that is no point: a number, string or
+   * boolean literal, or a list. Neo4j refuses these before the query runs, while a value of the wrong kind that arrives at run
+   * time (through {@code WITH}, a parameter, a property) gives {@code null} there, and in the functions (issue #13988). A map
+   * literal is let through: a point is a map here, and a raw map with x/y or longitude/latitude is read as one.
+   */
+  private static void checkStaticallyKnownPointArgs(final String functionName, final List<Expression> args) {
+    for (final Expression arg : args) {
+      if (arg instanceof ListExpression)
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a POINT", List.of());
+      if (arg instanceof LiteralExpression literal && literal.getValue() != null && !(literal.getValue() instanceof Map))
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a POINT", literal.getValue());
     }
   }
 

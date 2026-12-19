@@ -54,8 +54,22 @@ public class IndexSearchDescriptor {
     return requiresMultipleIndexLookups() || duplicateResultsForRecord();
   }
 
+  /**
+   * Whether one record can answer more than one index entry: a composite index, or an index on the items, keys or values of a
+   * collection ({@code BY ITEM}, {@code BY KEY}, {@code BY VALUE}), which holds one entry per item, so a range over it met the
+   * same record once per matching item (issue #14520).
+   */
   public boolean duplicateResultsForRecord() {
-    return getIndex().getPropertyNames().size() > 1;
+    final List<String> properties = getIndex().getPropertyNames();
+    return properties.size() > 1 || hasExpandedProperty(properties);
+  }
+
+  /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
+  static boolean hasExpandedProperty(final List<String> indexProperties) {
+    for (final String property : indexProperties)
+      if (!Index.basePropertyName(property).equals(property))
+        return true;
+    return false;
   }
 
   protected Index getIndex() {

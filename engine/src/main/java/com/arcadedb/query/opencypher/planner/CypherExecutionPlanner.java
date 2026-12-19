@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.opencypher.planner;
 
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
@@ -53,13 +55,26 @@ public class CypherExecutionPlanner {
   private final CypherStatement     statement;
   private final Map<String, Object> parameters;
   private final ExpressionEvaluator expressionEvaluator;
+  private final String              queryText;
+  /** Why the optimizer had no plan, for the {@link CypherPlanningObserver}; null after a plan or when optimize() is overridden. */
+  private       OptimizerDecline decline;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
                                 final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator) {
+    this(database, statement, parameters, expressionEvaluator, null);
+  }
+
+  /**
+   * @param queryText the query as {@link OptimizerFailures} reports it, null when the caller has none
+   */
+  public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
+                                final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator,
+                                final String queryText) {
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
     this.expressionEvaluator = expressionEvaluator;
+    this.queryText = queryText;
   }
 
   /**
@@ -83,22 +98,39 @@ public class CypherExecutionPlanner {
     }
 
     PhysicalPlan physicalPlan = null;
+    Exception optimizerFailure = null;
 
     // Use optimizer for applicable queries
     // Currently: Simple MATCH queries with basic patterns
     // Future: Expand to more complex queries
-    if (shouldUseOptimizer()) {
+    final LegacyRoute route = legacyRoute();
+    if (route == null) {
       try {
-        final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters);
-        physicalPlan = optimizer.optimize();
-      } catch (final Exception e) {
-        // If optimization fails, fall back to non-optimized execution
-        // This ensures backward compatibility during Phase 4 rollout
-        physicalPlan = null;
+        physicalPlan = optimize();
+      } catch (final RuntimeException e) {
+        if (GlobalConfiguration.OPENCYPHER_OPTIMIZER_STRICT.getValueAsBoolean())
+          throw e;
+        // The step pipeline answers the query all the same, but a bug of the optimizer must not go unseen (issue #15585)
+        OptimizerFailures.record(e, queryText);
+        optimizerFailure = e;
       }
     }
 
-    return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator);
+    final CypherPlanningObserver observer = CypherPlanningObserver.installed();
+    if (observer != null)
+      observer.routed(database, statement, parameters, queryText, route, physicalPlan == null ? decline : null, optimizerFailure != null,
+          physicalPlan);
+
+    return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
+        optimizerFailure);
+  }
+
+  /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
+  protected PhysicalPlan optimize() {
+    final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters);
+    final PhysicalPlan plan = optimizer.optimize();
+    decline = optimizer.getDecline();
+    return plan;
   }
 
   /**
@@ -114,9 +146,7 @@ public class CypherExecutionPlanner {
     // Create execution plans for each subquery
     final List<CypherExecutionPlan> subqueryPlans = new ArrayList<>();
     for (final CypherStatement subquery : unionStatement.getQueries()) {
-      final CypherExecutionPlanner subPlanner = new CypherExecutionPlanner(database, subquery, parameters,
-          expressionEvaluator);
-      subqueryPlans.add(subPlanner.buildExecutionPlan(configuration));
+      subqueryPlans.add(branchPlanner(subquery).buildExecutionPlan(configuration));
     }
 
     // Determine if all unions are UNION ALL (no deduplication needed)
@@ -125,6 +155,11 @@ public class CypherExecutionPlanner {
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
         subqueryPlans, removeDuplicates);
+  }
+
+  /** The planner of one branch of a UNION. */
+  protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
+    return new CypherExecutionPlanner(database, branch, parameters, expressionEvaluator, queryText);
   }
 
   /**
@@ -136,12 +171,12 @@ public class CypherExecutionPlanner {
    * - Every node must have a label, here or in another MATCH clause, unless a relationship reaches it
    * - Should not have complex features that aren't yet supported
    *
-   * @return true if optimizer should be used
+   * @return null when the optimizer plans the statement, otherwise the reason it takes the legacy path
    */
-  private boolean shouldUseOptimizer() {
+  LegacyRoute legacyRoute() {
     // Must have MATCH clauses
     if (statement.getMatchClauses() == null || statement.getMatchClauses().isEmpty())
-      return false;
+      return LegacyRoute.NO_MATCH;
 
     // Multiple MATCH clauses: supported when the patterns form a connected graph via shared variables,
     // or when the pattern that does not connect is a single node (handled via CartesianProduct).
@@ -155,7 +190,7 @@ public class CypherExecutionPlanner {
       final List<PathPattern> pending = new ArrayList<>();
       for (final MatchClause match : statement.getMatchClauses()) {
         if (!match.hasPathPatterns())
-          return false;
+          return LegacyRoute.MATCH_WITHOUT_PATTERN;
         pending.addAll(match.getPathPatterns());
       }
 
@@ -185,7 +220,7 @@ public class CypherExecutionPlanner {
       // (CartesianProduct)
       for (final PathPattern path : pending)
         if (!path.isSingleNode())
-          return false;
+          return LegacyRoute.DISCONNECTED_MULTI_HOP;
     }
 
     // The optimizer pools the WHERE of every MATCH clause and pushes each conjunct onto the scan of the variables it names. A name
@@ -193,7 +228,7 @@ public class CypherExecutionPlanner {
     // COLLECT body or a pattern comprehension), so pushing it onto the later scan decided the predicate on the wrong variable (issue
     // #14180). The ordered pipeline evaluates each WHERE on the row as it is at its own clause
     if (statement.getMatchClauses().size() > 1 && readsANameOnlyALaterClauseBinds(statement.getMatchClauses()))
-      return false;
+      return LegacyRoute.NAME_BOUND_BY_LATER_CLAUSE;
 
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
@@ -217,7 +252,7 @@ public class CypherExecutionPlanner {
     // which the rule below lets through: a fully labelled [r*1..2] repeated in one clause would otherwise reach the optimizer.
     for (final MatchClause match : statement.getMatchClauses())
       if (match.hasPathPatterns() && match.unsatisfiableRepeatedRelationshipVariable() != null)
-        return false;
+        return LegacyRoute.UNSATISFIABLE_REPEATED_RELATIONSHIP;
 
     // A relationship variable that two fixed-length hops name denotes one relationship: the second hop keeps only the rows whose
     // relationship is the bound one, in the direction and with the endpoint labels it declares. The logical plan lowers every hop as an
@@ -233,19 +268,19 @@ public class CypherExecutionPlanner {
             final RelationshipPattern relationship = path.getRelationship(ri);
             if (!relationship.isVariableLength() && relationship.getVariable() != null
                 && !relationshipVariables.add(relationship.getVariable()))
-              return false;
+              return LegacyRoute.REPEATED_RELATIONSHIP_VARIABLE;
           }
 
     // Check for OPTIONAL MATCH, unlabeled nodes, and disconnected patterns
     for (final MatchClause match : statement.getMatchClauses()) {
       if (match.isOptional())
-        return false; // Not yet supported in optimizer
+        return LegacyRoute.OPTIONAL_MATCH; // Not yet supported in optimizer
 
       // Independently planned relationship components cannot evaluate an inline edge expression
       // that may read a sibling component's bindings. Keep that combined shape on the ordered
       // traditional evaluator until correlated component planning exists.
       if (match.hasDisconnectedPathPatterns() && hasInlineRelationshipPredicates(match))
-        return false;
+        return LegacyRoute.DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE;
 
       // Check if all nodes have labels, no named path variables, and no unsupported property constraints
       if (match.hasPathPatterns()) {
@@ -253,7 +288,7 @@ public class CypherExecutionPlanner {
           // shortestPath/allShortestPaths have minimum-distance semantics rather than exhaustive
           // variable-length expansion and remain an explicit traditional-plan capability.
           if (path instanceof ShortestPathPattern)
-            return false;
+            return LegacyRoute.SHORTEST_PATH;
 
           // The physical operator preserves written order for a named variable-length segment,
           // including when a selective target makes the optimizer traverse it in reverse. Joining
@@ -261,7 +296,7 @@ public class CypherExecutionPlanner {
           // capability, so retain the traditional plan for that shape.
           if (path.hasPathVariable()
               && (path.getRelationshipCount() != 1 || !path.getRelationship(0).isVariableLength()))
-            return false;
+            return LegacyRoute.PATH_VARIABLE;
 
           // Inline relationship property filters (e.g., [r:LINK {w: 1}]) and inline relationship
           // WHERE predicates (e.g., [r:LINK WHERE r.w = 1]) are not applied by the optimizer's
@@ -277,11 +312,11 @@ public class CypherExecutionPlanner {
             // silently return the wrong rows - so fall back to the legacy path, whose QuantifiedPathStep
             // runs it.
             if (relP instanceof QuantifiedPathPattern)
-              return false;
+              return LegacyRoute.QUANTIFIED_PATH;
             if (relP.getPropertiesParameterName() != null)
-              return false;
+              return LegacyRoute.RELATIONSHIP_PROPERTIES_PARAMETER;
             if ((relP.hasProperties() || relP.hasWhereExpression()) && !relP.isVariableLength())
-              return false;
+              return LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER;
             variableLength |= relP.isVariableLength();
           }
 
@@ -289,7 +324,7 @@ public class CypherExecutionPlanner {
             // Dynamic labels are row expressions. The physical scans and expansion target filter
             // currently accept only static type names, so retain the traditional evaluator.
             if (node.hasDynamicLabels() || node.hasWhereExpression())
-              return false;
+              return LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS;
 
             // An unlabelled node must have been labelled in another MATCH clause, or be reached by a fixed-length
             // relationship: the expansion that reaches it accepts any vertex, and the anchor is chosen among the labelled
@@ -298,7 +333,7 @@ public class CypherExecutionPlanner {
             // while it walks (issue #10557).
             if (!node.hasLabels() && (path.getRelationshipCount() == 0 || variableLength)
                 && (node.getVariable() == null || !labeledVariables.contains(node.getVariable())))
-              return false;
+              return LegacyRoute.UNLABELLED_ANCHOR;
 
             // Multi-label nodes: conjunction (n:A:B) is unsupported in the optimizer
             // (NodeByLabelScan uses a composite type name that does not match supersets,
@@ -313,7 +348,7 @@ public class CypherExecutionPlanner {
             // chosen and declines (returns null, falling back to this same legacy path) whenever a
             // disjunction landed on a non-anchor node instead.
             if (node.getLabels().size() > 1 && !node.isLabelDisjunction())
-              return false;
+              return LegacyRoute.LABEL_CONJUNCTION;
 
             // An inline property map is an equality predicate, and LogicalPlan lowers it into one, so
             // the optimizer plans it exactly like the same comparison written in WHERE. Two shapes
@@ -323,9 +358,9 @@ public class CypherExecutionPlanner {
             //   - a property map on an anonymous node that no relationship binds, which leaves no
             //     variable for the predicate to reference.
             if (node.getPropertiesParameterName() != null)
-              return false;
+              return LegacyRoute.NODE_PROPERTIES_PARAMETER;
             if (node.hasProperties() && node.getVariable() == null && path.getRelationshipCount() == 0)
-              return false;
+              return LegacyRoute.ANONYMOUS_NODE_PROPERTIES;
           }
         }
       }
@@ -350,14 +385,14 @@ public class CypherExecutionPlanner {
 
         // Validate ordering before updating state
         if (seenRowSource && mutating)
-          return false;
+          return LegacyRoute.WRITE_AFTER_ROW_SOURCE;
         if (seenNonMatch && type == ClauseEntry.ClauseType.MATCH)
-          return false;
+          return LegacyRoute.MATCH_AFTER_NON_MATCH;
 
         switch (type) {
         case FOREACH:
         case CALL:
-          return false;
+          return LegacyRoute.CALL_OR_FOREACH;
         case MERGE:
           mergeCount++;
           break;
@@ -382,7 +417,7 @@ public class CypherExecutionPlanner {
       // CREATE (q:Person {...}) CREATE (p)-[:R]->(q) correctly links the matched p to the new q. See #5136.
       // MERGE, however, is still limited to one clause, and DELETE+MERGE mixing is unsupported.
       if (mergeCount > 1 || (deleteCount > 0 && mergeCount > 0))
-        return false;
+        return LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE;
     }
 
     // Unidirectional edges need no bail-out: the anchor selection prefers an anchor that walks every such hop from its
@@ -397,7 +432,7 @@ public class CypherExecutionPlanner {
     // through to the optimizer; the CountOp fast paths and the GAVFusedChainOperator
     // both produce correct results regardless of edge type overlap.
 
-    return true;
+    return null;
   }
 
   private static boolean readsANameOnlyALaterClauseBinds(final List<MatchClause> matches) {

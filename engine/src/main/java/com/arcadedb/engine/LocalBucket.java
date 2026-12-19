@@ -20,7 +20,6 @@ package com.arcadedb.engine;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
-import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -825,11 +824,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   /**
    * {@link #isRecordHiddenByOwnPageImage} for a transaction that reads what is committed: under {@code READ_COMMITTED} the image of a
    * page the transaction wrote is an artifact of the write, so the committed record is the one it reads. {@code REPEATABLE_READ} asked
-   * for a snapshot, and a record committed after it was taken is not in it.
+   * for a snapshot, and a record committed after it was taken is not in it, until the commit ends the snapshot to check the unique
+   * keys (#14899, {@link TransactionContext#isRepeatableRead()}).
    */
   private boolean isHiddenFromReadCommittedByOwnPageImage(final RID rid) {
-    return database.getTransaction().getIsolationLevel() == Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED
-        && isRecordHiddenByOwnPageImage(rid);
+    return !database.getTransaction().isRepeatableRead() && isRecordHiddenByOwnPageImage(rid);
   }
 
   /**

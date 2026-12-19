@@ -103,7 +103,10 @@ class SchemaSessionMarkerTest {
     assertThat(stateMachine.quarantineCause(DB)).isNull();
   }
 
-  /** A type rename moves its files before it opens the session that publishes them (issue #14585). */
+  /**
+   * The marker brackets the whole rename (issue #14585), and stands already when the session that moves and publishes the files is
+   * asked for (issue #15037).
+   */
   @Test
   void theMarkerStandsFromTheFirstFileATypeRenameMoves() {
     final ArcadeStateMachine stateMachine = stateMachine();
@@ -112,7 +115,7 @@ class SchemaSessionMarkerTest {
         leader(stateMachine, new FakeRaftTransactionBroker())) {
       @Override
       public <RET> RET recordFileChanges(final Callable<Object> callback) {
-        // The files have moved, the session that publishes the renames is not open yet
+        // The session that moves the files and publishes the renames is not open yet
         markedBeforeTheSession.compareAndSet(null, Files.exists(marker()));
         return super.recordFileChanges(callback);
       }

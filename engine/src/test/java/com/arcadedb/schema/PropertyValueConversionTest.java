@@ -1050,19 +1050,21 @@ class PropertyValueConversionTest {
       assertRefused("Bool9110", "flag", LocalDate.of(2026, 10, 3));
     }
 
+    // a number WRITTEN to a BOOLEAN is false only when it is 0, but a number COMPARED with a boolean is no pair: a boolean equals no
+    // number on either side of "=", as openCypher has it (issue #14487)
     @Test
-    void booleanLookupByFractionMatchesTheTrueRecords() {
+    void booleanLookupByANumberMatchesNoRecord() {
       database.getSchema().createDocumentType("BoolQ9110").createProperty("flag", Type.BOOLEAN);
       database.transaction(() -> {
         database.newDocument("BoolQ9110").set("flag", true).save();
         database.newDocument("BoolQ9110").set("flag", false).save();
       });
       assertThat(database.query("sql", "SELECT count(*) AS c FROM BoolQ9110 WHERE flag = 0.5").next().<Long>getProperty("c"))
-          .isEqualTo(1L);
+          .isEqualTo(0L);
       assertThat(database.query("sql", "SELECT count(*) AS c FROM BoolQ9110 WHERE flag = 4294967296").next().<Long>getProperty("c"))
-          .isEqualTo(1L);
+          .isEqualTo(0L);
       assertThat(database.query("sql", "SELECT count(*) AS c FROM BoolQ9110 WHERE flag = 0").next().<Long>getProperty("c"))
-          .isEqualTo(1L);
+          .isEqualTo(0L);
     }
 
     @Test

@@ -55,7 +55,7 @@ class RaftClusterManager {
    * Since issue #7561 this IS the whole cost of a failed change, which it was not before. Two things made the
    * observed cost ~150 s against a 90 s budget:
    * <ul>
-   *   <li>the shared {@link RaftClient} carries {@code RetryLimited(maxAttempts=60, sleepTime=1s)}, so a single
+   *   <li>the shared {@link RaftClient} retries up to 60 times, about one second apart, so a single
    *       {@code setConfiguration} call blocked for about a minute before throwing;</li>
    *   <li>the deadline was consulted only BETWEEN attempts, so an attempt that ended at t&#8776;89 s started
    *       another one that ran to t&#8776;150 s.</li>
@@ -926,7 +926,7 @@ class RaftClusterManager {
    */
   private void setConfigurationWithRetry(final MembershipChange change, final String operationDesc, final String hint) {
     // A client of this operation's own, so one setConfiguration call is bounded by MEMBERSHIP_RETRY_POLICY -
-    // three attempts, so at worst three RPC timeouts - instead of by the shared client's RetryLimited(60, 1s),
+    // three attempts, so at worst three RPC timeouts - instead of by the shared client's sixty,
     // which is what made the deadline below unobservable for a whole minute at a time (issue #7561). Null on a
     // harness that never started a Raft server, and then the shared client is the only one there is.
     //

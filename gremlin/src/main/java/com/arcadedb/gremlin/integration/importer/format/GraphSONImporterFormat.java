@@ -21,7 +21,6 @@ package com.arcadedb.gremlin.integration.importer.format;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.gremlin.io.graphson.ArcadeGraphSONValuesModule;
@@ -45,6 +44,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -94,12 +94,16 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     final Object firstId = firstVertex.opt("id");
     final boolean usesNonRidIds = firstId != null && !isRidFormat(firstId);
 
+    plainMapsForMissingDocumentTypes(lines, database);
+
     if (usesNonRidIds) {
       // Use custom import that handles non-RID IDs
       importWithIdMapping(lines, database, context);
     } else {
       // Standard TinkerPop import for RID-format IDs, or a first line with no id at all. Inside a caller-owned
       // transaction the reader must not commit it (issue #9783): see AbstractTinkerPopImporterFormat.
+      // TinkerPop's GraphSONReader adds each edge bare and then sets its properties one by one, so on this path an edge type
+      // with partitioned bucket selection or a MANDATORY property refuses the edge: unlike createEdges() below (issue #15443)
       completeIncomingEdges(lines);
       final String content = String.join("\n", lines);
       try (final InputStream is = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8))) {
@@ -193,6 +197,121 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
       }
       lines.set(i, vertex.toString());
     }
+  }
+
+  /**
+   * Drops the {@code @type} and {@code @cat} entries of every embedded document whose type the target database does not have,
+   * so it is imported as a plain map, as the GraphML import does (issue #14894).
+   * <p>
+   * The export writes an embedded document as the map {@code toMap(true)} answers (issue #13043), {@code @type} included, but
+   * GraphSON carries no schema. Set on a vertex or an edge, a map with an {@code @type} entry is turned into an embedded document
+   * of that type, so a type the target lacks failed the whole import with "Type with name '...' was not found". Only the maps the
+   * engine turns into a document are looked at: a property value, and the values of such a map (a nested document). A map in a
+   * list, or the value of a plain map, is stored as it is and left as it is. A type the target has is left alone, so the map still
+   * becomes an embedded document of it. Only the lines that change are written back.
+   */
+  static void plainMapsForMissingDocumentTypes(final List<String> lines, final DatabaseInternal database) {
+    for (int n = 0; n < lines.size(); n++) {
+      final String line = lines.get(n);
+      // A TYPED MAP WRITES ITS "@type" KEY AS A LIST ITEM, FOLLOWED BY A COMMA; AN UNTYPED FILE HAS NO "@value" WRAPPERS AT ALL
+      if (!hasTypeKeyAsListItem(line) && (line.contains("\"@value\"") || !line.contains("\"@type\"")))
+        continue;
+      final JSONObject element = new JSONObject(line);
+      boolean changed = plainPropertyValues(element.getJSONObject("properties", null), true, database);
+      for (final String direction : new String[] { "outE", "inE" }) {
+        final JSONObject edges = element.getJSONObject(direction, null);
+        if (edges != null)
+          for (final String label : edges.keySet()) {
+            final JSONArray entries = edges.getJSONArray(label, null);
+            if (entries != null)
+              for (int i = 0; i < entries.length(); i++)
+                if (entries.get(i) instanceof JSONObject edge)
+                  changed |= plainPropertyValues(edge.getJSONObject("properties", null), false, database);
+          }
+      }
+      if (changed)
+        lines.set(n, element.toString());
+    }
+  }
+
+  /**
+   * Whether {@code line} holds the text {@code "@type"} followed by a comma, whitespace allowed in between: the key of a typed
+   * {@code g:Map}, whose {@code @value} is the flat list of its keys and values. The {@code "@type"} key of a typed value wrapper
+   * is followed by a colon instead, so the lines with no typed map are skipped without being parsed, whoever wrote the file.
+   */
+  static boolean hasTypeKeyAsListItem(final String line) {
+    final int length = line.length();
+    for (int i = line.indexOf("\"@type\""); i > -1; i = line.indexOf("\"@type\"", i + 1)) {
+      int next = i + 7;
+      while (next < length && Character.isWhitespace(line.charAt(next)))
+        ++next;
+      if (next < length && line.charAt(next) == ',')
+        return true;
+    }
+    return false;
+  }
+
+  /** A vertex property is a list of {@code {id, value}} entries, an edge property is the value itself. */
+  private static boolean plainPropertyValues(final JSONObject properties, final boolean vertex, final DatabaseInternal database) {
+    if (properties == null)
+      return false;
+    boolean changed = false;
+    for (final String name : properties.keySet()) {
+      final Object value = properties.get(name);
+      if (vertex && value instanceof JSONArray entries) {
+        for (int i = 0; i < entries.length(); i++)
+          if (entries.get(i) instanceof JSONObject entry)
+            changed |= plainDocument(entry.has("value") ? entry.get("value") : entry, database);
+      } else
+        changed |= plainDocument(value, database);
+    }
+    return changed;
+  }
+
+  /**
+   * {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a typed {@code g:Map} or, in an
+   * untyped file, a JSON object. Its values sit there too when it has an {@code @type} entry.
+   */
+  private static boolean plainDocument(final Object value, final DatabaseInternal database) {
+    if (!(value instanceof JSONObject json))
+      return false;
+
+    if (!json.has("@value")) {
+      // UNTYPED: THE OBJECT IS THE MAP
+      if (!(json.opt("@type") instanceof String typeName))
+        return false;
+      boolean changed = false;
+      if (!database.getSchema().existsType(typeName)) {
+        json.remove("@type");
+        json.remove("@cat");
+        changed = true;
+      }
+      for (final String key : json.keySet())
+        changed |= plainDocument(json.get(key), database);
+      return changed;
+    }
+
+    // TYPED: ONLY A g:Map, WHOSE "@value" IS THE FLAT LIST OF ITS KEYS AND VALUES
+    if (!"g:Map".equals(json.opt("@type")) || !(json.opt("@value") instanceof JSONArray pairs))
+      return false;
+    String typeName = null;
+    for (int i = 0; i + 1 < pairs.length(); i += 2)
+      if ("@type".equals(pairs.get(i)) && pairs.get(i + 1) instanceof String name)
+        typeName = name;
+    if (typeName == null)
+      return false;
+
+    boolean changed = false;
+    if (!database.getSchema().existsType(typeName))
+      for (int i = (pairs.length() & ~1) - 2; i >= 0; i -= 2)
+        if ("@type".equals(pairs.get(i)) || "@cat".equals(pairs.get(i))) {
+          pairs.remove(i + 1);
+          pairs.remove(i);
+          changed = true;
+        }
+    for (int i = 1; i < pairs.length(); i += 2)
+      changed |= plainDocument(pairs.get(i), database);
+    return changed;
   }
 
   /**
@@ -372,26 +491,25 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         throw new ImportException("Type '" + edgeData.label + "' is not an edge type");
       }
 
-      // Create edge
-      final Vertex outVertex = outRid.asVertex();
-      final MutableEdge edge = outVertex.newEdge(edgeData.label, inRid.asVertex());
+      // The edge is created with its properties in one save (issue #15443): created bare and then updated, it was refused on a
+      // partitioned edge type (the update changes the key of a stored record) and on a MANDATORY property (the create has none)
+      final Map<String, Object> edgeProperties = new LinkedHashMap<>();
 
       // Store original edge ID if present
-      if (edgeData.edgeId != null) {
-        edge.set(ORIGINAL_ID_PROPERTY, String.valueOf(edgeData.edgeId));
-      }
+      if (edgeData.edgeId != null)
+        edgeProperties.put(ORIGINAL_ID_PROPERTY, String.valueOf(edgeData.edgeId));
 
       // Copy edge properties
       if (edgeData.properties != null) {
         for (final String propName : edgeData.properties.keySet()) {
           final Object propValue = extractPropertyValue(edgeData.properties, propName);
-          if (propValue != null) {
-            edge.set(propName, propValue);
-          }
+          if (propValue != null)
+            edgeProperties.put(propName, propValue);
         }
       }
 
-      edge.save();
+      final Vertex outVertex = outRid.asVertex();
+      outVertex.newEdge(edgeData.label, inRid.asVertex(), edgeProperties);
       context.createdEdges.incrementAndGet();
       // createVertices() above already counts context.parsed once per vertex actually created, so this pass adds
       // one per edge actually created, matching the TinkerPop-reader route's context.parsed = createdVertices +

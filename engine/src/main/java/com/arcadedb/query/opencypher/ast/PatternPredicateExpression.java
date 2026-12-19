@@ -42,7 +42,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Represents a pattern predicate expression in a WHERE clause.
@@ -391,7 +390,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     // A relationship with no property map and no inline WHERE is decided by the edge segment alone: the neighbour RID sits
     // beside the edge RID, so no edge record is loaded to compare its endpoint (issue #9203)
     final boolean segmentOnly = relPattern == null
-        || (!relPattern.hasProperties() && relPattern.getPropertiesParameterName() == null && !relPattern.hasWhereExpression());
+        || (!relPattern.hasProperties() && !relPattern.hasWhereExpression());
     long walked = 0;
     WorkGuard guard = null;
 
@@ -607,16 +606,8 @@ public class PatternPredicateExpression implements BooleanExpression {
     if (relPattern == null || !relPattern.hasProperties())
       return true;
 
-    Map<String, Object> properties = relPattern.getProperties();
-    final String paramName = relPattern.getPropertiesParameterName();
-    if ((properties == null || properties.isEmpty()) && paramName != null && context != null && context.getInputParameters() != null) {
-      // Properties supplied as a bare parameter, e.g. -[:R $props]->
-      final Object paramValue = context.getInputParameters().get(paramName);
-      if (paramValue instanceof Map)
-        properties = (Map<String, Object>) paramValue;
-    }
-
-    return InlineProperties.matches(edge, properties, row, context);
+    // A bare parameter map, -[:R $props]->, never reaches here: the parser refuses it in a pattern expression (issue #15548)
+    return InlineProperties.matches(edge, relPattern.getProperties(), row, context);
   }
 
   /**

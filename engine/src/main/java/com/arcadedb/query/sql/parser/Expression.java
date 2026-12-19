@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
@@ -478,7 +479,10 @@ public class Expression extends SimpleNode {
     if (arrayConcatExpression != null && arrayConcatExpression.isAggregate(context)) {
       return true;
     }
-    return json != null && json.isAggregate(context);
+    if (json != null && json.isAggregate(context))
+      return true;
+    // a parenthesised condition over an aggregate: (count(*) = 3) (issue #14846)
+    return whereCondition != null && whereCondition.isAggregate(context);
   }
 
   public Expression splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
@@ -506,6 +510,8 @@ public class Expression extends SimpleNode {
       }
       if (json != null)
         result.json = json.splitForAggregation(aggregateSplit, context);
+      if (whereCondition != null)
+        result.whereCondition = whereCondition.splitForAggregation(aggregateSplit, context);
 
       return result;
     } else {
@@ -638,7 +644,7 @@ public class Expression extends SimpleNode {
     if (mathExpression != null) {
       mathExpression.applyRemove(result, context);
     } else {
-      throw new CommandExecutionException("Cannot apply REMOVE " + this);
+      throw new CommandSemanticException("Cannot apply REMOVE " + this);
     }
   }
 
