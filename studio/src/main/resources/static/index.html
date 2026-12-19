@@ -288,10 +288,38 @@
           </div>
           <div class="modal-body">
             <div class="graph-path-endpoints">
-              <div><span class="graph-path-end-label">From</span> <strong id="graphPathFrom"></strong></div>
+              <div class="graph-path-endpoint">
+                <span class="graph-path-end-label">From</span> <strong id="graphPathFrom"></strong>
+                <button type="button" class="btn btn-sm btn-link" data-on-click="graphPathFindFrom" aria-label="Find the From vertex by name"><i class="fa fa-search"></i> Find</button>
+              </div>
               <button type="button" class="btn btn-sm btn-outline-secondary" data-on-click="graphPathSwap" title="Swap From and To"><i class="fa fa-exchange-alt"></i> Swap</button>
-              <div><span class="graph-path-end-label">To</span> <strong id="graphPathTo"></strong></div>
+              <div class="graph-path-endpoint">
+                <span class="graph-path-end-label">To</span> <strong id="graphPathTo"></strong>
+                <button type="button" class="btn btn-sm btn-link" data-on-click="graphPathFindTo" aria-label="Find the To vertex by name"><i class="fa fa-search"></i> Find</button>
+              </div>
             </div>
+
+            <section id="graphPathFind" class="graph-path-find" aria-labelledby="graphPathFindTitle" hidden>
+              <div class="d-flex justify-content-between align-items-center">
+                <h6 id="graphPathFindTitle" class="mb-1">Find the <span id="graphPathFindWhich"></span> vertex</h6>
+                <button type="button" class="btn-close" data-on-click="graphPathFindClose" aria-label="Close the finder"></button>
+              </div>
+              <div class="row g-2 align-items-end">
+                <div class="col-sm-5">
+                  <label class="form-label small mb-1" for="graphPathFindText">Name, property value, type or record id</label>
+                  <input id="graphPathFindText" type="search" class="form-control form-control-sm" autocomplete="off" data-enter-click="graphPathFindRun" />
+                </div>
+                <div class="col-sm-4">
+                  <label class="form-label small mb-1" for="graphPathFindSource">Search the database with</label>
+                  <select id="graphPathFindSource" class="form-select form-select-sm"></select>
+                </div>
+                <div class="col-sm-3 d-grid">
+                  <button type="button" id="graphPathFindRun" class="btn btn-sm btn-secondary" data-on-click="graphPathFindSearch"><i class="fa fa-database"></i> Search database</button>
+                </div>
+              </div>
+              <div id="graphPathFindStatus" class="small text-muted mt-1" role="status"></div>
+              <div id="graphPathFindRows" class="graph-path-find-rows list-group list-group-flush"></div>
+            </section>
 
             <section class="graph-path-section" aria-labelledby="graphPathCanvasTitle">
               <h6 id="graphPathCanvasTitle">On canvas</h6>

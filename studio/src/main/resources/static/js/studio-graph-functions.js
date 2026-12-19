@@ -436,16 +436,21 @@ function graphFinderToggleDatabase() {
   $("#graphFinderToggle").attr("aria-expanded", graphFinder.controlsOpen ? "true" : "false");
   if (!graphFinder.controlsOpen) return;
 
+  graphFinderEnsureIndexes(graphFinderFillSources);
+}
+
+/** The full-text indexes of the current database, discovered once per database and only when first wanted. */
+function graphFinderEnsureIndexes(callback) {
   const database = getCurrentDatabase();
   if (graphFinder.indexes !== null && graphFinder.indexesDatabase === database) {
-    graphFinderFillSources();
+    callback(graphFinder.indexes);
     return;
   }
   fetchSchemaTypes(function (types) {
     if (database !== getCurrentDatabase()) return;
     graphFinder.indexes = vecSearchableIndexes(types || []).fulltext;
     graphFinder.indexesDatabase = database;
-    graphFinderFillSources();
+    callback(graphFinder.indexes);
   });
 }
 
@@ -465,41 +470,27 @@ function graphFinderErrorMessage(jqXHR) {
 }
 
 /**
- * The explicit database search. Two steps for a full-text index (the hits, then the vertices behind them) and one for
- * an exact RID. Nothing reaches the canvas from here: the rows only appear in the list, and a failure or a stale
- * answer leaves everything as it was.
+ * Looks vertices up in the database: by an exact RID, or through the full-text index `source` names (two steps: the hits,
+ * then the vertices behind them). Calls done(rows, notice) or fail(message), and neither once isCurrent() is false.
+ * Nothing here touches the canvas.
  */
-function graphFinderSearchDatabase() {
+function graphFinderQueryDatabase(text, source, isCurrent, done, fail) {
   const database = getCurrentDatabase();
-  if (!database || globalCy == null) return;
-
-  const text = graphFinderText();
-  const plan = graphFinderBuildSearch(text, $("#graphFinderSource").val(), typeof vecBounds !== "undefined" ? vecBounds : null);
+  const plan = graphFinderBuildSearch(text, source, typeof vecBounds !== "undefined" ? vecBounds : null);
   if (plan.error) {
-    graphFinderSetNotice(plan.error);
+    fail(plan.error);
     return;
   }
 
-  const token = { seq: ++graphFinder.seq, cy: globalCy, database: database, text: text };
-  graphFinder.cy = globalCy;
-  graphFinderSetNotice("Searching the database...");
-  $("#graphFinderRun").prop("disabled", true);
-
-  const finish = function (rows, notice) {
-    $("#graphFinderRun").prop("disabled", false);
-    if (rows !== null) graphFinder.rows = rows;
-    graphFinder.notice = notice;
-    graphFinderRender();
-  };
-  const fail = function (jqXHR) {
-    if (!graphFinderIsCurrent(token)) return;
-    finish(null, graphFinderErrorMessage(jqXHR));
+  const onFail = function (jqXHR) {
+    if (!isCurrent()) return;
+    fail(graphFinderErrorMessage(jqXHR));
   };
 
   const fetchRows = function (rids) {
     const command = graphFinderFetchCommand(rids);
     if (command === null) {
-      finish([], "No database match");
+      done([], "No database match");
       return;
     }
     jQuery
@@ -512,14 +503,14 @@ function graphFinderSearchDatabase() {
         },
       })
       .done(function (data) {
-        if (!graphFinderIsCurrent(token)) return;
+        if (!isCurrent()) return;
         const rows = graphFinderDatabaseRows(data.result, rids, text);
         const usable = rows.filter(function (r) {
           return r.vertex != null;
         }).length;
-        finish(rows, usable + " of " + rows.length + " database " + (rows.length === 1 ? "match is a vertex" : "matches are vertices"));
+        done(rows, usable + " of " + rows.length + " database " + (rows.length === 1 ? "match is a vertex" : "matches are vertices"));
       })
-      .fail(fail);
+      .fail(onFail);
   };
 
   if (plan.rids) {
@@ -537,12 +528,45 @@ function graphFinderSearchDatabase() {
       },
     })
     .done(function (data) {
-      if (!graphFinderIsCurrent(token)) return;
+      if (!isCurrent()) return;
       const rids = graphFinderDatabaseRids(data, GRAPH_FINDER_DATABASE_LIMIT);
-      if (rids.length === 0) finish([], "No database match");
+      if (rids.length === 0) done([], "No database match");
       else fetchRows(rids);
     })
-    .fail(fail);
+    .fail(onFail);
+}
+
+/**
+ * The explicit database search of the Graph search box. A failure or a stale answer leaves everything as it was, and
+ * the rows only appear in the list.
+ */
+function graphFinderSearchDatabase() {
+  if (!getCurrentDatabase() || globalCy == null) return;
+
+  const text = graphFinderText();
+  const token = { seq: ++graphFinder.seq, cy: globalCy, database: getCurrentDatabase(), text: text };
+  graphFinder.cy = globalCy;
+  graphFinderSetNotice("Searching the database...");
+  $("#graphFinderRun").prop("disabled", true);
+
+  graphFinderQueryDatabase(
+    text,
+    $("#graphFinderSource").val(),
+    function () {
+      return graphFinderIsCurrent(token);
+    },
+    function (rows, notice) {
+      $("#graphFinderRun").prop("disabled", false);
+      graphFinder.rows = rows;
+      graphFinder.notice = notice;
+      graphFinderRender();
+    },
+    function (message) {
+      $("#graphFinderRun").prop("disabled", false);
+      graphFinder.notice = message;
+      graphFinderRender();
+    }
+  );
 }
 
 /** Centres the canvas on a node without changing the zoom, and marks it for a moment so it is found. */
@@ -849,7 +873,9 @@ function graphPathDescribe(walk, isVertexLoaded, isEdgeLoaded) {
 
 // ----- The dialog -----
 
-var graphPath = { seq: 0, cy: null, source: null, target: null, preview: null };
+// The endpoints are RIDs: they are usually the two selected vertices, but either may be chosen by name from the database
+// (Find), in which case it is not on the canvas and `info` remembers what the search said about it.
+var graphPath = { seq: 0, cy: null, source: null, target: null, preview: null, info: {}, find: { which: null, seq: 0, rows: null } };
 
 /** An answer is current only for the request it was asked by: not cancelled, edited, or moved to another database or canvas. */
 function graphPathIsCurrent(token) {
@@ -857,8 +883,12 @@ function graphPathIsCurrent(token) {
 }
 
 function graphPathVertexText(rid) {
+  if (rid == null) return "(choose a vertex)";
   const node = globalCy != null ? globalCy.getElementById(rid) : null;
-  if (node == null || node.empty()) return rid;
+  if (node == null || node.empty()) {
+    const known = graphPath.info[rid];
+    return known ? (known.type ? known.type + " " : "") + (known.label ? known.label + " " : "") + rid + " (not on the canvas)" : rid;
+  }
   const data = node.data();
   const label = data.label || data.fullLabel || "";
   return (data.type ? data.type + " " : "") + (label ? label + " " : "") + rid;
@@ -894,15 +924,18 @@ function graphPathRenderEndpoints() {
 function shortestPath() {
   if (globalCy == null) return;
   const selected = globalCy.nodes(":selected");
-  if (selected.length != 2) {
-    globalAlert("Shortest path", "Select 2 vertices first", "info");
+  if (selected.length > 2) {
+    globalAlert("Shortest path", "Select at most 2 vertices: the others can be chosen by name in the dialog", "info");
     return;
   }
 
   graphPathInvalidate();
   graphPath.cy = globalCy;
-  graphPath.source = selected[0].id();
-  graphPath.target = selected[1].id();
+  graphPath.info = {};
+  // The selected vertices are the endpoints; any that is missing is chosen in the dialog, by name, from the database
+  graphPath.source = selected.length > 0 ? selected[0].id() : null;
+  graphPath.target = selected.length > 1 ? selected[1].id() : null;
+  graphPathFindClose();
   $("#graphPathDirection").val("BOTH");
   $("#graphPathTypes").val("");
   $("#graphPathHops").val(GRAPH_PATH_DEFAULT_HOPS);
@@ -911,6 +944,7 @@ function shortestPath() {
 }
 
 function graphPathSwap() {
+  graphPathFindClose();
   const source = graphPath.source;
   graphPath.source = graphPath.target;
   graphPath.target = source;
@@ -924,15 +958,26 @@ function graphPathHideDialog() {
   if (modal != null) modal.hide();
 }
 
-/** Both endpoints must still be on the canvas the dialog was opened for. */
+/** The canvas the dialog was opened for is still the one showing. */
+function graphPathCanvasIsCurrent() {
+  return globalCy != null && globalCy === graphPath.cy;
+}
+
+/** Both endpoints are chosen, and still on the canvas the dialog was opened for (what the canvas search needs). */
 function graphPathEndpointsLoaded() {
-  return globalCy != null && globalCy === graphPath.cy && globalCy.getElementById(graphPath.source).nonempty() && globalCy.getElementById(graphPath.target).nonempty();
+  return (
+    graphPathCanvasIsCurrent() &&
+    graphPath.source != null &&
+    graphPath.target != null &&
+    globalCy.getElementById(graphPath.source).nonempty() &&
+    globalCy.getElementById(graphPath.target).nonempty()
+  );
 }
 
 /** On canvas: the shortest route among what is loaded, selected; "No path on canvas" when there is none. */
 function graphPathOnCanvas() {
   if (!graphPathEndpointsLoaded()) {
-    graphPathSetStatus("The selected vertices are no longer on the canvas", "text-danger");
+    graphPathSetStatus("Both vertices have to be on the canvas for this. Use Search database to find a route to one that is not.", "text-warning");
     return;
   }
   const dijkstra = globalCy.elements().dijkstra(globalCy.getElementById(graphPath.source));
@@ -1030,8 +1075,12 @@ function graphPathShowRoute(options, path, vertices, edges) {
 
 /** Search database: one request for the route, one more only when the answer did not carry every element of it. */
 function graphPathSearch() {
-  if (!graphPathEndpointsLoaded()) {
-    graphPathSetStatus("The selected vertices are no longer on the canvas", "text-danger");
+  if (!graphPathCanvasIsCurrent()) {
+    graphPathSetStatus("The canvas this was opened from is no longer showing", "text-danger");
+    return;
+  }
+  if (graphPath.source == null || graphPath.target == null) {
+    graphPathSetStatus("Choose both vertices: select them on the canvas or find them by name", "text-danger");
     return;
   }
   const built = graphPathBuildOptions({ direction: $("#graphPathDirection").val(), edgeTypes: $("#graphPathTypes").val(), maxHops: $("#graphPathHops").val() });
@@ -1109,8 +1158,8 @@ function graphPathSearch() {
 
 /** Add path: the missing pieces go onto the canvas, the whole route is highlighted; any refusal leaves the graph as it was. */
 function graphPathAdd() {
-  if (graphPath.preview == null || !graphPathEndpointsLoaded()) {
-    graphPathSetStatus("The selected vertices are no longer on the canvas", "text-danger");
+  if (graphPath.preview == null || !graphPathCanvasIsCurrent()) {
+    graphPathSetStatus("The canvas this was opened from is no longer showing", "text-danger");
     return;
   }
   const result = commitPathPreview(graphPath.preview);
@@ -1122,9 +1171,166 @@ function graphPathAdd() {
   globalNotify("Shortest path", "Added " + result.vertices + (result.vertices === 1 ? " vertex" : " vertices") + " and " + result.edges + (result.edges === 1 ? " edge" : " edges") + " to the canvas", "info");
 }
 
+// ----- Choosing an endpoint by name -----
+//
+// Each endpoint has a Find button. The text is matched against the vertices on the canvas as it is typed (no request), and
+// the explicit Search looks in the database, by exact RID or through a full-text index the user picks, exactly as the
+// Graph search box does: the rows of both are merged by RID. Choosing a row sets the endpoint, loaded or not; the route
+// search then runs between the two RIDs, and Add path puts the endpoints that are missing on the canvas with the route.
+
+function graphPathFindIsCurrent(token) {
+  return token.seq === graphPath.find.seq && token.cy === globalCy && token.database === getCurrentDatabase() && token.text === graphPathFindText();
+}
+
+function graphPathFindText() {
+  return String($("#graphPathFindText").val() || "").trim();
+}
+
+function graphPathFindClose() {
+  graphPath.find = { which: null, seq: graphPath.find.seq + 1, rows: null };
+  $("#graphPathFind").prop("hidden", true);
+}
+
+/** Opens the finder for the From or the To endpoint. */
+function graphPathFindOpen(which) {
+  graphPath.find = { which: which, seq: graphPath.find.seq + 1, rows: null };
+  $("#graphPathFindWhich").text(which === "from" ? "From" : "To");
+  $("#graphPathFindText").val("");
+  $("#graphPathFindRows").empty();
+  $("#graphPathFindStatus").text("");
+  $("#graphPathFindRun").prop("disabled", false);
+  $("#graphPathFind").prop("hidden", false);
+  graphFinderEnsureIndexes(graphPathFindFillSources);
+  $("#graphPathFindText").trigger("focus");
+}
+
+function graphPathFindFrom() {
+  graphPathFindOpen("from");
+}
+
+function graphPathFindTo() {
+  graphPathFindOpen("to");
+}
+
+/** The source choices, as in the Graph search box: the exact RID (only while the text is one) and every full-text index. */
+function graphPathFindFillSources() {
+  const $source = $("#graphPathFindSource");
+  const current = $source.val();
+  const isRid = sqlRid(graphPathFindText()) !== null;
+  const indexes = graphFinder.indexes || [];
+
+  $source.empty();
+  $source.append($("<option>", { value: "rid" }).prop("disabled", !isRid).text("Exact record id"));
+  for (let i = 0; i < indexes.length; i++) $source.append($("<option>", { value: "index:" + indexes[i].name }).text(indexes[i].name));
+
+  let chosen = current;
+  if (!chosen || $source.find("option").filter(function () { return this.value === chosen && !this.disabled; }).length === 0)
+    chosen = isRid ? "rid" : indexes.length > 0 ? "index:" + indexes[0].name : "rid";
+  $source.val(chosen);
+
+  if (graphFinder.indexes !== null && indexes.length === 0 && $("#graphPathFindStatus").text() === "")
+    $("#graphPathFindStatus").text("This database has no full-text index. Only an exact record id (such as #12:0) can be looked up.");
+}
+
+function graphPathFindRowElement(row) {
+  const $row = $("<button>", { type: "button", class: "graph-finder-row list-group-item list-group-item-action" });
+  $row.attr("data-on-click", "graphPathPickEndpoint").attr("data-args", JSON.stringify([row.rid])).attr("data-rid", row.rid);
+  if (row.disabledReason) $row.prop("disabled", true);
+
+  const $line = $("<span>", { class: "graph-finder-line" });
+  if (row.type) $line.append($("<span>", { class: "badge text-bg-secondary graph-finder-type" }).text(row.type));
+  if (row.label) $line.append($("<span>", { class: "graph-finder-label" }).text(row.label));
+  $line.append($("<span>", { class: "graph-finder-rid text-muted" }).text(row.rid));
+  $row.append($line);
+  const facts = (row.snippet ? [row.snippet.field + ": " + row.snippet.value] : []).concat(row.details || []);
+  if (facts.length > 0) $row.append($("<span>", { class: "graph-finder-snippet text-muted" }).text(facts.join(" · ")));
+  $row.append($("<span>", { class: "graph-finder-snippet text-muted" }).text(row.onCanvas ? "on the canvas" : "in the database"));
+  if (row.disabledReason) $row.append($("<span>", { class: "graph-finder-reason text-warning" }).text(row.disabledReason));
+  return $row;
+}
+
+/** The rows for the typed text: the canvas's matches, then the database's rows from the last Search, merged by RID. */
+function graphPathFindRender() {
+  const text = graphPathFindText();
+  const $rows = $("#graphPathFindRows").empty();
+  if (text === "" || globalCy == null) return;
+
+  const nodes = globalCy.nodes().map(function (n) {
+    return n.data();
+  });
+  const local = graphFinderLocalRows(nodes, text, GRAPH_FINDER_ROW_LIMIT);
+  const rows = graphFinderMergeRows(local.rows, graphPath.find.rows || [], function (rid) {
+    return globalCy.getElementById(rid).nonempty();
+  });
+  graphPath.find.shown = rows;
+  if (rows.length === 0) $rows.append($("<div>", { class: "graph-finder-empty text-muted" }).text("No vertex on the canvas matches. Search the database."));
+  for (let i = 0; i < rows.length; i++) $rows.append(graphPathFindRowElement(rows[i]));
+  if (local.total > local.rows.length) $rows.append($("<div>", { class: "graph-finder-empty text-muted" }).text(local.total - local.rows.length + " more on the canvas. Keep typing to narrow the list"));
+}
+
+/** Typing lists the canvas's matches only; what a database search found was for other text, so it goes. */
+function graphPathFindOnInput() {
+  graphPath.find.seq++;
+  graphPath.find.rows = null;
+  $("#graphPathFindStatus").text("");
+  $("#graphPathFindRun").prop("disabled", false);
+  graphPathFindFillSources();
+  graphPathFindRender();
+}
+
+/** The explicit database search for the endpoint being chosen. A failure or a stale answer changes nothing. */
+function graphPathFindSearch() {
+  if (!getCurrentDatabase() || globalCy == null || graphPath.find.which == null) return;
+
+  const text = graphPathFindText();
+  const token = { seq: ++graphPath.find.seq, cy: globalCy, database: getCurrentDatabase(), text: text };
+  $("#graphPathFindStatus").text("Searching the database...");
+  $("#graphPathFindRun").prop("disabled", true);
+
+  graphFinderQueryDatabase(
+    text,
+    $("#graphPathFindSource").val(),
+    function () {
+      return graphPathFindIsCurrent(token);
+    },
+    function (rows, notice) {
+      $("#graphPathFindRun").prop("disabled", false);
+      graphPath.find.rows = rows;
+      $("#graphPathFindStatus").text(notice);
+      graphPathFindRender();
+    },
+    function (message) {
+      $("#graphPathFindRun").prop("disabled", false);
+      $("#graphPathFindStatus").text(message);
+    }
+  );
+}
+
+/** A row was chosen: it becomes the endpoint, whether or not it is on the canvas. */
+function graphPathPickEndpoint(rid) {
+  const safe = sqlRid(rid);
+  if (safe === null || graphPath.find.which == null) return;
+  const other = graphPath.find.which === "from" ? graphPath.target : graphPath.source;
+  if (safe === other) {
+    $("#graphPathFindStatus").text("That is the other endpoint: choose a different vertex");
+    return;
+  }
+
+  const rows = graphPath.find.shown || [];
+  for (let i = 0; i < rows.length; i++) if (rows[i].rid === safe) graphPath.info[safe] = { type: rows[i].type, label: rows[i].label };
+  if (graphPath.find.which === "from") graphPath.source = safe;
+  else graphPath.target = safe;
+
+  graphPathFindClose();
+  graphPathInvalidate();
+  graphPathRenderEndpoints();
+}
+
 $(document).on("input change", "#graphPathDirection, #graphPathTypes, #graphPathHops", graphPathInvalidate);
+$(document).on("input", "#graphPathFindText", graphPathFindOnInput);
 document.addEventListener("hidden.bs.modal", function (event) {
   if (event.target.id === "graphPathModal") {
+    graphPathFindClose();
     graphPathInvalidate();
     graphPath.cy = null;
   }

@@ -251,9 +251,11 @@ function appendToGraph(newResult, options) {
  * its maps and counters, the type styles and the selection are exactly as they were.
  *
  * What is missing is decided here, from the canvas as it is NOW, not from what the preview showed: the preview may be
- * older than an edit. Before anything is touched the endpoints, the edges' endpoints and globalGraphMaxResult are
- * checked again. The new vertices are positioned along the line between the endpoints (no layout runs, so nothing
- * that is loaded or pinned moves), added with the edges in one batch, and only after the canvas accepted them are
+ * older than an edit. Before anything is touched the edges' endpoints and globalGraphMaxResult are checked again. An
+ * endpoint that was chosen by name and is not on the canvas is added like any other missing vertex. The new vertices
+ * are positioned along the line between the endpoints when both are loaded, otherwise in a row from the one that is
+ * (or around the middle of the view when neither is); no layout runs, so nothing that is loaded or pinned moves. They
+ * are added with the edges in one batch, and only after the canvas accepted them are
  * the result arrays, the RID map and the counts published.
  */
 function commitPathPreview(preview) {
@@ -262,7 +264,7 @@ function commitPathPreview(preview) {
   const onCanvas = function (rid) {
     return globalCy.getElementById(rid).nonempty();
   };
-  if (!onCanvas(preview.source) || !onCanvas(preview.target)) return { ok: false, error: "An endpoint of the path is no longer on the canvas" };
+  const endpointWasMissing = !onCanvas(preview.source) || !onCanvas(preview.target);
 
   const missingVertices = [];
   const missingEdges = [];
@@ -308,18 +310,38 @@ function commitPathPreview(preview) {
   const added = [];
 
   try {
-    const from = globalCy.getElementById(preview.source).position();
-    const to = globalCy.getElementById(preview.target).position();
-    const length = Math.hypot(to.x - from.x, to.y - from.y);
+    const sourceNode = globalCy.getElementById(preview.source);
+    const targetNode = globalCy.getElementById(preview.target);
+    const bothLoaded = sourceNode.nonempty() && targetNode.nonempty();
     const spacing = (globalGraphSettings.nodeSize || 25) * 3;
+    const extent = globalCy.extent();
+    // Where the row of new vertices starts when an endpoint is not loaded: the one that is, else the middle of the view
+    const anchor = sourceNode.nonempty()
+      ? { x: sourceNode.position().x, y: sourceNode.position().y, index: 0 }
+      : targetNode.nonempty()
+        ? { x: targetNode.position().x, y: targetNode.position().y, index: hops }
+        : { x: (extent.x1 + extent.x2) / 2, y: (extent.y1 + extent.y2) / 2, index: hops / 2 };
+    const from = bothLoaded ? sourceNode.position() : anchor;
+    const to = bothLoaded ? targetNode.position() : anchor;
+    const length = Math.hypot(to.x - from.x, to.y - from.y);
+    const taken = bothLoaded
+      ? []
+      : globalCy.nodes().map(function (n) {
+          return n.position();
+        });
 
     const nodes = [];
     for (let i = 0; i < missingVertices.length; i++) {
       const vertex = missingVertices[i].vertex;
       // Evenly along the line from one endpoint to the other; with both endpoints on one spot, in a row from it
       const t = missingVertices[i].index / hops;
-      const position =
-        length < 1 ? { x: from.x + spacing * missingVertices[i].index, y: from.y } : { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+      let position;
+      if (!bothLoaded) {
+        // A row from the anchor, one step per hop, clear of what is already there
+        position = graphFinderFreePosition({ x: anchor.x + (missingVertices[i].index - anchor.index) * spacing, y: anchor.y }, taken, spacing);
+        taken.push(position);
+      } else if (length < 1) position = { x: from.x + spacing * missingVertices[i].index, y: from.y };
+      else position = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
       assignTypeColor(vertex.t);
       assignProperties(vertex);
       nodes.push({ group: "nodes", data: createVertex(vertex), classes: vertex["t"], position: position });
@@ -332,6 +354,8 @@ function commitPathPreview(preview) {
     }
 
     graphOperationInBatch(function () {
+      // Nothing stays selected while the route is added: a lone selected vertex would open its record editor when the batch ends
+      globalCy.elements(":selected").unselect();
       for (let i = 0; i < nodes.length; i++) {
         globalCy.add(nodes[i]);
         added.push(nodes[i].data.id);
@@ -382,6 +406,9 @@ function commitPathPreview(preview) {
     globalCy.elements(":selected").unselect();
     route.select();
   });
+
+  // An endpoint that was not on the canvas may be out of view: show the route
+  if (endpointWasMissing) globalCy.fit(globalCy.elements(":selected"), 80);
 
   updateGraphStatus(null);
   return { ok: true, vertices: missingVertices.length, edges: missingEdges.length };

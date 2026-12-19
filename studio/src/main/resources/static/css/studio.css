@@ -5147,6 +5147,7 @@ body.col-resizing * {
 
 .graph-finder-notice:not(:empty) {
   margin-top: 6px;
+}
 
 /* Shortest path dialog */
 .graph-path-endpoints {
@@ -5203,4 +5204,24 @@ body.col-resizing * {
 .graph-path-rid {
   font-family: monospace;
   font-size: 0.8rem;
+}
+
+/* Shortest path: choosing an endpoint by name */
+.graph-path-endpoint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.graph-path-find {
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+}
+
+.graph-path-find-rows {
+  max-height: 220px;
+  overflow-y: auto;
 }
