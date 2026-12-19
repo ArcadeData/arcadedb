@@ -946,6 +946,20 @@ body.col-resizing * {
   text-overflow: ellipsis;
 }
 
+/* "Truncate columns": a long value is cut with an ellipsis by the width of its cell, not by character count, so widening a
+   column shows more of the text. Until the user resizes a column the cell is capped at about 30 characters; a resized
+   (fixed layout) table is governed by the column width alone. */
+#tab-table .table.truncate-cells tbody td {
+  max-width: 30ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#tab-table .table.truncate-cells.col-resized tbody td {
+  max-width: none;
+}
+
 #tab-table .table tbody tr:hover {
   background-color: var(--table-hover);
 }
