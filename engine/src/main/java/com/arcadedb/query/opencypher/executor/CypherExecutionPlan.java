@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -852,6 +854,7 @@ public class CypherExecutionPlan {
         for (int i = 0; i < branches.size(); i++) {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
               expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody);
+          CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
           branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
         }
@@ -2363,6 +2366,7 @@ public class CypherExecutionPlan {
       else {
         final CypherExecutionPlan foldedPlan = new CypherExecutionPlan(database, foldedStatement, parameters, configuration, null,
             expressionEvaluator);
+        CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.FOLDED_COUNT, foldedStatement);
         foldedPlan.pipelinePlan = this;
         folded = Optional.of(foldedPlan);
       }
@@ -2408,6 +2412,7 @@ public class CypherExecutionPlan {
     for (final CypherStatement part : parts) {
       final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
           expressionEvaluator);
+      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
       counted.add(new ProductCountStep.Part() {
         @Override
         public long count(final CommandContext ctx) {

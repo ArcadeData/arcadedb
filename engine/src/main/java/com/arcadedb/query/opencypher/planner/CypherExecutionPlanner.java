@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.planner;
 
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
@@ -55,6 +56,8 @@ public class CypherExecutionPlanner {
   private final Map<String, Object> parameters;
   private final ExpressionEvaluator expressionEvaluator;
   private final String              queryText;
+  /** Why the optimizer had no plan, for the {@link CypherPlanningObserver}; null after a plan or when optimize() is overridden. */
+  private       OptimizerDecline decline;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
                                 final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator) {
@@ -100,7 +103,8 @@ public class CypherExecutionPlanner {
     // Use optimizer for applicable queries
     // Currently: Simple MATCH queries with basic patterns
     // Future: Expand to more complex queries
-    if (legacyRoute() == null) {
+    final LegacyRoute route = legacyRoute();
+    if (route == null) {
       try {
         physicalPlan = optimize();
       } catch (final RuntimeException e) {
@@ -112,13 +116,21 @@ public class CypherExecutionPlanner {
       }
     }
 
+    final CypherPlanningObserver observer = CypherPlanningObserver.installed();
+    if (observer != null)
+      observer.routed(database, statement, parameters, queryText, route, physicalPlan == null ? decline : null, optimizerFailure != null,
+          physicalPlan);
+
     return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
         optimizerFailure);
   }
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
   protected PhysicalPlan optimize() {
-    return new CypherOptimizer(database, statement, parameters).optimize();
+    final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters);
+    final PhysicalPlan plan = optimizer.optimize();
+    decline = optimizer.getDecline();
+    return plan;
   }
 
   /**
