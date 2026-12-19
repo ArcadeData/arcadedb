@@ -18,11 +18,14 @@
  */
 package com.arcadedb.integration.backup;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -31,6 +34,8 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.ZipFile;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -59,6 +64,8 @@ class BackupDigestTest extends TestHelper {
 
   @AfterEach
   void cleanBackupDirectory() {
+    FileUtils.TEST_FILE_SYNC_HOOK = null;
+    GlobalConfiguration.FILE_SYNC.reset();
     FileUtils.deleteRecursively(DIRECTORY.toFile());
   }
 
@@ -78,13 +85,105 @@ class BackupDigestTest extends TestHelper {
     assertThat(Files.readString(DIRECTORY.resolve("nightly.sha256"))).isEqualTo(sha256(DIRECTORY.resolve("nightly")));
   }
 
-  @Test
-  void digestOfAnEncryptedArchiveIsTheOneOfTheFileOnDisk() throws Exception {
-    final Backup backup = backup(ARCHIVE_NAME);
+  /** 0 is the single threaded archive writer, 2 the parallel one. */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 2 })
+  void digestOfAPlainArchiveIsTheOneOfTheFileOnDisk(final int compressionThreads) throws Exception {
+    backup(ARCHIVE_NAME).setCompressionThreads(compressionThreads).backupDatabase();
+
+    assertThat(Files.readString(DIGEST)).isEqualTo(sha256(ARCHIVE));
+  }
+
+  /** The salt and the IV in front of the encrypted bytes are part of the file, so they are part of its digest. */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 2 })
+  void digestOfAnEncryptedArchiveIsTheOneOfTheFileOnDisk(final int compressionThreads) throws Exception {
+    final Backup backup = backup(ARCHIVE_NAME).setCompressionThreads(compressionThreads);
     backup.settings.encryptionKey = "secret15629";
     backup.backupDatabase();
 
     assertThat(Files.readString(DIGEST)).isEqualTo(sha256(ARCHIVE));
+  }
+
+  /**
+   * The sweep of stale partial archives takes one that is no longer written for what a crash left, so a backup may not spend time
+   * on a complete partial archive, as it did when it read it again to hash it. The check runs for every chunk the backup reads.
+   */
+  @Test
+  void theCompleteArchiveIsNotReadAgainToHashIt() throws Exception {
+    final AtomicInteger checks = new AtomicInteger();
+    final AtomicInteger checksOnACompleteArchive = new AtomicInteger();
+    final Backup backup = backup(ARCHIVE_NAME);
+    backup.settings.abortCheck = () -> {
+      checks.incrementAndGet();
+      try (final ZipFile ignored = new ZipFile(ARCHIVE + ".partial")) {
+        checksOnACompleteArchive.incrementAndGet();
+      } catch (final IOException e) {
+        // STILL BEING WRITTEN
+      }
+    };
+
+    backup.backupDatabase();
+
+    assertThat(checks.get()).as("the check must have run, or this proves nothing").isPositive();
+    assertThat(checksOnACompleteArchive.get()).isZero();
+  }
+
+  /** The digest is auxiliary: the backup is worth more without one than not at all. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aDigestThatCannotBeWrittenDoesNotFailTheBackup(final boolean overwrite) throws Exception {
+    if (overwrite) {
+      Files.writeString(ARCHIVE, "the previous archive");
+      Files.writeString(DIGEST, OTHER_DIGEST);
+    }
+    final AtomicBoolean failed = new AtomicBoolean();
+    onDigestSync(() -> {
+      failed.set(true);
+      throw new IOException("no space left, injected by issue #15629");
+    });
+
+    final Backup backup = backup(ARCHIVE_NAME);
+    backup.settings.overwriteFile = overwrite;
+    backup.backupDatabase();
+
+    assertThat(failed).as("the fixture must have run, or this proves nothing").isTrue();
+    assertDirectoryHolds(ARCHIVE_NAME);
+    try (final ZipFile archive = new ZipFile(ARCHIVE.toFile())) {
+      assertThat(archive.getEntry("schema.json")).isNotNull();
+    }
+  }
+
+  /** A digest left by another archive that cannot be removed would be attached to this one: a directory with content is refused. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aLeftoverDigestThatCannotBeRemovedFailsTheBackup(final boolean overwrite) throws Exception {
+    Files.createDirectories(DIGEST.resolve("not-empty"));
+    if (overwrite)
+      Files.writeString(ARCHIVE, "the previous archive");
+
+    final Backup backup = backup(ARCHIVE_NAME);
+    backup.settings.overwriteFile = overwrite;
+
+    assertThatThrownBy(backup::backupDatabase).isInstanceOf(BackupException.class).hasStackTraceContaining("cannot be removed");
+    if (overwrite) {
+      assertDirectoryHolds(ARCHIVE_NAME, ARCHIVE_NAME + ".sha256");
+      assertThat(Files.readString(ARCHIVE)).as("the previous archive is left as it was").isEqualTo("the previous archive");
+    } else
+      assertDirectoryHolds(ARCHIVE_NAME + ".sha256");
+  }
+
+  /** Not removable after the failed write either: without -o the archive is not published yet, so the backup still fails. */
+  @Test
+  void aDigestThatCannotBeWrittenNorRemovedFailsTheBackup() throws Exception {
+    onDigestSync(() -> {
+      Files.delete(DIGEST);
+      Files.createDirectories(DIGEST.resolve("not-empty"));
+      throw new IOException("injected by issue #15629");
+    });
+
+    assertThatThrownBy(() -> backup(ARCHIVE_NAME).backupDatabase()).hasStackTraceContaining("cannot be removed");
+    assertDirectoryHolds(ARCHIVE_NAME + ".sha256");
   }
 
   @Test
@@ -166,6 +265,23 @@ class BackupDigestTest extends TestHelper {
 
   private Backup backup(final String name) {
     return new Backup(database, name).setDirectory(DIRECTORY.toString()).setVerboseLevel(0);
+  }
+
+  private interface IoAction {
+    void run() throws IOException;
+  }
+
+  /** Runs {@code action} once the digest file has been written and before it is synced. */
+  private static void onDigestSync(final IoAction action) {
+    GlobalConfiguration.FILE_SYNC.setValue(true);
+    FileUtils.TEST_FILE_SYNC_HOOK = path -> {
+      if (path.equals(DIGEST.toAbsolutePath()))
+        try {
+          action.run();
+        } catch (final IOException e) {
+          throw new UncheckedIOException(e);
+        }
+    };
   }
 
   private static void assertDirectoryHolds(final String... names) {
