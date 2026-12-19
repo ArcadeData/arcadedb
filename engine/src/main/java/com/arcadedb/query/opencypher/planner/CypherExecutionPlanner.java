@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
@@ -53,13 +54,24 @@ public class CypherExecutionPlanner {
   private final CypherStatement     statement;
   private final Map<String, Object> parameters;
   private final ExpressionEvaluator expressionEvaluator;
+  private final String              queryText;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
                                 final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator) {
+    this(database, statement, parameters, expressionEvaluator, null);
+  }
+
+  /**
+   * @param queryText the query as {@link OptimizerFailures} reports it, null when the caller has none
+   */
+  public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
+                                final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator,
+                                final String queryText) {
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
     this.expressionEvaluator = expressionEvaluator;
+    this.queryText = queryText;
   }
 
   /**
@@ -83,22 +95,30 @@ public class CypherExecutionPlanner {
     }
 
     PhysicalPlan physicalPlan = null;
+    Exception optimizerFailure = null;
 
     // Use optimizer for applicable queries
     // Currently: Simple MATCH queries with basic patterns
     // Future: Expand to more complex queries
     if (shouldUseOptimizer()) {
       try {
-        final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters);
-        physicalPlan = optimizer.optimize();
-      } catch (final Exception e) {
-        // If optimization fails, fall back to non-optimized execution
-        // This ensures backward compatibility during Phase 4 rollout
-        physicalPlan = null;
+        physicalPlan = optimize();
+      } catch (final RuntimeException e) {
+        if (GlobalConfiguration.OPENCYPHER_OPTIMIZER_STRICT.getValueAsBoolean())
+          throw e;
+        // The step pipeline answers the query all the same, but a bug of the optimizer must not go unseen (issue #15585)
+        OptimizerFailures.record(e, queryText);
+        optimizerFailure = e;
       }
     }
 
-    return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator);
+    return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
+        optimizerFailure);
+  }
+
+  /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
+  protected PhysicalPlan optimize() {
+    return new CypherOptimizer(database, statement, parameters).optimize();
   }
 
   /**
@@ -114,9 +134,7 @@ public class CypherExecutionPlanner {
     // Create execution plans for each subquery
     final List<CypherExecutionPlan> subqueryPlans = new ArrayList<>();
     for (final CypherStatement subquery : unionStatement.getQueries()) {
-      final CypherExecutionPlanner subPlanner = new CypherExecutionPlanner(database, subquery, parameters,
-          expressionEvaluator);
-      subqueryPlans.add(subPlanner.buildExecutionPlan(configuration));
+      subqueryPlans.add(branchPlanner(subquery).buildExecutionPlan(configuration));
     }
 
     // Determine if all unions are UNION ALL (no deduplication needed)
@@ -125,6 +143,11 @@ public class CypherExecutionPlanner {
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
         subqueryPlans, removeDuplicates);
+  }
+
+  /** The planner of one branch of a UNION. */
+  protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
+    return new CypherExecutionPlanner(database, branch, parameters, expressionEvaluator, queryText);
   }
 
   /**

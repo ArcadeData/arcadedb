@@ -86,7 +86,7 @@ public class MoveVertexReplacementStep extends AbstractExecutionStep {
     };
   }
 
-  private static String notAVertexMessage(final Result item) {
+  static String notAVertexMessage(final Result item) {
     final Document record = item.getElement().orElse(null);
     if (record == null)
       return "MOVE VERTEX cannot move " + item + ": it is not a vertex";

@@ -23,6 +23,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.query.sql.parser.ConstantOperandConversion;
 import com.arcadedb.query.sql.parser.OperandComparison;
 import com.arcadedb.schema.Type;
@@ -86,6 +87,16 @@ public class QueryOperatorEquals {
 
     if (left == right)
       return true;
+
+    // Two parallel lightweight edges of one type over the same ordered pair share their RID, the triple (type, out, in), but
+    // are two relationships, as they are for openCypher and SQL DISTINCT (#10008, #12132): the RID cannot tell them apart and
+    // LightEdgeRID.isSameEdge can (issue #14858). Any other pair keeps the RID equality of the branches below
+    final LightEdgeRID leftEdge = lightEdgeOf(left);
+    if (leftEdge != null) {
+      final LightEdgeRID rightEdge = lightEdgeOf(right);
+      if (rightEdge != null)
+        return LightEdgeRID.isSameEdge(leftEdge, rightEdge);
+    }
 
     // A java.util.Calendar (a supported arcadedb.dateImplementation / dateTimeImplementation, or a parameter) is its
     // instant on either side, as the index key and BinaryComparator.compareTo read it. Its runtime class GregorianCalendar
@@ -195,6 +206,21 @@ public class QueryOperatorEquals {
     } catch (final Exception ignore) {
       return false;
     }
+  }
+
+  /**
+   * The identity of {@code value} when it is a lightweight edge, as a record or as the row that holds one, otherwise null. Costs a
+   * value that is no record two type checks.
+   */
+  private static LightEdgeRID lightEdgeOf(final Object value) {
+    final RID identity;
+    if (value instanceof Identifiable identifiable)
+      identity = identifiable.getIdentity();
+    else if (value instanceof Result result && result.isElement())
+      identity = result.getElement().get().getIdentity();
+    else
+      return null;
+    return identity instanceof LightEdgeRID light ? light : null;
   }
 
   /** A collection, or an array that is a sequence of values: any array but a {@code byte[]}, which is a BINARY scalar. */

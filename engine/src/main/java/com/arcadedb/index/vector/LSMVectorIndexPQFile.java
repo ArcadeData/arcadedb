@@ -23,7 +23,6 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.FileUtils;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
-import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 
@@ -257,10 +256,10 @@ public class LSMVectorIndexPQFile {
 
       // Write using JVector's native serialization with IndexWriter
       try (SimpleFileIndexWriter writer = new SimpleFileIndexWriter(temporary)) {
-        // Write ProductQuantization codebook first
-        pq.write(writer, OnDiskGraphIndex.CURRENT_VERSION);
-        // Write encoded vectors
-        vectors.write(writer, OnDiskGraphIndex.CURRENT_VERSION);
+        // Write ProductQuantization codebook first, then the encoded vectors, in the format the graph file is written in:
+        // pinned, never the library's current one (issue #15575)
+        pq.write(writer, LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION);
+        vectors.write(writer, LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION);
         // Before the identity, which stays the last 16 bytes of the file
         if (stats != null) {
           writer.writeLong(CODEBOOK_STATS_MAGIC);

@@ -37,11 +37,11 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.trigger.JavaTrigger;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
-import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -51,7 +51,6 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -1140,9 +1139,8 @@ class SchemaLoadConsistencyTest {
   @Nested
   class SchemaReloadRetiresSupersededVectorIndex extends TestHelper {
 
-    private static final String TYPE_NAME           = "Issue8310Doc";
-    private static final String INDEX_NAME          = TYPE_NAME + "[embedding]";
-    private static final String TIMER_THREAD_PREFIX = "VectorIndex-InactivityTimer-";
+    private static final String TYPE_NAME  = "Issue8310Doc";
+    private static final String INDEX_NAME = TYPE_NAME + "[embedding]";
 
     @Override
     protected void beginTest() {
@@ -1171,7 +1169,7 @@ class SchemaLoadConsistencyTest {
     void aFullLoadRetiresTheVectorIndexItSupersedes() throws Exception {
       final LocalSchema schema = schema();
       final IndexInternal before = bucketLevelVectorIndex(schema);
-      assertThat(timerThreadsOf(before)).as("the fixture must arm the inactivity timer it then expects gone").hasSize(1);
+      assertThat(isArmed(before)).as("the fixture must arm the inactivity timer it then expects gone").isTrue();
 
       schema.load(ComponentFile.MODE.READ_WRITE, true);
 
@@ -1186,7 +1184,7 @@ class SchemaLoadConsistencyTest {
     void anIncrementalRefreshRetiresTheVectorIndexItReplaces() throws Exception {
       final LocalSchema schema = schema();
       final IndexInternal before = bucketLevelVectorIndex(schema);
-      assertThat(timerThreadsOf(before)).as("the fixture must arm the inactivity timer it then expects gone").hasSize(1);
+      assertThat(isArmed(before)).as("the fixture must arm the inactivity timer it then expects gone").isTrue();
 
       assertThat(schema.loadIncremental(ComponentFile.MODE.READ_WRITE, Set.of(), Set.of(before.getFileIds().getFirst())))
           .as("the refresh must have been expressible incrementally")
@@ -1209,7 +1207,7 @@ class SchemaLoadConsistencyTest {
 
       assertThat(bucketLevelVectorIndex(schema)).as("an untouched index keeps its instance").isSameAs(before);
       assertThat(before.isValid()).as("the instance still serving must not be released").isTrue();
-      assertThat(timerThreadsOf(before)).as("and its inactivity timer must still be armed").hasSize(1);
+      assertThat(isArmed(before)).as("and its inactivity timer must still be armed").isTrue();
       assertThat(neighbors()).containsExactly("a");
     }
 
@@ -1222,15 +1220,12 @@ class SchemaLoadConsistencyTest {
     void aWriteToARetiredInstanceDoesNotArmItsTimerAgain() {
       final IndexInternal index = bucketLevelVectorIndex(schema());
       index.onSuperseded();
-      Awaitility.await("the retired instance's inactivity timer thread exits")
-          .atMost(Duration.ofSeconds(10))
-          .pollInterval(Duration.ofMillis(20))
-          .untilAsserted(() -> assertThat(timerThreadsOf(index)).isEmpty());
+      assertThat(isArmed(index)).as("the retired instance must not stay armed").isFalse();
 
       database.transaction(() ->
           database.newDocument(TYPE_NAME).set("name", "d").set("embedding", new float[] { 1.0f, 1.0f, 0.0f }).save());
 
-      assertThat(timerThreadsOf(index)).as("a retired instance must not arm the timer again").isEmpty();
+      assertThat(isArmed(index)).as("a retired instance must not arm the timer again").isFalse();
       assertThat(neighbors()).as("and the write itself still lands").containsExactly("a");
     }
 
@@ -1241,35 +1236,27 @@ class SchemaLoadConsistencyTest {
     @Test
     void droppingTheIndexStopsItsTimer() {
       final IndexInternal index = bucketLevelVectorIndex(schema());
-      assertThat(timerThreadsOf(index)).as("the fixture must arm the inactivity timer it then expects gone").hasSize(1);
+      assertThat(isArmed(index)).as("the fixture must arm the inactivity timer it then expects gone").isTrue();
 
       database.command("sql", "DROP INDEX `" + INDEX_NAME + "`");
 
-      Awaitility.await("the dropped index's inactivity timer thread exits")
-          .atMost(Duration.ofSeconds(10))
-          .pollInterval(Duration.ofMillis(20))
-          .untilAsserted(() -> assertThat(timerThreadsOf(index)).isEmpty());
+      assertThat(isArmed(index)).as("the dropped instance must not stay armed").isFalse();
     }
 
     /**
      * {@code REBUILD INDEX} used to replace the instance by dropping the old one, which had to leave no timer behind. It is rebuilt in
-     * place now: the instance stays, and the compaction that ends the rebuild moves it to a file of another name, which must not leave
-     * the timer armed under the previous name either.
+     * place now: the instance stays, and the compaction that ends the rebuild moves it to a file of another name. The rebuild covers every
+     * pending write, so it must not leave the timer armed either.
      */
     @Test
-    void rebuildingTheIndexLeavesNoTimerUnderThePreviousName() {
+    void rebuildingTheIndexLeavesNoTimerArmed() {
       final IndexInternal before = bucketLevelVectorIndex(schema());
-      assertThat(timerThreadsOf(before)).as("the fixture must arm the inactivity timer it then expects gone").hasSize(1);
-      final String timerBefore = TIMER_THREAD_PREFIX + before.getName();
+      assertThat(isArmed(before)).as("the fixture must arm the inactivity timer it then expects gone").isTrue();
 
       database.command("sql", "REBUILD INDEX `" + INDEX_NAME + "`");
 
       assertThat(bucketLevelVectorIndex(schema())).as("rebuilt in place").isSameAs(before);
-      Awaitility.await("the inactivity timer thread under the previous name exits")
-          .atMost(Duration.ofSeconds(10))
-          .pollInterval(Duration.ofMillis(20))
-          .untilAsserted(() -> assertThat(Thread.getAllStackTraces().keySet().stream()
-              .filter(t -> t.isAlive() && t.getName().equals(timerBefore))).isEmpty());
+      assertThat(isArmed(before)).as("the rebuild covered every write: nothing is left to wait for").isFalse();
       assertThat(neighbors()).as("the rebuilt index answers").containsExactly("a");
     }
 
@@ -1280,23 +1267,13 @@ class SchemaLoadConsistencyTest {
 
       // Retired, not invalidated: a query that resolved it just before the swap may still be running on it.
       assertThat(before.isValid()).as("the superseded instance must keep answering an in-flight query").isTrue();
-      // A cancelled Timer's thread exits asynchronously, so give it a bounded window. The published instance has the
-      // same name, and therefore the same thread name, but has taken no write since the reload and armed nothing.
-      Awaitility.await("the superseded instance's inactivity timer thread exits")
-          .atMost(Duration.ofSeconds(10))
-          .pollInterval(Duration.ofMillis(20))
-          .untilAsserted(() -> assertThat(timerThreadsOf(before)).isEmpty());
+      assertThat(isArmed(before)).as("the superseded instance must not stay armed").isFalse();
 
       assertThat(neighbors()).as("the published instance still answers").containsExactly("a");
     }
 
-    private static List<Thread> timerThreadsOf(final IndexInternal index) {
-      final String name = TIMER_THREAD_PREFIX + index.getName();
-      final List<Thread> result = new ArrayList<>();
-      for (final Thread t : Thread.getAllStackTraces().keySet())
-        if (t.isAlive() && t.getName().equals(name))
-          result.add(t);
-      return result;
+    private static boolean isArmed(final IndexInternal index) {
+      return ((LSMVectorIndex) index).isInactivityRebuildArmed();
     }
 
     private List<String> neighbors() {

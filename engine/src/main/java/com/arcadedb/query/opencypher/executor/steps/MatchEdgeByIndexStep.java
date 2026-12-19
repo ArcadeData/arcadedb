@@ -433,30 +433,12 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   }
 
   /**
-   * The row of one edge a seek found, or null when the pattern rejects it: the endpoints bound from the edge in the written
-   * direction, after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks for, the
-   * relationship's inline map, the endpoints' labels and inline maps). Shared by the seek by index and the seek by id
-   * ({@link MatchEdgeByIdStep}).
-   */
-  static ResultInternal bindEdge(final Edge edge, final Direction direction, final String sourceVariable,
-      final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,
-      final Map<String, Object> relationshipProperties, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
-      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context) {
-    try {
-      if (!edgeMatches(edge, selfLoopOnly, relationshipProperties, context))
-        return null;
-      return bindEndpoints(edge, direction == Direction.IN, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
-          targetFilter, context);
-    } catch (final RecordNotFoundException e) {
-      // A removed edge, or a ghost endpoint (dangling edge left by a rollback/HA resync): skip the row.
-      return null;
-    }
-  }
-
-  /**
-   * Adds to {@code into} the rows of one edge a seek found, as {@link #bindEdge} binds them: one for a directed hop, and for an
-   * undirected one (issue #13268) one per order of its endpoints, the written order first, a self-loop once, as the expansion of an
-   * undirected pattern answers it. The checks of the edge itself are made once, those of the endpoints in each order.
+   * Adds to {@code into} the rows of one edge a seek found, none when the pattern rejects it: the endpoints bound from the edge
+   * after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks for, the relationship's
+   * inline map, the endpoints' labels and inline maps). One row for a directed hop, in the written direction, and for an undirected
+   * one (issue #13268) one per order of its endpoints, the written order first, a self-loop once, as the expansion of an undirected
+   * pattern answers it. The checks of the edge itself are made once, those of the endpoints in each order. Shared by the seek by
+   * index and the seek by id ({@link MatchEdgeByIdStep}, issue #15225).
    */
   static void bindEdgeRows(final Edge edge, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,

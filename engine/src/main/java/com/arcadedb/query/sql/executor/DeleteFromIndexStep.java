@@ -202,7 +202,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     } else if (condition instanceof BetweenCondition) {
       processBetweenCondition();
     } else {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
   }
 
@@ -213,7 +213,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   private void processBetweenCondition() {
     final Expression key = ((BetweenCondition) condition).getFirst();
     if (!"key".equalsIgnoreCase(key.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     if (!index.supportsOrderedIterations())
       throw FetchFromIndexStep.rangeNotSupported(index);
@@ -246,7 +246,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     final BinaryCompareOperator operator = ((BinaryCondition) condition).getOperator();
     final Expression left = ((BinaryCondition) condition).getLeft();
     if (!"key".equalsIgnoreCase(left.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Object rightValue = ((BinaryCondition) condition).getRight().execute((Result) null, context);
     cursor = createCursor(operator, rightValue);
@@ -256,7 +256,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     final boolean equality = operator instanceof EqualsCompareOperator;
     final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
     if (!equality && !lower && !(operator instanceof LeOperator || operator instanceof LtOperator))
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
 
     // An index without ordered iterations has no range to give, and only a HASH index answers an equality by lookup, below.
     // Refused before the key is read, so the statement is refused whatever its value is (issue #14523)
