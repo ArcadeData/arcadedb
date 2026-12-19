@@ -453,7 +453,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
         try {
           timeoutSec = Integer.parseInt(timeoutStr);
         } catch (final NumberFormatException e) {
-          return new ExecutionResponse(400, "{ \"error\" : \"Invalid timeout value: " + timeoutStr + "\"}");
+          return new ExecutionResponse(400, new JSONObject().put("error", "Invalid timeout value: " + timeoutStr).toString());
         }
       }
       return new ExecutionResponse(200, controlPlane.profilerStart(timeoutSec).toString());
@@ -469,7 +469,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
     else if (sub.startsWith("load "))
       return new ExecutionResponse(200, controlPlane.profilerLoad(sub.substring(5).trim()).toString());
     else
-      return new ExecutionResponse(400, "{ \"error\" : \"Unknown profiler command: " + subCommand + "\"}");
+      return new ExecutionResponse(400, new JSONObject().put("error", "Unknown profiler command: " + subCommand).toString());
   }
 
   private ExecutionResponse listDatabases(final ServerSecurityUser user) {

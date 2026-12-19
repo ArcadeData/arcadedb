@@ -18,8 +18,10 @@
  */
 package com.arcadedb.server.ws;
 
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,6 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * typed field as an "Insert session error" exactly so a client is not told the server broke.
  */
 // Regression: #14118 a SUBSCRIBE frame with a bad field is the caller's mistake, not an "Internal error"
+// Regression: #14608 nor is it accepted through a lenient read, or answered "Unable to parse JSON"
 class WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
 
   @Test
@@ -92,6 +95,134 @@ class WebSocketSubscribeClientErrorTest extends BaseGraphServerTest {
           + "\",\"changeTypes\":[\"CREATE\"]}");
 
       assertThat(json.getString("result", "")).isEqualTo("ok");
+    }
+  }
+
+  // Regression: #14608 a change type is a JSON string, and changeTypes an array of them
+  @Test
+  void aChangeTypeThatIsNotAStringOrChangeTypesThatIsNotAnArrayIsAClientError() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      for (final String changeTypes : new String[] { "[[\"create\"]]", "[5]", "[true]", "\"create\"", "7", "{\"create\":true}" }) {
+        final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":\"" + getDatabaseName()
+            + "\",\"changeTypes\":" + changeTypes + "}");
+
+        assertThat(json.getString("result", "")).as(changeTypes).isEqualTo("error");
+        assertClientError(json);
+        assertThat(json.getString("detail", "")).as(changeTypes).contains("changeTypes").contains("CREATE");
+      }
+    }
+  }
+
+  @Test
+  void changeTypesInAnyCaseAreAccepted() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":\"" + getDatabaseName()
+          + "\",\"changeTypes\":[\"create\",\"Update\",\"DELETE\"]}");
+
+      assertThat(json.getString("result", "")).isEqualTo("ok");
+    }
+  }
+
+  @Test
+  void aNullChangeTypesOrTypeStillMeansAll() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":\"" + getDatabaseName()
+          + "\",\"type\":null,\"changeTypes\":null}");
+
+      assertThat(json.getString("result", "")).isEqualTo("ok");
+    }
+  }
+
+  // Regression: #14608 getString turned ["graph"] and 5 into a name, so these frames subscribed
+  @Test
+  void aDatabaseThatIsNotAStringIsAClientError() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      for (final String database : new String[] { "[\"" + getDatabaseName() + "\"]", "5", "true", "{}" }) {
+        final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":" + database + "}");
+
+        assertThat(json.getString("result", "")).as(database).isEqualTo("error");
+        assertClientError(json);
+        assertThat(json.getString("detail", "")).as(database).contains("'database' must be a string");
+      }
+    }
+  }
+
+  @Test
+  void aTypeThatIsNotAStringIsAClientError() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      for (final String type : new String[] { "5", "[\"V1\"]" }) {
+        final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":\"" + getDatabaseName()
+            + "\",\"type\":" + type + "}");
+
+        assertThat(json.getString("result", "")).as(type).isEqualTo("error");
+        assertClientError(json);
+        assertThat(json.getString("detail", "")).as(type).contains("'type' must be a string");
+      }
+    }
+  }
+
+  // Regression: #14608 a missing database answered "Unable to parse JSON" and named JSONException
+  @Test
+  void aMissingDatabaseIsAClientError() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      for (final String frame : new String[] { "{\"action\":\"subscribe\"}", "{\"action\":\"subscribe\",\"database\":null}",
+          "{\"action\":\"unsubscribe\"}" }) {
+        final JSONObject json = answer(client, frame);
+
+        assertThat(json.getString("result", "")).as(frame).isEqualTo("error");
+        assertClientError(json);
+        assertThat(json.getString("detail", "")).as(frame).contains("'database' is required");
+      }
+    }
+  }
+
+  @Test
+  void anUnsubscribeDatabaseThatIsNotAStringIsAClientError() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      for (final String database : new String[] { "[\"" + getDatabaseName() + "\"]", "5" }) {
+        final JSONObject json = answer(client, "{\"action\":\"unsubscribe\",\"database\":" + database + "}");
+
+        assertThat(json.getString("result", "")).as(database).isEqualTo("error");
+        assertClientError(json);
+        assertThat(json.getString("detail", "")).as(database).contains("'database' must be a string");
+      }
+    }
+  }
+
+  @Test
+  void aRefusedFrameLeavesTheConnectionUsable() throws Exception {
+    try (final WebSocketClientHelper client = client()) {
+      assertThat(answer(client, "{\"action\":\"subscribe\",\"database\":[\"" + getDatabaseName() + "\"]}").getString("result", ""))
+          .isEqualTo("error");
+      assertThat(answer(client, "{\"action\":\"subscribe\",\"database\":\"" + getDatabaseName() + "\"}").getString("result", ""))
+          .isEqualTo("ok");
+      assertThat(answer(client, "{\"action\":\"unsubscribe\",\"database\":\"" + getDatabaseName() + "\"}").getString("result", ""))
+          .isEqualTo("ok");
+    }
+  }
+
+  /**
+   * The principal is revalidated before the frame is read: a principal that was dropped is told so, and closed, whatever its
+   * frame holds. Refusing the frame first would answer "Message error" and leave the connection of a revoked principal open.
+   */
+  @Test
+  void aRevokedPrincipalIsRefusedBeforeItsFrameIsRead() throws Exception {
+    final String revoked = "revoked14608";
+    final ServerSecurity security = getServer(0).getSecurity();
+    if (security.existsUser(revoked))
+      security.dropUser(revoked);
+    security.createUser(new JSONObject().put("name", revoked).put("password", security.encodePassword(DEFAULT_PASSWORD_FOR_TESTS))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin"))));
+    try (final WebSocketClientHelper client = new WebSocketClientHelper(getServerWsUrl("/ws"), revoked, DEFAULT_PASSWORD_FOR_TESTS)) {
+      security.dropUser(revoked);
+
+      final JSONObject json = answer(client, "{\"action\":\"subscribe\",\"database\":5}");
+
+      assertThat(json.getString("result", "")).isEqualTo("error");
+      assertThat(json.getString("error", "")).isEqualTo("Security error");
+    } finally {
+      if (security.existsUser(revoked))
+        security.dropUser(revoked);
     }
   }
 

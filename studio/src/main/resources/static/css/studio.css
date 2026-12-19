@@ -629,6 +629,35 @@ div.dt-search {
   border-right: none;
 }
 
+/* On a narrow screen the type/history panel floats over the work area instead of sitting beside it. Side by side it
+   leaves the result pane 11 px at 360 px wide (issue #15364). Collapsing it (the icon column toggles it) hides it. */
+@media (max-width: 768px) {
+  #queryLayout {
+    position: relative;
+  }
+
+  #querySidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 45px;
+    z-index: 20;
+    width: min(210px, calc(100% - 45px));
+    min-width: 0;
+    box-shadow: 4px 0 8px var(--shadow-dropdown);
+  }
+
+  #querySidebar.collapsed {
+    box-shadow: none;
+  }
+
+  /* The element carries its padding inline, hence !important. */
+  #queryWorkArea {
+    padding-left: 6px !important;
+    padding-right: 6px !important;
+  }
+}
+
 .sidebar-header {
   position: sticky;
   top: 0;
@@ -1513,6 +1542,27 @@ body.col-resizing * {
 .docs-sidebar-info {
   width: 280px;
   min-width: 240px;
+}
+
+/* On a narrow screen the endpoint list and its detail do not fit side by side (the 360 px list alone fills the tab):
+   stack them, so both stay reachable. */
+@media (max-width: 768px) {
+  .docs-panel:has(.docs-sidebar-api) {
+    flex-direction: column;
+  }
+
+  .docs-sidebar-api {
+    width: 100%;
+    min-width: 0;
+    height: 45%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-main);
+  }
+
+  .api-detail-container {
+    height: auto;
+    min-height: 0;
+  }
 }
 
 .docs-sidebar-header {
@@ -2953,6 +3003,18 @@ body.col-resizing * {
 
 .record-editor-overlay.open {
   right: 0;
+}
+
+/* The editor is as wide as the screen at most, so its left side is not cut off on a phone. */
+@media (max-width: 768px) {
+  .record-editor-overlay {
+    width: min(400px, 100vw);
+    right: -105vw;
+  }
+
+  .record-editor-overlay.open {
+    right: 0;
+  }
 }
 
 .record-editor-close {
