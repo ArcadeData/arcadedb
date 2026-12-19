@@ -275,7 +275,7 @@ public class CoreApiSpec implements OpenApiContributor {
         byte, so a transfer that stops early is a broken connection, never a short answer that looks complete. One \
         byte range is supported for a client that resumes a download ('Range', optionally with 'If-Range'); several \
         ranges, a malformed 'Range' and an 'If-Range' that is not the 'ETag' of this archive answer 200 with the whole \
-        archive. A range that starts at or past the end answers 416. 'ETag' is the SHA-256 of the archive in double \
+        archive. A range that selects no byte of the archive answers 416. 'ETag' is the SHA-256 of the archive in double \
         quotes, present only when the backup recorded one (an archive written by an older server has none). Clients \
         should verify the SHA-256 of what they downloaded against it.""");
     getOp.addParametersItem(database);
@@ -292,11 +292,11 @@ public class CoreApiSpec implements OpenApiContributor {
     getResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
     getResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
     getResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
-    final ApiResponse unsatisfiable = SpecBuilders.errorResponse("The range starts at or past the end of the archive");
+    final ApiResponse unsatisfiable = SpecBuilders.errorResponse("The range selects no byte of the archive");
     unsatisfiable.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes */<size of the archive>'"));
     getResponses.addApiResponse("416", unsatisfiable);
     getResponses.addApiResponse("500", SpecBuilders.errorResponse("""
-        The archive cannot be read before the transfer starts. The message is always 'Cannot read the backup archive'; \
+        The archive cannot be read before the transfer starts. The message is 'Cannot read the backup archive'; \
         the cause is in the log of the server"""));
     getOp.setResponses(getResponses);
 
@@ -310,7 +310,7 @@ public class CoreApiSpec implements OpenApiContributor {
     deleteResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
     deleteResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
     deleteResponses.addApiResponse("500", SpecBuilders.errorResponse("""
-        The archive cannot be deleted. The message is always 'Cannot delete the backup archive'; the cause is in the \
+        The archive cannot be deleted. The message is 'Cannot delete the backup archive'; the cause is in the \
         log of the server"""));
     deleteOp.setResponses(deleteResponses);
 
@@ -1028,10 +1028,12 @@ public class CoreApiSpec implements OpenApiContributor {
         What the command answered. "ok" for the commands that only act; the names of the databases for 'list \
         databases'; RunningQuery rows for 'list queries'; TransactionSession rows for 'list transactions'; one \
         TerminationStatus for 'terminate query' and 'terminate transaction'; an array of them for 'terminate \
-        queries tag'; an object for the commands that report one, such as 'get server events'. The object of 'trigger backup' also names \
-        the node that wrote the archive ('server'), its 'fileName' and its 'size' and, when the backup recorded one, \
-        its 'sha256'; the entries of 'list backups' carry 'sha256' too when known. The archive is downloaded \
-        from that node with GET /api/v1/server/backups/{database}/{archive}.""");
+        queries tag'; an object for the commands that report one, such as 'get server events'. The \
+        object of 'trigger backup' also names the node that wrote the archive ('server') and its 'fileName', and \
+        carries its 'size' and 'sha256' when they are known; the entries of 'list backups' carry 'sha256' too when \
+        known. The archive is downloaded from that node with GET /api/v1/server/backups/{database}/{archive}. During \
+        a rolling upgrade a leader of an older version answers none of 'server', 'fileName', 'size' and 'sha256': a \
+        client that gets no 'server' must not guess the node.""");
     result.setAnyOf(List.of(//
         SpecBuilders.string("\"ok\""),//
         SpecBuilders.arrayOf(SpecBuilders.string("Database name"), "list databases"),//
