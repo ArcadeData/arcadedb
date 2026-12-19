@@ -21,6 +21,8 @@ package com.arcadedb.database.async;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.database.QueryTracer;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -40,6 +42,12 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
   // thread's DatabaseContext before execution so the engine per-user permission gates enforce on the async path too
   // (GHSA-5j4x-3jfw-8xv3). Null in embedded/internal use, where no user is bound and the gates are a no-op.
   public final SecurityDatabaseUser   requestUser;
+  // The wire protocol and the tracing context of the thread that submitted the command (the HTTP worker of a POST /command with
+  // awaitResponse=false, for one), captured with the principal above. Both live in thread-locals the worker does not have: without
+  // them the command was timed under protocol "internal" instead of the one it came in on, and its span started a trace of its own
+  // instead of continuing the request's (and was sampled on its own, whatever the request's trace had decided)
+  private final String              requestProtocol;
+  private final QueryTracer.Handoff requestTracing;
 
   public DatabaseAsyncCommand(final ContextConfiguration configuration, final boolean idempotent, final String language,
       final String command, final Object[] parameters,
@@ -76,6 +84,8 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     this.parametersMap = parametersMap;
     this.userCallback = userCallback;
     this.requestUser = requestUser;
+    this.requestProtocol = ProtocolContext.get();
+    this.requestTracing = QueryTracer.Holder.capture();
   }
 
   /**
@@ -107,6 +117,12 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     final SecurityDatabaseUser previousUser = dbContext != null ? dbContext.getCurrentUser() : null;
     if (dbContext != null)
       dbContext.setCurrentUser(requestUser);
+
+    // The protocol and the trace of the request that submitted the command are bound the same way, and put back afterwards: the
+    // worker thread runs the commands of every protocol
+    final String previousProtocol = ProtocolContext.get();
+    ProtocolContext.set(requestProtocol);
+    final QueryTracer.Scope tracingScope = QueryTracer.Holder.attach(requestTracing);
 
     // A query takes no configuration: Database has no query(..., ContextConfiguration, ...) twin of command(), so
     // passing it here bound the configuration as the first query parameter (issue #9941).
@@ -158,6 +174,8 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
+      tracingScope.close();
+      ProtocolContext.set(previousProtocol);
       if (dbContext != null)
         dbContext.setCurrentUser(previousUser);
     }
