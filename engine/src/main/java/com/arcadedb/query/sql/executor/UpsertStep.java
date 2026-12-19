@@ -34,7 +34,6 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -47,6 +46,8 @@ public class UpsertStep extends AbstractExecutionStep {
   private final FromClause  commandTarget;
   private final WhereClause initialFilter;
   boolean applied = false;
+  // the properties of the UNIQUE index the record is looked up by, known once the step has run
+  private String[] keyProperties;
 
   public UpsertStep(final FromClause target, final WhereClause where, final CommandContext context) {
     super(context);
@@ -67,6 +68,7 @@ public class UpsertStep extends AbstractExecutionStep {
         for (ExecutionStep s : ep.getSteps()) {
           if (s instanceof FetchFromIndexStep step && isUniqueFullKeyLookup(step)) {
             fetchFromIndexFound = true;
+            keyProperties = keyPropertiesOf(step.index);
             break;
           }
         }
@@ -75,6 +77,7 @@ public class UpsertStep extends AbstractExecutionStep {
       for (ExecutionStep step : p.getSubSteps()) {
         if (step instanceof FetchFromIndexStep indexStep && isUniqueFullKeyLookup(indexStep)) {
           fetchFromIndexFound = true;
+          keyProperties = keyPropertiesOf(indexStep.index);
           break;
         }
       }
@@ -97,6 +100,14 @@ public class UpsertStep extends AbstractExecutionStep {
 
   private boolean isUniqueFullKeyLookup(final FetchFromIndexStep step) {
     return step.index.isUnique() && step.isFullKeyEquality() && initialFilterSetsTheKeyOf(step.index);
+  }
+
+  private static String[] keyPropertiesOf(final Index index) {
+    final List<String> names = index.getPropertyNames();
+    final String[] properties = new String[names.size()];
+    for (int i = 0; i < properties.length; i++)
+      properties[i] = Index.basePropertyName(names.get(i));
+    return properties;
   }
 
   /**
@@ -203,15 +214,9 @@ public class UpsertStep extends AbstractExecutionStep {
     if (flattened.size() > 1)
       throw new CommandExecutionException("Cannot UPSERT on OR conditions");
 
-    for (final UpdateItem item : whereEqualities(flattened.getFirst()))
-      item.applyUpdate(doc, context);
-  }
-
-  private static List<UpdateItem> whereEqualities(final AndBlock andCond) {
-    final List<UpdateItem> items = new ArrayList<>();
+    final AndBlock andCond = flattened.getFirst();
     for (final BooleanExpression condition : andCond.getSubBlocks())
-      condition.transformToUpdateItem().ifPresent(items::add);
-    return items;
+      condition.transformToUpdateItem().ifPresent(x -> x.applyUpdate(doc, context));
   }
 
   @Override
@@ -222,23 +227,20 @@ public class UpsertStep extends AbstractExecutionStep {
   }
 
   /**
-   * Chained after the SET / REMOVE / MERGE / CONTENT operations of an UPSERT: every {@code property = value} of the WHERE that an
-   * operation dropped (CONTENT replaces all properties, REMOVE drops one) is written again, on the record the UPSERT inserted and on
-   * the record it found. The next run of the same statement then finds the record instead of inserting another one (issue
-   * #14544). A property an operation gave a value keeps that value.
+   * Chained before the SET / REMOVE / MERGE / CONTENT operations: remembers, on each record the UPSERT is about to write, the values
+   * of the properties of the UNIQUE index that looked it up, for {@link KeepKeyStep}.
    */
-  public static class KeepWhereKeys extends AbstractExecutionStep {
-    private final List<UpdateItem> keys;
+  static class RememberKeyStep extends AbstractExecutionStep {
+    private final UpsertStep upsert;
 
-    public KeepWhereKeys(final WhereClause where, final CommandContext context) {
+    RememberKeyStep(final UpsertStep upsert, final CommandContext context) {
       super(context);
-      final List<AndBlock> flattened = where == null ? List.of() : where.flatten();
-      this.keys = flattened.size() == 1 ? whereEqualities(flattened.getFirst()) : List.of();
+      this.upsert = upsert;
     }
 
     @Override
     public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
-      final ResultSet upstream = getPrev().syncPull(context, nRecords);
+      final ResultSet upstream = checkForPrevious().syncPull(context, nRecords);
       return new ResultSet() {
         @Override
         public boolean hasNext() {
@@ -248,11 +250,13 @@ public class UpsertStep extends AbstractExecutionStep {
         @Override
         public Result next() {
           final Result result = upstream.next();
-          if (result instanceof UpdatableResult updatable && updatable.getElement().isPresent()
-              && updatable.getElement().get() instanceof MutableDocument doc)
-            for (final UpdateItem key : keys)
-              if (key.getLeftModifier() == null && doc.get(key.getLeft().getStringValue()) == null)
-                key.applyUpdate(updatable, context);
+          if (result instanceof UpdatableResult updatable) {
+            final String[] properties = upsert.keyProperties;
+            final Object[] key = new Object[properties.length];
+            for (int i = 0; i < properties.length; i++)
+              key[i] = updatable.getProperty(properties[i]);
+            updatable.upsertKey = key;
+          }
           return result;
         }
 
@@ -265,7 +269,59 @@ public class UpsertStep extends AbstractExecutionStep {
 
     @Override
     public String prettyPrint(final int depth, final int indent) {
-      return ExecutionStepInternal.getIndent(depth, indent) + "+ UPSERT KEEP WHERE KEYS";
+      return ExecutionStepInternal.getIndent(depth, indent) + "+ REMEMBER UPSERT KEY";
+    }
+  }
+
+  /**
+   * Chained after the SET / REMOVE / MERGE / CONTENT operations: writes the key {@link RememberKeyStep} remembered back where the
+   * operations left it null or absent (CONTENT replaces all the properties, REMOVE drops one, SET can assign NULL). A UNIQUE index
+   * that skips nulls takes any number of records with no key and the next run of the statement finds none of them, so each run
+   * would insert another (issue #14544). A key an operation gave another value keeps that value.
+   * <p>
+   * Only the properties of the index are written back: an operation may drop any other property the WHERE names. The value is the
+   * one the record held, so the WHERE is not evaluated again: a function in it could answer another value the second time.
+   */
+  static class KeepKeyStep extends AbstractExecutionStep {
+    private final UpsertStep upsert;
+
+    KeepKeyStep(final UpsertStep upsert, final CommandContext context) {
+      super(context);
+      this.upsert = upsert;
+    }
+
+    @Override
+    public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
+      final ResultSet upstream = checkForPrevious().syncPull(context, nRecords);
+      return new ResultSet() {
+        @Override
+        public boolean hasNext() {
+          return upstream.hasNext();
+        }
+
+        @Override
+        public Result next() {
+          final Result result = upstream.next();
+          if (result instanceof UpdatableResult updatable && updatable.upsertKey != null) {
+            final String[] properties = upsert.keyProperties;
+            final Object[] key = updatable.upsertKey;
+            for (int i = 0; i < properties.length; i++)
+              if (key[i] != null && updatable.getProperty(properties[i]) == null)
+                updatable.setProperty(properties[i], key[i]);
+          }
+          return result;
+        }
+
+        @Override
+        public void close() {
+          upstream.close();
+        }
+      };
+    }
+
+    @Override
+    public String prettyPrint(final int depth, final int indent) {
+      return ExecutionStepInternal.getIndent(depth, indent) + "+ KEEP UPSERT KEY";
     }
   }
 }
