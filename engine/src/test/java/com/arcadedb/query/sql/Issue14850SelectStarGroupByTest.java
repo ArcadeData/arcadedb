@@ -52,8 +52,12 @@ class Issue14850SelectStarGroupByTest extends TestHelper {
         "SELECT *, count(*) AS c FROM T", //
         "SELECT g, * FROM T GROUP BY g", //
         "SELECT *, g FROM T GROUP BY g", //
-        "SELECT *, v FROM T GROUP BY g"))
-      assertThatThrownBy(() -> rows(query)).as(query).isInstanceOf(CommandSemanticException.class).hasMessageContaining("*");
+        "SELECT *, v FROM T GROUP BY g", //
+        "SELECT *, count(*) + 1 AS c FROM T", //
+        "SELECT FROM (SELECT *, count(*) AS c FROM T)", //
+        "SELECT count(*) AS c FROM (SELECT * FROM T GROUP BY g)"))
+      assertThatThrownBy(() -> rows(query)).as(query).isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("cannot be projected with GROUP BY");
   }
 
   @Test
@@ -68,6 +72,23 @@ class Issue14850SelectStarGroupByTest extends TestHelper {
     assertThat(rows("SELECT DISTINCT * FROM T")).hasSize(2);
     assertThat(rows("SELECT count(*) AS c FROM T").getFirst().<Number>getProperty("c").intValue()).isEqualTo(2);
     assertThat(rows("SELECT g, count(*) AS c FROM T GROUP BY g")).hasSize(2);
+  }
+
+  @Test
+  void starOfASubqueryUnderAnAggregateIsUnchanged() {
+    assertThat(rows("SELECT count(*) AS c FROM (SELECT * FROM T)").getFirst().<Number>getProperty("c").intValue()).isEqualTo(2);
+
+    final List<Result> groups = rows("SELECT g, sum(v) AS s FROM (SELECT * FROM T) GROUP BY g ORDER BY g");
+    assertThat(groups).hasSize(2);
+    assertThat(groups.getFirst().<String>getProperty("g")).isEqualTo("a");
+    assertThat(groups.getFirst().<Number>getProperty("s").intValue()).isEqualTo(1);
+    assertThat(groups.get(1).<String>getProperty("g")).isEqualTo("b");
+    assertThat(groups.get(1).<Number>getProperty("s").intValue()).isEqualTo(2);
+
+    // the * expands the single aggregated row of the subquery
+    final List<Result> outer = rows("SELECT * FROM (SELECT count(*) AS c FROM T)");
+    assertThat(outer).hasSize(1);
+    assertThat(outer.getFirst().<Number>getProperty("c").intValue()).isEqualTo(2);
   }
 
   private List<Result> rows(final String query) {
