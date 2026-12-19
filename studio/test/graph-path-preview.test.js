@@ -470,6 +470,7 @@ test("an endpoint chosen by name that is not on the canvas is added with the rou
   const record = cy.getElementById("#8:0").position();
   assert.ok(chunk.x > before.x && record.x > chunk.x, "one step per hop away from the loaded endpoint");
   assert.deepEqual(Object.keys(globalRenderedVerticesRID).sort(), ["#1:0", "#5:0", "#8:0"]);
+  assert.equal(globalResultset.vertices.filter((v) => v.r === "#8:0").length, 1, "the added endpoint is published exactly once");
   assert.equal(cy.elements(":selected").length, 5, "the whole route is highlighted, endpoints included");
 });
 
@@ -620,4 +621,23 @@ test("a lone selected vertex is not left selected while the route is added, so i
   assert.ok(selectedWhenBatchEnded.length > 0);
   assert.equal(selectedWhenBatchEnded[0], 0, "after the add batch nothing is selected: the editor panel is only opened for exactly one");
   assert.equal(selectedWhenBatchEnded[selectedWhenBatchEnded.length - 1], 3, "after the highlight the whole route is");
+test("a one-hop route does not open the editor of its lone edge: the edge handler honours the batch guard", () => {
+  var openRecordEditor = (rid) => opened.push(rid);
+  var cancelRecordEditor = () => {};
+  var opened = [];
+  eval(extractFn(widget, "displaySelectedEdge"));
+  const cy = page([ENTITY, CHUNK], []);
+  cy.on("select", "edge", () => displaySelectedEdge());
+  const oneHop = preview([V(ENTITY), E(MENTIONS, false), V(CHUNK)], "#1:0", "#5:0");
+
+  const result = commitPathPreview(oneHop);
+
+  assert.deepEqual(result, { ok: true, vertices: 0, edges: 1 });
+  assert.equal(cy.elements(":selected").length, 3, "the route is highlighted");
+  assert.deepEqual(opened, [], "no record editor opened for the single edge");
+
+  // outside a batch, selecting exactly one edge still opens it, as before
+  cy.elements().unselect();
+  cy.getElementById("#11:0").select();
+  assert.equal(opened.length, 1);
 });

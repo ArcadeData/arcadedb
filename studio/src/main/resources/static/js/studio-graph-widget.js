@@ -1289,6 +1289,9 @@ function displaySelectedNode() {
 }
 
 function displaySelectedEdge() {
+  // Like displaySelectedNode(): a batch that selects several things at once must not open the editor for the first one
+  if (!globalEnableElementPanel) return;
+
   globalSelected = globalCy.elements("edge:selected");
   if (globalSelected.length < 1) {
     cancelRecordEditor();
