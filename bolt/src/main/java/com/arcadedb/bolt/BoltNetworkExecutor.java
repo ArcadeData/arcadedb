@@ -240,7 +240,10 @@ public class BoltNetworkExecutor extends Thread {
   private static final String BOOKMARK_PREFIX = "arcade:tx:";
   /** The last bookmark handed out by any connection of this server: the next one is above it (see {@link #generateBookmark()}). */
   private static final AtomicLong LAST_BOOKMARK = new AtomicLong();
-  /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
+  /**
+   * How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689), and the connection_id its
+   * HELLO is answered with (issue #13969).
+   */
   private final String connectionId = "bolt-" + LAST_CONNECTION_ID.incrementAndGet();
 
   public BoltNetworkExecutor(final ArcadeDBServer server, final Socket socket, final BoltNetworkListener listener) {
@@ -719,11 +722,14 @@ public class BoltNetworkExecutor extends Thread {
    * Builds the HELLO success metadata shared by the authenticated-success path and the Bolt 5.1+
    * auth-deferral path. The "Neo4j" server prefix is used for compatibility with official Neo4j drivers.
    * Insertion order (server first, then connection_id) is significant for wire equality.
+   * <p>
+   * The connection_id is {@link #connectionId}, the name {@code SHOW TRANSACTIONS} and the running-query list give this
+   * connection, so the id a driver logs finds the connection in those listings (issue #13969).
    */
   private Map<String, Object> buildHelloSuccessMetadata() {
     final Map<String, Object> metadata = new LinkedHashMap<>();
     metadata.put("server", "Neo4j/" + DbmsComponents.NEO4J_COMPATIBLE_VERSION + " compatible (ArcadeDB " + Constants.getRawVersion() + ")");
-    metadata.put("connection_id", "bolt-" + Thread.currentThread().threadId());
+    metadata.put("connection_id", connectionId);
     return metadata;
   }
 
