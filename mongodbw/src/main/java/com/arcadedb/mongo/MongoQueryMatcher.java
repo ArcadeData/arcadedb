@@ -606,7 +606,7 @@ final class MongoQueryMatcher {
         values.add(MISSING);
         return;
       }
-      expand(document.get(segment), path, index + 1, values);
+      expand(arrayOf(document.get(segment)), path, index + 1, values);
     } else if (current instanceof List<?> elements) {
       // a numeric segment reads the element at that position, and is also the name of a field of each embedded document
       final int position = position(segment);
@@ -618,6 +618,11 @@ final class MongoQueryMatcher {
     } else
       // a scalar or a null has no field
       values.add(MISSING);
+  }
+
+  /** A set expression of a pipeline ({@code $setUnion}) answers its array as a {@link Set}: the array it is for every other stage. */
+  static Object arrayOf(final Object value) {
+    return value instanceof Set<?> set ? new ArrayList<>(set) : value;
   }
 
   private static int position(final String segment) {
@@ -725,14 +730,16 @@ final class MongoQueryMatcher {
       return compareStrings(sa, sb);
     if (a instanceof Document da && b instanceof Document db)
       return compareDocuments(da, db);
-    if (a instanceof List<?> la && b instanceof List<?> lb)
-      return compareLists(la, lb);
+    if (a instanceof Collection<?> ca && b instanceof Collection<?> cb)
+      return compareArrays(ca, cb);
     if (a instanceof Boolean ba && b instanceof Boolean bb)
       return Boolean.compare(ba, bb);
     if (bracketA == 1 || bracketA == MIN_KEY || bracketA == MAX_KEY)
       return 0;
     if (bracketA == 9)
       return ((Instant) instantOf(a)).compareTo((Instant) instantOf(b));
+    if (a instanceof BsonRegularExpression ra && b instanceof BsonRegularExpression rb)
+      return compareRegexes(ra, rb);
     return ValueComparator.ascWithoutListHandling().compare(a, b);
   }
 
@@ -755,14 +762,21 @@ final class MongoQueryMatcher {
   }
 
   /** Element by element in order; a prefix sorts first. */
-  private static int compareLists(final List<?> a, final List<?> b) {
-    final int common = Math.min(a.size(), b.size());
-    for (int i = 0; i < common; i++) {
-      final int comparison = compareValues(a.get(i), b.get(i));
+  private static int compareArrays(final Collection<?> a, final Collection<?> b) {
+    final Iterator<?> ia = a.iterator();
+    final Iterator<?> ib = b.iterator();
+    while (ia.hasNext() && ib.hasNext()) {
+      final int comparison = compareValues(ia.next(), ib.next());
       if (comparison != 0)
         return comparison;
     }
     return Integer.compare(a.size(), b.size());
+  }
+
+  /** By pattern, then by options: 0 for the two {@link #sameRegex} takes for the same value. */
+  private static int compareRegexes(final BsonRegularExpression a, final BsonRegularExpression b) {
+    final int comparison = compareStrings(a.getPattern(), b.getPattern());
+    return comparison != 0 ? comparison : compareStrings(sortedOptions(a.getOptions()), sortedOptions(b.getOptions()));
   }
 
   /**
@@ -797,7 +811,8 @@ final class MongoQueryMatcher {
       return 3;
     if (value instanceof Document)
       return 4;
-    if (value instanceof List)
+    // an array, or the Set a set expression of a pipeline answers one as
+    if (value instanceof Collection)
       return 5;
     if (value instanceof BinData || value instanceof byte[] || value instanceof LegacyUUID || value instanceof UUID)
       return 6;
