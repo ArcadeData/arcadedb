@@ -49,6 +49,8 @@ public final class ShadowObserver implements CypherPlanningObserver {
   private static final Pattern NONDETERMINISTIC = Pattern.compile(
       "(?i)\\b(rand|randomUUID|timestamp)\\s*\\(|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*\\)");
   private static final int     SAMPLES          = 5;
+  /** How long each path of one comparison may run: a legacy path can take far longer than a test run can wait (#15432). */
+  private static final long    BUDGET_MILLIS    = 10_000;
 
   private final Map<String, LongAdder>               routes    = new ConcurrentHashMap<>();
   private final Map<String, Set<String>>             samples   = new ConcurrentHashMap<>();
@@ -92,7 +94,7 @@ public final class ShadowObserver implements CypherPlanningObserver {
     }
 
     try {
-      final Outcome outcome = BothPaths.compare(database, queryText, parameters);
+      final Outcome outcome = BothPaths.compare(database, queryText, parameters, BUDGET_MILLIS);
       count(verdicts, outcome.verdict().name());
       if (outcome.verdict() != Verdict.AGREE && outcome.verdict() != Verdict.COUNT_ONLY)
         findings.computeIfAbsent(outcome.verdict().name(), k -> ConcurrentHashMap.newKeySet())

@@ -32,6 +32,10 @@ public enum Verdict {
   OPTIMIZER_FAILED,
   /** The legacy path threw. */
   LEGACY_FAILED,
+  /** The optimizer path ran past the budget of the comparison. */
+  OPTIMIZER_TIMEOUT,
+  /** The legacy path ran past the budget of the comparison: it can be far slower than the optimizer on purpose (#15432). */
+  LEGACY_TIMEOUT,
   /** The optimizer has no plan for the query, so there is no second path to compare with. */
   NOT_OPTIMIZED
 }

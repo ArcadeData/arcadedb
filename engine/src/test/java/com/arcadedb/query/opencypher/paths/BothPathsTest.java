@@ -65,6 +65,13 @@ class BothPathsTest extends TestHelper {
   }
 
   @Test
+  void aPathOverItsBudgetIsReportedApart() {
+    // A budget already spent: the first guarded loop of the optimizer path, which runs first, stops on it
+    assertThat(BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) MATCH (c:A) RETURN a, b, c", Map.of(), 0)
+        .verdict()).isEqualTo(Verdict.OPTIMIZER_TIMEOUT);
+  }
+
+  @Test
   void catchesADifference() {
     final String query = "MATCH (a:A)-[:R]->(b:B) RETURN a.id AS id";
     final String other = "MATCH (a:A)-[:R]->(b:B) WHERE a.id < 5 RETURN a.id AS id";

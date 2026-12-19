@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -27,6 +28,8 @@ import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -49,6 +52,8 @@ public final class BothPaths {
   /** Set while this thread runs a comparison: the plans the harness builds are not the statements of the test run. */
   private static final ThreadLocal<Boolean> COMPARING = ThreadLocal.withInitial(() -> false);
 
+  private static final long NO_BUDGET = -1;
+
   private BothPaths() {
   }
 
@@ -64,19 +69,34 @@ public final class BothPaths {
   }
 
   public static Outcome compare(final DatabaseInternal database, final String query, final Map<String, Object> parameters) {
+    return compare(database, query, parameters, NO_BUDGET);
+  }
+
+  /**
+   * {@link #compare(DatabaseInternal, String, Map)}, each path stopped once it has run {@code budgetMillis}: a path that does is
+   * reported as {@link Verdict#OPTIMIZER_TIMEOUT} or {@link Verdict#LEGACY_TIMEOUT}. Shadow mode needs it, because the legacy path
+   * is far slower than the optimizer on some shapes on purpose (a WHERE false over a cross product, #15432).
+   */
+  public static Outcome compare(final DatabaseInternal database, final String query, final Map<String, Object> parameters,
+      final long budgetMillis) {
     final Map<String, Object> params = parameters != null ? parameters : Map.of();
     final CypherStatement statement = new Cypher25AntlrParser().parse(query);
     return compare(database, statement, params, query,
-        new CypherExecutionPlanner(database, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query));
+        new CypherExecutionPlanner(database, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), budgetMillis);
   }
 
   /** {@link #compare(DatabaseInternal, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
   static Outcome compare(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
       final String query, final CypherExecutionPlanner optimizerPlanner) {
+    return compare(database, statement, parameters, query, optimizerPlanner, NO_BUDGET);
+  }
+
+  private static Outcome compare(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+      final String query, final CypherExecutionPlanner optimizerPlanner, final long budgetMillis) {
     final boolean outermost = !COMPARING.get();
     COMPARING.set(true);
     try {
-      return run(database, statement, parameters, query, optimizerPlanner);
+      return run(database, statement, parameters, query, optimizerPlanner, budgetMillis);
     } finally {
       if (outermost)
         COMPARING.set(false);
@@ -84,13 +104,15 @@ public final class BothPaths {
   }
 
   private static Outcome run(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
-      final String query, final CypherExecutionPlanner optimizerPlanner) {
+      final String query, final CypherExecutionPlanner optimizerPlanner, final long budgetMillis) {
     final List<Map<String, Object>> optimized;
     try {
       final CypherExecutionPlan plan = optimizerPlanner.createExecutionPlan(database.getConfiguration());
       if (plan.getPhysicalPlan() == null)
         return new Outcome(Verdict.NOT_OPTIMIZED, "");
-      optimized = rows(plan);
+      optimized = rows(plan, budget(database, budgetMillis));
+    } catch (final TimeoutException e) {
+      return new Outcome(Verdict.OPTIMIZER_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
       return new Outcome(Verdict.OPTIMIZER_FAILED, e.toString());
     }
@@ -98,7 +120,9 @@ public final class BothPaths {
     final List<Map<String, Object>> legacy;
     try {
       legacy = rows(new LegacyPlanner(database, statement, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query)
-          .createExecutionPlan(database.getConfiguration()));
+          .createExecutionPlan(database.getConfiguration()), budget(database, budgetMillis));
+    } catch (final TimeoutException e) {
+      return new Outcome(Verdict.LEGACY_TIMEOUT, e.getMessage());
     } catch (final RuntimeException e) {
       return new Outcome(Verdict.LEGACY_FAILED, e.toString());
     }
@@ -108,9 +132,19 @@ public final class BothPaths {
     return RowComparison.compare(legacy, optimized, ordered, countOnly);
   }
 
-  private static List<Map<String, Object>> rows(final CypherExecutionPlan plan) {
+  /** The context that carries the budget of one path to the plan, null (a top-level statement) without one. */
+  private static CommandContext budget(final DatabaseInternal database, final long budgetMillis) {
+    if (budgetMillis < 0)
+      return null;
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    context.setCommandDeadline(System.currentTimeMillis() + budgetMillis, "the budget of a both-paths comparison", false);
+    return context;
+  }
+
+  private static List<Map<String, Object>> rows(final CypherExecutionPlan plan, final CommandContext budget) {
     final List<Map<String, Object>> rows = new ArrayList<>();
-    try (final ResultSet resultSet = plan.execute()) {
+    try (final ResultSet resultSet = plan.execute(budget)) {
       while (resultSet.hasNext()) {
         final Result result = resultSet.next();
         final Map<String, Object> row = new HashMap<>();
