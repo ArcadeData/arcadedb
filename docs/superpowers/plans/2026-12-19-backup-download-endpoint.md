@@ -56,7 +56,7 @@ void retentionRemovesTheDigestFile()
 void digestFilesAreNotListedAsBackups()
 ```
 
-- [ ] **Step 2: Run them, expect FAIL** (`mvn -o -pl integration -am test -Dtest=BackupDigestTest -Dsurefire.failIfNoSpecifiedTests=false`; ITs with `verify -Dit.test=BackupDigestLifecycleIT -Dfailsafe.failIfNoSpecifiedTests=false` on `-pl server -am`)
+- [ ] **Step 2: Run them, expect FAIL** (`mvn -o -pl integration -am test -Dtest=BackupDigestTest -Dsurefire.failIfNoSpecifiedTests=false`; ITs with `verify -Pintegration -Dit.test=BackupDigestLifecycleIT -Dfailsafe.failIfNoSpecifiedTests=false` on `-pl server -am`)
 - [ ] **Step 3: Implement.** After `writeBackup`, hash the partial file by streaming it, and write the digest file before `publishBackupFile`, so a published archive always has one. With `-o`, remove the old digest before publishing, so a crash leaves no digest rather than a wrong one. The failure path removes the new digest file. Delete and retention remove it with `Files.deleteIfExists`, after the archive; failing to remove it is logged, not an error.
 - [ ] **Step 4: Run the tests and the classes matching `*Backup*` in `integration` and `server`, expect PASS**
 - [ ] **Step 5: Commit** `feat(#15629): every backup archive has a SHA-256 file beside it`
@@ -124,8 +124,7 @@ void theArchiveNamedByTriggerIsOnTheNamedServer()
 
 **Files:**
 - Modify: `server/src/main/java/com/arcadedb/server/http/handler/openapi/CoreApiSpec.java`
-- Modify: `studio/src/main/resources/static/js/studio-api.js` (both endpoints in the API list)
-- Test: the existing OpenAPI tests (`OpenApiSpecGeneratorTest`, `OpenApiSchemaSweepTest`) and Studio `npm test`
+- Test: the existing OpenAPI tests (`OpenApiSpecGeneratorTest`, `OpenApiSchemaSweepTest`)
 
 **Interfaces:**
 - Produces: both operations with the parameters, the `Range` and `If-Range` headers, 200 / 206 / 401 / 403 / 404 / 416, a binary response body, and the new optional fields of `trigger backup` and `list backups` wherever those answers are described.
@@ -136,6 +135,6 @@ void theArchiveNamedByTriggerIsOnTheNamedServer()
 
 ## After the last task
 
-- `mvn -o -pl server,ha-raft,integration -am verify -Dit.test='*Backup*,*Restore*' -Dtest='*Backup*,*Restore*,OpenApi*,PluginApiSpecTest' -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false`: BUILD SUCCESS.
+- `mvn -o -Pintegration -pl server,ha-raft,integration -am verify -Dit.test='*Backup*,*Restore*' -Dtest='*Backup*,*Restore*,OpenApi*,PluginApiSpecTest' -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false`: BUILD SUCCESS.
 - Documentation for arcadedb-docs goes through the post-merge step: the endpoint, the `.sha256` file, and that a backup does not contain users, groups or tokens (#15716).
 - Not in this plan: a gRPC equivalent, upload to object storage (step 2 of the issue).

@@ -278,7 +278,6 @@ class BackupRetentionManagerTest {
     return archive;
   }
 
-  /** Issue #12530: a database nobody ever backed up has no directory yet, which the sweep must take as nothing to do. */
   /** Issue #15629: only a digest that retention could have left is swept. An operator's own checksum file has the same content. */
   @Test
   void onlyStaleDigestsOfGeneratedArchivesThatAreGoneAreSwept() throws Exception {
@@ -300,6 +299,21 @@ class BackupRetentionManagerTest {
     assertThat(fresh).as("a running backup may be about to publish its archive").exists();
     assertThat(List.of(ofAnArchiveThatExists, ofTheOperator, bareOfTheOperator, notATimestamp, notAnArchive))
         .allSatisfy(file -> assertThat(file).exists());
+  }
+
+  /** Issue #15629: older versions accepted a backup named like a digest file. Neither the sweep nor a deletion may take one for it. */
+  @Test
+  void anArchiveOfAnOlderVersionNamedLikeADigestFileIsKept() throws Exception {
+    final String archiveName = "testdb-backup-20200101-000000000.zip";
+    final File older = digestFile(archiveName, "", true);
+    final byte[] content = writeZip(older);
+    assertThat(older.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+
+    BackupRetentionManager.deleteStaleOrphanDigests(dbBackupDir);
+    assertThat(older).as("the sweep").exists();
+
+    BackupRetentionManager.deleteDigestOf(dbBackupDir.toPath().resolve(archiveName));
+    assertThat(Files.readAllBytes(older.toPath())).as("the deletion of the archive beside it").isEqualTo(content);
   }
 
   private File digestFile(final String archiveName, final String content, final boolean stale) throws IOException {
@@ -332,6 +346,7 @@ class BackupRetentionManagerTest {
     assertThat(orphan).doesNotExist();
   }
 
+  /** Issue #12530: a database nobody ever backed up has no directory yet, which the sweep must take as nothing to do. */
   @Test
   void sweepOfAMissingDirectoryDoesNothing() {
     assertThat(BackupRetentionManager.deleteStalePartialArchives(new File(tempDir.toFile(), "never-backed-up"))).isZero();

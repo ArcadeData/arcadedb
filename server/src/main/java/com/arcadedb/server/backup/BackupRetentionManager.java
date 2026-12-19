@@ -23,7 +23,9 @@ import com.arcadedb.log.LogManager;
 import java.io.File;
 import java.io.FilenameFilter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.DayOfWeek;
@@ -283,15 +285,41 @@ public class BackupRetentionManager {
 
   /**
    * Removes the digest file of an archive that was just deleted (issue #15629). The archive is gone, which is what the caller asked
-   * for, so a refusal is logged and not thrown: {@link #deleteStaleOrphanDigests} tries again after a later backup.
+   * for, so a refusal is logged and not thrown: {@link #deleteStaleOrphanDigests} tries again after a later backup. A file that is not a
+   * digest is kept, see {@link #isOtherContent}.
    */
   public static void deleteDigestOf(final Path archive) {
     final Path digestFile = digestFileOf(archive);
     try {
+      if (isOtherContent(digestFile)) {
+        LogManager.instance().log(BackupRetentionManager.class, Level.WARNING,
+            "Kept '%s': it is not a digest, it could be a backup of an older version. Rename it so that it no longer ends in '%s'", digestFile,
+            DIGEST_SUFFIX);
+        return;
+      }
       Files.deleteIfExists(digestFile);
     } catch (final IOException e) {
       LogManager.instance().log(BackupRetentionManager.class, Level.WARNING, "Failed to delete '%s', the digest of a deleted backup: %s",
           digestFile, e.getMessage());
+    }
+  }
+
+  /**
+   * Whether the file at {@code digestFile} is not a digest. Older versions accepted a backup with a name that ends in
+   * {@link #DIGEST_SUFFIX}, so the file can be an archive, which must not be deleted. A digest cut by a crash is still hex as far as it
+   * goes, while an archive starts with "PK" or, encrypted, with random bytes. The integration module has the same rule
+   * ({@code FullBackupFormat.isOtherContent}); this module does not depend on that one, hence the copy.
+   */
+  private static boolean isOtherContent(final Path digestFile) throws IOException {
+    if (!Files.isRegularFile(digestFile))
+      return false;
+    try (final InputStream in = Files.newInputStream(digestFile)) {
+      for (final byte b : in.readNBytes(DIGEST_LENGTH))
+        if (!HexFormat.isHexDigit(b))
+          return true;
+      return false;
+    } catch (final NoSuchFileException e) {
+      return false;
     }
   }
 

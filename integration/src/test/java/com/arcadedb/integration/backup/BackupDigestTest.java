@@ -289,6 +289,52 @@ class BackupDigestTest extends TestHelper {
     assertDigestFileIsOf(ARCHIVE);
   }
 
+  /**
+   * Before issue #15629 a backup could be named {@code digest.zip.sha256}. One that is still there is kept: the new archive goes without
+   * a digest. The first bytes of an encrypted archive are random, so any content that is not a digest counts.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void anArchiveOfAnOlderVersionNamedLikeTheDigestFileIsKept(final boolean overwrite) throws Exception {
+    final byte[] older = { 'P', 'K', 3, 4, 'a', 'b', 'c' };
+    Files.write(DIGEST, older);
+    if (overwrite)
+      Files.writeString(ARCHIVE, "the previous archive");
+
+    final Backup backup = backup(ARCHIVE_NAME);
+    backup.settings.overwriteFile = overwrite;
+    backup.backupDatabase();
+
+    assertThat(Files.readAllBytes(DIGEST)).isEqualTo(older);
+    try (final ZipFile archive = new ZipFile(ARCHIVE.toFile())) {
+      assertThat(archive.getEntry("schema.json")).isNotNull();
+    }
+  }
+
+  /** And it is kept when the new archive cannot take its name. */
+  @Test
+  void aFailedPublicationKeepsTheArchiveOfAnOlderVersion() throws Exception {
+    Files.createDirectories(ARCHIVE.resolve("not-empty"));
+    Files.writeString(DIGEST, "PK, an older archive");
+
+    final Backup backup = backup(ARCHIVE_NAME);
+    backup.settings.overwriteFile = true;
+
+    assertThatThrownBy(backup::backupDatabase).isInstanceOf(BackupException.class);
+    assertThat(Files.readString(DIGEST)).isEqualTo("PK, an older archive");
+  }
+
+  /** What a crash leaves of a digest is replaced, not taken for an archive. */
+  @ParameterizedTest
+  @ValueSource(strings = { "", "0123456789abcdef" })
+  void aDigestCutByACrashIsReplaced(final String cut) throws Exception {
+    Files.writeString(DIGEST, cut);
+
+    backup(ARCHIVE_NAME).backupDatabase();
+
+    assertDigestFileIsOf(ARCHIVE);
+  }
+
   /** The name of a digest file is not available to an archive, or the digest of another backup would replace it. */
   @Test
   void anArchiveCannotBeNamedLikeADigestFile() {

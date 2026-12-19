@@ -56,6 +56,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
@@ -186,19 +187,29 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * until the rename, so the previous digest is removed before it and the new one is written after it.
    * <p>
    * The digest is auxiliary: an archive whose digest cannot be written is published without one. Only a digest file that cannot be
-   * removed before the archive takes the name fails the backup, because it could be the one of another archive.
+   * removed before the archive takes the name fails the backup, because it could be the one of another archive. What is there but is
+   * not a digest is not touched, see {@link #isOtherContent}, and the archive is published without one.
+   * <p>
+   * Two processes that overwrite the same archive with {@code -o} at the same time are not coordinated: the digest of the one can end
+   * up beside the archive of the other. The verification of that archive then fails, it never passes for the wrong one.
    */
   private void publishBackupFile(final File partialFile, final File backupFile, final String digest) throws IOException {
     FileUtils.syncFile(partialFile);
 
     final Path directory = backupFile.toPath().toAbsolutePath().getParent();
     final File digestFile = new File(backupFile.getPath() + DIGEST_SUFFIX);
+    final boolean withDigest = !isOtherContent(digestFile);
+    if (!withDigest)
+      LogManager.instance().log(this, Level.WARNING,
+          "The file '%s' is not a digest, it could be a backup of an older version, and is kept: the backup file '%s' has no digest", digestFile,
+          backupFile);
+
     if (settings.overwriteFile) {
-      if (removeDigestFile(digestFile))
+      if (withDigest && removeDigestFile(digestFile))
         FileUtils.forceDirectory(directory);
       FileUtils.publishAtomically(partialFile.toPath(), backupFile.toPath().toAbsolutePath(), true);
       try {
-        if (writeDigestFile(digestFile, digest, backupFile))
+        if (withDigest && writeDigestFile(digestFile, digest, backupFile))
           FileUtils.forceDirectory(directory);
       } catch (final BackupException e) {
         // THE ARCHIVE HAS ALREADY REPLACED THE PREVIOUS ONE, SO THE BACKUP DID NOT FAIL. THE PREVIOUS DIGEST IS GONE, SO WHAT IS LEFT
@@ -209,22 +220,50 @@ public class FullBackupFormat extends AbstractBackupFormat {
       // ASKED AGAIN BEFORE THE DIGEST FILE IS TOUCHED: AN ARCHIVE PUBLISHED SINCE THE CLAIM KEEPS ITS OWN
       if (backupFile.exists())
         throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
-      removeDigestFile(digestFile);
-      writeDigestFile(digestFile, digest, backupFile);
+      if (withDigest) {
+        removeDigestFile(digestFile);
+        writeDigestFile(digestFile, digest, backupFile);
+      }
+      boolean published = false;
       try {
         Files.move(partialFile.toPath(), backupFile.toPath());
-      } catch (final Throwable t) {
-        try {
-          removeDigestFile(digestFile);
-        } catch (final BackupException e) {
-          t.addSuppressed(e);
-          LogManager.instance().log(this, Level.WARNING, e.getMessage(), e);
-        }
-        if (t instanceof FileAlreadyExistsException)
-          throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
-        throw t;
+        published = true;
+      } catch (final FileAlreadyExistsException e) {
+        throw new BackupException("The backup file '%s' already exist and '-o' setting is false".formatted(backupFile));
+      } finally {
+        if (!published && withDigest)
+          removeDigestOfAFailedMove(digestFile);
       }
       FileUtils.forceDirectory(directory);
+    }
+  }
+
+  /** Logs a refusal instead of throwing it: it runs while the failure of the move is on its way to the caller. */
+  private void removeDigestOfAFailedMove(final File digestFile) {
+    try {
+      removeDigestFile(digestFile);
+    } catch (final BackupException e) {
+      LogManager.instance().log(this, Level.WARNING, e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Whether there is a file at {@code digestFile} that is not a digest. Before issue #15629 a backup could be given a name that ends in
+   * {@link #DIGEST_SUFFIX}, so the file can be an archive, which must not be deleted. A digest cut by a crash is still hex as far as it
+   * goes, while an archive starts with "PK" or, encrypted, with random bytes. A file that cannot be read is not known to be a digest.
+   */
+  private static boolean isOtherContent(final File digestFile) {
+    if (!digestFile.isFile())
+      return false;
+    try (final InputStream in = Files.newInputStream(digestFile.toPath())) {
+      for (final byte b : in.readNBytes(64))
+        if (!HexFormat.isHexDigit(b))
+          return true;
+      return false;
+    } catch (final NoSuchFileException e) {
+      return false;
+    } catch (final IOException e) {
+      return true;
     }
   }
 

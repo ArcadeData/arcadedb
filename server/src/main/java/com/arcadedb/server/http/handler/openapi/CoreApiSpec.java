@@ -301,7 +301,8 @@ public class CoreApiSpec implements OpenApiContributor {
     getOp.setResponses(getResponses);
 
     final Operation deleteOp = SpecBuilders.operation("deleteBackupArchive", "Server", "Delete a backup archive", where + """
-        Removes the archive and its SHA-256 file.""");
+        Removes the archive and its SHA-256 file. The archive decides the answer: if only the SHA-256 file cannot be \
+        removed, the answer is still 200 and the log of the server says so.""");
     deleteOp.addParametersItem(database);
     deleteOp.addParametersItem(archive);
     final ApiResponses deleteResponses = new ApiResponses();
