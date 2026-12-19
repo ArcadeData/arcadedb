@@ -149,8 +149,8 @@ public class ExplainStatement extends Statement {
 
   /**
    * Delegates to the wrapped statement, same as {@link ExpressionStatement#refersToParent()} does
-   * for its expression. Without this override, {@code Statement.refersToParent()}'s default throws
-   * {@code UnsupportedOperationException}, which surfaced as a hard failure for any
+   * for its expression. Without this override, {@code Statement.refersToParent()}'s default refuses
+   * the statement as a sub-query, which surfaced as a hard failure for any
    * {@code LET $x = (EXPLAIN <statement>)} inside a SELECT's LET clause - {@code
    * SelectExecutionPlanner.splitLet()} calls this to decide whether the LET can be hoisted to a
    * single global evaluation or must be re-evaluated per record, and needs an answer for the

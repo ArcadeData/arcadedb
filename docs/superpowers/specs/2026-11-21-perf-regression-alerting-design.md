@@ -95,7 +95,12 @@ every line against its baseline, and the issue markers decide what has already b
 matters on M lines, which hold both nightly and release points: a release measured today at an older commit is still
 judged, and it never hides a nightly's verdict.
 
-- A **nightly** point's baseline is the previous **valid** nightly point of the same line.
+- A **nightly** point's baseline is the previous **valid** nightly point of the same line. *Changed 2026-12-17 for metric
+  lines:* the baseline is the median of up to 7 valid nightly runs (the spread is the median of their spreads), and a line
+  is worse only when the newest run **and the one before it** are both worse than the median of the runs before the two.
+  Status lines and releases are still compared with one run. Replayed over the nightlies of 2026-11-17..12-17 this takes
+  the lines reported from 200 to 26; the median alone changed little. The cost: a nightly regression is reported one run
+  later, which for scale M is a week.
 - A **release** point's baseline is the newest valid point of the **previous different tag** on the same line (a re-run of
   the same tag is never its own baseline). The issue then says "release 26.11.1 vs 26.10.2".
 - A point is **valid** when its case status is `ok`. A failed or timed-out run is never a baseline.
@@ -112,7 +117,8 @@ Otherwise, with `better` = lower or higher from the metric, and `change` the rel
 that positive means worse:
 
 - `spread(point)` = (max - min) / median of the point's repetition values; 0 with fewer than 2 values.
-- `band` = max(spread(baseline), spread(newest), **10%**).
+- `band` = max(spread(baseline), spread(newest), **10%**). The minimum is 25% for a correctness `check_s` and for the
+  native variant's `peak_rss_bytes`, which depends on when the collector of the native image happens to run.
 - the line is **worse** when `change > band` **and** the absolute difference of the medians is at least the unit's
   absolute floor: 1 ms for `ms`, 0.5 s for `s`, 1 MiB for `bytes`, 0 for rates and ratios. The floor keeps a 0.4 ms to
   0.6 ms latency (+50%) from alerting.
@@ -153,6 +159,8 @@ An issue carries:
    - already in an open issue, newest run not yet reported: it goes in that issue's next comment as **still worse**.
    - in an issue a maintainer **closed** (not the bot) whose recorded baseline run (commit or tag) is this line's
      baseline: accepted, nothing.
+     *Changed 2026-12-17:* closing it accepts the level of the run the issue reported, so the runs before that one are no
+     longer part of the line's baseline.
    - otherwise: part of this run's event. If an issue for the same run (trigger and commit or tag) is already open, the
      line is added to it (comment, marker updated); otherwise the event opens a new issue.
 4. For each line of an open issue that is no longer worse (its newest point of the issue's trigger within the band of the

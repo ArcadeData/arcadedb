@@ -19,7 +19,9 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 
 import org.junit.jupiter.api.Test;
@@ -42,8 +44,10 @@ public class UpdateSkipUnchangedTest extends TestHelper {
   @Override
   public void beginTest() {
     database.transaction(() -> {
-      database.getSchema().createDocumentType("Account").createProperty("name", Type.STRING);
-      database.command("sql", "INSERT INTO Account SET name = 'ACME', branch = 'HQ', counter = 1");
+      final DocumentType account = database.getSchema().createDocumentType("Account");
+      account.createProperty("name", Type.STRING);
+      account.createProperty("price", Type.DOUBLE);
+      database.command("sql", "INSERT INTO Account SET name = 'ACME', branch = 'HQ', counter = 1, price = 1.0, ratio = 2.0");
     });
   }
 
@@ -141,5 +145,49 @@ public class UpdateSkipUnchangedTest extends TestHelper {
 
     assertThat(unexpected.get()).isNull();
     assertThat(conflicts.get()).isZero();
+  }
+
+  /**
+   * Issue #14808: an INTEGER and a FLOAT are two values (as in openCypher, #12981), so SET of the other numeric kind over an
+   * undeclared property is a write, and the property takes the new kind: {@code counter = 1.0} over 1, {@code ratio = 2}
+   * over 2.0.
+   */
+  @Test
+  void updateToOtherNumericKindWritesUndeclaredProperty() {
+    database.transaction(() ->
+        database.command("sql", "UPDATE Account SET counter = 1.0, ratio = 2 WHERE name = 'ACME'"));
+
+    final Result r = database.query("sql", "SELECT counter, ratio FROM Account").next();
+    final Object counter = r.getProperty("counter");
+    final Object ratio = r.getProperty("ratio");
+    assertThat(counter instanceof Double || counter instanceof Float).as("counter is " + counter.getClass()).isTrue();
+    assertThat(((Number) counter).doubleValue()).isEqualTo(1.0);
+    assertThat(ratio).isInstanceOf(Integer.class).isEqualTo(2);
+  }
+
+  /**
+   * Issue #14808: the kind rule must not turn the #4476 skip into a write where nothing changes. A declared property stores
+   * the declared type whatever kind is supplied, so {@code price = 1} over a DOUBLE {@code price} of 1.0 is no write, and
+   * neither is the same value of the same kind on an undeclared property.
+   */
+  @Test
+  void updateToOtherNumericKindOfDeclaredTypeIsSkipped() {
+    final AtomicInteger updates = new AtomicInteger();
+    final AfterRecordUpdateListener listener = record -> updates.incrementAndGet();
+    database.getSchema().getType("Account").getEvents().registerListener(listener);
+    try {
+      database.transaction(() ->
+          database.command("sql", "UPDATE Account SET price = 1, counter = 1, ratio = 2.0 WHERE name = 'ACME'"));
+      assertThat(updates.get()).as("no value changed: no write").isZero();
+
+      database.transaction(() ->
+          database.command("sql", "UPDATE Account SET ratio = 2 WHERE name = 'ACME'"));
+      assertThat(updates.get()).as("a value of the other kind is written").isEqualTo(1);
+    } finally {
+      database.getSchema().getType("Account").getEvents().unregisterListener(listener);
+    }
+
+    assertThat(database.query("sql", "SELECT price FROM Account").next().<Object>getProperty("price"))
+        .isInstanceOf(Double.class).isEqualTo(1.0);
   }
 }

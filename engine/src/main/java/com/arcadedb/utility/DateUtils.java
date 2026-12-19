@@ -481,7 +481,7 @@ public class DateUtils {
     try {
       return switch (value) {
         case null -> null;
-        // millisecond types: narrowed toward zero as convertTimestamp narrows them, widened exactly
+        // millisecond types: narrowed by flooring as convertTimestamp narrows them, widened exactly
         case Date date -> millisToUnit(date.getTime(), unitsPerSecond);
         case Calendar calendar -> millisToUnit(calendar.getTimeInMillis(), unitsPerSecond);
         case LocalDateTime localDateTime -> secondsToUnit(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano(), unitsPerSecond);
@@ -546,10 +546,10 @@ public class DateUtils {
     }
   }
 
-  /** Epoch millis as a count of the unit {@code unitsPerSecond} names: seconds truncated toward zero, finer units exactly. */
+  /** Epoch millis as a count of the unit {@code unitsPerSecond} names: seconds floored, finer units exactly. */
   private static long millisToUnit(final long millis, final long unitsPerSecond) {
     if (unitsPerSecond == 1L)
-      return millis / 1_000L;
+      return Math.floorDiv(millis, 1_000L);
     return Math.multiplyExact(millis, unitsPerSecond / 1_000L);
   }
 
@@ -617,13 +617,13 @@ public class DateUtils {
   /**
    * The date-time a bare numeric string names when it is ORDERED against a date-time of class {@code dateTimeClass}: an epoch count
    * whose precision its digit count tells, read exactly as {@link com.arcadedb.serializer.BinaryComparator#compareTo(Object, Object)}
-   * reads it through {@link #dateTimeToTimestampInferringStringPrecision} (issue #5956). An index range bound of a DATETIME key is
+   * reads it through {@link #epochCountAsInstant} (issue #5956). An index range bound of a DATETIME key is
    * converted with this, so the lookup answers what the scan of the same comparison answers (issue #12936): {@code Type.convert}
    * leaves such a string as it is for a {@link LocalDateTime} or {@link Instant} key, deliberately (an all-digits string is
    * refused on write, #9110), and the lookup matched nothing.
    * <p>
-   * In NANOS, as that comparison converts both of its operands: an instant past 2262-04-11 saturates there on both sides, so the
-   * date-time answered for such a string is the last one a count of nanoseconds holds, which is what the scan compares with.
+   * Exactly, as that comparison reads it ({@link #epochCountAsInstant}): a count of seconds past 2262-04-11 is the instant it
+   * names, not the last one a count of nanoseconds holds (issue #15004).
    *
    * @return null when {@code value} is not a numeric string, when it has more digits than a long holds (the scan's comparison
    * refuses that pair, so it matches nothing), or when {@code dateTimeClass} is not one of those two classes: the scan compares
@@ -639,8 +639,25 @@ public class DateUtils {
     } catch (final NumberFormatException e) {
       return null;
     }
-    return dateTime(database, convertTimestamp(epochCount, inferEpochPrecision(epochCount), ChronoUnit.NANOS), ChronoUnit.NANOS,
-        dateTimeClass, ChronoUnit.NANOS);
+    final Instant instant = epochCountAsInstant(epochCount);
+    return dateTimeClass == Instant.class ? instant : LocalDateTime.ofInstant(instant, UTC_ZONE_ID);
+  }
+
+  /**
+   * The instant a bare epoch count names, at the precision its digit count tells ({@link #inferEpochPrecision}), exactly: every
+   * count of every one of those units fits an {@link Instant}, so nothing saturates. What {@code BinaryComparator.compareTo} orders a
+   * numeric string by against a point in time: converted to a count of nanoseconds, a count of seconds past 2262-04-11 saturated and
+   * compared equal to every stored date-time past it (issue #15004).
+   */
+  public static Instant epochCountAsInstant(final long epochCount) {
+    final long unitsPerSecond = switch (inferEpochPrecision(epochCount)) {
+      case SECONDS -> 1L;
+      case MILLIS -> 1_000L;
+      case MICROS -> 1_000_000L;
+      default -> 1_000_000_000L;
+    };
+    return Instant.ofEpochSecond(Math.floorDiv(epochCount, unitsPerSecond),
+        Math.floorMod(epochCount, unitsPerSecond) * (1_000_000_000L / unitsPerSecond));
   }
 
   /**
@@ -989,7 +1006,14 @@ public class DateUtils {
   public static long convertTimestamp(final long timestamp, final ChronoUnit from, final ChronoUnit to) {
     if (from == to)
       return timestamp;
-    return toTimeUnit(to).convert(timestamp, toTimeUnit(from));
+    final TimeUnit fromUnit = toTimeUnit(from);
+    final TimeUnit toUnit = toTimeUnit(to);
+    if (toUnit.compareTo(fromUnit) < 0)
+      return toUnit.convert(timestamp, fromUnit);
+    // Narrowing FLOORS, as every other narrowing of an instant here does (LocalDateTime, Instant, ZonedDateTime, a count of
+    // epoch units): TimeUnit.convert() truncates TOWARD ZERO, which for an instant before the epoch with a fractional part is the
+    // LATER unit - 1969-12-31T23:59:59.999 in seconds would be 1970-01-01T00:00:00, one second after the instant it names
+    return Math.floorDiv(timestamp, fromUnit.convert(1, toUnit));
   }
 
   private static TimeUnit toTimeUnit(final ChronoUnit unit) {
@@ -1191,6 +1215,48 @@ public class DateUtils {
     return nanos % 1_000_000;
   }
 
+  /**
+   * The number {@link #compareNumberAndTemporal} compares a datetime with, exactly: its count of epoch milliseconds, a {@link Long}
+   * for a datetime on a whole millisecond and a {@link BigDecimal} carrying the fraction for one that holds nanoseconds below it. An
+   * index lookup of a datetime against a numeric key reads the datetime as this number, so that it finds the keys the scan's
+   * comparison matches (issue #14658).
+   *
+   * @return null for a value that is not one of the datetime classes {@link #compareNumberAndTemporal} reads, and for a datetime no
+   * long of milliseconds reaches
+   */
+  public static Number epochMillisOf(final Object dateTime) {
+    if (dateTime instanceof Date date)
+      return date.getTime();
+    if (dateTime instanceof Calendar calendar)
+      return calendar.getTimeInMillis();
+
+    final long epochSecond;
+    final int nanos;
+    if (dateTime instanceof LocalDateTime localDateTime) {
+      epochSecond = localDateTime.toEpochSecond(ZoneOffset.UTC);
+      nanos = localDateTime.getNano();
+    } else if (dateTime instanceof ZonedDateTime zonedDateTime) {
+      epochSecond = zonedDateTime.toEpochSecond();
+      nanos = zonedDateTime.getNano();
+    } else if (dateTime instanceof OffsetDateTime offsetDateTime) {
+      epochSecond = offsetDateTime.toEpochSecond();
+      nanos = offsetDateTime.getNano();
+    } else if (dateTime instanceof Instant instant) {
+      epochSecond = instant.getEpochSecond();
+      nanos = instant.getNano();
+    } else
+      return null;
+
+    final long millis;
+    try {
+      millis = secondsToUnit(epochSecond, nanos, 1_000L);
+    } catch (final ArithmeticException e) {
+      return null;
+    }
+    final int subMillisecondNanos = nanos % 1_000_000;
+    return subMillisecondNanos == 0 ? millis : BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));
+  }
+
   /** The sign of {@code number - dateTime} in epoch milliseconds, see {@link #compareNumberAndTemporal}. */
   private static int compareNumberToDateTime(final Number number, final Object dateTime) {
     final long millis;
@@ -1220,7 +1286,8 @@ public class DateUtils {
       } else
         return NOT_NUMBER_AND_TEMPORAL;
       try {
-        millis = Math.addExact(Math.multiplyExact(epochSecond, 1_000L), nanos / 1_000_000);
+        // the second above first when it is negative: the millisecond Long.MIN_VALUE lies in a second whose start a long cannot count
+        millis = secondsToUnit(epochSecond, nanos, 1_000L);
       } catch (final ArithmeticException e) {
         // a year no long of milliseconds reaches: not a comparison this class answers
         return NOT_NUMBER_AND_TEMPORAL;
@@ -1262,7 +1329,10 @@ public class DateUtils {
         if (subMillisecondNanos == 0)
           return 1;
       }
-      exact = new BigDecimal(value);
+      // The decimal the double reads as, its shortest spelling, not its binary expansion: the reading of a double against a decimal
+      // everywhere else (Type.floatingToBigDecimal), and of an index key against its bound (FloatingKeyBound.isLossy). With the
+      // expansion a DOUBLE holding 100.0005 was above the datetime at 100.0005 ms, while an index on it found the key (issue #14658)
+      exact = BigDecimal.valueOf(value);
     }
 
     final BigDecimal dateTimeMillis = BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));
@@ -1486,6 +1556,14 @@ public class DateUtils {
 
     if (date.getClass().equals(dateImplementation))
       return date;
+
+    // the same instant, nanoseconds included, in the zone dateTime() reads a stored DATETIME into: these classes had no arm, so
+    // a number came back as the number and a LocalDateTime as a LocalDateTime (issue #14649)
+    if (dateImplementation.equals(Instant.class) || dateImplementation.equals(ZonedDateTime.class)) {
+      final Instant dateInstant = toInstant(date);
+      final Instant instant = dateInstant != null ? dateInstant : Instant.ofEpochMilli(dateTimeToTimestampExact(null, date, ChronoUnit.MILLIS));
+      return dateImplementation.equals(Instant.class) ? instant : ZonedDateTime.ofInstant(instant, UTC_ZONE_ID);
+    }
 
     // dateTimeToTimestamp() saturates a DATE past the millisecond range, which orders it right in a comparison but is another
     // instant as a converted value (issue #11625): a date-time takes the date's midnight exactly, and a Date or a Calendar,
