@@ -40,6 +40,7 @@ import de.bwaldvogel.mongo.exception.MongoServerNotYetImplementedException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -62,7 +63,8 @@ import java.util.UUID;
  *   each of its embedded documents, and a numeric segment also reads the element at that position; a scalar of an array is not
  *   entered (it reaches nothing), a scalar or a null outside an array reaches a missing value;</li>
  *   <li>a predicate holds when one of those values satisfies it, and a value that is an array also offers each of its elements
- *   (one level) and, for an equality or a comparison with an array operand, the array itself;</li>
+ *   (one level) and, for an equality or a comparison with an array operand, the array itself; an array reached by the position
+ *   of an element of another array ({@code m.0} on {@code {m: [[2]]}}) is one value and offers no element;</li>
  *   <li>a negation ({@code $ne}, {@code $nin}, {@code $not}) is the negation of the positive predicate over the whole path;</li>
  *   <li>equality to {@code null} matches a null and a missing value, and so do {@code $gte} / {@code $lte} with {@code null};</li>
  *   <li>a comparison only compares values of the same type bracket (every number is one bracket, compared exactly across int,
@@ -403,7 +405,7 @@ final class MongoQueryMatcher {
               return true;
           } else if (candidate instanceof Document || candidate instanceof List) {
             element = false;
-            if (matchesTarget(candidate, condition))
+            if (matchesTarget(candidate instanceof List<?> array ? positions(array) : candidate, condition))
               return true;
           }
         }
@@ -412,6 +414,14 @@ final class MongoQueryMatcher {
     } finally {
       element = wasElement;
     }
+  }
+
+  /** An array element of an object-form {@code $elemMatch} as mongod reads it: a document whose fields are the positions, {@code {"0": ..., "1": ...}}. */
+  private static Document positions(final List<?> array) {
+    final Document document = new Document();
+    for (int i = 0; i < array.size(); i++)
+      document.put(Integer.toString(i), array.get(i));
+    return document;
   }
 
   private static Document elemMatchCondition(final Object operand) {
@@ -499,7 +509,7 @@ final class MongoQueryMatcher {
   private boolean any(final List<Object> values, final int predicate, final Object operand, final boolean arrayItself) {
     for (int i = 0; i < values.size(); i++) {
       final Object value = values.get(i);
-      if (!element && value instanceof List<?> elements && predicate != SIZE && predicate != EXISTS) {
+      if (!element && value instanceof List<?> elements && !(value instanceof PositionalList) && predicate != SIZE && predicate != EXISTS) {
         if (arrayItself && test(predicate, value, operand))
           return true;
         for (final Object item : elements)
@@ -610,14 +620,40 @@ final class MongoQueryMatcher {
     } else if (current instanceof List<?> elements) {
       // a numeric segment reads the element at that position, and is also the name of a field of each embedded document
       final int position = position(segment);
-      if (position >= 0 && position < elements.size())
-        expand(elements.get(position), path, index + 1, values);
+      if (position >= 0 && position < elements.size()) {
+        final Object atPosition = elements.get(position);
+        if (index + 1 == path.length)
+          // an array reached by its position is one value: its elements are not offered, as mongod does not offer them
+          values.add(atPosition instanceof List<?> array ? new PositionalList(array) : atPosition);
+        else if (atPosition instanceof Document || atPosition instanceof List)
+          expand(atPosition, path, index + 1, values);
+        // a scalar reached by its position has no field below it, and not even a missing one: {'m.0.x': null} does not select {m: [1]}
+      }
       for (final Object item : elements)
         if (item instanceof Document)
           expand(item, path, index, values);
     } else
       // a scalar or a null has no field
       values.add(MISSING);
+  }
+
+  /** An array a path reached by the position of an element of another array: it is tested as a whole, its elements are not offered. */
+  private static final class PositionalList extends AbstractList<Object> {
+    private final List<?> array;
+
+    PositionalList(final List<?> array) {
+      this.array = array;
+    }
+
+    @Override
+    public Object get(final int index) {
+      return array.get(index);
+    }
+
+    @Override
+    public int size() {
+      return array.size();
+    }
   }
 
   private static int position(final String segment) {
