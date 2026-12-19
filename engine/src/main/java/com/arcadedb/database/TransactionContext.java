@@ -314,6 +314,12 @@ public class TransactionContext implements Transaction {
   private       int[]                                insertReservationPages;
   private       int[]                                insertReservationSlots;
   private       int                                  insertReservationCount;
+  // #15287: the free tail the commit measured on each bucket page it packed, stated in the bucket's free-space statistics only
+  // once the page is published (see deferFreeSpaceAccounting). Parallel arrays reused across transactions, like the reservations.
+  private       LocalBucket[]                        measuredPageBuckets;
+  private       MutablePage[]                        measuredPages;
+  private       int[]                                measuredPageFreeSpace;
+  private       int                                  measuredPageCount;
   // Per-transaction soft cap on the bytes retained for the slot merge and the running total: once exceeded the
   // merge is disabled for the rest of the transaction so heap stays bounded on a very large transaction.
   private       long                                 slotMergeMaxBytes;
@@ -3742,6 +3748,76 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Keeps the free tail the commit measured on a bucket page it packed, for the bucket's free-space statistics to be told once
+   * the page is published (#15287), or answers false when this transaction is not in its first commit phase and the bucket
+   * states the measurement right away. Until the publication every other transaction reads the page as it was before this
+   * commit: room advertised in that window was taken for an over-statement by the first allocation that probed the page,
+   * and dropped for good. See {@link LocalBucket#accountPublishedPage}.
+   */
+  public boolean deferFreeSpaceAccounting(final LocalBucket bucket, final MutablePage page, final int freeSpace) {
+    if (status != STATUS.COMMIT_1ST_PHASE)
+      return false;
+
+    if (measuredPageBuckets == null) {
+      measuredPageBuckets = new LocalBucket[16];
+      measuredPages = new MutablePage[16];
+      measuredPageFreeSpace = new int[16];
+    } else if (measuredPageCount == measuredPageBuckets.length) {
+      final int newSize = measuredPageCount * 2;
+      measuredPageBuckets = Arrays.copyOf(measuredPageBuckets, newSize);
+      measuredPages = Arrays.copyOf(measuredPages, newSize);
+      measuredPageFreeSpace = Arrays.copyOf(measuredPageFreeSpace, newSize);
+    }
+    measuredPageBuckets[measuredPageCount] = bucket;
+    measuredPages[measuredPageCount] = page;
+    measuredPageFreeSpace[measuredPageCount] = freeSpace;
+    ++measuredPageCount;
+    return true;
+  }
+
+  /**
+   * States the measurements {@link #deferFreeSpaceAccounting} kept, in the order they were taken (a page the commit-time merge
+   * rebuilt is measured again after the image it replaced, and the last measurement wins). Runs once the pages are published,
+   * while the file locks are still held, so no other commit has changed them since. Past the point of no return: a failure is
+   * only logged, the statistics are a hint the next gather rebuilds.
+   *
+   * @param publishedElsewhere true when the pages were not published by this context but by the replication layer, from the
+   *                           entry's WAL bytes: a measurement is then stated only when the newest committed version of its page
+   *                           is the one this commit wrote (the WAL carries the image's version plus one). Not applied yet (the
+   *                           wait for the local apply timed out), or already replaced by a later entry, the page does not hold
+   *                           what was measured, and stating it would advertise room readers cannot see.
+   */
+  private void accountFreeSpaceOfPublishedPages(final boolean publishedElsewhere) {
+    final PageManager pageManager = publishedElsewhere ? database.getPageManager() : null;
+    for (int i = 0; i < measuredPageCount; i++)
+      try {
+        final MutablePage page = measuredPages[i];
+        if (pageManager == null
+            || pageManager.getMostRecentVersionOfPage(page.getPageId(), page.getPhysicalSize()) == page.getVersion() + 1)
+          measuredPageBuckets[i].accountPublishedPage(page, measuredPageFreeSpace[i]);
+      } catch (final Exception e) {
+        LogManager.instance()
+            .log(this, Level.FINE, "Error on stating the free space of page %s after its publication", e, measuredPages[i].getPageId());
+      }
+    releaseMeasuredPages();
+  }
+
+  /** Forgets the measurements of {@link #deferFreeSpaceAccounting}, stated or not: on every transaction teardown path. */
+  private void releaseMeasuredPages() {
+    if (measuredPageBuckets == null)
+      return;
+    if (measuredPageBuckets.length > MAX_RETAINED_INSERT_RESERVATIONS) {
+      measuredPageBuckets = null;
+      measuredPages = null;
+      measuredPageFreeSpace = null;
+    } else {
+      Arrays.fill(measuredPageBuckets, 0, measuredPageCount, null);
+      Arrays.fill(measuredPages, 0, measuredPageCount, null);
+    }
+    measuredPageCount = 0;
+  }
+
+  /**
    * Records a brand-new record inserted into a FREE slot of an EXISTING page as rebasable: at commit, a
    * page-version conflict caused only by concurrent writes to OTHER slots of that page can be resolved by
    * replaying this insert on the newer committed page. No-op when the feature is off or the page is poisoned.
@@ -5556,6 +5632,8 @@ public class TransactionContext implements Transaction {
         database.getTransactionManager().commitPublished();
         countPublicationInEnclosingTransactions();
       }
+      // #15287: the room the packed pages give back is listed now that every other transaction reads them as this commit left them
+      accountFreeSpaceOfPublishedPages(false);
       FailPoints.hit(FailPoints.COMMIT_AFTER_PUBLISH);
 
       // #8986: AFTER the edges are published and while their targets' files are still locked, so a delete that did not
@@ -5810,6 +5888,10 @@ public class TransactionContext implements Transaction {
    * can tell them apart, and a second call would count the commit twice.
    */
   public void concludeCommitWithoutPublishing() {
+    // #15287: the pages are published by the replication layer, from the same images, so what phase 1 measured on a page is what
+    // it holds once this entry is applied locally: stated for the pages whose newest version is this commit's, before the reset
+    // releases the file locks, as the publication on this thread does
+    accountFreeSpaceOfPublishedPages(true);
     markModifiedRecordsClean();
     resetAndFireCallbacks();
   }
@@ -6152,6 +6234,8 @@ public class TransactionContext implements Transaction {
 
     indexChanges.reset();
     releaseInsertSlotReservations();
+    // #15287: what a commit that never published measured is dropped: the room it describes is not on any page
+    releaseMeasuredPages();
 
     modifiedPages = null;
     newPages = null;

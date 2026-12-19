@@ -6614,12 +6614,43 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * only thing that could close that window, moved 4 pages out of 239 on a transaction that deletes two thirds of
    * 4000 records and re-inserts as many, and cost a slot-table scan per freed slot to do it.
    *
+   * <p>
+   * A page a commit packs is stated in the map only once the commit has PUBLISHED it (#15287): the transaction keeps the
+   * measurement ({@link TransactionContext#deferFreeSpaceAccounting}) and hands it back through
+   * {@link #accountPublishedPage} after the publication, while it still holds the file lock. Stated in the first phase, the
+   * room a delete or a shrink gives back was advertised while every other transaction still read the page as it was
+   * before the commit: an allocation that probed it then found the records still there and lowered or dropped the entry
+   * as an over-statement ({@link #findAvailableSpaceFromStatistics}), a gather did the same, and nothing listed the page
+   * again once the commit published it, so under concurrent writers the pages a commit emptied stayed empty while the
+   * bucket kept growing. Stated after the publication, the entry describes what every other transaction reads, and a
+   * commit that fails between the two phases leaves no room in the map that the page never had.
+   *
    * @param contentEndInPage first free byte of the packed page, i.e. where its free tail starts.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
   private void accountCompressedPage(final MutablePage page, final int contentEndInPage) {
-    updatePageStatistics(page, page.getMaxContentSize() - contentEndInPage, 0);
+    final int freeSpace = page.getMaxContentSize() - contentEndInPage;
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.deferFreeSpaceAccounting(this, page, freeSpace)) {
+      // The claim of #6396 is about the page image, which is settled now: kept on it right away, as the immediate path does
+      if (CHECK_FREE_SPACE_CLAIMS && reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.HIGH.ordinal())
+        page.claimFreeSpace(freeSpace);
+      return;
+    }
+    updatePageStatistics(page, freeSpace, 0);
+  }
+
+  /**
+   * States in the free-space statistics the free tail a commit measured on a page it packed, once that commit has published
+   * the page (#15287, see {@link #accountCompressedPage}). Called by the committing transaction while it still holds the
+   * file lock, so no other commit can have changed the page since it was measured.
+   *
+   * @param page      the published image the commit measured.
+   * @param freeSpace the free tail measured on it.
+   */
+  public void accountPublishedPage(final MutablePage page, final int freeSpace) {
+    updatePageStatistics(page, freeSpace, 0);
   }
 
   private void wipeOutFreeSpace(final MutablePage page, final short recordCountInPage) throws IOException {
