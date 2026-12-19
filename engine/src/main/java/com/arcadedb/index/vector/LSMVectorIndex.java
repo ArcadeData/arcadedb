@@ -12026,6 +12026,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return graphIndex;
   }
 
+  /**
+   * Visible for tests: publishes {@code graph} as the resident graph, with no lock and no other state, so a test can release the
+   * graph under a reader the way a build that makes heap room, or the publish of an emptied index, does (issue #15710).
+   */
+  void setGraphIndexForTest(final ImmutableGraphIndex graph) {
+    this.graphIndex = graph;
+  }
+
   @Override
   public IndexInternal getAssociatedIndex() {
     return null;

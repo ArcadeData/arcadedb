@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.VectorRebuildPolicyTest.IndexLogCapture;
 import com.arcadedb.utility.FileUtils;
+import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,7 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
@@ -63,6 +65,8 @@ class VectorRebuildSchedulerTest extends TestHelper {
   /** Convergence bounds, not latency bounds: only a run that already failed waits this long. */
   private static final Duration CONVERGES  = Duration.ofSeconds(30);
   private static final Duration BUILDS     = Duration.ofMinutes(2);
+  /** Checks run while the graph is released and put back; each is a few field reads. */
+  private static final int      CHECKS_UNDER_RELEASE = 20_000_000;
 
   private final Random               random  = new Random(15592);
   private final List<LSMVectorIndex> touched = new ArrayList<>();
@@ -219,6 +223,53 @@ class VectorRebuildSchedulerTest extends TestHelper {
       });
       assertThat(log.levelsOf("Inactivity timeout expired")).containsExactly(Level.INFO);
     }
+  }
+
+  /**
+   * A search must not fail because a build released the resident graph while the search decided whether to rebuild it (issue
+   * #15710). Two writers set the graph to {@code null}, a build making heap room and the publish of an emptied index, and the
+   * search side holds no index lock when it reads it. The releaser below holds the graph at {@code null} only for the instant
+   * between two writes, so a check that reads the graph twice is caught between them; one that reads it once cannot be. It
+   * calls the size check alone, not the whole of {@code rebuildGraphBeforeSearch}: a check that sees no graph starts a build,
+   * and a build relies on the locks the real writers hold and this releaser does not.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aGraphReleasedUnderTheSearchCheckFailsNoSearch() throws Exception {
+    final LSMVectorIndex index = index(database, LARGE);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MUTATIONS_BEFORE_REBUILD, 1_000_000);
+    insert(database, 1);
+    final ImmutableGraphIndex graph = index.getGraphIndex();
+    assertThat(graph).as("precondition: a resident graph").isNotNull();
+    assertThat(graph.size()).as("precondition: above the async threshold, so a present graph starts no build")
+        .isGreaterThanOrEqualTo(LSMVectorIndex.ASYNC_REBUILD_MIN_GRAPH_SIZE);
+
+    final AtomicBoolean stop = new AtomicBoolean();
+    final Thread releaser = new Thread(() -> {
+      while (!stop.get()) {
+        index.setGraphIndexForTest(null);
+        index.setGraphIndexForTest(graph);
+        for (int i = 0; i < 32; i++)
+          Thread.onSpinWait();
+      }
+    }, "test-releaser");
+    releaser.setDaemon(true);
+    NullPointerException failure = null;
+    releaser.start();
+    try {
+      for (int i = 0; i < CHECKS_UNDER_RELEASE && failure == null; i++) {
+        try {
+          index.rebuildScheduler().residentGraphIsSmall();
+        } catch (final NullPointerException e) {
+          failure = e;
+        }
+      }
+    } finally {
+      stop.set(true);
+      releaser.join();
+      index.setGraphIndexForTest(graph);
+    }
+    assertThat(failure).as("a graph released under the check must not fail the search").isNull();
   }
 
   /**

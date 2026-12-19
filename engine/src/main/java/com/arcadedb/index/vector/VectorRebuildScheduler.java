@@ -129,7 +129,7 @@ final class VectorRebuildScheduler {
 
     final int mutations = index.mutationsSinceSerializeValue();
     final int threshold = index.rebuildPolicy().getEffectiveMutationsBeforeRebuild();
-    final boolean isSmallGraph = index.getGraphIndex() == null || index.getGraphIndex().size() < LSMVectorIndex.ASYNC_REBUILD_MIN_GRAPH_SIZE;
+    final boolean isSmallGraph = residentGraphIsSmall();
 
     if (isSmallGraph) {
       // Small graph or first-ever build: synchronous rebuild (fast enough to not block noticeably).
@@ -155,6 +155,19 @@ final class VectorRebuildScheduler {
       // (issue #6797). Search uses the current graph (valid, just missing newest vectors) while rebuild runs in
       // background.
       startAsyncGraphRebuild();
+  }
+
+  /**
+   * Whether the resident graph is missing or below {@link LSMVectorIndex#ASYNC_REBUILD_MIN_GRAPH_SIZE}, which sends a search to
+   * the synchronous small-graph arm of {@link #rebuildGraphBeforeSearch()}.
+   * <p>
+   * The graph is read once: the caller holds no index lock, and a build that makes heap room or the publish of an emptied index
+   * sets it to {@code null} under the write lock at any moment, so a second read could find no graph where the first found one
+   * (issue #15710).
+   */
+  boolean residentGraphIsSmall() {
+    final ImmutableGraphIndex graph = index.getGraphIndex();
+    return graph == null || graph.size() < LSMVectorIndex.ASYNC_REBUILD_MIN_GRAPH_SIZE;
   }
 
   /**
