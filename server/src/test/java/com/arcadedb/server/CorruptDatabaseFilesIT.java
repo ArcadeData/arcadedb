@@ -29,8 +29,10 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.backup.AutoBackupSchedulerPlugin;
+import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
+import io.micrometer.core.instrument.Metrics;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +50,7 @@ import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -281,6 +284,30 @@ class CorruptDatabaseFilesIT {
       // the name is free again, and the hold of the drop is released
       controlPlane.createDatabase(TARGET);
       assertThat(getServer(0).getDatabaseForOperator(TARGET).isOpen()).isTrue();
+    }
+
+    /**
+     * Issue #15083: the drop of an unreadable database is a drop like the others, so the meters tagged with the name of the
+     * database go with it. It deregistered the database only, and the series stayed in every scrape for the life of the JVM.
+     */
+    @Test
+    void theDropOfAnUnreadableDatabaseTakesItsMetricSeriesWithIt() {
+      final ServerControlPlane controlPlane = registeredClosedAndUnreadable();
+      try {
+        new MicrometerQueryMetricsRecorder(getServer(0)).record("drop15083", TARGET, "sql", "query", 1_000L);
+        assertThat(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").tag("db", TARGET).timers())
+            .as("precondition: the database has a series").hasSize(1);
+
+        controlPlane.dropDatabase(TARGET);
+
+        assertThat(targetDirectory()).doesNotExist();
+        assertThat(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").tag("db", TARGET).timers())
+            .as("the series go with the dropped database").isEmpty();
+      } finally {
+        MicrometerQueryMetricsRecorder.invalidateTimerCache();
+        new ArrayList<>(Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").meters())
+            .forEach(Metrics.globalRegistry::remove);
+      }
     }
 
     /**

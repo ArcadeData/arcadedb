@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,6 +45,18 @@ class CypherApocTextCollRemainderTest extends TestHelper {
     assertThat(one("apoc.text.clean('Straße Äpfel é-1')")).isEqualTo("strasseaepfele1");
     assertThat(one("apoc.text.clean('')")).isEqualTo("");
     assertThat(one("apoc.text.clean(null)")).isNull();
+  }
+
+  @Test
+  void cleanLowerCasesWhateverTheDefaultLocaleIs() {
+    final Locale before = Locale.getDefault();
+    Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+    try {
+      // the Turkish default locale lower-cases I to a dotless i
+      assertThat(one("apoc.text.clean('TITLE')")).isEqualTo("title");
+    } finally {
+      Locale.setDefault(before);
+    }
   }
 
   @Test

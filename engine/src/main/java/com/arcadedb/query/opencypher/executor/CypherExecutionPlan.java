@@ -198,6 +198,8 @@ public class CypherExecutionPlan {
   /** Name of the step that runs the optimizer's physical operators, first in the chain it builds. */
   private static final String OPTIMIZED_MATCH_STEP_NAME = "OptimizedMatchStep";
   private final PhysicalPlan         physicalPlan;
+  // What the optimizer threw on this statement, null when it did not fail: told by EXPLAIN and PROFILE (issue #15585)
+  private final Exception            optimizerFailure;
   private final ExpressionEvaluator  expressionEvaluator;
 
   /** See {@link #foldedCountPlan()}: null until computed, empty when there is nothing to fold. */
@@ -331,11 +333,32 @@ public class CypherExecutionPlan {
       final Map<String, Object> parameters, final ContextConfiguration configuration,
       final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator,
       final List<CypherExecutionPlan> unionSubqueryPlans, final boolean unionRemoveDuplicates) {
+    this(database, statement, parameters, configuration, physicalPlan, expressionEvaluator, unionSubqueryPlans, unionRemoveDuplicates,
+        null);
+  }
+
+  /**
+   * Creates the plan of a statement the optimizer may have failed on.
+   *
+   * @param physicalPlan     the plan of the optimizer, null when it has none
+   * @param optimizerFailure what the optimizer threw, null when it did not fail
+   */
+  public CypherExecutionPlan(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final ContextConfiguration configuration,
+      final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator, final Exception optimizerFailure) {
+    this(database, statement, parameters, configuration, physicalPlan, expressionEvaluator, null, false, optimizerFailure);
+  }
+
+  private CypherExecutionPlan(final DatabaseInternal database, final CypherStatement statement,
+      final Map<String, Object> parameters, final ContextConfiguration configuration,
+      final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator,
+      final List<CypherExecutionPlan> unionSubqueryPlans, final boolean unionRemoveDuplicates, final Exception optimizerFailure) {
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
     this.configuration = configuration;
     this.physicalPlan = physicalPlan;
+    this.optimizerFailure = optimizerFailure;
     this.expressionEvaluator = expressionEvaluator;
     this.unionSubqueryPlans = unionSubqueryPlans;
     this.unionRemoveDuplicates = unionRemoveDuplicates;
@@ -1326,6 +1349,10 @@ public class CypherExecutionPlan {
     final AbstractExecutionStep countPushDown = countPushDownForDescription();
     if (countPushDown != null) {
       explainOutput.append("Using Count Push-Down\n\n");
+      if (optimizerFailure != null) {
+        appendOptimizerFailure(explainOutput);
+        explainOutput.append("\n");
+      }
       explainOutput.append("Execution Plan:\n");
       appendStepChain(explainOutput, countPushDown);
       explainOutput.append("\n");
@@ -1370,7 +1397,11 @@ public class CypherExecutionPlan {
       describedSteps = appendPlanDescription(explainOutput);
     } else if (countPushDown == null) {
       explainOutput.append("Using Traditional Execution (Non-Optimized)\n\n");
-      explainOutput.append("Reason: Query pattern not yet supported by optimizer\n\n");
+      if (optimizerFailure != null)
+        appendOptimizerFailure(explainOutput);
+      else
+        explainOutput.append("Reason: Query pattern not yet supported by optimizer\n");
+      explainOutput.append("\n");
       describedSteps = appendPlanDescription(explainOutput);
     }
 
@@ -1403,6 +1434,7 @@ public class CypherExecutionPlan {
       for (int i = 0; i < unionSubqueryPlans.size(); i++) {
         output.append("  Branch ").append(i + 1).append(":\n");
         final StringBuilder branchOutput = new StringBuilder();
+        unionSubqueryPlans.get(i).appendOptimizerFailure(branchOutput);
         allSteps.addAll(unionSubqueryPlans.get(i).appendPlanDescription(branchOutput));
         output.append(branchOutput.toString().indent(2));
       }
@@ -1428,6 +1460,30 @@ public class CypherExecutionPlan {
     output.append("Execution Plan:\n");
     appendStepChain(output, rootStep);
     return stepChainOf(rootStep);
+  }
+
+  /** Says that the optimizer failed on this statement, if it did. The message of the exception is in the server log only. */
+  /**
+   * The optimizer failures of the branches of a UNION, each under its path ("Branch 1.2: " for the second leaf of a braced UNION
+   * that is the first branch), since PROFILE does not describe the branches the way EXPLAIN does.
+   */
+  private void appendBranchOptimizerFailures(final StringBuilder output, final String parentPath) {
+    if (!isUnion())
+      return;
+    for (int i = 0; i < unionSubqueryPlans.size(); i++) {
+      final CypherExecutionPlan branch = unionSubqueryPlans.get(i);
+      final String path = parentPath + (i + 1);
+      if (branch.optimizerFailure != null) {
+        output.append("Branch ").append(path).append(": ");
+        branch.appendOptimizerFailure(output);
+      }
+      branch.appendBranchOptimizerFailures(output, path + ".");
+    }
+  }
+
+  private void appendOptimizerFailure(final StringBuilder output) {
+    if (optimizerFailure != null)
+      output.append("Optimizer failed: ").append(optimizerFailure.getClass().getSimpleName()).append(", see the log\n");
   }
 
   /**
@@ -1712,6 +1768,8 @@ public class CypherExecutionPlan {
       profileOutput.append("CSR-accelerated via Graph Analytical View\n");
     profileOutput.append(String.format(Locale.ROOT, "Execution Time: %.3f ms\n", elapsedNanos / 1_000_000.0));
     profileOutput.append(String.format(Locale.ROOT, "Rows Returned: %d\n", rowCount));
+    appendOptimizerFailure(profileOutput);
+    appendBranchOptimizerFailures(profileOutput, "");
     final String subqueryChains = SubqueryPlans.describe(context);
     if (subqueryChains != null)
       profileOutput.append(subqueryChains);
@@ -1953,6 +2011,11 @@ public class CypherExecutionPlan {
    */
   public PhysicalPlan getPhysicalPlan() {
     return physicalPlan;
+  }
+
+  /** What the optimizer threw on this statement, null when it did not fail (issue #15585). */
+  public Exception getOptimizerFailure() {
+    return optimizerFailure;
   }
 
   /**

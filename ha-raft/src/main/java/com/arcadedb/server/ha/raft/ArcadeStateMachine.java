@@ -2308,8 +2308,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
     if (this.server == null)
       return true;
     for (final Database open : DatabaseFactory.getActiveDatabaseInstances())
-      if (open instanceof LocalDatabase local && local.isOpen()) {
-        final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+      if (open instanceof DatabaseInternal database && database.isOpen()) {
+        final ColumnarIndexManager columnar = database.getColumnarIndexManager();
         if (columnar != null && !columnar.persistRecoverySet())
           return false;
       }

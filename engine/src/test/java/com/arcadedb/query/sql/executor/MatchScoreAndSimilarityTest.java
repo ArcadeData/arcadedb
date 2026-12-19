@@ -165,9 +165,10 @@ class MatchScoreAndSimilarityTest {
       assertThat(explain(correlated)).contains("+ JOIN d (for every row)");
       assertThat(assertEveryRowHasTheScoreOfItsKey(correlated, docScores)).isEqualTo(3);
 
-      // the scoring alias is bound before the join: its score follows every row the join extends
+      // the scoring alias is bound before the join: its score follows every row the join extends. d keeps none, so the hop from it
+      // is walked once per candidate (issue #15159)
       final String upstream = converging.formatted(", where: (" + DOC_SEARCH + ")", "", "k >= 0", "a.k");
-      assertThat(explain(upstream)).contains("+ JOIN d\n");
+      assertThat(explain(upstream)).contains("+ JOIN d BY HASH ON b\n");
       assertThat(assertEveryRowHasTheScoreOfItsKey(upstream, docScores)).isEqualTo(3);
 
       // the scoring alias is the joined one again, typed: here the schedule may start from either source, both answer the same
@@ -362,9 +363,10 @@ class MatchScoreAndSimilarityTest {
       assertThat(explain(correlated)).contains("+ JOIN d (for every row)");
       assertThat(assertEveryRowHasTheValueOfItsKey(correlated, similarities)).isEqualTo(3);
 
-      // the alias is bound before the join: its similarity follows every row the join extends
+      // the alias is bound before the join: its similarity follows every row the join extends. d keeps none, so the hop from it is
+      // walked once per candidate (issue #15159)
       final String upstream = converging.formatted(", where: (" + docMore + ")", "", "k >= 0", "a.k");
-      assertThat(explain(upstream)).contains("+ JOIN d\n");
+      assertThat(explain(upstream)).contains("+ JOIN d BY HASH ON b\n");
       assertThat(assertEveryRowHasTheValueOfItsKey(upstream, similarities)).isEqualTo(3);
     }
 

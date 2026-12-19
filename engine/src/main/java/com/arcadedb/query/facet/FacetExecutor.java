@@ -21,7 +21,6 @@ package com.arcadedb.query.facet;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.olap.GraphAlgorithms;
 import com.arcadedb.index.TypeIndex;
@@ -160,7 +159,7 @@ public final class FacetExecutor {
    */
   public static FacetResults execute(final DatabaseInternal db, final MatchSet matches, final List<FacetSpec> facets,
       final CommandContext ctx, final DocumentType target, final RowScan rowScan) {
-    final ColumnarIndexManager manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+    final ColumnarIndexManager manager = db.getColumnarIndexManager();
     if (matches.budgetWaits() > 0)
       manager.getStats().queryBudgetWaits(matches.budgetWaits());
 
@@ -620,7 +619,7 @@ public final class FacetExecutor {
       final long matchCount, final long budgetWaitMs) {
     final DatabaseInternal db = (DatabaseInternal) type.getSchema().getEmbedded().getDatabase();
     return collectorFor(spec, column, matchCount, db,
-        ColumnConversion.of(((LocalDatabase) db.getEmbedded()).getColumnarIndexManager().extractor(type.getName()), column), type.getName(),
+        ColumnConversion.of(db.getColumnarIndexManager().extractor(type.getName()), column), type.getName(),
         budgetWaitMs);
   }
 
@@ -1276,7 +1275,7 @@ public final class FacetExecutor {
 
     /** Plans every facet over the buckets, as {@link #count} plans a scan of them, and asks for the scan permit. */
     private void plan() {
-      final ColumnarIndexManager manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+      final ColumnarIndexManager manager = db.getColumnarIndexManager();
       final long[] records = new long[bucketIds.length];
       for (int i = 0; i < bucketIds.length; i++)
         records[i] = db.getSchema().getBucketById(bucketIds[i]).count();
@@ -1347,7 +1346,7 @@ public final class FacetExecutor {
             plan.release();
       } finally {
         if (permit)
-          ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager().fallbackScans().release();
+          db.getColumnarIndexManager().fallbackScans().release();
       }
     }
   }

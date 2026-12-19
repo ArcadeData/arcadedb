@@ -2229,9 +2229,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
                            final ErrorCallback errorCallback) {
     if (record.getIdentity() != null) {
       // UPDATE
-      final int slot = getSlot(record.getIdentity().getBucketId());
-      scheduleTask(slot, new DatabaseAsyncUpdateRecord(record, updateRecordCallback, errorCallback), true,
-          backPressurePercentage);
+      final DatabaseAsyncUpdateRecord task = new DatabaseAsyncUpdateRecord(record, updateRecordCallback, errorCallback);
+      final int pendingSlot = slotOfCallingWorkerHoldingPending(record.getIdentity(), null);
+      if (pendingSlot >= 0)
+        scheduleFromAnyThread(pendingSlot, task);
+      else
+        scheduleTask(getSlot(record.getIdentity().getBucketId()), task, true, backPressurePercentage);
 
     } else
       throw new IllegalArgumentException("Cannot updated a not persistent record");
@@ -2247,9 +2250,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
                            final ErrorCallback errorCallback) {
     if (record.getIdentity() != null) {
       // DELETE
-      final int slot = getSlot(record.getIdentity().getBucketId());
-      scheduleTask(slot, new DatabaseAsyncDeleteRecord(record, deleteRecordCallback, errorCallback), true,
-          backPressurePercentage);
+      final DatabaseAsyncDeleteRecord task = new DatabaseAsyncDeleteRecord(record, deleteRecordCallback, errorCallback);
+      final int pendingSlot = slotOfCallingWorkerHoldingPending(record.getIdentity(), null);
+      if (pendingSlot >= 0)
+        scheduleFromAnyThread(pendingSlot, task);
+      else
+        scheduleTask(getSlot(record.getIdentity().getBucketId()), task, true, backPressurePercentage);
 
     } else
       throw new IllegalArgumentException("Cannot delete a not persistent record");
@@ -2276,10 +2282,20 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     if (destinationVertexRID == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
+    final boolean bidirectional = requireEdgeType(edgeType).isBidirectional();
+
+    final int pendingSlot = slotOfCallingWorkerHoldingPending(sourceVertex.getIdentity(), destinationVertexRID);
+    if (pendingSlot >= 0) {
+      // AN ENDPOINT THE CALLING WORKER CREATED AND HAS NOT COMMITTED YET EXISTS ONLY IN ITS OPEN BATCH: THE WHOLE EDGE, BOTH SIDES, IS
+      // CREATED THERE, AS CreateEdgeByKeysAsyncTask DOES. ROUTED BY THE BUCKETS, IT RAN ON A WORKER THAT CANNOT SEE THE VERTEX (issue
+      // #15486), AND EVEN A SPLIT WOULD COMMIT THE OTHER SIDE ELSEWHERE, NAMING A VERTEX THIS BATCH MAY STILL ROLL BACK
+      scheduleFromAnyThread(pendingSlot,
+          new CreateEdgeAsyncTask(sourceVertex, destinationVertexRID, edgeType, properties, light, callback));
+      return;
+    }
+
     final int sourceSlot = getSlot(sourceVertex.getIdentity().getBucketId());
     final int destinationSlot = getSlot(destinationVertexRID.getBucketId());
-
-    final boolean bidirectional = requireEdgeType(edgeType).isBidirectional();
 
     if (sourceSlot == destinationSlot)
       // BOTH VERTICES HAVE THE SAME SLOT, CREATE THE EDGE USING IT
@@ -2363,7 +2379,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       requireVertexKey(destinationVertexType, destinationVertexKeyNames);
       requireEdgeType(edgeType);
 
-      scheduleOnKeyCreator(
+      scheduleFromAnyThread(KEY_CREATOR_SLOT,
           new CreateEdgeByKeysAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues, destinationVertexType,
               destinationVertexKeyNames, destinationVertexKeyValues, edgeType, properties, lightWeight, callback,
               captureCurrentUser()));
@@ -2412,22 +2428,59 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   }
 
   /**
-   * Schedules a task on the one worker that creates vertices by key. A callback running on that very worker cannot wait for room in
-   * its own queue, only it drains that queue: when it is full, the head moves to the list the run loop executes first, once the
-   * current task has unwound, and the task takes the freed slot at the tail. Parking the new task there instead would let it, and
+   * Schedules a task on the worker of {@code slot}, from any thread, that worker included: the one worker that creates vertices by
+   * key, or the worker that holds a record a task needs in its open batch. A callback running on that very worker cannot wait for
+   * room in its own queue, only it drains that queue: when it is full, the head moves to the list the run loop executes first, once
+   * the current task has unwound, and the task takes the freed slot at the tail. Parking the new task there instead would let it, and
    * every task it goes on to schedule, run ahead of what is already queued, a waitCompletion() marker included.
    */
-  private void scheduleOnKeyCreator(final CreateEdgeByKeysAsyncTask task) {
+  private void scheduleFromAnyThread(final int slot, final DatabaseAsyncTask task) {
     final AsyncThread[] threads = executorThreads;
-    if (threads != null && threads[KEY_CREATOR_SLOT] == Thread.currentThread()) {
-      final AsyncThread self = threads[KEY_CREATOR_SLOT];
-      while (!scheduleTask(KEY_CREATOR_SLOT, task, false, 0)) {
+    if (threads != null && slot < threads.length && threads[slot] == Thread.currentThread()) {
+      final AsyncThread self = threads[slot];
+      while (!scheduleTask(slot, task, false, 0)) {
         final DatabaseAsyncTask head = self.queue.poll();
         if (head != null)
           self.helpDeferredTasks.addLast(head);
       }
     } else
-      scheduleTask(KEY_CREATOR_SLOT, task, true, backPressurePercentage);
+      scheduleTask(slot, task, true, backPressurePercentage);
+  }
+
+  /**
+   * The slot of the calling thread when it is a worker of this executor whose open batch created {@code first} or {@code second}
+   * (either may be {@code null}) and has not committed it yet, otherwise -1 (issue #15486).
+   * <p>
+   * Such a record exists only in that worker's transaction until the batch commits, so a task that reads or writes it must run there,
+   * whatever worker the record's bucket is routed to: elsewhere the record is not found and the task fails, or is lost with the batch
+   * it fails. It is the shape of a callback that goes on with the records its task created ({@code newEdgeByKeys} creating the
+   * vertices on one worker for every bucket, since issue #14448). The calling worker is the only writer the record has before it
+   * commits, so keeping the task there takes the record away from no other worker; a committed record keeps its bucket's worker.
+   * <p>
+   * Only the calling thread's own batch is visible here: a record a worker has not committed yet, handed to ANOTHER thread, still
+   * cannot be used from there until it commits.
+   */
+  private int slotOfCallingWorkerHoldingPending(final RID first, final RID second) {
+    if (!(Thread.currentThread() instanceof final AsyncThread self) || self.getOwner() != this)
+      return -1;
+    if (!isPendingInCurrentTransaction(first) && !isPendingInCurrentTransaction(second))
+      return -1;
+
+    final AsyncThread[] threads = executorThreads;
+    if (threads != null)
+      for (int i = 0; i < threads.length; ++i)
+        if (threads[i] == self)
+          return i;
+    // A WORKER A SHRINKING setParallelLevel() RETIRED: IT TAKES NO NEW TASK, THE BUCKET'S WORKER IS ALL THERE IS
+    return -1;
+  }
+
+  /** Whether the calling thread's open transaction created {@code rid} and has not committed it yet. */
+  private boolean isPendingInCurrentTransaction(final RID rid) {
+    if (rid == null || rid.getPosition() < 0)
+      return false;
+    final TransactionContext tx = database.getTransactionIfExists();
+    return tx != null && tx.isActive() && tx.isCreatedInTransaction(rid);
   }
 
   @Override

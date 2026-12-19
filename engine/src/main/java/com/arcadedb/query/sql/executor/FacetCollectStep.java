@@ -21,7 +21,6 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -527,7 +526,7 @@ public class FacetCollectStep extends AbstractExecutionStep {
 
   /** The buckets of {@code bucketIds} that have a columnar projection and whose records fire no read event. */
   private int[] projectionsOf(final int[] bucketIds) {
-    final ColumnarIndexManager manager = ((LocalDatabase) database.getEmbedded()).getColumnarIndexManager();
+    final ColumnarIndexManager manager = database.getColumnarIndexManager();
     final int[] withProjection = new int[bucketIds.length];
     int count = 0;
     for (final int bucketId : bucketIds)

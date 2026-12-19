@@ -54,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -244,7 +245,7 @@ class VectorBuildMemoryTest {
 
         GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_SIZE.setValue(UNAFFORDABLE_BUILD_CACHE_SIZE);
 
-        assertThat(index.admitOnlineRebuild())
+        assertThat(index.rebuildPolicy().admitOnlineRebuild())
             .as("a rebuild whose estimated footprint dwarfs the available heap must be declined, not attempted - "
                 + "attempting it is what produced the OutOfMemoryError in issue #6503")
             .isFalse();
@@ -262,7 +263,7 @@ class VectorBuildMemoryTest {
         // Default configuration, a 200-vector 16-dimension index: this cannot fail to fit on any machine that can
         // run the test suite at all. Guards against a gate that declines everything, which would pass the test
         // above while quietly disabling rebuilds across the engine.
-        assertThat(index.admitOnlineRebuild())
+        assertThat(index.rebuildPolicy().admitOnlineRebuild())
             .as("a small rebuild with the default budget must be admitted")
             .isTrue();
         assertThat(index.getStats().get("rebuildsDeferredForMemory")).isZero();
@@ -275,7 +276,7 @@ class VectorBuildMemoryTest {
         GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_SIZE.setValue(UNAFFORDABLE_BUILD_CACHE_SIZE);
         GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.setValue(0);
 
-        assertThat(index.admitOnlineRebuild())
+        assertThat(index.rebuildPolicy().admitOnlineRebuild())
             .as("0 restores the previous attempt-and-hope behaviour for an operator who knows better than the "
                 + "estimate")
             .isTrue();
@@ -294,7 +295,7 @@ class VectorBuildMemoryTest {
     void anExplicitRebuildIsNeverDeclinedNoMatterWhatTheGateWouldSay() {
       withIndex(index -> {
         GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_SIZE.setValue(UNAFFORDABLE_BUILD_CACHE_SIZE);
-        assertThat(index.admitOnlineRebuild()).as("precondition: the gate would decline an online rebuild here")
+        assertThat(index.rebuildPolicy().admitOnlineRebuild()).as("precondition: the gate would decline an online rebuild here")
             .isFalse();
 
         // ...and REBUILD INDEX still runs to completion and leaves a searchable graph.
@@ -684,7 +685,7 @@ class VectorBuildMemoryTest {
           // actually answered a query - which is the state a close-triggered rebuild finds them in.
           assertThat(index.findNeighborsFromVector(queryVector(), 5, 64)).hasSize(5);
           assertThat(index.getGraphIndex()).as("graph must be resident before the rebuild under test").isNotNull();
-          assertThat(searchVectorCacheField(index))
+          assertThat(index.searchCaches().vectorCacheHeld())
               .as("search cache must be resident before the rebuild under test").isNotNull();
 
           final AtomicReference<Boolean> graphReleasedOnFirstSample = new AtomicReference<>();
@@ -696,11 +697,7 @@ class VectorBuildMemoryTest {
               return; // only the first sample matters: it is chronologically the earliest observation point
             graphReleasedOnFirstSample.set(index.getGraphIndex() == null);
             pooledSearchersOnFirstSample.set(index.getStats().get("pooledGraphSearchers").intValue());
-            try {
-              searchCacheOnFirstSample.set(searchVectorCacheField(index));
-            } catch (final Exception e) {
-              throw new RuntimeException(e);
-            }
+            searchCacheOnFirstSample.set(index.searchCaches().vectorCacheHeld());
           });
 
           assertThat(graphReleasedOnFirstSample.get())
@@ -794,12 +791,6 @@ class VectorBuildMemoryTest {
       } finally {
         FileUtils.deleteRecursively(new File(dbPath));
       }
-    }
-
-    private static FlatVectorCache searchVectorCacheField(final LSMVectorIndex index) throws Exception {
-      final Field field = LSMVectorIndex.class.getDeclaredField("searchVectorCache");
-      field.setAccessible(true);
-      return (FlatVectorCache) field.get(index);
     }
 
     private static void populate(final Database db) {
@@ -906,7 +897,7 @@ class VectorBuildMemoryTest {
               .as("precondition: no graph on disk, so the first search has to build one").isZero();
 
           // 1,200 nodes need about 1.3 MB for the graph alone; 1 MB available and nothing reclaimable cannot hold it
-          index.pinSearchBuildHeapReadingForTest(MB, 0L);
+          index.rebuildPolicy().pinSearchBuildHeapReadingForTest(MB, 0L);
 
           final Throwable refused = catchThrowable(() -> index.findNeighborsFromVector(embedding(7), 5, 64));
           assertThat(refused).isInstanceOf(VectorGraphBuildRefusedException.class);
@@ -939,7 +930,7 @@ class VectorBuildMemoryTest {
           assertThat(refusedBySql).as("the refusal must reach the HTTP status mapping").isInstanceOf(VectorGraphBuildRefusedException.class);
 
           // The heap has room again: the query is its own retry, and gets the whole corpus, not a part of it
-          index.pinSearchBuildHeapReadingForTest(-1L, -1L);
+          index.rebuildPolicy().pinSearchBuildHeapReadingForTest(-1L, -1L);
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(7), 5, 64);
           assertThat(results).hasSize(5);
           assertThat(results.getFirst().getFirst()).as("the exact match is in the graph").isEqualTo(ridOf(db, 7));
@@ -974,7 +965,7 @@ class VectorBuildMemoryTest {
               .isEqualTo((long) LSMVectorIndex.GraphState.MUTABLE.ordinal());
           assertThat(index.graphNotYetMaterialisedForTest()).as("precondition: no graph resolved yet").isTrue();
 
-          index.pinSearchBuildHeapReadingForTest(MB, 0L);
+          index.rebuildPolicy().pinSearchBuildHeapReadingForTest(MB, 0L);
           assertThat(catchThrowable(() -> index.findNeighborsFromVector(embedding(7), 5, 64)))
               .isInstanceOf(VectorGraphBuildRefusedException.class);
 
@@ -983,7 +974,7 @@ class VectorBuildMemoryTest {
               .isTrue();
 
           // And the question is answered once the heap has room: the whole corpus, the new vector included
-          index.pinSearchBuildHeapReadingForTest(-1L, -1L);
+          index.rebuildPolicy().pinSearchBuildHeapReadingForTest(-1L, -1L);
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(7), 5, 64);
           assertThat(results.getFirst().getFirst()).isEqualTo(ridOf(db, 7));
           assertThat(index.graphNotYetMaterialisedForTest()).isFalse();
@@ -1019,7 +1010,7 @@ class VectorBuildMemoryTest {
           final long expectedCap = VectorHeapBudget.largestBuildCacheThatFits(NUM_VECTORS, DIMENSIONS, percent, available, 0L);
           assertThat(expectedCap).as("precondition: but must fit with the floor cache").isBetween(100_000L, 199_999L);
 
-          index.pinSearchBuildHeapReadingForTest(available, 0L);
+          index.rebuildPolicy().pinSearchBuildHeapReadingForTest(available, 0L);
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(11), 5, 64);
 
           assertThat(results).hasSize(5);
@@ -1048,7 +1039,7 @@ class VectorBuildMemoryTest {
         try {
           db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT, 0);
           final LSMVectorIndex index = vectorIndex(db);
-          index.pinSearchBuildHeapReadingForTest(MB, 0L);
+          index.rebuildPolicy().pinSearchBuildHeapReadingForTest(MB, 0L);
 
           final List<Pair<RID, Float>> results = index.findNeighborsFromVector(embedding(3), 5, 64);
 
@@ -1086,16 +1077,16 @@ class VectorBuildMemoryTest {
 
           // Entity_4, 04:05:24: 154,528 vectors against 596 MB available plus 1,044 MB of page cache. The graph alone is
           // about 163 MB and the floor cache another 299 MB, against 25% of 1,640 MB: refused, where it used to be built
-          final Throwable refused = catchThrowable(() -> index.fitSearchBuildToHeap(154_528, (596 + 1_044) * MB, 0L));
+          final Throwable refused = catchThrowable(() -> index.rebuildPolicy().fitSearchBuildToHeap(154_528, (596 + 1_044) * MB, 0L));
           assertThat(refused).isInstanceOf(VectorGraphBuildRefusedException.class);
           assertThat(index.getStats().get("searchRebuildsRefusedForMemory")).isEqualTo(1L);
 
           // Entity_13, 04:03:57: 148,727 vectors against 1,824 MB plus 2,774 MB. The whole build fits: no cap
-          assertThat(index.fitSearchBuildToHeap(148_727, (1_824 + 2_774) * MB, 0L)).isZero();
+          assertThat(index.rebuildPolicy().fitSearchBuildToHeap(148_727, (1_824 + 2_774) * MB, 0L)).isZero();
 
           // In between, the full cache does not fit and the floor does: built with the largest cache that fits
           final long available = 2_000 * MB;
-          final int cap = index.fitSearchBuildToHeap(154_528, available, 0L);
+          final int cap = index.rebuildPolicy().fitSearchBuildToHeap(154_528, available, 0L);
           assertThat(cap).isBetween(100_000, 159_999);
           assertThat(VectorHeapBudget.reclaimNeededFor(VectorHeapBudget.estimateRebuildHeapBytes(154_528, 768, cap, false), 25,
               available, 0L)).as("the cut-down build fits").isZero();
@@ -1120,7 +1111,7 @@ class VectorBuildMemoryTest {
           final long cacheBefore = pageManager.getReadCacheRAM();
           final int[] shortReclaimCap = new int[1];
           final Throwable outcome = catchThrowable(
-              () -> shortReclaimCap[0] = index.fitSearchBuildToHeap(148_727, shortAvailable, claimedReclaimable));
+              () -> shortReclaimCap[0] = index.rebuildPolicy().fitSearchBuildToHeap(148_727, shortAvailable, claimedReclaimable));
           final long delivered = Math.max(0L, cacheBefore - pageManager.getReadCacheRAM());
           assertThat(delivered).as("precondition: no test cache holds the 1 GB asked for, so the reclaim falls short")
               .isLessThan(1_000 * MB);
@@ -1622,7 +1613,7 @@ class VectorBuildMemoryTest {
         // Short of what the on-heap shape needs, by more than the demotion hands back.
         final long availableHeap = sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap());
 
-        assertThat(index.admitOnlineRebuild(availableHeap, 0L, true))
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(availableHeap, 0L, true))
             .as("the build fits once the on-heap graph is swapped for its on-disk twin, so it must be admitted "
                 + "rather than deferred - a deferral is what left the delta scan unbounded in issue #7260")
             .isTrue();
@@ -1642,7 +1633,7 @@ class VectorBuildMemoryTest {
     void theRebuildAfterADemotionCompletesAndReplacesTheOnDiskGraph() {
       withIndex(index -> {
         final Sizes sizes = sizesOf(index);
-        assertThat(index.admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true)).isTrue();
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true)).isTrue();
         final ImmutableGraphIndex demoted = index.getGraphIndex();
         assertThat(demoted).isInstanceOf(OnDiskGraphIndex.class);
 
@@ -1675,13 +1666,13 @@ class VectorBuildMemoryTest {
 
         // Short of even the demoted shape: only a credit for the on-heap graph's bytes could make it fit.
         final long availableHeap = sizes.availableHeapJustBelow(sizes.estimateKeepingOnDisk());
-        assertThat(index.admitOnlineRebuild(availableHeap, 0L, true))
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(availableHeap, 0L, true))
             .as("control: with the credit the same reading is admitted")
             .isTrue();
       });
       withIndex(index -> {
         final Sizes sizes = sizesOf(index);
-        assertThat(index.admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnDisk()), 0L, false))
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnDisk()), 0L, false))
             .as("no collection ended since the graph was published, so crediting its bytes would count them twice")
             .isFalse();
         assertThat(index.getGraphIndex()).isInstanceOf(OnHeapGraphIndex.class);
@@ -1691,7 +1682,7 @@ class VectorBuildMemoryTest {
     @Test
     void aRebuildThatFitsWithTheOnHeapGraphKeepsIt() {
       withIndex(index -> {
-        assertThat(index.admitOnlineRebuild(Long.MAX_VALUE / 4, 0L, true)).isTrue();
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(Long.MAX_VALUE / 4, 0L, true)).isTrue();
 
         assertThat(index.getGraphIndex())
             .as("demotion costs the search latency of reading pages: it is a fallback, never the first choice")
@@ -1704,7 +1695,7 @@ class VectorBuildMemoryTest {
     void aRebuildThatDoesNotFitEvenDemotedIsDeferredAndTheGraphStaysOnHeap() {
       withIndex(index -> {
         final List<RID> before = searchIds(index);
-        assertThat(index.admitOnlineRebuild(0L, 0L, true)).isFalse();
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(0L, 0L, true)).isFalse();
         assertThat(searchIds(index))
             .as("declining closes the twin it loaded on the side, which must not disturb the live graph")
             .isEqualTo(before);
@@ -1723,10 +1714,35 @@ class VectorBuildMemoryTest {
         final Sizes sizes = sizesOf(index);
         index.forgetPersistedGraphSourceForTest();
 
-        assertThat(index.admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true))
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true))
             .as("with no certified twin there is nothing to swap in, and guessing one would serve wrong ordinals")
             .isFalse();
         assertThat(index.getGraphIndex()).isInstanceOf(OnHeapGraphIndex.class);
+      });
+    }
+
+    @Test
+    void aDemotionDropsTheCertifiedTwinAndThePooledSearchers() {
+      withIndex(index -> {
+        final Sizes sizes = sizesOf(index);
+        assertThat(index.persistedGraphSourceForTest()).as("precondition").isSameAs(index.getGraphIndex());
+        assertThat(index.getStats().get("pooledGraphSearchers")).as("precondition: the fixture's search left a searcher").isPositive();
+        assertThat(index.rebuildPolicy().admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true)).isTrue();
+        assertThat(index.persistedGraphSourceForTest()).as("nothing keeps the on-heap graph reachable (#12380)").isNull();
+        assertThat(index.getStats().get("pooledGraphSearchers")).as("no searcher holds the old graph").isZero();
+      });
+    }
+
+    @Test
+    void aDemotionStartsANewDeferralStreak() {
+      withIndex(index -> {
+        final Sizes sizes = sizesOf(index);
+        try (final VectorRebuildPolicyTest.IndexLogCapture log = new VectorRebuildPolicyTest.IndexLogCapture()) {
+          assertThat(index.rebuildPolicy().admitOnlineRebuild(0L, 0L, true)).isFalse();
+          assertThat(index.rebuildPolicy().admitOnlineRebuild(sizes.availableHeapJustBelow(sizes.estimateKeepingOnHeap()), 0L, true)).isTrue();
+          assertThat(index.rebuildPolicy().admitOnlineRebuild(0L, 0L, true)).isFalse();
+          assertThat(log.levelsOf("Deferring the graph rebuild")).containsExactly(Level.WARNING, Level.WARNING);
+        }
       });
     }
 
@@ -1760,7 +1776,7 @@ class VectorBuildMemoryTest {
        */
       long availableHeapJustBelow(final long estimate) {
         final long needed = (estimate * 100 + percent - 1) / percent;
-        return Math.max(1L, needed - Math.max(1L, needed / 100)) + index.searchCachesPlannedBytes();
+        return Math.max(1L, needed - Math.max(1L, needed / 100)) + index.searchCaches().searchCachesPlannedBytes();
       }
     }
 

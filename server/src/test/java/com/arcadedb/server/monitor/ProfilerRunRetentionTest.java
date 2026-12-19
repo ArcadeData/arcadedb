@@ -52,6 +52,29 @@ class ProfilerRunRetentionTest {
     assertThat(dir.toFile().listFiles()).hasSize(50);
   }
 
+  /**
+   * Issue #15050: the runs stopped within one second share the timestamp of their name and, on a filesystem with a coarse
+   * modification time, the modification time too. Retention breaks that tie by name, so each name must sort after the one
+   * saved before it, the tenth after the ninth included: otherwise a newer run of the second is evicted before an older one.
+   */
+  @Test
+  void runsOfOneSecondAreEvictedInTheOrderTheyWereSaved(@TempDir final Path dir) throws IOException {
+    final long base = System.currentTimeMillis() - 1_000_000L;
+    final File[] sameSecond = new File[12];
+    for (int sequence = 0; sequence < sameSecond.length; sequence++)
+      sameSecond[sequence] = write(dir, ServerQueryProfiler.runFileName("20260101-000000", sequence), base);
+    for (int i = 0; i < 49; i++)
+      write(dir, "profiler-run-20260102-%06d.json".formatted(i), base + (i + 1) * 1000L);
+
+    ServerQueryProfiler.cleanOldFiles(dir.toFile());
+
+    // 61 runs and 50 kept: the 11 evicted are the first 11 saved within that second
+    for (int sequence = 0; sequence < sameSecond.length - 1; sequence++)
+      assertThat(sameSecond[sequence]).as("run %d of the second", sequence).doesNotExist();
+    assertThat(sameSecond[sameSecond.length - 1]).exists();
+    assertThat(dir.toFile().listFiles()).hasSize(50);
+  }
+
   private static File write(final Path dir, final String name, final long lastModified) throws IOException {
     final File file = Files.writeString(dir.resolve(name), "{}").toFile();
     assertThat(file.setLastModified(lastModified)).isTrue();
