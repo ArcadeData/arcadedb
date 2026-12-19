@@ -177,6 +177,11 @@ class AllNodesScanTest {
   }
 
   private void bindUserDenying(final String typeName) {
+    bindUserDenying(database, typeName);
+  }
+
+  /** Binds to the current thread a user who may read every type but one. */
+  static void bindUserDenying(final Database database, final String typeName) {
     final Set<Integer> deniedBuckets = new HashSet<>(database.getSchema().getType(typeName).getBucketIds(false));
     DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(new SecurityDatabaseUser() {
       @Override

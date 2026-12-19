@@ -170,12 +170,61 @@ public class AnchorSelector {
     return other != null && other.useIndex() && other.getEstimatedCardinality() < byId.getEstimatedCardinality() ? other : byId;
   }
 
-  private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
-    // No label: every vertex type is scanned (#15730)
-    if (node.getLabels().isEmpty()) {
-      final long vertices = statisticsProvider.getReadableVertexCardinality();
-      return new AnchorSelection(node.getVariable(), node, costModel.estimateScanCostForRows(vertices), vertices);
+  /**
+   * A node with no label (#15730): sought in the indexes of the vertex types when an equality or a list pins it to a property one of
+   * them covers, with the types no index covers walked beside, else every vertex type is scanned. Which index answers is decided
+   * again when the query runs; here only the cost is.
+   */
+  private AnchorSelection evaluateUnlabelledNode(final LogicalNode node, final LogicalPlan plan) {
+    final String variable = node.getVariable();
+    final Map<String, Object> pinned = new LinkedHashMap<>();
+    if (node.getProperties() != null)
+      for (final Map.Entry<String, Object> property : node.getProperties().entrySet())
+        if (isStaticallySeekable(property.getValue()))
+          pinned.put(property.getKey(), property.getValue());
+    pinned.putAll(extractEqualityPredicates(variable, plan));
+
+    StatisticsProvider.MultiTypeCover cover = pinned.isEmpty() ? null :
+        statisticsProvider.coverOfEveryVertexType(properties -> pinned.keySet().containsAll(properties));
+    long values = 1L;
+
+    // The list is sought when no index answers the equalities, for these values or for those of another execution
+    String listProperty = null;
+    InListValues list = null;
+    StatisticsProvider.MultiTypeCover listCover = null;
+    long listValues = 0L;
+    for (final Map.Entry<String, InListOperand> entry : extractInListPredicates(variable, plan).entrySet()) {
+      final long count = seekValueCount(entry.getValue().elements(), Long.MAX_VALUE);
+      if (listCover != null && count >= listValues)
+        continue;
+      final List<String> key = List.of(entry.getKey());
+      final StatisticsProvider.MultiTypeCover candidate = statisticsProvider.coverOfEveryVertexType(key::equals);
+      if (candidate == null)
+        continue;
+      listProperty = entry.getKey();
+      list = new InListValues(entry.getValue().elements(), Collections.emptySet(), wholeRightSides(entry.getValue()));
+      listCover = candidate;
+      listValues = count;
     }
+    if (cover == null) {
+      cover = listCover;
+      values = listValues;
+    }
+
+    final long vertices = statisticsProvider.getReadableVertexCardinality();
+    if (cover == null)
+      return new AnchorSelection(variable, node, costModel.estimateScanCostForRows(vertices), vertices);
+
+    final double found = Math.min(CostModel.saturatingMultiply(values, cover.rowsPerValue()), vertices - cover.walked());
+    final double cost = CostModel.saturatingMultiply(values, cover.indexes() * CostModel.INDEX_SEEK_COST)
+        + found * CostModel.INDEX_LOOKUP_COST_PER_ROW + costModel.estimateScanCostForRows(cover.walked());
+    final long rows = Math.max(1L, (long) (found + cover.walked() * CostModel.SELECTIVITY_EQUALITY));
+    return new AnchorSelection(variable, node, new AnchorSelection.MultiTypeSeek(pinned, listProperty, list), cost, rows);
+  }
+
+  private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
+    if (node.getLabels().isEmpty())
+      return evaluateUnlabelledNode(node, plan);
 
     // A label disjunction with no per-root index (issue #6397) is served by NodeByLabelDisjunctionScan, which
     // visits every type any alternative accepts. Costing it here from the first label alone described a scan

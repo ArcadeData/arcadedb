@@ -192,7 +192,7 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
    * Makes {@code iter} the scan the lookup reads from: the one before it gives its read-ahead back, and {@link #close} gives back the
    * one this opens. Returns {@code iter}.
    */
-  Iterator<Identifiable> trackScan(final Iterator<Identifiable> iter) {
+  public Iterator<Identifiable> trackScan(final Iterator<Identifiable> iter) {
     // A CHAINED MATCH OPENS A SCAN PER INPUT ROW: THE ONE BEFORE GIVES ITS READ-AHEAD BACK
     if (openScan != null)
       openScan.releaseReadAhead();

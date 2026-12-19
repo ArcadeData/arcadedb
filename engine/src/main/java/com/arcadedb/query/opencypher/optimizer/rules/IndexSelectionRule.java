@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.optimizer.rules;
 
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
@@ -116,6 +117,11 @@ public class IndexSelectionRule implements OptimizationRule {
           anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
 
     // No label: any vertex satisfies the pattern (#15730)
+    if (anchor.isMultiTypeSeek()) {
+      final AnchorSelection.MultiTypeSeek seek = anchor.getMultiTypeSeek();
+      return new MultiTypeNodeSeek(anchor.getVariable(), seek.pinned(), seek.inList(), seek.inListProperty(), anchor.getEstimatedCost(),
+          anchor.getEstimatedCardinality());
+    }
     if (labels.isEmpty())
       return new AllNodesScan(anchor.getVariable(), anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
 

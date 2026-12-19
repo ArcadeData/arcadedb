@@ -39,13 +39,16 @@ import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Collects and provides runtime statistics for query optimization.
@@ -318,6 +321,68 @@ public class StatisticsProvider {
           // readable in part only: one of its buckets refuses the count
         }
     return total;
+  }
+
+  /**
+   * What the indexes answer of a lookup over every vertex type the user may read.
+   *
+   * @param indexes      the indexes sought
+   * @param rowsPerValue the vertices one value is expected to find in them
+   * @param walked       the vertices of the types no index covers, read one by one
+   */
+  public record MultiTypeCover(int indexes, double rowsPerValue, long walked) {
+  }
+
+  /**
+   * How much of the graph a node pattern with no label can look up by key (#15730), or null when no index answers it for any type.
+   * An index declared on a super type covers the vertices of the types under it. An estimate for the choice of the plan only: which
+   * index answers which bucket is decided when the query runs.
+   *
+   * @param answers whether an index whose whole key is these properties answers the lookup
+   */
+  public MultiTypeCover coverOfEveryVertexType(final Predicate<List<String>> answers) {
+    if (database == null)
+      return null;
+    final Set<TypeIndex> sought = Collections.newSetFromMap(new IdentityHashMap<>());
+    double rowsPerValue = 0;
+    long walked = 0L;
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      if (!(type instanceof VertexType) || !SecurityHelper.isReadable(database, type))
+        continue;
+      final long count;
+      try {
+        count = database.countType(type.getName(), false);
+      } catch (final SecurityException e) {
+        continue; // readable in part only: one of its buckets refuses the count
+      }
+      final TypeIndex index = indexAnswering(type, answers);
+      if (index == null)
+        walked += count;
+      else {
+        final boolean first = sought.add(index);
+        if (!index.isUnique())
+          rowsPerValue += count * CostModel.SELECTIVITY_EQUALITY;
+        else if (first)
+          rowsPerValue += 1;
+      }
+    }
+    return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
+  }
+
+  private static TypeIndex indexAnswering(final DocumentType type, final Predicate<List<String>> answers) {
+    TypeIndex best = null;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      try {
+        if (!index.isReadyForQueries())
+          continue;
+        final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+        if (properties != null && !properties.isEmpty() && answers.test(properties) && (best == null
+            || index.isUnique() && !best.isUnique()))
+          best = index;
+      } catch (final IndexException e) {
+        // dropped or rebuilt since it was listed: not a candidate
+      }
+    return best;
   }
 
   /**
