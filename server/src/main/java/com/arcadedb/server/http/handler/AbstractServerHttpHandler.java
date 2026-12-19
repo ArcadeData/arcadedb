@@ -63,6 +63,7 @@ import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
+import com.arcadedb.server.ServerSettingRefusedException;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserAlreadyExistsException;
@@ -1802,6 +1803,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final IndexBuildRefusedException buildRefused = firstOf(e, cause, IndexBuildRefusedException.class);
     if (buildRefused != null) {
       return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
+    }
+
+    // A change of a server setting the server or a plugin refused (issues #9749 and #15046). The refusal is worded for the
+    // operator who asked for the change, an administrator, and it goes in the label, not only in 'detail': detail is concealed in
+    // production mode, and the generic "Cannot execute command" told the operator neither which setting nor which value is
+    // accepted. Ahead of the IllegalArgumentException arm below, which it extends
+    final ServerSettingRefusedException settingRefused = firstOf(e, cause, ServerSettingRefusedException.class);
+    if (settingRefused != null && settingRefused.getMessage() != null) {
+      return new ErrorClassification(400, settingRefused.getMessage(), settingRefused, null, ErrorLogKind.USER);
     }
 
     // Bad client input (malformed parameter, unparseable marker, ...).

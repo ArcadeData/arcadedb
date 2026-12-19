@@ -224,6 +224,42 @@ class ServerSettingsTest {
       assertThat(getServer(0).getOperatorSettingSource(GlobalConfiguration.SERVER_MODE.getKey())).isNull();
     }
 
+    /**
+     * Issue #15046: a positive request body limit below {@link ArcadeDBServer#MIN_HTTP_BODY_CONTENT_MAX_SIZE} is refused by the
+     * server itself, ahead of the plugins, whatever {@link Number} the surface coerced the value to. Nothing is stored or
+     * marked.
+     */
+    @Test
+    void storeOperatorSettingRefusesABodyLimitTooSmallForTheCommandThatSetsItBack() {
+      final GlobalConfiguration setting = GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE;
+      final long before = getServer(0).getConfiguration().getValueAsLong(setting);
+
+      for (final Number refused : new Number[] { 1L, 1, ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE - 1 })
+        assertThatThrownBy(() -> getServer(0).storeOperatorSetting(setting, refused))
+            .isInstanceOf(ServerSettingRefusedException.class)
+            .hasMessageContaining(setting.getKey())
+            .hasMessageContaining(String.valueOf(ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE));
+
+      assertThat(getServer(0).getConfiguration().getValueAsLong(setting)).isEqualTo(before);
+      assertThat(getServer(0).getOperatorSettingSource(setting.getKey())).isNull();
+      assertThat(plugin().getChanges()).as("the server refuses before the plugins are asked").isEmpty();
+    }
+
+    @Test
+    void storeOperatorSettingAcceptsTheSmallestBodyLimitAndTheUnlimitedValues() {
+      final GlobalConfiguration setting = GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE;
+      final ContextConfiguration configuration = getServer(0).getConfiguration();
+      final long before = configuration.getValueAsLong(setting);
+      try {
+        for (final long accepted : new long[] { ArcadeDBServer.MIN_HTTP_BODY_CONTENT_MAX_SIZE, 0L, -1L }) {
+          getServer(0).storeOperatorSetting(setting, accepted);
+          assertThat(configuration.getValueAsLong(setting)).isEqualTo(accepted);
+        }
+      } finally {
+        configuration.setValue(setting, before);
+      }
+    }
+
     @Test
     void storeOperatorSettingStoresAndMarksWhatThePluginAccepts() {
       final ContextConfiguration configuration = getServer(0).getConfiguration();
