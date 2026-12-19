@@ -31,6 +31,7 @@ import com.arcadedb.query.facet.FacetMemoryBudget;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.IntHashSet;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -38,6 +39,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -1058,7 +1060,7 @@ class HierarchyManagerTest extends TestHelper {
       database.command("sql",
           "CREATE INDEX ON " + ColumnarTestData.TYPE + " (tags BY ITEM) COLUMNAR METADATA " + new JSONObject().put("hierarchy", hierarchyJSON()));
       // the pass read the schema between the drop and the create: no COLUMNAR index, and nothing registered
-      columnar.reconcile(java.util.Map.of(), java.util.Map.of(), java.util.Set.of());
+      columnar.reconcile(Map.of(), Map.of(), new IntHashSet());
       final HierarchyManager current = columnar.hierarchy(ColumnarTestData.TYPE, "tags");
       assertThat(current).isNotNull().isNotSameAs(manager);
       assertThat(manager.isAvailable()).isFalse();

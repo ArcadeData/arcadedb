@@ -32,6 +32,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.ColumnarIndexMetadata;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.IntHashSet;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -42,7 +43,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -237,7 +237,7 @@ class ColumnarReconcilerTest extends TestHelper {
     final int brandFileId = columnarIndex("brand").getFileId();
     // what a pass reads: the registered indexes, then the schema; the color index is created after both, before the pass takes the lock
     final Map<Integer, ColumnDefinition[]> snapshot = Map.of(bucketId, new ColumnDefinition[] { column(brandFileId, "brand", Type.STRING) });
-    final Set<Integer> registeredBefore = Set.of(brandFileId);
+    final IntHashSet registeredBefore = ids(brandFileId);
     try (final AutoCloseable ignored = manager().suspendApply()) {
       database.command("sql", "CREATE INDEX ON Asset (color) COLUMNAR");
       assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
@@ -248,6 +248,11 @@ class ColumnarReconcilerTest extends TestHelper {
           .isTrue();
       assertThat(manager().extractor("Asset").hasColumn("brand")).isTrue();
     }
+    // the next pass reads the schema with the index and handles the bucket, with no further DDL
+    manager().requestReconcile();
+    awaitCaughtUp();
+    assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
+    assertThat(manager().isUsable(columnarIndex("color"))).as("the bucket deferred by the older snapshot is picked up").isTrue();
   }
 
   @Test
@@ -264,7 +269,7 @@ class ColumnarReconcilerTest extends TestHelper {
       database.command("sql", "CREATE INDEX ON Asset (color) COLUMNAR");
       assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
 
-      manager().reconcile(Map.of(), Map.of(), Set.of());
+      manager().reconcile(Map.of(), Map.of(), ids());
 
       assertThat(manager().extractor("Asset")).as("the index created on the bucket after the snapshot is still registered").isNotNull();
       assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
@@ -287,7 +292,7 @@ class ColumnarReconcilerTest extends TestHelper {
     final int brandFileId = columnarIndex("brand").getFileId();
     // what a pass reads: the registered indexes, then a schema without the color index, which was created, and registered, in between
     final Map<Integer, ColumnDefinition[]> snapshot = Map.of(bucketId, new ColumnDefinition[] { column(brandFileId, "brand", Type.STRING) });
-    final Set<Integer> registeredBefore = Set.of(brandFileId);
+    final IntHashSet registeredBefore = ids(brandFileId);
     try (final AutoCloseable ignored = manager().suspendApply()) {
       assertThat(manager().extractor("Asset").hasColumn("color")).isTrue();
 
@@ -296,25 +301,7 @@ class ColumnarReconcilerTest extends TestHelper {
       // what a write does with a record that holds the property: the index is registered, so its column must be there
       final MutableDocument record = database.newDocument("Asset").set("brand", "b").set("color", "c");
       database.transaction(record::save);
-      final ValueSink sink = new ValueSink() {
-        public void ordinal(final int o) {
-        }
-
-        public void ordinals(final int[] sorted, final int count) {
-        }
-
-        public void longValue(final long v) {
-        }
-
-        public void doubleValue(final double v) {
-        }
-
-        public void missing() {
-        }
-
-        public void unknownValue(final Object normalized) {
-        }
-      };
+      final ValueSink sink = new NoOpSink();
       assertThatCode(() -> manager().extractor("Asset").extract(record, "color", sink)).doesNotThrowAnyException();
       assertThat(complete).as("the bucket is left for the next reconcile").isFalse();
     }
@@ -877,6 +864,47 @@ class ColumnarReconcilerTest extends TestHelper {
         asset.save();
       }
     });
+  }
+
+  /** The file ids of the registered indexes that a reconcile pass read before it read the schema. */
+  private static IntHashSet ids(final int... fileIds) {
+    final IntHashSet set = new IntHashSet();
+    for (final int fileId : fileIds)
+      set.add(fileId);
+    return set;
+  }
+
+  /** A sink that takes every value and keeps none: a test that only needs the extraction to run. */
+  private static final class NoOpSink implements ValueSink {
+    @Override
+    public void ordinal(final int o) {
+      // nothing is kept
+    }
+
+    @Override
+    public void ordinals(final int[] sorted, final int count) {
+      // nothing is kept
+    }
+
+    @Override
+    public void longValue(final long v) {
+      // nothing is kept
+    }
+
+    @Override
+    public void doubleValue(final double v) {
+      // nothing is kept
+    }
+
+    @Override
+    public void missing() {
+      // nothing is kept
+    }
+
+    @Override
+    public void unknownValue(final Object normalized) {
+      // nothing is kept
+    }
   }
 
   private void awaitCaughtUp() throws InterruptedException {

@@ -46,7 +46,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -503,7 +502,7 @@ public final class ColumnarIndexManager {
   }
 
   /**
-   * Asks for the projections to be reconciled with the COLUMNAR indexes of the schema (spec 6.4, see {@link #reconcile(Map, Map, Set)}): the
+   * Asks for the projections to be reconciled with the COLUMNAR indexes of the schema (spec 6.4, see {@link #reconcile(Map, Map, IntHashSet)}): the
    * next apply pass does it, before it applies. Called by the schema after every change it publishes or persists (V-B5).
    */
   public void requestReconcile() {
@@ -685,7 +684,7 @@ public final class ColumnarIndexManager {
       return;
     ColumnarTestHooks.reach(RECONCILE);
     // read before the schema: an index registered after it is missing from the schema snapshot because it is newer, and stays
-    final Set<Integer> registeredBefore = registeredFileIds();
+    final IntHashSet registeredBefore = registeredFileIds();
     final boolean complete = reconcile(schemaDefinitions(), schemaFingerprints(), registeredBefore);
     // only now, and not after a reconcile that threw (the next tick retries it): a reconcile is due (awaitCaughtUp waits) until its
     // events reached the listeners
@@ -694,16 +693,18 @@ public final class ColumnarIndexManager {
       reconcileRequests.incrementAndGet();
   }
 
-  /** {@link #reconcile(Map, Map, Set)} with the definitions given and the hierarchy fingerprints of the schema. */
+  /** {@link #reconcile(Map, Map, IntHashSet)} with the definitions given and the hierarchy fingerprints of the schema. */
   void reconcile(final Map<Integer, ColumnDefinition[]> fromSchema) {
     reconcile(fromSchema, schemaFingerprints(), null);
   }
 
   /** The file ids of the registered indexes and of the failed opens, taken under {@link #registryLock}. */
-  private Set<Integer> registeredFileIds() {
+  private IntHashSet registeredFileIds() {
     registryLock.lock();
     try {
-      final Set<Integer> fileIds = new HashSet<>(indexes.keySet());
+      final IntHashSet fileIds = new IntHashSet();
+      for (final int fileId : indexes.keySet())
+        fileIds.add(fileId);
       for (final List<ColumnDefinition> failed : failedOpens.values())
         for (final ColumnDefinition column : failed)
           fileIds.add(column.indexFileId());
@@ -738,7 +739,7 @@ public final class ColumnarIndexManager {
    * reconcile that applies them
    */
   boolean reconcile(final Map<Integer, ColumnDefinition[]> fromSchema, final Map<String, String> fingerprints,
-      final Set<Integer> registeredBefore) {
+      final IntHashSet registeredBefore) {
     final List<ColumnarSchemaEvent> delivered = new ArrayList<>();
     final List<Slot> dropped = new ArrayList<>();
     boolean complete = true;
@@ -756,7 +757,7 @@ public final class ColumnarIndexManager {
       // incomplete, and the next reconcile, which reads the schema with that index, handles the bucket. A bucket with no previous
       // definitions (its first index) has nothing to defer. A bucket with no slot (its open failed) is deferred too, so its failed open is
       // kept for the retry. registeredBefore of the next pass includes the index, so a bucket is deferred once per registration.
-      final Set<Integer> newerBuckets = bucketsRegisteredSince(registeredBefore);
+      final IntHashSet newerBuckets = bucketsRegisteredSince(registeredBefore);
       for (final Map.Entry<Integer, ColumnDefinition[]> previous : lastDefinitions.entrySet())
         if (newerBuckets.contains(previous.getKey())) {
           applied.put(previous.getKey(), previous.getValue());
@@ -858,10 +859,10 @@ public final class ColumnarIndexManager {
    * Under {@link #registryLock}, one traversal: the buckets that have an index, or a failed open, that is not in {@code registeredBefore}
    * (null: none has).
    */
-  private Set<Integer> bucketsRegisteredSince(final Set<Integer> registeredBefore) {
+  private IntHashSet bucketsRegisteredSince(final IntHashSet registeredBefore) {
+    final IntHashSet buckets = new IntHashSet();
     if (registeredBefore == null)
-      return Set.of();
-    final Set<Integer> buckets = new HashSet<>();
+      return buckets;
     for (final ColumnarIndex index : indexes.values())
       if (!registeredBefore.contains(index.getFileId()))
         buckets.add(index.getAssociatedBucketId());
@@ -903,7 +904,7 @@ public final class ColumnarIndexManager {
    * in {@code registeredBefore} (null: every one): the schema was read after that set was, so an index registered since is missing
    * from {@code fromSchema} because it is newer, not because it is gone, and the next reconcile sees it.
    */
-  private void forgetIndexesNotIn(final Map<Integer, ColumnDefinition[]> fromSchema, final Set<Integer> registeredBefore) {
+  private void forgetIndexesNotIn(final Map<Integer, ColumnDefinition[]> fromSchema, final IntHashSet registeredBefore) {
     final IntHashSet known = new IntHashSet();
     for (final ColumnDefinition[] columns : fromSchema.values())
       for (final ColumnDefinition column : columns)
