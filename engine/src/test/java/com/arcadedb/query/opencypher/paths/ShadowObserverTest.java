@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -91,6 +93,13 @@ class ShadowObserverTest extends TestHelper {
     assertThat(shadow.count("AGREE")).isEqualTo(1);
     // The caller's own execution only: the two executions of the comparison are not counted again
     assertThat(shadow.count("GATELESS:EXISTS_COUNT_COLLECT_BODY")).isEqualTo(1);
+  }
+
+  @Test
+  void harnessRunsAreNotCounted() {
+    BothPaths.compare((DatabaseInternal) database, "MATCH (a:A)-[:R]->(b:B) RETURN a", Map.of());
+    assertThat(shadow.count("OPTIMIZER")).isZero();
+    assertThat(shadow.count("NO_PLAN_NO_REASON")).isZero();
   }
 
   @Test

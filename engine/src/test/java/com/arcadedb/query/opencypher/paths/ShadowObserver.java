@@ -50,7 +50,6 @@ public final class ShadowObserver implements CypherPlanningObserver {
       "(?i)\\b(rand|randomUUID|timestamp)\\s*\\(|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*\\)");
   private static final int     SAMPLES          = 5;
 
-  private final ThreadLocal<Boolean>                 comparing = ThreadLocal.withInitial(() -> false);
   private final Map<String, LongAdder>               routes    = new ConcurrentHashMap<>();
   private final Map<String, Set<String>>             samples   = new ConcurrentHashMap<>();
   private final Map<String, LongAdder>               verdicts  = new ConcurrentHashMap<>();
@@ -60,7 +59,7 @@ public final class ShadowObserver implements CypherPlanningObserver {
   public void routed(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
       final String queryText, final LegacyRoute route, final OptimizerDecline decline, final boolean optimizerFailed,
       final PhysicalPlan physicalPlan) {
-    if (comparing.get())
+    if (BothPaths.isComparing())
       return;
 
     final String key;
@@ -92,7 +91,6 @@ public final class ShadowObserver implements CypherPlanningObserver {
       return;
     }
 
-    comparing.set(true);
     try {
       final Outcome outcome = BothPaths.compare(database, queryText, parameters);
       count(verdicts, outcome.verdict().name());
@@ -102,14 +100,12 @@ public final class ShadowObserver implements CypherPlanningObserver {
     } catch (final RuntimeException e) {
       count(verdicts, "SHADOW_ERROR");
       findings.computeIfAbsent("SHADOW_ERROR", k -> ConcurrentHashMap.newKeySet()).add(oneLine(queryText) + "\t" + oneLine(e.toString()));
-    } finally {
-      comparing.set(false);
     }
   }
 
   @Override
   public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
-    if (!comparing.get())
+    if (!BothPaths.isComparing())
       count(routes, "GATELESS:" + site);
   }
 

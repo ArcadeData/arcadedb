@@ -46,7 +46,15 @@ import static org.assertj.core.api.Assertions.assertThat;
  * pin test cannot pass by comparing the legacy path with itself.
  */
 public final class BothPaths {
+  /** Set while this thread runs a comparison: the plans the harness builds are not the statements of the test run. */
+  private static final ThreadLocal<Boolean> COMPARING = ThreadLocal.withInitial(() -> false);
+
   private BothPaths() {
+  }
+
+  /** Whether this thread is running a comparison, whose plans a {@link ShadowObserver} does not count. */
+  static boolean isComparing() {
+    return COMPARING.get();
   }
 
   /** Fails unless the two paths return the same rows ({@link Verdict#AGREE}, or {@link Verdict#COUNT_ONLY} under SKIP/LIMIT). */
@@ -64,6 +72,18 @@ public final class BothPaths {
 
   /** {@link #compare(DatabaseInternal, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
   static Outcome compare(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+      final String query, final CypherExecutionPlanner optimizerPlanner) {
+    final boolean outermost = !COMPARING.get();
+    COMPARING.set(true);
+    try {
+      return run(database, statement, parameters, query, optimizerPlanner);
+    } finally {
+      if (outermost)
+        COMPARING.set(false);
+    }
+  }
+
+  private static Outcome run(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
       final String query, final CypherExecutionPlanner optimizerPlanner) {
     final List<Map<String, Object>> optimized;
     try {
