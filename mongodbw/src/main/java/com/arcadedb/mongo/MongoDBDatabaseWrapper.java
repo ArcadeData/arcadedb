@@ -553,7 +553,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * <p>
    * The collection is read as the stages consume it, so a pipeline that keeps little (a count, a group, a limit) never holds the
    * collection. What is held is counted against the heap limits, as the buffers of the SQL operations are: the documents a
-   * {@code $sort} or a {@code $facet} takes in, which it all holds, and the documents of the answer. The documents a branch of a
+   * {@code $sort} or a {@code $facet} takes in, which it all holds, the groups of a {@code $group}, and the documents of the answer. The documents a branch of a
    * {@code $facet} answers are held to the cap on elements, branch by branch, and their bytes are counted with the one document of
    * the answer they end in. The pipeline runs over every document: only the answer is cut at the quota.
    */
@@ -590,8 +590,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * Refuses the malformed {@code $match} and {@code $sort} stages of {@code pipeline}, the ones of the branches of a {@code $facet}
-   * included: every stage that {@link #runPipeline} runs with the matcher and the sort order of this plugin, before any of them reads a
+   * Refuses the malformed {@code $match}, {@code $sort}, {@code $group} and {@code $bucket} stages of {@code pipeline}, the ones of the branches of a {@code $facet}
+   * included: every stage that {@link #runPipeline} runs with the matcher and the order of this plugin, before any of them reads a
    * document.
    */
   private static void validateStages(final List<Document> pipeline) {
@@ -607,6 +607,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final Document sort = sortOf(stage);
         if (sort != null)
           new MongoSortOrder(sort);
+        else
+          groupOf(stage);
       }
     }
   }
@@ -614,9 +616,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   /**
    * Runs the stages over {@code input}. A {@code $match} is run here, with the matcher of this plugin, as is the one of every branch of
    * a {@code $facet} (the library's {@code $match} stage answers as its own matcher does, not as mongod: {@code {a: {}}} selected every
-   * document), and so is a {@code $sort}, in the order of {@code find().sort()} (issue #15099); the other stages are run by the library,
-   * in the segments between them. The {@code $match} and {@code $sort} stages were validated by {@link #validateStages} before the
-   * first document was read.
+   * document), and so are a {@code $sort}, in the order of {@code find().sort()} (issue #15099), and the stages that group
+   * ({@code $group}, {@code $sortByCount}, {@code $bucket}), which tell their keys apart in that same order (issue #15638); the other
+   * stages are run by the library, in the segments between them. The stages that are run here were validated by
+   * {@link #validateStages} before the first document was read.
    *
    * @param whole the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
    */
@@ -624,6 +627,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap) {
     Stream<Document> stream = input;
     List<Document> segment = new ArrayList<>();
+    // whether a stage was run here: the library then runs what is left of the pipeline, and no longer the whole of it
     boolean split = false;
     for (final Document stage : pipeline) {
       if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
@@ -655,6 +659,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           answer.put(branch.getKey(), answered);
         }
         stream = Stream.of(answer);
+      } else if (stage.size() == 1 && stage.containsKey("$sortByCount")) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        // a group and a sort, as mongod runs it; groups with the same count are answered in the order of their keys
+        final Document group = new Document("_id", stage.get("$sortByCount")).append("count", new Document("$sum", 1));
+        final Document order = new Document("count", -1).append("_id", 1);
+        stream = runPipeline(stream, List.of(new Document("$group", group), new Document("$sort", order)), null, collection, oplog, heap);
+      } else if (groupOf(stage) instanceof MongoGroupStage group) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        stream = group.apply(stream, heap);
       } else {
         final Document sort = sortOf(stage);
         if (sort != null) {
@@ -700,6 +717,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    */
   private static Document sortOf(final Document stage) {
     return stage.size() == 1 && stage.get("$sort") instanceof Document sort && !sort.isEmpty() ? sort : null;
+  }
+
+  /**
+   * The {@code $group} or {@code $bucket} of {@code stage}, or {@code null} for another stage. Most malformed ones never get here, the
+   * library refused them when it parsed the pipeline; a {@code $bucket} whose boundaries are out of order for
+   * {@link MongoQueryMatcher#compareValues}, or whose {@code output} has an unknown accumulator, is refused here.
+   */
+  private static MongoGroupStage groupOf(final Document stage) {
+    if (stage.size() != 1)
+      return null;
+    if (stage.get("$group") instanceof Document specification)
+      return MongoGroupStage.ofGroup(specification);
+    return stage.get("$bucket") instanceof Document specification ? MongoGroupStage.ofBucket(specification) : null;
   }
 
   /**
