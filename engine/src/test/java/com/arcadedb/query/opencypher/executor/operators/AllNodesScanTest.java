@@ -137,6 +137,23 @@ class AllNodesScanTest {
     assertThat(anchor.useIndex()).isFalse();
   }
 
+  /**
+   * The plan one user's statement builds is cached for every user: a type that user may not read and no index covers is still one
+   * the lookup has to walk, so the plan must not be chosen as if it were not there.
+   */
+  @Test
+  void aDeniedTypeNoIndexCoversIsStillWalked() {
+    database.command("sql", "CREATE PROPERTY A.id INTEGER");
+    database.command("sql", "CREATE INDEX ON A (id) UNIQUE");
+    assertThat(coverById().walked()).isEqualTo(2);
+    bindUserDenying("C");
+    assertThat(coverById().walked()).isPositive();
+  }
+
+  private StatisticsProvider.MultiTypeCover coverById() {
+    return new StatisticsProvider((DatabaseInternal) database).coverOfEveryVertexType((properties, keyTypes) -> properties.equals(List.of("id")));
+  }
+
   @Test
   void anAnchorWithNoLabelScansEveryVertexType() {
     final StatisticsProvider statistics = new StatisticsProvider((DatabaseInternal) database);

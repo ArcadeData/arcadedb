@@ -324,7 +324,7 @@ public class StatisticsProvider {
   }
 
   /**
-   * What the indexes answer of a lookup over every vertex type the user may read.
+   * What the indexes answer of a lookup over every vertex type.
    *
    * @param indexes      the indexes sought
    * @param rowsPerValue the vertices one value is expected to find in them
@@ -337,6 +337,9 @@ public class StatisticsProvider {
    * How much of the graph a node pattern with no label can look up by key (#15730), or null when no index answers it for any type.
    * An index declared on a super type covers the vertices of the types under it. An estimate for the choice of the plan only: which
    * index answers which bucket is decided when the query runs.
+   * <p>
+   * A type the user may not read that no index covers counts as walked, by one vertex, as its size is not theirs to know: the plan is
+   * cached for every user, and for the others the lookup walks the type.
    *
    * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
    */
@@ -347,18 +350,19 @@ public class StatisticsProvider {
     double rowsPerValue = 0;
     long walked = 0L;
     for (final DocumentType type : database.getSchema().getTypes()) {
-      if (!(type instanceof VertexType) || !SecurityHelper.isReadable(database, type))
+      if (!(type instanceof VertexType))
         continue;
-      final long count;
-      try {
-        count = database.countType(type.getName(), false);
-      } catch (final SecurityException e) {
-        continue; // readable in part only: one of its buckets refuses the count
-      }
+      long count = -1;
+      if (SecurityHelper.isReadable(database, type))
+        try {
+          count = database.countType(type.getName(), false);
+        } catch (final SecurityException e) {
+          // readable in part only: one of its buckets refuses the count
+        }
       final TypeIndex index = indexAnswering(type, answers);
       if (index == null)
-        walked += count;
-      else {
+        walked += count < 0 ? 1 : count;
+      else if (count >= 0) {
         final boolean first = sought.add(index);
         if (!index.isUnique())
           rowsPerValue += count * CostModel.SELECTIVITY_EQUALITY;

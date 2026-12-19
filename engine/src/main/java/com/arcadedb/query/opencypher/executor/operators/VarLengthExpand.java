@@ -190,6 +190,9 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final GAVDistinctEndpointTraverser viewTraverser = createViewTraverser(context);
     final DistinctVertexCounter counted = new DistinctVertexCounter(viewTraverser);
+    // The view counts by node id, which a condition on the end vertex cannot be tested on: its walk is read instead
+    final GAVDistinctEndpointTraverser walkedView = endCondition != null ? viewTraverser : null;
+    final EndFilter ends = new EndFilter(endCondition, excludeSource, context, guard);
     try (final ResultSet inputResults = child.execute(context, 100)) {
       while (inputResults.hasNext()) {
         guard.check();
@@ -201,17 +204,17 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
         if (countSources) {
           if (counted.contains(source))
             continue;
-          final int fromView = viewTraverser != null && boundTarget == null && endCondition == null ? viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
-          if (fromView == 1 || (fromView < 0 && nextEnd(endsOf(input, source, endCondition != null ? viewTraverser : null, context), source,
-              boundTarget, excludeSource, endCondition, context) != null))
+          final int fromView = viewTraverser != null && boundTarget == null && endCondition == null ?
+              viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
+          if (fromView == 1 || (fromView < 0 && ends.next(endsOf(input, source, walkedView, context), source, boundTarget) != null))
             counted.add(source);
           continue;
         }
         if (boundTarget == null && endCondition == null && counted.countThroughView(source, excludeSource, targetLabel))
           continue;
-        final Iterator<Vertex> endpoints = endsOf(input, source, endCondition != null ? viewTraverser : null, context);
-        for (Vertex target = nextEnd(endpoints, source, boundTarget, excludeSource, endCondition, context); target != null;
-            target = nextEnd(endpoints, source, boundTarget, excludeSource, endCondition, context))
+        final Iterator<Vertex> endpoints = endsOf(input, source, walkedView, context);
+        for (Vertex target = ends.next(endpoints, source, boundTarget); target != null;
+            target = ends.next(endpoints, source, boundTarget))
           counted.add(target);
       }
     }
@@ -225,28 +228,47 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
     return fromView != null ? fromView : createTraverser(input, context).traverseDistinctEndpoints(source);
   }
 
-  /** The next end vertex of a walk that the row would keep, or null when there is none. */
-  private Vertex nextEnd(final Iterator<Vertex> endpoints, final Vertex source, final Vertex boundTarget,
-      final boolean excludeSource, final BooleanExpression endCondition, final CommandContext context) {
-    ResultInternal end = null;
-    while (endpoints.hasNext()) {
-      final Vertex target = endpoints.next();
-      if (excludeSource && target.getIdentity().equals(source.getIdentity()))
-        continue;
-      if (boundTarget != null && !target.getIdentity().equals(boundTarget.getIdentity()))
-        continue;
-      if (targetLabel != null && !target.getType().instanceOf(targetLabel))
-        continue;
-      if (endCondition != null) {
-        if (end == null)
-          end = new ResultInternal();
-        end.setProperty(targetVariable, target);
-        if (!endCondition.evaluate(end, context))
-          continue;
-      }
-      return target;
+  /**
+   * The end vertices the rows of one count would keep. One per count: it holds the row the end condition is tested on, and the
+   * number of ends met, which the deadline of the statement is checked by, as one walk may reach every vertex of the graph.
+   */
+  private final class EndFilter {
+    private final BooleanExpression condition;
+    private final boolean           excludeSource;
+    private final CommandContext    context;
+    private final WorkGuard         guard;
+    private final ResultInternal    row;
+    private int                     met;
+
+    private EndFilter(final BooleanExpression condition, final boolean excludeSource, final CommandContext context,
+        final WorkGuard guard) {
+      this.condition = condition;
+      this.excludeSource = excludeSource;
+      this.context = context;
+      this.guard = guard;
+      this.row = condition != null ? new ResultInternal() : null;
     }
-    return null;
+
+    /** The next end vertex of a walk that the row would keep, or null when there is none. */
+    private Vertex next(final Iterator<Vertex> endpoints, final Vertex source, final Vertex boundTarget) {
+      while (endpoints.hasNext()) {
+        guard.checkPeriodically(++met);
+        final Vertex target = endpoints.next();
+        if (excludeSource && target.getIdentity().equals(source.getIdentity()))
+          continue;
+        if (boundTarget != null && !target.getIdentity().equals(boundTarget.getIdentity()))
+          continue;
+        if (targetLabel != null && !target.getType().instanceOf(targetLabel))
+          continue;
+        if (condition != null) {
+          row.setProperty(targetVariable, target);
+          if (!condition.evaluate(row, context))
+            continue;
+        }
+        return target;
+      }
+      return null;
+    }
   }
 
   @Override
