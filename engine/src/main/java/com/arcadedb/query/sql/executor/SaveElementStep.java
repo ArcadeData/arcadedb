@@ -39,8 +39,11 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.io.IOException;
@@ -164,6 +167,12 @@ public class SaveElementStep extends AbstractExecutionStep {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
             }
+            // the probe compares the value that validate() will store: a modifier (varchar(n), numeric(p,s)) changes it first. Only the key
+            // properties are normalized here, a row that is skipped is not validated otherwise
+            if (!(docType instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers())
+              for (final Property property : docType.getPolymorphicProperties())
+                if (property.getCustomValue(TypeModifier.CUSTOM_KEY) != null && isKeyOfAnIndex(property.getName(), cachedUniqueIndexes))
+                  TypeModifier.apply(modifiableDoc, property);
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
@@ -194,6 +203,13 @@ public class SaveElementStep extends AbstractExecutionStep {
    *
    * @return the conflicting index/RID, or {@code null} if no unique index on this type is violated
    */
+  private static boolean isKeyOfAnIndex(final String propertyName, final List<TypeIndex> indexes) {
+    for (final TypeIndex index : indexes)
+      if (index.getPropertyNames().contains(propertyName))
+        return true;
+    return false;
+  }
+
   private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
     for (final TypeIndex index : uniqueIndexes) {
       // A concurrent CREATE/DROP INDEX (issue #8859): an index still being populated holds only part of the keys, and one
