@@ -19,10 +19,14 @@
 package com.arcadedb.function.cypher;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.graph.Edge;
@@ -44,8 +48,11 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -178,10 +185,24 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The type a refused operand is named by in a type error: {@link #cypherTypeName}, except that a link is a LINK. Reading a link as the
+   * NODE or RELATIONSHIP it points to is right for valueType(), but a write or a label check that refuses the link would then report
+   * "expected Node but was NODE" (#15011): the error must say the value is a link, which is why it is refused.
+   */
+  public static String cypherTypeNameForError(final Object value) {
+    return value instanceof RID ? "LINK" : cypherTypeName(value);
+  }
+
+  /**
    * Returns the Cypher name of the runtime type of a value: INTEGER, FLOAT, STRING, BOOLEAN, LIST&lt;ANY&gt;, MAP,
    * NODE, RELATIONSHIP, PATH, DATE, LOCAL DATETIME, ZONED DATETIME, LOCAL TIME, ZONED TIME, DURATION, POINT or NULL. Used to
    * phrase type errors (and by valueType()) with the vocabulary of the language instead of Java class names. A map is
    * a POINT when it has the shape point() gives it: three key lookups, so classifying a map stays cheap.
+   * <p>
+   * The values ArcadeDB holds natively are named by what the language does with them (issue #15011): a DECIMAL or a big
+   * number is a FLOAT, as every operator computes it as a double; a document that is neither a vertex nor an edge (an
+   * EMBEDDED property) is a MAP, as {@code keys()} and {@code .x} read it; a LINK is the NODE or RELATIONSHIP it points to,
+   * as property access and equality read it. Any other class is ANY: a Java class name is never a Cypher type.
    */
   public static String cypherTypeName(final Object value) {
     return switch (value) {
@@ -196,6 +217,10 @@ public final class CypherFunctionHelper {
       case Boolean ignored -> "BOOLEAN";
       case Vertex ignored -> "NODE";
       case Edge ignored -> "RELATIONSHIP";
+      case Document ignored -> "MAP";
+      case RID rid -> linkedTypeName(rid);
+      case BigDecimal ignored -> "FLOAT";
+      case BigInteger ignored -> "FLOAT";
       case TraversalPath ignored -> "PATH";
       case List ignored -> "LIST<ANY>";
       // the temporal values by Neo4j's names, whether Cypher built them or the Java API stored them (#9709)
@@ -215,8 +240,24 @@ public final class CypherFunctionHelper {
       case Period ignored -> "DURATION";
       // a point is a map at runtime: point() builds one, and the storage returns one
       case Map<?, ?> map -> CypherValues.isPointShaped(map) ? "POINT" : "MAP";
-      default -> value.getClass().isArray() ? "LIST<ANY>" : value.getClass().getSimpleName().toUpperCase(Locale.ROOT);
+      default -> value.getClass().isArray() ? "LIST<ANY>" : "ANY";
     };
+  }
+
+  /**
+   * The type of the record a link points to. This names the operands of type errors too, so it never throws: a link whose
+   * record is gone, or that the user is not allowed to read, is ANY (both alike, so the answer tells nothing about a record the
+   * user cannot read).
+   */
+  private static String linkedTypeName(final RID rid) {
+    try {
+      return cypherTypeName(rid.getRecord());
+    } catch (final NeedRetryException e) {
+      // a concurrent write the read could not get past: the record exists, so the caller retries rather than reads ANY
+      throw e;
+    } catch (final ArcadeDBException | SecurityException e) {
+      return "ANY";
+    }
   }
 
   /**
@@ -296,6 +337,9 @@ public final class CypherFunctionHelper {
 
     final List<ValueType> combined = new ArrayList<>(sorted.size());
     for (final ValueType current : sorted) {
+      // the order puts a supertype after its subtypes, except for ANY: a list of ANY sorts before a list of a union it encapsulates
+      if (isEncapsulatedByAnAny(current, combined))
+        continue;
       combined.removeIf(kept -> kept.isSubtypeOf(current));
       combined.add(current);
     }
@@ -311,6 +355,14 @@ public final class CypherFunctionHelper {
       combined.replaceAll(type -> type.withNullable(true));
     combined.sort(ValueType::compare);
     return combined;
+  }
+
+  /** Whether {@code type} is a subtype of a member of {@code kept} that is ANY or a list of ANY, at any depth. */
+  private static boolean isEncapsulatedByAnAny(final ValueType type, final List<ValueType> kept) {
+    for (final ValueType member : kept)
+      if (member.endsInAny() && type.isSubtypeOf(member))
+        return true;
+    return false;
   }
 
   /**
@@ -411,11 +463,17 @@ public final class CypherFunctionHelper {
             return false;
         return true;
       }
+      // ANY is the supertype of every type (CIP-100), so a union that holds it normalizes to it. A value takes it only when it is of a
+      // Java class the language has no type for (#15011)
+      if (other.isAny())
+        return nullableSubtypeOf(other);
       if (isList()) {
         if (other.isUnion())
           return isSubtypeOfAnyOf(other.members);
         if (!other.isList())
           return false;
+        if (other.inner.endsInAny())
+          return inner.isSubtypeOf(other.inner) && nullableSubtypeOf(other);
         if (inner.isUnion()) {
           if (!other.inner.isUnion())
             return false;
@@ -437,6 +495,15 @@ public final class CypherFunctionHelper {
         return false;
       }
       return !other.isList() && name.equals(other.name) && nullableSubtypeOf(other);
+    }
+
+    private boolean isAny() {
+      return "ANY".equals(name);
+    }
+
+    /** ANY, or a list of ANY at any depth. */
+    private boolean endsInAny() {
+      return isList() ? inner.endsInAny() : isAny();
     }
 
     private boolean isSubtypeOfAnyOf(final List<ValueType> types) {
@@ -1305,20 +1372,33 @@ public final class CypherFunctionHelper {
    */
   private static final class StatementClock {
     private Map<String, Object> values;
-    // Whether the transaction the statement runs in has been offered this clock as its own (see offerToTransaction)
-    private boolean             transactionOffered;
+    // Whether the statement is the first of its transaction, whose statement clock is the transaction's (issue #15389). Decided when the
+    // statement starts (see inheritStatementTime), never when its rows are read: a statement begun since must not change it
+    private boolean             firstOfTransaction;
+    // Whether the statement's transaction was looked for when its clock was first read (see getStatementTime)
+    private boolean             transactionAsked;
+
+    private StatementClock() {
+    }
+
+    /** A clock fixed at {@code instant}: the transaction clock, which is the instant the transaction began at (issue #15389). */
+    private StatementClock(final ZonedDateTime instant) {
+      values = freeze(instant);
+    }
 
     private Map<String, Object> values() {
-      if (values == null) {
-        // One clock reading, every entry derived from it.
-        final ZonedDateTime now = readWallClock();
-        final Map<String, Object> frozen = new HashMap<>();
-        frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
-        for (final String type : CLOCK_TYPES)
-          frozen.put(type, clockValue(now, type));
-        values = frozen;
-      }
+      if (values == null)
+        values = freeze(readWallClock());
       return values;
+    }
+
+    /** One clock reading, every entry derived from it. */
+    private static Map<String, Object> freeze(final ZonedDateTime now) {
+      final Map<String, Object> frozen = new HashMap<>();
+      frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
+      for (final String type : CLOCK_TYPES)
+        frozen.put(type, clockValue(now, type));
+      return frozen;
     }
   }
 
@@ -1383,9 +1463,18 @@ public final class CypherFunctionHelper {
    */
   public static Map<String, Object> getStatementTime(final CommandContext context) {
     final StatementClock clock = statementClock(context);
-    // The first statement of a transaction to read a clock gives the transaction its instant, whichever clock it read (issue #15230)
-    if (!clock.transactionOffered)
-      offerToTransaction(context, clock);
+    // The first statement of a transaction answers the transaction clock as its own, as in Neo4j (issues #15230, #15389). Asked once
+    // per statement clock, so a row-by-row evaluation of datetime() pays for a flag and nothing else
+    if (!clock.transactionAsked) {
+      clock.transactionAsked = true;
+      if (clock.values == null) {
+        final TransactionContext transaction = outermostActiveTransaction(context);
+        // A transaction no statement has begun in is one this statement opened for itself (a write outside a transaction): its
+        // first statement too
+        if (transaction != null && (clock.firstOfTransaction || ((DatabaseInternal) context.getDatabase()).statementsBegunInTransaction() == 0))
+          clock.values = transactionClock(context, transaction).values();
+      }
+    }
     return clock.values();
   }
 
@@ -1413,61 +1502,44 @@ public final class CypherFunctionHelper {
   private static final String TRANSACTION_CLOCK_ATTACHMENT = "cypher.transactionClock";
 
   /**
-   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but pinned for the whole
+   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but fixed for the whole
    * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
    * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
    * <p>
-   * The first statement of the transaction that reads any clock ({@code datetime()}, {@code date.statement()}, {@code timestamp()},
-   * {@code X.realtime()}, {@code X.transaction()}...) attaches its own statement clock to the transaction, so that statement's {@code X()} and
-   * {@code X.transaction()} agree, the instant is never later than the statement clock of any statement of the transaction (the
-   * rows a statement stamped with {@code datetime()} are inside a later {@code WHERE e.at >= datetime.transaction()}, issue #15230),
-   * and every later statement reads the same instant until the transaction ends, by commit or by rollback
-   * ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement clock answers.
+   * The instant is the one the transaction began at ({@link TransactionContext#getBeginInstant()}), as in Neo4j, and the first
+   * statement of the transaction answers it as its own statement clock, so that statement's {@code X()} and {@code X.transaction()}
+   * agree. Being taken before anything of the transaction runs, it is never later than any wall-clock reading of the transaction,
+   * whatever reads it: a statement clock, {@code X.realtime()}, {@code apoc.date.currentTimestamp()}, SQL {@code sysdate()} or the
+   * application through the Java API, so the rows any of them stamped are inside a later {@code WHERE e.at >= datetime.transaction()}
+   * (issues #15230, #15389). The values are built on first use and attached to the transaction until it ends, by commit or by
+   * rollback ({@code TransactionContext.reset()} releases them). Without a transaction the statement is its own: the statement clock
+   * answers.
    * <p>
    * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
    */
   public static Map<String, Object> getTransactionTime(final CommandContext context) {
-    return transactionClock(context).values();
+    final TransactionContext transaction = outermostActiveTransaction(context);
+    return transaction != null ? transactionClock(context, transaction).values() : statementClock(context).values();
   }
 
-  private static StatementClock transactionClock(final CommandContext context) {
-    final StatementClock statementClock = statementClock(context);
-    final TransactionContext transaction = outermostActiveTransaction(context);
-    if (transaction == null)
-      return statementClock;
+  private static StatementClock transactionClock(final CommandContext context, final TransactionContext transaction) {
     if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
       return clock;
-    // The instant a statement reads is not state it can take back: a failed statement that read it leaves the same transaction
-    // clock behind, which is what the next statement of the transaction has to see
-    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, statementClock);
-    return statementClock;
-  }
-
-  /**
-   * Gives the transaction the clock of the statement that is reading a clock for the first time, unless an earlier statement gave it
-   * one. The instant of the statement clock is read here, before the caller reads whatever it came for, so the transaction instant is
-   * never later than the reading that pinned it, a {@code X.realtime()} one included. Done once per statement clock, so a row-by-row
-   * evaluation of {@code datetime()} pays for a flag and nothing else. A statement outside a transaction has nothing to offer it to,
-   * and nothing is read for it.
-   */
-  private static void offerToTransaction(final CommandContext context, final StatementClock clock) {
-    clock.transactionOffered = true;
-    final TransactionContext transaction = outermostActiveTransaction(context);
-    if (transaction != null && transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) == null) {
-      clock.values();
-      transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
-    }
-  }
-
-  /**
-   * {@code X.realtime()} reads the wall clock at each evaluation and never the statement clock, but it is a clock reading all the
-   * same: the first statement of a transaction to read one of them pins the transaction instant, so a row stamped with
-   * {@code datetime.realtime()} is inside a later {@code WHERE e.at >= datetime.transaction()} (issue #15230).
-   */
-  private static void offerBeforeRealtime(final CommandContext context) {
-    final StatementClock clock = statementClock(context);
-    if (!clock.transactionOffered)
-      offerToTransaction(context, clock);
+    // A statement that read its clock before it began the transaction it runs in (a write opening its own) read an instant before
+    // the begin: the transaction takes it, so it stays the earliest reading of the transaction and the statement's X() and
+    // X.transaction() agree. A transaction with no begin instant (never begun) has nothing else to give: the statement's clock is it
+    final Instant begin = transaction.getBeginInstant();
+    final StatementClock statementClock = statementClock(context);
+    final StatementClock clock;
+    if (begin == null || (statementClock.values != null
+        && ((CypherDateTime) statementClock.values.get("datetime")).getValue().toInstant().isBefore(begin)))
+      clock = statementClock;
+    else
+      clock = new StatementClock(begin.atZone(ZoneOffset.UTC));
+    // The instant is not state a statement can take back: a failed statement that read it leaves the same transaction clock behind,
+    // which is what the next statement of the transaction has to see
+    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
+    return clock;
   }
 
   private static TransactionContext outermostActiveTransaction(final CommandContext context) {
@@ -1481,10 +1553,7 @@ public final class CypherFunctionHelper {
    */
   public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
     return switch (clock) {
-      case REALTIME -> {
-        offerBeforeRealtime(context);
-        yield getRealtimeValue(type);
-      }
+      case REALTIME -> getRealtimeValue(type);
       case TRANSACTION -> getTransactionTime(context).get(type);
       case STATEMENT -> getStatementTime(context).get(type);
     };
@@ -1499,10 +1568,7 @@ public final class CypherFunctionHelper {
   public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
     // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
     return switch (clock) {
-      case REALTIME -> {
-        offerBeforeRealtime(context);
-        yield ZonedDateTime.now(zone);
-      }
+      case REALTIME -> ZonedDateTime.now(zone);
       case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
       case STATEMENT -> getStatementTime(context, zone);
     };
@@ -1516,6 +1582,10 @@ public final class CypherFunctionHelper {
    * {@code CALL { RETURN timestamp() AS a } RETURN timestamp() AS b} could still report two values a tick apart -
    * the reported defect moved one level up (issue #7052). This is the same treatment the command deadline and
    * the label replacements already get in {@code CypherExecutionPlan}.
+   * <p>
+   * A plan with no enclosing statement is a statement starting: that is where it is decided whether it is the first statement of its
+   * transaction, whose statement clock is the transaction clock (issue #15389), so the answer does not depend on when its rows are
+   * read.
    *
    * @param context      the nested plan's context
    * @param outerContext the enclosing statement's context, or {@code null} when there is no enclosing statement
@@ -1523,6 +1593,13 @@ public final class CypherFunctionHelper {
   public static void inheritStatementTime(final CommandContext context, final CommandContext outerContext) {
     if (outerContext != null)
       context.setVariable(STATEMENT_CLOCK_VARIABLE, statementClock(outerContext));
+    else if (context.getDatabase() instanceof DatabaseInternal database && database.statementsBegunInTransaction() == 1) {
+      // The statement starting is the first of its transaction: decided now, so a statement begun before its rows are read does not
+      // make it a later one (issue #15389). Only the first statement of a transaction pays for a holder before reading a clock
+      final StatementClock clock = new StatementClock();
+      clock.firstOfTransaction = true;
+      context.setVariable(STATEMENT_CLOCK_VARIABLE, clock);
+    }
   }
 
   private static StatementClock statementClock(final CommandContext context) {

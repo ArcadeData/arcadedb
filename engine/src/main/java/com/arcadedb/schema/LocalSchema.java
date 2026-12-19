@@ -53,7 +53,9 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -77,6 +79,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.columnar.ColumnarIndexFactoryHandler;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.index.hash.HashIndex;
@@ -1112,7 +1115,7 @@ public class LocalSchema implements Schema {
 
     // The same for the indexes, and for the same reason: nothing reaches them through the schema any more, and
     // LocalDatabase releases only what the schema still lists on close and drop, so without this nobody ever would
-    // (issue #8310). An LSMVectorIndex keeps an inactivity rebuild timer - a thread of its own - that any write arms,
+    // (issue #8310). An LSMVectorIndex keeps an inactivity rebuild timer that any write arms,
     // and the retired instance used to wake up when it expired and run a full graph build: against the live
     // database, holding the JVM-wide rebuild permit and persisting a graph file its successor owns too, or against
     // a database closed in between. Retired, never closed or released: the files are shared with the instance that
@@ -1261,9 +1264,10 @@ public class LocalSchema implements Schema {
 
     // Only now can the columnar projections of the indexes this load registered be opened: they look their bucket and type up, which
     // answered the previous generation until the publication. Never fails the load: the generation is published already
-    if (database.getEmbedded() instanceof LocalDatabase local && local.getColumnarIndexManager() != null)
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
+    if (columnar != null)
       try {
-        local.getColumnarIndexManager().schemaLoadEnded(committed);
+        columnar.schemaLoadEnded(committed);
       } catch (final RuntimeException e) {
         LogManager.instance().log(this, Level.SEVERE, "Cannot open the columnar projections of the loaded schema", e);
       }
@@ -1274,8 +1278,9 @@ public class LocalSchema implements Schema {
 
   /** Spec 6.4: the columnar projections are reconciled with the COLUMNAR indexes of the schema by the next apply pass. */
   private void requestColumnarReconcile() {
-    if (database.getEmbedded() instanceof LocalDatabase local && local.getColumnarIndexManager() != null)
-      local.getColumnarIndexManager().requestReconcile();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
+    if (columnar != null)
+      columnar.requestReconcile();
   }
 
   /**
@@ -2278,8 +2283,10 @@ public class LocalSchema implements Schema {
   @Override
   public Component getFileById(final int id) {
     final Component p = lookupFile(id);
-    if (p == null)
+    if (p == null) {
+      checkOpenOnMiss();
       throw new SchemaException("File with id '" + id + "' was not found");
+    }
     return p;
   }
 
@@ -2400,8 +2407,10 @@ public class LocalSchema implements Schema {
   public Bucket getBucketByName(final String name) {
     // Same null guard as existsBucket, for the same reason.
     final Bucket p = lookupBucket(name);
-    if (p == null)
+    if (p == null) {
+      checkOpenOnMiss();
       throw new SchemaException("Bucket with name '" + name + "' was not found");
+    }
     return p;
   }
 
@@ -2435,8 +2444,10 @@ public class LocalSchema implements Schema {
     if (lookupFile(id) instanceof LocalBucket bucket)
       return bucket;
 
-    if (throwExceptionIfNotFound)
+    if (throwExceptionIfNotFound) {
+      checkOpenOnMiss();
       throw new SchemaException("Bucket with id '" + id + "' was not found");
+    }
     return null;
   }
 
@@ -3513,8 +3524,10 @@ public class LocalSchema implements Schema {
     // Same null guard as existsIndex: a null name must still surface as "not found", not as the NPE a
     // ConcurrentHashMap raises on a null key.
     final Index p = lookupIndex(indexName);
-    if (p == null)
+    if (p == null) {
+      checkOpenOnMiss();
       throw new SchemaException("Index with name '" + indexName + "' was not found");
+    }
     return p;
   }
 
@@ -3841,10 +3854,32 @@ public class LocalSchema implements Schema {
     return new ArrayList<>(new LinkedHashSet<>(typeMap().values()));
   }
 
+  /**
+   * The refusal of a call on a schema whose database is closed: the retryable {@link DatabaseIsReopeningException} when the
+   * database was closed to be reopened, as the rest of the API of such a handle answers.
+   */
+  DatabaseIsClosedException closedDatabaseException() {
+    return database.getEmbedded() instanceof LocalDatabase local && local.isClosedForReopen() ?
+        new DatabaseIsReopeningException(database.getName()) :
+        DatabaseIsClosedException.of(database.getName());
+  }
+
+  /**
+   * Called on the miss path of a lookup by name or id, so the lookup that finds what it asks for pays nothing (issue #14391). A
+   * close empties the schema, so a schema kept past the close of its database misses everything: that is refused as closed,
+   * as the rest of the API of a closed database is, instead of answering that the type, bucket or index was not found.
+   */
+  private void checkOpenOnMiss() {
+    if (!database.isOpen())
+      throw closedDatabaseException();
+  }
+
   public LocalDocumentType getType(final String typeName) {
     final LocalDocumentType t = typeMap().get(typeName);
-    if (t == null)
+    if (t == null) {
+      checkOpenOnMiss();
       throw new SchemaException("Type with name '" + typeName + "' was not found");
+    }
     return t;
   }
 
@@ -4366,8 +4401,8 @@ public class LocalSchema implements Schema {
    * Refuses, before anything changes, a statement that creates, moves or deletes files of a database open in read-only mode: that
    * handle owns nothing of its directory, and the schema it would then write is never saved (issue #14360). The one test of the mode
    * for every door a schema change takes: {@link #recordFileChanges}, {@link #executeDroppingFiles} and the rename of a type, which
-   * moves its files before it opens a frame. Never refuses while the schema is being loaded: that is no change of it, and
-   * {@link #recordFileChanges} does not frame it either.
+   * calls this before anything moves, ahead of the frame that moves and publishes its files. Never refuses while the schema is
+   * being loaded: that is no change of it, and {@link #recordFileChanges} does not frame it either.
    *
    * @param statement what the statement does, for the message: "drop the index 'T[p]'"
    *
@@ -5576,7 +5611,7 @@ public class LocalSchema implements Schema {
                       // Same reason as the full-text branch above (issue #5742).
                       columnarMeta.inheritCommonSettingsFrom(index.getMetadata());
                       final ColumnarIndex columnarIndex = new ColumnarIndex((LSMTreeIndex) index, columnarMeta);
-                      ((LocalDatabase) database.getEmbedded()).getColumnarIndexManager().register(columnarIndex);
+                      database.getColumnarIndexManager().register(columnarIndex);
                       index = columnarIndex;
                       publishIndexDuringLoad(registeredName, index);
                     } else {
@@ -6999,6 +7034,9 @@ public class LocalSchema implements Schema {
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
     // A call by the name of a built-in always runs the built-in, so a function defined under it would never be called
     FunctionLibraryFactory.checkNotBuiltInName(libraryName, function.getName());
+    // A body that does not parse is refused here, while the caller can still be told (issue #14692), before the recording session
+    // as CREATE TRIGGER refuses its own (issue #12904): accepted, the function failed every call
+    FunctionLibraryFactory.checkBodyParses(database, libraryName, function);
     recordFileChanges(() -> {
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
@@ -7314,6 +7352,7 @@ public class LocalSchema implements Schema {
     }
 
     // The primary is replaced by an atomic rename, so a reader sees either this generation or the previous one.
+    // Shared (#15518): the schema holds no secret, and another OS user must be able to open the database.
     //
     // UTF-8 UNCONDITIONALLY, NOT `encoding`. readConfiguration() reads this file back with `encoding`, but that field
     // is a transient per-instance setting that is never persisted and starts every open at DEFAULT_ENCODING: a file
@@ -7322,7 +7361,7 @@ public class LocalSchema implements Schema {
     // normalises the primary back onto UTF-8 - which is also what makes the recovery in readConfiguration() self-heal
     // a legacy database instead of perpetuating its charset. This replaces a FileWriter that used the JVM's DEFAULT
     // charset, which was asymmetric with the reader on any platform whose default is not UTF-8 (issue #6114).
-    primaryPublishedAtomically = FileUtils.atomicWriteFile(configurationFile, latestSchema);
+    primaryPublishedAtomically = FileUtils.atomicWriteSharedFile(configurationFile, latestSchema);
 
     // Only after the bytes are on disk: a failed publication must not leave the in-memory version claiming a
     // generation that no file holds.
@@ -7697,11 +7736,18 @@ public class LocalSchema implements Schema {
    * entry for a new type or property name, an index built bucket by bucket - where the frame writes the file on its
    * way out anyway.</li>
    * </ul>
+   * <p>
+   * Written with the interrupt flag of the thread CLEARED, and handed back afterwards (#10416, #13431): the thread that ends a commit
+   * cancelled in its 2nd phase, or rolls back work that was cancelled, has it set, and the fsync of the directory the file is
+   * published into goes through a channel that a thread with the flag set closes before it syncs. The publication tolerates that
+   * failure by design, so the schema would be written without its rename made durable, and nothing would say so. Owned here, the one
+   * method every transaction end reaches (the engine's and the replication layer's), so no caller can forget it.
    */
   public void saveConfigurationAtTransactionEnd() {
     if (!isDirty())
       return;
 
+    final boolean interrupted = Thread.interrupted();
     try {
       saveAtTransactionEnd();
     } catch (final RuntimeException e) {
@@ -7710,6 +7756,9 @@ public class LocalSchema implements Schema {
       // THE SCHEMA STAYS DIRTY FOR THE NEXT SAVE OR THE CLOSE
       LogManager.instance().log(this, Level.SEVERE, "Error on saving the schema at the end of a transaction on database '%s'", e,
           database.getName());
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
     }
   }
 
@@ -8171,6 +8220,14 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Whether a type owns the bucket {@code bucketId} as one of its own, in the graph this thread works on ({@link #getBucketOwner}):
+   * a bucket named by another type's convention (a super-node stripe) is not that type's when one does (PR #15546).
+   */
+  public boolean isBucketOwnedByAType(final int bucketId) {
+    return getBucketOwner(bucketId) != null;
+  }
+
+  /**
    * The type that keeps the bucket {@code bucketId} for its own use, in the published graph: the paired bucket of its EXTERNAL
    * values, an edge-list bucket of one of its vertex buckets, a bucket of its super-node stripe pool. A bucket a type owns is
    * the one the type's own list answers with, so it is found here as well. {@code null} while a load is assembling the graph:
@@ -8303,7 +8360,9 @@ public class LocalSchema implements Schema {
     // COMPUTE INVOLVED BUCKETS FOR SECURITY
     final Map<Integer, LocalDocumentType> newBucketId2InvolvedTypeMap = new ConcurrentHashMap<>();
     for (final LocalDocumentType t : typeMap().values()) {
-      for (final Bucket b : t.getInvolvedBuckets()) {
+      // Under the ownership being computed, never the one it replaces: a bucket a type let go since must not stay out of the
+      // pool of the type named in it here and be found in it by every later walk (PR #15546)
+      for (final Bucket b : t.getInvolvedBuckets(newBucketId2TypeMap::containsKey)) {
         // A type's own bucket answers to that type, whatever another type's naming convention claims (a vertex type's
         // stripe pool is found by name, issue #9780): the grants that cover a user bucket stay the grants of its type
         final LocalDocumentType owner = newBucketId2TypeMap.get(b.getFileId());

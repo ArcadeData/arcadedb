@@ -387,21 +387,19 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
   }
 
   /**
-   * Tests a record the caller loaded already, and remembers the answer as {@link #contains} would (issue #11069).
+   * Tests a record the caller loaded already, and remembers the answer as {@link #contains} would (issue #11069). The record is
+   * tested even when its RID was decided before: the caller is about to return this image, and under {@code READ_COMMITTED} a
+   * commit since {@link #contains} loaded the record may have changed it (issue #15355). A caller passes here only the records
+   * loaded to return, so the second test is bounded by its rows.
    */
   @Override
   public boolean matches(final Document record) {
     final RID rid = record.getIdentity();
-    if (rid != null) {
-      if (restrictTo != null && !restrictTo.contains(rid))
-        return false;
-      final Boolean known = decided.get(rid);
-      if (known != null)
-        return known;
-    }
+    if (rid != null && restrictTo != null && !restrictTo.contains(rid))
+      return false;
     final boolean accepted = matchesRecord(record);
     if (rid != null)
-      decided.putIfAbsent(rid, accepted);
+      decided.put(rid, accepted);
     return accepted;
   }
 
@@ -418,7 +416,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       }
     // A string against a DATE or a DATETIME is read in the database's format, as the SQL "=" reads it (issue #14885)
     for (final Map.Entry<String, Object> e : equalities.entrySet())
-      if (!QueryOperatorEquals.equals(database, SQLFunctionVectorAbstract.readNestedField(record, e.getKey()), e.getValue(), null))
+      if (!QueryOperatorEquals.equalsAgainstConstant(database, SQLFunctionVectorAbstract.readNestedField(record, e.getKey()), e.getValue(), null))
         return false;
     return true;
   }
@@ -643,7 +641,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       return null;
     }
     return stored != null && Type.canBeIndexLookupKey(db, stored, keyType.getDefaultJavaType())
-        && QueryOperatorEquals.equals(db, stored, value, null) ? stored : null;
+        && QueryOperatorEquals.equalsAgainstConstant(db, stored, value, null) ? stored : null;
   }
 
   /**

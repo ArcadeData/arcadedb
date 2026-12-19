@@ -21,6 +21,7 @@ package com.arcadedb.engine.timeseries;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Component;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.OwnTransaction;
 import com.arcadedb.engine.codec.DeltaOfDeltaCodec;
 import com.arcadedb.engine.codec.DictionaryCodec;
@@ -315,11 +316,14 @@ public class TimeSeriesShard implements AutoCloseable {
     // registered: retrying initEngine() after the sealed file is repaired reuses this very component and produced
     // a type reporting isEngineAvailable() == true whose every read threw FileNotFoundException (issue #6839).
     // The failure at initHeaderPage() a few lines above already propagates without closing, for the same reason.
+    final boolean readOnly = database.getMode() == ComponentFile.MODE.READ_ONLY;
     this.sealedStore = new TimeSeriesSealedStore(shardPath, columns,
-        GlobalConfiguration.decodedBlockCacheBytes(database.getConfiguration()), TimeSeriesSealedStore.shardOwner(typeOwner, shardIndex));
+        GlobalConfiguration.decodedBlockCacheBytes(database.getConfiguration()), TimeSeriesSealedStore.shardOwner(typeOwner, shardIndex),
+        readOnly);
     mutableBucket.setSealedStore(sealedStore);
 
-    // Crash recovery: if a compaction was interrupted, truncate any partial sealed blocks.
+    // Crash recovery: if a compaction was interrupted, truncate any partial sealed blocks. A READ_ONLY database only hides
+    // them from its reads and leaves the file and the flag to the next READ_WRITE open (issue #15516).
     //
     // On `database` and not on getWrappedDatabaseInstance(), unlike the header-page write above: this is a LOCAL
     // repair of this node's own files. The sealed file is truncated on disk, which no WAL entry can carry, so
@@ -334,8 +338,12 @@ public class TimeSeriesShard implements AutoCloseable {
       if (mutableBucket.isCompactionInProgress()) {
         final long watermark = mutableBucket.getCompactionWatermark();
         sealedStore.truncateToBlockCount(watermark);
-        mutableBucket.setCompactionInProgress(false);
-        recovery.commit();
+        if (readOnly)
+          recovery.rollbackIfMine();
+        else {
+          mutableBucket.setCompactionInProgress(false);
+          recovery.commit();
+        }
       } else {
         // Nothing to repair: the transaction opened to ask the question is closed with the question.
         recovery.rollbackIfMine();

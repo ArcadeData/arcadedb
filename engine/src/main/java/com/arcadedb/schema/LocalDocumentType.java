@@ -38,6 +38,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ObjectInUseException;
@@ -68,6 +69,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntPredicate;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -650,6 +652,9 @@ public class LocalDocumentType implements DocumentType {
    * current user is bound to the thread (e.g. schema load at startup, replication apply).
    */
   protected void checkForSchemaMutation() {
+    // A type kept past the close of its database has no dictionary any more (issue #14391): refused as the rest of the API does
+    if (!schema.getDatabase().isOpen())
+      throw schema.closedDatabaseException();
     ((DatabaseInternal) schema.getDatabase()).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
   }
 
@@ -904,15 +909,13 @@ public class LocalDocumentType implements DocumentType {
    * the bucket renames: the common "that name is taken" case is answered without moving a single file. The
    * AUTHORITATIVE check is the atomic {@code putIfAbsent} further down, next to the mutation it guards. A check up here on its own is a
    * time-of-check to time-of-use hole - two concurrent renames onto the same target both pass it and the second
-   * silently overwrites the first's map entry (issue #7918) - and it cannot be closed by moving the whole method
-   * under {@link #recordFileChanges}: every bucket rename in the loop below waits for the WHOLE database's page
-   * flush queue to drain ({@link com.arcadedb.engine.PaginatedComponent#rename}), which is the long part this
-   * engine deliberately keeps outside every lock. So only the reservation takes the lock, and it is the map
-   * operations alone.
+   * silently overwrites the first's map entry (issue #7918). The reservation is the atomic {@code putIfAbsent}, taken under
+   * the database write lock, which the whole rename holds since it runs inside the schema recording session (issue #15037,
+   * see {@link #moveFilesAndPublish}, which drains the page flush queue once before it takes the lock so the wait of each
+   * file move inside it stays short).
    * <p>
-   * Two renames of the SAME type are serialised by {@link #renameLock}, a per-type lock that never touches the
-   * database write lock, so the unsynchronised middle of this method (the name capture, the bucket renames and
-   * their rollback) is never run by two threads at once (issue #7937).
+   * Two renames of the SAME type are serialised by {@link #renameLock}, a per-type lock taken before the session, so the
+   * name capture, the bucket renames and their rollback are never run by two threads at once (issue #7937).
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
@@ -1031,18 +1034,22 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * The outermost rename of this type (issue #9762). The files are moved first, outside every lock (see {@link #rename}),
-   * and then a schema recording session publishes the result: the schema, and which file now carries which component
-   * name. Under HA that session is what ships the rename to the followers - a bare schema save renamed the type and its
-   * buckets on the leader alone, so a follower kept answering to the old name, and the next schema entry named bucket
-   * files it did not have and made it drop the type's buckets on its next reload. A {@code SCHEMA_ENTRY} carries files to
-   * create and to remove, not renames, so the session records them explicitly and the follower moves the same files
-   * before it loads a schema naming them.
+   * The outermost rename of this type (issue #9762). The files move and the result is published INSIDE one schema recording
+   * session: the schema, and which file now carries which component name. Under HA that session is what ships the rename to
+   * the followers - a bare schema save renamed the type and its buckets on the leader alone, so a follower kept answering to
+   * the old name, and the next schema entry named bucket files it did not have and made it drop the type's buckets on its
+   * next reload. A {@code SCHEMA_ENTRY} carries files to create and to remove, not renames, so the session records them
+   * explicitly and the follower moves the same files before it loads a schema naming them.
+   * <p>
+   * Inside the session, not before it: a rename that moved its files first and opened the session only to
+   * publish them left a window in which the type and its buckets already carried their new names while the session of
+   * ANOTHER schema change, running on this node, shipped the whole schema with those names and no renames, so the followers
+   * loaded a schema naming bucket files they did not have yet and dropped the buckets for good. The same window let a leader
+   * that was still applying the entries of its predecessors move files under a schema those entries then reloaded.
    * <p>
    * Refused before a single file moves when the change could not be published (a replica, or a peer that cannot decode
-   * the renames). A refusal from the session itself - leadership lost in between - finds the files already moved and puts
-   * them back; a failure after the session ran its callback is the replication layer's to handle, the schema having been
-   * saved locally with the new names.
+   * the renames), and by the session itself when leadership is lost before it opens. A failure after the session ran its
+   * callback is the replication layer's to handle, the schema having been saved locally with the new names.
    */
   private void renameAndPublish(final String newName) {
     final String oldName = name;
@@ -1055,56 +1062,69 @@ public class LocalDocumentType implements DocumentType {
     schema.checkTypeRenameKeepsAccess(oldName, newName);
 
     final DatabaseInternal database = ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance();
-    // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session is
-    // then met by the rollback below; this check only keeps the common refusal from moving any file at all.
+    // Best effort: leadership or the peer set can still change before the session opens. A refusal from the session itself
+    // finds nothing moved, because the files move inside it; this check only keeps the common refusal from claiming the session.
     database.checkFileRenamesCanBePublished();
-    database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName));
+    runRenameHoldingFileRewrites(() -> database.runFileRenames(() -> moveFilesAndPublish(database, oldName, newName)));
   }
 
+  /**
+   * Moves the files and publishes the rename in one schema recording session (issue #15037), so under the database write lock from
+   * the first file move to the save of the schema that names the files by their new names.
+   * <p>
+   * Each file move waits for the database's page flush queue to drain ({@link com.arcadedb.engine.PaginatedComponent#rename}). The
+   * backlog is drained once here, before the session and so before the write lock: no commit can land while the session holds the
+   * lock, so the waits inside it only cover the pages committed between this drain and the lock, instead of keeping every reader
+   * and writer out for a whole backlog. A drain that gives up is not refused here: the wait of the first file move refuses it,
+   * inside the session and before anything moved.
+   * <p>
+   * A failure of the move itself puts back what it moved ({@link #renameInternal} rolls the buckets back). A failure after the files
+   * moved (a dependant that refuses to follow the new name) leaves them moved, with the schema in memory naming them by their new
+   * names: the same outcome a failure inside the publishing session had when the files moved before it.
+   */
   private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
-    final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(database.getFileManager());
+    PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database);
 
-    // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
+    schema.recordFileChanges(() -> {
+      final FileManager fileManager = database.getFileManager();
+      final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(fileManager);
+      // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
+      schema.bucketMembershipChanged();
+      renameFiles(newName);
+      publishRename(fileManager, oldName, newName, componentNamesBefore);
+      return null;
+    });
+  }
+
+  /**
+   * Runs the whole rename of this type, its recording session included, holding what a kind of type has to take BEFORE the database
+   * lock to move its files (issue #15037). The files move under the database write lock, so a lock their move needs and that its
+   * holder keeps while it takes a database lock has to be taken here first, or the two wait for each other. Nothing for a document
+   * type.
+   */
+  protected void runRenameHoldingFileRewrites(final Runnable rename) {
+    rename.run();
+  }
+
+  /** The part of a rename that runs inside the session, after the files moved: the dependants, the recorded renames, the dictionary. */
+  private void publishRename(final FileManager fileManager, final String oldName, final String newName,
+      final Map<Integer, String> componentNamesBefore) {
     schema.bucketMembershipChanged();
-    renameFiles(newName);
-
-    final boolean[] sessionStarted = new boolean[1];
-    try {
-      schema.recordFileChanges(() -> {
-        sessionStarted[0] = true;
-        schema.bucketMembershipChanged();
-        // THE DEPENDANTS FOLLOW THE NEW NAME HERE, UNDER THE WRITE LOCK AND BEFORE THE SESSION SAVES THE SCHEMA (#10096)
-        schema.carryTypeRenameToDependants(oldName, newName);
-        final FileManager fileManager = database.getFileManager();
-        // The type's files as they are NOW, not only the ones listed before the move: a component attached to the type
-        // in between (an index built concurrently) was moved with the others but has no "before" name. Recording a file
-        // under the name it already has costs a follower nothing - it skips a file already carrying the name.
-        for (final Map.Entry<Integer, String> entry : componentNamesOfFiles(fileManager).entrySet())
-          if (!entry.getValue().equals(componentNamesBefore.get(entry.getKey())))
-            fileManager.recordRename(entry.getKey(), entry.getValue());
-        renamePublished(oldName);
-        // AN EMBEDDED DOCUMENT STORES ITS TYPE AS THE DICTIONARY ID OF THE TYPE'S NAME, WHICH THE CREATION OF A DOCUMENT TYPE
-        // REGISTERS: WITHOUT THE NEW NAME IN THE DICTIONARY NO EMBEDDED DOCUMENT OF THE RENAMED TYPE COULD BE WRITTEN AGAIN
-        // ("Cannot find type ... declared in embedded document", issue #11305). The LAST step of the callback: the registration
-        // commits into the dictionary on its own, and a step after it that refused would leave that page unpublished (#13092)
-        if (!(this instanceof LocalVertexType) && !(this instanceof LocalEdgeType))
-          schema.getDictionary().getIdByName(newName, true);
-        return null;
-      });
-    } catch (final RuntimeException e) {
-      if (!sessionStarted[0])
-        try {
-          renameFiles(oldName);
-        } catch (final RuntimeException rollbackFailure) {
-          // The files are now neither all under the new name nor all back under the old one, and the schema names the
-          // old ones: said where an operator looks, not only in a suppressed exception the caller may never print
-          LogManager.instance().log(this, Level.SEVERE,
-              "Renaming type '%s' to '%s' was refused after its files were moved, and moving them back failed: check the "
-                  + "file names of its buckets and indexes against the schema", rollbackFailure, oldName, newName);
-          e.addSuppressed(rollbackFailure);
-        }
-      throw e;
-    }
+    // THE DEPENDANTS FOLLOW THE NEW NAME HERE, UNDER THE WRITE LOCK AND BEFORE THE SESSION SAVES THE SCHEMA (#10096)
+    schema.carryTypeRenameToDependants(oldName, newName);
+    // The type's files as they are NOW, not only the ones listed before the move: a component attached to the type
+    // in between (an index built concurrently) was moved with the others but has no "before" name. Recording a file
+    // under the name it already has costs a follower nothing - it skips a file already carrying the name.
+    for (final Map.Entry<Integer, String> entry : componentNamesOfFiles(fileManager).entrySet())
+      if (!entry.getValue().equals(componentNamesBefore.get(entry.getKey())))
+        fileManager.recordRename(entry.getKey(), entry.getValue());
+    renamePublished(oldName);
+    // AN EMBEDDED DOCUMENT STORES ITS TYPE AS THE DICTIONARY ID OF THE TYPE'S NAME, WHICH THE CREATION OF A DOCUMENT TYPE
+    // REGISTERS: WITHOUT THE NEW NAME IN THE DICTIONARY NO EMBEDDED DOCUMENT OF THE RENAMED TYPE COULD BE WRITTEN AGAIN
+    // ("Cannot find type ... declared in embedded document", issue #11305). The LAST step of the callback: the registration
+    // commits into the dictionary on its own, and a step after it that refused would leave that page unpublished (#13092)
+    if (!(this instanceof LocalVertexType) && !(this instanceof LocalEdgeType))
+      schema.getDictionary().getIdByName(newName, true);
   }
 
   /**
@@ -1210,9 +1230,9 @@ public class LocalDocumentType implements DocumentType {
       // ConcurrentHashMap, so the reservation cannot silently evict whoever already holds the name - a plain
       // put() would leave two types answering to one - and the database WRITE LOCK around it, which is the lock
       // TypeBuilder.createInternal does its own check-then-put under, so a concurrent CREATE TYPE either loses
-      // the name to us or is refused by it. Everything expensive stays outside: the bucket renames above each
-      // wait for the whole database's page flush queue to drain. Refusing here unwinds through the catch below,
-      // which puts the buckets renamed above back under their old names.
+      // the name to us or is refused by it. A rename runs inside the recording session that publishes it, so it
+      // already holds that lock and takes it again here at no cost (issue #15037). Refusing here unwinds through
+      // the catch below, which puts the buckets renamed above back under their old names.
       ((DatabaseInternal) schema.getDatabase()).getWrappedDatabaseInstance().executeInWriteLock(() -> {
         final DocumentType holder = schema.typeMap().putIfAbsent(newName, this);
         if (holder != null && !(targetIsOwnReservation && holder == this))
@@ -1351,8 +1371,9 @@ public class LocalDocumentType implements DocumentType {
    * can land after it: renamed anyway, the bucket would share its name with that one in the file manager and in the schema, and the
    * next open of the database would fail. The claim is a {@code putIfAbsent} on the schema's bucket map under the database write
    * lock, the lock {@link LocalSchema#createBucket} registers a new bucket under after checking its name again, so exactly one of
-   * the two gets the name. Only the claim is under the lock: the rename itself waits for the whole database's pages to be flushed.
-   * The claim is given back if the rename fails, and once it succeeded {@link #rekeyBucket} retires the previous key.
+   * the two gets the name. A type rename calls it inside the recording session that publishes it, so under that lock already (issue
+   * #15037), and the move waits for the pages of the database still pending a flush. The claim is given back if the rename fails,
+   * and once it succeeded {@link #rekeyBucket} retires the previous key.
    *
    * @throws AlreadyExistsException if another bucket holds the name, with nothing moved
    */
@@ -2586,6 +2607,16 @@ public class LocalDocumentType implements DocumentType {
         result.add(external);
     }
     return result;
+  }
+
+  /**
+   * {@link #getInvolvedBuckets()} under the bucket ownership {@code ownedByAType} answers, for the rebuild of the per-file maps
+   * that is computing it: a bucket a type involves by naming convention is involved only while no type owns it.
+   */
+  List<Bucket> getInvolvedBuckets(final IntPredicate ownedByAType) {
+    // A plain type involves no bucket by naming convention, so the ownership changes nothing here: LocalVertexType's stripe pool
+    // is what reads it
+    return getInvolvedBuckets();
   }
 
   @Override
@@ -4140,6 +4171,26 @@ public class LocalDocumentType implements DocumentType {
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
       custom = Collections.unmodifiableMap(copy);
       return previous;
+    });
+  }
+
+  /**
+   * Sets every custom value of {@code values}, a null value removing its key, as {@link #setCustomValue} called on each entry
+   * would, in one copy of the map and one schema frame: called per value, each call copies the whole map and opens a frame of its
+   * own, so n values cost n^2 / 2 map insertions under the database write lock (issue #14831).
+   * <p>
+   * Every value is checked before the first one is set: a refusal leaves the custom values as they were.
+   */
+  public void setCustomValues(final Map<String, Object> values) {
+    checkForSchemaMutation();
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      if (SchemaValueNesting.isTooDeep(entry.getValue()))
+        throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
+    if (values.isEmpty())
+      return;
+    recordFileChanges(() -> {
+      custom = AbstractProperty.withCustomValues(custom, values);
+      return null;
     });
   }
 

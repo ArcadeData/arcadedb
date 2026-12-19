@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -108,7 +109,7 @@ class MatchAggregateOverEmptyTypeTest extends TestHelper {
   void aReturnRefusedOverATypeWithRecordsIsRefusedOverAnEmptyTypeToo() {
     for (final String type : new String[] { "Full", "Empty" }) {
       assertThatThrownBy(() -> rows("MATCH {type: " + type + ", as: n} RETURN $elements GROUP BY n"))//
-          .as(type).isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot execute GROUP BY");
+          .as(type).isExactlyInstanceOf(CommandSQLParsingException.class).hasMessageContaining("Cannot execute GROUP BY");
       assertThatThrownBy(() -> rows("MATCH {type: " + type + ", as: n} RETURN $elements ORDER BY 1"))//
           .as(type).isInstanceOf(CommandExecutionException.class).hasMessageContaining("ORDER BY position 1");
       assertThatThrownBy(() -> rows("MATCH {type: " + type + ", as: n} RETURN n.k AS k ORDER BY 2"))//

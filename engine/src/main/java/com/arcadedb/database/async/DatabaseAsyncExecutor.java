@@ -26,6 +26,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.timeseries.TimeSeriesRowSource;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
@@ -51,15 +52,25 @@ public interface DatabaseAsyncExecutor {
    * <p>
    * When no other thread and no executor-wide callback submits work, the executor is idle by the time this returns:
    * {@link #isProcessing()} asked right after it answers {@code false}.
+   * <p>
+   * It cannot be called from one of the executor's own worker threads (a task, a record callback, the callbacks of
+   * {@link #onOk(OkCallback)} and {@link #onError(ErrorCallback)}): the wait would be for a queue that only the calling
+   * thread drains, so it is refused with a {@link NeedRetryException}.
+   *
+   * @throws NeedRetryException when called from one of the executor's own worker threads
    */
   void waitCompletion();
 
   /**
-   * Waits for the completion of all the pending tasks, as {@link #waitCompletion()} does.
+   * Waits for the completion of all the pending tasks, as {@link #waitCompletion()} does, and is refused from one of the
+   * executor's own worker threads the same way: with a timeout the wait would always last the whole timeout and answer
+   * {@code false}.
    *
    * @param timeout timeout in milliseconds
    *
    * @return true if returns before the timeout expires or any interruptions, otherwise false
+   *
+   * @throws NeedRetryException when called from one of the executor's own worker threads
    */
   boolean waitCompletion(long timeout);
 
@@ -112,9 +123,10 @@ public interface DatabaseAsyncExecutor {
   void command(String language, String query, AsyncResultsetCallback callback, Map<String, Object> args);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback} in the overload below), every other bucket is still scanned to completion and the
@@ -129,9 +141,10 @@ public interface DatabaseAsyncExecutor {
   void scanType(String typeName, boolean polymorphic, DocumentCallback callback);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback}), every other bucket is still scanned to completion and the failure is then

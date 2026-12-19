@@ -890,8 +890,8 @@ public class Neo4jAdminCsvImporter {
     if (e.getCause() instanceof ImportException cause)
       return cause;
     return new ImportException(
-        "Cannot parse " + fileName + ":" + e.getLineIndex() + " (a row can have at most " + maxColumns + " columns): " + e.getMessage(),
-        e);
+        "Cannot parse " + fileName + ":" + e.getLineIndex() + " (a row can have at most " + maxColumns + " columns): "
+            + Importer.parsingFailureReason(e), e);
   }
 
   /** Every row of the group, skipping the header line that starts its first file. */

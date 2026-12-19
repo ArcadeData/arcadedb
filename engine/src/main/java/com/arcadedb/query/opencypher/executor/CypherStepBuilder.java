@@ -53,6 +53,7 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -387,7 +388,7 @@ final class CypherStepBuilder {
             if (currentStep != null && eagerness.needsBarrierAfterMerge(deleteClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
-            // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
+            // CypherExecutionPlanner.legacyRoute()), so neither the walk of an earlier segment (issue #12254) nor a row
             // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
             final DeleteStep deleteStep = new DeleteStep(deleteClause, context,
                 EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
@@ -464,7 +465,7 @@ final class CypherStepBuilder {
           // A WITH boundary starts a new segment: MATCH clauses before it no longer feed a DELETE
           // that comes after it (issue #6631). Unlike buildExecutionStepsWithOrder()'s WITH case, a
           // plain clear() here (no taint tracking for a DELETE that plainly forwards a disconnected
-          // variable through this WITH) is safe: CypherExecutionPlanner.shouldUseOptimizer() already
+          // variable through this WITH) is safe: CypherExecutionPlanner.legacyRoute() already
           // refuses to build a physical plan at all when a mutating clause (DELETE included) follows any
           // WITH, so this method never builds a DELETE fed by an already-cleared segment.
           currentSegmentMatchClauses.clear();
@@ -1982,7 +1983,7 @@ final class CypherStepBuilder {
                         matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
                       quantified, targetNode, uniquenessScope, clauseRelVariables,
-                      anonymousRelationships, context);
+                      anonymousRelationships, pathPattern.getEffectivePathMode(), context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
@@ -2020,6 +2021,9 @@ final class CypherStepBuilder {
                   currentStep = nextStep;
                 }
               }
+
+              // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+              currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
             }
           }
 

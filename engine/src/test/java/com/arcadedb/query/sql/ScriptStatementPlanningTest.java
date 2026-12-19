@@ -187,6 +187,20 @@ class ScriptStatementPlanningTest {
       assertThat(column("CREATE DOCUMENT TYPE X; INSERT INTO X SET a = 1; SELECT a FROM X;", "a")).containsExactly(1);
     }
 
+    // Regression: #15426. UPDATE and DELETE have planners of their own, which resolve the target type as the SELECT one does
+    @Test
+    void selectUpdateAndDeleteOnAVertexTypeCreatedByTheScript() {
+      final String prefix = "CREATE VERTEX TYPE %1$s; CREATE PROPERTY %1$s.v INTEGER; CREATE VERTEX %1$s SET v = 1; ";
+
+      assertThat(column(prefix.formatted("V_SEL") + "SELECT v FROM V_SEL;", "v")).containsExactly(1);
+
+      assertThat(column(prefix.formatted("V_UPD") + "UPDATE V_UPD SET v = 2 WHERE v = 1;", "count")).containsExactly(1L);
+      assertThat(column("SELECT v FROM V_UPD", "v")).containsExactly(2);
+
+      assertThat(column(prefix.formatted("V_DEL") + "DELETE FROM V_DEL WHERE v = 1;", "count")).containsExactly(1L);
+      assertThat(column("SELECT count() AS c FROM V_DEL", "c")).containsExactly(0L);
+    }
+
     // Regression: #14779
     @Test
     void selectAfterDroppingTheIndexItWouldRead() {

@@ -202,8 +202,9 @@ public final class RIDFilter {
   }
 
   /**
-   * Lists the predicate's candidates in bucket {@code bucketId}, where the search found {@code matches} matches, if no more
-   * than that many: from then on {@link #accepts} decides the matches of the bucket against the listing. Nothing to do
+   * Lists the predicate's candidates in bucket {@code bucketId}, where the search found {@code matches} matches (or, for a search
+   * that does not count them, an upper bound of them: {@code FullTextTopKSearch}, issue #15355), if no more than that many: from
+   * then on {@link #accepts} decides the matches of the bucket against the listing. Nothing to do
    * without a predicate, or for a bucket listed already (the first listing is kept, so a search repeated without its limit
    * decides the bucket the same way).
    */
@@ -224,6 +225,19 @@ public final class RIDFilter {
       return true;
     final PredicateRidSet.Candidates listed = listings.get(bucketId);
     return listed != null && listed.exact();
+  }
+
+  /**
+   * {@link #accepts}, and for a RID of a bucket no listing decides, the predicate tested on its record, which is
+   * loaded for it (issue #15355). A later {@link #acceptsRecord} of the record tests the image it is handed again, since a commit
+   * in between may have changed it.
+   */
+  public boolean acceptsLoading(final RID rid) {
+    if (!accepts(rid))
+      return false;
+    if (predicate == null || decidesBucket(rid.getBucketId()))
+      return true;
+    return predicate.contains(rid);
   }
 
   /** Whether the filter has a predicate on the records, which a RID alone may not decide (see {@link #decidesBucket}). */

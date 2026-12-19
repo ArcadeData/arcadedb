@@ -611,7 +611,7 @@ class CypherMatchPlanningRegressionTest {
   /**
    * Regression test for issue #6482: a label-disjunction anchor with an incident relationship
    * ({@code MATCH (n:A|B {id: $x})-[:REL]->(m) RETURN m}) used to bail out of the cost-based optimizer
-   * for the whole statement - {@code CypherExecutionPlanner.shouldUseOptimizer()} refused any path where a
+   * for the whole statement - {@code CypherExecutionPlanner.legacyRoute()} refused any path where a
    * disjunction node had a relationship, even though the disjunction sits on the anchor and only the
    * anchor is served by {@code NodeByLabelDisjunctionScan}/{@code NodeByLabelDisjunctionIndexSeek} (issue
    * #6397). The query still returned correct rows through the legacy engine, just without the index-seek

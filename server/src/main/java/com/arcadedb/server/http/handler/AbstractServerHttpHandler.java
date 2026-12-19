@@ -48,6 +48,7 @@ import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.ClusterAuthSessionResolver;
+import com.arcadedb.server.http.Http2ReadTimeoutLift;
 import com.arcadedb.server.http.Http2StreamReset;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpServer;
@@ -59,6 +60,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -147,11 +149,25 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // Raw request body, kept on the exchange for the handlers that need the text rather than the JSONObject
   // parsed from it: the request body is consumed once and cannot be read again from the exchange.
   public static final AttachmentKey<String> RAW_PAYLOAD = AttachmentKey.create(String.class);
+
+  /**
+   * The command text of the request exactly as the caller sent it, put by the handlers that run a command. The position of a
+   * syntax error is where the parser saw it, in a text the server has trimmed and the engine may have stripped further, and
+   * the client wants it in the text it typed: it is rebased onto this one before it is sent (issue #15691).
+   */
+  public static final AttachmentKey<String> COMMAND_TEXT = AttachmentKey.create(String.class);
   /**
    * The id the statement of this request has on the cluster peer that forwarded it here, from
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
    */
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
+  /**
+   * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
+   * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
+   * forwards the request on has to name the principal again: {@link LeaderCommandForwarder} reads this. It is set here, after the
+   * token has been validated, and never derived from the headers by the reader, which would trust a name nothing proved.
+   */
+  static final AttachmentKey<Boolean> PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN = AttachmentKey.create(Boolean.class);
   /**
    * Key under which the HTTP request's {@link Observation.Context} carries the raw request path (issue #7295), so an
    * attached tracer can decide - before any span exists - to leave a request untraced, e.g. the readiness and health
@@ -767,6 +783,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // beside this request's own key and settled with it.
     String                       clientKey              = null;
     IdempotencyCache.Reservation clientKeyReservation   = null;
+    // The read timeout of the HTTP/2 connection, lifted while this request is served and put back by the finally block
+    Http2ReadTimeoutLift         http2ReadTimeoutLift   = null;
 
     try {
       observationScope = observation.openScope();
@@ -892,6 +910,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
+          // The Authorization check below is skipped for this request, whatever that header holds: a forward of it must
+          // name this principal too, and not relay a header nobody validated (issue #15642)
+          exchange.putAttachment(PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
         } else if (authorization == null || authorization.isEmpty()) {
           // Neither a forwarded identity nor credentials of the caller's own: the cluster token proves a
           // hop, it has never been a principal. Refused here rather than falling through, so the answer to
@@ -1064,6 +1085,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         }
       }
 
+      // An HTTP/2 connection is read while its streams are served, so its read timeout would end any request that takes
+      // longer than arcadedb.network.socketTimeout to answer: the client has no frame to send until then (issue #12606).
+      // Lifted from here, where the caller is authenticated and the body read, so before anything that can wait: the
+      // idempotency claim, the admission gate, the statement. An anonymous request never lifts it
+      if (user != null)
+        http2ReadTimeoutLift = Http2ReadTimeoutLift.acquire(exchange);
+
       // Idempotency applies only to POST requests that carry a non-blank X-Request-Id and are NOT part of
       // an open, client-managed session transaction (a session-scoped request's outcome is not settled
       // until the client commits, so it must never be cached/replayed). A blank id is ignored: distinct
@@ -1171,6 +1199,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       failure = e;
       sendMappedErrorResponse(exchange, e);
     } finally {
+      // The answer is written or on its way: from here the connection is guarded by its read timeout again, unless another
+      // of its streams is still being served
+      if (http2ReadTimeoutLift != null)
+        http2ReadTimeoutLift.release();
+
       // Drop any principal this request bound onto the thread's DatabaseContext in
       // checkAuthorizationOnDatabase (GHSA-c23x-pqcj-7hfm). This runs on a pooled worker thread, so a
       // leaked binding would be inherited by the next request served by the same thread. Only the current
@@ -1749,8 +1782,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A value a declared constraint refuses - NOT NULL, a MAX, a REGEXP - or that a listener vetoed (RecordVetoedException):
     // the request is refused, the server is fine. It answered 500 "Internal error" with a stack trace in the log, since no arm
     // named the type (issue #11314). The constraint goes in exceptionArgs, so the Java client rebuilds the kind, and in the
-    // label, which survives production mode where 'detail' is concealed
-    final ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    // label, which survives production mode where 'detail' is concealed. Searched down the whole chain when the classifier finds one
+    // there, as the duplicated key above is: a CREATE INDEX over a stored value too big for an index page fails with it under the
+    // index builder's IndexException and the commit wrapper, and answered 500 while gRPC answered INVALID_ARGUMENT (issue #14927)
+    ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    if (invalid == null && ErrorCategory.of(e) == ErrorCategory.VALIDATION)
+      invalid = CauseChain.find(e, ValidationException.class);
     if (invalid != null) {
       final ValidationException.Kind kind = invalid.getKind();
       return new ErrorClassification(400, kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
@@ -1872,6 +1909,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private void sendMappedErrorResponse(final HttpServerExchange exchange, final Throwable e) {
     final ErrorClassification classification = classifyError(e);
+    rebaseSyntaxErrorPosition(exchange, classification.reported());
     logClassifiedError(classification);
     if (classification.retryAfter() != null && !exchange.isResponseStarted())
       exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, classification.retryAfter());
@@ -2140,6 +2178,28 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
+   * database created again under the name registers its timers again.
+   * <p>
+   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
+   * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
+   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved, and
+   * {@link #httpRequestTimer} refuses, on a miss, the name of a request that asked a moment before the drop and resolves its
+   * timer a moment after, by the rule the two other caches follow ({@link DroppedDatabaseMetrics#isDropped}).
+   */
+  public static void removeDatabaseTimers(final String database) {
+    if (DroppedDatabaseMetrics.isReservedDbTag(database))
+      return;
+    HTTP_REQUEST_TIMERS.values().removeIf(timer -> {
+      if (!database.equals(timer.getId().getTag("db")))
+        return false;
+      Metrics.globalRegistry.remove(timer);
+      return true;
+    });
+  }
+
+  /**
    * Returns the bounded {@code method} tag for a request: the method itself when it is one of the standard HTTP
    * methods, {@link #OTHER_METHOD_TAG} for any other token. Idempotent. Package-private for direct unit testing.
    */
@@ -2170,6 +2230,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (cached != null)
       return cached;
 
+    // The late sample of a request that was tagged with its database right before the database was dropped (issue #15083): it
+    // is counted as databaseTag would have tagged it a moment later. The reserved values are never dropped names, so this
+    // recurses once.
+    if (DroppedDatabaseMetrics.isDropped(db, null))
+      return httpRequestTimer(method, path, status, UNKNOWN_DB_TAG);
+
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))
       return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
@@ -2190,8 +2256,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * (e.g. {@code /command/{database}}) resolved by the Undertow routing handler, never the raw URI
    * carrying the concrete database name. All {@code /api/v1/*} routes (including fixed ones such as
    * {@code /ready} and {@code /server}) are registered through a {@code RoutingHandler}, which always
-   * attaches a {@link PathTemplateMatch}; only prefix/fallback traffic (the Studio {@code /} static
-   * handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
+   * attaches a {@link PathTemplateMatch}. A route a plugin declares through {@code PluginRoutes} is reached
+   * through the outer path handler instead, so its {@code MethodRestrictedHandler} attaches the path the route
+   * was declared at, never the requested one (issue #15089). Only prefix/fallback traffic (the Studio {@code /}
+   * static handler and unmatched 404 probes) reaches the fallback branch. That path is client-controlled, so it
    * is collapsed to the constant {@link #UNMATCHED_PATH_TAG} to keep the meter cardinality bounded and
    * avoid a heap-growth DoS driven by arbitrary URIs (issue #5025). Package-private for direct unit testing.
    */
@@ -3254,6 +3322,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Moves the position of a syntax error from the text the parser saw onto the command text the caller sent, or drops it when it
+   * names no place in that text (a statement a procedure runs from a string): see {@link CommandParsingException#rebaseTo}. A
+   * request that put no command text (an endpoint that runs none) cannot say, so the position is dropped there too.
+   */
+  private static void rebaseSyntaxErrorPosition(final HttpServerExchange exchange, final Throwable reported) {
+    final CommandParsingException syntaxError = reported != null ? CauseChain.find(reported, CommandParsingException.class) : null;
+    if (syntaxError != null && syntaxError.hasPosition())
+      syntaxError.rebaseTo(exchange.getAttachment(COMMAND_TEXT));
+  }
+
+  /**
    * Builds the JSON error body sent to the client. The exception class name ({@code exception}) and the structured
    * {@code exceptionArgs} are a wire contract consumed by the remote Java driver
    * ({@code RemoteHttpComponent.manageException}) and by HA leader-exception reconstruction
@@ -3261,8 +3340,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * duplicate-key details; they are bounded, non-sensitive values and are therefore emitted in every mode. The one
    * exception is the duplicated-key VALUES, which {@code classifyError} replaces in production (issue #7760). Only the
    * free-form cause chain ({@code detail}), which can carry file paths and engine internals, is concealed in
-   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. Package-private for
-   * direct unit testing.
+   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. A syntax error also
+   * carries its {@code position} ({@code line}, {@code column}, {@code length}, see {@link CommandParsingException}) in
+   * every mode: it is bounded, names nothing but a place in the caller's own text, and is what lets a client mark the
+   * failing token where the message is concealed. A parsing failure that has no position (it was refused after the grammar
+   * accepted it, or the position names no place in the caller's text) sends {@code "position": null}, so a client can tell it
+   * from a server that predates the member. Package-private for direct unit testing.
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
                         final String correlationId) {
@@ -3275,6 +3358,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       json.put("exception", e.getClass().getName());
     if (exceptionArgs != null)
       json.put("exceptionArgs", exceptionArgs);
+
+    // Where the grammar failed (issue #15691): three bounded numbers about the caller's own text, so they are sent in
+    // every mode, unlike the message that carries them in 'detail'. A client marks the failing token from them.
+    // A parsing failure that has none says so with a null: a server that predates the member sends nothing, which a client
+    // may still read from the message, while this one has dropped it on purpose (a statement a procedure runs from a string)
+    final CommandParsingException syntaxError = e != null ? CauseChain.find(e, CommandParsingException.class) : null;
+    if (syntaxError != null)
+      json.put("position", syntaxError.hasPosition() ? new JSONObject().put("line", syntaxError.getLine())
+          .put("column", syntaxError.getColumn()).put("length", syntaxError.getLength()) : JSONObject.NULL);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
     // internal file paths and engine errors to a client probing endpoints.
@@ -3292,6 +3384,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * seconds - a header can no longer be added once the response has started (issue #8899).
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
+    rebaseSyntaxErrorPosition(exchange, classification.reported());
     final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
         classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange)))
         .put("status", classification.status());

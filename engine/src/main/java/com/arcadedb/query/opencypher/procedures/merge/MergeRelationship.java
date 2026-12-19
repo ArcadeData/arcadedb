@@ -36,6 +36,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -169,24 +170,15 @@ public class MergeRelationship implements CypherProcedure {
 
     // Create new relationship with both matchProps and createProps. A map the create branch cannot store refuses the call before the edge is made
     final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
-    // Note: using bidirectional=true so the edge can be traversed from both ends
-    final MutableEdge newEdge = latestStartNode.newEdge(relType, latestEndNode);
-
-    // Apply matchProps
-    if (storedMatchProps != null) {
-      for (final Map.Entry<String, Object> entry : storedMatchProps.entrySet()) {
-        newEdge.set(entry.getKey(), entry.getValue());
-      }
-    }
-
-    // Apply createProps
-    if (createProps != null) {
-      for (final Map.Entry<String, Object> entry : createProps.entrySet()) {
-        newEdge.set(entry.getKey(), entry.getValue());
-      }
-    }
-
-    newEdge.save();
+    // The edge is created with its properties in one save (issue #15443): created bare and then updated, it was refused on a
+    // partitioned edge type (the update changes the key of a stored record) and on a MANDATORY property (the create has none).
+    // createProps are applied after matchProps, so they win on a property both name
+    final Map<String, Object> properties = new LinkedHashMap<>();
+    if (storedMatchProps != null)
+      properties.putAll(storedMatchProps);
+    if (createProps != null)
+      properties.putAll(createProps);
+    final MutableEdge newEdge = latestStartNode.newEdge(relType, latestEndNode, properties);
 
     // The match above read an edge list a concurrent merge may be appending the same relationship to (#11482)
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();

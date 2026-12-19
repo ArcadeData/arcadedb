@@ -21,6 +21,7 @@ package com.arcadedb.server.http.ws;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ErrorConcealment;
@@ -38,12 +39,12 @@ import io.undertow.websockets.core.WebSockets;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
-import java.util.stream.Collectors;
 
 public class WebSocketReceiveListener extends AbstractReceiveListener {
   private final    HttpServer              httpServer;
@@ -198,7 +199,6 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
 
       switch (action) {
       case SUBSCRIBE:
-        final var database = message.getString("database");
         final ServerSecurityUser user;
         try {
           user = this.webSocketEventBus.revalidatedUser(channel);
@@ -208,35 +208,27 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
           WebSockets.sendClose(new CloseMessage(CloseMessage.MSG_VIOLATES_POLICY, "Principal is no longer valid"), channel, null);
           break;
         }
+        // Read after the principal is revalidated, so a frame that is refused never keeps a revoked principal connected
+        final var database = requireString(message, "database");
         if (user == null || !user.canAccessToDatabase(database)) {
           sendError(channel, "Security error", "User does not have access to database '%s'.".formatted(database), null);
           break;
         }
-        // The two refusals of the caller's own frame are answered HERE, as the client errors they are, and not by an
-        // IllegalArgumentException arm around the whole handler: such an arm would also relabel an
+        // The refusals of the caller's own frame are a RefusedFrameException, answered as the client errors they are,
+        // and not an IllegalArgumentException arm around the whole handler: such an arm would also relabel an
         // IllegalArgumentException raised by the engine, on any action, as the client's mistake, and take it away from
         // the logged and concealed "Internal error" path (issue #14118). The name is refused after the access check,
         // so a principal with no access to it is still told so first, and with the test and the text the server uses.
-        if (database == null || database.trim().isEmpty()) {
-          sendError(channel, "Message error", "Invalid database name " + database, null);
-          break;
-        }
-        final var jsonChangeTypes = !message.isNull("changeTypes") ? message.getJSONArray("changeTypes") : null;
-        final Set<ChangeEvent.TYPE> changeTypes;
-        try {
-          changeTypes = jsonChangeTypes == null ?
-              null :
-              jsonChangeTypes.toList().stream().map(WebSocketReceiveListener::changeTypeOf).collect(Collectors.toSet());
-        } catch (final IllegalArgumentException e) {
-          // The exception is not carried: the message IS the diagnosis
-          sendError(channel, "Message error", e.getMessage(), null);
-          break;
-        }
-        this.webSocketEventBus.subscribe(database, message.getString("type", null), changeTypes, channel);
+        if (database.trim().isEmpty())
+          throw new RefusedFrameException("Invalid database name " + database);
+        // Read before anything is subscribed: a frame that is refused leaves the connection as it was
+        final var type = optionalString(message, "type");
+        final var changeTypes = changeTypesOf(message);
+        this.webSocketEventBus.subscribe(database, type, changeTypes, channel);
         this.sendAck(channel, action);
         break;
       case UNSUBSCRIBE:
-        this.webSocketEventBus.unsubscribe(message.getString("database"), (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID));
+        this.webSocketEventBus.unsubscribe(requireString(message, "database"), (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID));
         this.sendAck(channel, action);
         break;
       default:
@@ -249,6 +241,11 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       }
     } catch (final JSONException e) {
       sendError(channel, "Unable to parse JSON", e.getMessage(), e);
+    } catch (final RefusedFrameException e) {
+      // A property of the frame the protocol does not accept: the client's mistake, said as such (a database or type that
+      // is not a string used to be accepted, a changeTypes that is not an array to come out as "Unable to parse JSON").
+      // The exception is not carried: the message IS the diagnosis
+      sendError(channel, "Message error", e.getMessage(), null);
     } catch (final DatabaseOperationException e) {
       // Engine text, which production mode conceals like every other surface does (issue #8749)
       sendError(channel, "Database error",
@@ -259,6 +256,68 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       sendError(channel, "Internal error",
           ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(httpServer.getServer()), this, "/ws", e.getMessage(), e), e);
     }
+  }
+
+  /** A frame whose content the protocol does not accept, answered with a {@code Message error} frame and no exception class. */
+  private static final class RefusedFrameException extends RuntimeException {
+    RefusedFrameException(final String message) {
+      super(message, null, false, false);
+    }
+  }
+
+  /**
+   * The string property {@code name} of a frame: a JSON string, and nothing that reads as one. {@code JSONObject.getString} unwraps a
+   * one-element array and prints a number, so {@code "database": ["t"]} subscribed to {@code t} and {@code "type": 5} to a type
+   * named {@code 5}.
+   */
+  private static String optionalString(final JSONObject message, final String name) {
+    final Object value = message.opt(name);
+    if (value == null)
+      return null;
+    if (!(value instanceof String text))
+      throw new RefusedFrameException("Property '" + name + "' must be a string.");
+    return text;
+  }
+
+  /** As {@link #optionalString}, for a property the frame cannot go without: a missing or null one is refused too. */
+  private static String requireString(final JSONObject message, final String name) {
+    final String text = optionalString(message, name);
+    if (text == null)
+      throw new RefusedFrameException("Property '" + name + "' is required.");
+    return text;
+  }
+
+  /**
+   * The {@code changeTypes} of a subscribe frame, or {@code null} for every type of change: an array of CREATE, UPDATE, DELETE in any
+   * case. Anything else is the caller's mistake and is refused as one (issue #14118): a value that is not an array, a null element,
+   * and an element that names no change type. Only a JSON string can name one: a number or a nested array is not matched by the
+   * text it prints as. The message names the valid values instead of the Java enum, so the client is not given the class of an
+   * internal type.
+   */
+  private static Set<ChangeEvent.TYPE> changeTypesOf(final JSONObject message) {
+    final Object value = message.opt("changeTypes");
+    if (value == null)
+      return null;
+    if (!(value instanceof JSONArray list))
+      throw new RefusedFrameException("Property 'changeTypes' must be an array of " + Arrays.toString(ChangeEvent.TYPE.values()));
+
+    final Set<ChangeEvent.TYPE> changeTypes = new HashSet<>();
+    for (int i = 0; i < list.length(); i++) {
+      final Object item = list.get(i);
+      if (item == null)
+        throw new RefusedFrameException(
+            "Property 'changeTypes' must not contain a null value. The valid ones are: " + Arrays.toString(ChangeEvent.TYPE.values()));
+      ChangeEvent.TYPE changeType = null;
+      if (item instanceof String name)
+        for (final ChangeEvent.TYPE candidate : ChangeEvent.TYPE.values())
+          if (candidate.name().equalsIgnoreCase(name))
+            changeType = candidate;
+      if (changeType == null)
+        throw new RefusedFrameException("'%s' is not a valid change type in property 'changeTypes'. The valid ones are: %s"
+            .formatted(item, Arrays.toString(ChangeEvent.TYPE.values())));
+      changeTypes.add(changeType);
+    }
+    return changeTypes;
   }
 
   @Override
@@ -274,26 +333,6 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
     // 30 seconds for it before giving up (issue #7403). The Undertow-based test client never noticed, because
     // its close() follows sendCloseBlocking with a forced channel close.
     super.onClose(channel, frameChannel);
-  }
-
-  /**
-   * The change type a {@code changeTypes} element names, or the refusal of a value that names none.
-   * <p>
-   * The refusal is the caller's mistake and it is refused as one: a null element and a name that is not a change
-   * type are both an {@link IllegalArgumentException}, which the SUBSCRIBE arm answers as a "Message error" and not
-   * as an internal error (issue #14118). The message names the valid values instead of the Java enum, so the client is
-   * not given the class of an internal type.
-   */
-  private static ChangeEvent.TYPE changeTypeOf(final Object value) {
-    if (value == null)
-      throw new IllegalArgumentException("Property 'changeTypes' must not contain a null value");
-    final String name = value.toString().toUpperCase(Locale.ENGLISH);
-    try {
-      return ChangeEvent.TYPE.valueOf(name);
-    } catch (final IllegalArgumentException e) {
-      throw new IllegalArgumentException("'%s' is not a valid change type. The valid ones are: %s"
-          .formatted(value, Arrays.toString(ChangeEvent.TYPE.values())));
-    }
   }
 
   private void sendAck(final WebSocketChannel channel, final ACTION action) {

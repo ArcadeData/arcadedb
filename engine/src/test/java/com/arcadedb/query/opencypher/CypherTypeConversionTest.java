@@ -1054,25 +1054,30 @@ class CypherTypeConversionTest {
           .isEqualTo("LIST<INTEGER NOT NULL | DATE NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
     }
 
-    // Regression: #14878
+    // Regression: #14878, #15011
     /**
-     * Two types Neo4j does not name (a Java value the language has no type for) share one place in the order, and their
-     * names keep a union of them independent of the order of the elements, inside a list or a union as well.
+     * A Java value the language has no type for is ANY (#15011), and ANY is the supertype of every type, so a union that holds it is
+     * ANY whatever the order of the elements, inside a list or a union as well. A DECIMAL is a FLOAT.
      */
     @Test
     void typesTheOrderDoesNotNameDoNotDependOnTheOrderOfTheElements() {
       final BigDecimal decimal = new BigDecimal("1.5");
       final UUID uuid = new UUID(1L, 2L);
-      assertThat(CypherFunctionHelper.cypherValueType(List.of(uuid, decimal))).isEqualTo("LIST<BIGDECIMAL NOT NULL | UUID NOT NULL> NOT NULL");
-      assertThat(CypherFunctionHelper.cypherValueType(List.of(decimal, uuid))).isEqualTo("LIST<BIGDECIMAL NOT NULL | UUID NOT NULL> NOT NULL");
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(uuid, decimal))).isEqualTo("LIST<ANY NOT NULL> NOT NULL");
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(decimal, uuid))).isEqualTo("LIST<ANY NOT NULL> NOT NULL");
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(decimal, 1L))).isEqualTo("LIST<INTEGER NOT NULL | FLOAT NOT NULL> NOT NULL");
 
-      final String lists = "LIST<LIST<BIGDECIMAL NOT NULL> NOT NULL | LIST<UUID NOT NULL> NOT NULL> NOT NULL";
+      final String lists = "LIST<LIST<ANY NOT NULL> NOT NULL> NOT NULL";
       assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(uuid), List.of(decimal)))).isEqualTo(lists);
       assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(decimal), List.of(uuid)))).isEqualTo(lists);
 
-      final String unions = "LIST<LIST<INTEGER NOT NULL | BIGDECIMAL NOT NULL> NOT NULL | LIST<INTEGER NOT NULL | UUID NOT NULL> NOT NULL> NOT NULL";
+      // a list of a union is a list of ANY too
+      final String unions = "LIST<LIST<ANY NOT NULL> NOT NULL> NOT NULL";
       assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(1L, uuid), List.of(1L, decimal)))).isEqualTo(unions);
       assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(1L, decimal), List.of(1L, uuid)))).isEqualTo(unions);
+      // at any depth
+      assertThat(CypherFunctionHelper.cypherValueType(List.of(List.of(List.of(uuid)), List.of(List.of(1L)))))
+          .isEqualTo("LIST<LIST<LIST<ANY NOT NULL> NOT NULL> NOT NULL> NOT NULL");
     }
 
     private String valueType(final String expression) {

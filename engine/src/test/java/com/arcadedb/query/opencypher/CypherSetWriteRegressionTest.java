@@ -954,14 +954,19 @@ class CypherSetWriteRegressionTest {
       assertThat(properties("V11925f3")).isEqualTo(Map.of("b", 2L));
     }
 
-    // Regression: #11925
+    // Regression: #11925, #13595
     @Test
-    void aNullMapLeavesTheNodeAsTheCreateWroteIt() {
+    void aNullMapIsRefusedAsTheAppliedSetRefusesIt() {
       final Map<String, Object> params = new HashMap<>();
       params.put("p", null);
-      database.command("opencypher", "CREATE (n:V11925n {a: 1}) SET n = $p, n += $p", params).close();
-      // a pattern literal is stored as the Integer it parses to, a SET literal as a Long
-      assertThat(properties("V11925n")).isEqualTo(Map.of("a", 1));
+      database.getSchema().getOrCreateVertexType("V11925n");
+      // a folded SET reads its map through the same resolution as an applied one: a null map is refused by both, as Neo4j
+      // refuses it, and the statement creates nothing (#13595, it used to be a no-op)
+      for (final String statement : new String[] { "CREATE (n:V11925n {a: 1}) SET n = $p", "CREATE (n:V11925n {a: 1}) SET n += $p",
+          "CREATE (n:V11925n {a: 1}) SET n += $p, n.b = n.a" })
+        assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", statement, params).close()))
+            .as(statement).hasStackTraceContaining("must be a map");
+      assertThat(database.countType("V11925n", true)).isZero();
     }
 
     // Regression: #11925
