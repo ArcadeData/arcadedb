@@ -31,6 +31,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.RawRecordCallback;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.DroppedFilesManifest;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
@@ -5416,14 +5417,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * Removes the staging files ({@code <name>.<random>.tmp}) of the writes of {@code schema.json}, {@code schema.prev.json} and
-   * {@code configuration.json} that a process death or a power loss interrupted before their rename (#14337). Nothing else ever
-   * deletes them, so they piled up, one per interrupted write. Safe only here: the open holds the exclusive lock on
-   * {@code database.lck}, and no writer of these files of this instance exists before the open completes.
+   * Removes the staging files ({@code <name>.<random>.tmp}) of the writes of {@code schema.json}, {@code schema.prev.json},
+   * {@code configuration.json} and the manifest of dropped files (#14339) that a process death or a power loss interrupted
+   * before their rename (#14337). Nothing else ever deletes them, so they piled up, one per interrupted write. Safe only here:
+   * the open holds the exclusive lock on {@code database.lck}, and no writer of these files of this instance exists before the
+   * open completes.
    */
   private void deleteInterruptedAtomicWrites() {
     final int deleted = FileUtils.deleteAtomicWriteLeftovers(new File(databasePath), LocalSchema.SCHEMA_FILE_NAME,
-        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME);
+        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME, DroppedFilesManifest.FILE_NAME);
     if (deleted > 0)
       LogManager.instance().log(this, Level.INFO, "Deleted %d temporary file(s) of interrupted writes from database '%s'", null,
           deleted, name);
