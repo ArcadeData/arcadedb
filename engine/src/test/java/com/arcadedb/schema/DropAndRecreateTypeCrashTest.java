@@ -102,14 +102,14 @@ class DropAndRecreateTypeCrashTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
   void dropThenCreateTheSameTypeAsTimeSeries(final boolean bulkChange) {
-    final String create = "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE) SHARDS 1";
-    database.command("sql", create).close();
-    insertSamples(RECORDS);
+    database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE) SHARDS 1").close();
+    insertSamples("value", RECORDS);
     compact();
+    // The new type has a field of its own, so an image tells which of the two it opens: the old one must keep every sample
     final Runnable statements = () -> {
       database.getSchema().dropType("Doomed");
-      database.command("sql", create).close();
-      insertSamples(1);
+      database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (sensor STRING) FIELDS (reading DOUBLE) SHARDS 1").close();
+      insertSamples("reading", 1);
     };
 
     final List<Path> images = CrashImages.take(database, () -> {
@@ -123,13 +123,16 @@ class DropAndRecreateTypeCrashTest extends TestHelper {
     assertThat(images).hasSizeGreaterThan(DROP_POINTS.length);
     for (final Path image : images) {
       final String description = CrashImages.describe(image);
-      if (description.contains("type Doomed"))
-        assertThat(description).as(image.toString()).containsAnyOf("samples of Doomed read=" + RECORDS + " ", "samples of Doomed read=0 ",
-            "samples of Doomed read=1 ");
+      if (description.contains("property Doomed.value "))
+        assertThat(description).as(image.toString()).contains("samples of Doomed read=" + RECORDS + " ");
+      else if (description.contains("property Doomed.reading "))
+        assertThat(description).as(image.toString()).containsAnyOf("samples of Doomed read=0 ", "samples of Doomed read=1 ");
+      else
+        assertThat(description).as(image.toString()).doesNotContain("type Doomed ");
       assertThat(description).as(image.toString()).doesNotContain(DroppedFilesManifest.FILE_NAME);
     }
-    assertThat(CrashImages.describe(images.getFirst())).contains("samples of Doomed read=" + RECORDS + " ");
-    assertThat(CrashImages.describe(images.getLast())).contains("samples of Doomed read=1 ");
+    assertThat(CrashImages.describe(images.getFirst())).contains("property Doomed.value ").contains("samples of Doomed read=" + RECORDS + " ");
+    assertThat(CrashImages.describe(images.getLast())).contains("property Doomed.reading ").contains("samples of Doomed read=1 ");
   }
 
   @Test
@@ -353,10 +356,11 @@ class DropAndRecreateTypeCrashTest extends TestHelper {
       database.newDocument(typeName).set("id", i).save();
   }
 
-  private void insertSamples(final int count) {
+  private void insertSamples(final String field, final int count) {
     database.transaction(() -> {
       for (int i = 0; i < count; i++)
-        database.command("sql", "INSERT INTO Doomed SET ts = ?, sensor = ?, value = ?", 1_000L * (i + 1), "s" + i % 5, (double) i).close();
+        database.command("sql", "INSERT INTO Doomed SET ts = ?, sensor = ?, " + field + " = ?", 1_000L * (i + 1), "s" + i % 5, (double) i)
+            .close();
     });
   }
 
