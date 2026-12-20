@@ -21,6 +21,7 @@ package com.arcadedb.schema;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -192,6 +193,42 @@ class SaveDuringSchemaChangeTest extends TestHelper {
     assertThat(statusInTheSchemaFile("View")).isEqualTo("ERROR");
   }
 
+  /**
+   * An {@link Error} out of the save the schema change owes another thread (an OutOfMemoryError while serializing the schema is the
+   * plausible one) still ends the change: the schema changes that follow reach the file.
+   */
+  @Test
+  void anErrorInTheOwedSaveStillEndsTheSchemaChange() throws Exception {
+    schema.createDocumentType("Doomed");
+    // The save of the change itself and the owed one both fail
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, point -> {
+      throw new InjectedError();
+    });
+    try {
+      // A bulk change, which postpones the saves of its steps: the postponement has to end with it too
+      assertThatThrownBy(() -> schema.bulkChange(() -> {
+        saveOnAnotherThread("View");
+        schema.dropType("Doomed");
+      })).hasStackTraceContaining(InjectedError.MESSAGE);
+    } finally {
+      FailPoints.disarm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST);
+    }
+
+    // A change that leaves its save to the end of its frame: the frame is an outermost one again
+    schema.recordFileChanges(() -> {
+      ((MaterializedViewImpl) schema.getMaterializedView("Other")).setStatus(MaterializedViewStatus.ERROR);
+      return null;
+    });
+
+    assertThat(statusInTheSchemaFile("Other")).isEqualTo("ERROR");
+    assertThat(statusInTheSchemaFile("View")).isEqualTo("ERROR");
+    assertThat(schemaFileContent()).doesNotContain("\"Doomed\"");
+    assertThat(schema.isDirty()).isFalse();
+
+    schema.createDocumentType("Later");
+    assertThat(schemaFileContent()).contains("\"Later\"");
+  }
+
   /** Sets the status of the view and saves the schema, as a refresh that failed does, and waits for it: the save never blocks. */
   private void saveOnAnotherThread(final String viewName) {
     final FutureTask<Void> save = new FutureTask<>(() -> {
@@ -219,5 +256,13 @@ class SaveDuringSchemaChangeTest extends TestHelper {
 
   private Path schemaFile() {
     return Path.of(getDatabasePath()).resolve(LocalSchema.SCHEMA_FILE_NAME);
+  }
+
+  private static final class InjectedError extends Error {
+    private static final String MESSAGE = "error injected by the test";
+
+    private InjectedError() {
+      super(MESSAGE);
+    }
   }
 }

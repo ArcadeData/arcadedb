@@ -7797,38 +7797,47 @@ public class LocalSchema implements Schema {
         database.executeCallbacks(DatabaseInternal.CALLBACK_EVENT.SCHEMA_AFTER_FILE_CHANGES);
         return callbackResult;
       } finally {
-        if (outermost) {
-          recordingThread = null;
-          final boolean pending = recordingSavePending;
-          recordingSavePending = false;
-          try {
-            if (!executed[0]) {
-              // A change that failed part way may have attached or detached a bucket that a hook reported before the
-              // failure: the bucket maps are rebuilt from the types, as every save used to, rather than trusted, at once, so no
-              // lock-free reader resolves a bucket to a type through an entry the failed change left behind (issue #10247)
-              markBucketTypeMapsStale();
-              try {
-                rebuildBucketTypeMap();
-              } catch (final RuntimeException e) {
-                // stays stale: the next lookup or save rebuilds it, and the exception to report is the change's own
-                LogManager.instance().log(this, Level.WARNING,
-                    "Cannot rebuild the bucket-to-type maps after a failed schema change on database '%s': %s", e,
-                    database.getName(), e.getMessage());
+        // #14339: THE OUTERMOST FRAME SAVES IN HERE (THE SAVE IT OWES OTHER THREADS, OR WHAT A FAILED CALLBACK APPLIED). AN ERROR OUT OF
+        // IT (AN OutOfMemoryError WHILE SERIALIZING) MUST STILL END THE FRAME: LEFT BEHIND, multipleUpdate POSTPONES EVERY LATER SAVE AND
+        // THE DEPTH MAKES EVERY LATER FRAME A NESTED ONE THAT NEVER SAVES
+        try {
+          if (outermost) {
+            recordingThread = null;
+            final boolean pending = recordingSavePending;
+            recordingSavePending = false;
+            try {
+              if (!executed[0]) {
+                // A change that failed part way may have attached or detached a bucket that a hook reported before the
+                // failure: the bucket maps are rebuilt from the types, as every save used to, rather than trusted, at once, so no
+                // lock-free reader resolves a bucket to a type through an entry the failed change left behind (issue #10247)
+                markBucketTypeMapsStale();
+                try {
+                  rebuildBucketTypeMap();
+                } catch (final RuntimeException e) {
+                  // stays stale: the next lookup or save rebuilds it, and the exception to report is the change's own
+                  LogManager.instance().log(this, Level.WARNING,
+                      "Cannot rebuild the bucket-to-type maps after a failed schema change on database '%s': %s", e,
+                      database.getName(), e.getMessage());
+                }
+                if (pending || hasUnpublishedDrops())
+                  keepDirty[0] = saveWhatAFailedFrameApplied(suspendIntermediateSaves);
               }
-              if (pending || hasUnpublishedDrops())
-                keepDirty[0] = saveWhatAFailedFrameApplied(suspendIntermediateSaves);
+            } finally {
+              // THE MAPS AGREE WITH THE TYPES AGAIN: THE FRAME'S SAVE OR THE REBUILD ABOVE BROUGHT THEM UP TO ITS CHANGE. IN A
+              // FINALLY OF ITS OWN, SO AN ERROR OUT OF THE REBUILD OR THE SAVE CANNOT LEAVE THE MAPS OWNED BY A FRAME THAT ENDED:
+              // A STALE MAP IS THEN REBUILT BY THE NEXT LOOKUP OR SAVE, AS ABOVE (issue #13696)
+              try {
+                endOutermostFrame(!executed[0] && !keepDirty[0], prevGeneration[0]);
+              } finally {
+                database.getFileManager().endDeferringDrops();
+              }
             }
-          } finally {
-            // THE MAPS AGREE WITH THE TYPES AGAIN: THE FRAME'S SAVE OR THE REBUILD ABOVE BROUGHT THEM UP TO ITS CHANGE. IN A
-            // FINALLY OF ITS OWN, SO AN ERROR OUT OF THE REBUILD OR THE SAVE CANNOT LEAVE THE MAPS OWNED BY A FRAME THAT ENDED:
-            // A STALE MAP IS THEN REBUILT BY THE NEXT LOOKUP OR SAVE, AS ABOVE (issue #13696)
-            endOutermostFrame(!executed[0] && !keepDirty[0], prevGeneration[0]);
-            database.getFileManager().endDeferringDrops();
           }
+        } finally {
+          if (suspendIntermediateSaves)
+            multipleUpdate = false;
+          --recordingDepth;
         }
-        if (suspendIntermediateSaves)
-          multipleUpdate = false;
-        --recordingDepth;
         // ROLLBACK THE DIRTY STATUS - restore only if we were the ones who made it dirty, and never over the work of
         // a nested frame that is still waiting to be written (#8635). Under the write lock, so that "we made it dirty"
         // is read against the generation no other frame can move meanwhile: a caller that waited for the lock and
