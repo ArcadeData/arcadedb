@@ -168,6 +168,24 @@ class MatchSegmentTest extends TestHelper {
   }
 
   @Test
+  void aNameReadOnlyByALaterOrderByOrWhereIsReadLater() {
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) WITH a ORDER BY b.id RETURN a", 1).readLater()).contains("b");
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) UNWIND [1] AS k MATCH (c:C) WHERE c.id = b.id RETURN c", 1).readLater())
+        .contains("b");
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) RETURN a ORDER BY b.id", 1).readLater()).contains("b");
+  }
+
+  @Test
+  void aSegmentAfterAnotherClauseStartsFromItsRows() {
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:B) RETURN b";
+    final CypherStatement statement = parse(query);
+    final PhysicalPlan plan = CypherOptimizer.forSegment((DatabaseInternal) database, statement, MatchSegment.of(statement).get(1),
+        Map.of()).optimize();
+    final String explain = plan.explain();
+    assertThat(explain).contains("InputRows(a)").doesNotContain("NodeByLabelScan").doesNotContain("AllNodesScan");
+  }
+
+  @Test
   void returnStarReadsEverything() {
     assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) RETURN *", 1).readLater())
         .containsExactlyInAnyOrder("a", "k", "r", "b");

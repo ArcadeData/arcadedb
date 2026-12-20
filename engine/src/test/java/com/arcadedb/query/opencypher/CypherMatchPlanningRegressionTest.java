@@ -424,9 +424,9 @@ class CypherMatchPlanningRegressionTest {
           WITH p
           MATCH (a)-[:KNOWS]->(b)-[:KNOWS]->(p), (x)-[:KNOWS]->(a)
           RETURN a.id AS a, b.id AS b, x.id AS x""";
-      // the chain is walked from p; a is only checked again as the start of the second pattern
+      // the chain is walked from p, which the optimizer starts from: a is reached by the walk, never scanned
       final String plan = profile(query);
-      assertThat(plan.indexOf("MATCH RELATIONSHIP (p)<-[:KNOWS]-(b)")).as(plan).isNotNegative().isLessThan(plan.indexOf("MATCH NODE (a"));
+      assertThat(plan).contains("InputRows(p)", "ExpandAll(p)-[:KNOWS]-<(b)").doesNotContain("MATCH NODE (a", "AllNodesScan");
       assertThat(rows(query, "a", "b", "x")).containsExactly("1:2:0");
 
       final String written = """
@@ -517,7 +517,8 @@ class CypherMatchPlanningRegressionTest {
           WITH p
           MATCH (a)-[:KNOWS*1..1]->(b)-[:KNOWS]->(p)
           RETURN a.id AS a, b.id AS b""";
-      assertThat(profile(variableLength)).contains("MATCH NODE (a");
+      // the optimizer walks it from p, the variable-length hop in reverse, and reads the same rows
+      assertThat(profile(variableLength)).contains("InputRows(p)", "VarLengthExpand(b)<-[:KNOWS*1..1]-(a)");
       assertThat(rows(variableLength, "a", "b")).containsExactly("1:2");
 
       // a first node the row already holds is no unbound start

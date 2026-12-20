@@ -65,6 +65,7 @@ import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandInto;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.operators.InputRows;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
 import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
@@ -108,6 +109,7 @@ import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -118,6 +120,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -282,6 +285,10 @@ public class CypherOptimizer {
     final List<String> typeNames = extractTypeNames(logicalPlan);
     statisticsProvider.collectStatistics(typeNames);
 
+    // A segment after another clause starts from the rows of that clause, which bind a node of every part of its pattern
+    if (segment != null && segment.firstClause() > 0)
+      return planFromInputRows(logicalPlan);
+
     // Handle independent node-only patterns whether they are written as separate MATCH clauses or
     // comma-separated parts of one MATCH (e.g. MATCH (a:T), (b:T) CREATE ...). An anonymous node is one of the
     // parts too: MATCH (:T), (b:T) crosses every T with every T, and planning b alone answered |T| rows.
@@ -338,7 +345,7 @@ public class CypherOptimizer {
 
         PhysicalOperator nodeAnchorOperator = createAnchorOperator(componentAnchor);
         ExpansionPlan nodeExpansion = buildExpansionChain(logicalPlan, component.relationships(), componentAnchor, nodeAnchorOperator,
-            needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, null);
+            needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, null, null);
 
         // Issue #11481: a relationship whose type's index the WHERE clause pins can be a more selective start than any node. The
         // seek binds both endpoints and checks their labels, a disjunction included, so the plan is the cheaper of the two
@@ -347,7 +354,7 @@ public class CypherOptimizer {
           final List<LogicalRelationship> rest = new ArrayList<>(component.relationships());
           rest.remove(edgeSeed.relationship());
           final ExpansionPlan seeded = buildExpansionChain(logicalPlan, rest, edgeSeed.anchor(), edgeSeed.operator(),
-              needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, edgeSeed.relationship());
+              needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, edgeSeed.relationship(), null);
           // A single hop that starts nowhere but in a scan of every vertex always starts from the relationship, as the step-based plan
           // did (#15730): the seek or the scan of one type reads what the walk reaches after every vertex of the database
           // So does one whose source has no label, where only a scan of the target's label is there to start from instead
@@ -440,6 +447,56 @@ public class CypherOptimizer {
     // 11. Build physical plan with complete operator tree
     return new PhysicalPlan(logicalPlan, anchor, rootOperator, totalCost, totalCardinality,
         indexOrdered != null && !orderedProjection.isWith(), indexOrdered != null && orderedProjection.isWith());
+  }
+
+  /**
+   * Plans a segment that starts from the rows of the clause before it (#15769): an {@link InputRows} leaf hands them on, every node
+   * of the pattern they bind bound from the beginning and checked there to be a node of the labels the pattern asks for. The hops are
+   * ordered from those nodes, the parts of the pattern that hold different bound nodes extending one chain rather than being crossed
+   * with each other, which would multiply the input rows. A hop between two bound nodes is an expansion into the pair.
+   */
+  private PhysicalPlan planFromInputRows(final LogicalPlan logicalPlan) {
+    // Sorted, so that one statement always plans alike
+    final List<String> inputNodes = new ArrayList<>();
+    for (final String name : new TreeSet<>(segment.boundNodes()))
+      if (logicalPlan.getNodes().containsKey(name))
+        inputNodes.add(name);
+    if (inputNodes.isEmpty())
+      throw new IllegalStateException("No node of the input rows in the pattern of the segment at clause " + segment.firstClause());
+
+    final TargetLabels[] labels = new TargetLabels[inputNodes.size()];
+    long estimatedRows = 1;
+    for (int i = 0; i < labels.length; i++) {
+      final LogicalNode node = logicalPlan.getNodes().get(inputNodes.get(i));
+      labels[i] = TargetLabels.of(node.getLabels());
+      // The input is costed as the nodes of the labels it is checked for, at most: no clause before has an estimate to hand on
+      final long nodes = node.getLabels().isEmpty() ? statisticsProvider.getReadableVertexCardinality() :
+          statisticsProvider.getMatchingVertexCardinality(node.getLabels(), true);
+      estimatedRows = Math.max(estimatedRows, nodes);
+    }
+    final InputRows input = new InputRows(segment.firstClause(), inputNodes.toArray(new String[0]), labels, estimatedRows);
+    final String first = inputNodes.getFirst();
+    final AnchorSelection anchor = new AnchorSelection(first, logicalPlan.getNodes().get(first), input.getEstimatedCost(),
+        input.getEstimatedCardinality());
+
+    PhysicalOperator rootOperator = input;
+    final Map<Integer, Set<String>> relVarsPerClause = new HashMap<>();
+    if (!logicalPlan.getRelationships().isEmpty()) {
+      final Set<LogicalRelationship> needsEdgeTracking = computeNeedsEdgeTracking(logicalPlan);
+      final Map<LogicalRelationship, GraphTraversalProvider> gavTracked =
+          computeGavTrackedRelationships(logicalPlan.getRelationships(), needsEdgeTracking);
+      final ExpansionPlan expansion = buildExpansionChain(logicalPlan, logicalPlan.getRelationships(), anchor, input, needsEdgeTracking,
+          gavTracked, new int[] { 0 }, null, inputNodes);
+      rootOperator = expansion.root();
+      relVarsPerClause.putAll(expansion.relationshipVariablesByClause());
+    }
+
+    if (!logicalPlan.getWhereFilters().isEmpty())
+      rootOperator = applyFilterPushdown(logicalPlan, rootOperator, first, input, relVarsPerClause);
+    rootOperator = fuseGAVExpandChain(rootOperator, relVarsPerClause, logicalPlan);
+    applyDeferredVertexLoading(rootOperator);
+
+    return new PhysicalPlan(logicalPlan, anchor, rootOperator, rootOperator.getEstimatedCost(), rootOperator.getEstimatedCardinality());
   }
 
   /**
@@ -1456,6 +1513,8 @@ public class CypherOptimizer {
    * @param syntheticEdgeCounter plan-wide counter for anonymous tracking bindings
    * @param seeded               the relationship the anchor already binds, with both its endpoints, when the anchor is an
    *                             {@link EdgeIndexSeek} (issue #11481); null for a node anchor. It is not in {@code relationships}
+   * @param inputNodes           the nodes the anchor binds besides its own variable when it is the {@link InputRows} of a segment
+   *                             (#15769), null otherwise
    *
    * @return root operator and relationship bindings of the expansion chain
    */
@@ -1463,7 +1522,7 @@ public class CypherOptimizer {
       final List<LogicalRelationship> relationships, final AnchorSelection anchor,
       final PhysicalOperator anchorOperator, final Set<LogicalRelationship> needsEdgeTracking,
       final Map<LogicalRelationship, GraphTraversalProvider> gavTracked, final int[] syntheticEdgeCounter,
-      final LogicalRelationship seeded) {
+      final LogicalRelationship seeded, final List<String> inputNodes) {
     // Get optimization rules
     final JoinOrderRule joinOrderRule = (JoinOrderRule) rules.get(3);
     final ExpandIntoRule expandIntoRule = (ExpandIntoRule) rules.get(2);
@@ -1475,6 +1534,8 @@ public class CypherOptimizer {
       boundVariables.add(seeded.getSourceVariable());
       boundVariables.add(seeded.getTargetVariable());
     }
+    if (inputNodes != null)
+      boundVariables.addAll(inputNodes);
 
     // Order relationships by estimated cardinality
     final List<LogicalRelationship> orderedRels =
@@ -2035,6 +2096,8 @@ public class CypherOptimizer {
         addVariable(bound, gavInto.getTargetVariable());
       } else if (op == anchorOperator && op instanceof RelationshipAnchor seek)
         bound.addAll(seek.getBoundVariables());
+      else if (op == anchorOperator && op instanceof InputRows input)
+        bound.addAll(Arrays.asList(input.getNodes()));
       else if (op == anchorOperator)
         addVariable(bound, anchorVariable);
       boundAt.set(i, new HashSet<>(bound));

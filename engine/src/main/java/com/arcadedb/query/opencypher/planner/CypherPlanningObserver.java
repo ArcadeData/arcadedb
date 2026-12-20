@@ -35,6 +35,7 @@ public interface CypherPlanningObserver {
   /**
    * A statement was planned through the gate. {@code route} is the gate's reason for the legacy path, {@code decline} the optimizer's
    * reason for having no plan; both are null when {@code physicalPlan} is not, and when the optimizer failed ({@code optimizerFailed}).
+   * A plan of the runs of MATCH clauses of a statement the gate refused (#15769) comes with the gate's route.
    */
   void routed(DatabaseInternal database, CypherStatement statement, Map<String, Object> parameters, String queryText,
       LegacyRoute route, OptimizerDecline decline, boolean optimizerFailed, PhysicalPlan physicalPlan);

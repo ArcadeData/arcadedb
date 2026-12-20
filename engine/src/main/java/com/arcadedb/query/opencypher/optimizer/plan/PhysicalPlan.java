@@ -122,6 +122,11 @@ public class PhysicalPlan {
     return new PhysicalPlan(Map.copyOf(segments));
   }
 
+  /** Whether this is the plan of the segments of a statement, which has no operator tree of its own (#15769). */
+  public boolean hasSegments() {
+    return segments != null;
+  }
+
   /** The plan of the segment that starts at clause {@code firstClause}, null when no plan of segments holds one there. */
   public PhysicalPlan getSegment(final int firstClause) {
     return segments != null ? segments.get(firstClause) : null;

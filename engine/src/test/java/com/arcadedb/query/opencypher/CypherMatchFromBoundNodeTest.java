@@ -19,15 +19,20 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,6 +60,9 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
   static final Pin NOT_A_NODE = new Pin("""
       MATCH (n:A {id: 3}) UNWIND [null, 1, 'x', n] AS a
       MATCH (a)-[:R]->(b) RETURN b.id""", "1");
+  static final Pin NOT_A_NODE_ALONE = new Pin("""
+      UNWIND [null, 1, 'x', {id: 1}] AS a
+      MATCH (a)-[:R]->(b) RETURN b.id""");
   static final Pin NOT_THE_LABEL = new Pin("""
       MATCH (x) WHERE x.id IN [1, 10] WITH x AS a
       MATCH (a:A)-[:R]->(b) RETURN a.id, b.id""", "1-10", "1-10", "1-30");
@@ -146,8 +154,8 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
       MATCH (a:A) OPTIONAL MATCH (a)-[:S]->(c) WITH a, c
       MATCH (c)<-[:S]-(x) RETURN a.id, c.id, x.id""", "1-20-1", "1-20-30", "2-21-2");
 
-  static final List<Pin> ALL = List.of(NOT_A_NODE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, DISTINCT_WITHIN, LATER_CLAUSES,
-      WITH_ALIAS, WITH_DISTINCT, WITH_AGGREGATE, WITH_ORDER_SKIP_LIMIT, WITH_WHERE, BOTH_ENDS_BOUND, CLOSES_A_CYCLE,
+  static final List<Pin> ALL = List.of(NOT_A_NODE, NOT_A_NODE_ALONE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, DISTINCT_WITHIN,
+      LATER_CLAUSES, WITH_ALIAS, WITH_DISTINCT, WITH_AGGREGATE, WITH_ORDER_SKIP_LIMIT, WITH_WHERE, BOTH_ENDS_BOUND, CLOSES_A_CYCLE,
       FROM_THE_UNBOUND_END, TWO_HOPS, VARIABLE_LENGTH, UNDIRECTED, ALONE, ALONE_WITH_LABEL, WHERE_READS_CARRIED,
       WHERE_READS_ONLY_INPUT, TWO_BOUND_NODES, THREE_SEGMENTS, NO_INPUT_ROWS, UNWIND_COLLECT, FROM_OPTIONAL_MATCH);
 
@@ -186,6 +194,7 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
   @Test
   void aBoundValueThatIsNotAMatchingNodeGivesNoRow() {
     assertPin(NOT_A_NODE);
+    assertPin(NOT_A_NODE_ALONE);
     assertPin(NOT_THE_LABEL);
   }
 
@@ -301,7 +310,7 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
     assertPin(FROM_OPTIONAL_MATCH);
   }
 
-  /** The same pins over a graph analytical view: the two hops reach the fused chain of the view. */
+  /** The same pins over a graph analytical view: the one hop is walked through the view, the two hops reach its fused chain. */
   @Test
   void throughAViewTheRowsAreTheSame() {
     database.command("sql",
@@ -311,6 +320,171 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
 
     for (final Pin pin : ALL)
       assertPin(pin);
+
+    assertThat(explain(WITH_WHERE.query())).contains("InputRows(a)").contains("GAVExpandAll");
+    assertThat(explain(TWO_HOPS.query())).contains("InputRows(a)").contains("GAVFusedChain(a)");
+  }
+
+  /** The pins whose MATCH after another clause is not planned by the optimizer, each for a reason of its own shape. */
+  static final List<Pin> ON_THE_STEPS = List.of(
+      // the patterns of the statement, taken together, hold a part of more than one node that shares no node with the rest: the
+      // statement is refused for that before the order of its clauses is looked at
+      NOT_A_NODE, NOT_THE_LABEL, WITH_ALIAS, TWO_BOUND_NODES,
+      // the first MATCH clauses hold an OPTIONAL MATCH, which keeps the whole statement on the steps
+      FROM_OPTIONAL_MATCH);
+
+  @Test
+  void theMatchAfterAnotherClauseRunsOnTheOptimizer() {
+    final List<String> onTheOptimizer = new ArrayList<>();
+    final List<String> expected = new ArrayList<>();
+    for (final Pin pin : ALL) {
+      final String explain = explain(pin.query());
+      if (explain.contains("Using Cost-Based Query Optimizer for runs of MATCH clauses") && explain.contains("InputRows"))
+        onTheOptimizer.add(pin.query());
+      if (!ON_THE_STEPS.contains(pin))
+        expected.add(pin.query());
+    }
+    assertThat(onTheOptimizer).containsExactlyInAnyOrderElementsOf(expected);
+  }
+
+  @Test
+  void bothPathsAgreeOnEveryPin() {
+    for (final Pin pin : ALL)
+      if (!ON_THE_STEPS.contains(pin))
+        BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
+  }
+
+  @Test
+  void explainShowsThePlanOfEachRunOfMatchClauses() {
+    final String explain = explain(THREE_SEGMENTS.query());
+    assertThat(explain).contains("Using Cost-Based Query Optimizer for runs of MATCH clauses")
+        .contains("OPTIMIZED MATCH (physical operators, clause 0)")
+        .contains("OPTIMIZED MATCH (physical operators, clause 2)")
+        .contains("OPTIMIZED MATCH (physical operators, clause 4)")
+        .contains("InputRows(a)").contains("InputRows(b)");
+  }
+
+  @Test
+  void profileShowsThePlanOfEachRunOfMatchClauses() {
+    final String profile;
+    try (final ResultSet rs = database.query("opencypher", "PROFILE " + THREE_SEGMENTS.query())) {
+      int rows = 0;
+      while (rs.hasNext()) {
+        rs.next();
+        rows++;
+      }
+      assertThat(rows).isEqualTo(THREE_SEGMENTS.rows().length);
+      profile = rs.getExecutionPlan().get().prettyPrint(0, 2);
+    }
+    assertThat(profile).contains("Cost-Based Optimizer for runs of MATCH clauses")
+        .contains("OPTIMIZED MATCH (physical operators, clause 2)")
+        .contains("OPTIMIZED MATCH (physical operators, clause 4)")
+        .contains("InputRows(b)");
+  }
+
+  /** One cached plan, two executions read in turns, each with rows of its own: the plan keeps no row of an execution. */
+  @Test
+  void aCachedPlanServesTwoExecutionsAtOnce() {
+    final String query = """
+        MATCH (a:A) WHERE a.id = $id WITH a
+        MATCH (a)-[r:R]->(b) RETURN r.n AS n ORDER BY n""";
+    assertThat(column(database.query("opencypher", query, Map.of("id", 1)), "n")).containsExactly(1, 2, 3);
+    final PhysicalPlan cached = ((DatabaseInternal) database).getCypherPlanCache().get(query);
+    assertThat(cached).isNotNull();
+    assertThat(cached.hasSegments()).isTrue();
+
+    final String streaming = """
+        MATCH (a:A) WHERE a.id = $id WITH a
+        MATCH (a)-[r:R]->(b) RETURN r.n AS n""";
+    database.query("opencypher", streaming, Map.of("id", 1)).close();
+    final PhysicalPlan streamingPlan = ((DatabaseInternal) database).getCypherPlanCache().get(streaming);
+    assertThat(streamingPlan.hasSegments()).isTrue();
+
+    try (final ResultSet one = database.query("opencypher", streaming, Map.of("id", 1));
+        final ResultSet two = database.query("opencypher", streaming, Map.of("id", 2))) {
+      assertThat(((DatabaseInternal) database).getCypherPlanCache().get(streaming)).isSameAs(streamingPlan);
+      final List<Integer> first = new ArrayList<>();
+      final List<Integer> second = new ArrayList<>();
+      while (one.hasNext() || two.hasNext()) {
+        if (one.hasNext())
+          first.add(one.next().getProperty("n"));
+        if (two.hasNext())
+          second.add(two.next().getProperty("n"));
+      }
+      assertThat(first).containsExactlyInAnyOrder(1, 2, 3);
+      assertThat(second).containsExactlyInAnyOrder(5, 6);
+    }
+  }
+
+  /**
+   * A LIMIT after the run of MATCH clauses stops the reading of the clauses before it: the rows stream through the plan. The scan of
+   * the label reads its records a batch at a time, so the bound is what the scan alone reads for one row, and a few more.
+   */
+  @Test
+  void aLimitAfterTheSegmentStopsTheReading() {
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++) {
+        final MutableVertex a = vertex("A", 1_000 + i);
+        a.newEdge("R", vertex("B", 10_000 + i)).set("n", 100 + i).save();
+      }
+    });
+    final String query = """
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b) RETURN b.id LIMIT 1""";
+    assertThat(explain(query)).contains("InputRows(a)");
+
+    final long scanAlone = readRecordsFor("MATCH (a:A) RETURN a.id LIMIT 1");
+    assertThat(scanAlone).isLessThan(5_000);
+    assertThat(readRecordsFor(query)).as("records read for one row").isLessThanOrEqualTo(scanAlone + 10);
+  }
+
+  private long readRecordsFor(final String query) {
+    final long before = readRecords();
+    assertThat(rows(query)).hasSize(1);
+    return readRecords() - before;
+  }
+
+  /** A RETURN DISTINCT that reads only what the input rows hold runs the MATCH once per input row, to keep the row or not. */
+  @Test
+  void aReturnDistinctThatReadsOnlyTheInput() {
+    final Pin pin = new Pin("""
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b) RETURN DISTINCT a.id""", "1", "2", "3");
+    assertPin(pin);
+    assertThat(explain(pin.query())).contains("InputRows(a)");
+    BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
+  }
+
+  /** A CALL body that starts from a node of the outer row is run with that row, as before. */
+  @Test
+  void aCallBodyThatStartsFromAnImportedNodeStillReturnsItsRows() {
+    assertPin(new Pin("""
+        MATCH (a:A) WHERE a.id IN [2, 3]
+        CALL { WITH a MATCH (a)-[:R]->(b) RETURN b }
+        RETURN a.id, b.id""", "2-11", "2-2", "3-1"));
+    assertPin(new Pin("""
+        MATCH (a:A) WHERE a.id IN [2, 3]
+        CALL (a) { MATCH (a)-[:R]->(b) WITH b MATCH (b)-[:R]->(c) RETURN c }
+        RETURN a.id, c.id""", "2-2", "2-11", "2-2", "3-10", "3-10", "3-30"));
+  }
+
+  private String explain(final String query) {
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+      return rs.getExecutionPlan().get().prettyPrint(0, 2);
+    }
+  }
+
+  private long readRecords() {
+    return ((Number) ((LocalDatabase) database).getStats().get("readRecord")).longValue();
+  }
+
+  private static List<Integer> column(final ResultSet resultSet, final String name) {
+    final List<Integer> values = new ArrayList<>();
+    try (resultSet) {
+      while (resultSet.hasNext())
+        values.add(resultSet.next().getProperty(name));
+    }
+    return values;
   }
 
   void assertPin(final Pin pin) {

@@ -32,6 +32,7 @@ import com.arcadedb.security.SecurityHelper;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -115,9 +116,12 @@ public class CypherExecutionPlanner {
     // Currently: Simple MATCH queries with basic patterns
     // Future: Expand to more complex queries
     final LegacyRoute route = legacyRoute();
-    if (route == null) {
+    // A statement that only reads, refused for a MATCH after another clause, has each of its runs of MATCH clauses planned on its own
+    // (#15769): the plan holds one per run the optimizer plans, the others keep their steps
+    final boolean bySegments = route == LegacyRoute.MATCH_AFTER_NON_MATCH && statement.isReadOnly();
+    if (route == null || bySegments) {
       try {
-        physicalPlan = optimize();
+        physicalPlan = bySegments ? optimizeSegments() : optimize();
       } catch (final SecurityException e) {
         // the user may not read what the plan needs: the answer to the statement, not a failure of the optimizer
         throw e;
@@ -147,6 +151,20 @@ public class CypherExecutionPlanner {
     return plan;
   }
 
+  /** The plan of the runs of MATCH clauses of the statement the optimizer plans on their own, null when it plans none of them. */
+  private PhysicalPlan optimizeSegments() {
+    Map<Integer, PhysicalPlan> plans = null;
+    for (final MatchSegment segment : MatchSegment.of(statement)) {
+      final PhysicalPlan plan = optimizeSegment(segment);
+      if (plan != null) {
+        if (plans == null)
+          plans = new HashMap<>();
+        plans.put(segment.firstClause(), plan);
+      }
+    }
+    return plans != null ? PhysicalPlan.ofSegments(plans) : null;
+  }
+
   /**
    * Runs the optimizer on one segment of the statement (#15769): null when the segment stays on the steps
    * ({@link #segmentRoute}) or the optimizer has no plan for it. The only entry for planning a segment; a test overrides it to
@@ -159,7 +177,8 @@ public class CypherExecutionPlanner {
   }
 
   /**
-   * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). A segment
+   * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted only
+   * for a statement the gate of the whole statement ({@link #legacyRoute()}) refused. A segment
    * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
    * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
    * or path the input row holds, and, when there is an input row, every connected part of its pattern holds a node of it.
