@@ -20,7 +20,9 @@ package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexInternal;
@@ -201,6 +203,38 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(CrashImages.files(atTheLastSave)).contains("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed");
     assertThat(sealedContent(atTheLastSave, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
     assertThat(CrashImages.describe(images.getLast())).contains("samples of Doomed read=" + RECORDS);
+  }
+
+  /**
+   * A schema load while a drop is queued that no schema on disk has published, as on a leader deposed in the middle of a DROP TYPE: the
+   * schema the load reads still has the type, so the sealed file is the live one of that type. It stays, and leaves the queue, so no
+   * later save deletes it either.
+   */
+  @Test
+  void aSchemaLoadKeepsTheSealedFileOfADropNoSchemaPublished() throws IOException {
+    create("Kept", Kind.TIMESERIES);
+    final String samples = samplesOf("Kept");
+    final List<byte[]> sealed = sealedContent(databasePath(), "Kept");
+    final FileManager fileManager = ((DatabaseInternal) database).getFileManager();
+    final Path path = databasePath().resolve("Kept_shard_0.ts.sealed");
+    fileManager.beginDeferringDrops();
+    try {
+      fileManager.deleteSideFile(path);
+    } finally {
+      fileManager.endDeferringDrops();
+    }
+    assertThat(fileManager.isPendingDrop(path)).isTrue();
+
+    ((LocalSchema) database.getSchema().getEmbedded()).load(ComponentFile.MODE.READ_WRITE, true);
+
+    assertThat(sealedContent(databasePath(), "Kept")).usingRecursiveComparison().isEqualTo(sealed);
+    assertThat(fileManager.isPendingDrop(path)).isFalse();
+    assertThat(samplesOf("Kept")).isEqualTo(samples);
+
+    database.getSchema().createDocumentType("Later");
+    reopenDatabase();
+    assertThat(sealedContent(databasePath(), "Kept")).usingRecursiveComparison().isEqualTo(sealed);
+    assertThat(samplesOf("Kept")).isEqualTo(samples);
   }
 
   @ParameterizedTest

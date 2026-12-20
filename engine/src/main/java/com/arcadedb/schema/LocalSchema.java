@@ -7987,6 +7987,11 @@ public class LocalSchema implements Schema {
    * manifest instead, before anything is at it: the next open would delete the new file otherwise. When the manifest cannot be written
    * again it is removed: the files it listed are then left on disk, which loses nothing.
    *
+   * <p>
+   * Only a drop a schema on disk published deletes the file. One that is only queued (a leader deposed in the middle of a DROP TYPE,
+   * whose schema is loaded again from the cluster that still has the type) leaves the queue and keeps its file: it is the live one of
+   * the type the load brings, and at worst a file is leaked.
+   *
    * @param deleteLeftover whether the dropped file, if it is still there, is deleted first. {@code false} for a caller that replaces it
    *
    * @throws IOException when the leftover cannot be deleted, or the manifest can neither be written nor removed. The path stays listed
@@ -7996,7 +8001,8 @@ public class LocalSchema implements Schema {
       return;
 
     final Path absolutePath = path.toAbsolutePath().normalize();
-    if (deleteLeftover)
+    final boolean published = publishedDrops.containsKey(absolutePath) || dropsInManifest.contains(absolutePath);
+    if (deleteLeftover && published)
       Files.deleteIfExists(absolutePath);
 
     final List<String> checksums = publishedDrops.remove(absolutePath);
