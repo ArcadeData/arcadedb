@@ -25,6 +25,7 @@ import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -177,11 +178,11 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
 
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final GAVDistinctEndpointTraverser viewTraverser = createViewTraverser(context);
-    // The view tests at most one static label on the node id; anything else in the target pattern is tested on the vertex
+    // The view tests the labels on the node id. This step hands it at most one static label, and tests the rest on the vertex
     final boolean countableByView = targetNodePattern == null || (!targetNodePattern.hasProperties()
         && !targetNodePattern.hasDynamicLabels() && targetNodePattern.getLabels().size() <= 1);
-    final String viewLabel = countableByView && targetNodePattern != null && targetNodePattern.hasLabels() ?
-        targetNodePattern.getLabels().getFirst() : null;
+    final TargetLabels viewLabels = countableByView && targetNodePattern != null ?
+        TargetLabels.of(targetNodePattern.getLabels()) : null;
     final DistinctVertexCounter counted = new DistinctVertexCounter(viewTraverser);
 
     final ResultSet input = prev.syncPull(context, 100);
@@ -201,14 +202,14 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
       if (countSources) {
         if (counted.contains(source))
           continue;
-        final int fromView = byView ? viewTraverser.reachesAny(source, excludeSource, viewLabel) : -1;
+        final int fromView = byView ? viewTraverser.reachesAny(source, excludeSource, viewLabels) : -1;
         if (fromView == 1 || (fromView < 0 && nextEnd(endpointsOf(row, source, boundPath, viewTraverser), row, source, boundTarget,
             excludeSource) != null))
           counted.add(source);
         continue;
       }
 
-      if (byView && counted.countThroughView(source, excludeSource, viewLabel))
+      if (byView && counted.countThroughView(source, excludeSource, viewLabels))
         continue;
       final Iterator<Vertex> endpoints = endpointsOf(row, source, boundPath, viewTraverser);
       for (Vertex target = nextEnd(endpoints, row, source, boundTarget, excludeSource); target != null;

@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.BiPredicate;
 
 /**
@@ -461,9 +462,20 @@ public class StatisticsProvider {
       final String relationshipType,
       final String sourceVertexLabel,
       final String targetVertexLabel) {
+    return getAverageDegree(relationshipType, sourceVertexLabel == null ? List.of() : List.of(sourceVertexLabel),
+        targetVertexLabel == null ? List.of() : List.of(targetVertexLabel));
+  }
 
+  /**
+   * As {@link #getAverageDegree(String, String, String)}, for ends that may carry label alternatives ({@code (b:B|C)}): the vertices
+   * of every alternative are counted, each once, so the estimate does not depend on the order they are written in (#15731).
+   *
+   * @param sourceLabels the alternatives of the source, empty for a node with no label
+   * @param targetLabels the alternatives of the target, empty for a node with no label
+   */
+  public double getAverageDegree(final String relationshipType, final List<String> sourceLabels, final List<String> targetLabels) {
     // Check the per-query cache first
-    final String cacheKey = relationshipType + ":" + sourceVertexLabel + ":" + targetVertexLabel;
+    final String cacheKey = relationshipType + ":" + labelsKey(sourceLabels) + ":" + labelsKey(targetLabels);
     if (averageDegreeCache.containsKey(cacheKey)) {
       return averageDegreeCache.get(cacheKey);
     }
@@ -473,7 +485,7 @@ public class StatisticsProvider {
 
     // With no labelled end to count, the degree is taken over the vertices the user may read. The statistics cache is shared by every
     // user, so it holds only the one of those who may read them all
-    final boolean overReadableVertices = isEdgeType && recordCount(sourceVertexLabel) == 0 && recordCount(targetVertexLabel) == 0;
+    final boolean overReadableVertices = isEdgeType && recordCount(sourceLabels) == 0 && recordCount(targetLabels) == 0;
     if (overReadableVertices)
       estimatedForItsUser = true;
 
@@ -481,27 +493,35 @@ public class StatisticsProvider {
     if (isEdgeType && graphStatisticsCache != null
         && (!overReadableVertices || SecurityHelper.canReadEveryVertexType(database))) {
       final long currentEdgeCount = database.countType(relationshipType, true);
-      final long currentSourceCount = currentVertexTypeCount(sourceVertexLabel);
-      final long currentTargetCount = currentVertexTypeCount(targetVertexLabel);
+      final long currentSourceCount = currentVertexTypeCount(sourceLabels);
+      final long currentTargetCount = currentVertexTypeCount(targetLabels);
       final Double cached = graphStatisticsCache.getAverageDegree(cacheKey, currentEdgeCount, currentSourceCount, currentTargetCount);
       if (cached != null) {
         avgDegree = cached;
       } else {
-        avgDegree = calculateAverageDegree(relationshipType, sourceVertexLabel, targetVertexLabel);
+        avgDegree = calculateAverageDegree(relationshipType, sourceLabels, targetLabels);
         graphStatisticsCache.putAverageDegree(cacheKey, avgDegree, currentEdgeCount, currentSourceCount, currentTargetCount);
       }
     } else {
-      avgDegree = calculateAverageDegree(relationshipType, sourceVertexLabel, targetVertexLabel);
+      avgDegree = calculateAverageDegree(relationshipType, sourceLabels, targetLabels);
     }
 
     averageDegreeCache.put(cacheKey, avgDegree);
     return avgDegree;
   }
 
-  /** The records counted for a label by {@link #collectStatistics}, 0 for none. */
-  private long recordCount(final String vertexLabel) {
-    final TypeStatistics stats = vertexLabel != null ? getTypeStatistics(vertexLabel) : null;
-    return stats != null ? stats.getRecordCount() : 0L;
+  /** The vertices of a node with these labels, as {@link #collectStatistics} counted them for a single one. 0 for none. */
+  private long recordCount(final List<String> labels) {
+    if (labels.size() > 1)
+      return getMatchingVertexCardinality(labels, true);
+    return labels.isEmpty() ? 0L : getCardinality(labels.getFirst());
+  }
+
+  /** The labels in the cache key of a degree: the same for the same alternatives in another order. */
+  private static String labelsKey(final List<String> labels) {
+    if (labels.size() > 1)
+      return String.join("|", new TreeSet<>(labels));
+    return labels.isEmpty() ? "null" : labels.getFirst();
   }
 
   /**
@@ -509,8 +529,8 @@ public class StatisticsProvider {
    */
   private double calculateAverageDegree(
       final String relationshipType,
-      final String sourceVertexLabel,
-      final String targetVertexLabel) {
+      final List<String> sourceLabels,
+      final List<String> targetLabels) {
 
     final Schema schema = database.getSchema();
 
@@ -524,8 +544,8 @@ public class StatisticsProvider {
     }
 
     // Get vertex counts
-    final long sourceVertexCount = recordCount(sourceVertexLabel);
-    final long targetVertexCount = recordCount(targetVertexLabel);
+    final long sourceVertexCount = recordCount(sourceLabels);
+    final long targetVertexCount = recordCount(targetLabels);
 
     // If no vertex labels provided, estimate using all vertices
     if (sourceVertexCount == 0 && targetVertexCount == 0) {
@@ -606,9 +626,12 @@ public class StatisticsProvider {
    * populated {@link #typeStatsCache} for this query, since the shared cache must detect a vertex-count
    * change regardless of what this particular query happened to collect.
    */
-  private long currentVertexTypeCount(final String vertexLabel) {
-    if (vertexLabel == null)
+  private long currentVertexTypeCount(final List<String> labels) {
+    if (labels.isEmpty())
       return 0;
+    if (labels.size() > 1)
+      return getMatchingVertexCardinality(labels, true);
+    final String vertexLabel = labels.getFirst();
     final Schema schema = database.getSchema();
     if (!(schema.getTypeOrNull(vertexLabel) instanceof VertexType))
       return 0;

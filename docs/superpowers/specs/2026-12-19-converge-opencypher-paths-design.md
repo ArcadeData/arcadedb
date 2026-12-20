@@ -113,7 +113,7 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 **Tier 1: the shapes that dominate the census.**
 1. Unlabelled anchors (line 324), which need an all-nodes scan anchor (or an edge-type scan) in the optimizer, and the label-scan decline of #11904 (#15730).
 
-   The other no-plan exits (`OPTIMIZE_NULL`) are mostly label alternatives, `(a)-->(b:A|B)`, away from the anchor. They are not unlabelled patterns and have their own item (#15731).
+   The other no-plan exits (`OPTIMIZE_NULL`) are mostly label alternatives, `(a)-->(b:A|B)`, away from the anchor. They are not unlabelled patterns and have their own item (#15731). **Done in #15731:** the expansion operators test every alternative of the node they reach, and the only no-plan exit left is `UNREPRESENTABLE_LABEL_SET` (Tier 2). With #15730 this completes Tier 1 item 1.
 2. **A `MATCH` that receives input rows.** This covers:
    - `MATCH` after `WITH`/`UNWIND` (line 378), plus the `canUseOptimizedPhysicalPlan` refusals of UNWIND/WITH before `MATCH`;
    - the bodies of `CALL { }`, `EXISTS { }`, `COUNT { }` and `COLLECT { }`;

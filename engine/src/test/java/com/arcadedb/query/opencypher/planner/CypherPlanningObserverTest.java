@@ -85,8 +85,8 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheOptimizerDecline() {
-    rows("MATCH (a:A)-[:R]->(b:A|B) RETURN b");
-    assertThat(events).containsExactly("routed:null:LABEL_DISJUNCTION_OFF_ANCHOR:false");
+    rows("MATCH (a:A)-[:R]->(b), (a:B) RETURN b");
+    assertThat(events).containsExactly("routed:null:UNREPRESENTABLE_LABEL_SET:false");
   }
 
   @Test
