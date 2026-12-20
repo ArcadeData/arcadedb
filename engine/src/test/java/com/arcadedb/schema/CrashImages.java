@@ -25,6 +25,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesShard;
 import com.arcadedb.graph.Vertex;
@@ -196,8 +197,9 @@ public final class CrashImages {
   }
 
   /**
-   * The files of the database, without the ones every open and close writes again: the lock, the WAL, the statistics, the old schema.
-   * The projection of a bucket is named by its directory, as a flush or a rebuild of it writes files of other names.
+   * The files of the database, without the ones every open and close writes again: the lock, the WAL, the statistics, the last
+   * transaction id, the old schema. The projection of a bucket is named by its directory, as a flush or a rebuild of it writes files of
+   * other names.
    */
   public static TreeSet<String> files(final Path directory) {
     try (final Stream<Path> files = Files.walk(directory)) {
@@ -205,7 +207,7 @@ public final class CrashImages {
       files.filter(Files::isRegularFile).map(directory::relativize)
           .map(file -> (file.startsWith(ColumnarStore.ROOT_DIR) && file.getNameCount() > 2 ? file.subpath(0, 2) : file).toString())
           .filter(name -> !name.endsWith(".wal") && !name.endsWith(".lck") && !name.equals("statistics.json")
-              && !name.equals(LocalSchema.SCHEMA_PREV_FILE_NAME)).forEach(names::add);
+              && !name.equals(TransactionManager.LAST_TX_ID_FILE_NAME) && !name.equals(LocalSchema.SCHEMA_PREV_FILE_NAME)).forEach(names::add);
       return names;
     } catch (final IOException e) {
       throw new UncheckedIOException(e);
