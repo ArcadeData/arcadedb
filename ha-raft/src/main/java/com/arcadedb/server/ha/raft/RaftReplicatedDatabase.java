@@ -3758,6 +3758,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
               schemaSessionMarker.sessionEnded(schemaSessionMarkerStillOwed);
           } finally {
             proxied.getFileManager().stopRecordingChanges();
+            // The compactions this schema change kept from swapping, which an open session would skip (issue #14339)
+            proxied.scheduleRefusedCompactions();
           }
         }
       } finally {
@@ -4983,6 +4985,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         unbindSchemaSession(sessionTerm);
       } finally {
         proxied.getFileManager().stopRecordingChanges();
+        proxied.scheduleRefusedCompactions();
       }
     }
   }

@@ -80,6 +80,13 @@ public final class FailPoints {
   /** One of the dropped files was deleted, once per file. Not reached by a file whose deletion failed or a snapshot window took over. */
   public static final String SCHEMA_AFTER_FILE_DELETED   = "schema.afterFileDeleted";
 
+  /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
+  public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";
+  /** The compaction has the lock, the swap has not started. */
+  public static final String INDEX_SWAP_LOCKED  = "index.swapLocked";
+  /** Another thread has the database to itself: the compaction gives up and is about to undo its round. */
+  public static final String INDEX_SWAP_REFUSED = "index.swapRefused";
+
   /** Exit code of {@link #HALT}, the one a killed test child reports. */
   public static final int HALT_EXIT_CODE = 73;
 

@@ -465,6 +465,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * index are held off for the page read, the document scan fallback when pages miss vectors, and the rewrite.
    */
   private          int     compactionFileLock = -1;
+  /** Whether the compaction in progress left the data file as it is because of a schema change of another thread. Its thread only. */
+  private          boolean swapRefused;
 
   // Dedicated ForkJoinPool for graph building, so we can shut it down on close() to cancel
   // long-running build operations that would otherwise block server shutdown.
@@ -798,6 +800,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     boolean swapNotPersisted = false;
     LSMVectorIndexMutable previousMutable = null;
     LSMVectorIndexCompacted previousCompacted = null;
+    // Whether the swap has the database lock, see LocalDatabase.tryLockForIndexSwap()
+    boolean swapLocked = false;
 
     try {
       lock.writeLock().lock();
@@ -826,6 +830,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         sorted.sort((a, b) -> Integer.compare(a.vectorId, b.vectorId));
         // the old id of each entry, ascending: the position of an old id is its new one (issue #9241)
         final int[] oldVectorIds = new int[sorted.size()];
+        final long[] newOffsets = new long[sorted.size()];
         for (int i = 0; i < oldVectorIds.length; i++)
           oldVectorIds[i] = sorted.get(i).vectorId;
 
@@ -876,10 +881,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           page.writeNumber(freeContent, newVectorId);
           page.writeByteArray(freeContent + newIdSize, buffer, oldIdSize, restLength);
 
-          // Re-point the entry at its new home and its new id before anything downstream reads it back.
-          entry.absoluteFileOffset = (long) pageNum * pageSize + BasePage.PAGE_HEADER_SIZE + freeContent;
-          entry.isCompacted = false;
-          entry.vectorId = newVectorId;
+          newOffsets[newVectorId] = (long) pageNum * pageSize + BasePage.PAGE_HEADER_SIZE + freeContent;
 
           freeContent += newEntryLength;
           entriesInPage++;
@@ -887,12 +889,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           page.writeInt(OFFSET_NUM_ENTRIES, entriesInPage);
         }
         newPages.add(page); // the last page stays mutable: new vectors append to it
-
-        // The live set now occupies exactly ids [0, denseId), so the dense count IS the next id to hand out: future
-        // inserts continue the dense sequence instead of resuming from whatever the pre-compaction high-water mark
-        // was, which is what keeps the id space dense rather than merely bounding the partially drained band
-        // (issue #5870). Set before publishLocationIndex(), which reads this field back below.
-        nextId.set(denseId);
 
         final List<MutablePage> versionedPages = new ArrayList<>(newPages.size());
         for (final MutablePage p : newPages) {
@@ -905,6 +901,29 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         newMutable.updatePageCount(newPages.size());
         newMutable.removeTempSuffix();
+
+        // Issue #14339: nothing but the new file has changed so far, so a swap another thread keeps out only has to drop it. The build
+        // goes on with the entries of the file that stays, and compact() schedules another round
+        swapLocked = ((LocalDatabase) database.getEmbedded()).tryLockForIndexSwap();
+        if (!swapLocked) {
+          swapRefused = true;
+          dropReplacedComponent(newMutable);
+          return false;
+        }
+
+        // Re-point the entries at their new home and their new id before anything downstream reads them back.
+        for (int i = 0; i < newOffsets.length; i++) {
+          final VectorEntryForGraphBuild entry = sorted.get(i);
+          entry.absoluteFileOffset = newOffsets[i];
+          entry.isCompacted = false;
+          entry.vectorId = i;
+        }
+
+        // The live set now occupies exactly ids [0, denseId), so the dense count IS the next id to hand out: future
+        // inserts continue the dense sequence instead of resuming from whatever the pre-compaction high-water mark
+        // was, which is what keeps the id space dense rather than merely bounding the partially drained band
+        // (issue #5870). Set before publishLocationIndex(), which reads this field back below.
+        nextId.set(denseId);
 
         // SWAP: from here on every reader sees the compacted file
         previousMutable = mutable;
@@ -999,6 +1018,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       return true;
     } finally {
+      if (swapLocked)
+        ((LocalDatabase) database.getEmbedded()).unlockAfterIndexSwap();
       if (newFileId > -1 && !newFileLockKept)
         database.getTransactionManager().unlockFile(newFileId, Thread.currentThread());
       if (locked == LockManager.LOCK_STATUS.YES)
@@ -12255,7 +12276,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // IGNORE IT, WILL RETRY LATER
         return false;
       } finally {
+        final boolean retry = swapRefused;
+        swapRefused = false;
         status.set(INDEX_STATUS.AVAILABLE);
+        if (retry) {
+          LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: a schema change is in progress", null, indexName);
+          ((LocalDatabase) database.getEmbedded()).retryCompaction(this);
+        }
       }
 
     } finally {

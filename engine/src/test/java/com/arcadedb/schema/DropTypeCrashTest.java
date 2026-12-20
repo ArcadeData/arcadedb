@@ -30,7 +30,6 @@ import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
-import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONArray;
@@ -47,13 +46,11 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
 
 /** A process death during a drop leaves the database as it was before the statement or as it is after it (issue #14339). */
 class DropTypeCrashTest extends TestHelper {
@@ -61,8 +58,6 @@ class DropTypeCrashTest extends TestHelper {
       FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, FailPoints.SCHEMA_AFTER_FILE_DELETED };
 
   enum Shape {DOCUMENT_WITH_UNIQUE_INDEX, VERTEX_WITH_EDGES, EXTERNAL_PROPERTY, SUPER_AND_SUB_TYPE}
-
-  enum FrameEnd {COMPLETES, CALLBACK_FAILS, SAVE_FAILS}
 
   @AfterEach
   void cleanUp() {
@@ -248,66 +243,6 @@ class DropTypeCrashTest extends TestHelper {
 
     assertThat(((DatabaseInternal) database).getFileManager().hasPendingDrops()).isFalse();
     assertThat(manifest()).doesNotExist();
-  }
-
-  /** The swap of a compaction saves the schema without the database lock. Postponed by a frame, it is written by the frame's save. */
-  @ParameterizedTest
-  @EnumSource(FrameEnd.class)
-  void aCompactionSwappedDuringAnUnpublishedDropIsSavedByTheFrame(final FrameEnd end) throws IOException {
-    create(Shape.DOCUMENT_WITH_UNIQUE_INDEX);
-    database.getSchema().buildDocumentType().withName("Kept").withTotalBuckets(2).create().createProperty("id", Type.INTEGER);
-    // Small pages: a compaction needs two of them in each bucket index, an automatic one ten
-    database.getSchema().buildTypeIndex("Kept", new String[] { "id" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true)
-        .withPageSize(2_048).create();
-    final int records = 800;
-    database.transaction(() -> insert("Kept", 0, records));
-    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
-    final TypeIndex kept = (TypeIndex) schema.getIndexByName("Kept[id]");
-    final List<String> oldFiles = keptFiles(kept);
-    final Path aside = schemaFile().resolveSibling("schema.aside");
-
-    final Throwable failure = catchThrowable(() -> schema.recordFileChanges(() -> {
-      schema.dropIndex("Doomed[id]");
-
-      final AtomicReference<Throwable> compactionFailure = new AtomicReference<>();
-      final Thread compaction = new Thread(() -> compactionFailure.set(
-          catchThrowable(() -> assertThat(kept.scheduleCompaction() && kept.compact()).isTrue())));
-      compaction.start();
-      compaction.join();
-
-      assertThat(compactionFailure.get()).isNull();
-      assertThat(keptFiles(kept)).doesNotContainAnyElementsOf(oldFiles);
-      // A crash here reopens on the old files: named by the schema, and still there
-      assertThat(keptFilesInTheSchemaFile()).containsExactlyInAnyOrderElementsOf(oldFiles);
-      assertThat(oldFiles).allMatch(old -> CrashImages.files(databasePath()).stream().anyMatch(name -> name.startsWith(old)));
-
-      if (end == FrameEnd.CALLBACK_FAILS)
-        throw new IllegalStateException("after the drop");
-      if (end == FrameEnd.SAVE_FAILS)
-        move(schemaFile(), aside, true);
-      return null;
-    }));
-
-    if (end == FrameEnd.CALLBACK_FAILS)
-      assertThat(failure).hasStackTraceContaining("after the drop");
-    else
-      assertThat(failure).isNull();
-
-    if (end == FrameEnd.SAVE_FAILS) {
-      Files.delete(schemaFile());
-      move(aside, schemaFile(), false);
-      assertThat(schema.isDirty()).isTrue();
-      database.getSchema().createDocumentType("Other");
-    }
-    assertThat(keptFilesInTheSchemaFile()).containsExactlyInAnyOrderElementsOf(keptFiles(kept));
-
-    // Every bucket index can be compacted again
-    assertThat(kept.getIndexesOnBuckets()).allMatch(IndexInternal::scheduleCompaction);
-
-    reopenDatabase();
-    final TypeIndex reopened = (TypeIndex) database.getSchema().getIndexByName("Kept[id]");
-    assertThat(reopened.isValid()).isTrue();
-    assertThat(reopened.countEntries()).isEqualTo(records);
   }
 
   @Test
@@ -515,15 +450,6 @@ class DropTypeCrashTest extends TestHelper {
     }
     assertThat(doomedFiles()).isEmpty();
     assertThat(manifest()).doesNotExist();
-  }
-
-  private static List<String> keptFiles(final TypeIndex index) {
-    return Stream.of(index.getIndexesOnBuckets()).map(IndexInternal::getMostRecentFileName).toList();
-  }
-
-  /** The entry of a bucket index is keyed by its file. The name the index answers to, which a compaction does not change, is in it. */
-  private Set<String> keptFilesInTheSchemaFile() throws IOException {
-    return new JSONObject(Files.readString(schemaFile())).getJSONObject("types").getJSONObject("Kept").getJSONObject("indexes").keySet();
   }
 
   private List<String> doomedFiles() {

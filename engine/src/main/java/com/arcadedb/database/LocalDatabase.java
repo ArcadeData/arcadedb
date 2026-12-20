@@ -129,6 +129,7 @@ import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.CoarseClock;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.MultiIterator;
@@ -158,10 +159,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -234,6 +237,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // BEFORE ANY JVECTOR CLASS RESOLVES ITS PROVIDER: A NATIVE IMAGE RUNS THE VECTOR API WITHOUT SIMD (#10072)
     VectorApiSupport.configureJVectorProvider();
   }
+
+  /** The indexes whose compaction gave up because another thread had the exclusive lock, see {@link #retryCompaction}. */
+  private final        Queue<IndexInternal> refusedCompactions = new ConcurrentLinkedQueue<>();
 
   /** What {@link #quiesceAsync()} hands back on a database that never created an async executor: nothing to park. */
   private static final AsyncQuiesce NO_ASYNC_TO_QUIESCE = () -> {
@@ -3885,6 +3891,74 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Takes the shared lock for the swap of an index compaction (issue #14339), from right before the swap until the schema on disk
+   * names the new file, so it never overlaps a schema change of another thread: the save of the swap is then not postponed by that
+   * change, and a commit the change makes does not land in a file the schema on disk does not name. Never waits, because the
+   * compaction holds the commit lock of the index, and can run on a worker of the asynchronous executor or hold the recording
+   * session of an HA leader: a schema change waits for all of these while it has the exclusive lock.
+   *
+   * @return {@code false} when another thread has the exclusive lock: the compaction gives up its round and calls
+   * {@link #retryCompaction} once the index can be scheduled again
+   */
+  public boolean tryLockForIndexSwap() {
+    FailPoints.hit(FailPoints.INDEX_BEFORE_SWAP);
+    if (!tryReadLock()) {
+      FailPoints.hit(FailPoints.INDEX_SWAP_REFUSED);
+      return false;
+    }
+    try {
+      FailPoints.hit(FailPoints.INDEX_SWAP_LOCKED);
+      return true;
+    } catch (final RuntimeException e) {
+      releaseReadLock();
+      throw e;
+    }
+  }
+
+  /** Releases the lock {@link #tryLockForIndexSwap()} took. */
+  public void unlockAfterIndexSwap() {
+    releaseReadLock();
+  }
+
+  /**
+   * Schedules again the compaction of {@code index} that {@link #tryLockForIndexSwap()} refused, as soon as the thread that has the
+   * exclusive lock releases it, or at once when it already has.
+   */
+  public void retryCompaction(final IndexInternal index) {
+    // Registered before the lock is asked for: a writer that ends in between finds it
+    refusedCompactions.add(index);
+    if (!tryReadLock())
+      return;
+    releaseReadLock();
+    scheduleRefusedCompactions();
+  }
+
+  /**
+   * Schedules the compactions that gave up because a thread had the exclusive lock. Called when that lock is released and, by an HA
+   * leader, when a recording session ends: a compaction is skipped while another session is open, and the one of a schema change
+   * outlives its exclusive lock.
+   */
+  public void scheduleRefusedCompactions() {
+    if (refusedCompactions.isEmpty() || isWriteLockedByCurrentThread() || fileManager.getRecordedChanges() != null)
+      return;
+
+    // Counted first: a compaction refused again while this runs is for the writer that refused it
+    for (int left = refusedCompactions.size(); left > 0; --left) {
+      final IndexInternal index = refusedCompactions.poll();
+      if (index == null)
+        return;
+      try {
+        if (index.isValid())
+          DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index);
+      } catch (final RuntimeException e) {
+        // Dropped meanwhile, or the database is closing: never a failure of the schema change that just ended
+        LogManager.instance().log(this, Level.FINE, "Cannot schedule again the compaction of index '%s': %s", null, index.getName(),
+            e.getMessage());
+      }
+    }
+  }
+
+  /**
    * Executes a callback in an exclusive lock.
    */
   @Override
@@ -3912,6 +3986,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     } finally {
       writeUnlock(writeLock);
+      scheduleRefusedCompactions();
     }
   }
 

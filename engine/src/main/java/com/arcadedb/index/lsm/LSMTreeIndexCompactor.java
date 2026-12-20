@@ -20,6 +20,7 @@ package com.arcadedb.index.lsm;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ImmutablePage;
@@ -179,6 +180,27 @@ public class LSMTreeIndexCompactor {
     final int fileId = lockedMutableFileId;
     lockedMutableFileId = -1;
     database.getTransactionManager().unlockFile(fileId, Thread.currentThread());
+  }
+
+  /**
+   * Swaps the result of the round in, unless another thread has the database to itself (issue #14339, see
+   * {@link LocalDatabase#tryLockForIndexSwap()}).
+   *
+   * @throws TimeoutException when it has: nothing was published, the caller undoes the round and {@link LSMTreeIndex#compact()}
+   *                          schedules another one
+   */
+  private static LSMTreeIndexMutable swap(final LSMTreeIndex mainIndex, final int startingFromPage,
+      final LSMTreeIndexCompacted compactedIndex) {
+    final LocalDatabase database = (LocalDatabase) mainIndex.getMutableIndex().getDatabase().getEmbedded();
+    if (!database.tryLockForIndexSwap()) {
+      mainIndex.setSwapRefused();
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: a schema change is in progress");
+    }
+    try {
+      return mainIndex.splitIndex(startingFromPage, compactedIndex);
+    } finally {
+      database.unlockAfterIndexSwap();
+    }
   }
 
   private boolean compactPages(final LSMTreeIndex mainIndex, final LSMTreeIndexMutable mutableIndex, final int lastPageToMerge,
@@ -472,7 +494,7 @@ public class LSMTreeIndexCompactor {
       // Issue #14462: the swap drops the source files, so the new file must be on the disk first. A failure here is before the
       // swap and drops the new file below
       mainIndex.makeCompactedFileDurable(newCompacted, 0);
-      mainIndex.splitIndex(lastPageToMerge + 1, newCompacted);
+      swap(mainIndex, lastPageToMerge + 1, newCompacted);
       releaseMutableFileLock(database);
       newCompacted.setEntryCount(streamWriter.getWrittenEntries());
       mainIndex.resetDeadEntriesSkippedSinceFullCompaction();
@@ -733,7 +755,7 @@ public class LSMTreeIndexCompactor {
     // Issue #14462: the swap drops the previous mutable file, so the series written above must be on the disk first. A failure
     // here is before the swap and rolls the round back (compactPages). The pages before the round were forced by their own
     mainIndex.makeCompactedFileDurable(compactedIndex, firstWrittenPage);
-    final LSMTreeIndexMutable newIndex = mainIndex.splitIndex(lastPageToMerge + 1, compactedIndex);
+    final LSMTreeIndexMutable newIndex = swap(mainIndex, lastPageToMerge + 1, compactedIndex);
     releaseMutableFileLock(database);
     compactedIndex.addEntries(streamWriter.getWrittenEntries());
 

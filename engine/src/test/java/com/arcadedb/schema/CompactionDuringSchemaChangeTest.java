@@ -1,0 +1,385 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndexCompacted;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.TreeSet;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+/**
+ * The swap of an index compaction never overlaps a schema change of another thread (issue #14339): its save would be postponed by the
+ * change, and a commit the change makes would land in a file the schema on disk does not name.
+ */
+class CompactionDuringSchemaChangeTest extends TestHelper {
+  /** A hang detector, never a latency bound: every wait below ends on an event. */
+  private static final Duration HANG       = Duration.ofSeconds(60);
+  private static final int      RECORDS    = 800;
+  private static final int      PAGE_SIZE  = 2_048;
+  private static final int      DIMENSIONS = 16;
+
+  enum Change {PLAIN_FRAME, FRAME_WITH_DROP, BULK_CHANGE}
+
+  @AfterEach
+  void cleanUp() {
+    FailPoints.disarmAll();
+    CrashImages.deleteAll();
+  }
+
+  @ParameterizedTest
+  @EnumSource(Change.class)
+  void aCommitOfTheSchemaChangeIsInTheIndexTheSchemaOnDiskNames(final Change change) throws Exception {
+    createIndexed("Doomed");
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+    final AtomicReference<Path> image = new AtomicReference<>();
+
+    during(change, () -> {
+      final TreeSet<String> files = CrashImages.files(databasePath());
+
+      assertThat(join(start(() -> kept.scheduleCompaction() && kept.compact()))).as("a compaction swapped").isFalse();
+
+      assertThat(filesOf(kept)).isEqualTo(oldFiles);
+      assertThat(CrashImages.files(databasePath())).as("files left by the round that gave up").isEqualTo(files);
+
+      database.transaction(() -> insert("Kept", RECORDS, 1));
+      image.set(CrashImages.now(database));
+    });
+
+    try (final DatabaseFactory imageFactory = new DatabaseFactory(image.get().toString()); final Database db = imageFactory.open()) {
+      assertThat(db.countType("Kept", false)).isEqualTo(RECORDS + 1);
+      assertThat(((TypeIndex) db.getSchema().getIndexByName("Kept[id]")).isValid()).isTrue();
+      assertThat(db.lookupByKey("Kept", "id", RECORDS).hasNext()).as("the index finds the record").isTrue();
+    }
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(RECORDS + 1);
+  }
+
+  @Test
+  void aRoundThatGivesUpLeavesTheCompactedFileAsItWas() throws Exception {
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    assertThat(kept.scheduleCompaction() && kept.compact()).isTrue();
+    database.transaction(() -> insert("Kept", RECORDS, RECORDS));
+    final List<String> oldFiles = filesOf(kept);
+
+    during(Change.PLAIN_FRAME, () -> {
+      flushed();
+      final TreeSet<String> files = CrashImages.files(databasePath());
+      final String compacted = compactedFiles(kept);
+
+      assertThat(join(start(() -> kept.scheduleCompaction() && kept.compact()))).as("a compaction swapped").isFalse();
+
+      flushed();
+      assertThat(CrashImages.files(databasePath())).isEqualTo(files);
+      assertThat(compactedFiles(kept)).as("page count and header page of the compacted files").isEqualTo(compacted);
+    });
+
+    // Nothing is written to the index from here on
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(2 * RECORDS);
+    reopenDatabase();
+    assertThat(index("Kept[id]").countEntries()).isEqualTo(2 * RECORDS);
+  }
+
+  /**
+   * The build of an index waits for the workers, in a bulk change with the database lock held, so a compaction on one of them must end
+   * without waiting for that lock.
+   */
+  @Test
+  void anIndexCreatedInABulkChangeDoesNotWaitForeverForAWorkerThatCompacts() throws Exception {
+    createIndexed("Kept");
+    database.getSchema().createDocumentType("Other").createProperty("id", Type.INTEGER);
+    database.transaction(() -> {
+      insert("Kept", 0, RECORDS);
+      insert("Other", 0, RECORDS);
+    });
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+    // A worker starts with a transaction open, whose commit would wait for the bulk change too: this closes it
+    database.async().waitCompletion();
+    final CountDownLatch beforeSwap = new CountDownLatch(1);
+    final CountDownLatch changeStarted = new CountDownLatch(1);
+    final CountDownLatch gaveUp = new CountDownLatch(1);
+    FailPoints.arm(FailPoints.INDEX_BEFORE_SWAP, point -> {
+      beforeSwap.countDown();
+      awaitLatch(changeStarted);
+    });
+    FailPoints.arm(FailPoints.INDEX_SWAP_REFUSED, point -> gaveUp.countDown());
+    for (final IndexInternal bucketIndex : kept.getIndexesOnBuckets())
+      ((DatabaseAsyncExecutorImpl) database.async()).compact(bucketIndex);
+    awaitLatch(beforeSwap);
+
+    final Task<Boolean> change = start(() -> {
+      database.getSchema().bulkChange(() -> {
+        changeStarted.countDown();
+        database.getSchema().getType("Other").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+      });
+      return true;
+    });
+    try {
+      assertThat(join(change)).isTrue();
+    } finally {
+      // Ends the wait for the workers if it hangs, and with it the lock the end of this test needs
+      change.thread().interrupt();
+    }
+
+    assertThat(gaveUp.getCount()).as("the compaction met the bulk change").isZero();
+    assertThat(index("Other[id]").countEntries()).isEqualTo(RECORDS);
+    awaitCompacted(kept, oldFiles);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aSchemaChangeThatStartsDuringASwapWaitsForItAndDoesNotPostponeItsSave(final boolean bulk) throws Exception {
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+    final AtomicReference<Task<Boolean>> change = new AtomicReference<>();
+    FailPoints.arm(FailPoints.INDEX_SWAP_LOCKED, point -> {
+      if (change.get() != null)
+        return;
+      change.set(start(() -> {
+        if (bulk)
+          database.getSchema().bulkChange(() -> database.getSchema().createDocumentType("Other"));
+        else
+          database.getSchema().createDocumentType("Other");
+        return true;
+      }));
+      await().atMost(HANG).until(() -> change.get().thread().getState() == Thread.State.WAITING);
+      assertThat(database.getSchema().existsType("Other")).isFalse();
+    });
+    // One bucket index only: the swap of the next one could be refused, by the change that waits here
+    final IndexInternal bucketIndex = kept.getIndexesOnBuckets()[0];
+
+    assertThat(join(start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact()))).isTrue();
+    assertThat(join(change.get())).isTrue();
+
+    assertThat(bucketIndex.getMostRecentFileName()).isNotEqualTo(oldFiles.getFirst());
+    assertThat(CrashImages.files(databasePath())).as("the replaced file").noneMatch(name -> name.startsWith(oldFiles.getFirst() + "."));
+    assertThat(filesInTheSchemaFile("Kept")).containsExactlyInAnyOrderElementsOf(filesOf(kept));
+    assertThat(database.getSchema().existsType("Other")).isTrue();
+  }
+
+  @Test
+  void aVectorCompactionDuringASchemaChangeKeepsTheDataFileTheSchemaNames() throws Exception {
+    database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 1").close();
+    database.command("sql", "CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS").close();
+    database.command("sql", """
+        CREATE INDEX ON Doc (embedding) LSM_VECTOR
+        METADATA {"dimensions": %d, "similarity": "EUCLIDEAN", "mutationsBeforeRebuild": 100000000, "inactivityRebuildTimeoutMs": 0}
+        """.formatted(DIMENSIONS)).close();
+    database.transaction(() -> {
+      for (int i = 0; i < 50; i++)
+        database.newDocument("Doc").set("id", i, "embedding", vector(i)).save();
+    });
+    final TypeIndex vectors = index("Doc[embedding]");
+    final List<String> oldFiles = filesOf(vectors);
+    final CountDownLatch beforeSwap = new CountDownLatch(1);
+    final CountDownLatch changeStarted = new CountDownLatch(1);
+    final CountDownLatch gaveUp = new CountDownLatch(1);
+    FailPoints.arm(FailPoints.INDEX_BEFORE_SWAP, point -> {
+      beforeSwap.countDown();
+      awaitLatch(changeStarted);
+    });
+    FailPoints.arm(FailPoints.INDEX_SWAP_REFUSED, point -> gaveUp.countDown());
+    final AtomicReference<Path> image = new AtomicReference<>();
+    // Started before the schema change: a vector compaction reads the records under the database lock before it writes the new file
+    final Task<Boolean> compaction = start(() -> vectors.scheduleCompaction() && vectors.compact());
+    awaitLatch(beforeSwap);
+
+    during(Change.PLAIN_FRAME, () -> {
+      changeStarted.countDown();
+      // Not joined here: after it gave up the swap it goes on with the graph, which reads the records under the same lock
+      await().atMost(HANG).until(() -> gaveUp.getCount() == 0 || !filesOf(vectors).equals(oldFiles));
+      assertThat(filesOf(vectors)).isEqualTo(oldFiles);
+
+      database.transaction(() -> database.newDocument("Doc").set("id", 50, "embedding", vector(50)).save());
+      image.set(CrashImages.now(database));
+    });
+
+    assertThat(join(compaction)).as("the compaction swapped").isFalse();
+    try (final DatabaseFactory imageFactory = new DatabaseFactory(image.get().toString()); final Database db = imageFactory.open()) {
+      assertThat(((TypeIndex) db.getSchema().getIndexByName("Doc[embedding]")).isValid()).isTrue();
+      assertThat(nearest(db, 50)).isEqualTo(50);
+    }
+
+    awaitCompacted(vectors, oldFiles);
+    assertThat(vectors.countEntries()).isEqualTo(51);
+    assertThat(nearest(database, 50)).isEqualTo(50);
+    assertThat(nearest(database, 7)).isEqualTo(7);
+  }
+
+  private void during(final Change change, final ThrowingRunnable body) {
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    final Callable<Object> callback = () -> {
+      if (change == Change.FRAME_WITH_DROP)
+        schema.dropIndex("Doomed[id]");
+      body.run();
+      return null;
+    };
+    if (change == Change.BULK_CHANGE)
+      schema.bulkChange(() -> {
+        try {
+          callback.call();
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+      });
+    else
+      schema.recordFileChanges(callback);
+  }
+
+  /** The round that gave up is repeated by itself: every bucket index gets new files, on disk and in the schema, and the old ones go. */
+  private void awaitCompacted(final TypeIndex index, final List<String> oldFiles) {
+    await().atMost(HANG).untilAsserted(() -> {
+      assertThat(filesOf(index)).doesNotContainAnyElementsOf(oldFiles);
+      assertThat(filesInTheSchemaFile(index.getTypeName())).containsExactlyInAnyOrderElementsOf(filesOf(index));
+      assertThat(CrashImages.files(databasePath())).noneMatch(name -> oldFiles.stream().anyMatch(old -> name.startsWith(old + ".")));
+      assertThat(index.isCompacting()).isFalse();
+    });
+  }
+
+  private void createIndexed(final String typeName) {
+    database.getSchema().buildDocumentType().withName(typeName).withTotalBuckets(2).create().createProperty("id", Type.INTEGER);
+    // Small pages: a compaction needs two of them in each bucket index, an automatic one ten
+    database.getSchema().buildTypeIndex(typeName, new String[] { "id" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true)
+        .withPageSize(PAGE_SIZE).create();
+  }
+
+  private void insert(final String typeName, final int from, final int count) {
+    for (int i = from; i < from + count; i++)
+      database.newDocument(typeName).set("id", i).save();
+  }
+
+  private TypeIndex index(final String name) {
+    return (TypeIndex) database.getSchema().getIndexByName(name);
+  }
+
+  private void flushed() {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    assertThat(db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+  }
+
+  private static String compactedFiles(final TypeIndex index) throws IOException {
+    final StringBuilder state = new StringBuilder();
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets()) {
+      final LSMTreeIndexCompacted compacted = ((LSMTreeIndex) bucketIndex).getMutableIndex().getSubIndex();
+      state.append(compacted.getName()).append(" pages=").append(compacted.getTotalPages()).append(" header=")
+          .append(Arrays.hashCode(Arrays.copyOf(Files.readAllBytes(Path.of(compacted.getComponentFile().getFilePath())), PAGE_SIZE)))
+          .append('\n');
+    }
+    return state.toString();
+  }
+
+  private static List<String> filesOf(final TypeIndex index) {
+    return Stream.of(index.getIndexesOnBuckets()).map(IndexInternal::getMostRecentFileName).toList();
+  }
+
+  /** The entry of a bucket index is keyed by its file. The name the index answers to, which a compaction does not change, is in it. */
+  private TreeSet<String> filesInTheSchemaFile(final String typeName) {
+    try {
+      return new TreeSet<>(new JSONObject(Files.readString(databasePath().resolve(LocalSchema.SCHEMA_FILE_NAME))).getJSONObject("types")
+          .getJSONObject(typeName).getJSONObject("indexes").keySet());
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private Path databasePath() {
+    return Path.of(getDatabasePath()).toAbsolutePath().normalize();
+  }
+
+  private static int nearest(final Database db, final int i) {
+    try (final ResultSet result = db.query("sql", "SELECT expand(vector.neighbors('Doc[embedding]', ?, 1))", (Object) vector(i))) {
+      return result.next().<Integer>getProperty("id");
+    }
+  }
+
+  private static float[] vector(final int i) {
+    final float[] vector = new float[DIMENSIONS];
+    for (int j = 0; j < DIMENSIONS; j++)
+      vector[j] = i + j * 0.1f;
+    return vector;
+  }
+
+  private static void awaitLatch(final CountDownLatch latch) {
+    try {
+      assertThat(latch.await(HANG.toMillis(), TimeUnit.MILLISECONDS)).as("the event happened").isTrue();
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static <T> Task<T> start(final Callable<T> callable) {
+    final FutureTask<T> result = new FutureTask<>(callable);
+    final Thread thread = new Thread(result);
+    thread.setDaemon(true);
+    thread.start();
+    return new Task<>(thread, result);
+  }
+
+  private static <T> T join(final Task<T> task) throws Exception {
+    return task.result().get(HANG.toMillis(), TimeUnit.MILLISECONDS);
+  }
+
+  private record Task<T>(Thread thread, FutureTask<T> result) {
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+}
