@@ -159,6 +159,12 @@ public class RWLockContext {
     }
   }
 
+  /** Whether the calling thread holds the exclusive lock. {@code true} too while locking is disabled: nothing excludes anybody then. */
+  public boolean isWriteLockedByCurrentThread() {
+    // A WRITER HOLDS EVERY STRIPE, SO ANY OF THEM ANSWERS
+    return !enableLocking || stripes[0].isWriteLockedByCurrentThread();
+  }
+
   protected void setLockingEnabled(final boolean enabled) {
     this.enableLocking = enabled;
   }

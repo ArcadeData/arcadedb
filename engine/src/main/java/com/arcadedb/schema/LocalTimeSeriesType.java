@@ -41,6 +41,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -482,9 +483,28 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    */
   void checkNoSealedFileInTheWay() {
     final File sealed = findSealedFile(name);
-    if (sealed != null)
+    // One whose deletion is queued is checked again by publishDropsInTheWay(), which deletes it first
+    if (sealed != null && !((DatabaseInternal) schema.getDatabase()).getFileManager().isPendingDrop(sealed.toPath()))
       throw new SchemaException("Cannot create the TIMESERIES type '" + name + "': the sealed file '" + sealed.getName()
           + "' already exists and its samples would be adopted by the new type. Remove or move the file and retry");
+  }
+
+  /**
+   * Publishes the drop of a former type of this name that is not published yet, before the store of this one takes the names of its
+   * files (issue #14339). The sealed files carry no file id, so one that is still on disk after that refuses the creation.
+   */
+  void publishDropsInTheWay() {
+    for (final String componentName : engineComponentNames(name))
+      schema.publishDropsInTheWayOf(componentName);
+
+    final String directory = schema.getDatabase().getDatabasePath() + File.separator;
+    for (int i = 0; i < engineShardCount(); i++)
+      schema.publishDropsInTheWayOf(Path.of(directory + TimeSeriesSealedStore.sealedFileNameFor(name, i)));
+
+    final File sealed = findSealedFile(name);
+    if (sealed != null)
+      throw new SchemaException("Cannot create the TIMESERIES type '" + name + "': the sealed file '" + sealed.getName()
+          + "' of a dropped type could not be deleted yet. Retry later");
   }
 
   /** The first sealed file of a type named {@code typeName} already on disk, or {@code null} when there is none. */

@@ -68,6 +68,17 @@ public final class FailPoints {
    * corrupted slot.
    */
   public static final String BUCKET_DELETE_RECORD  = "bucket.deleteRecord";
+  /**
+   * When a schema save is about to write the manifest of the files its schema no longer names (issue #14339). Reached, as the two
+   * points below, only by a save that has such files to delete.
+   */
+  public static final String SCHEMA_BEFORE_DROP_MANIFEST = "schema.beforeDropManifest";
+  /** The manifest of the dropped files is on disk, the schema without them is not. */
+  public static final String SCHEMA_AFTER_DROP_MANIFEST  = "schema.afterDropManifest";
+  /** The schema without the dropped files is on disk, the files are still there. */
+  public static final String SCHEMA_AFTER_DROP_PUBLISHED = "schema.afterDropPublished";
+  /** One of the dropped files was deleted, once per file. Not reached by a file whose deletion failed or a snapshot window took over. */
+  public static final String SCHEMA_AFTER_FILE_DELETED   = "schema.afterFileDeleted";
 
   /** Exit code of {@link #HALT}, the one a killed test child reports. */
   public static final int HALT_EXIT_CODE = 73;

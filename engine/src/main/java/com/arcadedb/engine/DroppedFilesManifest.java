@@ -59,6 +59,15 @@ public final class DroppedFilesManifest {
    * @param schemaChecksums the {@link #checksumOf} of every schema the drop of the file is published in
    */
   public record Entry(String path, List<String> schemaChecksums) {
+    /** The entry of the file at {@code path}, absolute and normalized as {@code databasePath} is. */
+    public static Entry of(final Path databasePath, final Path path, final List<String> schemaChecksums) {
+      return new Entry((path.startsWith(databasePath) ? databasePath.relativize(path) : path).toString(), schemaChecksums);
+    }
+
+    /** The absolute and normalized path of the file. */
+    public Path resolve(final Path databasePath) {
+      return databasePath.resolve(path).normalize();
+    }
   }
 
   private DroppedFilesManifest() {
@@ -97,17 +106,19 @@ public final class DroppedFilesManifest {
    * A listed file that is still on disk afterwards, because it could not be deleted or lies outside the directories of the
    * database, stays in the manifest for the next open.
    *
+   * @return the entries left in the manifest, which the next one written has to keep. Empty too when this did nothing
+   *
    * @throws IOException when the manifest was written in a format this version does not know, or cannot be replaced
    */
-  public static void recover(final DatabaseInternal database, final ComponentFile.MODE mode) throws IOException {
+  public static List<Entry> recover(final DatabaseInternal database, final ComponentFile.MODE mode) throws IOException {
     if (mode != ComponentFile.MODE.READ_WRITE)
-      return;
+      return List.of();
 
     final Path databasePath = Path.of(database.getDatabasePath()).toAbsolutePath().normalize();
     final Path manifestPath = databasePath.resolve(FILE_NAME);
     // A load also runs on a live database (HA full reload), where the files in the queue belong to the save that will delete them
     if (!Files.exists(manifestPath) || database.getFileManager().hasPendingDrops())
-      return;
+      return List.of();
 
     final List<Entry> entries = read(database, manifestPath);
     if (entries != null) {
@@ -115,10 +126,11 @@ public final class DroppedFilesManifest {
       if (!remaining.isEmpty()) {
         if (remaining.size() < entries.size())
           write(databasePath, remaining);
-        return;
+        return remaining;
       }
     }
     remove(databasePath);
+    return List.of();
   }
 
   /** @return {@code null} when the manifest was cut short */
@@ -167,7 +179,7 @@ public final class DroppedFilesManifest {
         continue;
       }
 
-      final Path path = databasePath.resolve(entry.path()).normalize();
+      final Path path = entry.resolve(databasePath);
       delete(database, databasePath, path, registeredFiles.get(path));
       // Not the outcome of the deletion: a snapshot window can have taken it over. And not Files.exists, which answers false too when
       // the directory denies access: only a file known to be gone leaves the manifest

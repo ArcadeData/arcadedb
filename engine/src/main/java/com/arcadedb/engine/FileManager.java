@@ -20,6 +20,7 @@ package com.arcadedb.engine;
 
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.File;
@@ -726,12 +727,15 @@ public class FileManager {
    */
   public boolean deletePendingDrops() {
     // One file per hold of the monitor, as dropFile() does, so a long queue does not block the other users of this manager
-    for (final Path path : getPendingDrops())
+    for (final Path path : getPendingDrops()) {
       synchronized (this) {
         final PendingDrop drop = pendingDrops.get(path);
-        if (drop != null && deletePendingDrop(path, drop))
-          pendingDrops.remove(path);
+        if (drop == null || !deletePendingDrop(path, drop))
+          continue;
+        pendingDrops.remove(path);
       }
+      FailPoints.hit(FailPoints.SCHEMA_AFTER_FILE_DELETED);
+    }
     return !hasPendingDrops();
   }
 
