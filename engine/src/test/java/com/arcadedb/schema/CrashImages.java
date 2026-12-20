@@ -197,11 +197,6 @@ public final class CrashImages {
   }
 
   /**
-   * The files of the database, without the ones every open and close writes again: the lock, the WAL, the statistics, the last
-   * transaction id, the old schema. The projection of a bucket is named by its directory, as a flush or a rebuild of it writes files of
-   * other names.
-   */
-  /**
    * The records of {@code typeName}, its subtypes left out, counted by reading them. Not {@code countType}, which answers the counter
    * a bucket keeps: a crash oracle has to see what the pages hold, not what a counter says they hold.
    */
@@ -214,6 +209,11 @@ public final class CrashImages {
     return count[0];
   }
 
+  /**
+   * The files of the database, without the ones every open and close writes again: the lock, the WAL, the statistics, the last
+   * transaction id, the old schema. The projection of a bucket is named by its directory, as a flush or a rebuild of it writes files of
+   * other names.
+   */
   public static TreeSet<String> files(final Path directory) {
     try (final Stream<Path> files = Files.walk(directory)) {
       final TreeSet<String> names = new TreeSet<>();

@@ -40,6 +40,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -61,6 +62,7 @@ class BackupLeavesOutADroppedSealedStoreTest {
   @AfterEach
   void clean() {
     FailPoints.disarmAll();
+    FullBackupFormat.afterSchemaCapturedForTesting = null;
     GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.reset();
     FileUtils.deleteRecursively(new File(DATABASE_PATH));
     FileUtils.deleteRecursively(new File(RESTORED_PATH));
@@ -91,6 +93,54 @@ class BackupLeavesOutADroppedSealedStoreTest {
       restored.command("sql", TS_DDL.formatted("Doomed")).close();
       assertThat(count(restored, "Doomed")).isZero();
       assertThat(count(restored, "Kept")).isEqualTo(100);
+    }
+    TestHelper.checkActiveDatabases();
+  }
+
+  /**
+   * The archive takes schema.json first. A drop still queued then is published by a save before the sealed stores are listed: the
+   * archived schema names the type, so its sealed file must be archived too. The drops to leave out are the ones published before.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aDropPublishedAfterTheSchemaWasArchivedKeepsItsSealedFile(final boolean snapshot) throws Exception {
+    GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(snapshot);
+
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      createWithSamples(database, "Kept");
+      createWithSamples(database, "Doomed");
+      FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+      try {
+        database.getSchema().dropType("Doomed");
+      } catch (final FailPoints.FailPointException expected) {
+        // The drop stands in memory, queued, and schema.json still names the type
+      } finally {
+        FailPoints.disarmAll();
+      }
+      assertThat(Files.readString(Path.of(DATABASE_PATH, "schema.json"))).contains("\"Doomed\"");
+      final AtomicBoolean saved = new AtomicBoolean();
+      FullBackupFormat.afterSchemaCapturedForTesting = () -> {
+        try {
+          database.getSchema().getEmbedded().saveConfigurationOrThrow();
+        } catch (final IOException e) {
+          throw new UncheckedIOException(e);
+        }
+        saved.set(true);
+      };
+
+      new Backup(database, BACKUP_FILE).setVerboseLevel(0).backupDatabase();
+
+      assertThat(saved).as("the save ran between the schema and the listing").isTrue();
+      assertThat(Files.readString(Path.of(DATABASE_PATH, "schema.json"))).doesNotContain("\"Doomed\"");
+    }
+
+    try (final ZipFile zip = new ZipFile(BACKUP_FILE)) {
+      assertThat(new String(zip.getInputStream(zip.getEntry("schema.json")).readAllBytes())).contains("\"Doomed\"");
+    }
+    assertThat(entriesOf(BACKUP_FILE)).contains("Kept_shard_0.ts.sealed", DROPPED);
+    new Restore(BACKUP_FILE, RESTORED_PATH).setVerboseLevel(0).restoreDatabase();
+    try (final DatabaseFactory factory = new DatabaseFactory(RESTORED_PATH); final Database restored = factory.open()) {
+      assertThat(count(restored, "Doomed")).isEqualTo(100);
     }
     TestHelper.checkActiveDatabases();
   }

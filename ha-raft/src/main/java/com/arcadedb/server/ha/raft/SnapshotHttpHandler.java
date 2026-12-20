@@ -101,6 +101,12 @@ import java.util.zip.ZipOutputStream;
 public class SnapshotHttpHandler implements HttpHandler {
 
   /**
+   * Test seam, {@code null} in production: called once the window has captured {@code schema.json} and before the sealed stores are
+   * listed, so a test can publish a drop in between (issue #14339).
+   */
+  static volatile Runnable afterWindowOpenedForTesting;
+
+  /**
    * How many snapshots this server serves at once, and the permits enforcing it.
    * <p>
    * Both used to be {@code static final}, sized at class-initialisation from the {@link GlobalConfiguration} enum -
@@ -596,9 +602,14 @@ public class SnapshotHttpHandler implements HttpHandler {
         // would mean hoisting the fallback's listing out of serveSnapshotZip and handing it to the streamer, and
         // the streamer is handed a null image on that branch precisely so a caller can tell the paths apart
         image = db.executeInReadLock(() -> {
+          // Before the window takes schema.json (issue #14339): a drop published after it is named by the shipped schema
+          final Set<Path> droppedBeforeT0 = db.getSchema().getEmbedded().getPublishedDropPaths();
           final PageSnapshot window = db.getPageManager().openSnapshot(db);
           try {
-            return new SnapshotImage(window, listSealedStoresOrFail(db, databaseName));
+            final Runnable windowHook = afterWindowOpenedForTesting;
+            if (windowHook != null)
+              windowHook.run();
+            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), droppedBeforeT0, databaseName));
           } catch (final RuntimeException | Error e) {
             // A WINDOW THAT NEVER REACHES A STREAMER IS NEVER CLOSED BY ONE: the finally below only covers the
             // image this block returns. SUPPRESSED RATHER THAN REPLACED - a close that fails on the way out must
@@ -1061,7 +1072,8 @@ public class SnapshotHttpHandler implements HttpHandler {
    * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
    */
   static List<ListedSealedStore> listSealedStoresOrFail(final DatabaseInternal db, final String databaseName) {
-    // #14339: not the sealed file of a dropped type that is still on disk, which the schema shipped beside it does not name
+    // #14339: not the sealed file of a dropped type that is still on disk, which the schema shipped beside it does not name. Only for a
+    // caller that reads schema.json AFTER this listing (the fallback of serveSnapshotZip): the window path takes the set before t0
     return listSealedStoresOrFail(new File(db.getDatabasePath()), db.getSchema().getEmbedded().getPublishedDropPaths(), databaseName);
   }
 

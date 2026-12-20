@@ -681,12 +681,7 @@ class SealedStoreSnapshotAndVerifyTest {
 
       try (final Database database = createDatabaseWithSealedStore()) {
         final DatabaseInternal db = (DatabaseInternal) database;
-        database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS 1");
-        database.transaction(() -> {
-          for (int i = 0; i < 100; i++)
-            database.command("sql", "INSERT INTO Doomed SET ts = ?, host = ?, value = ?", BASE_TS + i, "h", (double) i).close();
-        });
-        ((LocalTimeSeriesType) database.getSchema().getType("Doomed")).getEngine().compactAll();
+        createDoomed(database);
         final Path sealed = Path.of(db.getDatabasePath(), "Doomed_shard_0" + TimeSeriesSealedStore.FILE_EXTENSION);
         final Path aside = sealed.resolveSibling("aside");
         FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
@@ -717,6 +712,58 @@ class SealedStoreSnapshotAndVerifyTest {
           assertThat(names).doesNotContain(sealed.getFileName().toString());
         }
       }
+    }
+
+    /**
+     * Issue #14339: the window captures schema.json first. A drop still queued then is published by a save before the sealed stores are
+     * listed: the shipped schema names the type, so its sealed file must be shipped too. The drops to leave out are the ones published
+     * before the window.
+     */
+    @Test
+    void aDropPublishedAfterTheWindowOpenedKeepsItsSealedFileInTheShip() throws Exception {
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(true);
+
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        createDoomed(database);
+        FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+        try {
+          database.getSchema().dropType("Doomed");
+        } catch (final FailPoints.FailPointException expected) {
+          // The drop stands in memory, queued, and schema.json still names the type
+        } finally {
+          FailPoints.disarmAll();
+        }
+        final AtomicBoolean saved = new AtomicBoolean();
+        SnapshotHttpHandler.afterWindowOpenedForTesting = () -> {
+          try {
+            db.getSchema().getEmbedded().saveConfigurationOrThrow();
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          saved.set(true);
+        };
+        final List<String> names;
+        try {
+          names = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
+        } finally {
+          SnapshotHttpHandler.afterWindowOpenedForTesting = null;
+        }
+
+        assertThat(saved).as("the save ran between the window and the listing").isTrue();
+        assertThat(db.getSchema().getEmbedded().getPublishedDropPaths()).as("the save published the drop")
+            .contains(Path.of(db.getDatabasePath(), "Doomed_shard_0.ts.sealed").toAbsolutePath().normalize());
+        assertThat(names).contains(TYPE + "_shard_0.ts.sealed", "Doomed_shard_0.ts.sealed");
+      }
+    }
+
+    private void createDoomed(final Database database) throws Exception {
+      database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS 1");
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.command("sql", "INSERT INTO Doomed SET ts = ?, host = ?, value = ?", BASE_TS + i, "h", (double) i).close();
+      });
+      ((LocalTimeSeriesType) database.getSchema().getType("Doomed")).getEngine().compactAll();
     }
 
     /**

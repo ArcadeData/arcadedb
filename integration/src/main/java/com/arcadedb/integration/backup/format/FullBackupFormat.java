@@ -67,6 +67,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -93,6 +94,12 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * files are opened, so a test can run a graph persist between the window's t0 and the copy (issue #9917).
    */
   static volatile Runnable beforeVectorGraphSideFilesOpenForTesting;
+
+  /**
+   * Test seam, {@code null} in production: called once {@code schema.json} is taken (the window opened, or the file archived on the
+   * frozen-files path) and before the sealed stores are listed, so a test can publish a drop in between (issue #14339).
+   */
+  static volatile Runnable afterSchemaCapturedForTesting;
 
   /**
    * Whether this attempt has written a non-empty {@code schema.json} entry, set by the two methods that append
@@ -444,9 +451,15 @@ public class FullBackupFormat extends AbstractBackupFormat {
       // graphs listed are the ones the window is about to list, with no DROP INDEX in between. It adds two or three
       // file-attribute reads per vector graph to the time the lock is held, and opens nothing
       final Map<Integer, LSMVectorIndexGraphSideFiles> vectorGraphSideFiles = LSMVectorIndexGraphSideFiles.capture(database);
+      // BEFORE THE WINDOW TOO (issue #14339): a save can publish a queued drop after the window took schema.json, which still names
+      // the type. Taken first, the set can only leave a file in that is no longer needed, never out one the archived schema names
+      final Set<Path> droppedBeforeT0 = database.getSchema().getEmbedded().getPublishedDropPaths();
       final PageSnapshot window = database.getPageManager().openSnapshot(database);
       try {
-        return new SnapshotImage(window, listSealedStoresOrFail(), vectorGraphSideFiles);
+        final Runnable schemaHook = afterSchemaCapturedForTesting;
+        if (schemaHook != null)
+          schemaHook.run();
+        return new SnapshotImage(window, listSealedStoresOrFail(droppedBeforeT0), vectorGraphSideFiles);
       } catch (final RuntimeException | Error e) {
         try {
           window.close();
@@ -511,6 +524,8 @@ public class FullBackupFormat extends AbstractBackupFormat {
   /** The historical path: the data files are frozen by suspending page flushing and copied straight off the disk. */
   private long backupFromFrozenFiles(final BackupArchiveWriter archive) throws IOException {
     long origSize = 0L;
+    // Before schema.json is archived, as on the snapshot path (issue #14339)
+    final Set<Path> droppedBeforeTheSchema = database.getSchema().getEmbedded().getPublishedDropPaths();
     origSize += compressFile(archive, ((LocalDatabase) database.getEmbedded()).getConfigurationFile());
     final File schemaFile = ((LocalSchema) database.getSchema()).getConfigurationFile();
     origSize += compressFile(archive, schemaFile);
@@ -522,6 +537,9 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // been re-saved has no previous copy - which is also why it is deliberately NOT part of what
     // checkArchiveCarriesTheSchema() requires.
     origSize += compressFile(archive, new File(schemaFile.getParentFile(), LocalSchema.SCHEMA_PREV_FILE_NAME));
+    final Runnable schemaHook = afterSchemaCapturedForTesting;
+    if (schemaHook != null)
+      schemaHook.run();
     // THE CALLER'S PAUSE IS NOT RELEASED EARLY ON THIS PATH, UNLIKE THE SNAPSHOT ONE: HERE THE PAGE IMAGE IS THE
     // ON-DISK ONE THE FLUSH SUSPENSION IS FREEZING, SO IT IS ONLY FIXED FOR AS LONG AS THE SUSPENSION LASTS AND
     // THE PAUSE HAS TO SPAN THE WHOLE CALLBACK - WHICH THIS PATH ALREADY THROTTLES WRITERS FOR ANYWAY
@@ -529,7 +547,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // observation" guarantee the window path gets from its own frame (issue #7705). There is no t0 here: the page
     // image is the on-disk one the flush suspension is freezing, so the listing is coherent with it for as long as
     // both are held, and both are.
-    origSize += compressSealedStores(archive, listSealedStoresOrFail());
+    origSize += compressSealedStores(archive, listSealedStoresOrFail(droppedBeforeTheSchema));
 
     final Collection<ComponentFile> files = database.getFileManager().getFiles();
 
@@ -716,10 +734,10 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * declaring a TIMESERIES type with no sealed-store entry beside it, and report success. Refusing costs one
    * re-run; answering "none" costs a restore that cannot open the type.
    */
-  private List<ListedSealedStore> listSealedStoresOrFail() {
-    // #14339: not the sealed file of a dropped type that is still on disk, which the archived schema does not name
-    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()),
-        database.getSchema().getEmbedded().getPublishedDropPaths());
+  private List<ListedSealedStore> listSealedStoresOrFail(final Set<Path> leftOut) {
+    // #14339: not the sealed file of a type whose drop was published before schema.json was taken, which the archived schema does not
+    // name and which is still on disk
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()), leftOut);
     if (sealedFiles == null)
       throw new BackupException("Cannot list the directory of database '" + database.getName()
           + "' to archive its TimeSeries sealed stores: a backup taken on the assumption that there are none would "
