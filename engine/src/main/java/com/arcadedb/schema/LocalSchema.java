@@ -5250,6 +5250,7 @@ public class LocalSchema implements Schema {
    */
   private void openTimeSeriesEngine(final LocalTimeSeriesType tsType) {
     try {
+      tsType.releaseDroppedSealedFiles();
       tsType.initEngine();
     } catch (final IOException | SchemaException e) {
       // A SchemaException is the name of a stored type that the files of its engine cannot be built on (LocalTimeSeriesType.checkValidName),
@@ -7530,22 +7531,27 @@ public class LocalSchema implements Schema {
     if (dropsInManifest.equals(publishedDrops.keySet()))
       return;
 
-    final Path databaseDirectory = absoluteDatabasePath();
     try {
-      if (publishedDrops.isEmpty())
-        DroppedFilesManifest.remove(databaseDirectory);
-      else {
-        final List<DroppedFilesManifest.Entry> entries = new ArrayList<>(publishedDrops.size());
-        for (final Map.Entry<Path, List<String>> drop : publishedDrops.entrySet())
-          entries.add(DroppedFilesManifest.Entry.of(databaseDirectory, drop.getKey(), drop.getValue()));
-        DroppedFilesManifest.write(databaseDirectory, entries);
-      }
-      dropsInManifest.clear();
-      dropsInManifest.addAll(publishedDrops.keySet());
+      rewriteDroppedFilesManifest();
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
           "Cannot update the manifest of dropped files of database '%s': it still lists files that are gone", e, database.getName());
     }
+  }
+
+  /** Writes the manifest again with what is left to delete, or removes it when nothing is. It is on disk when this returns. */
+  private void rewriteDroppedFilesManifest() throws IOException {
+    final Path databaseDirectory = absoluteDatabasePath();
+    if (publishedDrops.isEmpty())
+      DroppedFilesManifest.remove(databaseDirectory);
+    else {
+      final List<DroppedFilesManifest.Entry> entries = new ArrayList<>(publishedDrops.size());
+      for (final Map.Entry<Path, List<String>> drop : publishedDrops.entrySet())
+        entries.add(DroppedFilesManifest.Entry.of(databaseDirectory, drop.getKey(), drop.getValue()));
+      DroppedFilesManifest.write(databaseDirectory, entries);
+    }
+    dropsInManifest.clear();
+    dropsInManifest.addAll(publishedDrops.keySet());
   }
 
   /**
@@ -7973,6 +7979,45 @@ public class LocalSchema implements Schema {
     if (isDroppedFile(path))
       throw new NeedRetryException("Cannot use the file name '" + path.getFileName()
           + "' because the dropped file of that name could not be cleaned up yet. Retry the statement later. Nothing was changed");
+  }
+
+  /**
+   * Gives the path of a sealed file this node dropped to the file a replicated change is about to put there (issue #14339). A follower
+   * cannot refuse a committed entry as {@link #publishDropsInTheWayOf(Path)} refuses a statement, so the path leaves the queue and the
+   * manifest instead, before anything is at it: the next open would delete the new file otherwise. When the manifest cannot be written
+   * again it is removed: the files it listed are then left on disk, which loses nothing.
+   *
+   * @param deleteLeftover whether the dropped file, if it is still there, is deleted first. {@code false} for a caller that replaces it
+   *
+   * @throws IOException when the leftover cannot be deleted, or the manifest can neither be written nor removed. The path stays listed
+   */
+  public synchronized void releaseDroppedSealedFile(final Path path, final boolean deleteLeftover) throws IOException {
+    if (!isDroppedFile(path))
+      return;
+
+    final Path absolutePath = path.toAbsolutePath().normalize();
+    if (deleteLeftover)
+      Files.deleteIfExists(absolutePath);
+
+    final List<String> checksums = publishedDrops.remove(absolutePath);
+    if (dropsInManifest.contains(absolutePath))
+      try {
+        rewriteDroppedFilesManifest();
+      } catch (final IOException e) {
+        try {
+          DroppedFilesManifest.remove(absoluteDatabasePath());
+        } catch (final IOException removal) {
+          if (checksums != null)
+            publishedDrops.put(absolutePath, checksums);
+          e.addSuppressed(removal);
+          throw e;
+        }
+        dropsInManifest.clear();
+        LogManager.instance().log(this, Level.WARNING,
+            "Removed the manifest of dropped files of database '%s', which could not be updated: a crash before the next schema change "
+                + "leaves the files it listed on disk", e, database.getName());
+      }
+    database.getFileManager().forgetSideFile(absolutePath);
   }
 
   /** Whether {@code path} is the one of a dropped file that is still on disk, or that the manifest on disk still lists. */

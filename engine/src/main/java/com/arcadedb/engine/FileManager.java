@@ -719,6 +719,14 @@ public class FileManager {
     return pendingDrops.containsKey(toQueuePath(path));
   }
 
+  /** Takes a side file out of the queue without deleting it: another file is about to take its path. */
+  public synchronized void forgetSideFile(final Path path) {
+    final Path queuePath = toQueuePath(path);
+    final PendingDrop drop = pendingDrops.get(queuePath);
+    if (drop != null && drop.file == null)
+      pendingDrops.remove(queuePath);
+  }
+
   /**
    * Deletes the queued files. One that cannot be deleted stays queued for the next call, and so does one an open snapshot window
    * took over, until the window has deleted it.

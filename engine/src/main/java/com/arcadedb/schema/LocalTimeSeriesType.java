@@ -509,9 +509,23 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
     for (final String componentName : engineComponentNames(typeName))
       schema.publishDropsInTheWayOf(componentName);
 
-    final String directory = schema.getDatabase().getDatabasePath() + File.separator;
     for (int i = 0; i < engineShardCount(); i++)
-      schema.publishDropsInTheWayOf(Path.of(directory + TimeSeriesSealedStore.sealedFileNameFor(typeName, i)));
+      schema.publishDropsInTheWayOf(sealedFilePath(typeName, i));
+  }
+
+  /**
+   * For a type a schema load brings: the creation that a follower applies did not go through {@link #publishDropsInTheWay()} here, so
+   * a sealed file of a former type of this name that this node dropped can still be listed, or on disk (issue #14339).
+   *
+   * @throws IOException when one could not be deleted: the engine must not open it
+   */
+  void releaseDroppedSealedFiles() throws IOException {
+    for (int i = 0; i < engineShardCount(); i++)
+      schema.releaseDroppedSealedFile(sealedFilePath(name, i), true);
+  }
+
+  private Path sealedFilePath(final String typeName, final int shardIndex) {
+    return Path.of(schema.getDatabase().getDatabasePath(), TimeSeriesSealedStore.sealedFileNameFor(typeName, shardIndex));
   }
 
   /** The first sealed file of a type named {@code typeName} already on disk, or {@code null} when there is none. */
