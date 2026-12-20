@@ -112,7 +112,8 @@ recovery runs:
    - the graph manifest and PQ files of a vector index, and the direct delete of its graph file that runs when the file still exists
      after `dropFile`, which would now always be true;
 
-   The COLUMNAR projection directories are already removed after the save, and swept at open. A test covers them.
+   The COLUMNAR projection directories are the exception: they are deleted during the statement, before the save. A projection is
+   derived from the records, so a crash there loses nothing: the next open rebuilds it. A test covers them.
 3. **Files held by a backup.** A snapshot window can take over a deletion (#6075). Such files stay in the manifest until they are
    gone.
 
