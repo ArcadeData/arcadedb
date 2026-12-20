@@ -21,6 +21,17 @@ package com.arcadedb.database.async;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
+/**
+ * Called on an asynchronous worker, inside its open batch. Usually that is the worker that created the edge; a bidirectional edge
+ * between committed vertices routed to two different workers is reported by the worker of its destination, once it wired the incoming
+ * side, while the edge record is still pending on the worker of the source.
+ * <p>
+ * A record the calling worker's batch created is not committed yet and is visible only to that worker until the batch commits: an
+ * asynchronous operation the callback issues on such a record ({@code newEdge} with it as an endpoint, {@code updateRecord},
+ * {@code deleteRecord}) runs on this same worker for that reason (issue #15486). Every other operation is routed as usual, by the
+ * buckets of its records. A pending record handed to another thread, or to another worker, cannot be used from there before its batch
+ * commits.
+ */
 @ExcludeFromJacocoGeneratedReport
 public interface NewEdgeCallback {
   void call(Edge newEdge, boolean createdSourceVertex, boolean createdDestinationVertex);

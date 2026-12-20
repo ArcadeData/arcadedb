@@ -1,0 +1,128 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.planner;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** The test-only observer of the openCypher plan decisions (#15724). */
+class CypherPlanningObserverTest extends TestHelper {
+  private final List<String>           events = new ArrayList<>();
+  /** A shadow run (#15724) keeps its observer installed for the whole run: restored after each test. */
+  private       CypherPlanningObserver previous;
+
+  @BeforeEach
+  void graph() {
+    database.getSchema().createVertexType("A");
+    database.getSchema().createVertexType("B");
+    database.getSchema().createEdgeType("R");
+    database.transaction(() -> {
+      for (int i = 0; i < 3; i++)
+        database.newVertex("A").set("id", i).save().newEdge("R", database.newVertex("B").set("id", i).save()).save();
+    });
+    previous = CypherPlanningObserver.installed();
+    CypherPlanningObserver.install(new CypherPlanningObserver() {
+      @Override
+      public void routed(final DatabaseInternal db, final CypherStatement statement, final Map<String, Object> parameters,
+          final String queryText, final LegacyRoute route, final OptimizerDecline decline, final boolean optimizerFailed,
+          final PhysicalPlan physicalPlan) {
+        events.add("routed:" + route + ":" + decline + ":" + (physicalPlan != null));
+      }
+
+      @Override
+      public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
+        events.add("gateless:" + site);
+      }
+    });
+  }
+
+  @AfterEach
+  void uninstall() {
+    CypherPlanningObserver.install(previous);
+  }
+
+  @Test
+  void hearsAnOptimizedStatement() {
+    rows("MATCH (a:A)-[:R]->(b:B) RETURN a");
+    assertThat(events).containsExactly("routed:null:null:true");
+  }
+
+  @Test
+  void hearsTheGateRoute() {
+    rows("OPTIONAL MATCH (n) RETURN n");
+    assertThat(events).containsExactly("routed:OPTIONAL_MATCH:null:false");
+  }
+
+  @Test
+  void hearsTheOptimizerDecline() {
+    rows("MATCH (a:A)-[:R]->(b), (a:B) RETURN b");
+    assertThat(events).containsExactly("routed:null:UNREPRESENTABLE_LABEL_SET:false");
+  }
+
+  @Test
+  void hearsACallBody() {
+    rows("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b");
+    assertThat(events).contains("gateless:CALL_SUBQUERY_BODY");
+  }
+
+  @Test
+  void hearsAnExistsBody() {
+    rows("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
+    assertThat(events).contains("gateless:EXISTS_COUNT_COLLECT_BODY");
+  }
+
+  @Test
+  void hearsEachUnionBranchThroughTheGate() {
+    rows("MATCH (a:A) RETURN a.id AS x UNION MATCH (b:B) RETURN b.id AS x");
+    assertThat(events).containsExactly("routed:null:null:true", "routed:null:null:true");
+  }
+
+  @Test
+  void rowsDoNotDependOnTheObserver() {
+    final String query = "MATCH (a:A) WHERE EXISTS { MATCH (a)-->() } RETURN a.id AS id ORDER BY id";
+    final List<Object> observed = rows(query);
+    CypherPlanningObserver.install(null);
+    assertThat(rows(query)).isEqualTo(observed).hasSize(3);
+  }
+
+  private List<Object> rows(final String query) {
+    final List<Object> rows = new ArrayList<>();
+    try (final ResultSet result = database.query("opencypher", query)) {
+      while (result.hasNext()) {
+        final Result row = result.next();
+        rows.add(row.toMap().toString());
+      }
+    }
+    return rows;
+  }
+}
