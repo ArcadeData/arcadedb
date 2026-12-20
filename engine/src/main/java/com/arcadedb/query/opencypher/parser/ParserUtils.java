@@ -324,7 +324,7 @@ public class ParserUtils {
    */
   public static LabelCheckExpression labelCheckOn(final String variable, final LabelPredicate predicate,
       final Cypher25Parser.LabelExpressionContext ctx) {
-    return new LabelCheckExpression(new VariableExpression(variable), predicate, variable + ctx.getText());
+    return new LabelCheckExpression(new VariableExpression(variable), predicate, variable + ctx.getText()).ofPattern();
   }
 
   /**
@@ -361,7 +361,7 @@ public class ParserUtils {
         LabelCheckExpression.LabelOperator.OR :
         LabelCheckExpression.LabelOperator.AND;
     return new LabelCheckExpression(new VariableExpression(variable), staticLabels, dynamicLabels, operator,
-        variable + ctx.getText());
+        variable + ctx.getText()).ofPattern();
   }
 
   /**

@@ -196,6 +196,8 @@ public class CypherOptimizer {
   public PhysicalPlan optimize() {
     decline = null;
     final PhysicalPlan plan = buildPhysicalPlan();
+    if (plan != null)
+      plan.setEstimatedForItsUser(statisticsProvider.isEstimatedForItsUser());
     if (plan != null && !statement.isReadOnly())
       readRangesFirstWhereWritten(plan.getRootOperator(), CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder()));
     return plan;

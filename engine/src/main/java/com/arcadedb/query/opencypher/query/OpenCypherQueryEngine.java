@@ -73,6 +73,7 @@ import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser.ParsedQuery;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
+import com.arcadedb.query.opencypher.planner.ReadPatternTypes;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -867,8 +868,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // Only use plan cache for normal execution (not explain/profile)
       final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
       // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
-      // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache
-      if (physicalPlan != null && !physicalPlan.readsAnUnavailableView() && !physicalPlan.passesOverAReadyView()) {
+      // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache. A
+      // plan estimated over the vertex types a user may read is neither reused for nor cached from a user who may not read them all
+      if (physicalPlan != null && !physicalPlan.readsAnUnavailableView() && !physicalPlan.passesOverAReadyView()
+          && physicalPlan.isSharedWithCurrentUser(execDb)) {
+        // As planning does: the plans are shared by every user of the database
+        ReadPatternTypes.checkReadable(execDb, physicalPlan.getReadTypes());
         // Reuse cached physical plan (avoids expensive statistics collection and optimization)
         plan = new CypherExecutionPlan(
             execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
@@ -883,7 +888,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           plan = planner.createExecutionPlan(configuration);
 
           // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
-          if (plan.getPhysicalPlan() != null) {
+          if (plan.getPhysicalPlan() != null && plan.getPhysicalPlan().isSharedWithCurrentUser(execDb)) {
             plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
             database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
           }

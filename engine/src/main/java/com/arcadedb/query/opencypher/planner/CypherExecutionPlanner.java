@@ -27,6 +27,7 @@ import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -88,7 +89,17 @@ public class CypherExecutionPlanner {
     // A pattern naming a time-series type would match nothing and answer as if the series held no samples (issue #10440).
     // Walked once over the whole statement, UNION branches and subquery bodies included
     TimeSeriesPatternGuard.check(database.getSchema(), statement);
-    return buildExecutionPlan(configuration);
+    // The types the statement reads are asked for here, once for both paths, and not where each of them opens a scan
+    final boolean userBound = SecurityHelper.currentUser(database) != null;
+    final String[] readTypes = userBound ? ReadPatternTypes.of(statement) : null;
+    if (userBound)
+      ReadPatternTypes.checkReadable(database, readTypes);
+
+    final CypherExecutionPlan plan = buildExecutionPlan(configuration);
+    // A physical plan may be reused by another user, who is asked for the same types
+    if (plan.getPhysicalPlan() != null)
+      plan.getPhysicalPlan().setReadTypes(userBound ? readTypes : ReadPatternTypes.of(statement));
+    return plan;
   }
 
   private CypherExecutionPlan buildExecutionPlan(final ContextConfiguration configuration) {
@@ -107,6 +118,9 @@ public class CypherExecutionPlanner {
     if (route == null) {
       try {
         physicalPlan = optimize();
+      } catch (final SecurityException e) {
+        // the user may not read what the plan needs: the answer to the statement, not a failure of the optimizer
+        throw e;
       } catch (final RuntimeException e) {
         if (GlobalConfiguration.OPENCYPHER_OPTIMIZER_STRICT.getValueAsBoolean())
           throw e;
