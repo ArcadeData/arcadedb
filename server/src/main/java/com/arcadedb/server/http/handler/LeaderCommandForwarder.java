@@ -27,6 +27,7 @@ import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.IdempotencyCache;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -348,7 +349,7 @@ public final class LeaderCommandForwarder {
     // for a forwarded-user assertion - an API token carries scopes that resolving the user by name on the leader would silently
     // discard - with the token proving the hop and deliberately no principal beside it, which is what keeps the leader
     // validating what the client actually sent (issue #7516).
-    final boolean sessionToken = authHeader != null && authHeader.startsWith("Bearer AU-");
+    final boolean sessionToken = carriesSessionToken(authHeader);
     // An Authorization header beside the pair was never checked on this node, so it is not relayed either
     final boolean namedByThisNode =
         sessionToken || exchange.getAttachment(AbstractServerHttpHandler.PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN) != null;
@@ -410,6 +411,19 @@ public final class LeaderCommandForwarder {
     final String holdLeaderId = LeaderForwardContext.holdLeaderId(intendedLeaderId, leaderIdBeforeDial, leaderIdAfterDial);
     return holdUnnamedNotTheLeaderRefusal(response, ha, holdLeaderId,
         httpServer.getServer().getConfiguration());
+  }
+
+  /**
+   * Whether an {@code Authorization} header value carries a per-node session token ({@code Bearer AU-...}). The scheme is read
+   * as the handler that authenticated the request read it, in any case ({@code RFC 9110 11.1}, issue #14600): a session token
+   * sent as {@code bearer AU-...} is accepted on this node, and relayed raw it would be one the leader has never heard of.
+   */
+  static boolean carriesSessionToken(final String authHeader) {
+    if (!AbstractServerHttpHandler.hasAuthorizationScheme(authHeader, AbstractServerHttpHandler.AUTHORIZATION_BEARER))
+      return false;
+    // The token is read exactly as the Bearer branch of AbstractServerHttpHandler reads it
+    return authHeader.substring(AbstractServerHttpHandler.AUTHORIZATION_BEARER.length()).trim()
+        .startsWith(HttpAuthSessionManager.TOKEN_PREFIX);
   }
 
   /**
