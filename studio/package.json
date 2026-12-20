@@ -1,6 +1,6 @@
 {
   "name": "arcadedb-studio",
-  "version": "26.12.1-SNAPSHOT",
+  "version": "27.1.1-SNAPSHOT",
   "description": "ArcadeDB Studio Frontend - Multi-Model Database Administration Interface",
   "main": "src/main/resources/static/index.html",
   "scripts": {
@@ -25,13 +25,13 @@
     "@popperjs/core": "^2.11.8",
     "bootstrap": "^5.3.9",
     "codemirror": "^5.65.21",
-    "cytoscape": "^3.35.0",
+    "cytoscape": "^3.35.1",
     "cytoscape-cxtmenu": "^3.5.0",
     "cytoscape-fcose": "^2.2.0",
     "cytoscape-node-html-label": "^1.2.2",
     "d3-force": "^3.0.1",
-    "datatables.net": "^3.1.6",
-    "datatables.net-bs5": "^3.1.6",
+    "datatables.net": "^3.1.8",
+    "datatables.net-bs5": "^3.1.8",
     "datatables.net-buttons": "^4.1.4",
     "datatables.net-buttons-bs5": "^4.1.4",
     "datatables.net-responsive": "^4.1.1",
@@ -41,7 +41,7 @@
     "echarts": "^6.1.0",
     "jquery": "^4.1.0",
     "swagger-ui-dist": "^5.36.0",
-    "sweetalert2": "^11.26.26"
+    "sweetalert2": "^11.26.28"
   },
   "devDependencies": {
     "copy-webpack-plugin": "^14.0.0",
@@ -51,7 +51,7 @@
     "style-loader": "^4.0.0",
     "url-loader": "^4.1.1",
     "webpack": "^5.113.0",
-    "webpack-cli": "^7.3.1"
+    "webpack-cli": "^7.3.3"
   },
   "overrides": {
     "ajv": "^8.20.0"

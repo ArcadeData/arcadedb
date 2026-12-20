@@ -597,10 +597,10 @@ class HttpSessionTransactionTest {
       final String sessionId = beginWithWitnesses();
       try {
         final HttpResponse<String> viaGet = send("GET",
-            "/query/" + getDatabaseName() + "/sql/" + encoded("SELECT fw9784.add() AS r"), sessionId, null, null);
+            "/query/" + getDatabaseName() + "/sql/" + encoded("SELECT `fw9784.add`() AS r"), sessionId, null, null);
         assertThat(viaGet.statusCode()).as("%s", viaGet.body()).isGreaterThanOrEqualTo(400);
         final HttpResponse<String> viaPost = send("POST", "/query/" + getDatabaseName(), sessionId, null,
-            json("SELECT fw9784.add() AS r", null, null));
+            json("SELECT `fw9784.add`() AS r", null, null));
         assertThat(viaPost.statusCode()).as("%s", viaPost.body()).isGreaterThanOrEqualTo(400);
 
         // exactly the three witnesses: the function wrote nothing, and the refusals did not roll anything back

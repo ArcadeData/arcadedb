@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -28,6 +30,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.opencypher.traversal.VariableLengthPathTraverser;
@@ -35,13 +38,17 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Represents a pattern predicate expression in a WHERE clause.
@@ -64,8 +71,21 @@ public class PatternPredicateExpression implements BooleanExpression {
   private final boolean parenthesizedVariable;
   // A one-hop pattern the edge list of the bound vertex answers without loading an edge (issue #11891)
   private final OneHopPattern oneHop;
-  // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issue #13124)
-  private final String[] namedVariables;
+  // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issues #13124, #13534)
+  private final String[] namedNodeVariables;
+  private final String[] namedRelationshipVariables;
+  // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
+  private volatile ExistsExpression existsSubquery;
+  // What the permission check of the types answered is kept under, for the rows of one execution only: the next may be another user's
+  private final String readableTypesKey;
+
+  /**
+   * The user may read the types of the pattern, asked while the schema had this many types: one a statement adds is asked too.
+   *
+   * @param walkRelationships whether the relationships each row matches are still to be asked
+   */
+  private record ReadableTypes(int types, boolean walkRelationships) {
+  }
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -75,9 +95,11 @@ public class PatternPredicateExpression implements BooleanExpression {
     this.pathPattern = pathPattern;
     this.isNegated = isNegated;
     this.patternText = patternText;
+    this.readableTypesKey = "patternPredicate.readableTypes " + patternText;
     this.parenthesizedVariable = computeParenthesizedVariable(pathPattern);
     this.oneHop = OneHopPattern.of(pathPattern);
-    this.namedVariables = namedVariablesOf(pathPattern);
+    this.namedNodeVariables = namedNodeVariablesOf(pathPattern);
+    this.namedRelationshipVariables = namedRelationshipVariablesOf(pathPattern);
   }
 
   @Override
@@ -116,12 +138,19 @@ public class PatternPredicateExpression implements BooleanExpression {
     return node.getVariable() != null && !node.hasLabels() && !node.hasProperties();
   }
 
-  private static String[] namedVariablesOf(final PathPattern pathPattern) {
+  private static String[] namedNodeVariablesOf(final PathPattern pathPattern) {
     if (pathPattern == null)
       return new String[0];
     final List<String> names = new ArrayList<>();
     for (int i = 0; i < pathPattern.getNodeCount(); i++)
       addNamed(names, pathPattern.getNode(i).getVariable());
+    return names.toArray(new String[0]);
+  }
+
+  private static String[] namedRelationshipVariablesOf(final PathPattern pathPattern) {
+    if (pathPattern == null)
+      return new String[0];
+    final List<String> names = new ArrayList<>();
     for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
       addNamed(names, pathPattern.getRelationship(i).getVariable());
     return names.toArray(new String[0]);
@@ -134,15 +163,28 @@ public class PatternPredicateExpression implements BooleanExpression {
 
   /**
    * Whether the pattern names a node or relationship variable the row carries with a null value, which is what an earlier
-   * OPTIONAL MATCH that matched nothing leaves. A null node is the end of no relationship, so no path can hold the
-   * pattern: it is false, and {@code NOT} of it true (issue #13124). A variable the row does not carry at all is unbound
-   * and stands for any node, as an anonymous one does.
+   * OPTIONAL MATCH that matched nothing leaves, or a node variable the row carries with a value that is not a node, such as a
+   * link or a string a WITH projected. A null node, or a value that is no node, is the end of no relationship, so no path can
+   * hold the pattern: it is false, and {@code NOT} of it true (issues #13124, #13534), as a {@code MATCH} of the same pattern
+   * finds nothing. A variable the row does not carry at all is unbound and stands for any node, as an anonymous one does.
    */
-  private boolean namesNullBoundVariable(final Result result) {
+  private boolean namesUnmatchableBoundVariable(final Result result) {
     if (result == null)
       return false;
-    for (final String variable : namedVariables)
+    for (final String variable : namedNodeVariables)
+      if (BoundNodeCheckStep.isUnmatchableNodeBinding(result, variable, result.getProperty(variable)))
+        return true;
+    for (final String variable : namedRelationshipVariables)
       if (result.getProperty(variable) == null && result.hasProperty(variable))
+        return true;
+    return false;
+  }
+
+  private boolean bindsARelationshipVariable(final Result result) {
+    if (result == null)
+      return false;
+    for (final String variable : namedRelationshipVariables)
+      if (result.hasProperty(variable))
         return true;
     return false;
   }
@@ -167,7 +209,7 @@ public class PatternPredicateExpression implements BooleanExpression {
       return false;
     }
 
-    if (namesNullBoundVariable(result))
+    if (namesUnmatchableBoundVariable(result))
       return false;
 
     // The edge walk below loads the relationship records, so the user's permission to read them is still asked
@@ -366,7 +408,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     // A relationship with no property map and no inline WHERE is decided by the edge segment alone: the neighbour RID sits
     // beside the edge RID, so no edge record is loaded to compare its endpoint (issue #9203)
     final boolean segmentOnly = relPattern == null
-        || (!relPattern.hasProperties() && relPattern.getPropertiesParameterName() == null && !relPattern.hasWhereExpression());
+        || (!relPattern.hasProperties() && !relPattern.hasWhereExpression());
     long walked = 0;
     WorkGuard guard = null;
 
@@ -582,16 +624,8 @@ public class PatternPredicateExpression implements BooleanExpression {
     if (relPattern == null || !relPattern.hasProperties())
       return true;
 
-    Map<String, Object> properties = relPattern.getProperties();
-    final String paramName = relPattern.getPropertiesParameterName();
-    if ((properties == null || properties.isEmpty()) && paramName != null && context != null && context.getInputParameters() != null) {
-      // Properties supplied as a bare parameter, e.g. -[:R $props]->
-      final Object paramValue = context.getInputParameters().get(paramName);
-      if (paramValue instanceof Map)
-        properties = (Map<String, Object>) paramValue;
-    }
-
-    return InlineProperties.matches(edge, properties, row, context);
+    // A bare parameter map, -[:R $props]->, never reaches here: the parser refuses it in a pattern expression (issue #15548)
+    return InlineProperties.matches(edge, relPattern.getProperties(), row, context);
   }
 
   /**
@@ -612,18 +646,145 @@ public class PatternPredicateExpression implements BooleanExpression {
   }
 
   /**
+   * Asks the current user's permission to read what a walk from the first node of the pattern reads, when only a later node is
+   * bound: the vertex types the first node can be of, the relationship types the pattern names, and for one that names none the
+   * relationships it would match. The plan starts from the bound node and reads neither the first node nor the relationship (issue
+   * #15730), so left to itself it would tell a user who may not read a type whether a vertex has a neighbour or a relationship of
+   * that type (issue #11891). A pattern the step-based plan still answers loads what it walks, which asks by itself.
+   */
+  private void checkScanOfTheFirstNodeReadable(final Result result, final CommandContext context) {
+    if (result == null || !isUncorrelatedStart(result) || !bindsANode(result))
+      return;
+    final NodePattern first = pathPattern.getNode(0);
+    if (first.hasDynamicLabels() || first.hasWhereExpression())
+      return;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
+      if (pathPattern.getRelationship(i).hasWhereExpression())
+        return;
+    final DatabaseInternal database = context.getDatabase();
+    if (SecurityHelper.currentUser(database) == null)
+      return;
+
+    final Schema schema = database.getSchema();
+    final int types = schema.getTypes().size();
+    ReadableTypes readable = (ReadableTypes) context.getCachedValue(readableTypesKey);
+    if (readable == null || readable.types != types) {
+      readable = new ReadableTypes(types, checkTypesReadable(database, first));
+      context.setCachedValue(readableTypesKey, readable);
+    }
+    if (readable.walkRelationships)
+      checkUntypedRelationshipsReadable(result, context, database);
+  }
+
+  /**
+   * Asks the permissions that do not depend on the row, and answers whether the relationships of each row are left to ask: the
+   * pattern names no type for one, and some relationship type is not readable.
+   */
+  private boolean checkTypesReadable(final DatabaseInternal database, final NodePattern first) {
+    final Schema schema = database.getSchema();
+    for (final DocumentType type : schema.getTypes())
+      if (type instanceof VertexType && (!first.hasLabels() || Labels.matches(type, first.getLabels(), first.isLabelDisjunction())))
+        checkReadable(database, type);
+
+    boolean untyped = false;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
+      final RelationshipPattern relationship = pathPattern.getRelationship(i);
+      untyped |= !relationship.hasTypes();
+      for (final String type : relationship.getTypes())
+        SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(type));
+    }
+    return untyped && !readsEveryEdgeType(database);
+  }
+
+  private static boolean readsEveryEdgeType(final DatabaseInternal database) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof EdgeType)
+        for (final int bucketId : type.getBucketIds(false))
+          if (!SecurityHelper.canAccessFile(database, bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+            return false;
+    return true;
+  }
+
+  /**
+   * The relationships of one hop are read off the edge list of the bound vertex, and each that leads to a first node the pattern
+   * accepts is asked of its bucket. A longer or variable-length pattern, or one over a type whose incoming side is not stored, is
+   * asked every relationship type.
+   */
+  private void checkUntypedRelationshipsReadable(final Result result, final CommandContext context, final DatabaseInternal database) {
+    final Schema schema = database.getSchema();
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    final Vertex.DIRECTION direction = switch (relationship.getDirection()) {
+      case OUT -> Vertex.DIRECTION.IN;
+      case IN -> Vertex.DIRECTION.OUT;
+      default -> Vertex.DIRECTION.BOTH;
+    };
+    final String[] anyType = new String[0];
+    if (pathPattern.getRelationshipCount() > 1 || relationship.isVariableLength()
+        || !(getVertexFromPattern(pathPattern.getNode(1), result) instanceof VertexInternal bound)
+        || IncomingEdgeLookup.isNeeded(context, database, direction, anyType)) {
+      for (final DocumentType type : schema.getTypes())
+        if (type instanceof EdgeType)
+          checkReadable(database, type);
+      return;
+    }
+
+    final NodePattern first = pathPattern.getNode(0);
+    final RID identity = bound.getIdentity();
+    long walked = 0;
+    WorkGuard guard = null;
+    final Iterator<Edge> edges = database.getGraphEngine().getEdgesKnowingEndpoints(bound, direction, anyType);
+    while (edges.hasNext()) {
+      guard = checkWalk(++walked, guard, context);
+      final Edge edge = edges.next();
+      final RID far = direction == Vertex.DIRECTION.IN || (direction == Vertex.DIRECTION.BOTH && !identity.equals(edge.getOut())) ?
+          edge.getOut() :
+          edge.getIn();
+      // A light edge has no record to read
+      if (edge.getIdentity().getPosition() >= 0 && (!first.hasLabels()
+          || Labels.matches(schema.getTypeByBucketId(far.getBucketId()), first.getLabels(), first.isLabelDisjunction())))
+        database.checkPermissionsOnFile(edge.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    }
+  }
+
+  private static void checkReadable(final DatabaseInternal database, final DocumentType type) {
+    for (final int bucketId : type.getBucketIds(false))
+      database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  private boolean bindsANode(final Result result) {
+    for (final String variable : namedNodeVariables)
+      if (result.getProperty(variable) instanceof Vertex)
+        return true;
+    return false;
+  }
+
+  /**
    * Evaluates the pattern predicate by delegating to a Cypher {@code EXISTS { MATCH ... }}
    * subquery. Outer-row variables referenced inside the pattern are pinned via parameters,
    * matching the semantics used by {@link ExistsExpression}.
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
-    if (patternText == null || patternText.isEmpty())
-      return false;
+    if (!bindsARelationshipVariable(result)) {
+      if (patternText == null || patternText.isEmpty())
+        return false;
+      checkScanOfTheFirstNodeReadable(result, context);
+      final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
+      return Boolean.TRUE.equals(exists.evaluate(result, context));
+    }
 
-    final String matchQuery = "MATCH " + patternText + " RETURN 1 LIMIT 1";
-    final ExistsExpression exists = new ExistsExpression(matchQuery, getText());
-    final Object value = exists.evaluate(result, context);
-    return Boolean.TRUE.equals(value);
+    // A pattern that names a relationship variable of the row runs from the pattern itself, with the row as the seed row, as an
+    // EXISTS { } body is. The text query above pins every outer variable it names with a node pattern, so a bound relationship
+    // variable refused itself with VariableTypeConflict (issue #14169)
+    ExistsExpression exists = existsSubquery;
+    if (exists == null) {
+      final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
+      final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0)));
+      final String text = "MATCH " + (patternText != null && !patternText.isEmpty() ? patternText : pathPattern.toString());
+      final CypherStatement body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
+          null, null, null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
+      existsSubquery = exists = new ExistsExpression(text + " RETURN true", getText(), body);
+    }
+    return Boolean.TRUE.equals(exists.evaluate(result, context));
   }
 
   @Override

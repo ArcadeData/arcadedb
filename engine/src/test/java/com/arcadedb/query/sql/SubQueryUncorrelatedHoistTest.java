@@ -199,6 +199,22 @@ class SubQueryUncorrelatedHoistTest extends TestHelper {
   }
 
   @Test
+  void aSubQueryCombinedWithAnAggregateRunsOnce() {
+    // issue #13378: the lifted sub-query is one value per execution, so it can be combined with an aggregate
+    final List<Result> grouped = run("SELECT g, sum(id) * " + MAX_ID + " AS s FROM T GROUP BY g ORDER BY g");
+    assertThat(grouped).hasSize(7);
+    for (final Result row : grouped) {
+      final int g = row.getProperty("g");
+      long expected = 0;
+      for (int i = 0; i < N; i++)
+        if (i % 7 == g)
+          expected += i;
+      assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(expected * (N - 1));
+    }
+    assertThat(calls.get()).as("the sub-query ran once, not once per row or per group").isEqualTo(1);
+  }
+
+  @Test
   void aCorrelatedSubQueryInsideParenthesesStillAnswersPerRow() {
     // the counting function sits in the sub-query's WHERE over the one-row M: one call per outer row
     final List<Result> rows = run(

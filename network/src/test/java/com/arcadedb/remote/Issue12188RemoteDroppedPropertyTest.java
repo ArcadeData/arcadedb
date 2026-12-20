@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
  * cleared stayed in force on the client.
  * <p>
  * The types are built from the records the server answers, with no connection: the end-to-end behaviour is covered by
- * {@code Issue12188RemoteDroppedPropertyIT}.
+ * {@code RemoteDatabaseClientApiIT.DroppedOrRenamedProperty}.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */

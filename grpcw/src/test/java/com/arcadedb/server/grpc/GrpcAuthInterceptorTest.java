@@ -45,6 +45,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -55,6 +56,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -162,6 +164,30 @@ class GrpcAuthInterceptorTest {
 
     // Handler's startCall should be invoked (call proceeds)
     verify(mockHandler).startCall(any(), any());
+    verify(mockCall, never()).close(any(), any());
+  }
+
+  // Regression for #14600: the scheme of the authorization header is case-insensitive (RFC 9110 11.1). "bearer <token>" fell
+  // through to the user and password headers and the call was closed as "Authentication required"
+  @Test
+  void aBearerTokenIsAcceptedWhateverTheCaseOfTheScheme() {
+    final ServerSecurityUser user = TestServerHelper.securityUser("testuser");
+    mockSecurity.returns("getUsers", Collections.singleton("testuser"));
+    mockSecurity.on("getUser", args -> "testuser".equals(args[0]) ? user : null);
+    final GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
+    when(mockMethodDescriptor.getFullMethodName()).thenReturn("com.arcadedb.grpc.ArcadeDbService/Query");
+
+    int accepted = 0;
+    for (final String scheme : new String[] { "bearer", "BEARER", "bEaReR" }) {
+      final Metadata headers = new Metadata();
+      headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER),
+          scheme + " " + sessionManager.createSession(user).getToken());
+      headers.put(Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER), "testdb");
+
+      interceptorWithSession.interceptCall(mockCall, headers, mockHandler);
+
+      verify(mockHandler, times(++accepted)).startCall(any(), any());
+    }
     verify(mockCall, never()).close(any(), any());
   }
 
@@ -302,6 +328,20 @@ class GrpcAuthInterceptorTest {
       return headers;
     }
 
+    /** The call carries the object its credential was verified as, which a long lived stream compares with later. */
+    @Test
+    void theCallCarriesTheUserItsCredentialWasVerifiedAs() {
+      final AtomicReference<ServerSecurityUser> carried = new AtomicReference<>();
+      when(handler.startCall(any(), any())).thenAnswer(invocation -> {
+        carried.set(GrpcAuthInterceptor.AUTHENTICATED_USER_KEY.get());
+        return null;
+      });
+
+      interceptor.interceptCall(call, basicAuthHeaders(null), handler);
+
+      assertThat(carried.get()).isSameAs(scopedUser);
+    }
+
     /**
      * The mock authenticates only at server level, exactly like a principal granted {@code graph7320}
      * and nothing else: any grant check against another name throws. Before the fix the interceptor
@@ -377,6 +417,21 @@ class GrpcAuthInterceptorTest {
 
       assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
       assertThat(status.getValue().getDescription()).contains("User/Password not valid");
+    }
+
+    /** A credential that security answers with no user is refused: there is nobody the call could run as. */
+    @Test
+    void aCredentialAnsweredWithNoUserIsRefused() {
+      security.returns("authenticate", null);
+
+      interceptor.interceptCall(call, basicAuthHeaders(null), handler);
+
+      final ArgumentCaptor<Status> status = ArgumentCaptor.forClass(Status.class);
+      verify(call).close(status.capture(), any());
+      verify(handler, never()).startCall(any(), any());
+
+      assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+      assertThat(status.getValue().getDescription()).isEqualTo("Invalid credentials");
     }
   }
 
