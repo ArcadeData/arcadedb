@@ -641,6 +641,12 @@ class OneHopPatternFastPathTest {
           return !deniedTypes.contains(typeName);
         }
 
+        /** The grants of this user never change. */
+        @Override
+        public Object getAccessState() {
+          return this;
+        }
+
         @Override
         public long getResultSetLimit() {
           return -1;

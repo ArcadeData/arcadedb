@@ -75,6 +75,8 @@ public class StatisticsProvider {
   // Database-scoped, shared across every StatisticsProvider (i.e. every CypherOptimizer/query) on this
   // database, so a hot edge type is not resampled on every plan (#5834).
   private final GraphStatisticsCache graphStatisticsCache;
+  // An estimate was made over the vertex types the current user may read, see isEstimatedForItsUser()
+  private       boolean              estimatedForItsUser;
 
   public StatisticsProvider(final DatabaseInternal database) {
     this.database = database;
@@ -312,6 +314,7 @@ public class StatisticsProvider {
   public long getReadableVertexCardinality() {
     if (database == null)
       return 0L;
+    estimatedForItsUser = true;
     long total = 0;
     for (final DocumentType type : database.getSchema().getTypes())
       if (type instanceof VertexType && SecurityHelper.isReadable(database, type))
@@ -321,6 +324,14 @@ public class StatisticsProvider {
           // readable in part only: one of its buckets refuses the count
         }
     return total;
+  }
+
+  /**
+   * Whether an estimate was made over the vertex types the current user may read, so that a user who may read others can be given
+   * another plan for the same statement.
+   */
+  public boolean isEstimatedForItsUser() {
+    return estimatedForItsUser;
   }
 
   /**
@@ -338,14 +349,15 @@ public class StatisticsProvider {
    * An index declared on a super type covers the vertices of the types under it. An estimate for the choice of the plan only: which
    * index answers which bucket is decided when the query runs.
    * <p>
-   * A type the user may not read that no index covers counts as walked, by one vertex, as its size is not theirs to know: the plan is
-   * cached for every user, and for the others the lookup walks the type.
+   * A type the user may not read that no index covers counts as walked, by one vertex, as its size is not theirs to know. A plan
+   * chosen by this estimate is shared only by the users who may read every vertex type, see {@link #isEstimatedForItsUser()}.
    *
    * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
    */
   public MultiTypeCover coverOfEveryVertexType(final BiPredicate<List<String>, Type[]> answers) {
     if (database == null)
       return null;
+    estimatedForItsUser = true;
     final Set<TypeIndex> sought = Collections.newSetFromMap(new IdentityHashMap<>());
     double rowsPerValue = 0;
     long walked = 0L;
@@ -459,8 +471,15 @@ public class StatisticsProvider {
     final Schema schema = database.getSchema();
     final boolean isEdgeType = schema.getTypeOrNull(relationshipType) instanceof EdgeType;
 
+    // With no labelled end to count, the degree is taken over the vertices the user may read. The statistics cache is shared by every
+    // user, so it holds only the one of those who may read them all
+    final boolean overReadableVertices = isEdgeType && recordCount(sourceVertexLabel) == 0 && recordCount(targetVertexLabel) == 0;
+    if (overReadableVertices)
+      estimatedForItsUser = true;
+
     final double avgDegree;
-    if (isEdgeType && graphStatisticsCache != null) {
+    if (isEdgeType && graphStatisticsCache != null
+        && (!overReadableVertices || SecurityHelper.canReadEveryVertexType(database))) {
       final long currentEdgeCount = database.countType(relationshipType, true);
       final long currentSourceCount = currentVertexTypeCount(sourceVertexLabel);
       final long currentTargetCount = currentVertexTypeCount(targetVertexLabel);
@@ -477,6 +496,12 @@ public class StatisticsProvider {
 
     averageDegreeCache.put(cacheKey, avgDegree);
     return avgDegree;
+  }
+
+  /** The records counted for a label by {@link #collectStatistics}, 0 for none. */
+  private long recordCount(final String vertexLabel) {
+    final TypeStatistics stats = vertexLabel != null ? getTypeStatistics(vertexLabel) : null;
+    return stats != null ? stats.getRecordCount() : 0L;
   }
 
   /**
@@ -499,22 +524,8 @@ public class StatisticsProvider {
     }
 
     // Get vertex counts
-    long sourceVertexCount = 0;
-    long targetVertexCount = 0;
-
-    if (sourceVertexLabel != null) {
-      final TypeStatistics sourceStats = getTypeStatistics(sourceVertexLabel);
-      if (sourceStats != null) {
-        sourceVertexCount = sourceStats.getRecordCount();
-      }
-    }
-
-    if (targetVertexLabel != null) {
-      final TypeStatistics targetStats = getTypeStatistics(targetVertexLabel);
-      if (targetStats != null) {
-        targetVertexCount = targetStats.getRecordCount();
-      }
-    }
+    final long sourceVertexCount = recordCount(sourceVertexLabel);
+    final long targetVertexCount = recordCount(targetVertexLabel);
 
     // If no vertex labels provided, estimate using all vertices
     if (sourceVertexCount == 0 && targetVertexCount == 0) {
