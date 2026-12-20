@@ -343,6 +343,19 @@ class FileManagerDeferredDropTest {
     assertThat(fileManager.existsFile(FILE_ID)).isTrue();
   }
 
+  /** A file left behind would share its id with the queued one, and a database with two files of one id does not open. */
+  @Test
+  void aRefusedFileWithTheIdOfAQueuedOneIsNotCreated() throws IOException {
+    register("T_0", FILE_ID);
+    dropDeferred(FILE_ID);
+
+    assertThatThrownBy(() -> register("T_1", FILE_ID)).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("waits for its deletion");
+
+    assertThat(pathOf("T_1", FILE_ID)).doesNotExist();
+    assertThat(pathOf("T_0", FILE_ID)).exists();
+  }
+
   private boolean dropDeferred(final int fileId) throws IOException {
     fileManager.beginDeferringDrops();
     try {

@@ -916,6 +916,8 @@ public class FileManager {
     synchronized (this) {
       file = fileIdMap.get(fileId);
       if (file == null) {
+        // Before the file is opened, which creates it on disk
+        checkIdIsNotPendingDrop(fileId, filePath);
         file = new PaginatedComponentFile(filePath, mode);
         registerFile(file);
         recordCreate(file);
@@ -1103,16 +1105,26 @@ public class FileManager {
     }
   }
 
+  /**
+   * Refuses the id of a queued file. {@link #newFileId()} never hands an id out twice, but a caller can name one, and the queued
+   * deletion could take the new file with it. Called while holding this monitor.
+   */
+  private void checkIdIsNotPendingDrop(final int fileId, final String filePath) {
+    for (final PendingDrop drop : pendingDrops.values())
+      if (drop.file != null && drop.file.getFileId() == fileId)
+        throw new IllegalArgumentException(
+            "Cannot register file '" + filePath + "' at position " + fileId + " because the dropped file '" + drop.file
+                + "' still waits for its deletion");
+  }
+
   private void registerFile(final ComponentFile file) {
     final int pos = file.getFileId();
-    // newFileId() never hands an id out twice, but a caller can name one: the queued deletion could take the new file with it
-    for (final PendingDrop drop : pendingDrops.values())
-      if (drop.file != null && drop.file.getFileId() == pos) {
-        file.close();
-        throw new IllegalArgumentException(
-            "Cannot register file '" + file + "' at position " + pos + " because the dropped file '" + drop.file
-                + "' still waits for its deletion");
-      }
+    try {
+      checkIdIsNotPendingDrop(pos, file.getFilePath());
+    } catch (final IllegalArgumentException e) {
+      file.close();
+      throw e;
+    }
     while (files.size() < pos + 1)
       files.add(null);
     final ComponentFile prev = files.get(pos);
