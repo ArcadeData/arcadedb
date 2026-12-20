@@ -79,6 +79,7 @@ class SchemaPresentationReadableWalkCensusTest {
       // THE READABLE WALK ITSELF
       Map.entry("security/SecurityHelper#readableTypes", "the readable walk itself: every type, filtered for the bound user"),
       Map.entry("security/SecurityHelper#canReadEveryType", "answers a yes/no on the grants of the user: describes no type"),
+      Map.entry("security/SecurityHelper#canReadEveryVertexType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
       // SCHEMA
       Map.entry("schema/Schema#hasUnidirectionalEdgeTypes", "answers a yes/no for the engine's own edge handling"),
@@ -133,12 +134,14 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/GraphAnalyticalView#registerChangeListeners", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#unlistedVertexBuckets", GAV_INTERNAL),
       // QUERY PLANNING AND EXECUTION
+      Map.entry("query/opencypher/Labels#areTypesDisjoint",
+          "query planning: answers whether a record can be of two types, to choose the relationships a plan tells apart; describes no "
+              + "type to the caller (issue #15731)"),
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkScanOfTheFirstNodeReadable", PATTERN_CHECK),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkTypesReadable", PATTERN_CHECK),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkUntypedRelationshipsReadable", PATTERN_CHECK),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#readsEveryEdgeType", PATTERN_CHECK),
-      Map.entry("query/opencypher/executor/HopEdgeTrackingAnalyzer#labelsAreTypeDisjoint", PLANNER),
       Map.entry("query/opencypher/executor/IdSeekValues#relationshipsHaveRecords",
           "query planning: answers whether any edge type holds lightweight edges, which a RID cannot fetch, to choose the id seek "
               + "or the walk; describes no type to the caller (issue #12134)"),
