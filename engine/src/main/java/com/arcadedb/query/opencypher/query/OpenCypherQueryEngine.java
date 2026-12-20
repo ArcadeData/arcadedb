@@ -30,6 +30,7 @@ import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
@@ -412,10 +413,19 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * statement as a write without executing it, such as Bolt in READ access mode: a dotted name no built-in answers counts as a
    * possible write, since it can be a user-defined function (issue #6418), and the refusal would name a write where the mistake
    * is the name (issue #13564). A statement whose names all resolve passes, whatever it writes.
+   * <p>
+   * The refusal is one of the compilation of {@code statement} ({@link ArcadeDBException#setCompiledStatement}, issue #15765).
+   *
+   * @param statement the text the caller gave the engine, which a refusal remembers
    */
-  public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database) {
-    CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-    CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
+  public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database, final String statement) {
+    try {
+      CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
+    } catch (final CommandParsingException | UnknownFunctionException e) {
+      e.setCompiledStatement(statement);
+      throw e;
+    }
   }
 
   /**

@@ -176,6 +176,14 @@ class ProductionModeErrorBodyIT extends BaseGraphServerTest {
     assertThat(body.toString()).doesNotContain("stored-secret-15765");
   }
 
+  // Regression: #15765
+  // The statement the engine compiles is the script with the closing semicolon the server adds, which the caller's text has not
+  @Test
+  void aScriptThatDoesNotParseIsAnsweredInFullWithOrWithoutItsClosingSemicolon() throws Exception {
+    assertThat(errorBodyOf(post("sqlscript", "SELECT FROM ) V")).getString("detail")).isNotBlank();
+    assertThat(errorBodyOf(post("sqlscript", "SELECT FROM ) V;")).getString("detail")).isNotBlank();
+  }
+
   // The server adds the closing semicolon of a script to what it parses, and the caller's text has none
   @Test
   void aScriptWithoutItsClosingSemicolonKeepsThePositionOfTheSyntaxError() throws Exception {

@@ -26,6 +26,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.concurrent.Callable;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -134,14 +135,35 @@ class Issue15765BoltProductionCompileErrorsIT extends BaseBoltServerTest {
     assertThat(failure.message()).contains("Variable 'm' not defined");
   }
 
+  /** A name nothing answers counts as a possible write, which READ access mode refuses: the refusal names the name, not the write. */
+  @Test
+  void unknownFunctionInReadAccessModeIsAnsweredInFullInProductionMode() throws Exception {
+    final BoltWireConnection.Summary failure = withMode("production", () -> run("RETURN nosuch.fn(1) AS x", Map.of("mode", "r")));
+
+    assertThat(failure.code()).isEqualTo(BoltErrorCodes.SYNTAX_ERROR);
+    assertThat(failure.message()).contains("Unknown function 'nosuch.fn'");
+  }
+
+  @Test
+  void unknownProcedureInReadAccessModeIsAnsweredInFullInProductionMode() throws Exception {
+    final BoltWireConnection.Summary failure = withMode("production", () -> run("CALL nosuch.proc() YIELD x RETURN x", Map.of("mode", "r")));
+
+    assertThat(failure.code()).isEqualTo(BoltErrorCodes.PROCEDURE_NOT_FOUND_ERROR);
+    assertThat(failure.message()).contains("Unknown procedure/function: nosuch.proc");
+  }
+
   private BoltWireConnection.Summary inProduction(final String query) throws Exception {
     return withMode("production", () -> run(query));
   }
 
-  /** The FAILURE of {@code query}: on RUN, or on the PULL that runs it. */
   private BoltWireConnection.Summary run(final String query) throws Exception {
+    return run(query, Map.of());
+  }
+
+  /** The FAILURE of {@code query}: on RUN, or on the PULL that runs it. */
+  private BoltWireConnection.Summary run(final String query, final Map<String, Object> extra) throws Exception {
     try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
-      bolt.run(query);
+      bolt.run(query, extra);
       BoltWireConnection.Summary summary = bolt.readSummary();
       if (summary.signature() == BoltMessage.SUCCESS) {
         bolt.pull(-1, -1);

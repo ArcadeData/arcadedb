@@ -157,6 +157,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   public static final AttachmentKey<String> COMMAND_TEXT = AttachmentKey.create(String.class);
   /**
+   * The command text as the server handed it to the engine, put when the handler changed what the caller sent: a script gets
+   * the closing semicolon it lacks. A failure of that statement names this text, not {@link #COMMAND_TEXT}, and is still the
+   * refusal of the caller's own statement (issue #15765).
+   */
+  public static final AttachmentKey<String> ENGINE_COMMAND_TEXT = AttachmentKey.create(String.class);
+  /**
    * The id the statement of this request has on the cluster peer that forwarded it here, from
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
    */
@@ -3295,7 +3301,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * a syntax error is. A failure raised while the statement runs is not one and stays concealed.
    */
   protected boolean isVerbose(final HttpServerExchange exchange, final Throwable e) {
-    return !isProductionMode() || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(COMMAND_TEXT));
+    return !isProductionMode() || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(COMMAND_TEXT))
+        || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(ENGINE_COMMAND_TEXT));
   }
 
   /**

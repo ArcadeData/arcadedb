@@ -1080,7 +1080,7 @@ public class BoltNetworkExecutor extends Thread {
         // ProcedureNotFound as outside READ mode and as Neo4j answers it, by the failure handling below (issue #13564). Only
         // on this way out, and from the cached parse: a statement whose names all resolve is refused as before
         OpenCypherQueryEngine.checkCalledNamesResolve(
-            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database);
+            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database, query);
         stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
