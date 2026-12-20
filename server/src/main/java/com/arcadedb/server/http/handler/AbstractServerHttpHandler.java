@@ -3288,6 +3288,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Whether the body of the failure {@code e} of this request carries the free-form {@code detail}: outside production mode, and
+   * in it when {@code e} is the refusal of the statement the request sent at compilation (it did not parse, or names a function,
+   * a procedure or a variable nothing answers, issue #15765). That message is built from the caller's own text and says what
+   * the caller needs to fix it, so it is answered in every mode, as {@link CommandParsingException#hasPosition the position} of
+   * a syntax error is. A failure raised while the statement runs is not one and stays concealed.
+   */
+  protected boolean isVerbose(final HttpServerExchange exchange, final Throwable e) {
+    return !isProductionMode() || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(COMMAND_TEXT));
+  }
+
+  /**
    * The arithmetic error - a 64-bit overflow or a division by zero (issue #5602) - anywhere in the cause chain, or
    * {@code null} when there is none. Returning the exception itself rather than a boolean lets the caller report
    * ArcadeDB's message ({@code long overflow}) instead of whatever the wrapper happened to say.
@@ -3320,7 +3331,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // Reuse the correlation id already echoed in the response header so operators can cross-reference a
     // concealed production error with the detailed server log entry.
     final String correlationId = exchange.getResponseHeaders().getFirst(REQUEST_ID_HEADER);
-    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId);
+    final String body = buildErrorBody(isVerbose(exchange, e), errorMessage, e, exceptionArgs, correlationId);
 
     if (afterResponse == null) {
       exchange.getResponseSender().send(body);
@@ -3399,7 +3410,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
     rebaseSyntaxErrorPosition(exchange, classification.reported());
-    final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
+    final JSONObject error = new JSONObject(buildErrorBody(isVerbose(exchange, classification.reported()), classification.message(),
         classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange)))
         .put("status", classification.status());
     if (classification.retryAfter() != null)
