@@ -291,6 +291,42 @@ class CompactionNewFileHeldUntilPublishedTest {
     }
   }
 
+  /**
+   * A compaction that meets the recording session of another schema change does not run: that session schedules it again when it
+   * ends. Otherwise only the next commit past the threshold would, and a compaction retried after a schema change refused its swap
+   * was lost when its retry met a second session.
+   */
+  // Regression for #14339
+  @Test
+  void aCompactionDeferredByAnotherRecordingSessionRunsWhenTheSessionEnds() throws Exception {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    broker.on("replicateSchema", args -> null);
+    leaderOver(broker);
+    final IndexInternal index = ((TypeIndex) leaderDb.getSchema().getIndexByName(INDEX_NAME)).getIndexesOnBuckets()[0];
+    final String oldFile = index.getMostRecentFileName();
+    final CountDownLatch inTheSession = new CountDownLatch(1);
+    final CountDownLatch endTheSession = new CountDownLatch(1);
+    final Future<?> session = racer.submit(() -> replicated.recordFileChanges(() -> {
+      inTheSession.countDown();
+      assertThat(endTheSession.await(HANG.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+      return null;
+    }));
+    try {
+      assertThat(inTheSession.await(HANG.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+
+      assertThat(index.scheduleCompaction()).isTrue();
+      assertThat(index.compact()).as("the compaction ran during another session").isFalse();
+      assertThat(index.getMostRecentFileName()).isEqualTo(oldFile);
+    } finally {
+      endTheSession.countDown();
+    }
+    session.get(HANG.toMillis(), TimeUnit.MILLISECONDS);
+
+    // Nothing is written to the index from here on
+    await().atMost(HANG).until(() -> !index.getMostRecentFileName().equals(oldFile) && !index.isCompacting());
+    assertThat(index.countEntries()).isEqualTo(RECORDS);
+  }
+
   private int waitersOnAnyOf(final Collection<Integer> fileIds) {
     int waiters = 0;
     for (final LockManager.LockStats lock : leaderDb.getTransactionManager().getLockStats())

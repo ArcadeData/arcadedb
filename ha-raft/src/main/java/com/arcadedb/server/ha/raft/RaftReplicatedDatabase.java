@@ -4852,6 +4852,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       HALog.log(this, HALog.DETAILED,
           "Skipping compaction for database '%s' because a recording session is in progress; will retry on next schedule",
           getName());
+      // Issue #14339: an index compaction is scheduled again when that session ends (it calls scheduleRefusedCompactions), not only
+      // by the next commit past its threshold, which may never come. A compaction retried after a schema change refused its swap was
+      // otherwise lost when a second session met its retry
+      proxied.deferCompactionToTheSessionEnd();
       return false;
     }
 

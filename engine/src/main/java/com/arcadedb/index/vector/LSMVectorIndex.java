@@ -12256,6 +12256,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // synthetic WAL ships the new component to followers atomically with the leader's commit. The compacted
         // pages are written synchronously, so the wait below is not what makes THEM durable: it is the guard that
         // the session ships nothing still pending from the rest of the rebuild (#4928).
+        // A mark left on this thread by a compaction that did not take it
+        ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
         final boolean success = database.getWrappedDatabaseInstance().runWithCompactionReplication(() -> {
           final int fileIdBefore = getFileId();
           buildGraphFromScratch(null, true);
@@ -12277,12 +12279,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // IGNORE IT, WILL RETRY LATER
         return false;
       } finally {
-        final boolean retry = swapRefused;
+        final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+        // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+        final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
         swapRefused = false;
         status.set(INDEX_STATUS.AVAILABLE);
         if (retry) {
           LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: a schema change is in progress", null, indexName);
-          ((LocalDatabase) database.getEmbedded()).retryCompaction(this);
+          local.retryCompaction(this);
         }
       }
 

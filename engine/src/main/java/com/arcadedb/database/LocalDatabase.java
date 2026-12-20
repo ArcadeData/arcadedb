@@ -240,6 +240,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /** The indexes whose compaction gave up because another thread had the exclusive lock, see {@link #retryCompaction}. */
   private final        Queue<IndexInternal> refusedCompactions = new ConcurrentLinkedQueue<>();
+  /** Set on the thread whose index compaction an HA leader deferred for a recording session in progress, see {@link #deferCompactionToTheSessionEnd}. */
+  private final        ThreadLocal<Boolean> compactionDeferredToTheSessionEnd = new ThreadLocal<>();
 
   /** What {@link #quiesceAsync()} hands back on a database that never created an async executor: nothing to park. */
   private static final AsyncQuiesce NO_ASYNC_TO_QUIESCE = () -> {
@@ -3933,6 +3935,24 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       return;
     releaseReadLock();
     scheduleRefusedCompactions();
+  }
+
+  /**
+   * Called by an HA leader that did not run the compaction asked on this thread because another recording session is in progress
+   * (issue #14339). That session schedules the refused compactions when it ends, so an index that takes the mark with
+   * {@link #takeCompactionDeferredToTheSessionEnd()} once it is available again is compacted then, rather than at the next commit past
+   * its threshold, which may never come: a retried compaction that met a second schedule change was otherwise lost.
+   */
+  public void deferCompactionToTheSessionEnd() {
+    compactionDeferredToTheSessionEnd.set(Boolean.TRUE);
+  }
+
+  /** Whether the compaction asked on this thread was deferred to the end of a recording session, and clears the mark. */
+  public boolean takeCompactionDeferredToTheSessionEnd() {
+    if (compactionDeferredToTheSessionEnd.get() == null)
+      return false;
+    compactionDeferredToTheSessionEnd.remove();
+    return true;
   }
 
   /**

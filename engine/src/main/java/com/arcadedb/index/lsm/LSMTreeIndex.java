@@ -567,6 +567,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
         return false;
       }
+      // A mark left on this thread by a compaction that did not take it
+      ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
       return database.getWrappedDatabaseInstance().runWithCompactionReplication(
           () -> new LSMTreeIndexCompactor().compact(this));
     } catch (final TimeoutException e) {
@@ -574,11 +576,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: %s", null, getName(), e.getMessage());
       return false;
     } finally {
-      final boolean retry = swapRefused;
+      final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+      // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+      final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
       swapRefused = false;
       status.set(INDEX_STATUS.AVAILABLE);
       if (retry)
-        ((LocalDatabase) database.getEmbedded()).retryCompaction(this);
+        local.retryCompaction(this);
     }
   }
 
