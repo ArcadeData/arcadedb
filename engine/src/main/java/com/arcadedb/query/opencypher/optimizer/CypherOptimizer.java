@@ -26,6 +26,7 @@ import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -49,7 +50,10 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
+import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
+import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
@@ -62,11 +66,14 @@ import com.arcadedb.query.opencypher.executor.operators.GAVExpandInto;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
+import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
+import com.arcadedb.query.opencypher.executor.operators.NoRowsOperator;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.executor.operators.RelationshipAnchor;
 import com.arcadedb.query.opencypher.executor.operators.SeekOrWalkExpand;
@@ -87,6 +94,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.OptimizationRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
@@ -158,6 +166,7 @@ public class CypherOptimizer {
   private final AnchorSelector     anchorSelector;
 
   private final List<OptimizationRule> rules;
+  private       OptimizerDecline       decline;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
@@ -186,7 +195,10 @@ public class CypherOptimizer {
    * operators can represent, in which case the caller falls back to the ordinary pipeline
    */
   public PhysicalPlan optimize() {
+    decline = null;
     final PhysicalPlan plan = buildPhysicalPlan();
+    if (plan != null)
+      plan.setEstimatedForItsUser(statisticsProvider.isEstimatedForItsUser());
     if (plan != null && !statement.isReadOnly())
       readRangesFirstWhereWritten(plan.getRootOperator(), CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder()));
     return plan;
@@ -212,6 +224,17 @@ public class CypherOptimizer {
       readRangesFirstWhereWritten(input, writes);
   }
 
+  /** Why the last {@link #optimize()} returned no plan, null when it returned one (#15724). */
+  public OptimizerDecline getDecline() {
+    return decline;
+  }
+
+  /** The only way a method of this class answers "no plan": it names the reason first (OptimizerDeclineCensusTest). */
+  private PhysicalPlan decline(final OptimizerDecline reason) {
+    decline = reason;
+    return null;
+  }
+
   private PhysicalPlan buildPhysicalPlan() {
     // 1. Build logical plan from AST
     final LogicalPlan logicalPlan = buildLogicalPlan();
@@ -219,17 +242,16 @@ public class CypherOptimizer {
     // 1a. A variable written in more than one pattern accumulates the labels of every occurrence, and
     // the merged set can be one no physical operator represents: a conjunction, whose composite type
     // name a vertex carrying a third label does not extend; a disjunction crossed with a further
-    // label; or no label at all, which would scan the type "V" the schema does not have and answer
-    // nothing. The planner's AST-level guard sees the occurrences one at a time and admits a query
+    // label. The planner's AST-level guard sees the occurrences one at a time and admits a query
     // whose merged sets it never looked at, so the decision is taken here - declining hands the query
     // to the ordinary pipeline, which evaluates the labels one by one (issue #6322).
     if (!logicalPlan.hasRepresentableLabelSets())
-      return null;
+      return decline(OptimizerDecline.UNREPRESENTABLE_LABEL_SET);
 
-    // 1b. A pattern that names no node at all - MATCH (:A), (:B), or (:A)-[:R]->(:B) - is left to the ordinary
-    // pipeline, as it always was: said here rather than left to the anchor selection refusing an empty plan
-    if (logicalPlan.getNodes().isEmpty())
-      return null;
+    // 1b. A conjunct of the WHERE that no row can satisfy (WHERE false, WHERE 1 = 2) leaves the whole pattern with nothing to match:
+    // no scan, expansion or join is planned for it, nor read when the plan runs (issue #15432)
+    if (hasUnsatisfiableConjunct(logicalPlan))
+      return noRowsPlan(logicalPlan);
 
     // 2. Collect runtime statistics
     final List<String> typeNames = extractTypeNames(logicalPlan);
@@ -244,7 +266,7 @@ public class CypherOptimizer {
 
     // A later MATCH clause can still be a single, disconnected node pattern even when an earlier
     // clause has relationships, e.g. "MATCH (n)-[:E]->(m) MATCH (x)" (issue #5810).
-    // shouldUseOptimizer() already admits this shape - a disconnected pattern is only accepted when
+    // legacyRoute() already admits this shape - a disconnected pattern is only accepted when
     // it is single-node, on the assumption it is "handled via CartesianProduct" - but until now
     // nothing here ever built one for it: such a node is a named node absent from every relationship,
     // so it must be excluded from anchor selection (it cannot seed an expansion chain) and joined back
@@ -265,9 +287,6 @@ public class CypherOptimizer {
 
     if (components.isEmpty()) {
       anchor = anchorSelector.selectAnchor(logicalPlan);
-      // No labelled node to start from (issue #11904): hasRepresentableLabelSets keeps a lone unlabelled node out of here already
-      if (anchor == null)
-        return null;
       anchorOperator = createAnchorOperator(anchor);
       rootOperator = anchorOperator;
     } else {
@@ -275,7 +294,7 @@ public class CypherOptimizer {
       anchorOperator = null;
       rootOperator = null;
       final Set<LogicalRelationship> needsEdgeTracking =
-          computeNeedsEdgeTracking(logicalPlan.getRelationships());
+          computeNeedsEdgeTracking(logicalPlan);
       final Map<LogicalRelationship, GraphTraversalProvider> gavTracked =
           computeGavTrackedRelationships(logicalPlan.getRelationships(), needsEdgeTracking);
       final int[] syntheticEdgeVarCounter = { 0 };
@@ -287,52 +306,35 @@ public class CypherOptimizer {
         excludedVariables.removeAll(component.variables());
 
         AnchorSelection componentAnchor = anchorSelector.selectAnchor(logicalPlan, excludedVariables);
-        // A component whose every node is unlabelled has nowhere to start from but a scan of every vertex type (issue #11904)
         if (componentAnchor == null)
-          return null;
+          throw new IllegalStateException("No node of the pattern " + component.variables() + " to start from");
         componentAnchor = validateAnchorForUnidirectionalEdges(componentAnchor, logicalPlan,
             component.relationships(), component.variables());
 
-        // Issue #6482: a label-disjunction node only seeds a NodeByLabelDisjunctionScan/IndexSeek when it
-        // IS the anchor. Any other node in this component that still carries a disjunction would be reached
-        // by ExpandAll/ExpandInto/VarLengthExpand, whose single targetLabel (addTargetLabelFilter) can only
-        // filter on the disjunction's first label - silently dropping rows that matched a later alternative.
-        // shouldUseOptimizer() admits the statement without knowing which node the cost-based selection
-        // above would land on, so verify it here, now that the concrete anchor is known, and decline the
-        // whole plan (falling back to the legacy pipeline, which evaluates every alternative correctly)
-        // rather than build an operator tree that would return an incomplete result.
-        PhysicalOperator nodeAnchorOperator = null;
-        ExpansionPlan nodeExpansion = null;
-        if (!hasUnanchoredLabelDisjunction(logicalPlan, component.variables(), Set.of(componentAnchor.getVariable()))) {
-          nodeAnchorOperator = createAnchorOperator(componentAnchor);
-          nodeExpansion = buildExpansionChain(logicalPlan, component.relationships(), componentAnchor, nodeAnchorOperator,
-              needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, null);
-        }
+        PhysicalOperator nodeAnchorOperator = createAnchorOperator(componentAnchor);
+        ExpansionPlan nodeExpansion = buildExpansionChain(logicalPlan, component.relationships(), componentAnchor, nodeAnchorOperator,
+            needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, null);
 
         // Issue #11481: a relationship whose type's index the WHERE clause pins can be a more selective start than any node. The
         // seek binds both endpoints and checks their labels, a disjunction included, so the plan is the cheaper of the two
         final EdgeSeedPlan edgeSeed = edgeIndexSeedFor(logicalPlan, component);
-        if (edgeSeed != null
-            && !hasUnanchoredLabelDisjunction(logicalPlan, component.variables(), Set.copyOf(edgeSeed.operator().getBoundVariables()))) {
+        if (edgeSeed != null) {
           final List<LogicalRelationship> rest = new ArrayList<>(component.relationships());
           rest.remove(edgeSeed.relationship());
           final ExpansionPlan seeded = buildExpansionChain(logicalPlan, rest, edgeSeed.anchor(), edgeSeed.operator(),
               needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, edgeSeed.relationship());
-          if (nodeExpansion == null || seeded.root().getEstimatedCost() < nodeExpansion.root().getEstimatedCost()) {
+          // A single hop that starts nowhere but in a scan of every vertex always starts from the relationship, as the step-based plan
+          // did (#15730): the seek or the scan of one type reads what the walk reaches after every vertex of the database
+          // So does one whose source has no label, where only a scan of the target's label is there to start from instead
+          final boolean walksEveryVertex = rest.isEmpty() && (nodeAnchorOperator instanceof AllNodesScan
+              || (edgeSeed.operator() instanceof EdgeTypeScan && isUnlabelled(logicalPlan, edgeSeed.relationship().getSourceVariable())
+              && (nodeAnchorOperator instanceof NodeByLabelScan || nodeAnchorOperator instanceof NodeByLabelDisjunctionScan)));
+          if (walksEveryVertex || seeded.root().getEstimatedCost() < nodeExpansion.root().getEstimatedCost()) {
             componentAnchor = edgeSeed.anchor();
             nodeAnchorOperator = edgeSeed.operator();
             nodeExpansion = seeded;
           }
         }
-        if (nodeExpansion == null)
-          return null;
-        // An unlabelled node is planned here for the index a labelled node offers the pattern (issue #11904). Started from a
-        // scan of a whole label, the pattern walks every vertex of it on either plan, and the step-based plan walked such an
-        // expansion as fast or faster (a two-hop chain from a 60,000-vertex label: 382 ms, against 413 ms for the same chain
-        // labelled on the optimizer's plan), so that plan is kept for it
-        if ((nodeAnchorOperator instanceof NodeByLabelScan || nodeAnchorOperator instanceof NodeByLabelDisjunctionScan)
-            && hasUnlabelledNode(logicalPlan, component.variables()))
-          return null;
 
         final PhysicalOperator componentAnchorOperator = nodeAnchorOperator;
         final ExpansionPlan expansion = nodeExpansion;
@@ -352,7 +354,13 @@ public class CypherOptimizer {
             componentAnchor, conjuncts -> {
               if (componentAnchorOperator instanceof NodeByLabelScan scan)
                 return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, scan::pushDownFilter);
+              if (componentAnchorOperator instanceof AllNodesScan scan)
+                return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, scan::pushDownFilter);
+              if (componentAnchorOperator instanceof MultiTypeNodeSeek seek)
+                return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, seek::pushDownFilter);
               if (componentAnchorOperator instanceof NodeIndexSeek seek)
+                return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, seek::pushDownFilter);
+              if (componentAnchorOperator instanceof NodeByIdSeek seek)
                 return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, seek::pushDownFilter);
               return conjuncts;
             }));
@@ -415,7 +423,9 @@ public class CypherOptimizer {
    * (issue #8422). Two anchors qualify:
    * <ul>
    *   <li>a range scan whose index keys, from the first, are the ORDER BY items: its rows come in that order in either
-   *   direction, and a null key never matches the range predicate the scan stands for;</li>
+   *   direction, and a null leading key never matches the range predicate the scan stands for. A null trailing key does, and
+   *   the index sorts it before every value where openCypher sorts it last, so every trailing ORDER BY key must be one no row
+   *   can lack: MANDATORY and NOTNULL, or required by an {@code IS NOT NULL} conjunct of the WHERE (#14775);</li>
    *   <li>a scan of a whole label with an index on the single ORDER BY item, and no predicate but, at most,
    *   {@code IS NOT NULL} on that item (#8724). The vertices with no key sort last ascending and first descending: when
    *   the index holds none, a scan of the label that keeps only them follows the index entries ascending and precedes
@@ -450,7 +460,7 @@ public class CypherOptimizer {
     if (ascending == null)
       return null;
 
-    if (!(database.getSchema().getType(label) instanceof VertexType type))
+    if (!(database.getSchema().getTypeOrNull(label) instanceof VertexType type))
       return null;
     for (final String property : orderedProperties) {
       final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
@@ -469,7 +479,30 @@ public class CypherOptimizer {
           || !indexProperties.subList(0, orderedProperties.size()).equals(orderedProperties)
           || !rangeScan.getPropertyName().equals(indexProperties.getFirst()))
         return null;
+      // The range keeps the null keys of the leading property out, not those of the others: the composite index sorts a null
+      // component before every value, where openCypher sorts it last ascending and first descending (issue #14775). Only a
+      // trailing property that no row the statement returns can hold null on keeps the index order
+      for (int i = 1; i < orderedProperties.size(); i++) {
+        final String trailing = orderedProperties.get(i);
+        if (!SelectExecutionPlanner.everyRecordHoldsAValue(type, trailing) && !excludesNullKeys(logicalPlan, variable, trailing))
+          return null;
+      }
       rangeScan.setIndexOrder(ascending, NodeIndexRangeScan.NullKeys.NONE);
+      // The scan with no bound is the walk that answers n.p IS NOT NULL (issue #12285): it holds exactly the vertices the filter
+      // above it keeps. Left there, the filter reads every vertex the walk passes over to test a property its index entry says is
+      // set, so a SKIP or a LIMIT loads the rows it drops (issue #11954)
+      if (rangeScan.getPredicates().isEmpty() && logicalPlan.getNodes().get(variable).getProperties().isEmpty()
+          && onlyExcludesNullKeys(logicalPlan, variable, rangeScan.getPropertyName())) {
+        // the filter the scan took, or the one above it: nothing else filters this node
+        if (rootOperator == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+        if (rootOperator instanceof FilterOperator filter && filter.getChild() == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+      }
       return rootOperator;
     }
 
@@ -487,13 +520,12 @@ public class CypherOptimizer {
       return null;
 
     final boolean nullKeysInIndex = index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX;
-    final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
-    if (schemaProperty == null)
+    if (type.getPolymorphicPropertyIfExists(property) == null)
       return null;
-    // MANDATORY makes the vertex carry the property and NOTNULL its value: NOTNULL alone leaves a vertex that never sets it,
-    // and such a vertex is not in the index either (issue #8701). The constraint is trusted as SQL trusts it: SQL ALTER PROPERTY
+    // MANDATORY makes the vertex carry the property and NOTNULL its value, on the label's type and on every type below it, whose
+    // vertices the label scan reads too (issues #8701, #14765). The constraint is trusted as SQL trusts it: SQL ALTER PROPERTY
     // refuses to add it over vertices that already violate it (#8943), so only the Java schema API can reach that state
-    final boolean everyVertexHasAKey = schemaProperty.isMandatory() && schemaProperty.isNotNull();
+    final boolean everyVertexHasAKey = SelectExecutionPlanner.everyRecordHoldsAValue(type, property);
 
     final NodeIndexRangeScan.NullKeys nullKeys;
     if (everyVertexHasAKey)
@@ -525,6 +557,26 @@ public class CypherOptimizer {
       if (!isNotNullOn(whereClause.getConditionExpression(), variable, property))
         return false;
     return true;
+  }
+
+  /**
+   * Whether a WHERE of the statement holds {@code variable.property IS NOT NULL} as a conjunct, among any others: no row it returns
+   * has a null value there.
+   */
+  private static boolean excludesNullKeys(final LogicalPlan logicalPlan, final String variable, final String property) {
+    for (final WhereClause whereClause : logicalPlan.getWhereFilters())
+      if (hasNotNullConjunct(whereClause.getConditionExpression(), variable, property))
+        return true;
+    return false;
+  }
+
+  private static boolean hasNotNullConjunct(final BooleanExpression expression, final String variable, final String property) {
+    if (expression instanceof BooleanWrapperExpression wrapper)
+      return hasNotNullConjunct(wrapper.getBooleanExpression(), variable, property);
+    if (expression instanceof LogicalExpression logical)
+      return logical.getOperator() == LogicalExpression.Operator.AND && (hasNotNullConjunct(logical.getLeft(), variable, property)
+          || hasNotNullConjunct(logical.getRight(), variable, property));
+    return isNotNullOn(expression, variable, property);
   }
 
   private static boolean isNotNullOn(final BooleanExpression expression, final String variable, final String property) {
@@ -713,6 +765,40 @@ public class CypherOptimizer {
     return variables;
   }
 
+  /**
+   * Whether a conjunct of the WHERE of a MATCH clause is made of literals alone and is not true: {@code WHERE false}, {@code WHERE null},
+   * {@code WHERE 1 = 2} (issue #15432). The clauses this optimizer plans are mandatory MATCH clauses joined by what they bind, so a
+   * conjunct no row satisfies leaves nothing to the rest of the statement, whichever MATCH clause it was written in.
+   * <p>
+   * Decided here only for what the text of the statement decides, since the plan is kept by the text and run with other parameters. A
+   * predicate that reads a parameter or calls a function is decided by the {@link FilterOperator}, once per execution.
+   */
+  private boolean hasUnsatisfiableConjunct(final LogicalPlan logicalPlan) {
+    BasicCommandContext context = null;
+    for (final BooleanExpression condition : whereConditions(logicalPlan)) {
+      if (context == null) {
+        context = new BasicCommandContext();
+        context.setDatabase(database);
+      }
+      if (RowIndependentPredicates.hasConjunctThatNeverHolds(condition, context))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * The plan that answers no row: the anchor is the first node of the pattern, for what reads it of a plan.
+   */
+  private static PhysicalPlan noRowsPlan(final LogicalPlan logicalPlan) {
+    final List<String> labels = new ArrayList<>();
+    for (final LogicalNode node : logicalPlan.getPatternNodes().values())
+      labels.addAll(node.getLabels());
+
+    final LogicalNode first = logicalPlan.getPatternNodes().values().iterator().next();
+    return new PhysicalPlan(logicalPlan, new AnchorSelection(first.getVariable(), first, 0, 0),
+        new NoRowsOperator("the WHERE has a conjunct no row satisfies", labels), 0, 0);
+  }
+
   private static List<BooleanExpression> whereConditions(final LogicalPlan logicalPlan) {
     final List<BooleanExpression> conditions = new ArrayList<>(logicalPlan.getWhereFilters().size());
     for (final WhereClause whereClause : logicalPlan.getWhereFilters())
@@ -778,9 +864,11 @@ public class CypherOptimizer {
   /**
    * Returns the relationships that must store their edge in the row so subsequent
    * same-clause hops can enforce Cypher relationship uniqueness. A hop is included
-   * when another hop in the same MATCH clause shares an edge type or either is untyped.
+   * when another hop in the same MATCH clause shares an edge type or either is untyped, unless the labels of their ends
+   * tell the two apart.
    */
-  private Set<LogicalRelationship> computeNeedsEdgeTracking(final List<LogicalRelationship> orderedRels) {
+  private Set<LogicalRelationship> computeNeedsEdgeTracking(final LogicalPlan logicalPlan) {
+    final List<LogicalRelationship> orderedRels = logicalPlan.getRelationships();
     if (orderedRels.size() <= 1)
       return Collections.emptySet();
 
@@ -792,12 +880,38 @@ public class CypherOptimizer {
     for (final List<LogicalRelationship> clauseRels : byClause.values()) {
       for (int left = 0; left < clauseRels.size(); left++)
         for (int right = left + 1; right < clauseRels.size(); right++)
-          if (relationshipTypesMayOverlap(clauseRels.get(left), clauseRels.get(right))) {
+          if (relationshipTypesMayOverlap(clauseRels.get(left), clauseRels.get(right))
+              && !endsAreDisjoint(logicalPlan, clauseRels.get(left), clauseRels.get(right))) {
             needs.add(clauseRels.get(left));
             needs.add(clauseRels.get(right));
           }
     }
     return needs;
+  }
+
+  /**
+   * Whether the labels of their ends prove that two hops never walk the same relationship: it has one start and one end, so the
+   * starts, or the ends, being of types no vertex shares is enough. The proof the step-based plan makes (#15731): a hop that
+   * needs no tracking follows the neighbours of a vertex without an object per relationship. Nothing is known of the start of an
+   * undirected hop, nor of the relationships in the middle of a variable-length one.
+   */
+  private boolean endsAreDisjoint(final LogicalPlan logicalPlan, final LogicalRelationship left, final LogicalRelationship right) {
+    if (left.isVariableLength() || right.isVariableLength() || left.getDirection() == Direction.BOTH
+        || right.getDirection() == Direction.BOTH)
+      return false;
+    final boolean leftOut = left.getDirection() == Direction.OUT;
+    final boolean rightOut = right.getDirection() == Direction.OUT;
+    return labelsAreDisjoint(logicalPlan, leftOut ? left.getSourceVariable() : left.getTargetVariable(),
+        rightOut ? right.getSourceVariable() : right.getTargetVariable())
+        || labelsAreDisjoint(logicalPlan, leftOut ? left.getTargetVariable() : left.getSourceVariable(),
+        rightOut ? right.getTargetVariable() : right.getSourceVariable());
+  }
+
+  private boolean labelsAreDisjoint(final LogicalPlan logicalPlan, final String variable1, final String variable2) {
+    final LogicalNode node1 = logicalPlan.getPatternNode(variable1);
+    final LogicalNode node2 = logicalPlan.getPatternNode(variable2);
+    return node1 != null && node2 != null && Labels.areDisjoint(database.getSchema(), node1.getLabels(), node1.isLabelDisjunction(),
+        node2.getLabels(), node2.isLabelDisjunction());
   }
 
   /** Edge subtypes overlap their supertypes just as exact type names do (issue #6310). */
@@ -814,16 +928,15 @@ public class CypherOptimizer {
   }
 
   /**
-   * Whether one edge can match both relationship types: the names are equal, or one type is a sub-type of the other,
-   * because a pattern on a type matches its sub-types' edges too (issues #6310, #8426). Shared with the count
-   * push-down, which must not call {@code [:K]} and {@code [:KC]} disjoint on the strength of their names.
+   * Whether one edge can match both relationship types: the names are equal, one type is a sub-type of the other, because a
+   * pattern on a type matches its sub-types' edges too (issues #6310, #8426), or a third type extends both (issue #15768). No edge
+   * matches a type the schema does not have. Shared with the count push-down, which must not call {@code [:K]} and {@code [:KC]}
+   * disjoint on the strength of their names.
    */
   public static boolean edgeTypesMayOverlap(final Schema schema, final String leftName, final String rightName) {
     if (leftName.equals(rightName))
       return true;
-    final DocumentType leftType = schema.getTypeOrNull(leftName);
-    final DocumentType rightType = schema.getTypeOrNull(rightName);
-    return leftType != null && rightType != null && (leftType.instanceOf(rightName) || rightType.instanceOf(leftName));
+    return schema.existsType(leftName) && schema.existsType(rightName) && !Labels.areTypesDisjoint(schema, leftName, rightName);
   }
 
   /** Partitions relationship patterns into deterministic node-connected components. */
@@ -916,42 +1029,6 @@ public class CypherOptimizer {
   }
 
   /**
-   * Returns {@code true} when some node in {@code componentVariables} other than {@code anchorVariable}
-   * carries a label disjunction (issue #6482). Such a node cannot be represented once it is not the
-   * anchor: it is reached by {@code ExpandAll}/{@code ExpandInto}/{@code VarLengthExpand}, and
-   * {@code addTargetLabelFilter} pushes only the disjunction's first label into those operators'
-   * single-label {@code targetLabel} field, which would silently filter out rows that matched a later
-   * alternative instead of raising an error.
-   *
-   * @param logicalPlan        the logical plan (for looking up each variable's {@link LogicalNode})
-   * @param componentVariables every node variable in the connected component the anchor was chosen for
-   * @param anchorVariable     the variable of the anchor {@link #buildExpansionChain} will expand from
-   * @return {@code true} if the plan is unsafe to build as-is and {@link #optimize()} should decline
-   * (return {@code null}) instead, falling back to the legacy pipeline
-   */
-  private boolean hasUnanchoredLabelDisjunction(final LogicalPlan logicalPlan, final Set<String> componentVariables,
-      final Set<String> anchorVariables) {
-    for (final String variable : componentVariables) {
-      if (anchorVariables.contains(variable))
-        continue;
-      final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node != null && node.isLabelDisjunction() && node.getLabels().size() > 1)
-        return true;
-    }
-    return false;
-  }
-
-  /** Whether some node of a component has no label (issue #11904). */
-  private static boolean hasUnlabelledNode(final LogicalPlan logicalPlan, final Set<String> componentVariables) {
-    for (final String variable : componentVariables) {
-      final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node != null && node.getLabels().isEmpty())
-        return true;
-    }
-    return false;
-  }
-
-  /**
    * A relationship the plan can start from by its type's index (issue #11481) or by a scan of its types (issue #11874), the operator
    * doing it and the anchor it stands for.
    */
@@ -959,8 +1036,9 @@ public class CypherOptimizer {
   }
 
   /**
-   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length, directed, named
-   * relationship whose key, or a leading prefix of it, the {@code WHERE} clause pins with row-independent equalities or
+   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length, named relationship,
+   * directed or not (an undirected one is bound in both orders of its endpoints, issue #13268), whose key, or a leading prefix of
+   * it, the {@code WHERE} clause pins with row-independent equalities or
    * {@code IN}-lists, over every type it names (see {@link EdgeIndexSeedPlanner}). The seek binds both endpoints and checks their
    * labels; the whole {@code WHERE} clause still filters above it, inline node maps included, which the logical plan lowered into it.
    * A relationship no index answers can still start the plan from a scan of its types, see {@link #edgeTypeScanSeedFor} (issue
@@ -977,12 +1055,23 @@ public class CypherOptimizer {
     EdgeSeedPlan best = null;
     for (final LogicalRelationship rel : component.relationships()) {
       final String relVar = rel.getVariable();
-      if (rel.isVariableLength() || !rel.hasTypes() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
+      if (rel.isVariableLength() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
         continue;
-      if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN)
+      // An undirected hop is sought by the index (issue #13268) or by id (issue #15225), both binding each edge in both orders of its
+      // endpoints. So does the scan of the types, which is taken for one that has an unlabelled endpoint (#15730)
+      final boolean undirected = rel.getDirection() == Direction.BOTH;
+      if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN && !undirected)
         continue;
       final RelationshipPattern pattern = rel.getPattern();
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
+        continue;
+
+      // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134). It is costed against the index
+      // of the relationship's type below rather than taken outright: a list of ids can name more edges than a unique key finds
+      final EdgeSeedPlan byId = edgeIdSeedFor(logicalPlan, rel);
+      if (byId != null && (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
+        best = byId;
+      if (!rel.hasTypes())
         continue;
 
       final Map<String, Object> predicates = new LinkedHashMap<>();
@@ -993,7 +1082,7 @@ public class CypherOptimizer {
       if (seeks == null) {
         // No index answers the predicates: a scan of the types does when the WHERE clause requires a property of the relationship,
         // or when the statement only aggregates properties of it
-        final EdgeSeedPlan scan = edgeTypeScanSeedFor(logicalPlan, rel);
+        final EdgeSeedPlan scan = undirected && !hasUnlabelledEndpoint(logicalPlan, rel) ? null : edgeTypeScanSeedFor(logicalPlan, rel);
         if (scan != null && (best == null || scan.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
           best = scan;
         continue;
@@ -1011,7 +1100,8 @@ public class CypherOptimizer {
       if (!wholeKeys && !statement.isReadOnly())
         continue;
 
-      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount);
+      // An undirected hop answers each edge in both orders of its endpoints
+      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount) * (undirected ? 2 : 1);
       // Each key is an index lookup; each edge found is read with its two endpoints, the work of an expansion step
       final double cost = keys * CostModel.INDEX_SEEK_COST
           + rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);
@@ -1032,16 +1122,55 @@ public class CypherOptimizer {
   }
 
   /**
+   * The seek by id of a relationship the {@code WHERE} clause pins with {@code elementId(r)} or {@code id(r)} (issue #12134), or
+   * null: not when one of its types (any type, for an untyped relationship) holds lightweight edges, which no RID fetches.
+   */
+  private EdgeSeedPlan edgeIdSeedFor(final LogicalPlan logicalPlan, final LogicalRelationship rel) {
+    InListValues ids = null;
+    for (final WhereClause where : logicalPlan.getWhereFilters()) {
+      ids = IdSeekValues.find(where.getConditionExpression(), rel.getVariable());
+      if (ids != null)
+        break;
+    }
+    if (ids == null || !IdSeekValues.relationshipsHaveRecords(database.getSchema(), rel.getTypes()))
+      return null;
+
+    // A list parameter is costed as a handful of ids; each is a record read with its two endpoints, and an undirected hop answers it
+    // in both orders of its endpoints
+    final long edges = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+    final long rows = edges * (rel.getDirection() == Direction.BOTH ? 2 : 1);
+    final double cost = edges * CostModel.INDEX_LOOKUP_COST_PER_ROW + rows * CostModel.EXPAND_COST_PER_ROW;
+    final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
+    final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
+    final EdgeIndexSeek operator = EdgeIndexSeek.byIds(ids, rel.getTypes(), rel.getDirection(), rel.getSourceVariable(),
+        rel.getVariable(), rel.getTargetVariable(),
+        source != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(source.getLabels(), source.isLabelDisjunction()) :
+            EdgeIndexSeedPlanner.EndpointFilter.NONE,
+        target != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(target.getLabels(), target.isLabelDisjunction()) :
+            EdgeIndexSeedPlanner.EndpointFilter.NONE,
+        database.getSchema(), cost, rows);
+    return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows));
+  }
+
+  /**
    * The scan of the types of a relationship as the start of its component (issue #11874), when no index answers its predicates but
    * the {@code WHERE} clause requires a property of it, which no light edge has, or the statement only aggregates properties of it
    * with aggregates that skip the null of a light edge (see {@link EdgeTypeScanPlanner}): the scan reads every edge of the types,
    * where a node anchor reads its vertices and expands their edges. The conjuncts that read only the relationship are checked on
-   * each edge before its endpoints are loaded; the whole {@code WHERE} clause still filters above. Left out in a statement that
-   * writes, which could meet in the buckets the edges its own writes add behind the scan.
+   * each edge before its endpoints are loaded, and the rest of the {@code WHERE} clause filters above. Left out in a statement that
+   * writes, which could meet in the buckets the edges its own writes add behind the scan, and for a source with no label that the
+   * {@code WHERE} clause or an inline map narrows: the walk from it reads only the edges of the vertices that pass, the rule of the
+   * step-based plan too ({@code MatchStepBuilder.isTypeScannableEndpoint}).
    */
   private EdgeSeedPlan edgeTypeScanSeedFor(final LogicalPlan logicalPlan, final LogicalRelationship rel) {
     if (!statement.isReadOnly())
       return null;
+    final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
+    if (source != null && source.getLabels().isEmpty())
+      for (final BooleanExpression condition : whereConditions(logicalPlan))
+        if (WhereClause.extractForVariables(condition, Set.of(rel.getSourceVariable())) != null)
+          return null;
+
     final String relVar = rel.getVariable();
     boolean filtered = false;
     final List<BooleanExpression> relationshipConjuncts = new ArrayList<>();
@@ -1059,13 +1188,14 @@ public class CypherOptimizer {
     for (final String edgeType : edgeTypes)
       edgeCount += statisticsProvider.getCardinality(edgeType);
     // With no predicate on the relationship every edge of the types is a row
-    final long rows = filtered || !relationshipConjuncts.isEmpty() ?
+    final long kept = filtered || !relationshipConjuncts.isEmpty() ?
         Math.max(1L, (long) (edgeCount * CostModel.SELECTIVITY_EQUALITY)) :
         Math.max(1L, edgeCount);
+    // An undirected hop answers each edge in both orders of its endpoints
+    final long rows = kept * (rel.getDirection() == Direction.BOTH ? 2 : 1);
     // Every edge of the types is read; each one kept is read with its two endpoints, the work of an expansion step
     final double cost = edgeCount * CostModel.SCAN_COST_PER_ROW + rows * CostModel.EXPAND_COST_PER_ROW;
 
-    final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
     final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
     final MatchEdgeByTypeScanStep.Pattern pattern = new MatchEdgeByTypeScanStep.Pattern(edgeTypes, rel.getDirection(),
         rel.getSourceVariable(), relVar, rel.getTargetVariable(),
@@ -1073,8 +1203,17 @@ public class CypherOptimizer {
             EdgeIndexSeedPlanner.EndpointFilter.NONE,
         target != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(target.getLabels(), target.isLabelDisjunction()) :
             EdgeIndexSeedPlanner.EndpointFilter.NONE);
-    final EdgeTypeScan operator = new EdgeTypeScan(pattern, EdgeTypeScanPlanner.and(relationshipConjuncts), cost, rows);
+    final EdgeTypeScan operator = new EdgeTypeScan(pattern, relationshipConjuncts, cost, rows);
     return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows));
+  }
+
+  private static boolean hasUnlabelledEndpoint(final LogicalPlan logicalPlan, final LogicalRelationship rel) {
+    return isUnlabelled(logicalPlan, rel.getSourceVariable()) || isUnlabelled(logicalPlan, rel.getTargetVariable());
+  }
+
+  private static boolean isUnlabelled(final LogicalPlan logicalPlan, final String variable) {
+    final LogicalNode node = logicalPlan.getPatternNode(variable);
+    return node == null || node.getLabels().isEmpty();
   }
 
   /**
@@ -1090,6 +1229,9 @@ public class CypherOptimizer {
    * graph. If the selected anchor cannot, we re-select the lowest-cost anchor among the nodes that
    * can. If none qualifies (disconnected / cyclic unidirectional pattern), the original anchor is
    * kept so the planner behaves as before rather than throwing.
+   * <p>
+   * A scan of every vertex replaces no index seek, and no scan when the schema has no unidirectional type for an untyped hop to
+   * select (#15730): the expansion looks up the incoming side no vertex stores (issue #8625).
    */
   private AnchorSelection validateAnchorForUnidirectionalEdges(final AnchorSelection anchor,
       final LogicalPlan logicalPlan, final List<LogicalRelationship> relationships,
@@ -1105,10 +1247,12 @@ public class CypherOptimizer {
     double lowestCost = Double.MAX_VALUE;
     for (final String variable : componentVariables) {
       final LogicalNode node = logicalPlan.getPatternNode(variable);
-      // an unlabelled node never anchors, see AnchorSelector#selectAnchor (issue #11904)
-      if (node == null || node.getLabels().isEmpty() || !anchorReachesAllNodes(variable, relationships, componentVariables))
+      if (node == null || !anchorReachesAllNodes(variable, relationships, componentVariables))
         continue;
       final AnchorSelection candidate = anchorSelector.evaluateNodeDirect(node, logicalPlan);
+      if (node.getLabels().isEmpty() && !AnchorSelector.isBoundedByAnIndex(candidate)
+          && (AnchorSelector.isBoundedByAnIndex(anchor) || !mayWalkAUnidirectionalEdge(relationships)))
+        continue;
       if (candidate.getEstimatedCost() < lowestCost) {
         lowestCost = candidate.getEstimatedCost();
         best = candidate;
@@ -1130,6 +1274,24 @@ public class CypherOptimizer {
         if (schema.getTypeOrNull(edgeTypeName) instanceof EdgeType et && !et.isBidirectional())
           return true;
     }
+    return false;
+  }
+
+  /** {@link #hasUnidirectionalEdge}, where an untyped hop counts only when the schema has a unidirectional type. */
+  private boolean mayWalkAUnidirectionalEdge(final List<LogicalRelationship> relationships) {
+    boolean untyped = false;
+    final List<LogicalRelationship> typed = new ArrayList<>(relationships.size());
+    for (final LogicalRelationship rel : relationships)
+      if (rel.getTypes().isEmpty())
+        untyped = true;
+      else
+        typed.add(rel);
+    if (hasUnidirectionalEdge(typed))
+      return true;
+    if (untyped)
+      for (final DocumentType type : database.getSchema().getTypes())
+        if (type instanceof EdgeType edgeType && !edgeType.isBidirectional())
+          return true;
     return false;
   }
 
@@ -1307,8 +1469,9 @@ public class CypherOptimizer {
       relVarsPerClause.computeIfAbsent(seeded.getClauseIndex(), k -> new HashSet<>()).add(seeded.getVariable());
 
     for (final LogicalRelationship rel : orderedRels) {
-      final Set<String> sameClausePreceding = relVarsPerClause.getOrDefault(
-          rel.getClauseIndex(), Collections.emptySet());
+      // A hop that can share its relationship with no other one has nothing to compare it with
+      final Set<String> sameClausePreceding = needsEdgeTracking.contains(rel) ?
+          relVarsPerClause.getOrDefault(rel.getClauseIndex(), Collections.emptySet()) : Collections.emptySet();
 
       // A relationship variable nobody reads is as good as anonymous: the hop can be walked
       // through the CSR adjacency view, which never materializes an edge object. The step-based
@@ -1736,12 +1899,22 @@ public class CypherOptimizer {
     for (final WhereClause whereClause : logicalPlan.getWhereFilters()) {
       BooleanExpression filterExpression = whereClause.getConditionExpression();
 
+      // The scan of the relationship's types decided its conjuncts on every row it passes on
+      if (anchorOperator instanceof EdgeTypeScan scan)
+        filterExpression = WhereClause.withoutConjuncts(filterExpression, scan.getDecidedConjuncts());
+
       // An index seek takes them too (issue #8537): its own equality is still evaluated, but once per seeked vertex
       // instead of once per row of the expansion above it
       if (anchorVariable != null) {
         if (anchorOperator instanceof NodeByLabelScan scan)
           filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, scan::pushDownFilter);
+        else if (anchorOperator instanceof AllNodesScan scan)
+          filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, scan::pushDownFilter);
+        else if (anchorOperator instanceof MultiTypeNodeSeek seek)
+          filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, seek::pushDownFilter);
         else if (anchorOperator instanceof NodeIndexSeek seek)
+          filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, seek::pushDownFilter);
+        else if (anchorOperator instanceof NodeByIdSeek seek)
           filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, seek::pushDownFilter);
         // a TEXT index search evaluates them once per candidate, the CONTAINS it was built from included (issue #13472)
         else if (anchorOperator instanceof NodeTextIndexSearch search)
@@ -2039,20 +2212,11 @@ public class CypherOptimizer {
       hopEdgeTypes[i] = gav.getEdgeTypes();
       hopTargetVars[i] = gav.getTargetVariable();
 
-      // Resolve target label to bucket IDs for fast filtering. A label matches its sub-types too (instanceOf, as
-      // ExpandAll does), so the table is the POLYMORPHIC bucket list. A label with no type matches nothing (#8377).
-      final String targetLabel = gav.getTargetLabel();
-      if (targetLabel != null) {
-        final var targetType = database.getSchema().getTypeOrNull(targetLabel);
-        if (targetType != null) {
-          final var buckets = targetType.getBuckets(true);
-          final int[] ids = new int[buckets.size()];
-          for (int b = 0; b < buckets.size(); b++)
-            ids[b] = buckets.get(b).getFileId();
-          hopTargetBuckets[i] = ids;
-        } else
-          hopTargetBuckets[i] = new int[0];
-      }
+      // Resolve target labels to bucket IDs for fast filtering. A label matches its sub-types too, as in ExpandAll, so
+      // the table holds their buckets as well. A label with no type matches nothing (#8377).
+      final TargetLabels targetLabels = gav.getTargetLabels();
+      if (targetLabels != null)
+        hopTargetBuckets[i] = targetLabels.bucketIds(database.getSchema());
     }
 
     // Source variable = innermost GAVExpandAll's source variable
@@ -2350,32 +2514,21 @@ public class CypherOptimizer {
     if (targetNode == null || !targetNode.hasLabels())
       return input;
 
-    // A label disjunction does not fit the single targetLabel of the expand operators: pushing its first label would drop the rows that matched a
-    // later alternative. Every other node that carries one made the plan decline (hasUnanchoredLabelDisjunction), so this one is the anchor, which
-    // the disjunction scan has already filtered on every alternative - when the hop ends where it started, as (n:A|C)-[*0..1]->(n) does, there is
-    // nothing left to check here.
-    if (targetNode.isLabelDisjunction() && targetNode.getLabels().size() > 1)
-      return input;
-
-    // Get the first label (for now we only support single labels)
-    final String targetLabel = targetNode.getFirstLabel();
-
-    if (targetLabel == null)
-      return input;
+    final TargetLabels targetLabels = TargetLabels.of(targetNode.getLabels());
 
     // Push label filter directly into the expand operator for early filtering
     // instead of wrapping with a separate FilterOperator (avoids materializing
     // rows that will be immediately discarded)
     if (input instanceof GAVExpandAll) {
-      ((GAVExpandAll) input).setTargetLabel(targetLabel);
+      ((GAVExpandAll) input).setTargetLabels(targetLabels);
       return input;
     }
     if (input instanceof ExpandAll) {
-      ((ExpandAll) input).setTargetLabel(targetLabel);
+      ((ExpandAll) input).setTargetLabels(targetLabels);
       return input;
     }
     if (input instanceof VarLengthExpand) {
-      ((VarLengthExpand) input).setTargetLabel(targetLabel);
+      ((VarLengthExpand) input).setTargetLabels(targetLabels);
       return input;
     }
 
@@ -2388,14 +2541,14 @@ public class CypherOptimizer {
         if (vertexObj instanceof Vertex) {
           final Vertex vertex = (Vertex) vertexObj;
           // the one definition of "carries the label": a virtual node (issue #12109) has no schema type to ask
-          return Labels.hasLabel(vertex, targetLabel);
+          return targetLabels.matches(vertex);
         }
         return false;
       }
 
       @Override
       public String getText() {
-        return "labels(" + expandTargetVariable + ") = ['" + targetLabel + "']";
+        return "labels(" + expandTargetVariable + ") = ['" + targetLabels + "']";
       }
     };
 

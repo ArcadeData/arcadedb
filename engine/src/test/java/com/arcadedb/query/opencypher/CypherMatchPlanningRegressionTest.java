@@ -611,18 +611,15 @@ class CypherMatchPlanningRegressionTest {
   /**
    * Regression test for issue #6482: a label-disjunction anchor with an incident relationship
    * ({@code MATCH (n:A|B {id: $x})-[:REL]->(m) RETURN m}) used to bail out of the cost-based optimizer
-   * for the whole statement - {@code CypherExecutionPlanner.shouldUseOptimizer()} refused any path where a
+   * for the whole statement - {@code CypherExecutionPlanner.legacyRoute()} refused any path where a
    * disjunction node had a relationship, even though the disjunction sits on the anchor and only the
    * anchor is served by {@code NodeByLabelDisjunctionScan}/{@code NodeByLabelDisjunctionIndexSeek} (issue
    * #6397). The query still returned correct rows through the legacy engine, just without the index-seek
    * speedup.
    * <p>
-   * Also pins the safety net this fix adds: when the disjunction is NOT on the anchor - it sits on a node
-   * reached by a relationship instead - the optimizer must still decline (fall back to the legacy engine)
-   * rather than build an {@code ExpandAll}/{@code ExpandInto} that can only filter on the disjunction's
-   * first label. {@link CypherLabelDisjunctionTest.LabelDisjunctionOnExpandedNode} already pins the end-to-end
-   * correctness of that shape; the assertions here additionally confirm those queries are not silently
-   * routed through the optimizer now that the AST-level gate has been relaxed.
+   * Also pins that a disjunction on a node reached by a relationship runs on the optimizer too, and that the
+   * expansion keeps every alternative and not the first one only (issue #15731).
+   * {@link CypherLabelDisjunctionTest.LabelDisjunctionOnExpandedNode} pins the rows of that shape.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
@@ -698,14 +695,13 @@ class CypherMatchPlanningRegressionTest {
     /**
      * The disjunction sits on the node a relationship expands INTO, not on the anchor. This is the shape
      * {@link CypherLabelDisjunctionTest.LabelDisjunctionOnExpandedNode} already pins end-to-end; this assertion
-     * additionally confirms the optimizer declines it (falls back to the legacy engine) instead of silently
-     * filtering on only the disjunction's first label via {@code addTargetLabelFilter}.
+     * additionally confirms that the optimizer runs it, testing every alternative on the reached node (#15731).
      */
     @Test
-    void disjunctionOnTheExpandedNodeDoesNotUseTheOptimizerButStaysCorrect() {
+    void disjunctionOnTheExpandedNodeRunsOnTheOptimizer() {
       final String query = "MATCH (m:Target6482)<-[:LINKS6482]-(n:Alpha6482|Bravo6482) RETURN n.id AS k ORDER BY k";
       final String plan = profilePlan(query);
-      assertThat(plan).as("plan\n%s", plan).doesNotContain("Execution Plan (Cost-Based Optimizer)");
+      assertThat(plan).as("plan\n%s", plan).contains("Execution Plan (Cost-Based Optimizer)");
 
       assertThat(ids(query)).containsExactly("a1", "b1");
     }

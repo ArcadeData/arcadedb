@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.optimizer.plan;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
@@ -27,6 +28,8 @@ import com.arcadedb.query.opencypher.executor.operators.GAVVarLengthExpand;
 import com.arcadedb.query.opencypher.executor.operators.NodeHashJoin;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.executor.operators.ValueHashJoin;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.Locale;
 
@@ -39,6 +42,7 @@ import java.util.Locale;
  */
 public class PhysicalPlan {
   private static final GraphTraversalProvider[] NO_VIEWS = new GraphTraversalProvider[0];
+  private static final String[]                 NO_TYPES = new String[0];
 
   private final LogicalPlan logicalPlan;
   private final AnchorSelection anchor;
@@ -50,6 +54,15 @@ public class PhysicalPlan {
   // The views the planner passed over because they were not ready, see passesOverAReadyView(). Set once, before the plan is put
   // in the plan cache; volatile so the threads reusing the plan see it whatever map the cache keeps plans in
   private volatile GraphTraversalProvider[] viewsPassedOver = NO_VIEWS;
+  // What is asked of a user who reuses the plan, see getReadTypes() and isSharedWithCurrentUser(). Set once, as the views are
+  private volatile String[] readTypes = NO_TYPES;
+  private volatile boolean  estimatedForItsUser;
+  // The last answer of isSharedWithCurrentUser(), as a statement run for each row of another one asks it every time
+  private volatile Sharing  lastSharing;
+
+  /** Whether the plan is shared with the users of an access state, see {@link SecurityDatabaseUser#getAccessState()}. */
+  private record Sharing(Object access, boolean shared) {
+  }
 
   public PhysicalPlan(final LogicalPlan logicalPlan, final AnchorSelection anchor,
                      final double totalEstimatedCost, final long totalEstimatedCardinality) {
@@ -163,6 +176,43 @@ public class PhysicalPlan {
     if (operator instanceof ValueHashJoin join && readsAnUnavailableView(join.getRight()))
       return true;
     return readsAnUnavailableView(operator.getChild());
+  }
+
+  /** Records the types the patterns of the statement read, as {@code ReadPatternTypes} finds them. */
+  public void setReadTypes(final String[] typeNames) {
+    this.readTypes = typeNames;
+  }
+
+  /** The types a user has to be granted the read of to run this plan. The array is not to be modified. */
+  public String[] getReadTypes() {
+    return readTypes;
+  }
+
+  /** Records whether an estimate the plan was chosen by covers only the vertex types its user may read. */
+  public void setEstimatedForItsUser(final boolean estimatedForItsUser) {
+    this.estimatedForItsUser = estimatedForItsUser;
+  }
+
+  /**
+   * Whether the plan is the one for the user bound to the database's context too: a pattern with no label is costed over the vertex
+   * types its user may read, so such a plan is shared only among the users who may read them all.
+   */
+  public boolean isSharedWithCurrentUser(final DatabaseInternal database) {
+    if (!estimatedForItsUser)
+      return true;
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    if (user == null)
+      return true;
+
+    // Read before the types are asked for: a change in between leaves an answer no later state matches
+    final Object access = user.getAccessState();
+    final Sharing last = lastSharing;
+    if (access != null && last != null && last.access == access)
+      return last.shared;
+    final boolean shared = SecurityHelper.canReadEveryVertexType(database);
+    if (access != null)
+      lastSharing = new Sharing(access, shared);
+    return shared;
   }
 
   /**

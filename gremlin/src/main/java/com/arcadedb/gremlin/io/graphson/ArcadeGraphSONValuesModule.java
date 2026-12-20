@@ -188,7 +188,7 @@ public class ArcadeGraphSONValuesModule extends TinkerPopJacksonModule {
 
   /**
    * {@code value} as ArcadeDB can store it: a ByteBuffer as its bytes, a Character as a string, a value of a type ArcadeDB
-   * has no storage for (a MonthDay, a Year, a Period, ...) as {@code fallback}, its text in the file, and the elements of a
+   * has no storage for (a MonthDay, a Year, ...) as {@code fallback}, its text in the file, and the elements of a
    * list or a map the same way, an unsupported one as its own text. Saving such a value would
    * otherwise drop the property without a word.
    */
