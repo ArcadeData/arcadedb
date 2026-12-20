@@ -32,6 +32,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesTagDictionary;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -486,8 +487,8 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    */
   void checkNoSealedFileInTheWay() {
     final File sealed = findSealedFile(name);
-    // One whose deletion is queued is checked again by publishDropsInTheWay(), which deletes it first
-    if (sealed != null && !((DatabaseInternal) schema.getDatabase()).getFileManager().isPendingDrop(sealed.toPath()))
+    // One of a dropped type is left to publishDropsInTheWay(), which deletes it first or refuses as long as it cannot
+    if (sealed != null && !schema.isDroppedFile(sealed.toPath()))
       throw new SchemaException("Cannot create the TIMESERIES type '" + name + "': the sealed file '" + sealed.getName()
           + "' already exists and its samples would be adopted by the new type. Remove or move the file and retry");
   }
@@ -495,14 +496,12 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   /**
    * Publishes the drop of a former type of this name that is not published yet, before the store of this one takes the names of its
    * files (issue #14339). The sealed files carry no file id, so one that is still on disk after that refuses the creation.
+   *
+   * @throws NeedRetryException when a file of the former type could not be deleted yet
    */
   void publishDropsInTheWay() {
     publishDropsInTheWayOf(name);
-
-    final File sealed = findSealedFile(name);
-    if (sealed != null)
-      throw new SchemaException("Cannot create the TIMESERIES type '" + name + "': the sealed file '" + sealed.getName()
-          + "' of a dropped type could not be deleted yet. Retry later");
+    checkNoSealedFileInTheWay();
   }
 
   /** Publishes, and so deletes, the queued files that carry a name the engine of a type named {@code typeName} would use. */

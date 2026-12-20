@@ -19,24 +19,35 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.PageSnapshot;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarStore;
 import com.arcadedb.index.columnar.FacetOracle;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * As {@link DropTypeCrashTest}, for the types and indexes that keep files the {@code FileManager} does not know (issue #14339): a
@@ -141,17 +152,227 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(filesOf(DroppedFilesManifest.FILE_NAME)).isEmpty();
   }
 
+  /** A backup keeps the component files of the dropped type, so its manifest outlives the deletion of the sealed ones. */
+  @Test
+  void aTypeThatTakesTheNameOfADroppedOneKeepsItsSamplesWhileABackupRuns() {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    try (final PageSnapshot window = openWindow()) {
+      assertTheRenamedTypeKeepsItsSamples(() -> {
+      });
+    }
+  }
+
+  @Test
+  void aTypeThatTakesTheNameOfADroppedOneKeepsItsSamplesWhenAFileCannotBeDeleted() {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    final Path tags = databasePath().resolve(filesOf("Doomed_tags").getFirst());
+    blockWhenPublished(tags);
+    assertTheRenamedTypeKeepsItsSamples(() -> unblock(tags));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aTypeCreatedAgainUnderTheNameOfADroppedOneKeepsItsSamplesWhileABackupRuns(final boolean sameBulkChange) {
+    create("Doomed", Kind.TIMESERIES);
+    final List<Path> images = new ArrayList<>();
+    final List<byte[]> samples = new ArrayList<>();
+    try (final PageSnapshot window = openWindow()) {
+      if (!sameBulkChange)
+        database.getSchema().dropType("Doomed");
+      database.getSchema().bulkChange(() -> {
+        if (sameBulkChange)
+          database.getSchema().dropType("Doomed");
+        database.command("sql",
+            "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE) SHARDS 2").close();
+        insertSamples("Doomed", 0);
+        compact("Doomed");
+        samples.addAll(sealedContent(databasePath(), "Doomed"));
+        FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, point -> images.add(CrashImages.now(database)));
+      });
+      FailPoints.disarm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST);
+      images.add(CrashImages.now(database));
+    }
+
+    assertThat(images).hasSize(2);
+    final Path atTheLastSave = images.getFirst();
+    CrashImages.describe(atTheLastSave);
+    assertThat(CrashImages.files(atTheLastSave)).contains("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed");
+    assertThat(sealedContent(atTheLastSave, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
+    assertThat(CrashImages.describe(images.getLast())).contains("samples of Doomed read=" + RECORDS);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aSealedFileThatCannotBeDeletedRefusesATypeOfItsName(final boolean reopened) throws IOException {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    final Path sealed = databasePath().resolve("Doomed_shard_0.ts.sealed");
+    blockWhenPublished(sealed);
+    database.getSchema().dropType("Doomed");
+    if (reopened)
+      reopenDatabase();
+    final String other = samplesOf("Other");
+    final List<String> files = filesOf("Other");
+    assertThat(listedSealedFiles()).containsExactly("Doomed_shard_0.ts.sealed");
+
+    for (final Runnable statement : List.<Runnable>of(() -> database.getSchema().getType("Other").rename("Doomed"),
+        () -> database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts FIELDS (value DOUBLE) SHARDS 1").close())) {
+      assertThatThrownBy(statement::run).isInstanceOf(NeedRetryException.class).hasMessageContaining(sealed.getFileName().toString());
+
+      assertThat(database.getSchema().existsType("Doomed")).isFalse();
+      // The change that was refused still saves the schema, which the entry follows
+      assertThat(listedSealedFiles()).containsExactly("Doomed_shard_0.ts.sealed");
+      final byte[] schema = Files.readAllBytes(databasePath().resolve("schema.json"));
+      assertThat(Files.readString(manifest())).contains(DroppedFilesManifest.checksumOf(schema));
+      assertThat(filesOf("Other")).isEqualTo(files);
+      assertThat(samplesOf("Other")).isEqualTo(other);
+      assertThat(sealed).exists();
+    }
+
+    unblock(sealed);
+    Files.delete(sealed);
+    database.getSchema().getType("Other").rename("Doomed");
+    assertThat(samplesOf("Doomed")).isEqualTo(other.replace("Other", "Doomed"));
+    assertThat(manifest()).doesNotExist();
+  }
+
+  /** The manifest still lists the sealed files that are gone, so a file created there would be deleted by the next open. */
+  @Test
+  void aManifestThatCannotBeWrittenAgainRefusesATypeOfTheListedName() throws IOException {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    final String other = samplesOf("Other");
+    try (final PageSnapshot window = openWindow()) {
+      blockWhenPublished(manifest());
+      database.getSchema().dropType("Doomed");
+      assertThat(filesOf("Doomed")).noneMatch(name -> name.endsWith(".ts.sealed"));
+
+      assertThatThrownBy(() -> database.getSchema().getType("Other").rename("Doomed")).isInstanceOf(NeedRetryException.class);
+      assertThat(database.getSchema().existsType("Other")).isTrue();
+
+      unblock(manifest());
+      assertThat(samplesOf("Other")).isEqualTo(other);
+      database.getSchema().getType("Other").rename("Doomed");
+      assertThat(samplesOf("Doomed")).isEqualTo(other.replace("Other", "Doomed"));
+    }
+  }
+
+  @Test
+  void theSaveAfterTheBackupLeavesNoFileOfTheDroppedTypeAndNoManifest() {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    final List<String> expected = filesOf("Other").stream().map(name -> name.replace("Other", "Doomed")).toList();
+    try (final PageSnapshot window = openWindow()) {
+      database.getSchema().bulkChange(() -> {
+        database.getSchema().dropType("Doomed");
+        assertThat(manifest()).doesNotExist();
+        database.getSchema().getType("Other").rename("Doomed");
+        assertThat(listedSealedFiles()).isEmpty();
+      });
+      assertThat(manifest()).exists();
+    }
+
+    database.getSchema().createDocumentType("Another");
+
+    assertThat(manifest()).doesNotExist();
+    assertThat(filesOf("Doomed")).containsExactlyElementsOf(expected);
+  }
+
+  /** The image is taken at the save that ends the change: the schema on disk is the one the manifest was written for. */
+  private void assertTheRenamedTypeKeepsItsSamples(final Runnable beforeTheLastSave) {
+    final List<byte[]> samples = sealedContent(databasePath(), "Other");
+    final List<Path> images = new ArrayList<>();
+    database.getSchema().bulkChange(() -> {
+      database.getSchema().dropType("Doomed");
+      database.getSchema().getType("Other").rename("Doomed");
+      beforeTheLastSave.run();
+      FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, point -> images.add(CrashImages.now(database)));
+    });
+
+    assertThat(images).hasSize(1);
+    final Path image = images.getFirst();
+    assertThat(sealedContent(image, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
+    // Compared as files: no crash inside a rename of a TIMESERIES type brings its files back under the name schema.json still has
+    CrashImages.describe(image);
+    assertThat(CrashImages.files(image)).contains("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed");
+    assertThat(sealedContent(image, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
+  }
+
+  private static List<byte[]> sealedContent(final Path directory, final String typeName) {
+    try {
+      return List.of(Files.readAllBytes(directory.resolve(typeName + "_shard_0.ts.sealed")),
+          Files.readAllBytes(directory.resolve(typeName + "_shard_1.ts.sealed")));
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private PageSnapshot openWindow() {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    return db.getPageManager().openSnapshot(db);
+  }
+
+  /** Puts a directory that is not empty in the place of {@code file} once the drop is published: it can be neither deleted nor replaced. */
+  private static void blockWhenPublished(final Path file) {
+    FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
+      FailPoints.disarm(point);
+      try {
+        Files.move(file, file.resolveSibling("aside"));
+        Files.createDirectory(file);
+        Files.createFile(file.resolve("child"));
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    });
+  }
+
+  private static void unblock(final Path file) {
+    try {
+      Files.delete(file.resolve("child"));
+      Files.delete(file);
+      Files.move(file.resolveSibling("aside"), file);
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /** The sealed files the manifest on disk lists. */
+  private List<String> listedSealedFiles() {
+    if (!Files.exists(manifest()))
+      return List.of();
+    try {
+      final List<String> listed = new ArrayList<>();
+      final JSONArray files = new JSONObject(Files.readString(manifest())).getJSONArray("files");
+      for (int i = 0; i < files.length(); i++)
+        if (files.getJSONObject(i).getString("path").endsWith(".ts.sealed"))
+          listed.add(files.getJSONObject(i).getString("path"));
+      return listed;
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private Path manifest() {
+    return databasePath().resolve(DroppedFilesManifest.FILE_NAME);
+  }
+
+  private void compact(final String typeName) {
+    try {
+      ((LocalTimeSeriesType) database.getSchema().getType(typeName)).getEngine().compactAll();
+    } catch (final Exception e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   private void create(final String typeName, final Kind kind) {
     final Schema schema = database.getSchema();
     if (kind == Kind.TIMESERIES) {
       database.command("sql",
           "CREATE TIMESERIES TYPE `" + typeName + "` TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE) SHARDS 2").close();
       insertSamples(typeName, 0);
-      try {
-        ((LocalTimeSeriesType) schema.getType(typeName)).getEngine().compactAll();
-      } catch (final Exception e) {
-        throw new IllegalStateException(e);
-      }
+      compact(typeName);
       insertSamples(typeName, RECORDS);
       assertThat(samplesOf(typeName)).contains("samples of " + typeName + " read=" + 2 * RECORDS).doesNotContain("sealed=0")
           .doesNotContain("mutable=0");

@@ -396,6 +396,8 @@ public class LocalSchema implements Schema {
   // the schemas published since: what the manifest of dropped files has to list. Most are in the queue of the file manager too; one the
   // open could not delete, or refused to, is only here. Guarded by this monitor
   private final       Map<Path, List<String>>                publishedDrops                = new LinkedHashMap<>();
+  // The files the manifest on disk lists, which the next open deletes: no file may be created at one of them. Guarded by this monitor
+  private final       Set<Path>                              dropsInManifest               = new HashSet<>();
   // #10046: per type, the definitions of the bucket indexes whose file the last load refused for a missing header page,
   // keyed by file name. Re-emitted by LocalDocumentType.toJSON() so a save does not lose them, see readConfiguration().
   private volatile    Map<String, Map<String, JSONObject>>   unavailableIndexDefinitions   = Map.of();
@@ -7476,13 +7478,15 @@ public class LocalSchema implements Schema {
 
     FailPoints.hit(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST);
     DroppedFilesManifest.write(directory, entries);
+    dropsInManifest.clear();
+    dropsInManifest.addAll(drops.keySet());
     FailPoints.hit(FailPoints.SCHEMA_AFTER_DROP_MANIFEST);
     return checksum;
   }
 
   /**
-   * Deletes the files the schema just written dropped, and the manifest once none is left. Nothing here fails the save, which is
-   * done: what stays on disk stays listed, for the next save or the next open.
+   * Deletes the files the schema just written dropped. Nothing here fails the save, which is done: what stays on disk stays listed,
+   * for the next save or the next open.
    */
   private void deletePublishedDrops(final String schemaChecksum, final boolean everyDropIsPublished) {
     final FileManager fileManager = database.getFileManager();
@@ -7499,8 +7503,16 @@ public class LocalSchema implements Schema {
     // save made without it (a transaction end, a compaction, the build state of a vector index) leaves the files to the next one
     if (everyDropIsPublished && database.getEmbedded() instanceof LocalDatabase local && local.isWriteLockedByCurrentThread())
       fileManager.deletePendingDrops();
+    forgetDeletedDrops();
+  }
 
-    final Set<Path> queued = new HashSet<>(fileManager.getPendingDrops());
+  /**
+   * Takes the files that are gone out of the manifest, and removes it once none is left. The manifest must not go on listing one: a
+   * file created or moved there before the next save would be deleted by the open that follows a crash. One that cannot be written
+   * again keeps its names refused, see {@link #publishDropsInTheWayOf(Path)}.
+   */
+  private void forgetDeletedDrops() {
+    final Set<Path> queued = new HashSet<>(database.getFileManager().getPendingDrops());
     final Set<Path> directories = new HashSet<>();
     for (final Iterator<Path> paths = publishedDrops.keySet().iterator(); paths.hasNext(); ) {
       final Path path = paths.next();
@@ -7515,13 +7527,25 @@ public class LocalSchema implements Schema {
     for (final Path directory : directories)
       FileUtils.forceDirectory(directory);
 
-    if (publishedDrops.isEmpty())
-      try {
-        DroppedFilesManifest.remove(absoluteDatabasePath());
-      } catch (final IOException e) {
-        LogManager.instance().log(this, Level.WARNING,
-            "Cannot remove the manifest of dropped files of database '%s': the next open will", e, database.getName());
+    if (dropsInManifest.equals(publishedDrops.keySet()))
+      return;
+
+    final Path databaseDirectory = absoluteDatabasePath();
+    try {
+      if (publishedDrops.isEmpty())
+        DroppedFilesManifest.remove(databaseDirectory);
+      else {
+        final List<DroppedFilesManifest.Entry> entries = new ArrayList<>(publishedDrops.size());
+        for (final Map.Entry<Path, List<String>> drop : publishedDrops.entrySet())
+          entries.add(DroppedFilesManifest.Entry.of(databaseDirectory, drop.getKey(), drop.getValue()));
+        DroppedFilesManifest.write(databaseDirectory, entries);
       }
+      dropsInManifest.clear();
+      dropsInManifest.addAll(publishedDrops.keySet());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot update the manifest of dropped files of database '%s': it still lists files that are gone", e, database.getName());
+    }
   }
 
   /**
@@ -7931,10 +7955,31 @@ public class LocalSchema implements Schema {
     publishDropsInTheWay(database.getFileManager().isPendingDrop(componentName), componentName);
   }
 
-  /** As {@link #publishDropsInTheWayOf(String)}, for a file that no component holds. */
-  void publishDropsInTheWayOf(final Path path) {
+  /**
+   * As {@link #publishDropsInTheWayOf(String)}, for a file that no component holds. Its name carries no id, so the new file would be at
+   * the very path of the dropped one: refused as long as that one is on disk, or in the manifest that makes the next open delete it.
+   *
+   * @throws NeedRetryException when the path is not free yet
+   */
+  synchronized void publishDropsInTheWayOf(final Path path) {
     publishDropsInTheWay(database.getFileManager().isPendingDrop(path), path.getFileName().toString());
-    forgetPublishedDrop(path);
+    if (!isDroppedFile(path))
+      return;
+
+    // What kept it there may be over since
+    if (!hasUnpublishedDrops())
+      database.getFileManager().deletePendingDrops();
+    forgetDeletedDrops();
+    if (isDroppedFile(path))
+      throw new NeedRetryException("Cannot use the file name '" + path.getFileName()
+          + "' because the dropped file of that name could not be cleaned up yet. Retry the statement later. Nothing was changed");
+  }
+
+  /** Whether {@code path} is the one of a dropped file that is still on disk, or that the manifest on disk still lists. */
+  synchronized boolean isDroppedFile(final Path path) {
+    final Path absolutePath = path.toAbsolutePath().normalize();
+    return publishedDrops.containsKey(absolutePath) || dropsInManifest.contains(absolutePath) || database.getFileManager()
+        .isPendingDrop(absolutePath);
   }
 
   private void publishDropsInTheWay(final boolean inTheWay, final String name) {
@@ -7945,13 +7990,6 @@ public class LocalSchema implements Schema {
     } catch (final IOException e) {
       throw new SchemaException("Cannot create '" + name + "': the schema without the dropped component of that name could not be saved", e);
     }
-  }
-
-  /** A file about to be created where a deleted one was is not a leftover of it: the manifest must not list it any more. */
-  private synchronized void forgetPublishedDrop(final Path path) {
-    final Path absolutePath = path.toAbsolutePath().normalize();
-    if (Files.notExists(absolutePath, LinkOption.NOFOLLOW_LINKS) && !database.getFileManager().isPendingDrop(absolutePath))
-      publishedDrops.remove(absolutePath);
   }
 
   /**
@@ -7967,6 +8005,8 @@ public class LocalSchema implements Schema {
     publishedDrops.clear();
     for (final DroppedFilesManifest.Entry entry : left)
       publishedDrops.put(entry.resolve(directory), entry.schemaChecksums());
+    dropsInManifest.clear();
+    dropsInManifest.addAll(publishedDrops.keySet());
   }
 
   private Path absoluteDatabasePath() {
