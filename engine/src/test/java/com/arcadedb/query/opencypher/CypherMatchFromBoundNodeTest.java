@@ -1,0 +1,341 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The rows of a {@code MATCH} that starts from a node an earlier clause bound ({@code MATCH (a:A) WITH a MATCH (a)-[:R]->(b)}),
+ * pinned as literals before that shape moves from the legacy steps to the optimizer (#15769). Every pin is a statement that only
+ * reads; each expected row is the values of the row joined by a dash, in the order of the RETURN columns.
+ * <p>
+ * The fixture, by {@code id}:
+ * <pre>
+ * A:  1, 2, 3, 4 (4 has no relationship)        B: 10, 11     C: 20, 21     BC (extends B, C): 30
+ * R:  1-&gt;10 (n 1), 1-&gt;10 (n 2, parallel), 1-&gt;30 (n 3), 2-&gt;11 (n 5), 2-&gt;2 (n 6, self loop), 3-&gt;1 (n 8),
+ *     10-&gt;30 (n 9), 11-&gt;2 (n 11)
+ * S:  1-&gt;20 (n 4), 2-&gt;21 (n 7), 30-&gt;20 (n 10)
+ * </pre>
+ */
+class CypherMatchFromBoundNodeTest extends TestHelper {
+
+  /** A query and the rows it returns, in any order. */
+  record Pin(String query, String... rows) {
+  }
+
+  // Review Focus 1: null, a value that is not a node, and a node without the label: no row and no exception
+  static final Pin NOT_A_NODE = new Pin("""
+      MATCH (n:A {id: 3}) UNWIND [null, 1, 'x', n] AS a
+      MATCH (a)-[:R]->(b) RETURN b.id""", "1");
+  static final Pin NOT_THE_LABEL = new Pin("""
+      MATCH (x) WHERE x.id IN [1, 10] WITH x AS a
+      MATCH (a:A)-[:R]->(b) RETURN a.id, b.id""", "1-10", "1-10", "1-30");
+
+  // Review Focus 2: duplicate input rows are both matched
+  static final Pin DUPLICATE_INPUT = new Pin("""
+      UNWIND [1, 1] AS x MATCH (a:A {id: 3}) WITH x, a
+      MATCH (a)-[:R]->(b) RETURN x, b.id""", "1-1", "1-1");
+
+  // Review Focus 3: relationships are distinct within one MATCH and reusable across two, also when the row carries the first one
+  static final Pin REUSED_ACROSS = new Pin("""
+      MATCH (a:A {id: 3})-[r:R]->(m) WITH a, r, m
+      MATCH (a)-[s:R]->(n) RETURN r.n, s.n""", "8-8");
+  static final Pin DISTINCT_WITHIN = new Pin("""
+      MATCH (a:A {id: 1}) WITH a
+      MATCH (a)-[r:R]->(b)<-[s:R]-(a) RETURN r.n, s.n""", "1-2", "2-1");
+
+  // Review Focus 5: a carried value and a relationship bound in the segment, read two clauses later
+  static final Pin LATER_CLAUSES = new Pin("""
+      MATCH (a:A {id: 2}) WITH a, a.id * 100 AS carried
+      MATCH (a)-[r:R]->(b) WITH carried, r, b
+      WITH carried, r ORDER BY r.n RETURN carried, r.n""", "200-5", "200-6");
+
+  static final Pin WITH_ALIAS = new Pin("""
+      MATCH (a:A {id: 2}) WITH a AS x
+      MATCH (x)-->(b) RETURN x.id, b.id""", "2-11", "2-2", "2-21");
+  static final Pin WITH_DISTINCT = new Pin("""
+      MATCH (a:A)-[:R]->(b:B) WITH DISTINCT a
+      MATCH (a)-[:S]->(c) RETURN a.id, c.id""", "1-20", "2-21");
+  static final Pin WITH_AGGREGATE = new Pin("""
+      MATCH (a:A)-[:R]->(b) WITH a, count(b) AS n
+      MATCH (a)-[:S]->(c) RETURN a.id, n, c.id""", "1-3-20", "2-2-21");
+  static final Pin WITH_ORDER_SKIP_LIMIT = new Pin("""
+      MATCH (a:A) WITH a ORDER BY a.id DESC SKIP 1 LIMIT 2
+      MATCH (a)-[:R]->(b) RETURN a.id, b.id""", "3-1", "2-11", "2-2");
+  static final Pin WITH_WHERE = new Pin("""
+      MATCH (a:A) WITH a WHERE a.id >= 2
+      MATCH (a)-[:R]->(b) RETURN a.id, b.id""", "2-11", "2-2", "3-1");
+
+  static final Pin BOTH_ENDS_BOUND = new Pin("""
+      MATCH (a:A), (b:B) WITH a, b
+      MATCH (a)-[r:R]->(b) RETURN a.id, b.id, r.n""", "1-10-1", "1-10-2", "1-30-3", "2-11-5");
+  static final Pin CLOSES_A_CYCLE = new Pin("""
+      MATCH (a:A) WITH a
+      MATCH (a)-[:R]->(b)-[:R]->(a) RETURN a.id, b.id""", "2-11");
+  static final Pin FROM_THE_UNBOUND_END = new Pin("""
+      MATCH (a:A) WITH a
+      MATCH (b)-[:R]->(a) RETURN a.id, b.id""", "1-3", "2-2", "2-11");
+
+  static final Pin TWO_HOPS = new Pin("""
+      MATCH (a:A) WITH a
+      MATCH (a)-[:R]->(b)-[:R]->(c) RETURN a.id, b.id, c.id""",
+      "1-10-30", "1-10-30", "2-11-2", "2-2-11", "3-1-10", "3-1-10", "3-1-30");
+  static final Pin VARIABLE_LENGTH = new Pin("""
+      MATCH (a:A) WHERE a.id IN [2, 3] WITH a
+      MATCH (a)-[:R*1..2]->(b) RETURN a.id, b.id""",
+      "2-11", "2-2", "2-2", "2-11", "3-1", "3-10", "3-10", "3-30");
+  static final Pin UNDIRECTED = new Pin("""
+      MATCH (a:A {id: 1}) WITH a
+      MATCH (a)-[:R]-(b) RETURN b.id""", "10", "10", "30", "3");
+  static final Pin ALONE = new Pin("""
+      MATCH (a)-[:S]->(c) WITH a
+      MATCH (a) RETURN a.id""", "1", "2", "30");
+  static final Pin ALONE_WITH_LABEL = new Pin("""
+      MATCH (a)-[:S]->(c) WITH a
+      MATCH (a:A) RETURN a.id""", "1", "2");
+
+  static final Pin WHERE_READS_CARRIED = new Pin("""
+      MATCH (a:A) WITH a, a.id * 10 AS x
+      MATCH (a)-[:R]->(b) WHERE b.id > x RETURN a.id, b.id""", "1-30");
+  static final Pin WHERE_READS_ONLY_INPUT = new Pin("""
+      MATCH (a:A) WITH a, a.id AS x
+      MATCH (a)-[:R]->(b) WHERE x = 2 RETURN a.id, b.id""", "2-11", "2-2");
+
+  static final Pin TWO_BOUND_NODES = new Pin("""
+      MATCH (a:A {id: 1}), (c:A {id: 2}) WITH a, c
+      MATCH (a)-[:R]->(b), (c)-[:S]->(d) RETURN b.id, d.id""", "10-21", "10-21", "30-21");
+  static final Pin THREE_SEGMENTS = new Pin("""
+      MATCH (a:A {id: 3}) WITH a
+      MATCH (a)-[:R]->(b) WITH b
+      MATCH (b)-[:R]->(c) RETURN b.id, c.id""", "1-10", "1-10", "1-30");
+  static final Pin NO_INPUT_ROWS = new Pin("""
+      MATCH (a:A) WHERE a.id > 100 WITH a
+      MATCH (a)-[:R]->(b) RETURN b.id""");
+  static final Pin UNWIND_COLLECT = new Pin("""
+      MATCH (a:A) WITH collect(a) AS list UNWIND list AS a
+      MATCH (a)-->(b) RETURN a.id, b.id""", "1-10", "1-10", "1-30", "1-20", "2-11", "2-2", "2-21", "3-1");
+  static final Pin FROM_OPTIONAL_MATCH = new Pin("""
+      MATCH (a:A) OPTIONAL MATCH (a)-[:S]->(c) WITH a, c
+      MATCH (c)<-[:S]-(x) RETURN a.id, c.id, x.id""", "1-20-1", "1-20-30", "2-21-2");
+
+  static final List<Pin> ALL = List.of(NOT_A_NODE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, DISTINCT_WITHIN, LATER_CLAUSES,
+      WITH_ALIAS, WITH_DISTINCT, WITH_AGGREGATE, WITH_ORDER_SKIP_LIMIT, WITH_WHERE, BOTH_ENDS_BOUND, CLOSES_A_CYCLE,
+      FROM_THE_UNBOUND_END, TWO_HOPS, VARIABLE_LENGTH, UNDIRECTED, ALONE, ALONE_WITH_LABEL, WHERE_READS_CARRIED,
+      WHERE_READS_ONLY_INPUT, TWO_BOUND_NODES, THREE_SEGMENTS, NO_INPUT_ROWS, UNWIND_COLLECT, FROM_OPTIONAL_MATCH);
+
+  @Override
+  protected void beginTest() {
+    database.command("sql", "CREATE VERTEX TYPE A");
+    database.command("sql", "CREATE VERTEX TYPE B");
+    database.command("sql", "CREATE VERTEX TYPE C");
+    database.command("sql", "CREATE VERTEX TYPE BC EXTENDS B, C");
+    database.command("sql", "CREATE EDGE TYPE R");
+    database.command("sql", "CREATE EDGE TYPE S");
+    database.transaction(() -> {
+      final MutableVertex a1 = vertex("A", 1);
+      final MutableVertex a2 = vertex("A", 2);
+      final MutableVertex a3 = vertex("A", 3);
+      vertex("A", 4);
+      final MutableVertex b10 = vertex("B", 10);
+      final MutableVertex b11 = vertex("B", 11);
+      final MutableVertex c20 = vertex("C", 20);
+      final MutableVertex c21 = vertex("C", 21);
+      final MutableVertex bc30 = vertex("BC", 30);
+      a1.newEdge("R", b10).set("n", 1).save();
+      a1.newEdge("R", b10).set("n", 2).save();
+      a1.newEdge("R", bc30).set("n", 3).save();
+      a1.newEdge("S", c20).set("n", 4).save();
+      a2.newEdge("R", b11).set("n", 5).save();
+      a2.newEdge("R", a2).set("n", 6).save();
+      a2.newEdge("S", c21).set("n", 7).save();
+      a3.newEdge("R", a1).set("n", 8).save();
+      b10.newEdge("R", bc30).set("n", 9).save();
+      bc30.newEdge("S", c20).set("n", 10).save();
+      b11.newEdge("R", a2).set("n", 11).save();
+    });
+  }
+
+  @Test
+  void aBoundValueThatIsNotAMatchingNodeGivesNoRow() {
+    assertPin(NOT_A_NODE);
+    assertPin(NOT_THE_LABEL);
+  }
+
+  @Test
+  void everyInputRowIsMatched() {
+    assertPin(DUPLICATE_INPUT);
+  }
+
+  @Test
+  void aRelationshipOfAnEarlierMatchIsWalkedAgain() {
+    assertPin(REUSED_ACROSS);
+    assertPin(DISTINCT_WITHIN);
+  }
+
+  @Test
+  void whatLaterClausesReadIsKept() {
+    assertPin(LATER_CLAUSES);
+  }
+
+  @Test
+  void withAnAlias() {
+    assertPin(WITH_ALIAS);
+  }
+
+  @Test
+  void withDistinct() {
+    assertPin(WITH_DISTINCT);
+  }
+
+  @Test
+  void withAnAggregate() {
+    assertPin(WITH_AGGREGATE);
+  }
+
+  @Test
+  void withOrderBySkipLimit() {
+    assertPin(WITH_ORDER_SKIP_LIMIT);
+  }
+
+  @Test
+  void withAWhere() {
+    assertPin(WITH_WHERE);
+  }
+
+  @Test
+  void bothEndsOfAHopBound() {
+    assertPin(BOTH_ENDS_BOUND);
+  }
+
+  @Test
+  void aHopThatClosesACycle() {
+    assertPin(CLOSES_A_CYCLE);
+  }
+
+  @Test
+  void aHopWrittenFromTheUnboundEnd() {
+    assertPin(FROM_THE_UNBOUND_END);
+  }
+
+  @Test
+  void twoHops() {
+    assertPin(TWO_HOPS);
+  }
+
+  @Test
+  void variableLength() {
+    assertPin(VARIABLE_LENGTH);
+  }
+
+  @Test
+  void anUndirectedHop() {
+    assertPin(UNDIRECTED);
+  }
+
+  @Test
+  void theBoundNodeAloneWithAndWithoutALabel() {
+    assertPin(ALONE);
+    assertPin(ALONE_WITH_LABEL);
+  }
+
+  @Test
+  void aWhereThatReadsACarriedValue() {
+    assertPin(WHERE_READS_CARRIED);
+  }
+
+  @Test
+  void aWhereThatReadsOnlyInputValues() {
+    assertPin(WHERE_READS_ONLY_INPUT);
+  }
+
+  @Test
+  void twoBoundNodesThatShareNoRelationship() {
+    assertPin(TWO_BOUND_NODES);
+  }
+
+  @Test
+  void threeSegments() {
+    assertPin(THREE_SEGMENTS);
+  }
+
+  @Test
+  void noInputRows() {
+    assertPin(NO_INPUT_ROWS);
+  }
+
+  @Test
+  void unwindOfACollectedNode() {
+    assertPin(UNWIND_COLLECT);
+  }
+
+  @Test
+  void aNullableNodeFromOptionalMatch() {
+    assertPin(FROM_OPTIONAL_MATCH);
+  }
+
+  /** The same pins over a graph analytical view: the two hops reach the fused chain of the view. */
+  @Test
+  void throughAViewTheRowsAreTheSame() {
+    database.command("sql",
+        "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, C, BC) EDGE TYPES (R, S) PROPERTIES (id) UPDATE MODE OFF");
+    final GraphAnalyticalView view = GraphAnalyticalViewRegistry.get(database, "v");
+    assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+
+    for (final Pin pin : ALL)
+      assertPin(pin);
+  }
+
+  void assertPin(final Pin pin) {
+    assertThat(rows(pin.query())).as(pin.query()).containsExactlyInAnyOrder(pin.rows());
+  }
+
+  /** The rows of a query, each one as its values joined by a dash, in the order of its columns. */
+  List<String> rows(final String query) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final StringBuilder line = new StringBuilder();
+        for (final String column : row.getPropertyNames()) {
+          if (!line.isEmpty())
+            line.append('-');
+          line.append(row.<Object>getProperty(column));
+        }
+        rows.add(line.toString());
+      }
+    }
+    return rows;
+  }
+
+  private MutableVertex vertex(final String type, final int id) {
+    return database.newVertex(type).set("id", id).save();
+  }
+}
