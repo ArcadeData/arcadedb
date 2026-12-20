@@ -65,6 +65,8 @@ class SchemaPresentationReadableWalkCensusTest {
   private static final String GRAPH_INTERNAL    = "graph engine: resolves the edge or vertex types its own walk covers, answers no caller";
   private static final String GAV_INTERNAL      = "graph analytical view: resolves the types the view covers to build and maintain it, answers no caller";
   private static final String PLANNER           = "query planning or execution: resolves the types a pattern can match and reads their records through the per-bucket gate";
+  private static final String PATTERN_CHECK     =
+      "the permission check of a pattern predicate: refuses a user who may not read a type the pattern walks, describes no type (issue #15730)";
   private static final String MAINTENANCE       = "a maintenance walk over every type (check, compare, repair, validation): an administrative operation, not a listing";
   private static final String CLIENT            = "a client: the listing it walks is the one the server answered it, or an embedded database it owns";
   private static final String IMPORT_EXPORT     = "an import or an export: writes or reads the records through the per-bucket gate";
@@ -132,6 +134,10 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/GraphAnalyticalView#unlistedVertexBuckets", GAV_INTERNAL),
       // QUERY PLANNING AND EXECUTION
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkScanOfTheFirstNodeReadable", PATTERN_CHECK),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkTypesReadable", PATTERN_CHECK),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkUntypedRelationshipsReadable", PATTERN_CHECK),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#readsEveryEdgeType", PATTERN_CHECK),
       Map.entry("query/opencypher/executor/HopEdgeTrackingAnalyzer#labelsAreTypeDisjoint", PLANNER),
       Map.entry("query/opencypher/executor/IdSeekValues#relationshipsHaveRecords",
           "query planning: answers whether any edge type holds lightweight edges, which a RID cannot fetch, to choose the id seek "
@@ -141,6 +147,9 @@ class SchemaPresentationReadableWalkCensusTest {
           "query planning: sums the vertices of every vertex type into a cost estimate that picks a plan, answers no caller "
               + "(issue #11874)"),
       Map.entry("query/opencypher/executor/operators/GAVEdgeRef#trackedEdgeTypes", PLANNER),
+      Map.entry("query/opencypher/executor/operators/MultiTypeNodeSeek#countVertices",
+          "query execution: counts every vertex type through countType, which refuses a denied type, to weigh a computed IN list "
+              + "against the scan (issue #15730): a count that picks a lookup, answers no caller"),
       Map.entry("query/opencypher/executor/steps/MatchNodeStep#countOfLabels",
           "query planning: sums the vertices of the labels, or of every vertex type for a node with none, into the number of records "
               + "the scan reads, to weigh an index seek of a computed IN list against it (issue #13966): a count that picks a plan, "
@@ -148,7 +157,14 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/opencypher/executor/steps/PairHashJoinOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/PartitionedTriangleOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/TypeCountStep#countAllVertices", "counts each type through countType, which refuses a denied type"),
-      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#calculateAverageDegree", PLANNER),
+      Map.entry("query/opencypher/optimizer/CypherOptimizer#mayWalkAUnidirectionalEdge",
+          "query planning: answers whether any edge type is unidirectional, to choose the node a pattern starts from; describes no "
+              + "type to the caller (issue #15730)"),
+      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#coverOfEveryVertexType",
+          "query planning: weighs the indexes that answer a lookup over every vertex type, counting only the types the user may read "
+              + "(issue #15730)"),
+      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#getReadableVertexCardinality",
+          "query planning: sums the vertices of the types the user may read into a cost estimate (issue #15730)"),
       Map.entry("query/sql/executor/FetchFromLightweightEdgeTypeStep#init", PLANNER),
       Map.entry("query/sql/executor/MatchExecutionPlanner#createRootPlan",
           "the untyped MATCH root scans every vertex bucket through the per-bucket gate, which refuses a denied type as MATCH (n) does"),
