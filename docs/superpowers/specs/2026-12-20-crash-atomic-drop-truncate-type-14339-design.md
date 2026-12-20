@@ -69,7 +69,12 @@ saved and the queue is not empty:
 These steps live in `writeSchemaFile`, the one method every write of the file goes through, the close included.
 
 Every drop made in a schema frame gets this: `DROP BUCKET`, `DROP INDEX`, and dropping a materialized view or a continuous
-aggregate. Compactions drop files outside a schema frame and already save first, so they do not change.
+aggregate. Compactions drop files outside a schema frame and already save first, but their swap changes: an LSM or vector
+compaction takes the database read lock with an immediate `tryLock` right before the swap and holds it through the swap and the
+save that names the new file, so the swap never overlaps a schema change of another thread. When a schema change holds the write
+lock, the round gives up as for a busy file, leaves every file as it was, and the index is compacted again once the write lock is
+released (or, on an HA leader, once the recording session ends). It never waits for the lock: a schema change can wait for the
+compaction (its commit lock, an async worker, the recording session of an HA leader).
 
 ### A drop is published by its own statement
 
@@ -81,8 +86,10 @@ So a frame that dropped files saves the schema when it ends, even with a transac
 transactional and survives a rollback, the postponement exists only to save time, and the commit already saves the schema while its
 transaction is open. The cost is one schema save per drop statement inside a transaction.
 
-`bulkChange` keeps its single save. The queue is published early only when a bucket or a TIMESERIES store is about to be created
-under the name of a queued file. A sorted index build counts the queued files in its baseline, so its recovery does not delete them.
+`bulkChange` keeps its single save. The queue is published early only when a component is about to take the name of a queued file:
+a bucket or a TIMESERIES store created under it, or a type renamed to it, in the same statement or in the same `bulkChange`. A
+rename onto a queued dropped name publishes the drops first, like a creation, or the old schema would open the renamed files as the
+dropped type's after a crash. A sorted index build counts the queued files in its baseline, so its recovery does not delete them.
 
 ### At open
 
@@ -129,6 +136,13 @@ recovery runs:
 Nothing on the wire changes. The manifest is a local file and is not part of a snapshot or a backup. A leader that dies before its
 entry is published is still quarantined by `SchemaSessionMarker` and resynced. A follower already writes the schema first and drops
 the files after, and replays the entry if it dies in between.
+
+A follower cannot refuse a committed entry the way a statement is refused, so before a replicated rename or a sealed install puts
+a file at a path its own manifest still lists (a deletion or a manifest rewrite that failed while it led), the path leaves
+`publishedDrops` and the manifest first. If the manifest cannot be written again it is removed (a leaked file rather than a lost
+one); if that fails too, the apply fails as on any I/O error. A rename deletes the leftover at that path whatever the state of its
+drop, because the committed schema has no type there; an install replaces it. A schema load keeps a file whose drop is only
+queued: it is the live file of the type the cluster still has.
 
 ## Part 2: TRUNCATE TYPE never loses an index definition
 

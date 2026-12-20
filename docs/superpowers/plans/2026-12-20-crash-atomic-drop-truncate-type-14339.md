@@ -137,7 +137,7 @@ Format: `{"version":1,"files":[{"path":"T_0.3.65536.v1.bucket","schemaChecksums"
   2. `writeSchemaFile(text, version)`: with pending drops, write the manifest with the checksum of `text` in UTF-8, write the schema, `deletePendingDrops()`, force the directory, then remove the manifest if the queue is empty. It sits here, not in `writeNextGeneration`, because `update()` writes the file too.
   3. `executeDroppingFiles`: before taking the indexes out of service, call `PageManager.flushAndSyncWithoutWAL` for each file to probe, 30 s at most in total. If pages are still not on disk, throw `NeedRetryException` ending with "Nothing was changed".
   4. `load`: call `DroppedFilesManifest.recover(database, mode)` before `SortedIndexBuildRecoveryMarker.recoverInterruptedBuilds`.
-  5. Before a bucket or a TIMESERIES store is created under a component name or path that `isPendingDrop`, call `publishPendingDrops()`. No other creation publishes early.
+  5. Before a bucket or a TIMESERIES store is created under a component name or path that `isPendingDrop`, call `publishPendingDrops()`. A type renamed to such a name publishes the drops first too, also inside one `bulkChange` (Ruling O). Nothing else publishes early.
   6. `SortedIndexBuildRecoveryMarker.create`: add `getPendingDropFileIds()` to the baseline.
 - [ ] **Step 4: Run them.** Expected: PASS. Then, together: `DropType*Test,SchemaPersistenceTest,SortedIndexBuildRecoveryMarkerTest,SchemaMaintenanceTest,*MaterializedView*Test,*ContinuousAggregate*Test`.
 - [ ] **Step 5: Checkpoint.**
@@ -271,9 +271,10 @@ Format: `{"version":1,"indexes":{"<index name>":{...,"failure":"..."}}}`; the ex
 
 - [ ] **Step 1: Write the failing tests**, on `BaseRaftHATest` with three nodes
   - `aLeaderThatStepsDownStopsDeleting`: transfer leadership from `TRUNCATE_AFTER_BATCH`. The statement fails with a `NeedRetryException`, and no batch is committed after the transfer is observed.
+  - `aLeaderThatLosesAndRegainsLeadershipStopsDeleting`: the node loses leadership and wins it back between the index drop and a batch. The term differs although the node leads again, so the statement fails with a `NeedRetryException` and commits no batch after the loss.
   - `aBatchInFlightMeetsTheSchemaConflict`: hold a batch of the old leader between its preparation and its dispatch while the new leader creates an index on the type. The batch is refused with `ReplicatedSchemaConflictException`, and index and records agree on every node.
 - [ ] **Step 2: Run them.** Expected: the first FAILS (today it deletes through the new leader). The second is expected to pass already. **If it fails, stop and report**: the design relies on that refusal.
-- [ ] **Step 3: Implement.** Read the term right after the indexes are dropped; before each batch commit, and before the first, compare it with the current one. On a difference or -1, throw a `NeedRetryException` saying that the rest of the records were not deleted and the leader rebuilds the indexes. The statement still tries its own rebuild: on a node elected again it succeeds, elsewhere the refusal is retryable and marks nothing.
+- [ ] **Step 3: Implement.** Capture the term BEFORE the indexes are dropped and check, right after the drop, that it is still the current one: the statement is bound to one leadership session, from the drop to the last batch. Before each batch commit, and before the first, compare it with the current one. On a difference or -1, throw a `NeedRetryException` saying that the rest of the records were not deleted and the leader rebuilds the indexes. The statement still tries its own rebuild: on a node elected again it succeeds, elsewhere the refusal is retryable and marks nothing.
 - [ ] **Step 4: Run them.** Expected: PASS.
 - [ ] **Step 5: Checkpoint.**
 
