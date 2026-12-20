@@ -229,7 +229,7 @@ class DropAndRecreateTypeCrashTest extends TestHelper {
 
     assertThat(database.getSchema().existsType("Other")).isFalse();
     reopenDatabase();
-    assertThat(database.countType("Doomed", false)).isEqualTo(10);
+    assertThat(CrashImages.scanCount(database, "Doomed")).isEqualTo(10);
     assertThat(filesOf("Other")).isEmpty();
   }
 
@@ -291,7 +291,7 @@ class DropAndRecreateTypeCrashTest extends TestHelper {
       if (!db.getSchema().existsType("Doomed"))
         return "absent";
 
-      final long records = db.countType("Doomed", false);
+      final long records = CrashImages.scanCount(db, "Doomed");
       final boolean old = db.getSchema().getType("Doomed").existsProperty("id");
       if (old) {
         final IndexInternal index = (IndexInternal) db.getSchema().getIndexByName("Doomed[id]");

@@ -101,7 +101,7 @@ class DropTypeCrashTest extends TestHelper {
     assertThat(images).hasSize(1);
     try (final DatabaseFactory imageFactory = new DatabaseFactory(images.getFirst().toString());
         final Database image = imageFactory.open()) {
-      assertThat(image.countType("Doomed", false)).isEqualTo(records);
+      assertThat(CrashImages.scanCount(image, "Doomed")).isEqualTo(records);
       assertThat(image.getSchema().getIndexByName("Doomed[id]").countEntries()).isEqualTo(records);
       try (final ResultSet check = image.command("sql", "CHECK DATABASE")) {
         assertThat(((Number) check.next().getProperty("totalErrors")).longValue()).isZero();
@@ -279,7 +279,7 @@ class DropTypeCrashTest extends TestHelper {
     final String after = CrashImages.describe(CrashImages.now(database));
     assertThat(after).contains("type Doomed").contains("records=0").doesNotContain("index Doomed");
     reopenDatabase();
-    assertThat(database.countType("Doomed", false)).isZero();
+    assertThat(CrashImages.scanCount(database, "Doomed")).isZero();
   }
 
   @Test
@@ -314,7 +314,7 @@ class DropTypeCrashTest extends TestHelper {
     });
 
     assertThat(db.getFileManager().hasPendingDrops()).isFalse();
-    assertThat(database.countType("Doomed", false)).isEqualTo(110);
+    assertThat(CrashImages.scanCount(database, "Doomed")).isEqualTo(110);
     database.transaction(() -> insert("Doomed", 2_000, 10));
     assertThat(((TypeIndex) database.getSchema().getIndexByName("Doomed[id]")).countEntries()).isEqualTo(120);
 

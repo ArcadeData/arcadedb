@@ -98,7 +98,7 @@ public final class CrashImages {
         lines.add("type " + type.getName() + " " + type.getClass().getSimpleName() + " supers="
             + new TreeSet<>(type.getSuperTypes().stream().map(DocumentType::getName).toList()) + " buckets="
             + new TreeSet<>(type.getBuckets(false).stream().map(b -> b.getName()).toList()) + " records="
-            + (type instanceof LocalTimeSeriesType ? "-" : db.countType(type.getName(), false)));
+            + (type instanceof LocalTimeSeriesType ? "-" : scanCount(db, type.getName())));
         for (final Property property : type.getProperties())
           lines.add("property " + type.getName() + "." + property.getName() + " " + property.getType() + " external="
               + property.isExternal());
@@ -201,6 +201,19 @@ public final class CrashImages {
    * transaction id, the old schema. The projection of a bucket is named by its directory, as a flush or a rebuild of it writes files of
    * other names.
    */
+  /**
+   * The records of {@code typeName}, its subtypes left out, counted by reading them. Not {@code countType}, which answers the counter
+   * a bucket keeps: a crash oracle has to see what the pages hold, not what a counter says they hold.
+   */
+  public static long scanCount(final Database db, final String typeName) {
+    final long[] count = new long[1];
+    db.transaction(() -> db.scanType(typeName, false, record -> {
+      ++count[0];
+      return true;
+    }));
+    return count[0];
+  }
+
   public static TreeSet<String> files(final Path directory) {
     try (final Stream<Path> files = Files.walk(directory)) {
       final TreeSet<String> names = new TreeSet<>();
