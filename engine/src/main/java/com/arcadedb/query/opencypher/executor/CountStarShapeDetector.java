@@ -1840,7 +1840,7 @@ final class CountStarShapeDetector {
    *   <li>the check position is 2 and both hops before it are of the anti-join's type, one end of the negated pattern being the
    *   first node, and the inequality is between the negated pattern's two nodes (a walk back over the same relationship is then
    *   excluded);</li>
-   *   <li>at most one hop follows the check position and its type does not overlap (same type or inheritance) a type used before it
+   *   <li>at most one hop follows the check position and its type does not overlap (one relationship can be of both) a type used before it
    *   (it could reuse a relationship the operator does not track);</li>
    *   <li>every node of the chain is labelled unless the negated pattern starts at the first node (an unlabelled node takes the
    *   recursive path, which never applies the anti-join set when the negated pattern ends at the first node).</li>
@@ -1866,7 +1866,8 @@ final class CountStarShapeDetector {
     if (edgeTypes.length > 3)
       return false;
     for (int i = 2; i < edgeTypes.length; i++)
-      if (edgeTypesOverlap(database, edgeTypes[i], edgeTypes[0]) || edgeTypesOverlap(database, edgeTypes[i], edgeTypes[1]))
+      if (CypherOptimizer.edgeTypesMayOverlap(database.getSchema(), edgeTypes[i], edgeTypes[0])
+          || CypherOptimizer.edgeTypesMayOverlap(database.getSchema(), edgeTypes[i], edgeTypes[1]))
         return false;
     return true;
   }
@@ -1879,7 +1880,7 @@ final class CountStarShapeDetector {
    * </pre>
    * Three hops, every node labelled, no undirected hop, hops 0 and 2 of the negated pattern's type {@code E} and running the same way
    * from {@code m} and from {@code c}, the negated pattern from {@code c} to {@code t1} in that way, the inequality between the ends,
-   * and a middle type {@code R} that is not {@code E} nor related to it by inheritance (a relationship it could share with a
+   * and a middle type {@code R} no relationship of type {@code E} can be of too (a relationship it could share with a
    * {@code E} hop would break the relationship uniqueness the formula assumes). The shape was counted without these checks before
    * issue #9290 and answered wrong for labels at the ends and for parallel edges, which the operator now handles.
    */
@@ -1900,7 +1901,7 @@ final class CountStarShapeDetector {
         || Math.max(inequalityIdxA, inequalityIdxB) != 3)
       return false;
     if (!Objects.equals(antiJoin.antiJoinEdgeType, edgeTypes[0]) || !Objects.equals(antiJoin.antiJoinEdgeType, edgeTypes[2])
-        || edgeTypesOverlap(database, edgeTypes[1], edgeTypes[0]))
+        || CypherOptimizer.edgeTypesMayOverlap(database.getSchema(), edgeTypes[1], edgeTypes[0]))
       return false;
     final Vertex.DIRECTION antiFromC = sourceIdx == 2 ? antiJoin.antiJoinDirection : reverseDirection(antiJoin.antiJoinDirection);
     return antiFromC == directions[2] && reverseDirection(directions[0]) == directions[2];
@@ -1909,16 +1910,6 @@ final class CountStarShapeDetector {
   private static Vertex.DIRECTION reverseDirection(final Vertex.DIRECTION direction) {
     return direction == Vertex.DIRECTION.OUT ? Vertex.DIRECTION.IN
         : direction == Vertex.DIRECTION.IN ? Vertex.DIRECTION.OUT : Vertex.DIRECTION.BOTH;
-  }
-
-  /** Whether one relationship can belong to both types: they are the same type or one inherits from the other. */
-  private static boolean edgeTypesOverlap(final Database database, final String a, final String b) {
-    if (Objects.equals(a, b))
-      return true;
-    if (!database.getSchema().existsType(a) || !database.getSchema().existsType(b))
-      return false;
-    final DocumentType typeA = database.getSchema().getType(a);
-    return typeA.instanceOf(b) || database.getSchema().getType(b).instanceOf(a);
   }
 
   /**

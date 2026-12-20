@@ -45,6 +45,8 @@ class RelationshipTrackingTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE BC EXTENDS B, C");
     database.command("sql", "CREATE EDGE TYPE R");
     database.command("sql", "CREATE EDGE TYPE S");
+    database.command("sql", "CREATE EDGE TYPE T");
+    database.command("sql", "CREATE EDGE TYPE ST EXTENDS S, T");
   }
 
   @ParameterizedTest
@@ -76,7 +78,10 @@ class RelationshipTrackingTest extends TestHelper {
       // only the hops that can share one: the first starts from an A
       "(a:A)-[:R]->(b:B|C)-[:R]->(c:B|C)-[:R]->(d:B|C); 2",
       // the types alone tell them apart
-      "(a)-[:R]->(b)-[:S]->(c); 0" })
+      "(a)-[:R]->(b)-[:S]->(c); 0",
+      // S and T share the subtype ST
+      "(a)-[:S]->(b)-[:T]->(c); 2",
+      "(a)-[:R|S]->(b)-[:T]->(c); 2" })
   void onlyHopsThatCanShareARelationshipKeepIt(final String pattern, final int tracked) {
     final CypherOptimizer optimizer = new CypherOptimizer((DatabaseInternal) database,
         new Cypher25AntlrParser().parse("MATCH " + pattern + " RETURN 1 AS one"), Map.of());

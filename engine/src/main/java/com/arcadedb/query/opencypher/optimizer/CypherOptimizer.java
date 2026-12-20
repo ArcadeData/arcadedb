@@ -928,16 +928,15 @@ public class CypherOptimizer {
   }
 
   /**
-   * Whether one edge can match both relationship types: the names are equal, or one type is a sub-type of the other,
-   * because a pattern on a type matches its sub-types' edges too (issues #6310, #8426). Shared with the count
-   * push-down, which must not call {@code [:K]} and {@code [:KC]} disjoint on the strength of their names.
+   * Whether one edge can match both relationship types: the names are equal, one type is a sub-type of the other, because a
+   * pattern on a type matches its sub-types' edges too (issues #6310, #8426), or a third type extends both (issue #15768). No edge
+   * matches a type the schema does not have. Shared with the count push-down, which must not call {@code [:K]} and {@code [:KC]}
+   * disjoint on the strength of their names.
    */
   public static boolean edgeTypesMayOverlap(final Schema schema, final String leftName, final String rightName) {
     if (leftName.equals(rightName))
       return true;
-    final DocumentType leftType = schema.getTypeOrNull(leftName);
-    final DocumentType rightType = schema.getTypeOrNull(rightName);
-    return leftType != null && rightType != null && (leftType.instanceOf(rightName) || rightType.instanceOf(leftName));
+    return schema.existsType(leftName) && schema.existsType(rightName) && !Labels.areTypesDisjoint(schema, leftName, rightName);
   }
 
   /** Partitions relationship patterns into deterministic node-connected components. */
