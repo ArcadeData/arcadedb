@@ -126,8 +126,11 @@ public class OptimizedSegmentStep extends AbstractExecutionStep {
           start();
         return rows.hasNext();
       } finally {
-        if (ctx.isProfiling())
+        if (ctx.isProfiling()) {
+          if (cost < 0)
+            cost = 0;
           cost += System.nanoTime() - begin;
+        }
       }
     }
 

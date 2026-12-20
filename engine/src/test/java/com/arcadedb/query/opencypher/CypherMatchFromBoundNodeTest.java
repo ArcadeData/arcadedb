@@ -154,7 +154,29 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
       MATCH (a:A) OPTIONAL MATCH (a)-[:S]->(c) WITH a, c
       MATCH (c)<-[:S]-(x) RETURN a.id, c.id, x.id""", "1-20-1", "1-20-30", "2-21-2");
 
-  static final List<Pin> ALL = List.of(NOT_A_NODE, NOT_A_NODE_ALONE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, DISTINCT_WITHIN,
+  // Two parts of the pattern, each holding a node of the input row: one chain that extends from both, no cross product
+  static final Pin TWO_PARTS_ONE_CHAIN = new Pin("""
+      MATCH (a:A)-[:R]->(m)-[:R]->(c) WITH a, c
+      MATCH (a)-[:R]->(b), (c)-[:S]->(d) RETURN a.id, b.id, c.id, d.id""",
+      "1-10-30-20", "1-10-30-20", "1-10-30-20", "1-10-30-20", "1-30-30-20", "1-30-30-20", "2-11-2-21", "2-2-2-21", "3-1-30-20");
+  // A RETURN DISTINCT that reads the first MATCH of the run and not the second: the run is still one step
+  static final Pin DISTINCT_INSIDE_THE_RUN = new Pin("""
+      MATCH (a:A) WITH a
+      MATCH (a)-[:R]->(b) MATCH (b)-[:S]->(c) RETURN DISTINCT a.id, b.id""", "1-30", "2-2", "3-1");
+  // The label of the bound node: a node of a subtype has it, a disjunction takes a node of any of its labels
+  static final Pin SUBTYPE_LABEL = new Pin("""
+      MATCH (a) WHERE a.id IN [1, 30] WITH a
+      MATCH (a:B)-[:S]->(c) RETURN a.id, c.id""", "30-20");
+  static final Pin LABEL_DISJUNCTION = new Pin("""
+      MATCH (a) WHERE a.id IN [3, 10, 30] WITH a
+      MATCH (a:A|C)-[:R]->(b) RETURN a.id, b.id""", "3-1");
+  // A node the first MATCH reached: through a view, the node the view hands out
+  static final Pin LABEL_OF_A_REACHED_NODE = new Pin("""
+      MATCH (a:A)-[:R]->(b) WITH b
+      MATCH (b:B)-[:S]->(c) RETURN b.id, c.id""", "30-20");
+
+  static final List<Pin> ALL = List.of(TWO_PARTS_ONE_CHAIN, DISTINCT_INSIDE_THE_RUN, SUBTYPE_LABEL, LABEL_DISJUNCTION,
+      LABEL_OF_A_REACHED_NODE, NOT_A_NODE, NOT_A_NODE_ALONE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, DISTINCT_WITHIN,
       LATER_CLAUSES, WITH_ALIAS, WITH_DISTINCT, WITH_AGGREGATE, WITH_ORDER_SKIP_LIMIT, WITH_WHERE, BOTH_ENDS_BOUND, CLOSES_A_CYCLE,
       FROM_THE_UNBOUND_END, TWO_HOPS, VARIABLE_LENGTH, UNDIRECTED, ALONE, ALONE_WITH_LABEL, WHERE_READS_CARRIED,
       WHERE_READS_ONLY_INPUT, TWO_BOUND_NODES, THREE_SEGMENTS, NO_INPUT_ROWS, UNWIND_COLLECT, FROM_OPTIONAL_MATCH);
@@ -323,6 +345,8 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
 
     assertThat(explain(WITH_WHERE.query())).contains("InputRows(a)").contains("GAVExpandAll");
     assertThat(explain(TWO_HOPS.query())).contains("InputRows(a)").contains("GAVFusedChain(a)");
+    // the node the next run of MATCH clauses starts from is one the view handed out
+    assertThat(explain(LABEL_OF_A_REACHED_NODE.query())).contains("GAVExpandAll(a)").contains("InputRows(b:B)");
   }
 
   /** The pins whose MATCH after another clause is not planned by the optimizer, each for a reason of its own shape. */
@@ -436,6 +460,68 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
     final long scanAlone = readRecordsFor("MATCH (a:A) RETURN a.id LIMIT 1");
     assertThat(scanAlone).isLessThan(5_000);
     assertThat(readRecordsFor(query)).as("records read for one row").isLessThanOrEqualTo(scanAlone + 10);
+  }
+
+  @Test
+  void twoPartsWithBoundNodesExtendOneChain() {
+    final String explain = explain(TWO_PARTS_ONE_CHAIN.query());
+    assertThat(explain).contains("InputRows(a, c)").doesNotContain("CartesianProduct");
+    assertPin(TWO_PARTS_ONE_CHAIN);
+    BothPaths.assertBothPathsAgree(database, TWO_PARTS_ONE_CHAIN.query(), Map.of());
+  }
+
+  @Test
+  void aDistinctReturnThatStartsInsideTheRun() {
+    assertThat(explain(DISTINCT_INSIDE_THE_RUN.query())).contains("InputRows(a)");
+    assertPin(DISTINCT_INSIDE_THE_RUN);
+    BothPaths.assertBothPathsAgree(database, DISTINCT_INSIDE_THE_RUN.query(), Map.of());
+  }
+
+  @Test
+  void theLabelOfTheBoundNode() {
+    for (final Pin pin : List.of(SUBTYPE_LABEL, LABEL_DISJUNCTION, LABEL_OF_A_REACHED_NODE)) {
+      assertThat(explain(pin.query())).as(pin.query()).contains("InputRows");
+      assertPin(pin);
+      BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
+    }
+  }
+
+  /** The same over a view, two hops: the walk through the view streams its input rows too, so a LIMIT stops the reading. */
+  @Test
+  void aLimitAfterTheSegmentStopsTheReadingThroughAView() {
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++) {
+        final MutableVertex a = vertex("A", 1_000 + i);
+        final MutableVertex b = vertex("B", 10_000 + i);
+        a.newEdge("R", b).set("n", 100 + i).save();
+        b.newEdge("R", vertex("B", 20_000 + i)).set("n", 100 + i).save();
+      }
+    });
+    database.command("sql",
+        "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, C, BC) EDGE TYPES (R, S) PROPERTIES (id) UPDATE MODE OFF");
+    assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+
+    final String query = """
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b)-[:R]->(c) RETURN c.id LIMIT 1""";
+    final long scanAlone = readRecordsFor("MATCH (a:A) RETURN a.id LIMIT 1");
+    assertThat(scanAlone).isLessThan(5_000);
+    assertThat(readRecordsFor(query)).as("records read for one row").isLessThanOrEqualTo(scanAlone + 10);
+    assertThat(explain(query)).contains("InputRows(a)").contains("GAVExpandAll");
+  }
+
+  /** Without a LIMIT after it, the two hops through the view are still walked as one fused chain. */
+  @Test
+  void twoHopsThroughAViewWithoutALimitAreFused() {
+    database.command("sql",
+        "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, C, BC) EDGE TYPES (R, S) PROPERTIES (id) UPDATE MODE OFF");
+    assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    // an aggregation between the segment and the LIMIT reads every row of the segment anyway
+    final String query = """
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b)-[:R]->(c) WITH count(*) AS n RETURN n LIMIT 1""";
+    assertThat(explain(query)).contains("InputRows(a)").contains("GAVFusedChain(a)");
+    assertPin(new Pin(query, "7"));
   }
 
   private long readRecordsFor(final String query) {

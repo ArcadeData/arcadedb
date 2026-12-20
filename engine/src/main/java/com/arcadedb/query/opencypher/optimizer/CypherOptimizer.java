@@ -493,10 +493,33 @@ public class CypherOptimizer {
 
     if (!logicalPlan.getWhereFilters().isEmpty())
       rootOperator = applyFilterPushdown(logicalPlan, rootOperator, first, input, relVarsPerClause);
-    rootOperator = fuseGAVExpandChain(rootOperator, relVarsPerClause, logicalPlan);
+    // The fused chain reads every input row before it hands out its first: only when the rows after the segment are all read anyway
+    if (!rowsAfterTheSegmentCanBeCutShort())
+      rootOperator = fuseGAVExpandChain(rootOperator, relVarsPerClause, logicalPlan);
     applyDeferredVertexLoading(rootOperator);
 
     return new PhysicalPlan(logicalPlan, anchor, rootOperator, rootOperator.getEstimatedCost(), rootOperator.getEstimatedCardinality());
+  }
+
+  /**
+   * Whether a LIMIT after the segment can stop the reading of its rows, and so of the rows of the clauses before it: a LIMIT with no
+   * clause in between that reads every row before it hands one on (an aggregation, a DISTINCT, an ORDER BY).
+   */
+  private boolean rowsAfterTheSegmentCanBeCutShort() {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    for (int i = segment.lastClause() + 1; i < clauses.size(); i++) {
+      if (clauses.get(i).getType() != ClauseEntry.ClauseType.WITH)
+        continue;
+      final WithClause with = clauses.get(i).getTypedClause();
+      if (with.hasAggregations() || with.isDistinct() || with.getOrderByClause() != null)
+        return false;
+      if (with.getLimit() != null)
+        return true;
+    }
+    final ReturnClause returnClause = statement.getReturnClause();
+    if (returnClause != null && (returnClause.hasAggregations() || returnClause.isDistinct()) || statement.getOrderByClause() != null)
+      return false;
+    return statement.getLimit() != null;
   }
 
   /**
