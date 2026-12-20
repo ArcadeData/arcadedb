@@ -169,8 +169,9 @@ public final class DroppedFilesManifest {
 
       final Path path = databasePath.resolve(entry.path()).normalize();
       delete(database, databasePath, path, registeredFiles.get(path));
-      // Not the outcome of the deletion: a snapshot window can have taken it over
-      if (Files.exists(path, LinkOption.NOFOLLOW_LINKS))
+      // Not the outcome of the deletion: a snapshot window can have taken it over. And not Files.exists, which answers false too when
+      // the directory denies access: only a file known to be gone leaves the manifest
+      if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS))
         remaining.add(entry);
       else
         directories.add(path.getParent());
@@ -194,7 +195,7 @@ public final class DroppedFilesManifest {
         fileManager.dropFile(registered.getFileId());
       else if (path.startsWith(databasePath) && !path.equals(databasePath))
         Files.deleteIfExists(path);
-      else if (Files.exists(path, LinkOption.NOFOLLOW_LINKS))
+      else if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS))
         // The file manager scans the external bucket path too, so a file of this database out there is a registered one
         LogManager.instance().log(database, Level.WARNING,
             "Refusing to delete the dropped file '%s': it is neither in the database directory nor in its external bucket path", null, path);

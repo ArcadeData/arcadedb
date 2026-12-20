@@ -326,6 +326,47 @@ class DroppedFilesManifestTest extends TestHelper {
     assertThat(manifest).doesNotExist();
   }
 
+  /** Whether a file exists cannot be told in a directory that denies the search, which is not the same as gone. */
+  @Test
+  void aFileInADirectoryThatDeniesAccessStaysInTheManifest(@TempDir final Path external) throws IOException {
+    assumeTrue(Files.getFileStore(external).supportsFileAttributeView("posix"));
+    final ComponentFile file = register(external, "Denied_0");
+    writeManifest(entry(file.getFilePath(), schemaChecksum()));
+    Files.setPosixFilePermissions(external, PosixFilePermissions.fromString("---------"));
+    try {
+      assumeFalse(Files.isExecutable(external), "the superuser is refused nothing");
+
+      final List<String> warnings = recover();
+
+      assertThat(manifest).exists();
+      assertThat(String.join("\n", warnings)).contains(file.getFileName());
+    } finally {
+      Files.setPosixFilePermissions(external, PosixFilePermissions.fromString("rwxr-xr-x"));
+    }
+    assertThat(file.getOSFile()).exists();
+    assertThat(fileManager().deletePendingDrops()).isTrue();
+    assertThat(file.getOSFile()).doesNotExist();
+  }
+
+  @Test
+  void aRefusedFileInADirectoryThatDeniesAccessIsReported(@TempDir final Path outside) throws IOException {
+    assumeTrue(Files.getFileStore(outside).supportsFileAttributeView("posix"));
+    final Path file = Files.createFile(outside.resolve(DROPPED));
+    writeManifest(entry(file.toString(), schemaChecksum()));
+    Files.setPosixFilePermissions(outside, PosixFilePermissions.fromString("---------"));
+    try {
+      assumeFalse(Files.isExecutable(outside), "the superuser is refused nothing");
+
+      final List<String> warnings = recover();
+
+      assertThat(String.join("\n", warnings)).contains("Refusing", file.toString());
+      assertThat(manifest).exists();
+    } finally {
+      Files.setPosixFilePermissions(outside, PosixFilePermissions.fromString("rwxr-xr-x"));
+    }
+    assertThat(file).exists();
+  }
+
   @Test
   void theStagingFileOfAnInterruptedWriteIsRemovedAtOpen() throws IOException {
     database.close();
