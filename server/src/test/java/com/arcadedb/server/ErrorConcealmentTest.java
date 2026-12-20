@@ -109,6 +109,7 @@ class ErrorConcealmentTest {
         "Error executing Cypher command: RETURN 1 -> boom");
     assertThat(ErrorConcealment.reasonOf(null)).isNull();
   }
+
   /**
    * Issue #15765: the refusal of the statement a surface handed the engine, at compilation, is answered in every mode; what the engine
    * did not mark as one is concealed in production whatever its class, as is the refusal of another statement.

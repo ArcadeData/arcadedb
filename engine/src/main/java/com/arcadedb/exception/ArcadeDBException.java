@@ -49,6 +49,9 @@ public class ArcadeDBException extends RuntimeException {
    * <p>
    * The first statement recorded stays: a refusal raised for a nested statement keeps naming it when it travels through the
    * compilation of the outer one.
+   * <p>
+   * Not thread-safe, on purpose: the engine marks a failure it has just created, on the thread that raised it, before the
+   * rethrow. An exception that is cached or shared between threads must not be marked after it was published.
    */
   public void setCompiledStatement(final String statement) {
     if (compiledStatement == null)
