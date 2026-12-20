@@ -241,6 +241,12 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
         "MATCH (a:A {id: 2}) CREATE (a)-[:S]->(:A:B {id: 20})-[:S]->(:BC {id: 21})-[:S]->(:C {id: 22})").close());
     assertThat(rowsOfBothPaths("MATCH (a:A)-[:S*1..2]->(b:B|C)-[:S]->(c:C) WHERE c.id > 20 RETURN a.id, b.id, c.id")).containsExactlyInAnyOrder(
         "2-20-21", "2-21-22", "20-21-22");
+
+    // No A is a C or a D, yet the second relationship of the long hop can be the loop the fixed hop walks
+    database.transaction(
+        () -> database.command("opencypher", "MATCH (a:A {id: 2}) CREATE (a)-[:S]->(d:D {id: 23}) CREATE (d)-[:S]->(d)").close());
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:S*1..2]->(b:C|D)-[:S]->(c:C|D) WHERE c.id > 20 RETURN a.id, b.id, c.id")).containsExactlyInAnyOrder(
+        "2-21-22", "20-21-22", "2-23-23");
   }
 
   /** That A and B share no vertex holds until a type of both is created: the plan of before must not be used after it. */
