@@ -717,7 +717,9 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * re-run; answering "none" costs a restore that cannot open the type.
    */
   private List<ListedSealedStore> listSealedStoresOrFail() {
-    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()));
+    // #14339: not the sealed file of a dropped type that is still on disk, which the archived schema does not name
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()),
+        database.getSchema().getEmbedded().getPublishedDropPaths());
     if (sealedFiles == null)
       throw new BackupException("Cannot list the directory of database '" + database.getName()
           + "' to archive its TimeSeries sealed stores: a backup taken on the assumption that there are none would "

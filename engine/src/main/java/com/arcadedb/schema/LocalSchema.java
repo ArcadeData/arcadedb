@@ -8063,6 +8063,21 @@ public class LocalSchema implements Schema {
         .isPendingDrop(absolutePath));
   }
 
+  /**
+   * The paths of the dropped files whose drop a schema on disk published, see {@link #isPublishedDrop(Path)}: what a backup or a
+   * snapshot that lists files by their presence in the directory leaves out, since the schema it carries does not name them. Absolute
+   * and normalized; a copy.
+   */
+  public synchronized Set<Path> getPublishedDropPaths() {
+    if (publishedDrops.isEmpty() && dropsInManifest.isEmpty())
+      return Set.of();
+    final Set<Path> paths = new HashSet<>(publishedDrops.keySet());
+    for (final Path path : dropsInManifest)
+      if (!database.getFileManager().isPendingDrop(path))
+        paths.add(path);
+    return paths;
+  }
+
   /** Whether {@code path} is the one of a dropped file that is still on disk, or that the manifest on disk still lists. */
   synchronized boolean isDroppedFile(final Path path) {
     final Path absolutePath = path.toAbsolutePath().normalize();

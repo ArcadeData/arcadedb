@@ -30,6 +30,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,7 +41,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
@@ -646,7 +649,7 @@ class SealedStoreSnapshotAndVerifyTest {
     @Test
     void aDirectoryThatCannotBeListedFailsTheShipInsteadOfReadingAsNoSealedStores() {
       assertThatThrownBy(() -> SnapshotHttpHandler.listSealedStoresOrFail(
-          new File(DATABASE_PATH, "a-directory-that-does-not-exist"), "unlistable-db"))
+          new File(DATABASE_PATH, "a-directory-that-does-not-exist"), Set.of(), "unlistable-db"))
           .as("an unlistable directory must not be archived as a database that simply has no sealed stores")
           .hasMessageContaining("unlistable-db")
           .hasMessageContaining("TimeSeries sealed stores");
@@ -662,9 +665,57 @@ class SealedStoreSnapshotAndVerifyTest {
       try (final Database database = createDatabaseWithSealedStore()) {
         final DatabaseInternal db = (DatabaseInternal) database;
 
-        assertThat(SnapshotHttpHandler.listSealedStoresOrFail(new File(db.getDatabasePath()), database.getName()))
+        assertThat(SnapshotHttpHandler.listSealedStoresOrFail(db, database.getName()))
             .isNotEmpty()
             .allMatch(file -> file.name().endsWith(TimeSeriesSealedStore.FILE_EXTENSION));
+      }
+    }
+
+    /**
+     * Issue #14339: the sealed file of a dropped type whose deletion failed is still in the directory, but the schema the ship carries
+     * no longer names it. Shipped, it would be an orphan on the follower, opened by the next TIMESERIES type created under that name.
+     */
+    @Test
+    void theSealedFileOfADroppedTypeIsNotShipped() throws Exception {
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(true);
+
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS 1");
+        database.transaction(() -> {
+          for (int i = 0; i < 100; i++)
+            database.command("sql", "INSERT INTO Doomed SET ts = ?, host = ?, value = ?", BASE_TS + i, "h", (double) i).close();
+        });
+        ((LocalTimeSeriesType) database.getSchema().getType("Doomed")).getEngine().compactAll();
+        final Path sealed = Path.of(db.getDatabasePath(), "Doomed_shard_0" + TimeSeriesSealedStore.FILE_EXTENSION);
+        final Path aside = sealed.resolveSibling("aside");
+        FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
+          FailPoints.disarm(point);
+          try {
+            Files.move(sealed, aside);
+            Files.createDirectory(sealed);
+            Files.createFile(sealed.resolve("child"));
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+        });
+        try {
+          database.getSchema().dropType("Doomed");
+        } finally {
+          FailPoints.disarmAll();
+        }
+        Files.delete(sealed.resolve("child"));
+        Files.delete(sealed);
+        Files.move(aside, sealed);
+        assertThat(sealed).as("the leftover the ship must leave out").exists();
+
+        final List<String> atT0 = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
+        final List<String> live = SnapshotHttpHandler.listSealedStoresOrFail(db, database.getName()).stream()
+            .map(ListedSealedStore::name).toList();
+        for (final List<String> names : List.of(atT0, live)) {
+          assertThat(names).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
+          assertThat(names).doesNotContain(sealed.getFileName().toString());
+        }
       }
     }
 

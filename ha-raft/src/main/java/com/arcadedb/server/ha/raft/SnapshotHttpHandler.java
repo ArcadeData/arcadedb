@@ -598,7 +598,7 @@ public class SnapshotHttpHandler implements HttpHandler {
         image = db.executeInReadLock(() -> {
           final PageSnapshot window = db.getPageManager().openSnapshot(db);
           try {
-            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName));
+            return new SnapshotImage(window, listSealedStoresOrFail(db, databaseName));
           } catch (final RuntimeException | Error e) {
             // A WINDOW THAT NEVER REACHES A STREAMER IS NEVER CLOSED BY ONE: the finally below only covers the
             // image this block returns. SUPPRESSED RATHER THAN REPLACED - a close that fails on the way out must
@@ -850,7 +850,7 @@ public class SnapshotHttpHandler implements HttpHandler {
     // window (see streamThroughPointInTimeImage)
     final List<ListedSealedStore> sealedFiles = image != null ?
         image.sealedFiles() :
-        listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName);
+        listSealedStoresOrFail(db, databaseName);
     final long writeTimeoutMs = httpServer.getServer().getConfiguration().getValueAsLong(GlobalConfiguration.HA_SNAPSHOT_WRITE_TIMEOUT);
     final AtomicBoolean completed = new AtomicBoolean(false);
 
@@ -1060,8 +1060,14 @@ public class SnapshotHttpHandler implements HttpHandler {
    * <p>
    * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
    */
-  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final String databaseName) {
-    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory);
+  static List<ListedSealedStore> listSealedStoresOrFail(final DatabaseInternal db, final String databaseName) {
+    // #14339: not the sealed file of a dropped type that is still on disk, which the schema shipped beside it does not name
+    return listSealedStoresOrFail(new File(db.getDatabasePath()), db.getSchema().getEmbedded().getPublishedDropPaths(), databaseName);
+  }
+
+  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final Set<Path> leftOut,
+      final String databaseName) {
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory, leftOut);
     if (sealedFiles == null)
       throw new DatabaseOperationException("Cannot list the directory of database '" + databaseName
           + "' to archive its TimeSeries sealed stores: a snapshot taken on the assumption that there are none "
