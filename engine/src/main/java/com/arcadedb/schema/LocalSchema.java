@@ -6681,13 +6681,13 @@ public class LocalSchema implements Schema {
    * compaction drops the files the previous schema names only once the new one is on disk, and releases the replay of its
    * entry then. Fails instead of logging.
    *
-   * @throws IOException when the file could not be written, or the save was postponed (a load, a multiple update or an open
-   *                     transaction in progress)
+   * @throws IOException when the file could not be written, or the save was postponed (a load, a multiple update, an open
+   *                     transaction or a drop of another thread in progress)
    */
   public synchronized void saveConfigurationOrThrow() throws IOException {
     if (!writeConfiguration(false))
       throw new IOException("The schema of database '" + database.getName()
-          + "' cannot be saved now: a load, a multiple update or a transaction is in progress");
+          + "' cannot be saved now: a load, a multiple update, a transaction or a drop is in progress");
   }
 
   /**
@@ -6704,7 +6704,10 @@ public class LocalSchema implements Schema {
     if (database.getEmbedded() instanceof LocalDatabase localDatabase)
       localDatabase.markModified();
 
-    if (readingFromFile || !loadInRamCompleted || multipleUpdate || (!ignoreOpenTransaction && database.isTransactionActive())) {
+    // #14339: ALSO WHILE A FRAME OF ANOTHER THREAD HAS A DROP TO PUBLISH. THIS SCHEMA WOULD NOT NAME THE QUEUED FILES ANY MORE AND NO
+    // MANIFEST WOULD LIST THEM. THE SAVE OF THAT FRAME WRITES THE CHANGE OF THIS CALLER TOO
+    if (readingFromFile || !loadInRamCompleted || multipleUpdate || (!ignoreOpenTransaction && database.isTransactionActive())
+        || (isFrameOpenOnAnotherThread() && hasUnpublishedDrops())) {
       // POSTPONE THE SAVING - ensure at least one generation is marked dirty
       dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
       return false;
