@@ -57,6 +57,12 @@ class RelationshipTrackingTest extends TestHelper {
       "(c:B|C)<-[:R]-(b:B|C)<-[:R]-(a:A); 0",
       "(a:A)-[:R]->(:B|C)-[:R]->(c:B|C); 0",
       "(a:A)-[:R]->(b:B), (c:D)-[:R]->(b); 0",
+      "(a:A)-[:R]->(b:B)<-[:R]-(c:D); 0",
+      // the label of b is written in another part of the pattern
+      "(a:A)-[:R]->(b)-[:R]->(c), (b:B); 0",
+      // both start, or both end, at the same types: what counts is where the relationship starts, not where the hop does
+      "(a:A)-[:R]->(b:B)<-[:R]-(c:A); 2",
+      "(b:B)<-[:R]-(a:A)-[:R]->(c:B); 2",
       // one alternative in common is enough
       "(a:A)-[:R]->(b:A|B)-[:R]->(c:A|B); 2",
       "(a:B|C)-[:R]->(b:C|D)-[:R]->(c:D|C); 2",

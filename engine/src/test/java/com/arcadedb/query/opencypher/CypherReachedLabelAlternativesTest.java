@@ -227,6 +227,38 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
         "7-4-5", "7-7-5", "7-7-4");
   }
 
+  /** Two hops that meet, or part, at one vertex, and a hop of several relationships, can all walk a relationship of the other hop. */
+  @Test
+  void hopsOfOppositeDirectionsAndOfVariableLengthShareNoRelationship() {
+    createGraph();
+    // 2-3 is the one relationship of 2 to a B or a C, and 1-3 are two parallel ones
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C)<-[:R]-(c:A) WHERE b.id = 3 RETURN a.id, c.id")).containsExactlyInAnyOrder("1-1", "1-1",
+        "1-2", "1-2", "2-1", "2-1");
+    assertThat(rowsOfBothPaths("MATCH (b:B|C)<-[:R]-(a:A)-[:R]->(c:B|C) WHERE a.id = 2 RETURN b.id, c.id")).isEmpty();
+
+    // 2 -> 20 -> 21 -> 22, where the middle relationship can end the first hop or be the second
+    database.transaction(() -> database.command("opencypher",
+        "MATCH (a:A {id: 2}) CREATE (a)-[:S]->(:A:B {id: 20})-[:S]->(:BC {id: 21})-[:S]->(:C {id: 22})").close());
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:S*1..2]->(b:B|C)-[:S]->(c:C) WHERE c.id > 20 RETURN a.id, b.id, c.id")).containsExactlyInAnyOrder(
+        "2-20-21", "2-21-22", "20-21-22");
+  }
+
+  /** That A and B share no vertex holds until a type of both is created: the plan of before must not be used after it. */
+  @Test
+  void aVertexOfBothLabelsCreatedLaterWalksItsLoopOnce() {
+    createGraph();
+    final String query = "MATCH (a:A)-[:R]->(b:B)-[:R]->(c:B|C) RETURN a.id, b.id, c.id";
+    final String[] before = { "1-3-4", "1-3-4", "1-3-3", "1-3-3", "2-3-4", "2-3-3", "1-6-4", "1-7-4" };
+    assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder(before);
+    assertThat(rows(query)).containsExactlyInAnyOrder(before);
+
+    database.transaction(() -> {
+      database.command("opencypher", "CREATE (n:A:B {id: 9}) CREATE (n)-[:R]->(n)").close();
+      assertThat(rows(query)).containsExactlyInAnyOrder(before);
+    });
+    assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder(before);
+  }
+
   /** An alternative with no type in the schema matches nothing, and does not reject the others. */
   @Test
   void aMissingAlternativeRejectsNothingElse() {
