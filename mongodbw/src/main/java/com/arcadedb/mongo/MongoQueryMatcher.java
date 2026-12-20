@@ -577,6 +577,9 @@ final class MongoQueryMatcher {
     final BsonType bsonType = bsonTypeOf(type);
     if (bsonType == BsonType.DATE && value instanceof Date)
       return true;
+    // the library's type matches a java Pattern, and a regular expression is stored as a BsonRegularExpression
+    if (bsonType == BsonType.REGEX && value instanceof BsonRegularExpression)
+      return true;
     return bsonType.matches(value);
   }
 
