@@ -148,6 +148,79 @@ public class CypherExecutionPlanner {
   }
 
   /**
+   * Runs the optimizer on one segment of the statement (#15769): null when the segment stays on the steps
+   * ({@link #segmentRoute}) or the optimizer has no plan for it. The only entry for planning a segment; a test overrides it to
+   * keep every segment on the steps.
+   */
+  protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+    if (segmentRoute(segment) != null)
+      return null;
+    return CypherOptimizer.forSegment(database, statement, segment, parameters).optimize();
+  }
+
+  /**
+   * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). A segment
+   * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
+   * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
+   * or path the input row holds, and, when there is an input row, every connected part of its pattern holds a node of it.
+   */
+  public LegacyRoute segmentRoute(final MatchSegment segment) {
+    if (!statement.isReadOnly())
+      return LegacyRoute.STATEMENT_WRITES;
+
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    if (clauses != null)
+      for (int i = 0; i < segment.firstClause() && i < clauses.size(); i++) {
+        final ClauseEntry.ClauseType type = clauses.get(i).getType();
+        if (type != ClauseEntry.ClauseType.MATCH && type != ClauseEntry.ClauseType.WITH && type != ClauseEntry.ClauseType.UNWIND
+            && type != ClauseEntry.ClauseType.LOAD_CSV)
+          return LegacyRoute.CALL_OR_FOREACH;
+      }
+
+    final LegacyRoute patternRoute = patternRoute(segment.matches());
+    if (patternRoute != null)
+      return patternRoute;
+
+    final Set<String> boundNames = segment.boundNames();
+    if (!boundNames.isEmpty())
+      for (final MatchClause match : segment.matches())
+        for (final PathPattern path : patternsOf(match)) {
+          if (path.hasPathVariable() && boundNames.contains(path.getPathVariable()))
+            return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
+          for (final RelationshipPattern relationship : path.getRelationships())
+            if (relationship.getVariable() != null && boundNames.contains(relationship.getVariable()))
+              return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
+        }
+
+    // A segment after another clause starts from the input rows: a part of its pattern none of them reaches is a later PR's
+    if (segment.firstClause() > 0 && !everyPartHoldsABoundNode(segment))
+      return LegacyRoute.MATCH_WITHOUT_BOUND_NODE;
+    return null;
+  }
+
+  private static List<PathPattern> patternsOf(final MatchClause match) {
+    return match.hasPathPatterns() ? match.getPathPatterns() : List.of();
+  }
+
+  /** Whether every connected part of the patterns of the segment, across its MATCH clauses, holds a node the input binds. */
+  private static boolean everyPartHoldsABoundNode(final MatchSegment segment) {
+    final List<Set<String>> parts = new ArrayList<>();
+    for (final MatchClause match : segment.matches())
+      for (final PathPattern path : patternsOf(match)) {
+        final Set<String> part = pathVariables(path);
+        // a part sharing a node with parts met before joins them into one
+        for (int i = parts.size() - 1; i >= 0; i--)
+          if (!Collections.disjoint(parts.get(i), part))
+            part.addAll(parts.remove(i));
+        parts.add(part);
+      }
+    for (final Set<String> part : parts)
+      if (Collections.disjoint(part, segment.boundNodes()))
+        return false;
+    return true;
+  }
+
+  /**
    * Creates an execution plan for a UNION statement.
    * Combines results from multiple subqueries.
    *
@@ -192,6 +265,84 @@ public class CypherExecutionPlanner {
     if (statement.getMatchClauses() == null || statement.getMatchClauses().isEmpty())
       return LegacyRoute.NO_MATCH;
 
+    final LegacyRoute patternRoute = patternRoute(statement.getMatchClauses());
+    if (patternRoute != null)
+      return patternRoute;
+
+    // The optimizer path (buildExecutionStepsWithOptimizer) runs every MATCH first and then chains
+    // the remaining clauses in source order. So it may take a statement only when every clause before
+    // its last MATCH is itself a MATCH: any other clause (WITH, UNWIND, LOAD CSV, a write, and any
+    // clause type added later) may bind or change what the later MATCH reads, which the optimizer
+    // would apply only after it (MATCH-UNWIND-MATCH #11586, LOAD CSV-MATCH #11771). This is a
+    // deny-by-default rule on purpose: listing the unsafe clauses one at a time missed LOAD CSV.
+    // A write must likewise not follow a clause that introduces or reshapes rows (anything that is
+    // neither a MATCH nor itself a write), since the writes are chained after the optimized MATCH.
+    if (statement.getClausesInOrder() != null) {
+      int mergeCount = 0;
+      int deleteCount = 0;
+      boolean seenNonMatch = false;
+      boolean seenRowSource = false;
+      for (final ClauseEntry clause : statement.getClausesInOrder()) {
+        final ClauseEntry.ClauseType type = clause.getType();
+        final boolean mutating = MUTATING_CLAUSES.contains(type);
+
+        // Validate ordering before updating state
+        if (seenRowSource && mutating)
+          return LegacyRoute.WRITE_AFTER_ROW_SOURCE;
+        if (seenNonMatch && type == ClauseEntry.ClauseType.MATCH)
+          return LegacyRoute.MATCH_AFTER_NON_MATCH;
+
+        switch (type) {
+        case FOREACH:
+        case CALL:
+          return LegacyRoute.CALL_OR_FOREACH;
+        case MERGE:
+          mergeCount++;
+          break;
+        case DELETE:
+          deleteCount++;
+          break;
+        default:
+          break;
+        }
+
+        if (type != ClauseEntry.ClauseType.MATCH) {
+          seenNonMatch = true;
+          if (!mutating)
+            seenRowSource = true;
+        }
+      }
+      // Multiple CREATE clauses ARE handled by the optimizer path: buildExecutionStepsWithOptimizer
+      // iterates clausesInOrder and chains a CreateStep per CREATE clause. Variables created by an
+      // earlier CREATE are threaded forward because each CreateStep copies its input row's properties
+      // (including freshly created vertices/edges) into the new row, and createPath reuses any node
+      // variable already bound in the row instead of re-creating it. So a chain like
+      // CREATE (q:Person {...}) CREATE (p)-[:R]->(q) correctly links the matched p to the new q. See #5136.
+      // MERGE, however, is still limited to one clause, and DELETE+MERGE mixing is unsupported.
+      if (mergeCount > 1 || (deleteCount > 0 && mergeCount > 0))
+        return LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE;
+    }
+
+    // Unidirectional edges need no bail-out: the anchor selection prefers an anchor that walks every such hop from its
+    // source, and a hop that still reads the incoming side no vertex stores is answered by the expansion through the
+    // query's lookup (issue #8625).
+
+    // Aggregation queries: the optimizer doesn't enforce Cypher's relationship uniqueness
+    // constraint (each edge matched at most once per MATCH clause). Edge uniqueness is scoped
+    // to each individual MATCH clause, NOT across clauses. The CountOp detectors
+    // (PropagateChainOp, AntiJoinChainOp, PairHashJoinOp) handle duplicate edge types
+    // correctly - they count tuples, not distinct edges. So we allow duplicate edge types
+    // through to the optimizer; the CountOp fast paths and the GAVFusedChainOperator
+    // both produce correct results regardless of edge type overlap.
+
+    return null;
+  }
+
+  /**
+   * The checks on the shape of the patterns of {@code matches}, shared by the gate of a statement and the route of one of its
+   * segments (#15769): null when the optimizer can plan them.
+   */
+  static LegacyRoute patternRoute(final List<MatchClause> matches) {
     // Multiple MATCH clauses: supported when the patterns form a connected graph via shared variables,
     // or when the pattern that does not connect is a single node (handled via CartesianProduct).
     // Connectivity is read over all the patterns of all the clauses, in any order: a clause may write several
@@ -200,9 +351,9 @@ public class CypherExecutionPlanner {
     // through the second clause, `MATCH (t), (p)<-[]-(m), (m)-[]->(t)` through the third pattern. The logical plan
     // keeps every relationship's MATCH clause (LogicalRelationship#getClauseIndex), so relationship uniqueness stays
     // scoped to each clause, as in a statement of one MATCH clause.
-    if (statement.getMatchClauses().size() > 1) {
+    if (matches.size() > 1) {
       final List<PathPattern> pending = new ArrayList<>();
-      for (final MatchClause match : statement.getMatchClauses()) {
+      for (final MatchClause match : matches) {
         if (!match.hasPathPatterns())
           return LegacyRoute.MATCH_WITHOUT_PATTERN;
         pending.addAll(match.getPathPatterns());
@@ -241,7 +392,7 @@ public class CypherExecutionPlanner {
     // the WHERE of a clause reads although only a LATER clause binds it is a name of its own there (declared by an EXISTS / COUNT /
     // COLLECT body or a pattern comprehension), so pushing it onto the later scan decided the predicate on the wrong variable (issue
     // #14180). The ordered pipeline evaluates each WHERE on the row as it is at its own clause
-    if (statement.getMatchClauses().size() > 1 && readsANameOnlyALaterClauseBinds(statement.getMatchClauses()))
+    if (matches.size() > 1 && readsANameOnlyALaterClauseBinds(matches))
       return LegacyRoute.NAME_BOUND_BY_LATER_CLAUSE;
 
     // For Phase 4: Start with simple queries only
@@ -253,7 +404,7 @@ public class CypherExecutionPlanner {
     // A clause that names one relationship variable in two of its patterns cannot match (issue #13867): the step path plans it to no
     // row without building its scans (MatchStepBuilder), and is the only one that does. Checked for variable-length hops as well,
     // which the rule below lets through: a fully labelled [r*1..2] repeated in one clause would otherwise reach the optimizer.
-    for (final MatchClause match : statement.getMatchClauses())
+    for (final MatchClause match : matches)
       if (match.hasPathPatterns() && match.unsatisfiableRepeatedRelationshipVariable() != null)
         return LegacyRoute.UNSATISFIABLE_REPEATED_RELATIONSHIP;
 
@@ -264,7 +415,7 @@ public class CypherExecutionPlanner {
     // A variable-length hop is not concerned: the variable is a list there, and VarLengthExpand matches the list an earlier clause
     // bound (issue #9828).
     final Set<String> relationshipVariables = new HashSet<>();
-    for (final MatchClause match : statement.getMatchClauses())
+    for (final MatchClause match : matches)
       if (match.hasPathPatterns())
         for (final PathPattern path : match.getPathPatterns())
           for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
@@ -275,7 +426,7 @@ public class CypherExecutionPlanner {
           }
 
     // Check for OPTIONAL MATCH and disconnected patterns
-    for (final MatchClause match : statement.getMatchClauses()) {
+    for (final MatchClause match : matches) {
       if (match.isOptional())
         return LegacyRoute.OPTIONAL_MATCH; // Not yet supported in optimizer
 
@@ -351,72 +502,6 @@ public class CypherExecutionPlanner {
         }
       }
     }
-
-    // The optimizer path (buildExecutionStepsWithOptimizer) runs every MATCH first and then chains
-    // the remaining clauses in source order. So it may take a statement only when every clause before
-    // its last MATCH is itself a MATCH: any other clause (WITH, UNWIND, LOAD CSV, a write, and any
-    // clause type added later) may bind or change what the later MATCH reads, which the optimizer
-    // would apply only after it (MATCH-UNWIND-MATCH #11586, LOAD CSV-MATCH #11771). This is a
-    // deny-by-default rule on purpose: listing the unsafe clauses one at a time missed LOAD CSV.
-    // A write must likewise not follow a clause that introduces or reshapes rows (anything that is
-    // neither a MATCH nor itself a write), since the writes are chained after the optimized MATCH.
-    if (statement.getClausesInOrder() != null) {
-      int mergeCount = 0;
-      int deleteCount = 0;
-      boolean seenNonMatch = false;
-      boolean seenRowSource = false;
-      for (final ClauseEntry clause : statement.getClausesInOrder()) {
-        final ClauseEntry.ClauseType type = clause.getType();
-        final boolean mutating = MUTATING_CLAUSES.contains(type);
-
-        // Validate ordering before updating state
-        if (seenRowSource && mutating)
-          return LegacyRoute.WRITE_AFTER_ROW_SOURCE;
-        if (seenNonMatch && type == ClauseEntry.ClauseType.MATCH)
-          return LegacyRoute.MATCH_AFTER_NON_MATCH;
-
-        switch (type) {
-        case FOREACH:
-        case CALL:
-          return LegacyRoute.CALL_OR_FOREACH;
-        case MERGE:
-          mergeCount++;
-          break;
-        case DELETE:
-          deleteCount++;
-          break;
-        default:
-          break;
-        }
-
-        if (type != ClauseEntry.ClauseType.MATCH) {
-          seenNonMatch = true;
-          if (!mutating)
-            seenRowSource = true;
-        }
-      }
-      // Multiple CREATE clauses ARE handled by the optimizer path: buildExecutionStepsWithOptimizer
-      // iterates clausesInOrder and chains a CreateStep per CREATE clause. Variables created by an
-      // earlier CREATE are threaded forward because each CreateStep copies its input row's properties
-      // (including freshly created vertices/edges) into the new row, and createPath reuses any node
-      // variable already bound in the row instead of re-creating it. So a chain like
-      // CREATE (q:Person {...}) CREATE (p)-[:R]->(q) correctly links the matched p to the new q. See #5136.
-      // MERGE, however, is still limited to one clause, and DELETE+MERGE mixing is unsupported.
-      if (mergeCount > 1 || (deleteCount > 0 && mergeCount > 0))
-        return LegacyRoute.SEVERAL_MERGES_OR_MERGE_WITH_DELETE;
-    }
-
-    // Unidirectional edges need no bail-out: the anchor selection prefers an anchor that walks every such hop from its
-    // source, and a hop that still reads the incoming side no vertex stores is answered by the expansion through the
-    // query's lookup (issue #8625).
-
-    // Aggregation queries: the optimizer doesn't enforce Cypher's relationship uniqueness
-    // constraint (each edge matched at most once per MATCH clause). Edge uniqueness is scoped
-    // to each individual MATCH clause, NOT across clauses. The CountOp detectors
-    // (PropagateChainOp, AntiJoinChainOp, PairHashJoinOp) handle duplicate edge types
-    // correctly - they count tuples, not distinct edges. So we allow duplicate edge types
-    // through to the optimizer; the CountOp fast paths and the GAVFusedChainOperator
-    // both produce correct results regardless of edge type overlap.
 
     return null;
   }

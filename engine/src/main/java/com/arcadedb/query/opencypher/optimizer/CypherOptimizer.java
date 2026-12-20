@@ -94,6 +94,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.OptimizationRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -167,13 +168,25 @@ public class CypherOptimizer {
 
   private final List<OptimizationRule> rules;
   private       OptimizerDecline       decline;
+  /**
+   * The segment planned when it is not the whole statement (#15769), null for the whole statement. The analyses that read the
+   * statement read the segment's clauses instead, and the rewrites that judge what the whole statement does with the rows are
+   * not applied: another clause reads the rows of the segment.
+   */
+  private final MatchSegment segment;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
       final Map<String, Object> parameters) {
+    this(database, statement, parameters, null);
+  }
+
+  private CypherOptimizer(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+      final MatchSegment segment) {
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
+    this.segment = segment;
 
     // Initialize statistics and cost model
     this.statisticsProvider = new StatisticsProvider(database);
@@ -186,6 +199,18 @@ public class CypherOptimizer {
     this.rules.add(new FilterPushdownRule());
     this.rules.add(new ExpandIntoRule());
     this.rules.add(new JoinOrderRule(statisticsProvider, costModel));
+  }
+
+  /**
+   * The optimizer of one run of consecutive MATCH clauses of {@code statement} (#15769). A segment that is the whole statement
+   * (the statement's every MATCH clause, from its first clause) is planned exactly as {@link #CypherOptimizer(DatabaseInternal,
+   * CypherStatement, Map)} plans the statement.
+   */
+  public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
+      final MatchSegment segment, final Map<String, Object> parameters) {
+    final List<MatchClause> matches = statement.getMatchClauses();
+    final boolean whole = segment.firstClause() == 0 && matches != null && segment.matches().size() == matches.size();
+    return new CypherOptimizer(database, statement, parameters, whole ? null : segment);
   }
 
   /**
@@ -398,12 +423,13 @@ public class CypherOptimizer {
 
     // 9a. Answer the ORDER BY from the index order, so that the LIMIT stops the scan (issue #8422): the RETURN's, or that of the
     // WITH the matched rows reach first (issue #12141)
-    final OrderedProjection orderedProjection = components.size() <= 1 && isolatedNodes.isEmpty() ? orderedProjection() : null;
+    final OrderedProjection orderedProjection = segment == null && components.size() <= 1 && isolatedNodes.isEmpty() ?
+        orderedProjection() : null;
     final PhysicalOperator indexOrdered = orderedProjection != null ?
         orderByIndex(logicalPlan, rootOperator, anchorOperator, orderedProjection) : null;
     if (indexOrdered != null)
       rootOperator = indexOrdered;
-    else
+    else if (segment == null)
       // 9b. A statement that reads only the distinct far ends of its top chain of anonymous hops gets each far end once
       rootOperator = DistinctEndsRewrite.apply(statement, rootOperator);
 
@@ -989,7 +1015,7 @@ public class CypherOptimizer {
    */
   private LogicalPlan buildLogicalPlan() {
     // Extract nodes, relationships, filters, and returns from AST
-    return LogicalPlan.fromAST(statement);
+    return segment == null ? LogicalPlan.fromAST(statement) : LogicalPlan.fromMatches(statement, segment.matches());
   }
 
   /**
@@ -1178,7 +1204,7 @@ public class CypherOptimizer {
       filtered |= EdgeTypeScanPlanner.requiresAPropertyOf(relVar, where.getConditionExpression());
       relationshipConjuncts.addAll(EdgeTypeScanPlanner.relationshipOnlyConjuncts(relVar, where.getConditionExpression()));
     }
-    if (!filtered && !EdgeTypeScanPlanner.onlyAggregatesAPropertyOf(relVar, statement))
+    if (!filtered && (segment != null || !EdgeTypeScanPlanner.onlyAggregatesAPropertyOf(relVar, statement)))
       return null;
     final List<String> edgeTypes = EdgeTypeScanPlanner.scanTypes(database.getSchema(), rel.getTypes());
     if (edgeTypes == null || edgeTypes.isEmpty())
@@ -1361,7 +1387,7 @@ public class CypherOptimizer {
     // A range is picked whatever share of the label it holds: let it give way to a label scan, or load in physical
     // order, where the order its rows come in cannot show in the output (issue #8333)
     if (operator instanceof NodeIndexRangeScan rangeScan)
-      rangeScan.setAdaptive(rowOrderIsInvisible(statement));
+      rangeScan.setAdaptive(segment == null && rowOrderIsInvisible(statement));
     return operator;
   }
 
@@ -1480,6 +1506,7 @@ public class CypherOptimizer {
       // other depending only on whether the hop happened to land on ExpandAll or ExpandInto (#5691).
       final boolean edgeIsMaterialized = rel.getVariable() != null && !rel.getVariable().isEmpty()
           && (needsEdgeTracking.contains(rel)
+              || (segment != null && segment.readLater().contains(rel.getVariable()))
               || CypherVariableUsage.isEdgeVariableReferenced(statement, rel.getVariable()));
 
       final boolean anonymousTracked = (rel.getVariable() == null || rel.getVariable().isEmpty()) && needsEdgeTracking.contains(rel);
@@ -1494,7 +1521,7 @@ public class CypherOptimizer {
           // with more relationships than keys: the choice is made per row, at run time, where no plan-time count exists. The
           // seek gives the rows grouped by far end, the walk in the order of the edge list, so only a statement whose output
           // cannot show the order seeks; any other keeps the walk, rows and order alike
-          if (rowOrderIsInvisible(statement))
+          if (segment == null && rowOrderIsInvisible(statement))
             seekOrWalk = createSeekOrWalkOperator(logicalPlan, rel, currentOp, farSeek, farKeys, boundVariables,
                 sameClausePreceding, needsEdgeTracking.contains(rel), edgeIsMaterialized, gavTracked.get(rel),
                 anonymousTracked ? "  anon_e_" + (syntheticEdgeCounter[0]++) : null);
@@ -1671,7 +1698,7 @@ public class CypherOptimizer {
     final VarLengthExpand.TraversalSpec traversal = new VarLengthExpand.TraversalSpec(relationship.getPattern(),
         direction, reverseResultPath, relationship.getPathMode());
     // The hop's ends as written, whichever of them the plan starts from: the rule is the same in both directions
-    final boolean distinctEndpoints = VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
+    final boolean distinctEndpoints = segment == null && VariableLengthDistinctEndpoints.applies(statement, null, relationship.getPattern(),
         relationship.getSourceVariable(), relationship.getTargetVariable(), relationship.getPathVariable());
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)
@@ -2383,7 +2410,12 @@ public class CypherOptimizer {
    * not carry into its rows (issue #11481).
    */
   private boolean readsPatternVariableOutside(final Set<String> used, final Set<String> chainVariables) {
-    for (final MatchClause mc : statement.getMatchClauses()) {
+    // A segment's input row holds names of its own, which a chain that emits only its variables would not carry on
+    if (segment != null)
+      for (final String name : segment.boundNames())
+        if (isReadOutside(name, used, chainVariables))
+          return true;
+    for (final MatchClause mc : segment != null ? segment.matches() : statement.getMatchClauses()) {
       if (!mc.hasPathPatterns())
         continue;
       for (final PathPattern pathPattern : mc.getPathPatterns())
@@ -2427,6 +2459,14 @@ public class CypherOptimizer {
    */
   private Set<String> collectDownstreamVariables() {
     final Set<String> usedVariables = new HashSet<>();
+    // A segment: the WHERE of its own clauses, and what the clauses after it read
+    if (segment != null) {
+      for (final MatchClause mc : segment.matches())
+        if (mc.hasWhereClause() && mc.getWhereClause().getConditionExpression() != null)
+          usedVariables.addAll(WhereClause.collectVariables(mc.getWhereClause().getConditionExpression()));
+      usedVariables.addAll(segment.readLater());
+      return usedVariables;
+    }
     if (statement.getWhereClause() != null && statement.getWhereClause().getConditionExpression() != null)
       usedVariables.addAll(WhereClause.collectVariables(statement.getWhereClause().getConditionExpression()));
     for (final MatchClause mc : statement.getMatchClauses())
