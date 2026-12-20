@@ -102,6 +102,34 @@ class FollowerTakesTheNameOfADroppedFileTest {
     assertTheNextOpenKeeps(samples);
   }
 
+  /**
+   * A leader deposed in the middle of a DROP TYPE: the drop is queued here and no schema on disk published it. The cluster committed a
+   * rename onto the name, so its schema no longer has the dropped type there and the leftover is dead data: the renamed type must take
+   * the name with its own samples, never fail on the leftover or read it.
+   */
+  @Test
+  void aReplicatedRenameOntoTheNameOfADropOnlyQueuedHereReplacesTheLeftover() throws Exception {
+    create(database, "Other", 20);
+    final byte[] samples = Files.readAllBytes(sealed("Other"));
+    final byte[] dropped = Files.readAllBytes(sealed("Doomed"));
+    assertThat(samples).isNotEqualTo(dropped);
+    final Map<Integer, String> renames = renamesOfOther();
+    dropDoomedWithoutPublishingTheDrop();
+    assertThat(database.getFileManager().isPendingDrop(sealed("Doomed"))).isTrue();
+    assertThat(sealed("Doomed")).hasBinaryContent(dropped);
+    assertThat(manifestOf(databasePath())).doesNotContain(SEALED);
+
+    SchemaEntryApplier.renameFiles(database, renames);
+
+    assertThat(sealed("Doomed")).hasBinaryContent(samples);
+    assertThat(database.getFileManager().isPendingDrop(sealed("Doomed"))).isFalse();
+    assertThat(count(database, "Other")).isEqualTo(20);
+    // The schema on disk still has the dropped type until a save publishes the drop, as the load of the entry does
+    database.getSchema().createDocumentType("Published");
+    assertThat(sealed("Doomed")).hasBinaryContent(samples);
+    assertTheNextOpenKeeps(samples);
+  }
+
   /** Nothing moves when the name cannot leave the manifest: the apply fails, as for any other I/O error. */
   @Test
   void aReplicatedRenameFailsWhenTheManifestCanNeitherBeWrittenNorRemoved() throws Exception {
@@ -226,6 +254,19 @@ class FollowerTakesTheNameOfADroppedFileTest {
     whenPublished(() -> block(sealed("Doomed")));
     database.getSchema().dropType("Doomed");
     unblock(sealed("Doomed"));
+  }
+
+  /** The save that would publish the drop fails before it lists anything, so the files of the type stay queued and on disk. */
+  private void dropDoomedWithoutPublishingTheDrop() {
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+    try {
+      database.getSchema().dropType("Doomed");
+    } catch (final FailPoints.FailPointException expected) {
+      // The drop stands in memory, as on a leader deposed before its save
+    } finally {
+      FailPoints.disarmAll();
+    }
+    assertThat(database.getSchema().existsType("Doomed")).isFalse();
   }
 
   /** A backup keeps the component files, so the manifest has to be written again without the sealed one, and that fails. */

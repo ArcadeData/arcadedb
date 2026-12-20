@@ -8007,11 +8007,27 @@ public class LocalSchema implements Schema {
    * @throws IOException when the leftover cannot be deleted, or the manifest can neither be written nor removed. The path stays listed
    */
   public synchronized void releaseDroppedSealedFile(final Path path, final boolean deleteLeftover) throws IOException {
+    releaseDroppedSealedFile(path, deleteLeftover, false);
+  }
+
+  /**
+   * As {@link #releaseDroppedSealedFile(Path, boolean)} for a replicated rename that moves a sealed file to {@code path}, which deletes
+   * the leftover there whether its drop was published or is only queued. The rename is committed, so the schema of the cluster has no
+   * type left at that name: a leftover is dead data, and kept it would either refuse the move or, for a shard with no sealed file of
+   * its own to move, be opened by the renamed type as its samples.
+   *
+   * @throws IOException when the leftover cannot be deleted, or the manifest can neither be written nor removed. The path stays listed
+   */
+  public synchronized void releaseDroppedSealedFileForARename(final Path path) throws IOException {
+    releaseDroppedSealedFile(path, true, true);
+  }
+
+  private void releaseDroppedSealedFile(final Path path, final boolean deleteLeftover, final boolean evenIfOnlyQueued) throws IOException {
     if (!isDroppedFile(path))
       return;
 
     final Path absolutePath = path.toAbsolutePath().normalize();
-    if (deleteLeftover && isPublishedDrop(absolutePath))
+    if (deleteLeftover && (evenIfOnlyQueued || isPublishedDrop(absolutePath)))
       Files.deleteIfExists(absolutePath);
 
     final List<String> checksums = publishedDrops.remove(absolutePath);

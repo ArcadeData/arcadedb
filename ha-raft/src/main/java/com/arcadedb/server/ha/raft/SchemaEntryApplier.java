@@ -637,10 +637,11 @@ final class SchemaEntryApplier {
 
       final Component component = db.getSchema().getEmbedded().getFileByIdIfExists(fileId);
       if (component instanceof PaginatedComponent paginated) {
-        // It moves the sealed file of its shard too, to a name this node can still list as dropped (issue #14339)
+        // It moves the sealed file of its shard too, to a name this node can still list as dropped, or hold queued as a deposed leader
+        // (issue #14339): the leftover there goes, whatever the state of its drop
         if (paginated instanceof TimeSeriesBucket)
           db.getSchema().getEmbedded()
-              .releaseDroppedSealedFile(Path.of(db.getDatabasePath(), newComponentName + TimeSeriesSealedStore.FILE_EXTENSION), true);
+              .releaseDroppedSealedFileForARename(Path.of(db.getDatabasePath(), newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
         paginated.rename(newComponentName);
       } else if (component == null && createdByTheChange.contains(fileId) && file instanceof PaginatedComponentFile delivered)
         PaginatedComponent.moveComponentFile(db, delivered, delivered.getComponentName(), newComponentName);
