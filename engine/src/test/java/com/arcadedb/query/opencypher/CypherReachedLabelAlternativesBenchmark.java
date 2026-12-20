@@ -73,10 +73,12 @@ class CypherReachedLabelAlternativesBenchmark extends TestHelper {
   @Test
   void labelAlternativesOnAReachedNode() {
     measure("one hop to B|C", "MATCH (a:A)-[:R]->(b:B|C) RETURN b.id", 1);
+    measure("one hop to B|C, counted", "MATCH (a:A)-[:R]->(:B|C) RETURN count(*) AS c", 1);
     measure("two hops to B|C", "MATCH (a:A)-[:R]->(b:B|C)-[:R]->(c:B|C) RETURN c.id", 1);
     measure("variable length from a seek", "MATCH (a:A {uuid: $u})-[:R*1..3]->(b:B|C) RETURN b.id", SEEKS / 10);
     measure("distinct ends", "MATCH (a:A)-[:R*1..3]->(b:B|C) RETURN count(DISTINCT b) AS c", 1);
     measure("control: one hop to B", "MATCH (a:A)-[:R]->(b:B) RETURN b.id", 1);
+    measure("control: one hop, counted", "MATCH (a:A)-[:R]->(:B) RETURN count(*) AS c", 1);
     measure("control: two hops to B", "MATCH (a:A)-[:R]->(b:B)-[:R]->(c:B) RETURN c.id", 1);
   }
 

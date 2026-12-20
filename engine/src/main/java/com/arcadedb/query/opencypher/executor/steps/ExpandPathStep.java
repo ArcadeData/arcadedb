@@ -178,7 +178,7 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
 
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final GAVDistinctEndpointTraverser viewTraverser = createViewTraverser(context);
-    // The view tests at most one static label on the node id; anything else in the target pattern is tested on the vertex
+    // The view tests the labels on the node id. This step hands it at most one static label, and tests the rest on the vertex
     final boolean countableByView = targetNodePattern == null || (!targetNodePattern.hasProperties()
         && !targetNodePattern.hasDynamicLabels() && targetNodePattern.getLabels().size() <= 1);
     final TargetLabels viewLabels = countableByView && targetNodePattern != null ?

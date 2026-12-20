@@ -34,6 +34,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -110,6 +111,8 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
         read("MATCH (a:D)<-[:R]-(b:B|C) RETURN b.id", "4", "7"),//
         read("MATCH (a:C)-[:R]-(b:B|C) RETURN a.id, b.id", "4-3", "4-6", "4-7", "7-4"),//
         read("MATCH (a:A)-[r:R]->(b:B|C) RETURN b.id, r.w", "3-1", "3-2", "4-3", "6-5", "7-6", "3-7"),//
+        // undirected over the loop 3-3, which is one row
+        read("MATCH (a:B)-[:R]-(b:B|C) RETURN a.id, b.id", "3-3", "3-4", "6-4", "7-4"),//
         // two hops, alternatives on both
         read("MATCH (a:A)-[:R]->(b:B|C)-[:R]->(c:C|D) RETURN b.id, c.id", "3-4", "3-4", "3-4", "4-5", "6-4", "7-5", "7-4"),//
         // the reached node is not used
@@ -119,6 +122,8 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
             "4", "4", "4", "6", "6", "7", "7"),//
         read("MATCH (a:A)-[:R*1..3]->(b:B|C) RETURN DISTINCT b.id", "3", "4", "6", "7"),//
         read("MATCH (a:A)-[:R*1..3]->(b:B|C) RETURN count(DISTINCT b) AS c", "4"),//
+        // variable length walked from the node written last
+        read("MATCH (b:B|C)<-[:R*1..2]-(a:A {id: 1}) RETURN b.id", "3", "3", "3", "3", "4", "4", "4", "4", "4", "6", "7"),//
         // the same node written twice
         read("MATCH (a:A)-[:R]->(b:B|C)-[:S]->(a) RETURN b.id", "3", "3", "4", "7"),//
         read("MATCH (a:A)-[:R]->(b:B|C), (b)-[:S]->(d) RETURN b.id, d.id", "3-1", "3-1", "3-1", "4-1", "6-5", "7-1"),//
@@ -168,6 +173,8 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
   static Stream<Arguments> viewReads() {
     return Stream.of(//
         Arguments.of("MATCH (a:A)-[:R]->(b:B|C) RETURN b.id", "GAVExpandAll", List.of("3", "3", "3", "4", "6", "7")),//
+        Arguments.of("MATCH (a:C)-[:R]-(b:B|C) RETURN a.id, b.id", "GAVExpandAll", List.of("4-3", "4-6", "4-7", "7-4")),//
+        Arguments.of("MATCH (a:A)-[:R]->(b:B|C)-[:S]->(a) RETURN b.id", "GAVExpandInto", List.of("3", "3", "4", "7")),//
         Arguments.of("MATCH (a:A)-[:R]->(b:B|C)-[:R]->(c:C|D) RETURN b.id, c.id", "GAVFusedChain",
             List.of("3-4", "3-4", "3-4", "4-5", "6-4", "7-5", "7-4")),//
         Arguments.of("MATCH (a:A)-[:R*1..3]->(b:B|C) RETURN DISTINCT b.id", "GAVVarLengthExpand", List.of("3", "4", "6", "7")),//
@@ -237,6 +244,50 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
     });
     assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder("3", "3", "3", "6", "7", "9");
     assertThat(rowsOfBothPaths(twoHops)).hasSize(10).contains("9-5");
+  }
+
+  /** The chain over a view keeps the buckets of the alternatives in its plan: a cached one must not miss a later type or bucket. */
+  @Test
+  void anAlternativeCreatedLaterIsFoundThroughAView() {
+    createGraph();
+    final String query = "MATCH (a:A)-[:R]->(b:B|Later)-[:R]->(c) RETURN b.id, c.id";
+    final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("alternatives")
+        .withUpdateMode(GraphAnalyticalView.UpdateMode.SYNCHRONOUS).build();
+    try {
+      assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(profile(query)).contains("provider=alternatives").contains("GAVFusedChain");
+      assertThat(rows(query)).hasSize(9);
+
+      database.command("sql", "CREATE VERTEX TYPE Later");
+      reachFromTheFirst("Later", 9);
+      assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(rows(query)).hasSize(10).contains("9-5");
+      assertThat(profile(query)).contains("provider=alternatives").contains("GAVFusedChain");
+
+      database.command("sql", "ALTER TYPE B BUCKET +b_later");
+      reachFromTheFirst("B BUCKET b_later", 10);
+      assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(rows(query)).hasSize(11).contains("9-5", "10-5");
+      assertThat(profile(query)).contains("provider=alternatives").contains("GAVFusedChain");
+    } finally {
+      view.drop();
+    }
+  }
+
+  /** A new vertex between the vertices 1 and 5. */
+  private void reachFromTheFirst(final String target, final int id) {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX " + target + " SET id = " + id).close();
+      database.command("opencypher", "MATCH (a:A {id: 1}), (n {id: $id}), (d:D) CREATE (a)-[:R]->(n)-[:R]->(d)", Map.of("id", id)).close();
+    });
+  }
+
+  /** The rows of a statement that creates what its own pattern matches are the ones found before it wrote. */
+  @Test
+  void aWriteThatFeedsItsOwnPatternReadsOnlyWhatWasThere() {
+    createGraph();
+    assertThat(write("MATCH (a:A)-[:R]->(b:B|C) CREATE (a)-[:R]->(:C)").getRelationshipsCreated()).isEqualTo(6);
+    assertThat(rows("MATCH (a:A)-[:R]->(b:B|C) RETURN count(*) AS c")).containsExactly("12");
   }
 
   /** What a statement writes after the hop, per row of the hop. */
