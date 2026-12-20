@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -103,6 +105,21 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
 
     awaitCompacted(kept, oldFiles);
     assertThat(kept.countEntries()).isEqualTo(RECORDS + 1);
+  }
+
+  /** An Error thrown once the swap has the shared lock gives it back: a reader left holding it refuses every later schema change. */
+  @Test
+  void anErrorOnceTheSwapHasTheLockReleasesIt() {
+    final LocalDatabase local = (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
+    FailPoints.arm(FailPoints.INDEX_SWAP_LOCKED, point -> {
+      throw new AssertionError("injected at " + point);
+    });
+    assertThatThrownBy(local::tryLockForIndexSwap).isInstanceOf(AssertionError.class);
+    FailPoints.disarmAll();
+
+    assertThat(local.executeInWriteLock(() -> true)).as("the exclusive lock is free for this thread").isTrue();
+    database.getSchema().createDocumentType("AfterTheError");
+    assertThat(database.getSchema().existsType("AfterTheError")).isTrue();
   }
 
   @Test

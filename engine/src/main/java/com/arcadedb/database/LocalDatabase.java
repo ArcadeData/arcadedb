@@ -3909,7 +3909,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     try {
       FailPoints.hit(FailPoints.INDEX_SWAP_LOCKED);
       return true;
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | Error e) {
+      // An Error too (an assertion of a test hook): the caller never gets the lock to release, and a reader holding it refuses every
+      // later exclusive lock on this thread
       releaseReadLock();
       throw e;
     }
