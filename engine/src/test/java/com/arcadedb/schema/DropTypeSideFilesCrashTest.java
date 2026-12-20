@@ -1,0 +1,242 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.columnar.ColumnarStore;
+import com.arcadedb.index.columnar.FacetOracle;
+import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
+import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.utility.FailPoints;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Random;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * As {@link DropTypeCrashTest}, for the types and indexes that keep files the {@code FileManager} does not know (issue #14339): a
+ * process death during a drop leaves them all there, or leaves none.
+ */
+class DropTypeSideFilesCrashTest extends TestHelper {
+  private static final String[] EVERY_POINT = { FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.SCHEMA_AFTER_DROP_MANIFEST,
+      FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, FailPoints.SCHEMA_AFTER_FILE_DELETED };
+  private static final int      RECORDS     = 200;
+
+  enum Kind {TIMESERIES, VECTOR, VECTOR_PRODUCT, FULL_TEXT, GEOSPATIAL, HASH, SPARSE_VECTOR, COLUMNAR}
+
+  @AfterEach
+  void cleanUp() {
+    FailPoints.disarmAll();
+    CrashImages.deleteAll();
+  }
+
+  @ParameterizedTest
+  @EnumSource(Kind.class)
+  void everyImageOfADropIsTheStateBeforeOrAfter(final Kind kind) {
+    create("Doomed", kind);
+    // A projection is rebuilt from the records when it is not there: what it answers is compared, not its files
+    final List<String> filesBefore = CrashImages.files(databasePath()).stream()
+        .filter(name -> !name.startsWith(ColumnarStore.ROOT_DIR)).toList();
+    final String before = CrashImages.describe(CrashImages.now(database));
+
+    final List<Path> images = CrashImages.take(database, () -> database.getSchema().dropType("Doomed"), EVERY_POINT);
+    final String after = CrashImages.describe(CrashImages.now(database));
+
+    assertThat(before).contains("Doomed");
+    assertThat(after).doesNotContain("Doomed").doesNotContain(ColumnarStore.ROOT_DIR).doesNotContain(DroppedFilesManifest.FILE_NAME);
+    assertThat(images).hasSizeGreaterThanOrEqualTo(4);
+    // Read before the open, which builds again some of what is missing. The third one is taken before the first deletion
+    for (int i = 0; i < 3; i++)
+      assertThat(CrashImages.files(images.get(i))).as("files of image %d", i).containsAll(filesBefore);
+    for (int i = 0; i < images.size(); i++)
+      assertThat(CrashImages.describe(images.get(i))).as("image %d, %s", i, images.get(i)).isEqualTo(i < 2 ? before : after);
+  }
+
+  @ParameterizedTest
+  @EnumSource(Kind.class)
+  void theDatabaseDirectoryHoldsNoFileOfTheDroppedType(final Kind kind) {
+    // A close writes a file the first open does not find
+    reopenDatabase();
+    final List<String> empty = List.copyOf(CrashImages.files(databasePath()));
+    create("Doomed", kind);
+    assertThat(CrashImages.files(databasePath())).hasSizeGreaterThan(empty.size());
+
+    database.getSchema().dropType("Doomed");
+
+    assertThat(CrashImages.files(databasePath())).containsExactlyElementsOf(empty);
+    reopenDatabase();
+    assertThat(CrashImages.files(databasePath())).containsExactlyElementsOf(empty);
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = Kind.class, names = { "TIMESERIES", "VECTOR_PRODUCT" })
+  void aTypeNameThatIsNotAsciiIsCleanedUpAtOpen(final Kind kind) {
+    create("Citt\u00e0", kind);
+    final List<String> files = filesOf("Citt");
+
+    final List<Path> images = CrashImages.take(database, () -> database.getSchema().dropType("Citt\u00e0"),
+        FailPoints.SCHEMA_AFTER_DROP_PUBLISHED);
+
+    assertThat(images).hasSize(1);
+    assertThat(files).isNotEmpty();
+    assertThat(CrashImages.files(images.getFirst())).containsAll(files).contains(DroppedFilesManifest.FILE_NAME);
+    assertThat(CrashImages.describe(images.getFirst())).doesNotContain("Citt").doesNotContain(DroppedFilesManifest.FILE_NAME);
+  }
+
+  @Test
+  void aVectorIndexDroppedAndCreatedAgainInABulkChangeKeepsItsOwnSideFiles() {
+    create("Doomed", Kind.VECTOR_PRODUCT);
+    final List<String> oldFiles = filesOf("Doomed").stream().filter(name -> name.contains("vec")).toList();
+
+    database.getSchema().bulkChange(() -> {
+      database.getSchema().dropIndex("Doomed[embedding]");
+      createVectorIndex("Doomed", Kind.VECTOR_PRODUCT);
+    });
+
+    final List<String> newFiles = filesOf("Doomed").stream().filter(name -> name.contains("vec")).toList();
+    assertThat(newFiles).hasSameSizeAs(oldFiles).doesNotContainAnyElementsOf(oldFiles);
+    assertThat(CrashImages.describe(CrashImages.now(database))).contains("found=" + RECORDS)
+        .doesNotContain(DroppedFilesManifest.FILE_NAME);
+  }
+
+  /** The sealed files of the dropped type are still there when the other one is to take their names. */
+  @Test
+  void aTimeSeriesTypeTakesTheNameOfOneDroppedInTheSameBulkChange() {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    final String expected = samplesOf("Other");
+
+    database.getSchema().bulkChange(() -> {
+      database.getSchema().dropType("Doomed");
+      database.getSchema().getType("Other").rename("Doomed");
+    });
+
+    assertThat(samplesOf("Doomed")).isEqualTo(expected.replace("Other", "Doomed"));
+    assertThat(filesOf("Other")).isEmpty();
+    assertThat(filesOf(DroppedFilesManifest.FILE_NAME)).isEmpty();
+  }
+
+  private void create(final String typeName, final Kind kind) {
+    final Schema schema = database.getSchema();
+    if (kind == Kind.TIMESERIES) {
+      database.command("sql",
+          "CREATE TIMESERIES TYPE `" + typeName + "` TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE) SHARDS 2").close();
+      insertSamples(typeName, 0);
+      try {
+        ((LocalTimeSeriesType) schema.getType(typeName)).getEngine().compactAll();
+      } catch (final Exception e) {
+        throw new IllegalStateException(e);
+      }
+      insertSamples(typeName, RECORDS);
+      assertThat(samplesOf(typeName)).contains("samples of " + typeName + " read=" + 2 * RECORDS).doesNotContain("sealed=0")
+          .doesNotContain("mutable=0");
+      return;
+    }
+
+    final DocumentType type = schema.buildDocumentType().withName(typeName).withTotalBuckets(2).create();
+    type.createProperty("id", Type.INTEGER);
+    type.createProperty("text", Type.STRING);
+    type.createProperty("location", Type.STRING);
+    type.createProperty("embedding", Type.ARRAY_OF_FLOATS);
+    type.createProperty("tokens", Type.ARRAY_OF_INTEGERS);
+    type.createProperty("weights", Type.ARRAY_OF_FLOATS);
+    insertRecords(typeName, 0, RECORDS / 2);
+    switch (kind) {
+    case VECTOR, VECTOR_PRODUCT -> {
+      insertRecords(typeName, RECORDS / 2, RECORDS / 2);
+      createVectorIndex(typeName, kind);
+      for (final IndexInternal index : indexesOnBuckets(typeName, "embedding"))
+        ((LSMVectorIndex) index).buildVectorGraphNow();
+      assertThat(filesOf(typeName.substring(0, 4))).anyMatch(name -> name.endsWith(".vecgraph"))
+          .anyMatch(name -> name.endsWith(".vecgraphfp")).anyMatch(name -> name.endsWith(".vecordmap"));
+      if (kind == Kind.VECTOR_PRODUCT)
+        assertThat(filesOf(typeName.substring(0, 4))).anyMatch(name -> name.endsWith(".vecpq"));
+      return;
+    }
+    case FULL_TEXT -> type.createTypeIndex(Schema.INDEX_TYPE.FULL_TEXT, false, "text");
+    case GEOSPATIAL -> type.createTypeIndex(Schema.INDEX_TYPE.GEOSPATIAL, false, "location");
+    case HASH -> type.createTypeIndex(Schema.INDEX_TYPE.HASH, true, "id");
+    case COLUMNAR -> database.command("sql", "CREATE INDEX ON " + typeName + " (text) COLUMNAR").close();
+    case SPARSE_VECTOR -> {
+      database.command("sql", "CREATE INDEX ON " + typeName + " (tokens, weights) LSM_SPARSE_VECTOR METADATA { dimensions: 1000 }").close();
+      // One segment, and what follows in the posting log
+      for (final IndexInternal index : indexesOnBuckets(typeName, "tokens", "weights"))
+        ((LSMSparseVectorIndex) index).flush();
+    }
+    default -> throw new IllegalArgumentException(kind.toString());
+    }
+    insertRecords(typeName, RECORDS / 2, RECORDS / 2);
+    if (kind == Kind.COLUMNAR)
+      FacetOracle.awaitCaughtUp(database);
+  }
+
+  private void createVectorIndex(final String typeName, final Kind kind) {
+    database.command("sql", "CREATE INDEX ON `" + typeName + "` (embedding) LSM_VECTOR METADATA { dimensions: 8"
+        + (kind == Kind.VECTOR_PRODUCT ? ", quantization: 'PRODUCT', pqClusters: 16" : "") + " }").close();
+  }
+
+  private IndexInternal[] indexesOnBuckets(final String typeName, final String... properties) {
+    return ((TypeIndex) database.getSchema().getType(typeName).getPolymorphicIndexByProperties(properties)).getIndexesOnBuckets();
+  }
+
+  private void insertRecords(final String typeName, final int from, final int count) {
+    final Random random = new Random(from);
+    database.transaction(() -> {
+      for (int i = from; i < from + count; i++) {
+        final float[] embedding = new float[8];
+        for (int d = 0; d < embedding.length; d++)
+          embedding[d] = (float) random.nextGaussian();
+        database.newDocument(typeName).set("id", i, "text", "word" + i % 10, "location", "POINT (" + i % 90 + " " + i % 45 + ")",
+            "embedding", embedding, "tokens", new int[] { i, 500 + i % 7 }, "weights", new float[] { 1F, 0.5F }).save();
+      }
+    });
+  }
+
+  private void insertSamples(final String typeName, final int from) {
+    database.transaction(() -> {
+      for (int i = from; i < from + RECORDS; i++)
+        database.command("sql", "INSERT INTO `" + typeName + "` SET ts = ?, sensor = ?, value = ?", 1_000L * (i + 1), "s" + i % 5,
+            (double) i).close();
+    });
+  }
+
+  private String samplesOf(final String typeName) {
+    final StringBuilder samples = new StringBuilder();
+    CrashImages.describe(CrashImages.now(database)).lines().filter(line -> line.contains(" of " + typeName + " "))
+        .forEach(line -> samples.append(line).append('\n'));
+    return samples.toString();
+  }
+
+  private List<String> filesOf(final String prefix) {
+    return CrashImages.files(databasePath()).stream().filter(name -> name.startsWith(prefix)).toList();
+  }
+
+  private Path databasePath() {
+    return Path.of(getDatabasePath()).toAbsolutePath().normalize();
+  }
+}

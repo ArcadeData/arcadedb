@@ -285,8 +285,8 @@ class DropTypeCrashTest extends TestHelper {
   @Test
   void aTimeSeriesTypeDroppedAndCreatedAgainInABulkChange() {
     createTimeSeries();
-    // Not the sealed files, which the store still deletes by itself
-    final List<String> oldFiles = doomedFiles().stream().filter(name -> !name.endsWith(TimeSeriesSealedStore.FILE_EXTENSION)).toList();
+    final List<String> oldFiles = doomedFiles();
+    assertThat(oldFiles).anyMatch(name -> name.endsWith(TimeSeriesSealedStore.FILE_EXTENSION));
 
     final List<Path> images = CrashImages.take(database, () -> database.getSchema().bulkChange(() -> {
       database.getSchema().dropType("Doomed");

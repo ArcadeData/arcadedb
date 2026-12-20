@@ -39,6 +39,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageApplyListener;
@@ -12905,27 +12906,30 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // component registered in the file manager and in the schema for the rest of the open (issue #11568 review)
       final LSMVectorIndexGraphFile gf = graphFile;
       if (gf != null) {
+        boolean dropped = false;
         try {
           if (db != null && db.isOpen() && db.getFileManager().existsFile(gf.getFileId())) {
             db.getPageManager().deleteFile(db, gf.getFileId());
-            db.getFileManager().dropFile(gf.getFileId());
+            dropped = db.getFileManager().dropFile(gf.getFileId());
             db.getSchema().getEmbedded().removeFile(gf.getFileId());
           }
         } catch (final Exception e) {
           LogManager.instance()
               .log(this, Level.WARNING, "Error dropping the graph file of '%s': %s", indexName, e.getMessage());
         }
+        // Only a file the file manager did not drop: a dropped one can still be on disk, until the schema without the index is there
+        // (issue #14339) or a backup is done with it
         final File graphIndexFile = gf.getOSFile();
-        if (graphIndexFile != null && graphIndexFile.exists())
-          graphIndexFile.delete();
+        if (!dropped && graphIndexFile != null)
+          dropSideFiles(fileManager -> fileManager.deleteSideFile(graphIndexFile.toPath()));
         // And the sidecar that describes it: left behind, it would be read as vouching for whatever graph file a
         // later index happened to create under the same name (issue #6106).
-        gf.getManifest().invalidate();
+        dropSideFiles(gf.getManifest()::drop);
       }
 
       // And the Product Quantization file next to it, which no component owns: left behind by every DROP INDEX of a PRODUCT
       // index, and by the load sweep of a replaced one (issue #11568 review)
-      productQuantization.discardProductQuantization();
+      dropSideFiles(productQuantization::drop);
 
       // NOTE: Metadata is now embedded in the schema JSON via toJSON() and is automatically
       // deleted when the schema is updated. We no longer need to delete separate .metadata.json files.
@@ -12935,6 +12939,19 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       lock.writeLock().unlock();
       valid = false;
+    }
+  }
+
+  private interface SideFilesDrop {
+    void run(FileManager fileManager) throws IOException;
+  }
+
+  /** Runs one step of {@link #drop()} on files that no component holds. A failure is logged: the others have to go all the same. */
+  private void dropSideFiles(final SideFilesDrop step) {
+    try {
+      step.run(getDatabase().getFileManager());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Error dropping a side file of vector index '%s': %s", indexName, e.getMessage());
     }
   }
 

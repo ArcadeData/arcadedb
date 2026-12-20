@@ -350,7 +350,7 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
     final String directory = database.getDatabasePath() + File.separator;
     for (int i = 0; i < engineShardCount(); i++)
       try {
-        TimeSeriesSealedStore.deleteFiles(directory + name + "_shard_" + i);
+        TimeSeriesSealedStore.deleteFiles(database.getFileManager(), directory + name + "_shard_" + i);
       } catch (final IOException e) {
         LogManager.instance().log(this, Level.WARNING, "Error dropping the sealed file of shard %d of TIMESERIES type '%s': %s", e, i,
             name, e.getMessage());
@@ -460,8 +460,11 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    * A component is a schema object of its own, whose name the caller's choice of type name collides with (a bucket created as
    * {@code <newName>_shard_0}, the bucket of a document type named {@code <newName>_shard}), so it is refused as a taken name, which
    * every wire answers as a conflict (issue #10796). A sealed file is not one: no schema object holds it.
+   * <p>
+   * The files of a type of that name dropped in the same schema change are no reason to refuse: they go first (issue #14339).
    */
   private void checkEngineFilesCanMove(final String oldName, final String newName) {
+    publishDropsInTheWayOf(newName);
     for (final String componentName : engineComponentNames(newName)) {
       final Component holder = schema.getFileByName(componentName);
       if (holder != null)
@@ -494,17 +497,22 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    * files (issue #14339). The sealed files carry no file id, so one that is still on disk after that refuses the creation.
    */
   void publishDropsInTheWay() {
-    for (final String componentName : engineComponentNames(name))
-      schema.publishDropsInTheWayOf(componentName);
-
-    final String directory = schema.getDatabase().getDatabasePath() + File.separator;
-    for (int i = 0; i < engineShardCount(); i++)
-      schema.publishDropsInTheWayOf(Path.of(directory + TimeSeriesSealedStore.sealedFileNameFor(name, i)));
+    publishDropsInTheWayOf(name);
 
     final File sealed = findSealedFile(name);
     if (sealed != null)
       throw new SchemaException("Cannot create the TIMESERIES type '" + name + "': the sealed file '" + sealed.getName()
           + "' of a dropped type could not be deleted yet. Retry later");
+  }
+
+  /** Publishes, and so deletes, the queued files that carry a name the engine of a type named {@code typeName} would use. */
+  private void publishDropsInTheWayOf(final String typeName) {
+    for (final String componentName : engineComponentNames(typeName))
+      schema.publishDropsInTheWayOf(componentName);
+
+    final String directory = schema.getDatabase().getDatabasePath() + File.separator;
+    for (int i = 0; i < engineShardCount(); i++)
+      schema.publishDropsInTheWayOf(Path.of(directory + TimeSeriesSealedStore.sealedFileNameFor(typeName, i)));
   }
 
   /** The first sealed file of a type named {@code typeName} already on disk, or {@code null} when there is none. */

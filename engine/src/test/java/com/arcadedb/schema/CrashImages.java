@@ -20,13 +20,25 @@ package com.arcadedb.schema;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.engine.timeseries.TimeSeriesShard;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.columnar.ColumnarStore;
+import com.arcadedb.index.columnar.FacetOracle;
+import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
+import com.arcadedb.index.sparsevector.RidScore;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.Pair;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -34,7 +46,11 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Stream;
 
@@ -67,7 +83,10 @@ public final class CrashImages {
     return copy(db, "now");
   }
 
-  /** Opens the image and tells what is in it: the schema, the records, and the files left on disk after the open. */
+  /**
+   * Opens the image and tells what is in it: the schema, the records, the samples, what each index answers, and the files left on
+   * disk after the open.
+   */
   public static String describe(final Path image) {
     final StringBuilder description = new StringBuilder();
     try (final DatabaseFactory factory = new DatabaseFactory(image.toString()); final Database db = factory.open()) {
@@ -90,26 +109,101 @@ public final class CrashImages {
           }));
           lines.add("edges of " + type.getName() + " " + edges[0]);
         }
+        if (type instanceof LocalTimeSeriesType timeSeries)
+          describeSamples(timeSeries, lines);
       }
       for (final Index index : schema.getIndexes())
         lines.add("index " + index.getName() + " on " + index.getTypeName() + index.getPropertyNames() + " unique=" + index.isUnique()
             + " valid=" + ((IndexInternal) index).isValid() + " entries=" + index.countEntries()
-            + (index instanceof TypeIndex typeIndex ? " buckets=" + typeIndex.countIndexesOnBuckets() : ""));
+            + (index instanceof TypeIndex typeIndex ? " buckets=" + typeIndex.countIndexesOnBuckets() + describeAnswers(db, typeIndex) : ""));
       for (final Bucket bucket : schema.getBuckets())
         lines.add("bucket " + bucket.getName());
       for (final MaterializedView view : schema.getMaterializedViews())
         lines.add("view " + view.getName());
       lines.forEach(line -> description.append(line).append('\n'));
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
     }
     files(image).forEach(file -> description.append("file ").append(file).append('\n'));
     return description.toString();
   }
 
-  /** The files of the database, without the ones every open and close writes again: the lock, the WAL, the statistics, the old schema. */
+  /** Reads every sample, sealed and mutable, of every shard. */
+  private static void describeSamples(final LocalTimeSeriesType type, final TreeSet<String> lines) throws IOException {
+    final TimeSeriesEngine engine = type.getEngine();
+    for (int i = 0; i < engine.getShardCount(); i++) {
+      final TimeSeriesShard shard = engine.getShard(i);
+      final long sealed = shard.getSealedStore().getTotalSampleCount();
+      lines.add("shard " + i + " of " + type.getName() + " sealed=" + sealed + " mutable=" + (shard.countSamples() - sealed));
+    }
+
+    long samples = 0;
+    long checksum = 0;
+    for (final Iterator<Object[]> it = engine.iterateQuery(Long.MIN_VALUE, Long.MAX_VALUE, null, null); it.hasNext(); samples++)
+      checksum += Arrays.deepHashCode(it.next());
+    lines.add("samples of " + type.getName() + " read=" + samples + " checksum=" + checksum);
+  }
+
+  /** How many records the index answers with when it is asked for what each of them holds, or what its projection counts. */
+  private static String describeAnswers(final Database db, final TypeIndex index) {
+    if (index.getType() == Schema.INDEX_TYPE.COLUMNAR) {
+      FacetOracle.awaitCaughtUp(db);
+      final Map<String, Long> counts = new TreeMap<>();
+      FacetOracle.projectionCounts(db, index.getTypeName(), index.getPropertyNames().getFirst(), null, false)
+          .forEach((value, count) -> counts.put(value.toString(), count));
+      return " facets=" + counts;
+    }
+
+    // Before the first search, which builds a graph that is not there
+    final StringBuilder answers = new StringBuilder();
+    for (final IndexInternal onBucket : index.getIndexesOnBuckets())
+      if (onBucket instanceof LSMVectorIndex vectorIndex)
+        answers.append(" graph=").append(vectorIndex.getStats().get("persistedGraphNodeCount"));
+
+    long found = 0;
+    for (final Iterator<Record> records = db.iterateType(index.getTypeName(), true); records.hasNext(); ) {
+      final Document record = records.next().asDocument();
+      final Object[] keys = index.getPropertyNames().stream().map(record::get).toArray();
+      if (Arrays.stream(keys).noneMatch(key -> key == null) && answersWith(index, keys, record.getIdentity()))
+        ++found;
+    }
+    return answers.append(" found=").append(found).toString();
+  }
+
+  private static boolean answersWith(final TypeIndex index, final Object[] keys, final RID rid) {
+    switch (index.getType()) {
+    case LSM_VECTOR -> {
+      for (final IndexInternal onBucket : index.getIndexesOnBuckets())
+        for (final Pair<RID, Float> neighbor : ((LSMVectorIndex) onBucket).findNeighborsFromVector((float[]) keys[0], 1))
+          if (neighbor.getFirst().equals(rid))
+            return true;
+      return false;
+    }
+    case LSM_SPARSE_VECTOR -> {
+      for (final IndexInternal onBucket : index.getIndexesOnBuckets())
+        for (final RidScore hit : ((LSMSparseVectorIndex) onBucket).topK((int[]) keys[0], (float[]) keys[1], 1_000, null))
+          if (hit.rid().equals(rid))
+            return true;
+      return false;
+    }
+    default -> {
+      for (final Iterator<Identifiable> hits = index.get(keys); hits.hasNext(); )
+        if (hits.next().getIdentity().equals(rid))
+          return true;
+      return false;
+    }
+    }
+  }
+
+  /**
+   * The files of the database, without the ones every open and close writes again: the lock, the WAL, the statistics, the old schema.
+   * The projection of a bucket is named by its directory, as a flush or a rebuild of it writes files of other names.
+   */
   public static TreeSet<String> files(final Path directory) {
     try (final Stream<Path> files = Files.walk(directory)) {
       final TreeSet<String> names = new TreeSet<>();
-      files.filter(Files::isRegularFile).map(file -> directory.relativize(file).toString())
+      files.filter(Files::isRegularFile).map(directory::relativize)
+          .map(file -> (file.startsWith(ColumnarStore.ROOT_DIR) && file.getNameCount() > 2 ? file.subpath(0, 2) : file).toString())
           .filter(name -> !name.endsWith(".wal") && !name.endsWith(".lck") && !name.equals("statistics.json")
               && !name.equals(LocalSchema.SCHEMA_PREV_FILE_NAME)).forEach(names::add);
       return names;
