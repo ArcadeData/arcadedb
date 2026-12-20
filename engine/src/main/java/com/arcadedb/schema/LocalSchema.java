@@ -7997,9 +7997,10 @@ public class LocalSchema implements Schema {
    * again it is removed: the files it listed are then left on disk, which loses nothing.
    *
    * <p>
-   * Only a drop a schema on disk published deletes the file. One that is only queued (a leader deposed in the middle of a DROP TYPE,
-   * whose schema is loaded again from the cluster that still has the type) leaves the queue and keeps its file: it is the live one of
-   * the type the load brings, and at worst a file is leaked.
+   * Only a drop a schema on disk published deletes the file, see {@link #isPublishedDrop(Path)}. One that is only queued (a leader
+   * deposed in the middle of a DROP TYPE, whose schema is loaded again from the cluster that still has the type, or a save that wrote
+   * the manifest and then failed to write the schema) leaves the queue and keeps its file: it is the live one of the type the load
+   * brings, and at worst a file is leaked.
    *
    * @param deleteLeftover whether the dropped file, if it is still there, is deleted first. {@code false} for a caller that replaces it
    *
@@ -8010,8 +8011,7 @@ public class LocalSchema implements Schema {
       return;
 
     final Path absolutePath = path.toAbsolutePath().normalize();
-    final boolean published = publishedDrops.containsKey(absolutePath) || dropsInManifest.contains(absolutePath);
-    if (deleteLeftover && published)
+    if (deleteLeftover && isPublishedDrop(absolutePath))
       Files.deleteIfExists(absolutePath);
 
     final List<String> checksums = publishedDrops.remove(absolutePath);
@@ -8033,6 +8033,18 @@ public class LocalSchema implements Schema {
                 + "leaves the files it listed on disk", e, database.getName());
       }
     database.getFileManager().forgetSideFile(absolutePath);
+  }
+
+  /**
+   * Whether a schema on disk no longer names the dropped file at {@code path}. Being listed in the manifest is not enough: the manifest
+   * is written before the schema, so a save that fails in between leaves a drop that is still queued listed beside a schema that names
+   * its file. Such an entry is harmless to the next open, which deletes a listed file only when the schema on disk carries one of its
+   * checksums, and it keeps the path refused until the manifest is written again.
+   */
+  synchronized boolean isPublishedDrop(final Path path) {
+    final Path absolutePath = path.toAbsolutePath().normalize();
+    return publishedDrops.containsKey(absolutePath) || (dropsInManifest.contains(absolutePath) && !database.getFileManager()
+        .isPendingDrop(absolutePath));
   }
 
   /** Whether {@code path} is the one of a dropped file that is still on disk, or that the manifest on disk still lists. */

@@ -237,6 +237,42 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(samplesOf("Kept")).isEqualTo(samples);
   }
 
+  /**
+   * The manifest is written before the schema: a save that fails in between leaves the queued drop listed while the schema on disk
+   * still names the file. Being listed is not being published, so a load of that schema keeps the file.
+   */
+  @Test
+  void aSchemaLoadKeepsTheSealedFileOfADropListedByASaveThatFailed() throws IOException {
+    create("Kept", Kind.TIMESERIES);
+    final String samples = samplesOf("Kept");
+    final List<byte[]> sealed = sealedContent(databasePath(), "Kept");
+    final FileManager fileManager = ((DatabaseInternal) database).getFileManager();
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    final Path path = databasePath().resolve("Kept_shard_0.ts.sealed");
+    fileManager.beginDeferringDrops();
+    try {
+      fileManager.deleteSideFile(path);
+    } finally {
+      fileManager.endDeferringDrops();
+    }
+    FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_MANIFEST, FailPoints.THROW);
+    assertThatThrownBy(schema::saveConfigurationOrThrow).isInstanceOf(FailPoints.FailPointException.class);
+    FailPoints.disarmAll();
+    assertThat(listedSealedFiles()).containsExactly("Kept_shard_0.ts.sealed");
+
+    schema.load(ComponentFile.MODE.READ_WRITE, true);
+
+    assertThat(sealedContent(databasePath(), "Kept")).usingRecursiveComparison().isEqualTo(sealed);
+    assertThat(fileManager.isPendingDrop(path)).isFalse();
+    assertThat(samplesOf("Kept")).isEqualTo(samples);
+    assertThat(listedSealedFiles()).isEmpty();
+
+    database.getSchema().createDocumentType("Later");
+    reopenDatabase();
+    assertThat(sealedContent(databasePath(), "Kept")).usingRecursiveComparison().isEqualTo(sealed);
+    assertThat(samplesOf("Kept")).isEqualTo(samples);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = { false, true })
   void aSealedFileThatCannotBeDeletedRefusesATypeOfItsName(final boolean reopened) throws IOException {
