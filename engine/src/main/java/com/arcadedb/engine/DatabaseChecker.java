@@ -23,7 +23,6 @@ import com.arcadedb.database.BaseDocument;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.OutsideCallerTransaction;
@@ -2693,9 +2692,8 @@ public class DatabaseChecker {
 
       // spec 6.4: a repair may have changed records without the commits a projection follows; the projection of a repaired bucket is
       // rebuilt
-      if (fix && repaired(bucket.getFileId(), stats) && database.getEmbedded() instanceof LocalDatabase local
-          && local.getColumnarIndexManager() != null)
-        local.getColumnarIndexManager().onSchemaEvent(ColumnarSchemaEvent.rebuild(bucket.getFileId(), ColumnarSchemaEvent.CHECK_FIX));
+      if (fix && repaired(bucket.getFileId(), stats) && database.getColumnarIndexManager() != null)
+        database.getColumnarIndexManager().onSchemaEvent(ColumnarSchemaEvent.rebuild(bucket.getFileId(), ColumnarSchemaEvent.CHECK_FIX));
 
       updateStats(stats);
 

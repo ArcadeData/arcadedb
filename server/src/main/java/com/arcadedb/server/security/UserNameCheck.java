@@ -20,21 +20,29 @@ package com.arcadedb.server.security;
 
 /**
  * The shape of a user name: the one a user can be stored under and the one that is written as it is into the header a node sends
- * to a peer when it acts for the user. Two rules, one for each moment a name is used:
+ * to a peer when it acts for the user. Two rules, one for each question asked of a name:
  * <ul>
  *   <li><b>A stored name</b> ({@link #requireStorableName}, checked wherever a user is created) has no control character, no
  *   leading or trailing whitespace and no two consecutive whitespace characters. Any other character is fine, so a name in any
  *   script, an e-mail address or a name with one inner space is stored as before.</li>
- *   <li><b>A carried name</b> ({@link #carriedNameProblem}, checked where a peer request is built) is made only of printable ASCII
- *   with the same whitespace rules: the set of names that reach the peer exactly as they were written. A name outside it is not
- *   forwarded, and the forward fails.</li>
+ *   <li><b>A name carried as it is</b> ({@link #carriedNameProblem}, asked where a peer request is built) is made only of
+ *   printable ASCII with the same whitespace rules: the set of names that reach the peer exactly as they were written. A storable
+ *   name outside it is still forwarded, in the encoded form {@code PeerRequest} gives it (issue #13941), so every name a user can
+ *   be created under can also be named to a peer.</li>
  * </ul>
- * A user that is already stored under a name this class would refuse keeps working on the node that holds it; only creating one,
- * and naming one to a peer, is refused.
+ * A user that is already stored under a name the first rule would refuse keeps working on the node that holds it; only creating
+ * one, and naming one to a peer, is refused.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class UserNameCheck {
+
+  /**
+   * The prefix of the synthetic principals API tokens authenticate as ("apitoken:" + the token name). A stored user whose name
+   * starts with it would sit in the namespace of those principals, so every route that stores a user name refuses it
+   * (issue #14075).
+   */
+  public static final String RESERVED_NAME_PREFIX = "apitoken:";
 
   private UserNameCheck() {
   }
@@ -48,8 +56,8 @@ public final class UserNameCheck {
   }
 
   /**
-   * @return what is wrong with {@code name} as a name written into a header, phrased to follow "the user name", or {@code null}
-   * when it reaches the peer as it was written
+   * @return what is wrong with {@code name} as a name written as it is into a header, phrased to follow "the user name", or
+   * {@code null} when it reaches the peer as it was written. A problem here is not a refusal: it selects the encoded form
    */
   public static String carriedNameProblem(final String name) {
     return problemOf(name, true);
@@ -68,6 +76,11 @@ public final class UserNameCheck {
   private static String problemOf(final String name, final boolean carried) {
     if (name == null)
       return "is missing";
+
+    // The reserved prefix only binds a name that is STORED: a name CARRIED in a header is a principal the peer already
+    // knows, and the check that matters there is the printable-ASCII one below.
+    if (!carried && name.startsWith(RESERVED_NAME_PREFIX))
+      return "cannot start with '" + RESERVED_NAME_PREFIX + "'";
 
     final int last = name.length() - 1;
     boolean previousWasSpace = false;

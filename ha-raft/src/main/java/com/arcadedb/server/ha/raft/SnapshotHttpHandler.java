@@ -43,6 +43,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
@@ -821,9 +822,12 @@ public class SnapshotHttpHandler implements HttpHandler {
       return null;
 
     final String auth = authHeader.getFirst();
-    if (auth.startsWith("Basic ")) {
+    // The scheme in any case, as the HTTP API reads it (RFC 9110 11.1, issue #14600): an operator's "basic <credentials>" was
+    // refused here although the endpoint challenges with Basic
+    if (AbstractServerHttpHandler.hasAuthorizationScheme(auth, AbstractServerHttpHandler.AUTHORIZATION_BASIC)) {
       try {
-        final String decoded = new String(Base64.getDecoder().decode(auth.substring(6)));
+        final String decoded = new String(
+            Base64.getDecoder().decode(auth.substring(AbstractServerHttpHandler.AUTHORIZATION_BASIC.length()).trim()));
         final int colonPos = decoded.indexOf(':');
         if (colonPos > 0) {
           final String userName = decoded.substring(0, colonPos);

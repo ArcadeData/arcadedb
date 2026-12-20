@@ -262,7 +262,10 @@ class CypherInRowWorkBoundsTest {
 
   @Test
   void aMergeScanningTheTypesOfSeveralLabelsStopsWhenTheStatementIsTerminated() {
-    final String type = database.query("sql", "SELECT @type AS t FROM Alpha LIMIT 1").next().getProperty("t");
+    // The type is named, not looked up with a query: a scan of Alpha runs on the parallel scan producers, which keep reading
+    // records of the type ahead of the consumer after the first row, and even after close() (#15276)
+    final String type = Labels.getCompositeTypeName(List.of("Alpha", "Beta"));
+    assertThat(database.getSchema().existsType(type)).as("the composite type the MERGE scans").isTrue();
     assertStopsAfterTheNthRead(type, "MERGE (n:Alpha:Beta {v: -1}) RETURN n.v AS v");
   }
 
@@ -360,6 +363,22 @@ class CypherInRowWorkBoundsTest {
     assertThat(row.<List<Object>>getProperty("d")).containsExactly(1L, 2L, 3L, 4L, 6L, 7L, 8L, 9L, 10L);
   }
 
+  // ---- the fused count of the end vertices of one walk (#15730) ----
+
+  @Test
+  void aFusedDistinctCountStopsWhileItTestsTheEndsOfOneWalk() {
+    final String shape = "MATCH (h:Hub {id: 1})-[:HAS*1..1]->(b) WHERE rowbounds.probe(b.k) %s 0 RETURN count(DISTINCT b) AS c";
+    final Counter counter = registerCountingProbe();
+    // under another name, as the plan cached for a text keeps the probe it was planned with
+    final String profiled = "PROFILE " + String.format(shape, ">=").replace(" AS c", " AS profiled");
+    assertThat(database.query("opencypher", profiled).getExecutionPlan().orElseThrow().prettyPrint(0, 2))
+        .contains("DISTINCT ENDPOINT COUNT");
+    assertThat(counter.calls.get()).isEqualTo(ELEMENTS);
+    // every end accepted, then every end refused
+    assertStopsInsideTheRow(String.format(shape, ">="));
+    assertStopsInsideTheRow(String.format(shape, "<"));
+  }
+
   // ---- helpers ----
 
   /** What a run did: the failure it ended with (null when it ended in a result) and the work done after the stop. */
@@ -443,8 +462,12 @@ class CypherInRowWorkBoundsTest {
   /** Runs a statement that the tenth read of a record of {@code type} terminates, as a registered one. */
   private void assertStopsAfterTheNthRead(final String type, final String query) {
     final Counter counter = new Counter(STOP_AT);
+    // Only the reads of the statement are counted: a read of the type on any other thread (a background scan left over by
+    // another query) could otherwise take the tenth call before the statement is even assigned, and nothing would stop it (#15276)
+    final Thread statementThread = Thread.currentThread();
     final AfterRecordReadListener listener = record -> {
-      counter.count();
+      if (Thread.currentThread() == statementThread)
+        counter.count();
       return record;
     };
 

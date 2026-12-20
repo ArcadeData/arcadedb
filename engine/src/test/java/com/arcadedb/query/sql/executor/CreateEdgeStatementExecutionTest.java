@@ -21,12 +21,17 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -400,5 +405,84 @@ public class CreateEdgeStatementExecutionTest extends TestHelper {
       final Edge edge = result.getEdge().get();
       assertThat(edge.getIdentity().getBucketId()).isEqualTo(buckets.get(1).getFileId());
     });
+  }
+
+  /**
+   * Issue #14809: a TO vertex named several times gets one edge, also when the FROM vertex had no outgoing edge before the
+   * statement. The first edge created the vertex's first edge-list chunk, which the FROM vertex the statement loaded before it
+   * did not see, so every repeat got an edge of its own (or a DuplicatedKeyException with a UNIQUE (@out, @in) index). Each
+   * case runs in a database of its own, so the FROM vertex has no outgoing edge at all before the statement: one that already
+   * has one is the case that always worked. The vertices are committed first, so the statement loads them from their records.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "RECORD", "UNIQUE_INDEX", "LIGHTWEIGHT" })
+  void createEdgeIfNotExistsWithRepeatedToVertex(final String edgeKind) {
+    endAutoStartedTransaction();
+    database.getSchema().createVertexType("RepV");
+    switch (edgeKind) {
+      case "RECORD" -> database.getSchema().createEdgeType("RepE");
+      case "UNIQUE_INDEX" -> database.getSchema().createEdgeType("RepE").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "@out", "@in");
+      default -> database.getSchema().buildEdgeType().withName("RepE").withLightweight(true).create();
+    }
+
+    final String[] rids = new String[2];
+    database.transaction(() -> {
+      rids[0] = database.newVertex("RepV").save().getIdentity().toString();
+      rids[1] = database.newVertex("RepV").save().getIdentity().toString();
+    });
+
+    final List<Result> rows = new ArrayList<>();
+    database.transaction(() -> rows.addAll(database.command("sql",
+        "CREATE EDGE RepE FROM " + rids[0] + " TO [" + rids[1] + ", " + rids[1] + ", " + rids[1] + "] IF NOT EXISTS").stream().toList()));
+
+    assertThat(rows).hasSize(3);
+    assertThat(database.query("sql", "SELECT out('RepE').size() AS n FROM " + rids[0]).next().<Number>getProperty("n").intValue())
+        .isEqualTo(1);
+    assertThat(database.query("sql", "SELECT in('RepE').size() AS n FROM " + rids[1]).next().<Number>getProperty("n").intValue())
+        .isEqualTo(1);
+    if (!"LIGHTWEIGHT".equals(edgeKind)) {
+      assertThat(rows.stream().map(Result::getIdentity).distinct().count()).isEqualTo(1);
+      assertThat(database.countType("RepE", false)).isEqualTo(1);
+    }
+  }
+
+  /**
+   * Issue #14809, lightweight side: a UNIQUE LIGHTWEIGHT type refuses a TO vertex repeated in one statement, also when the
+   * FROM vertex had no outgoing edge before it, and IF NOT EXISTS gives that TO vertex one edge.
+   */
+  @Test
+  void createLightweightUniqueEdgeWithRepeatedToVertex() {
+    endAutoStartedTransaction();
+    database.getSchema().createVertexType("RepLV");
+    database.getSchema().buildEdgeType().withName("RepL").withLightweight(true).withUnique(true).create();
+
+    final String[] rids = new String[3];
+    database.transaction(() -> {
+      for (int i = 0; i < rids.length; i++)
+        rids[i] = database.newVertex("RepLV").save().getIdentity().toString();
+    });
+
+    assertThatThrownBy(() -> database.transaction(() ->
+        database.command("sql", "CREATE EDGE RepL FROM " + rids[0] + " TO [" + rids[1] + ", " + rids[1] + "]").close()))
+        .isInstanceOf(DuplicatedKeyException.class);
+
+    database.transaction(() ->
+        database.command("sql", "CREATE EDGE RepL FROM " + rids[2] + " TO [" + rids[1] + ", " + rids[1] + "] IF NOT EXISTS").close());
+
+    assertThat(database.query("sql", "SELECT out('RepL').size() AS n FROM " + rids[0]).next().<Number>getProperty("n").intValue())
+        .isEqualTo(0);
+    assertThat(database.query("sql", "SELECT out('RepL').size() AS n FROM " + rids[2]).next().<Number>getProperty("n").intValue())
+        .isEqualTo(1);
+  }
+
+  /**
+   * This class runs every test inside one transaction it begins itself ({@code autoStartTx}), where the vertices a test creates
+   * are the very instances the statement later reads and modifies, so a stale handle can never be observed. The #14809 tests
+   * commit it, so that each {@code database.transaction(...)} they run is a transaction of its own that loads the FROM vertex
+   * from the committed record.
+   */
+  private void endAutoStartedTransaction() {
+    if (database.isTransactionActive())
+      database.commit();
   }
 }
