@@ -114,7 +114,7 @@
         <logback-classic.version>1.6.8</logback-classic.version>
         <micrometer.version>1.18.0</micrometer.version>
         <micrometer-tracing.version>1.8.0</micrometer-tracing.version>
-        <opentelemetry.version>1.68.0</opentelemetry.version>
+        <opentelemetry.version>1.69.0</opentelemetry.version>
         <postgres.version>42.7.15</postgres.version>
         <jackson.version>2.23.1</jackson.version>
 
