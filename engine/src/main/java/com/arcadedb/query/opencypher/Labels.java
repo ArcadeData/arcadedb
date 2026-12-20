@@ -434,7 +434,12 @@ public final class Labels {
       if (labels == null || labels.isEmpty())
         return true;
       final List<String> own = virtual.getLabels();
-      return disjunction ? labels.stream().anyMatch(own::contains) : own.containsAll(labels);
+      if (!disjunction)
+        return own.containsAll(labels);
+      for (int i = 0; i < labels.size(); i++)
+        if (own.contains(labels.get(i)))
+          return true;
+      return false;
     }
     return matches(vertex.getType(), labels, disjunction);
   }

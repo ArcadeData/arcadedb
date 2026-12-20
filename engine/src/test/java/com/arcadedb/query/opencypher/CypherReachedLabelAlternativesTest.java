@@ -20,6 +20,8 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -138,34 +140,82 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
   void readsAnswerTheRowsOfTheGraph(final String query, final Map<String, Object> parameters, final List<String> expected) {
     createGraph();
     assertThat(rows(query, parameters)).as(query).containsExactlyInAnyOrderElementsOf(expected);
+    BothPaths.assertBothPathsAgree(database, query, parameters);
+  }
+
+  /**
+   * The operators that read a Graph Analytical View test the labels of a reached node on its id, not on its record: they answer the
+   * same rows, the vertex 7 that satisfies two alternatives once.
+   */
+  @ParameterizedTest
+  @MethodSource("viewReads")
+  void theViewAnswersAsTheRecordsDo(final String query, final String operator, final List<String> expected) {
+    createGraph();
+    assertThat(profile(query)).as(query).doesNotContain("provider=");
+    assertThat(rows(query)).as(query).containsExactlyInAnyOrderElementsOf(expected);
+
+    final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("alternatives").build();
+    try {
+      assertThat(profile(query)).as(query).contains("provider=alternatives").contains(operator);
+      assertThat(rows(query)).as(query).containsExactlyInAnyOrderElementsOf(expected);
+      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    } finally {
+      view.drop();
+    }
+  }
+
+  /** Query, the operator that has to read the view, and the literal rows. */
+  static Stream<Arguments> viewReads() {
+    return Stream.of(//
+        Arguments.of("MATCH (a:A)-[:R]->(b:B|C) RETURN b.id", "GAVExpandAll", List.of("3", "3", "3", "4", "6", "7")),//
+        Arguments.of("MATCH (a:A)-[:R]->(b:B|C)-[:R]->(c:C|D) RETURN b.id, c.id", "GAVFusedChain",
+            List.of("3-4", "3-4", "3-4", "4-5", "6-4", "7-5", "7-4")),//
+        Arguments.of("MATCH (a:A)-[:R*1..3]->(b:B|C) RETURN DISTINCT b.id", "GAVVarLengthExpand", List.of("3", "4", "6", "7")),//
+        Arguments.of("MATCH (a:A)-[:R*1..3]->(b:B|C) RETURN count(DISTINCT b) AS c", "DISTINCT ENDPOINT COUNT", List.of("4")));
+  }
+
+  /** The distinct ends of a chain of unnamed hops, found without a row per path, with and without a view. */
+  @Test
+  void theDistinctEndsOfAChainCarryOneOfTheAlternatives() {
+    createGraph();
+    final String query = "MATCH (a:A)-[:R]->(:B|C)-[:R]->(c:C|D) RETURN DISTINCT c.id";
+    assertThat(profile(query)).contains("ExpandToDistinctEnds").doesNotContain("provider=");
+    assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder("4", "5");
+
+    final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("alternatives").build();
+    try {
+      assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder("4", "5");
+    } finally {
+      view.drop();
+    }
   }
 
   /** A vertex that satisfies two alternatives, by its type or by a composite of two, is one row. */
   @Test
   void aVertexOfTwoAlternativesIsOneRow() {
     createGraph();
-    assertThat(rows("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 7 RETURN b.id")).containsExactly("7");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 7 RETURN count(*) AS c")).containsExactly("1");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:C|B)-[:R]->(c:C|D) WHERE b.id = 7 RETURN c.id")).containsExactlyInAnyOrder("5", "4");
-    assertThat(rows("MATCH (a:A)-[:R*1..1]->(b:B|C) WHERE b.id = 7 RETURN b.id")).containsExactly("7");
-    assertThat(rows("MATCH (b:B|C) RETURN b.id")).containsExactlyInAnyOrder("3", "4", "6", "7");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 7 RETURN b.id")).containsExactly("7");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 7 RETURN count(*) AS c")).containsExactly("1");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:C|B)-[:R]->(c:C|D) WHERE b.id = 7 RETURN c.id")).containsExactlyInAnyOrder("5", "4");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R*1..1]->(b:B|C) WHERE b.id = 7 RETURN b.id")).containsExactly("7");
+    assertThat(rowsOfBothPaths("MATCH (b:B|C) RETURN b.id")).containsExactlyInAnyOrder("3", "4", "6", "7");
 
     // a composite type of B and C, made by a statement
     database.transaction(() -> database.command("opencypher", "MATCH (a:A {id: 1}) CREATE (a)-[:R]->(:B:C {id: 8})").close());
-    assertThat(rows("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 8 RETURN b.id")).containsExactly("8");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:C|B) WHERE b.id >= 7 RETURN b.id")).containsExactlyInAnyOrder("7", "8");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:B|C) RETURN count(b) AS c")).containsExactly("7");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 8 RETURN b.id")).containsExactly("8");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:C|B) WHERE b.id >= 7 RETURN b.id")).containsExactlyInAnyOrder("7", "8");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C) RETURN count(b) AS c")).containsExactly("7");
   }
 
   /** An alternative with no type in the schema matches nothing, and does not reject the others. */
   @Test
   void aMissingAlternativeRejectsNothingElse() {
     createGraph();
-    assertThat(rows("MATCH (a:A)-[:R]->(b:B|Missing) RETURN b.id")).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:Missing|B) RETURN b.id")).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:Missing|C|Absent) RETURN b.id")).containsExactlyInAnyOrder("4", "7");
-    assertThat(rows("MATCH (a:A|Missing)-[:R]->(b:C|Missing) RETURN a.id, b.id")).containsExactlyInAnyOrder("1-4", "1-7");
-    assertThat(rows("MATCH (a:A)-[:R]->(b:Missing|Absent) RETURN b.id")).isEmpty();
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|Missing) RETURN b.id")).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:Missing|B) RETURN b.id")).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:Missing|C|Absent) RETURN b.id")).containsExactlyInAnyOrder("4", "7");
+    assertThat(rowsOfBothPaths("MATCH (a:A|Missing)-[:R]->(b:C|Missing) RETURN a.id, b.id")).containsExactlyInAnyOrder("1-4", "1-7");
+    assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:Missing|Absent) RETURN b.id")).isEmpty();
   }
 
   /** The plan of a statement is cached: a type created after it must be found by the next run of the same text. */
@@ -174,10 +224,10 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
     createGraph();
     final String query = "MATCH (a:A)-[:R]->(b:B|Later) RETURN b.id";
     final String twoHops = "MATCH (a:A)-[:R]->(b:B|Later)-[:R]->(c) RETURN b.id, c.id";
-    final List<String> before = rows(query);
+    final List<String> before = rowsOfBothPaths(query);
     assertThat(before).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
-    assertThat(rows(query)).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
-    assertThat(rows(twoHops)).hasSize(9);
+    assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder("3", "3", "3", "6", "7");
+    assertThat(rowsOfBothPaths(twoHops)).hasSize(9);
 
     database.command("sql", "CREATE VERTEX TYPE Later");
     database.transaction(() -> {
@@ -185,8 +235,8 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
       database.query("sql", "SELECT FROM A WHERE id = 1").next().getVertex().orElseThrow().newEdge("R", later).save();
       later.newEdge("R", database.query("sql", "SELECT FROM D").next().getVertex().orElseThrow()).save();
     });
-    assertThat(rows(query)).containsExactlyInAnyOrder("3", "3", "3", "6", "7", "9");
-    assertThat(rows(twoHops)).hasSize(10).contains("9-5");
+    assertThat(rowsOfBothPaths(query)).containsExactlyInAnyOrder("3", "3", "3", "6", "7", "9");
+    assertThat(rowsOfBothPaths(twoHops)).hasSize(10).contains("9-5");
   }
 
   /** What a statement writes after the hop, per row of the hop. */
@@ -221,6 +271,20 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
 
   private List<String> rows(final String query) {
     return rows(query, Map.of());
+  }
+
+  /** The rows of a read-only pin, after both paths were found to agree on them. */
+  private List<String> rowsOfBothPaths(final String query) {
+    BothPaths.assertBothPathsAgree(database, query, Map.of());
+    return rows(query);
+  }
+
+  private String profile(final String query) {
+    try (final ResultSet rs = database.command("opencypher", "PROFILE " + query)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
   }
 
   /** Each row as its values in column order, joined by a dash. */

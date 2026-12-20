@@ -310,27 +310,14 @@ public class CypherOptimizer {
         componentAnchor = validateAnchorForUnidirectionalEdges(componentAnchor, logicalPlan,
             component.relationships(), component.variables());
 
-        // Issue #6482: a label-disjunction node only seeds a NodeByLabelDisjunctionScan/IndexSeek when it
-        // IS the anchor. Any other node in this component that still carries a disjunction would be reached
-        // by ExpandAll/ExpandInto/VarLengthExpand, whose target labels (addTargetLabelFilter) only
-        // filter on the disjunction's first label - silently dropping rows that matched a later alternative.
-        // legacyRoute() admits the statement without knowing which node the cost-based selection
-        // above would land on, so verify it here, now that the concrete anchor is known, and decline the
-        // whole plan (falling back to the legacy pipeline, which evaluates every alternative correctly)
-        // rather than build an operator tree that would return an incomplete result.
-        PhysicalOperator nodeAnchorOperator = null;
-        ExpansionPlan nodeExpansion = null;
-        if (!hasUnanchoredLabelDisjunction(logicalPlan, component.variables(), Set.of(componentAnchor.getVariable()))) {
-          nodeAnchorOperator = createAnchorOperator(componentAnchor);
-          nodeExpansion = buildExpansionChain(logicalPlan, component.relationships(), componentAnchor, nodeAnchorOperator,
-              needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, null);
-        }
+        PhysicalOperator nodeAnchorOperator = createAnchorOperator(componentAnchor);
+        ExpansionPlan nodeExpansion = buildExpansionChain(logicalPlan, component.relationships(), componentAnchor, nodeAnchorOperator,
+            needsEdgeTracking, gavTracked, syntheticEdgeVarCounter, null);
 
         // Issue #11481: a relationship whose type's index the WHERE clause pins can be a more selective start than any node. The
         // seek binds both endpoints and checks their labels, a disjunction included, so the plan is the cheaper of the two
         final EdgeSeedPlan edgeSeed = edgeIndexSeedFor(logicalPlan, component);
-        if (edgeSeed != null
-            && !hasUnanchoredLabelDisjunction(logicalPlan, component.variables(), Set.copyOf(edgeSeed.operator().getBoundVariables()))) {
+        if (edgeSeed != null) {
           final List<LogicalRelationship> rest = new ArrayList<>(component.relationships());
           rest.remove(edgeSeed.relationship());
           final ExpansionPlan seeded = buildExpansionChain(logicalPlan, rest, edgeSeed.anchor(), edgeSeed.operator(),
@@ -341,15 +328,12 @@ public class CypherOptimizer {
           final boolean walksEveryVertex = rest.isEmpty() && (nodeAnchorOperator instanceof AllNodesScan
               || (edgeSeed.operator() instanceof EdgeTypeScan && isUnlabelled(logicalPlan, edgeSeed.relationship().getSourceVariable())
               && (nodeAnchorOperator instanceof NodeByLabelScan || nodeAnchorOperator instanceof NodeByLabelDisjunctionScan)));
-          if (nodeExpansion == null || walksEveryVertex
-              || seeded.root().getEstimatedCost() < nodeExpansion.root().getEstimatedCost()) {
+          if (walksEveryVertex || seeded.root().getEstimatedCost() < nodeExpansion.root().getEstimatedCost()) {
             componentAnchor = edgeSeed.anchor();
             nodeAnchorOperator = edgeSeed.operator();
             nodeExpansion = seeded;
           }
         }
-        if (nodeExpansion == null)
-          return decline(OptimizerDecline.LABEL_DISJUNCTION_OFF_ANCHOR);
 
         final PhysicalOperator componentAnchorOperator = nodeAnchorOperator;
         final ExpansionPlan expansion = nodeExpansion;
@@ -1014,32 +998,6 @@ public class CypherOptimizer {
     });
 
     return typeNames;
-  }
-
-  /**
-   * Returns {@code true} when some node in {@code componentVariables} other than {@code anchorVariable}
-   * carries a label disjunction (issue #6482). Such a node cannot be represented once it is not the
-   * anchor: it is reached by {@code ExpandAll}/{@code ExpandInto}/{@code VarLengthExpand}, and
-   * {@code addTargetLabelFilter} pushes only the disjunction's first label into those operators'
-   * target labels, which would silently filter out rows that matched a later
-   * alternative instead of raising an error.
-   *
-   * @param logicalPlan        the logical plan (for looking up each variable's {@link LogicalNode})
-   * @param componentVariables every node variable in the connected component the anchor was chosen for
-   * @param anchorVariable     the variable of the anchor {@link #buildExpansionChain} will expand from
-   * @return {@code true} if the plan is unsafe to build as-is and {@link #optimize()} should decline
-   * (return {@code null}) instead, falling back to the legacy pipeline
-   */
-  private boolean hasUnanchoredLabelDisjunction(final LogicalPlan logicalPlan, final Set<String> componentVariables,
-      final Set<String> anchorVariables) {
-    for (final String variable : componentVariables) {
-      if (anchorVariables.contains(variable))
-        continue;
-      final LogicalNode node = logicalPlan.getPatternNode(variable);
-      if (node != null && node.isLabelDisjunction() && node.getLabels().size() > 1)
-        return true;
-    }
-    return false;
   }
 
   /**
@@ -2527,15 +2485,7 @@ public class CypherOptimizer {
     if (targetNode == null || !targetNode.hasLabels())
       return input;
 
-    // Only the first label is pushed into the expand operators: for a label disjunction that would drop the rows that matched a
-    // later alternative. Every other node that carries one made the plan decline (hasUnanchoredLabelDisjunction), so this one is the anchor, which
-    // the disjunction scan has already filtered on every alternative - when the hop ends where it started, as (n:A|C)-[*0..1]->(n) does, there is
-    // nothing left to check here.
-    if (targetNode.isLabelDisjunction() && targetNode.getLabels().size() > 1)
-      return input;
-
-    // Get the first label (for now we only support single labels)
-    final TargetLabels targetLabels = TargetLabels.of(List.of(targetNode.getFirstLabel()));
+    final TargetLabels targetLabels = TargetLabels.of(targetNode.getLabels());
 
     // Push label filter directly into the expand operator for early filtering
     // instead of wrapping with a separate FilterOperator (avoids materializing

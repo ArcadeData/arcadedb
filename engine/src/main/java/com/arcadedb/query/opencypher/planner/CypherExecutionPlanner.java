@@ -329,16 +329,10 @@ public class CypherExecutionPlanner {
 
             // Multi-label nodes: conjunction (n:A:B) is unsupported in the optimizer
             // (NodeByLabelScan uses a composite type name that does not match supersets,
-            // e.g. A~B~C does not extend A~B). Disjunction (n:A|B) is routed to
-            // NodeByLabelDisjunctionScan or NodeByLabelDisjunctionIndexSeek (issue #6397), but only
-            // when the disjunction ends up seeding the pattern - ExpandAll/ExpandInto/VarLengthExpand
-            // carry a single targetLabel and cannot represent OR semantics for a node reached over a
-            // relationship (issue #6482). Which node becomes the anchor is a cost decision made later,
-            // per connected component, so this AST-level gate can only rule out what it already knows is
-            // unrepresentable (a conjunction); it does not yet know which node will anchor its component.
-            // CypherOptimizer#optimize() re-checks every disjunction node once the concrete anchor is
-            // chosen and declines (returns null, falling back to this same legacy path) whenever a
-            // disjunction landed on a non-anchor node instead.
+            // e.g. A~B~C does not extend A~B). Disjunction (n:A|B) is planned wherever the node is: a
+            // pattern starts from it with NodeByLabelDisjunctionScan or NodeByLabelDisjunctionIndexSeek
+            // (issue #6397), and the expansion operators test every alternative of a node they reach
+            // (TargetLabels, issue #15731).
             if (node.getLabels().size() > 1 && !node.isLabelDisjunction())
               return LegacyRoute.LABEL_CONJUNCTION;
 
