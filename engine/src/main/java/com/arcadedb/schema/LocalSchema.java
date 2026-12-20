@@ -598,6 +598,12 @@ public class LocalSchema implements Schema {
    */
   private volatile    Thread                                 bucketMapsWriter              = null;
   /**
+   * Whether another thread asked for a save while a frame was open (issue #14339). The schema the frame is changing must not reach
+   * the disk half done, so that save was postponed, and nothing would repeat it: the frame writes it before it ends. Guarded by this
+   * monitor, together with {@link #bucketMapsWriter}.
+   */
+  private             boolean                                saveOwedByTheFrame            = false;
+  /**
    * Whether a save was left to the outermost {@link #recordFileChanges} frame by a nested frame or by a transaction
    * that ended inside it (issue #8635). Read only when the frame FAILS: a successful one saves unconditionally. Read
    * and written by the frame's thread under the database write lock only.
@@ -6682,12 +6688,12 @@ public class LocalSchema implements Schema {
    * entry then. Fails instead of logging.
    *
    * @throws IOException when the file could not be written, or the save was postponed (a load, a multiple update, an open
-   *                     transaction or a drop of another thread in progress)
+   *                     transaction or a schema change of another thread in progress)
    */
   public synchronized void saveConfigurationOrThrow() throws IOException {
     if (!writeConfiguration(false))
       throw new IOException("The schema of database '" + database.getName()
-          + "' cannot be saved now: a load, a multiple update, a transaction or a drop is in progress");
+          + "' cannot be saved now: a load, a multiple update, a transaction or a schema change is in progress");
   }
 
   /**
@@ -6704,10 +6710,14 @@ public class LocalSchema implements Schema {
     if (database.getEmbedded() instanceof LocalDatabase localDatabase)
       localDatabase.markModified();
 
-    // #14339: ALSO WHILE A FRAME OF ANOTHER THREAD HAS A DROP TO PUBLISH. THIS SCHEMA WOULD NOT NAME THE QUEUED FILES ANY MORE AND NO
-    // MANIFEST WOULD LIST THEM. THE SAVE OF THAT FRAME WRITES THE CHANGE OF THIS CALLER TOO
-    if (readingFromFile || !loadInRamCompleted || multipleUpdate || (!ignoreOpenTransaction && database.isTransactionActive())
-        || (isFrameOpenOnAnotherThread() && hasUnpublishedDrops())) {
+    // #14339: ALSO WHILE A FRAME OF ANOTHER THREAD IS OPEN. IT CAN HAVE CHANGED THE SCHEMA IN PART, WITH THE FILES IT IS GOING TO DROP
+    // NOT EVEN QUEUED YET. THAT FRAME WRITES THE CHANGE OF THIS CALLER TOO, BEFORE IT ENDS
+    final boolean leftToTheFrame = isFrameOpenOnAnotherThread();
+    if (leftToTheFrame)
+      saveOwedByTheFrame = true;
+
+    if (leftToTheFrame || readingFromFile || !loadInRamCompleted || multipleUpdate
+        || (!ignoreOpenTransaction && database.isTransactionActive())) {
       // POSTPONE THE SAVING - ensure at least one generation is marked dirty
       dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
       return false;
@@ -6722,6 +6732,7 @@ public class LocalSchema implements Schema {
       writeNextGeneration();
 
       savedGeneration = capturedGeneration;
+      saveOwedByTheFrame = false;
 
       // every successful DDL persists through here (V-B5)
       requestColumnarReconcile();
@@ -7781,7 +7792,7 @@ public class LocalSchema implements Schema {
             // THE MAPS AGREE WITH THE TYPES AGAIN: THE FRAME'S SAVE OR THE REBUILD ABOVE BROUGHT THEM UP TO ITS CHANGE. IN A
             // FINALLY OF ITS OWN, SO AN ERROR OUT OF THE REBUILD OR THE SAVE CANNOT LEAVE THE MAPS OWNED BY A FRAME THAT ENDED:
             // A STALE MAP IS THEN REBUILT BY THE NEXT LOOKUP OR SAVE, AS ABOVE (issue #13696)
-            bucketMapsWriter = null;
+            endOutermostFrame(!executed[0] && !keepDirty[0], prevGeneration[0]);
             database.getFileManager().endDeferringDrops();
           }
         }
@@ -7793,8 +7804,9 @@ public class LocalSchema implements Schema {
         // is read against the generation no other frame can move meanwhile: a caller that waited for the lock and
         // was refused used to declare the schema clean over the change of the one that got it first, whose save an open
         // transaction had postponed, so neither the commit nor the close wrote it (issue #11040)
-        if (!executed[0] && !keepDirty[0] && prevGeneration[0] <= savedGeneration)
-          savedGeneration = dirtyGeneration.get();
+        // The outermost frame has done it already, in endOutermostFrame()
+        if (!outermost && !executed[0])
+          restoreDirtyStatus(prevGeneration[0]);
       }
     });
 
@@ -7807,6 +7819,41 @@ public class LocalSchema implements Schema {
     database.getCypherPlanCache().invalidate();
 
     return result;
+  }
+
+  /**
+   * Ends the outermost frame for the saves of the other threads (issue #14339). First writes the one it owes them, if its own save has
+   * not done it, whatever kept it from saving: a callback that failed, or an open transaction (a schema change stands whether the
+   * transaction commits or not). All under this monitor, so a save that comes before is written here and one that comes after writes
+   * the file itself.
+   *
+   * @param restoreDirtyStatus whether the frame failed with nothing left to save, so what it marked as dirty is not
+   * @param prevGeneration     the generation the frame found when it started
+   */
+  private synchronized void endOutermostFrame(final boolean restoreDirtyStatus, final long prevGeneration) {
+    try {
+      if (saveOwedByTheFrame)
+        try {
+          publishPendingDrops();
+        } catch (final IOException | RuntimeException e) {
+          LogManager.instance().log(this, Level.SEVERE, "Error on saving schema configuration to file: %s", e,
+              databasePath + File.separator + SCHEMA_FILE_NAME);
+        }
+    } finally {
+      if (restoreDirtyStatus)
+        restoreDirtyStatus(prevGeneration);
+      saveOwedByTheFrame = false;
+      bucketMapsWriter = null;
+    }
+  }
+
+  /**
+   * Takes back the dirty mark of a frame that failed, when the schema was clean before it. Not while a save of another thread is owed:
+   * the mark is also the one of that save, and stays until it is written (issue #14339).
+   */
+  private synchronized void restoreDirtyStatus(final long prevGeneration) {
+    if (!saveOwedByTheFrame && prevGeneration <= savedGeneration)
+      savedGeneration = dirtyGeneration.get();
   }
 
   /**
