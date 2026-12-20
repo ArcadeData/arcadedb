@@ -25,6 +25,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
@@ -293,7 +294,7 @@ public class CypherOptimizer {
       anchorOperator = null;
       rootOperator = null;
       final Set<LogicalRelationship> needsEdgeTracking =
-          computeNeedsEdgeTracking(logicalPlan.getRelationships());
+          computeNeedsEdgeTracking(logicalPlan);
       final Map<LogicalRelationship, GraphTraversalProvider> gavTracked =
           computeGavTrackedRelationships(logicalPlan.getRelationships(), needsEdgeTracking);
       final int[] syntheticEdgeVarCounter = { 0 };
@@ -863,9 +864,11 @@ public class CypherOptimizer {
   /**
    * Returns the relationships that must store their edge in the row so subsequent
    * same-clause hops can enforce Cypher relationship uniqueness. A hop is included
-   * when another hop in the same MATCH clause shares an edge type or either is untyped.
+   * when another hop in the same MATCH clause shares an edge type or either is untyped, unless the labels of their ends
+   * tell the two apart.
    */
-  private Set<LogicalRelationship> computeNeedsEdgeTracking(final List<LogicalRelationship> orderedRels) {
+  private Set<LogicalRelationship> computeNeedsEdgeTracking(final LogicalPlan logicalPlan) {
+    final List<LogicalRelationship> orderedRels = logicalPlan.getRelationships();
     if (orderedRels.size() <= 1)
       return Collections.emptySet();
 
@@ -877,12 +880,38 @@ public class CypherOptimizer {
     for (final List<LogicalRelationship> clauseRels : byClause.values()) {
       for (int left = 0; left < clauseRels.size(); left++)
         for (int right = left + 1; right < clauseRels.size(); right++)
-          if (relationshipTypesMayOverlap(clauseRels.get(left), clauseRels.get(right))) {
+          if (relationshipTypesMayOverlap(clauseRels.get(left), clauseRels.get(right))
+              && !endsAreDisjoint(logicalPlan, clauseRels.get(left), clauseRels.get(right))) {
             needs.add(clauseRels.get(left));
             needs.add(clauseRels.get(right));
           }
     }
     return needs;
+  }
+
+  /**
+   * Whether the labels of their ends prove that two hops never walk the same relationship: it has one start and one end, so the
+   * starts, or the ends, being of types no vertex shares is enough. The proof the step-based plan makes (#15731): a hop that
+   * needs no tracking follows the neighbours of a vertex without an object per relationship. Nothing is known of the start of an
+   * undirected hop, nor of the relationships in the middle of a variable-length one.
+   */
+  private boolean endsAreDisjoint(final LogicalPlan logicalPlan, final LogicalRelationship left, final LogicalRelationship right) {
+    if (left.isVariableLength() || right.isVariableLength() || left.getDirection() == Direction.BOTH
+        || right.getDirection() == Direction.BOTH)
+      return false;
+    final boolean leftOut = left.getDirection() == Direction.OUT;
+    final boolean rightOut = right.getDirection() == Direction.OUT;
+    return labelsAreDisjoint(logicalPlan, leftOut ? left.getSourceVariable() : left.getTargetVariable(),
+        rightOut ? right.getSourceVariable() : right.getTargetVariable())
+        || labelsAreDisjoint(logicalPlan, leftOut ? left.getTargetVariable() : left.getSourceVariable(),
+        rightOut ? right.getTargetVariable() : right.getSourceVariable());
+  }
+
+  private boolean labelsAreDisjoint(final LogicalPlan logicalPlan, final String variable1, final String variable2) {
+    final LogicalNode node1 = logicalPlan.getPatternNode(variable1);
+    final LogicalNode node2 = logicalPlan.getPatternNode(variable2);
+    return node1 != null && node2 != null && Labels.areDisjoint(database.getSchema(), node1.getLabels(), node1.isLabelDisjunction(),
+        node2.getLabels(), node2.isLabelDisjunction());
   }
 
   /** Edge subtypes overlap their supertypes just as exact type names do (issue #6310). */
@@ -1441,8 +1470,9 @@ public class CypherOptimizer {
       relVarsPerClause.computeIfAbsent(seeded.getClauseIndex(), k -> new HashSet<>()).add(seeded.getVariable());
 
     for (final LogicalRelationship rel : orderedRels) {
-      final Set<String> sameClausePreceding = relVarsPerClause.getOrDefault(
-          rel.getClauseIndex(), Collections.emptySet());
+      // A hop that can share its relationship with no other one has nothing to compare it with
+      final Set<String> sameClausePreceding = needsEdgeTracking.contains(rel) ?
+          relVarsPerClause.getOrDefault(rel.getClauseIndex(), Collections.emptySet()) : Collections.emptySet();
 
       // A relationship variable nobody reads is as good as anonymous: the hop can be walked
       // through the CSR adjacency view, which never materializes an edge object. The step-based

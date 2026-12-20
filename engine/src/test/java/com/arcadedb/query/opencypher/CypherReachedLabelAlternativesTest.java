@@ -115,6 +115,8 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
         read("MATCH (a:B)-[:R]-(b:B|C) RETURN a.id, b.id", "3-3", "3-4", "6-4", "7-4"),//
         // two hops, alternatives on both
         read("MATCH (a:A)-[:R]->(b:B|C)-[:R]->(c:C|D) RETURN b.id, c.id", "3-4", "3-4", "3-4", "4-5", "6-4", "7-5", "7-4"),//
+        // a relationship is not walked twice: the loop 3-3 could serve both hops
+        read("MATCH (a:B)-[:R]->(b:B|C)-[:R]->(c:B|C) RETURN a.id, b.id, c.id", "3-3-4"),//
         // the reached node is not used
         read("MATCH (a:A)-[:R]->(:B|C) RETURN a.id", "1", "1", "1", "1", "1", "2"),//
         // variable length: paths with distinct relationships, the ends 3 x8, 4 x10, 6 x2, 7 x2
@@ -212,6 +214,17 @@ class CypherReachedLabelAlternativesTest extends TestHelper {
     assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C) WHERE b.id = 8 RETURN b.id")).containsExactly("8");
     assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:C|B) WHERE b.id >= 7 RETURN b.id")).containsExactlyInAnyOrder("7", "8");
     assertThat(rowsOfBothPaths("MATCH (a:A)-[:R]->(b:B|C) RETURN count(b) AS c")).containsExactly("7");
+  }
+
+  /** B and C share the subtype BC, so one loop on a BC could serve both hops, and is walked once. */
+  @Test
+  void aLoopOnAVertexOfBothLabelsIsWalkedOnce() {
+    createGraph();
+    database.transaction(() -> database.command("opencypher", "MATCH (n:BC {id: 7}) CREATE (n)-[:R]->(n)").close());
+    assertThat(rowsOfBothPaths("MATCH (a:B)-[:R]->(b:C)-[:R]->(c) RETURN a.id, b.id, c.id")).containsExactlyInAnyOrder("3-4-5", "6-4-5",
+        "7-4-5", "7-7-5", "7-7-4");
+    assertThat(rowsOfBothPaths("MATCH (a:B|D)-[:R]->(b:C|A)-[:R]->(c:C|D) WHERE a.id = 7 RETURN a.id, b.id, c.id")).containsExactlyInAnyOrder(
+        "7-4-5", "7-7-5", "7-7-4");
   }
 
   /** An alternative with no type in the schema matches nothing, and does not reject the others. */

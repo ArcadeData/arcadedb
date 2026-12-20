@@ -552,6 +552,57 @@ public final class Labels {
   }
 
   /**
+   * Whether no vertex can satisfy both label sets, as the schema proves it: no type carries a label of each.
+   * <p>
+   * The answer is a proof and not a filter: the caller concludes from it that two hops cannot be the same relationship, so a wrong
+   * "yes" drops or repeats matches (issue #6322). {@code (a:A:B)} requires both labels, so one of them disjoint from one the other set
+   * requires is enough. {@code (a:A|B)} requires either, so every alternative has to be disjoint. An empty set, or a label the
+   * schema does not have, proves nothing.
+   *
+   * @param disjunction1 whether {@code labels1} were written as alternatives ({@code A|B}) rather than as a conjunction
+   * @param disjunction2 the same for {@code labels2}
+   */
+  public static boolean areDisjoint(final Schema schema, final List<String> labels1, final boolean disjunction1,
+      final List<String> labels2, final boolean disjunction2) {
+    if (labels1.isEmpty() || labels2.isEmpty())
+      return false;
+    if (disjunction1 && labels1.size() > 1) {
+      for (final String alternative : labels1)
+        if (!areDisjoint(schema, List.of(alternative), false, labels2, disjunction2))
+          return false;
+      return true;
+    }
+    if (disjunction2 && labels2.size() > 1) {
+      for (final String alternative : labels2)
+        if (!areDisjoint(schema, labels1, false, List.of(alternative), false))
+          return false;
+      return true;
+    }
+    for (final String label1 : labels1)
+      for (final String label2 : labels2)
+        if (areTypesDisjoint(schema, label1, label2))
+          return true;
+    return false;
+  }
+
+  /**
+   * Whether no record can be of both types, vertex or edge types alike: neither extends the other, and no type extends both. False
+   * when the schema has not got one of them.
+   */
+  public static boolean areTypesDisjoint(final Schema schema, final String name1, final String name2) {
+    if (name1.equals(name2))
+      return false;
+    final DocumentType type1 = schema.getTypeOrNull(name1);
+    final DocumentType type2 = schema.getTypeOrNull(name2);
+    if (type1 == null || type2 == null || type1.instanceOf(name2) || type2.instanceOf(name1))
+      return false;
+    for (final DocumentType type : schema.getTypes())
+      if (type.instanceOf(name1) && type.instanceOf(name2))
+        return false;
+    return true;
+  }
+
+  /**
    * The vertex types whose records can satisfy a node pattern's label constraint: every declared vertex type
    * {@link #matches(DocumentType, List, boolean)} accepts, so a disjunction {@code (n:A|B)} selects the types of
    * <b>both</b> alternatives and a conjunction {@code (n:A:B)} only the types carrying all of them. An empty label
