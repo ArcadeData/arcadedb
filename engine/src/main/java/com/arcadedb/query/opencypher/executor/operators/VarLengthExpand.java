@@ -23,6 +23,7 @@ import com.arcadedb.graph.EdgeIdentitySet;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.InlineProperties;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -69,7 +70,7 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
   private final Direction direction;
   private final boolean reverseResultPath;
   private final PathMode pathMode;
-  private String targetLabel;
+  private TargetLabels targetLabels;
   private Set<String> sameClausePrecedingRelVars;
   private String edgeTrackingVar;
   private boolean distinctEndpoints;
@@ -115,8 +116,8 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
     return distinctEndpoints;
   }
 
-  public void setTargetLabel(final String targetLabel) {
-    this.targetLabel = targetLabel;
+  public void setTargetLabels(final TargetLabels targetLabels) {
+    this.targetLabels = targetLabels;
   }
 
   @Override
@@ -205,12 +206,12 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
           if (counted.contains(source))
             continue;
           final int fromView = viewTraverser != null && boundTarget == null && endCondition == null ?
-              viewTraverser.reachesAny(source, excludeSource, targetLabel) : -1;
+              viewTraverser.reachesAny(source, excludeSource, targetLabels) : -1;
           if (fromView == 1 || (fromView < 0 && ends.next(endsOf(input, source, walkedView, context), source, boundTarget) != null))
             counted.add(source);
           continue;
         }
-        if (boundTarget == null && endCondition == null && counted.countThroughView(source, excludeSource, targetLabel))
+        if (boundTarget == null && endCondition == null && counted.countThroughView(source, excludeSource, targetLabels))
           continue;
         final Iterator<Vertex> endpoints = endsOf(input, source, walkedView, context);
         for (Vertex target = ends.next(endpoints, source, boundTarget); target != null;
@@ -258,7 +259,7 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
           continue;
         if (boundTarget != null && !target.getIdentity().equals(boundTarget.getIdentity()))
           continue;
-        if (targetLabel != null && !target.getType().instanceOf(targetLabel))
+        if (targetLabels != null && !targetLabels.matches(target))
           continue;
         if (condition != null) {
           row.setProperty(targetVariable, target);
@@ -313,7 +314,7 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
           guard.check();
           if (currentEndpoints != null && currentEndpoints.hasNext()) {
             final Vertex traversedTarget = currentEndpoints.next();
-            if (targetLabel != null && !traversedTarget.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(traversedTarget))
               continue;
             if (boundTarget != null && !traversedTarget.getIdentity().equals(boundTarget.getIdentity()))
               continue;
@@ -325,7 +326,7 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
           if (currentPaths != null && currentPaths.hasNext()) {
             final TraversalPath traversedPath = currentPaths.next();
             final Vertex traversedTarget = traversedPath.getEndVertex();
-            if (targetLabel != null && !traversedTarget.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(traversedTarget))
               continue;
             if (boundTarget != null && !traversedTarget.getIdentity().equals(boundTarget.getIdentity()))
               continue;
@@ -462,8 +463,8 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
       sb.append(pattern.getMaxHops());
     sb.append(direction == Direction.OUT ? "]->" : "]-");
     sb.append("(").append(targetVariable);
-    if (targetLabel != null)
-      sb.append(":").append(targetLabel);
+    if (targetLabels != null)
+      sb.append(":").append(targetLabels);
     sb.append(distinctEndpoints ? ") [DISTINCT ENDPOINTS" : ") [DFS").append(explainProvider()).append(", cost=")
         .append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality).append("]\n");

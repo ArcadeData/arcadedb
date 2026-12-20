@@ -25,7 +25,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
-import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -312,7 +312,7 @@ public class CypherOptimizer {
 
         // Issue #6482: a label-disjunction node only seeds a NodeByLabelDisjunctionScan/IndexSeek when it
         // IS the anchor. Any other node in this component that still carries a disjunction would be reached
-        // by ExpandAll/ExpandInto/VarLengthExpand, whose single targetLabel (addTargetLabelFilter) can only
+        // by ExpandAll/ExpandInto/VarLengthExpand, whose target labels (addTargetLabelFilter) only
         // filter on the disjunction's first label - silently dropping rows that matched a later alternative.
         // legacyRoute() admits the statement without knowing which node the cost-based selection
         // above would land on, so verify it here, now that the concrete anchor is known, and decline the
@@ -1021,7 +1021,7 @@ public class CypherOptimizer {
    * carries a label disjunction (issue #6482). Such a node cannot be represented once it is not the
    * anchor: it is reached by {@code ExpandAll}/{@code ExpandInto}/{@code VarLengthExpand}, and
    * {@code addTargetLabelFilter} pushes only the disjunction's first label into those operators'
-   * single-label {@code targetLabel} field, which would silently filter out rows that matched a later
+   * target labels, which would silently filter out rows that matched a later
    * alternative instead of raising an error.
    *
    * @param logicalPlan        the logical plan (for looking up each variable's {@link LogicalNode})
@@ -2225,20 +2225,11 @@ public class CypherOptimizer {
       hopEdgeTypes[i] = gav.getEdgeTypes();
       hopTargetVars[i] = gav.getTargetVariable();
 
-      // Resolve target label to bucket IDs for fast filtering. A label matches its sub-types too (instanceOf, as
-      // ExpandAll does), so the table is the POLYMORPHIC bucket list. A label with no type matches nothing (#8377).
-      final String targetLabel = gav.getTargetLabel();
-      if (targetLabel != null) {
-        final var targetType = database.getSchema().getTypeOrNull(targetLabel);
-        if (targetType != null) {
-          final var buckets = targetType.getBuckets(true);
-          final int[] ids = new int[buckets.size()];
-          for (int b = 0; b < buckets.size(); b++)
-            ids[b] = buckets.get(b).getFileId();
-          hopTargetBuckets[i] = ids;
-        } else
-          hopTargetBuckets[i] = new int[0];
-      }
+      // Resolve target labels to bucket IDs for fast filtering. A label matches its sub-types too, as in ExpandAll, so
+      // the table holds their buckets as well. A label with no type matches nothing (#8377).
+      final TargetLabels targetLabels = gav.getTargetLabels();
+      if (targetLabels != null)
+        hopTargetBuckets[i] = targetLabels.bucketIds(database.getSchema());
     }
 
     // Source variable = innermost GAVExpandAll's source variable
@@ -2536,7 +2527,7 @@ public class CypherOptimizer {
     if (targetNode == null || !targetNode.hasLabels())
       return input;
 
-    // A label disjunction does not fit the single targetLabel of the expand operators: pushing its first label would drop the rows that matched a
+    // Only the first label is pushed into the expand operators: for a label disjunction that would drop the rows that matched a
     // later alternative. Every other node that carries one made the plan decline (hasUnanchoredLabelDisjunction), so this one is the anchor, which
     // the disjunction scan has already filtered on every alternative - when the hop ends where it started, as (n:A|C)-[*0..1]->(n) does, there is
     // nothing left to check here.
@@ -2544,24 +2535,21 @@ public class CypherOptimizer {
       return input;
 
     // Get the first label (for now we only support single labels)
-    final String targetLabel = targetNode.getFirstLabel();
-
-    if (targetLabel == null)
-      return input;
+    final TargetLabels targetLabels = TargetLabels.of(List.of(targetNode.getFirstLabel()));
 
     // Push label filter directly into the expand operator for early filtering
     // instead of wrapping with a separate FilterOperator (avoids materializing
     // rows that will be immediately discarded)
     if (input instanceof GAVExpandAll) {
-      ((GAVExpandAll) input).setTargetLabel(targetLabel);
+      ((GAVExpandAll) input).setTargetLabels(targetLabels);
       return input;
     }
     if (input instanceof ExpandAll) {
-      ((ExpandAll) input).setTargetLabel(targetLabel);
+      ((ExpandAll) input).setTargetLabels(targetLabels);
       return input;
     }
     if (input instanceof VarLengthExpand) {
-      ((VarLengthExpand) input).setTargetLabel(targetLabel);
+      ((VarLengthExpand) input).setTargetLabels(targetLabels);
       return input;
     }
 
@@ -2574,14 +2562,14 @@ public class CypherOptimizer {
         if (vertexObj instanceof Vertex) {
           final Vertex vertex = (Vertex) vertexObj;
           // the one definition of "carries the label": a virtual node (issue #12109) has no schema type to ask
-          return Labels.hasLabel(vertex, targetLabel);
+          return targetLabels.matches(vertex);
         }
         return false;
       }
 
       @Override
       public String getText() {
-        return "labels(" + expandTargetVariable + ") = ['" + targetLabel + "']";
+        return "labels(" + expandTargetVariable + ") = ['" + targetLabels + "']";
       }
     };
 
