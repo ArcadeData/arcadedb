@@ -248,6 +248,12 @@ public class ServerDatabase implements DatabaseInternal {
     return current().isLeader();
   }
 
+  /** Delegated with {@link #isLeader()}, for the same reason (issue #14339). */
+  @Override
+  public long getLeadershipTerm() {
+    return current().getLeadershipTerm();
+  }
+
   @Override
   public boolean runWithCompactionReplication(final Callable<Boolean> compaction) throws IOException, InterruptedException {
     return current().runWithCompactionReplication(compaction);
