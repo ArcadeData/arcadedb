@@ -46,6 +46,7 @@ import static com.arcadedb.postgres.PostgresWireMessages.sendBindWithFormats;
 import static com.arcadedb.postgres.PostgresWireMessages.sendDescribe;
 import static com.arcadedb.postgres.PostgresWireMessages.sendExecute;
 import static com.arcadedb.postgres.PostgresWireMessages.sendParse;
+import static com.arcadedb.postgres.PostgresWireMessages.sendParseWithTypes;
 import static com.arcadedb.postgres.PostgresWireMessages.sendSync;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -57,7 +58,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * ({@code LIMIT $1 OFFSET $2}) failed for those drivers.
  */
 class PostgresRowLimitParameterIT extends PostgresWireProtocolTestBase {
-  private static final int BIGINT = 20;
+  private static final int BIGINT  = 20;
+  private static final int INT4    = 23;
+  private static final int VARCHAR = 1043;
 
   @BeforeEach
   void createData() {
@@ -113,6 +116,37 @@ class PostgresRowLimitParameterIT extends PostgresWireProtocolTestBase {
       final List<WireMessage> answer = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(answer)).containsExactly('2', 'D', 'D', 'C', 'Z');
       assertThat(PostgresWireMessages.firstDataRowValue(answer)).isEqualTo("2");
+    }
+  }
+
+  /**
+   * The types a client declares are kept, and they need not cover every placeholder: one declared as 0 and one past the end of the
+   * declared list are both left to the server, which infers the bigint, where a declared varchar stays the varchar the client asked for.
+   */
+  @Test
+  void onlyTheCountsTheClientLeftUntypedAreInferred() throws Exception {
+    try (final Socket socket = new Socket()) {
+      socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+      socket.setSoTimeout(20_000);
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      sendStartupMessage(out, "root", getDatabaseName());
+      readMessage(in); // AuthenticationCleartextPassword
+      sendPasswordMessage(out, DEFAULT_PASSWORD_FOR_TESTS);
+      readMessageOfType(in, 'Z');
+
+      final String paged = "SELECT id FROM RowLimitT WHERE id >= $1 ORDER BY id LIMIT $2 OFFSET $3";
+      // $1 declared int4, $2 declared as unspecified, $3 not declared at all
+      sendParseWithTypes(out, "partlyTyped", paged, INT4, 0);
+      sendDescribe(out, 'S', "partlyTyped");
+      sendSync(out);
+      assertThat(parameterTypesOf(readUntilReadyForQuery(in))).containsExactly((long) INT4, (long) BIGINT, (long) BIGINT);
+
+      // $2 declared varchar: the client's own choice is not overridden
+      sendParseWithTypes(out, "typedCount", paged, INT4, VARCHAR);
+      sendDescribe(out, 'S', "typedCount");
+      sendSync(out);
+      assertThat(parameterTypesOf(readUntilReadyForQuery(in))).containsExactly((long) INT4, (long) VARCHAR, (long) BIGINT);
     }
   }
 
