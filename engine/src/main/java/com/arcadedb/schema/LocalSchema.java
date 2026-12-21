@@ -2397,6 +2397,10 @@ public class LocalSchema implements Schema {
    */
   public RuntimeException rebuildPendingIndexes(final Predicate<PendingIndexRebuild> which) {
     final Thread current = Thread.currentThread();
+    // AN INDEX BUILD WAITS FOR THE ASYNC WORKERS, WHICH NEED THE WRITE LOCK A FRAME OF THIS THREAD HOLDS: IT WOULD NEVER END
+    if (frameOwner == current)
+      throw new SchemaException("The indexes a truncate dropped cannot be created again from inside a schema change: the build waits "
+          + "for the asynchronous writers, which wait for the schema change to end");
     RuntimeException first = null;
     for (final PendingIndexRebuild definition : getPendingIndexRebuilds()) {
       if (definition.failure() != null || !which.test(definition))
@@ -2405,10 +2409,18 @@ public class LocalSchema implements Schema {
       if (truncating != null && truncating != current)
         continue;
 
+      // READ AGAIN: ANOTHER CALLER (THE OPEN, A REBUILD INDEX, A CREATE INDEX) MAY HAVE CREATED IT SINCE THE LIST WAS READ, OR MARKED IT
+      final PendingIndexRebuild latest = getPendingIndexRebuild(definition.name());
+      if (latest == null || latest.failure() != null)
+        continue;
+
       try {
         FailPoints.hit(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD);
-        definition.create(this);
+        latest.create(this);
       } catch (final RuntimeException e) {
+        // CREATED BY ANOTHER CALLER BETWEEN THE READ ABOVE AND THE BUILD: NOTHING FAILED, THE INDEX IS THERE
+        if (getPendingIndexRebuild(definition.name()) == null)
+          continue;
         if (first == null)
           first = e;
         if (isRetryableRebuildFailure(e))
@@ -2446,19 +2458,23 @@ public class LocalSchema implements Schema {
       if (!extensions.containsKey(PENDING_INDEX_REBUILD))
         return;
     }
-    changePendingIndexRebuilds(
-        pending -> pending.removeReplacedBy(index.getTypeName(), index.getPropertyNames(), index.getType()));
+    // replaced: a definition of the same type and properties whose family the type now answers with this index
+    changePendingIndexRebuilds(pending -> pending.removeReplacedBy(definition -> {
+      if (!definition.typeName().equals(index.getTypeName()) || !definition.propertyNames().equals(index.getPropertyNames()))
+        return false;
+      final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
+      return type != null && type.getIndexByProperties(definition.propertyNames(), definition.indexType()) == index;
+    }));
   }
 
   private boolean isRetryableRebuildFailure(final Throwable failure) {
     if (!database.isOpen())
       return true;
-    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+    // bounded by identity: a chain that comes back to a cause already met ends there
+    final Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause())
       if (cause instanceof NeedRetryException || cause instanceof DatabaseIsReadOnlyException)
         return true;
-      if (cause.getCause() == cause)
-        break;
-    }
     return false;
   }
 

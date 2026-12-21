@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
@@ -25,6 +26,8 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
+import java.util.logging.Level;
 
 /**
  * The index definitions a truncate keeps while their indexes are gone (issue #14339), as the schema extension
@@ -38,6 +41,8 @@ final class PendingIndexRebuilds {
 
   private static final String VERSION_KEY = "version";
   private static final String INDEXES     = "indexes";
+  /** The key of the user-supplied name in a definition, see {@link PendingIndexRebuild}. */
+  private static final String TYPE_INDEX_NAME = "typeIndexName";
 
   private final Map<String, PendingIndexRebuild> byName = new LinkedHashMap<>();
 
@@ -95,13 +100,12 @@ final class PendingIndexRebuilds {
   }
 
   /**
-   * Removes the definitions a created index replaces: the one of the same family on the same properties of the same type, whatever
-   * its name, which is the index the definition creates too. An index of another family on those properties is another index and
-   * leaves it, even under the name of the definition (a FULL_TEXT index takes the derived name a dropped key index left free).
+   * Removes the definitions a created index replaces, those {@code replacedBy} accepts: the caller asks the type which index of the
+   * definition's family it holds on the definition's properties, the one authority on families (a type holds one index per family on a
+   * set of properties), so an index of another family on those properties leaves the definition, even under its name.
    */
-  boolean removeReplacedBy(final String typeName, final List<String> propertyNames, final Schema.INDEX_TYPE indexType) {
-    return byName.values().removeIf(definition -> definition.typeName().equals(typeName) && definition.propertyNames().equals(propertyNames)
-        && familyOf(definition.indexType()) == familyOf(indexType));
+  boolean removeReplacedBy(final Predicate<PendingIndexRebuild> replacedBy) {
+    return byName.values().removeIf(replacedBy);
   }
 
   /** Removes the definitions of the type that answers to any of {@code typeNames}. */
@@ -112,36 +116,38 @@ final class PendingIndexRebuilds {
   /**
    * Moves the definitions of {@code oldName} to {@code newName}. An index whose name was derived from the type ({@code Type[p,...]})
    * takes the name the new type derives, as the live index does; a manual name stays.
+   * <p>
+   * When the derived name is already the key of another definition (a manual name that happens to be it), neither is overwritten: the
+   * moved one keeps the name it had, as a manual name, so both are still created, and a WARNING names both.
    */
   boolean renameType(final String oldName, final String newName) {
-    final List<PendingIndexRebuild> all = new ArrayList<>(byName.values());
-    boolean changed = false;
-    byName.clear();
-    for (final PendingIndexRebuild definition : all) {
-      if (!definition.typeName().equals(oldName)) {
-        byName.put(definition.name(), definition);
-        continue;
-      }
-      changed = true;
-      final PendingIndexRebuild moved = definition.withTypeName(newName);
-      final String derivedBefore = LocalDocumentType.defaultIndexName(oldName, definition.propertyNames(), definition.indexType());
-      final String name = definition.name().equals(derivedBefore) ?
-          LocalDocumentType.defaultIndexName(newName, definition.propertyNames(), definition.indexType()) :
-          definition.name();
-      byName.put(name, PendingIndexRebuild.fromJSON(name, moved.toJSON()));
-    }
-    return changed;
-  }
+    final List<PendingIndexRebuild> moving = new ArrayList<>();
+    for (final PendingIndexRebuild definition : byName.values())
+      if (definition.typeName().equals(oldName))
+        moving.add(definition);
+    if (moving.isEmpty())
+      return false;
 
-  /**
-   * The family of an index kind, as a type holds at most one index per family on a set of properties: a COLUMNAR one, a FULL_TEXT
-   * one, and a key index of any other kind.
-   */
-  static int familyOf(final Schema.INDEX_TYPE indexType) {
-    return switch (indexType) {
-      case COLUMNAR -> 2;
-      case FULL_TEXT -> 1;
-      default -> 0;
-    };
+    for (final PendingIndexRebuild definition : moving)
+      byName.remove(definition.name());
+    // the ones that do not move first, so a moved one cannot take the key of one met later
+    for (final PendingIndexRebuild definition : moving) {
+      final JSONObject moved = definition.withTypeName(newName).toJSON();
+      final String derivedBefore = LocalDocumentType.defaultIndexName(oldName, definition.propertyNames(), definition.indexType());
+      String name = definition.name();
+      if (name.equals(derivedBefore)) {
+        final String derivedAfter = LocalDocumentType.defaultIndexName(newName, definition.propertyNames(), definition.indexType());
+        if (byName.containsKey(derivedAfter)) {
+          LogManager.instance().log(this, Level.WARNING,
+              "The index '%s' that waits to be created again after a truncate keeps its name after the rename of type '%s' to '%s': "
+                  + "the name the new type derives, '%s', is the one of another index that waits too", name, oldName, newName,
+              derivedAfter);
+          moved.put(TYPE_INDEX_NAME, name);
+        } else
+          name = derivedAfter;
+      }
+      byName.put(name, PendingIndexRebuild.fromJSON(name, moved));
+    }
+    return true;
   }
 }

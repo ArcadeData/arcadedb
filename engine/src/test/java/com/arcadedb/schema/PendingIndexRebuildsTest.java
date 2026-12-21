@@ -27,9 +27,12 @@ import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -234,6 +237,114 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
     assertThat(schema.getType("Doc").getAllIndexes(false)).hasSize(2);
+  }
+
+  @Test
+  void aDefinitionCreatedByAnotherCallerMeanwhileIsSkipped() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    // created after the list was read, before the definition is read again
+    final RuntimeException failure = schema.rebuildPendingIndexes(definition -> {
+      if (definition.name().equals("Doc[k]"))
+        database.command("sql", "CREATE INDEX ON Doc (k) UNIQUE");
+      return true;
+    });
+
+    assertThat(failure).as("an index another caller created is no failure").isNull();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+  }
+
+  @Test
+  void aDefinitionCreatedByAnotherCallerDuringTheBuildIsSkipped() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    // created after the definition was read again, right before this caller builds it
+    final AtomicBoolean once = new AtomicBoolean();
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (once.compareAndSet(false, true)) {
+        database.command("sql", "CREATE INDEX ON Doc (k) UNIQUE");
+        database.command("sql", "CREATE INDEX ON Doc (v) NOTUNIQUE");
+      }
+    });
+    final RuntimeException failure = schema.rebuildPendingIndexes(definition -> true);
+    FailPoints.disarmAll();
+
+    assertThat(failure).as("an index another caller created is no failure").isNull();
+    assertThat(schema.getPendingIndexRebuilds()).as("nothing marked as failed").isEmpty();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+  }
+
+  @Test
+  void aRebuildInsideASchemaChangeIsRefused() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    // the build would wait for the async workers, which wait for the write lock the frame holds
+    assertThatThrownBy(() -> schema.recordChange(() -> schema.rebuildPendingIndexes(definition -> true)))
+        .satisfies(e -> assertThat(messagesOf(e)).contains("from inside a schema change"));
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::failure).containsOnlyNulls();
+    assertThat(schema.getPendingIndexRebuilds()).hasSize(2);
+  }
+
+  @Test
+  @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD) // a hang detector: the walk of a cyclic cause chain used to never end
+  void aFailureWithACyclicCauseChainIsMarked() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      final RuntimeException outer = new RuntimeException("outer");
+      final RuntimeException inner = new RuntimeException("inner", outer);
+      outer.initCause(inner);
+      throw outer;
+    });
+    final RuntimeException failure = schema.rebuildPendingIndexes(definition -> true);
+    FailPoints.disarmAll();
+
+    assertThat(failure).hasMessage("outer");
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::failure).containsOnly("outer");
+  }
+
+  @Test
+  void aRenameOntoTheNameOfAnotherDefinitionKeepsBoth() {
+    database.command("sql", "CREATE DOCUMENT TYPE Doc");
+    database.command("sql", "CREATE PROPERTY Doc.k STRING");
+    database.command("sql", "CREATE INDEX ON Doc (k) UNIQUE");
+    database.command("sql", "CREATE DOCUMENT TYPE Other");
+    database.command("sql", "CREATE PROPERTY Other.k STRING");
+    // a manual name that is the one Doc renamed to Renamed derives
+    database.getSchema().buildTypeIndex("Other", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+        .withIndexName("Renamed[k]").create();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Other"));
+
+    database.command("sql", "ALTER TYPE Doc NAME Renamed");
+
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name)
+        .as("neither definition is lost").containsExactlyInAnyOrder("Doc[k]", "Renamed[k]");
+    assertThat(schema.getPendingIndexRebuild("Doc[k]").typeName()).isEqualTo("Renamed");
+    assertThat(schema.getPendingIndexRebuild("Renamed[k]").typeName()).isEqualTo("Other");
+
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    assertThat(schema.getType("Renamed").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Doc[k]");
+    assertThat(schema.getType("Renamed").getAllIndexes(false).iterator().next().isUnique()).isTrue();
+    assertThat(schema.getType("Other").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Renamed[k]");
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  private static String messagesOf(final Throwable failure) {
+    final StringBuilder messages = new StringBuilder();
+    for (Throwable cause = failure; cause != null && messages.length() < 10_000; cause = cause.getCause())
+      messages.append(cause.getMessage()).append('\n');
+    return messages.toString();
   }
 
   @Test
