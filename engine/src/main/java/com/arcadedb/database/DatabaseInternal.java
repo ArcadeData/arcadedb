@@ -510,6 +510,7 @@ public interface DatabaseInternal extends Database {
    * to refuse on an embedded database.
    */
   default void checkTypeModifierCanBeDeclared() {
+    // an embedded database has no peer that could lack the capability
   }
 
   /**
