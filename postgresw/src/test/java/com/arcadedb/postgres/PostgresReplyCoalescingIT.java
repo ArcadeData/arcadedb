@@ -50,7 +50,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * (ParseComplete, BindComplete, RowDescription, the DataRows, CommandComplete, ReadyForQuery), with {@code TCP_NODELAY} set.
  * <p>
  * The executor is run on a socket of this test's own that counts the writes that reach it: the stream under the executor's buffer sees
- * exactly one {@code write} per flush.
+ * exactly one {@code write} per flush, for a reply smaller than that buffer (8 KiB) as the ones here are: a larger one is as many
+ * writes as buffers it fills.
+ * <p>
+ * The listener takes its port from the system and is never released before the client dials it, bound to the address the client
+ * dials: the shape {@code HardcodedTestServerPortsTest} accepts for a listener the test holds itself.
  */
 class PostgresReplyCoalescingIT extends PostgresWireProtocolTestBase {
 
@@ -169,6 +173,21 @@ class PostgresReplyCoalescingIT extends PostgresWireProtocolTestBase {
 
         sendSync(out);
         assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('Z');
+
+        // A statement that fails in the middle of a pipeline: what precedes the error, the error and the ReadyForQuery all arrive
+        final ByteArrayOutputStream failing = new ByteArrayOutputStream();
+        final DataOutputStream failingOut = new DataOutputStream(failing);
+        sendParse(failingOut, "", "SELECT id FROM CoalesceT");
+        sendBind(failingOut, "", "");
+        sendExecute(failingOut, "");
+        sendParse(failingOut, "", "SELECT FROM CoalesceMissingType");
+        sendBind(failingOut, "", "");
+        sendExecute(failingOut, "");
+        sendSync(failingOut);
+        out.write(failing.toByteArray());
+        out.flush();
+        final List<Character> failed = messageTypesOf(readUntilReadyForQuery(in));
+        assertThat(failed).startsWith('1', '2', 'D', 'C').contains('E').endsWith('Z');
       }
     }
   }

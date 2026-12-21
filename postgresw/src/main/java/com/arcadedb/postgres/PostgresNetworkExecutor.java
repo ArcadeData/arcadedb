@@ -256,7 +256,10 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean                           gssEncRequestAnswered;
   private final byte[]                      buffer                = new byte[BUFFER_LENGTH];
   // True while replies written to the channel have not been flushed: they go out when the message that ends a statement is written
-  // (ReadyForQuery), at a Flush message, and before the connection blocks on the client with nothing more of it already read
+  // (ReadyForQuery), at a Flush message, after an ErrorResponse, and before the connection blocks on the client with nothing more
+  // of it already read (readMessage(), the only place this executor waits for the client once the startup packet is read). What is
+  // still pending when the connection ends, a Terminate or a protocol error included, is sent by Channel.close(), which flushes
+  // its output before it closes the socket
   private boolean                           unflushedReplies;
   // The bytes the last readString() took off the wire, its terminator included, for the messages that account for their own length
   private int                               lastStringBytes;
@@ -5322,11 +5325,7 @@ public class PostgresNetworkExecutor extends Thread {
       channel.writeUnsignedInt((int) length);
       if (callback != null)
         callback.write();
-      // The replies of a statement go out as ONE write, as PostgreSQL sends them: when the ReadyForQuery that ends it is written (it
-      // flushes in any case), when a Flush message asks for them, or when the connection is about to block on the client with nothing
-      // more of it already read (readMessage()), which is what a client waiting for a reply it did not ask a Sync or a Flush for is
-      // served by. The others (ParseComplete, BindComplete, RowDescription, the DataRows, CommandComplete...) were each a write and a
-      // TCP segment of their own, with TCP_NODELAY set: three to six per statement.
+      // Not flushed here, see unflushedReplies: with TCP_NODELAY set, a flush per message was a write and a TCP segment per message
       unflushedReplies = true;
       if (messageCode == 'Z')
         flushReplies();
@@ -5363,10 +5362,9 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean readMessage(final String messageName, final ReadMessageCallback callback, final long maxLength,
       final char... expectedMessageCodes) {
     try {
-      // About to wait for the client: what it is owed goes out first, unless the next message is already here (a pipeline, answered
-      // by one write at its Sync). "Already here" is any byte of it: a client that has started a message finishes it before it waits
-      // for a reply, so the replies held meanwhile go out at the read that follows it. Over TLS only the bytes already decrypted are
-      // seen, so a message still in the socket is not: that flushes once more than needed, never once less
+      // About to wait for the client: what it is owed goes out first, unless the next message is already here (a pipeline). Any byte
+      // of it counts: a client finishes a message it started before it waits for a reply. Over TLS only decrypted bytes are seen,
+      // which flushes once more than needed, never once less
       if (unflushedReplies && !reuseLastByte && !channel.inputHasData())
         flushReplies();
       final char type = (char) readNextByte();
