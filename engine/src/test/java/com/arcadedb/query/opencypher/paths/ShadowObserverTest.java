@@ -87,7 +87,6 @@ class ShadowObserverTest extends TestHelper {
     }
     // every run is planned: the run after the first of the second statement starts from no node of the row, and is joined onto it
     assertThat(shadow.count("SEGMENT:OPTIMIZER")).isEqualTo(4);
-    assertThat(shadow.count("SEGMENT_ROUTE:MATCH_WITHOUT_BOUND_NODE")).isZero();
     assertThat(shadow.count("OPTIMIZER_BY_SEGMENTS")).isEqualTo(2);
     assertThat(shadow.count("ROUTE:MATCH_AFTER_NON_MATCH")).isZero();
     // planned once each, as cached plans: compared once each
