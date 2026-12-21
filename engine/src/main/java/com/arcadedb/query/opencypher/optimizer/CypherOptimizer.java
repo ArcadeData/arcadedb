@@ -30,6 +30,7 @@ import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -52,6 +53,7 @@ import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
@@ -114,6 +116,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -177,6 +180,8 @@ public class CypherOptimizer {
    * not applied: another clause reads the rows of the segment.
    */
   private final MatchSegment segment;
+  /** The conjuncts of the WHERE of the segment its input rows are filtered with before the walk, null when there is none. */
+  private       Set<BooleanExpression> decidedOnInput;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
@@ -479,13 +484,27 @@ public class CypherOptimizer {
     final AnchorSelection anchor = new AnchorSelection(first, logicalPlan.getNodes().get(first), input.getEstimatedCost(),
         input.getEstimatedCardinality());
 
-    PhysicalOperator rootOperator = input;
+    // The conjuncts of the WHERE that read only what the input row holds answer the same on every row the pattern makes of it: they
+    // are decided once per input row, before the walk, which the rows they drop never start (as the steps do, #15390, #15417)
+    final List<BooleanExpression> inputConjuncts = inputOnlyConjuncts(logicalPlan);
+    PhysicalOperator start = input;
+    if (!inputConjuncts.isEmpty()) {
+      BooleanExpression condition = null;
+      for (final BooleanExpression conjunct : inputConjuncts)
+        condition = condition == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, condition, conjunct);
+      start = new FilterOperator(input, condition, input.getEstimatedCost() + input.getEstimatedCardinality() * costModel.FILTER_COST_PER_ROW,
+          (long) (input.getEstimatedCardinality() * DEFAULT_FILTER_SELECTIVITY));
+      decidedOnInput = Collections.newSetFromMap(new IdentityHashMap<>());
+      decidedOnInput.addAll(inputConjuncts);
+    }
+
+    PhysicalOperator rootOperator = start;
     final Map<Integer, Set<String>> relVarsPerClause = new HashMap<>();
     if (!logicalPlan.getRelationships().isEmpty()) {
       final Set<LogicalRelationship> needsEdgeTracking = computeNeedsEdgeTracking(logicalPlan);
       final Map<LogicalRelationship, GraphTraversalProvider> gavTracked =
           computeGavTrackedRelationships(logicalPlan.getRelationships(), needsEdgeTracking);
-      final ExpansionPlan expansion = buildExpansionChain(logicalPlan, logicalPlan.getRelationships(), anchor, input, needsEdgeTracking,
+      final ExpansionPlan expansion = buildExpansionChain(logicalPlan, logicalPlan.getRelationships(), anchor, start, needsEdgeTracking,
           gavTracked, new int[] { 0 }, null, inputNodes);
       rootOperator = expansion.root();
       relVarsPerClause.putAll(expansion.relationshipVariablesByClause());
@@ -499,6 +518,26 @@ public class CypherOptimizer {
     applyDeferredVertexLoading(rootOperator);
 
     return new PhysicalPlan(logicalPlan, anchor, rootOperator, rootOperator.getEstimatedCost(), rootOperator.getEstimatedCardinality());
+  }
+
+  /**
+   * The top-level conjuncts of the WHERE of the segment (its clauses' and the inline property maps') that read only names the input row
+   * holds, in their order: deterministic, and reading the graph only in a statement that writes nothing, so that each answers the same
+   * on every row made of one input row. A conjunct whose names cannot all be listed is left out.
+   */
+  private List<BooleanExpression> inputOnlyConjuncts(final LogicalPlan logicalPlan) {
+    List<BooleanExpression> conjuncts = null;
+    for (final WhereClause whereClause : logicalPlan.getWhereFilters())
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
+        final CypherReferencedVariables reads = CypherReferencedVariables.freeOf(conjunct);
+        if (!reads.isComplete() || !segment.boundNames().containsAll(reads.getNames())
+            || !RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct), statement.isReadOnly()))
+          continue;
+        if (conjuncts == null)
+          conjuncts = new ArrayList<>(2);
+        conjuncts.add(conjunct);
+      }
+    return conjuncts != null ? conjuncts : List.of();
   }
 
   /**
@@ -2013,6 +2052,9 @@ public class CypherOptimizer {
       // The scan of the relationship's types decided its conjuncts on every row it passes on
       if (anchorOperator instanceof EdgeTypeScan scan)
         filterExpression = WhereClause.withoutConjuncts(filterExpression, scan.getDecidedConjuncts());
+      // and the filter of the input rows of a segment the conjuncts that read only them
+      else if (anchorOperator instanceof InputRows && decidedOnInput != null)
+        filterExpression = WhereClause.withoutConjuncts(filterExpression, decidedOnInput);
 
       // An index seek takes them too (issue #8537): its own equality is still evaluated, but once per seeked vertex
       // instead of once per row of the expansion above it

@@ -19,10 +19,15 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
 import com.arcadedb.query.opencypher.executor.operators.InputRows;
+import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
+import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -38,8 +43,11 @@ import java.util.NoSuchElementException;
  * <p>
  * Each pull is a run of the plan over what the step before it answers to that pull, as the steps of the clauses it replaces do: the
  * chain a RETURN DISTINCT runs once per row pulls it again for every row. The plan is executed when the first row is asked for.
+ * <p>
+ * The run that starts the statement, whose plan is a scan of a label or of relationship types, can also hand its rows to the
+ * aggregation of the WITH after it in the workers of a parallel scan, as the MATCH of a statement of one run does (issue #8797).
  */
-public class OptimizedSegmentStep extends AbstractExecutionStep {
+public class OptimizedSegmentStep extends AbstractExecutionStep implements ParallelRowSource {
   private final PhysicalPlan plan;
   private final int          segment;
   // The runs handed out and not closed yet, which a consumer may leave open: close() closes them, with the operators' cursors
@@ -70,6 +78,27 @@ public class OptimizedSegmentStep extends AbstractExecutionStep {
     for (int i = openRuns.size() - 1; i >= 0; i--)
       openRuns.get(i).close();
     super.close();
+  }
+
+  @Override
+  public String parallelVariable() {
+    if (prev != null)
+      return null;
+    final PhysicalOperator root = plan.getRootOperator();
+    if (root instanceof NodeByLabelScan scan)
+      return scan.getVariable();
+    return root instanceof EdgeTypeScan scan ? scan.parallelVariable() : null;
+  }
+
+  @Override
+  public ParallelRecordScan planParallelRows(final CommandContext ctx, final List<BooleanExpression> filters) {
+    // Only before a run started: a started scan cannot be taken over
+    if (prev != null || !openRuns.isEmpty())
+      return null;
+    final PhysicalOperator root = plan.getRootOperator();
+    if (root instanceof NodeByLabelScan scan)
+      return scan.planParallelRows(ctx, filters);
+    return root instanceof EdgeTypeScan scan ? scan.newStep(ctx).planParallelRows(ctx, filters) : null;
   }
 
   public PhysicalPlan getPlan() {
