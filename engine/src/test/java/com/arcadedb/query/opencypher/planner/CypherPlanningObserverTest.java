@@ -60,6 +60,12 @@ class CypherPlanningObserverTest extends TestHelper {
       }
 
       @Override
+      public void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
+          final LegacyRoute route, final OptimizerDecline decline) {
+        events.add("segment " + segment.firstClause() + ":" + route + ":" + decline);
+      }
+
+      @Override
       public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
         events.add("gateless:" + site);
       }
@@ -87,6 +93,21 @@ class CypherPlanningObserverTest extends TestHelper {
   void hearsTheOptimizerDecline() {
     rows("MATCH (a:A)-[:R]->(b), (a:B) RETURN b");
     assertThat(events).containsExactly("routed:null:UNREPRESENTABLE_LABEL_SET:false");
+  }
+
+  /** A statement planned by its runs of MATCH clauses (#15769): the route of each run, then the plan of the runs, with no route. */
+  @Test
+  void hearsTheRouteOfEachRunOfMatchClauses() {
+    rows("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) WITH b UNWIND [1] AS x MATCH (c:A) RETURN b, c");
+    assertThat(events).containsExactly("segment 0:null:null", "segment 2:null:null", "segment 5:MATCH_WITHOUT_BOUND_NODE:null",
+        "routed:null:null:true");
+  }
+
+  /** None of its runs planned, the statement keeps the gate's route. */
+  @Test
+  void aStatementWithNoRunPlannedKeepsTheGateRoute() {
+    rows("UNWIND [1] AS x MATCH (c:A) RETURN c");
+    assertThat(events).containsExactly("segment 1:MATCH_WITHOUT_BOUND_NODE:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
   @Test

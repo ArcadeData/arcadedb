@@ -220,7 +220,10 @@ class MatchSegmentTest extends TestHelper {
   void aSegmentOnTheStepsHasNoPlan() {
     final String query = "MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p";
     final CypherStatement statement = parse(query);
-    assertThat(planner(statement, query).optimizeSegment(MatchSegment.of(statement).get(1))).isNull();
+    final CypherExecutionPlanner planner = planner(statement, query);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.PATH_VARIABLE);
+    // and the statement, refused for the shape of that clause, keeps the steps of its every run
+    assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }
 
   @Test

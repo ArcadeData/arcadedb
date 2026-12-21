@@ -351,9 +351,6 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
 
   /** The pins whose MATCH after another clause is not planned by the optimizer, each for a reason of its own shape. */
   static final List<Pin> ON_THE_STEPS = List.of(
-      // the patterns of the statement, taken together, hold a part of more than one node that shares no node with the rest: the
-      // statement is refused for that before the order of its clauses is looked at
-      NOT_A_NODE, NOT_THE_LABEL, WITH_ALIAS, TWO_BOUND_NODES,
       // the first MATCH clauses hold an OPTIONAL MATCH, which keeps the whole statement on the steps
       FROM_OPTIONAL_MATCH);
 
@@ -376,6 +373,18 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
     for (final Pin pin : ALL)
       if (!ON_THE_STEPS.contains(pin))
         BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
+  }
+
+  /**
+   * Whether the patterns are connected is judged for each run of MATCH clauses on its own: a run is not kept on the steps because a
+   * node pattern alone in another run shares no name with its hop. The statement whose first run holds an OPTIONAL MATCH keeps its
+   * steps, every run of it.
+   */
+  @Test
+  void eachRunOfMatchClausesIsConnectedOnItsOwn() {
+    for (final Pin pin : List.of(NOT_A_NODE, NOT_THE_LABEL, WITH_ALIAS, TWO_BOUND_NODES))
+      assertThat(explain(pin.query())).as(pin.query()).contains("OPTIMIZED MATCH (physical operators, clause 0)").contains("InputRows");
+    assertThat(explain(FROM_OPTIONAL_MATCH.query())).doesNotContain("OPTIMIZED MATCH");
   }
 
   @Test
@@ -460,6 +469,43 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
     final long scanAlone = readRecordsFor("MATCH (a:A) RETURN a.id LIMIT 1");
     assertThat(scanAlone).isLessThan(5_000);
     assertThat(readRecordsFor(query)).as("records read for one row").isLessThanOrEqualTo(scanAlone + 10);
+  }
+
+  /**
+   * A conjunct of the WHERE that reads only what the input row holds is decided once per input row, before the walk: the rows it
+   * drops are never walked from, as on the steps. The other conjuncts are still decided after the walk.
+   */
+  @Test
+  void aWhereThatReadsOnlyTheInputIsDecidedBeforeTheWalk() {
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++)
+        vertex("A", 1_000 + i).newEdge("R", vertex("B", 10_000 + i)).set("n", 100 + i).save();
+    });
+    final String scan = "MATCH (a:A) WITH a, a.id AS x RETURN count(x)";
+    for (final String query : List.of(//
+        "MATCH (a:A) WITH a, a.id AS x MATCH (a)-[:R]->(b) WHERE x = 2 AND b.id > 0 RETURN a.id, b.id",
+        "MATCH (a:A) WITH a, a.id AS x MATCH (a)-[:R*1..2]->(b) WHERE x = 2 RETURN a.id, b.id",
+        "MATCH (a:A) WITH a, a.id AS x MATCH (a)-[:R]->(b) WHERE a.id = 2 RETURN a.id, b.id")) {
+      assertThat(explain(query)).as(query).contains("InputRows(a)");
+      final long before = readRecords();
+      assertThat(rows(scan)).hasSize(1);
+      final long scanAlone = readRecords() - before;
+      final long start = readRecords();
+      assertThat(rows(query)).as(query).isNotEmpty();
+      assertThat(readRecords() - start).as("records read by " + query).isLessThan(scanAlone + 100);
+      BothPaths.assertBothPathsAgree(database, query, Map.of());
+    }
+  }
+
+  /** A hop written from its unbound end is walked from the bound one, which the input row holds, never from a scan (#13621). */
+  @Test
+  void aHopWrittenFromTheUnboundEndIsWalkedFromTheBoundOne() {
+    for (final Pin pin : List.of(FROM_THE_UNBOUND_END, CLOSES_A_CYCLE, TWO_HOPS)) {
+      final String explain = explain(pin.query());
+      // the plan of the second run, after the scan of the first one
+      assertThat(explain.substring(explain.indexOf("clause 2)"))).as(pin.query()).contains("InputRows(a)").contains("Expand")
+          .doesNotContain("Scan");
+    }
   }
 
   @Test

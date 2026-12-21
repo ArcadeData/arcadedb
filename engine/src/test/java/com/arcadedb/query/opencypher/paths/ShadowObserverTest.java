@@ -78,6 +78,22 @@ class ShadowObserverTest extends TestHelper {
     assertThat(shadow.count("OPTIMIZER")).isEqualTo(1);
   }
 
+  /** A statement planned by its runs of MATCH clauses: each run is counted with its route, and the statement is compared. */
+  @Test
+  void countsTheRouteOfEachRunOfMatchClauses() {
+    for (int i = 0; i < 2; i++) {
+      query("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) RETURN b.id");
+      query("MATCH (a:A) WITH a.id AS id MATCH (b:B) RETURN id, b.id");
+    }
+    // the first run of the second statement is planned, the run after it, which starts from no node of the row, is not
+    assertThat(shadow.count("SEGMENT:OPTIMIZER")).isEqualTo(3);
+    assertThat(shadow.count("SEGMENT_ROUTE:MATCH_WITHOUT_BOUND_NODE")).isEqualTo(1);
+    assertThat(shadow.count("OPTIMIZER_BY_SEGMENTS")).isEqualTo(2);
+    assertThat(shadow.count("ROUTE:MATCH_AFTER_NON_MATCH")).isZero();
+    // planned once each, as cached plans: compared once each
+    assertThat(shadow.count("AGREE")).isEqualTo(2);
+  }
+
   @Test
   void eachBranchOfAUnionIsCompared() {
     query("MATCH (a:A) RETURN a.id AS x UNION MATCH (b:B) RETURN b.id AS x");

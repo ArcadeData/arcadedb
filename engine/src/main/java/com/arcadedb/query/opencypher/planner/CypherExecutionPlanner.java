@@ -116,12 +116,15 @@ public class CypherExecutionPlanner {
     // Currently: Simple MATCH queries with basic patterns
     // Future: Expand to more complex queries
     final LegacyRoute route = legacyRoute();
-    // A statement that only reads, refused for a MATCH after another clause, has each of its runs of MATCH clauses planned on its own
-    // (#15769): the plan holds one per run the optimizer plans, the others keep their steps
-    final boolean bySegments = route == LegacyRoute.MATCH_AFTER_NON_MATCH && statement.isReadOnly();
-    if (route == null || bySegments) {
+    final CypherPlanningObserver observer = CypherPlanningObserver.installed();
+    if (plansBySegments(route))
+      // Each run of MATCH clauses of a statement that only reads and has a MATCH after another clause is planned on its own (#15769):
+      // the plan holds one per run the optimizer plans, the others keep their steps. No fallback: a failure of the optimizer on a run
+      // it owns is the answer to the statement
+      physicalPlan = optimizeSegments(observer);
+    else if (route == null) {
       try {
-        physicalPlan = bySegments ? optimizeSegments() : optimize();
+        physicalPlan = optimize();
       } catch (final SecurityException e) {
         // the user may not read what the plan needs: the answer to the statement, not a failure of the optimizer
         throw e;
@@ -134,13 +137,28 @@ public class CypherExecutionPlanner {
       }
     }
 
-    final CypherPlanningObserver observer = CypherPlanningObserver.installed();
+    // A statement planned by its runs of MATCH clauses has no route of its own once one of them is planned: the observer heard the
+    // route of each run
     if (observer != null)
-      observer.routed(database, statement, parameters, queryText, route, physicalPlan == null ? decline : null, optimizerFailure != null,
-          physicalPlan);
+      observer.routed(database, statement, parameters, queryText, physicalPlan == null ? route : null,
+          physicalPlan == null ? decline : null, optimizerFailure != null, physicalPlan);
 
     return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
         optimizerFailure);
+  }
+
+  /**
+   * Whether the statement is planned by its runs of MATCH clauses (#15769): it only reads, and the gate refused it for a MATCH after
+   * another clause. Or for a pattern of its MATCH clauses, taken all together, that shares no node with the others, where the order
+   * of its clauses alone would have refused it for that: connected is a property of the patterns of one run, which
+   * {@link #segmentRoute} judges for each run on its own. A statement refused for the shape of one of its clauses (an OPTIONAL
+   * MATCH, a path variable, ...) keeps its steps, every run of it.
+   */
+  private boolean plansBySegments(final LegacyRoute route) {
+    if (!statement.isReadOnly())
+      return false;
+    return route == LegacyRoute.MATCH_AFTER_NON_MATCH || (route == LegacyRoute.DISCONNECTED_MULTI_HOP
+        && patternRoute(statement.getMatchClauses(), false) == null && clauseOrderRoute() == LegacyRoute.MATCH_AFTER_NON_MATCH);
   }
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
@@ -151,34 +169,47 @@ public class CypherExecutionPlanner {
     return plan;
   }
 
-  /** The plan of the runs of MATCH clauses of the statement the optimizer plans on their own, null when it plans none of them. */
-  private PhysicalPlan optimizeSegments() {
+  /**
+   * The plan of the runs of MATCH clauses of the statement the optimizer plans on their own, null when it plans none of them. A run
+   * its route keeps on the steps never reaches the optimizer, and a run the optimizer declines keeps its steps; what the optimizer
+   * throws on a run it owns is thrown, whatever the other runs are.
+   */
+  private PhysicalPlan optimizeSegments(final CypherPlanningObserver observer) {
     Map<Integer, PhysicalPlan> plans = null;
     for (final MatchSegment segment : MatchSegment.of(statement)) {
-      final PhysicalPlan plan = optimizeSegment(segment);
-      if (plan != null) {
-        if (plans == null)
-          plans = new HashMap<>();
-        plans.put(segment.firstClause(), plan);
+      final LegacyRoute segmentRoute = segmentRoute(segment);
+      PhysicalPlan plan = null;
+      decline = null;
+      if (segmentRoute == null) {
+        plan = optimizeSegment(segment);
+        if (plan != null) {
+          if (plans == null)
+            plans = new HashMap<>();
+          plans.put(segment.firstClause(), plan);
+        }
       }
+      if (observer != null)
+        observer.segmentRouted(statement, queryText, segment, segmentRoute, plan == null ? decline : null);
     }
+    decline = null;
     return plans != null ? PhysicalPlan.ofSegments(plans) : null;
   }
 
   /**
-   * Runs the optimizer on one segment of the statement (#15769): null when the segment stays on the steps
-   * ({@link #segmentRoute}) or the optimizer has no plan for it. The only entry for planning a segment; a test overrides it to
-   * keep every segment on the steps.
+   * Runs the optimizer on one segment of the statement its route gives to the optimizer (#15769): null when the optimizer has no plan
+   * for it, which keeps the segment on its steps. A test overrides it to keep every segment on the steps, or to make the optimizer
+   * fail.
    */
   protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
-    if (segmentRoute(segment) != null)
-      return null;
-    return CypherOptimizer.forSegment(database, statement, segment, parameters).optimize();
+    final CypherOptimizer optimizer = CypherOptimizer.forSegment(database, statement, segment, parameters);
+    final PhysicalPlan plan = optimizer.optimize();
+    decline = optimizer.getDecline();
+    return plan;
   }
 
   /**
    * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted only
-   * for a statement the gate of the whole statement ({@link #legacyRoute()}) refused. A segment
+   * for a statement planned by its segments (see {@link #plansBySegments}). A segment
    * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
    * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
    * or path the input row holds, and, when there is an input row, every connected part of its pattern holds a node of it.
@@ -287,7 +318,11 @@ public class CypherExecutionPlanner {
     final LegacyRoute patternRoute = patternRoute(statement.getMatchClauses());
     if (patternRoute != null)
       return patternRoute;
+    return clauseOrderRoute();
+  }
 
+  /** The checks of the gate on the order and the kinds of the clauses of the statement: null when they let it through. */
+  private LegacyRoute clauseOrderRoute() {
     // The optimizer path (buildExecutionStepsWithOptimizer) runs every MATCH first and then chains
     // the remaining clauses in source order. So it may take a statement only when every clause before
     // its last MATCH is itself a MATCH: any other clause (WITH, UNWIND, LOAD CSV, a write, and any
@@ -362,6 +397,11 @@ public class CypherExecutionPlanner {
    * segments (#15769): null when the optimizer can plan them.
    */
   static LegacyRoute patternRoute(final List<MatchClause> matches) {
+    return patternRoute(matches, true);
+  }
+
+  /** @param connected whether the patterns of {@code matches}, taken together, have to be connected */
+  private static LegacyRoute patternRoute(final List<MatchClause> matches, final boolean connected) {
     // Multiple MATCH clauses: supported when the patterns form a connected graph via shared variables,
     // or when the pattern that does not connect is a single node (handled via CartesianProduct).
     // Connectivity is read over all the patterns of all the clauses, in any order: a clause may write several
@@ -370,7 +410,7 @@ public class CypherExecutionPlanner {
     // through the second clause, `MATCH (t), (p)<-[]-(m), (m)-[]->(t)` through the third pattern. The logical plan
     // keeps every relationship's MATCH clause (LogicalRelationship#getClauseIndex), so relationship uniqueness stays
     // scoped to each clause, as in a statement of one MATCH clause.
-    if (matches.size() > 1) {
+    if (connected && matches.size() > 1) {
       final List<PathPattern> pending = new ArrayList<>();
       for (final MatchClause match : matches) {
         if (!match.hasPathPatterns())

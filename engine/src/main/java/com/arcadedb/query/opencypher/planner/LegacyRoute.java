@@ -59,7 +59,10 @@ public enum LegacyRoute {
   ANONYMOUS_NODE_PROPERTIES,
   /** A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). */
   WRITE_AFTER_ROW_SOURCE,
-  /** A MATCH after any clause that is not a MATCH. */
+  /**
+   * A MATCH after any clause that is not a MATCH, in a statement that writes. A statement that only reads is planned by its runs of
+   * MATCH clauses instead (#15769), each run routed on its own: it keeps this route only when the optimizer plans none of them.
+   */
   MATCH_AFTER_NON_MATCH,
   /** A CALL or FOREACH clause. */
   CALL_OR_FOREACH,
