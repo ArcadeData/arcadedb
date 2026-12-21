@@ -62,6 +62,7 @@ import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Consistency of the TimeSeries sealed stores with the HA cluster verify and the snapshot ship: they are checksummed,
@@ -712,11 +713,13 @@ class SealedStoreSnapshotAndVerifyTest {
       try (final Database database = createDatabaseWithSealedStore()) {
         final DatabaseInternal db = (DatabaseInternal) database;
         final Path directory = Path.of(db.getDatabasePath());
+        assumeThat(directory.getFileSystem().supportedFileAttributeViews()).as("POSIX permissions").contains("posix");
         final Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(directory);
         final List<SnapshotManager.ManifestEntry> manifest = new ArrayList<>();
         Files.setPosixFilePermissions(directory, Set.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
         try (final ZipOutputStream zip = new ZipOutputStream(new ByteArrayOutputStream())) {
-          assertThat(directory.toFile().list()).as("the fixture: the directory cannot be listed").isNull();
+          // root lists the directory whatever its permissions: the fixture does not hold there
+          assumeThat(directory.toFile().list()).as("the fixture: the directory cannot be listed").isNull();
           SnapshotHttpHandler.addConfigurationToZip(zip, db, null, manifest);
         } finally {
           Files.setPosixFilePermissions(directory, permissions);

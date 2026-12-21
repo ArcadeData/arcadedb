@@ -1211,6 +1211,11 @@ public class PageManagerFlushThread extends Thread {
     }
   }
 
+  /** The number of flush cycles ended so far, for tests. */
+  long getFlushCycles() {
+    return flushCycles;
+  }
+
   /**
    * Waits for the end of the flush cycle in progress (issue #14339). The copies a synchronous write could not take out of the pipeline,
    * the ones of the batch being written or polled and not yet published (see {@link #detachCopiesSupersededBy}), belong to that cycle at
@@ -1223,10 +1228,6 @@ public class PageManagerFlushThread extends Thread {
    *
    * @return {@code false} when the deadline came first
    */
-  long getFlushCycles() {
-    return flushCycles;
-  }
-
   boolean waitForTheCycleInProgressUntil(final long deadlineMillis) throws InterruptedException {
     final long cycle = flushCycles;
     cycleWaiters.incrementAndGet();
