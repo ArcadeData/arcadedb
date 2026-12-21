@@ -200,6 +200,8 @@ public class PageManagerFlushThread extends Thread {
   private final        ConcurrentHashMap<PageId, long[]>          syncWrittenVersions = new ConcurrentHashMap<>();
   // Flush cycles completed by run(): see syncWrittenVersions
   private volatile     long                                       flushCycles         = 0;
+  // How long run() waits on an empty queue: the longest an idle thread takes to end its flush cycle
+  static final         long                                       IDLE_POLL_MILLIS    = 1_000L;
   // Threads in waitForTheCycleInProgressUntil
   private final        AtomicInteger                              cycleWaiters        = new AtomicInteger();
 
@@ -688,7 +690,7 @@ public class PageManagerFlushThread extends Thread {
     while (running || !queue.isEmpty()) {
       try {
         // FLUSH ALL THE PAGES
-        flushPagesFromQueueToDisk(null, 1_000L);
+        flushPagesFromQueueToDisk(null, IDLE_POLL_MILLIS);
 
         retryFailedFlushes();
 

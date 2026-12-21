@@ -664,8 +664,9 @@ public class PageManager extends LockContext {
    *
    * <p>
    * Both waits give up after {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT} of no progress, as the setting says. For the second the
-   * only progress is the end of the cycle, which ends the wait, so its bound is a plain deadline of that length from its start; the two
-   * together can take twice the setting.
+   * only progress is the end of the cycle, which ends the wait, so its bound is a plain deadline of that length from its start, never
+   * shorter than twice the time an idle flush thread takes to end its cycle (a setting below that would fail every wait on an idle
+   * thread); the two together can take twice the setting.
    *
    * @return {@code false} when a wait gave up
    */
@@ -676,7 +677,9 @@ public class PageManager extends LockContext {
       return flushed;
     final long timeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
     try {
-      return thread.waitForTheCycleInProgressUntil(timeout > 0 ? System.currentTimeMillis() + timeout : Long.MAX_VALUE) && flushed;
+      return thread.waitForTheCycleInProgressUntil(
+          timeout > 0 ? System.currentTimeMillis() + Math.max(timeout, 2 * PageManagerFlushThread.IDLE_POLL_MILLIS) : Long.MAX_VALUE)
+          && flushed;
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;

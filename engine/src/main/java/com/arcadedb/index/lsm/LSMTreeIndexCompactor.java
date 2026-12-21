@@ -208,6 +208,9 @@ public class LSMTreeIndexCompactor {
     final DatabaseInternal database = mutableIndex.getDatabase();
     LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
 
+    if (compactedIndex != null)
+      settleOwedRollback(mainIndex, compactedIndex);
+
     if (compactedIndex != null && isFullCompactionDue(database, mainIndex, compactedIndex)) {
       final Boolean fullResult = compactFull(mainIndex, mutableIndex, compactedIndex, lastPageToMerge, startTime);
       if (fullResult != null)
@@ -247,13 +250,18 @@ public class LSMTreeIndexCompactor {
       // race this rollback and re-raise the count right after it was reset. The cycle in progress too (issue #14339): finishSeries
       // writes the data pages of a series again synchronously, which takes their queued copies out of the pending count but not one
       // the flush thread is writing
-      if (!mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase()))
+      if (mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase()))
+        compactedIndex.rollbackPageCountTo(preCompactionPages);
+      else if (!createdCompactedIndex) {
+        // A page of the round can still raise the count after a rollback, and the next round would start past it and publish it: the
+        // rollback is owed instead, and no round appends to the file before the writes are on disk (see settleOwedRollback)
+        compactedIndex.oweRollbackTo(preCompactionPages);
         LogManager.instance().log(mainIndex, Level.WARNING,
-            "Index '%s': the flush made no progress for %s ms (arcadedb.flushAllPagesTimeout) before the page count of '%s' was rolled back "
-                + "to %d, a page written later can raise it again",
+            "Index '%s': the flush made no progress for %s ms (arcadedb.flushAllPagesTimeout), the page count of '%s' is owed a rollback "
+                + "to %d and the file is not compacted into again before the pages of this round are on disk",
             mainIndex.getName(), mutableIndex.getDatabase().getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT),
             compactedIndex.getName(), preCompactionPages);
-      compactedIndex.rollbackPageCountTo(preCompactionPages);
+      }
       // #5517: the rolled-back page range is reused by the next round, so a filter published for a series that lived
       // there must go with it - the new series at the same root page would otherwise be filtered by the old one's keys.
       final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
@@ -273,6 +281,22 @@ public class LSMTreeIndexCompactor {
       }
       throw e;
     }
+  }
+
+  /**
+   * Makes the rollback a round that gave up on its wait for the flush owes the compacted file (issue #14339), once the pages that round
+   * wrote are on disk: from then on none of them can raise the count again.
+   *
+   * @throws TimeoutException when they are still not: {@link LSMTreeIndex#compact()} leaves the compaction to a later round
+   */
+  private static void settleOwedRollback(final LSMTreeIndex mainIndex, final LSMTreeIndexCompacted compactedIndex) {
+    if (compactedIndex.getOwedRollback() < 0)
+      return;
+    final DatabaseInternal database = compactedIndex.getDatabase();
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreWritten(database))
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages of a round that gave up on '"
+          + compactedIndex.getName() + "' are not on disk yet");
+    compactedIndex.settleOwedRollback();
   }
 
   /**

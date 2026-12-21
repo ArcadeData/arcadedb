@@ -58,6 +58,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 import java.util.logging.Level;
@@ -168,11 +169,13 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
   }
 
   /**
-   * A rollback whose wait for the flush gave up (arcadedb.flushAllPagesTimeout) can be raised again by a write that comes after it: it
-   * says so with a WARNING rather than nothing.
+   * A round whose wait for the flush gave up (arcadedb.flushAllPagesTimeout) cannot roll the page count of the compacted file back: a
+   * write still to come would raise it again, and the next round would start past the pages of the one that gave up and publish them.
+   * The rollback is owed instead, the next round settles it once those writes are on disk, and starts where the round that gave up
+   * started. The WARNING says so.
    */
   @Test
-  void aRollbackTheFlushGaveUpOnIsLogged() throws Exception {
+  void aRoundTheFlushWaitGaveUpOnIsNotFollowedByARoundPastItsPages() throws Exception {
     createIndexed("Kept");
     database.getSchema().createDocumentType("Other");
     database.transaction(() -> insert("Kept", 0, RECORDS));
@@ -180,22 +183,39 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(kept.scheduleCompaction() && kept.compact()).isTrue();
     database.transaction(() -> insert("Kept", RECORDS, RECORDS));
     final LSMTreeIndex bucketIndex = (LSMTreeIndex) kept.getIndexesOnBuckets()[0];
+    final String oldFile = bucketIndex.getMostRecentFileName();
     final LSMTreeIndexCompacted compacted = bucketIndex.getMutableIndex().getSubIndex();
     database.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, 100L);
     final List<String> warnings = new CopyOnWriteArrayList<>();
+    final AtomicInteger pages = new AtomicInteger();
+    final AtomicInteger firstPageOfTheNextRound = new AtomicInteger(Integer.MAX_VALUE);
     LogManager.instance().setLogger(new WarningsOf(warnings));
     try {
       during(Change.PLAIN_FRAME, () -> {
         flushed();
-        // The held write waits for the round to be over: the round's wait gives up
-        giveUpARoundWithALateWrite(bucketIndex, compacted, compacted.getTotalPages(),
+        pages.set(compacted.getTotalPages());
+        // The held write waits for the round to be over: the round's wait gives up, and the write lands after it
+        giveUpARoundWithALateWrite(bucketIndex, compacted, pages.get(),
             (compactor, flushThread) -> compactor.getState() == Thread.State.TERMINATED);
+        // Every page the next round writes, from the end of the change on
+        PageManager.setPageWriteFaultInjector(pageId -> {
+          if (pageId.getFileId() == compacted.getFileId() && pageId.getPageNumber() >= pages.get())
+            firstPageOfTheNextRound.accumulateAndGet(pageId.getPageNumber(), Math::min);
+        });
       });
+      // The round that gave up is repeated by itself once the change is over
+      await().atMost(HANG).until(() -> !bucketIndex.getMostRecentFileName().equals(oldFile) && !bucketIndex.isCompacting());
     } finally {
+      PageManager.setPageWriteFaultInjector(null);
       LogManager.instance().setLogger(new DefaultLogger());
     }
 
-    assertThat(warnings).anySatisfy(warning -> assertThat(warning).contains("rolled back").contains(compacted.getName()));
+    assertThat(firstPageOfTheNextRound.get()).as("the first page of the next round, past the pages it does not publish")
+        .isEqualTo(pages.get());
+    assertThat(warnings).anySatisfy(warning -> assertThat(warning).contains("owed").contains(compacted.getName()));
+    assertThat(kept.countEntries()).isEqualTo(2 * RECORDS);
+    reopenDatabase();
+    assertThat(index("Kept[id]").countEntries()).isEqualTo(2 * RECORDS);
   }
 
   /**
