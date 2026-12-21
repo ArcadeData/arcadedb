@@ -308,6 +308,28 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(manifest()).doesNotExist();
   }
 
+  /** A READ_ONLY open deletes and rewrites nothing, and still knows the leftover the schema on disk no longer names (issue #14339). */
+  @Test
+  void aReadOnlyOpenKnowsTheLeftoverOfAPublishedDropAndDeletesNothing() throws IOException {
+    create("Doomed", Kind.TIMESERIES);
+    create("Other", Kind.TIMESERIES);
+    final Path sealed = databasePath().resolve("Doomed_shard_0.ts.sealed");
+    blockWhenPublished(sealed);
+    database.getSchema().dropType("Doomed");
+    final byte[] listed = Files.readAllBytes(manifest());
+
+    reopenDatabaseInReadOnlyMode();
+
+    assertThat(database.getSchema().getEmbedded().getPublishedDropPaths()).containsExactly(sealed.toAbsolutePath().normalize());
+    assertThat(sealed).exists();
+    assertThat(Files.readAllBytes(manifest())).isEqualTo(listed);
+    unblock(sealed);
+
+    // The next READ_WRITE open deletes it (the teardown's integrity check needs a writable database too)
+    reopenDatabase();
+    assertThat(sealed).doesNotExist();
+  }
+
   /** The manifest still lists the sealed files that are gone, so a file created there would be deleted by the next open. */
   @Test
   void aManifestThatCannotBeWrittenAgainRefusesATypeOfTheListedName() throws IOException {

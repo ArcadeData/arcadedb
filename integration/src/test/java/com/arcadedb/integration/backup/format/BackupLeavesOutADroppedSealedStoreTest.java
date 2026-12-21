@@ -21,6 +21,7 @@ package com.arcadedb.integration.backup.format;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.backup.Backup;
 import com.arcadedb.integration.restore.Restore;
@@ -95,6 +96,31 @@ class BackupLeavesOutADroppedSealedStoreTest {
       assertThat(count(restored, "Doomed")).isZero();
       assertThat(count(restored, "Kept")).isEqualTo(100);
     }
+    TestHelper.checkActiveDatabases();
+  }
+
+  /** A READ_ONLY open deletes nothing, and a backup of it leaves the leftover out like the one of a writable open. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aBackupOfAReadOnlyOpenLeavesItOutToo(final boolean snapshot) throws Exception {
+    GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(snapshot);
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      createWithSamples(database, "Kept");
+      createWithSamples(database, "Doomed");
+      dropLeavingItsSealedFile(database, "Doomed");
+    }
+    final Path leftover = Path.of(DATABASE_PATH, DROPPED);
+    assertThat(leftover).as("the leftover the backup must leave out").exists();
+
+    try (final DatabaseFactory factory = new DatabaseFactory(DATABASE_PATH);
+        final Database database = factory.open(ComponentFile.MODE.READ_ONLY)) {
+      new Backup(database, BACKUP_FILE).setVerboseLevel(0).backupDatabase();
+    }
+
+    assertThat(leftover).as("the READ_ONLY open deleted nothing").exists();
+    final List<String> archived = entriesOf(BACKUP_FILE);
+    assertThat(archived).as("the scan still reaches the sealed store of a live type").contains("Kept_shard_0.ts.sealed");
+    assertThat(archived).doesNotContain(DROPPED);
     TestHelper.checkActiveDatabases();
   }
 

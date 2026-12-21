@@ -106,21 +106,25 @@ public final class DroppedFilesManifest {
    * A listed file that is still on disk afterwards, because it could not be deleted or lies outside the directories of the
    * database, stays in the manifest for the next open.
    *
+   * A READ_ONLY open deletes and rewrites nothing: it only answers the entries whose drop the schema on disk published and whose file
+   * is still there, which a backup of that open leaves out like the one of a writable open.
+   *
    * @return the entries left in the manifest, which the next one written has to keep. Empty too when this did nothing
    *
    * @throws IOException when the manifest was written in a format this version does not know, or cannot be replaced
    */
   public static List<Entry> recover(final DatabaseInternal database, final ComponentFile.MODE mode) throws IOException {
-    if (mode != ComponentFile.MODE.READ_WRITE)
-      return List.of();
-
     final Path databasePath = Path.of(database.getDatabasePath()).toAbsolutePath().normalize();
     final Path manifestPath = databasePath.resolve(FILE_NAME);
     // A load also runs on a live database (HA full reload), where the files in the queue belong to the save that will delete them
     if (!Files.exists(manifestPath) || database.getFileManager().hasPendingDrops())
       return List.of();
 
+    if (mode != ComponentFile.MODE.READ_WRITE)
+      return publishedDropsLeft(database, databasePath, manifestPath);
+
     final List<Entry> entries = read(database, manifestPath);
+
     if (entries != null) {
       final List<Entry> remaining = deletePublishedDrops(database, databasePath, entries);
       if (!remaining.isEmpty()) {
@@ -131,6 +135,32 @@ public final class DroppedFilesManifest {
     }
     remove(databasePath);
     return List.of();
+  }
+
+  /**
+   * Reads only, for an open that cannot write. A manifest it cannot read does not refuse the open, unlike a writable one, which would
+   * act on it: the leftovers are then archived by a backup, as before the manifest.
+   */
+  private static List<Entry> publishedDropsLeft(final DatabaseInternal database, final Path databasePath, final Path manifestPath) {
+    try {
+      final JSONObject manifest = new JSONObject(new String(Files.readAllBytes(manifestPath), StandardCharsets.UTF_8));
+      if (manifest.getInt("version", 0) != VERSION)
+        throw new IOException("Unsupported version of the manifest of dropped files " + manifestPath);
+      final String schemaChecksum = schemaChecksum(databasePath);
+      final List<Entry> left = new ArrayList<>();
+      for (final Entry entry : entriesOf(manifest))
+        if (entry.schemaChecksums().contains(schemaChecksum) && !Files.notExists(entry.resolve(databasePath), LinkOption.NOFOLLOW_LINKS))
+          left.add(entry);
+      return left;
+    } catch (final IOException | JSONException e) {
+      LogManager.instance().log(database, Level.WARNING, "Cannot read the manifest of dropped files '%s'", e, manifestPath);
+      return List.of();
+    }
+  }
+
+  private static String schemaChecksum(final Path databasePath) throws IOException {
+    final Path schemaPath = databasePath.resolve(LocalSchema.SCHEMA_FILE_NAME);
+    return Files.exists(schemaPath) ? checksumOf(Files.readAllBytes(schemaPath)) : "";
   }
 
   /** @return {@code null} when the manifest was cut short */
@@ -150,6 +180,10 @@ public final class DroppedFilesManifest {
     if (manifest.getInt("version", 0) != VERSION)
       throw new IOException("Unsupported version of the manifest of dropped files " + manifestPath);
 
+    return entriesOf(manifest);
+  }
+
+  private static List<Entry> entriesOf(final JSONObject manifest) {
     final JSONArray files = manifest.getJSONArray("files");
     final List<Entry> entries = new ArrayList<>(files.length());
     for (int i = 0; i < files.length(); i++) {
@@ -162,8 +196,7 @@ public final class DroppedFilesManifest {
   /** @return the entries whose drop is published and whose file is still on disk */
   private static List<Entry> deletePublishedDrops(final DatabaseInternal database, final Path databasePath,
       final List<Entry> entries) throws IOException {
-    final Path schemaPath = databasePath.resolve(LocalSchema.SCHEMA_FILE_NAME);
-    final String schemaChecksum = Files.exists(schemaPath) ? checksumOf(Files.readAllBytes(schemaPath)) : "";
+    final String schemaChecksum = schemaChecksum(databasePath);
 
     final Map<Path, ComponentFile> registeredFiles = new HashMap<>();
     for (final ComponentFile file : database.getFileManager().getFiles())
