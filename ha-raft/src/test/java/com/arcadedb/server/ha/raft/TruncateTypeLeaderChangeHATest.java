@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.Index;
 import com.arcadedb.schema.LocalSchema;
@@ -118,6 +119,68 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
     final LocalSchema schema = getServerDatabase(next, getDatabaseName()).getSchema().getEmbedded();
     assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly(UNIQUE);
     assertThat(schema.getPendingIndexRebuilds().getFirst().failure()).isNull();
+  }
+
+  /**
+   * The leadership moves after the last FULL batch: the records left make a partial batch, which only the final commit of the deletion
+   * would commit. It is checked like the others, so none of its records is deleted through the new leader.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aLeaderThatStepsDownBeforeThePartialLastBatchStopsDeleting() {
+    final int leader = requireLeaderIndex();
+    final int next = firstFollowerOf(leader);
+    final int partial = BATCH / 2;
+    final int records = RECORDS - BATCH + partial;
+    final Database db = getServerDatabase(leader, getDatabaseName());
+    db.transaction(() -> db.command("sql", "DELETE FROM " + TYPE + " WHERE id >= ?", records).close());
+    waitForAllServers();
+    final int fullBatches = records / BATCH;
+
+    final AtomicInteger batches = new AtomicInteger();
+    FailPoints.arm(FailPoints.TRUNCATE_AFTER_BATCH, point -> {
+      if (batches.incrementAndGet() == fullBatches)
+        moveLeadership(leader, next);
+    });
+
+    assertThatThrownBy(() -> db.command("sql", "TRUNCATE TYPE " + TYPE).close()).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("not deleted");
+
+    assertThat(batches.get()).as("the leadership moved after the last full batch").isEqualTo(fullBatches);
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).countType(TYPE, false))
+          .as("no record of the partial batch is deleted on server %d", i).isEqualTo(partial);
+  }
+
+  /**
+   * A truncate run on a node that does not lead, without forwarding it (on the embedded database of a follower), reads no leadership
+   * term: it is refused before it claims or drops anything.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aTruncateOnANodeThatDoesNotLeadDropsNothing() {
+    final int follower = firstFollowerOf(requireLeaderIndex());
+    final DatabaseInternal served = (DatabaseInternal) getServerDatabase(follower, getDatabaseName());
+    assertThat(served.getLeadershipTerm()).isEqualTo(-1L);
+    // the point is reached right before the claim: the refusal comes first. The schema guard of a follower would refuse the drop
+    // after the claim anyway, so the state below alone cannot tell the two apart
+    final AtomicInteger claims = new AtomicInteger();
+    FailPoints.arm(FailPoints.TRUNCATE_BEFORE_CLAIM, point -> claims.incrementAndGet());
+
+    assertThatThrownBy(() -> served.getEmbedded().command("sql", "TRUNCATE TYPE " + TYPE).close()).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("was not run").hasMessageContaining("Nothing was deleted");
+    assertThat(claims.get()).as("refused before the claim").isZero();
+
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++) {
+      final Database node = getServerDatabase(i, getDatabaseName());
+      assertThat(node.countType(TYPE, false)).as("records on server %d", i).isEqualTo(RECORDS);
+      assertThat(node.getSchema().existsIndex(UNIQUE)).as("the index is still there on server %d", i).isTrue();
+      assertThat(node.getSchema().getIndexByName(UNIQUE).countEntries()).isEqualTo(RECORDS);
+      assertThat(((LocalSchema) node.getSchema().getEmbedded()).getPendingIndexRebuilds()).as("no definition kept on server %d", i)
+          .isEmpty();
+    }
   }
 
   /**
