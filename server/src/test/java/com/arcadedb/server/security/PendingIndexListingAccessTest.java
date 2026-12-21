@@ -1,0 +1,76 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.security;
+
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.PendingIndexRebuild;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.BaseGraphServerTest;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The definition of an index a truncate dropped and did not create again (issue #14339) is listed by {@code schema:indexes} as the
+ * live indexes are: hidden from a user who cannot read the records of its type.
+ */
+class PendingIndexListingAccessTest extends BaseGraphServerTest {
+  private static final String USER     = "pending-index-reader";
+  private static final String PASSWORD = "pendingindexreader1";
+
+  @Test
+  void aPendingDefinitionIsListedOnlyToAUserWhoCanReadItsType() {
+    final DatabaseInternal database = (DatabaseInternal) getServerDatabase(0, getDatabaseName());
+    for (final String type : new String[] { "Readable", "Hidden" }) {
+      database.command("sql", "CREATE DOCUMENT TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".k STRING");
+      database.command("sql", "CREATE INDEX ON " + type + " (k) UNIQUE");
+      database.getSchema().getEmbedded()
+          .dropIndexesKeepingDefinitions(List.of(PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName(type + "[k]"))));
+    }
+
+    final ServerSecurity security = getServer(0).getSecurity();
+    security.getDatabaseGroupsConfiguration(getDatabaseName()).put("pendingIndexReaders", new JSONObject().put("access", new JSONArray())
+        .put("types", new JSONObject().put("Readable", new JSONObject().put("access", new JSONArray().put("readRecord")))));
+    security.saveGroups();
+    final ServerSecurityUser user = security.createUser(new JSONObject().put("name", USER).put("password", security.encodePassword(PASSWORD))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("pendingIndexReaders"))));
+    try {
+      assertThat(DatabaseUserContext.runAs(database, user, () -> listedIndexes(database))).as("the user who reads Readable only")
+          .contains("Readable[k]").doesNotContain("Hidden[k]");
+      assertThat(listedIndexes(database)).as("root").contains("Readable[k]", "Hidden[k]");
+    } finally {
+      security.dropUser(USER);
+    }
+  }
+
+  private static List<String> listedIndexes(final DatabaseInternal database) {
+    final List<String> names = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM schema:indexes")) {
+      rs.stream().forEach(r -> names.add(r.getProperty("name")));
+    }
+    return names;
+  }
+}
