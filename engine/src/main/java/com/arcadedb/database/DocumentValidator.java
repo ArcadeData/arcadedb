@@ -345,17 +345,19 @@ public class DocumentValidator {
     // can change the value that an earlier one would have checked, and the checks below must read the value that is stored
     // (a type with no such declaration, which is the usual one, pays a read of a cached flag and no walk of its properties)
     if (!(document.getType() instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers()) {
-      int declared = 0;
+      // the declaring properties are collected by the first walk, so the second one does not look every property up again
+      List<Property> declaring = null;
       for (final Property entry : document.getType().getPolymorphicProperties())
         if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null) {
           TypeModifier.apply(document, entry);
-          declared++;
+          if (declaring == null)
+            declaring = new ArrayList<>(2);
+          declaring.add(entry);
         }
       // a later declaration may have rounded the value past the limit of an earlier one: every declaration holds the final value
-      if (declared > 1)
-        for (final Property entry : document.getType().getPolymorphicProperties())
-          if (entry.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
-            TypeModifier.check(document, entry);
+      if (declaring != null && declaring.size() > 1)
+        for (final Property entry : declaring)
+          TypeModifier.check(document, entry);
     }
     for (Property entry : document.getType().getPolymorphicProperties()) {
       if (!regexDeadlineComputed && entry.getRegexp() != null) {

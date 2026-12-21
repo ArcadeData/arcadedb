@@ -128,7 +128,9 @@ public record TypeModifier(int size, Integer scale) {
   /**
    * The value that a column with this modifier holds when {@code value} is assigned to it. A number is rounded to the scale, half
    * away from zero. A string that is too long is cut when all the characters over the limit are spaces. A number of another class is
-   * taken as a decimal. A value of any other class, and {@code null}, are returned as they are: a stored value of the other kind (a
+   * taken as a decimal: a {@code Float} or a {@code Double} goes through {@code new BigDecimal(value.toString())}, so it is rounded from
+   * its shortest decimal text (the float {@code 0.1f} is {@code 0.1}, not its binary expansion), at the cost of one string per write.
+   * A value of any other class, and {@code null}, are returned as they are: a stored value of the other kind (a
    * number on a {@code STRING} property, a string on a {@code DECIMAL} one) is neither converted nor checked by the modifier, and the
    * checks of the property apply to it as they do without a modifier.
    *

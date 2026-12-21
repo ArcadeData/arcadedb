@@ -25,6 +25,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
@@ -294,9 +295,9 @@ class TypeModifierTest extends TestHelper {
     Files.writeString(schemaFile, schema.toString());
 
     // the load succeeds and warns once, naming the statement that removes the value
-    final com.arcadedb.log.Logger original = LogManager.instance().getLogger();
+    final Logger original = LogManager.instance().getLogger();
     final List<String> warnings = new CopyOnWriteArrayList<>();
-    LogManager.instance().setLogger(new com.arcadedb.log.Logger() {
+    LogManager.instance().setLogger(new Logger() {
       @Override
       public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
           final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6,

@@ -123,6 +123,7 @@ public class SaveElementStep extends AbstractExecutionStep {
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
+      private Set<String>     cachedUniqueKeyProperties;
 
       /**
        * @return the row to pass on, {@code null} when a listener vetoed the write
@@ -166,12 +167,13 @@ public class SaveElementStep extends AbstractExecutionStep {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              cachedUniqueKeyProperties = keyPropertiesOf(cachedUniqueIndexes);
             }
             // the probe compares the value that validate() will store: a modifier (varchar(n), numeric(p,s)) changes it first. Only the key
             // properties are normalized here, a row that is skipped is not validated otherwise
             if (!(docType instanceof LocalDocumentType typed) || typed.mayHaveTypeModifiers())
               for (final Property property : docType.getPolymorphicProperties())
-                if (property.getCustomValue(TypeModifier.CUSTOM_KEY) != null && isKeyOfAnIndex(property.getName(), cachedUniqueIndexes))
+                if (cachedUniqueKeyProperties.contains(property.getName()) && property.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
                   TypeModifier.apply(modifiableDoc, property);
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
@@ -185,6 +187,17 @@ public class SaveElementStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  /**
+   * The names of the properties that make up the key of any of {@code indexes}, computed once per type with the cached unique
+   * indexes so the per-row work of {@code ON DUPLICATE KEY SKIP} is a set lookup.
+   */
+  private static Set<String> keyPropertiesOf(final List<TypeIndex> indexes) {
+    final Set<String> names = new HashSet<>();
+    for (final TypeIndex index : indexes)
+      names.addAll(index.getPropertyNames());
+    return names;
   }
 
   /**
@@ -203,13 +216,6 @@ public class SaveElementStep extends AbstractExecutionStep {
    *
    * @return the conflicting index/RID, or {@code null} if no unique index on this type is violated
    */
-  private static boolean isKeyOfAnIndex(final String propertyName, final List<TypeIndex> indexes) {
-    for (final TypeIndex index : indexes)
-      if (index.getPropertyNames().contains(propertyName))
-        return true;
-    return false;
-  }
-
   private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
     for (final TypeIndex index : uniqueIndexes) {
       // A concurrent CREATE/DROP INDEX (issue #8859): an index still being populated holds only part of the keys, and one
