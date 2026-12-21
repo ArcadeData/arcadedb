@@ -166,6 +166,49 @@ class ValueHashJoinTest extends TestHelper {
         "5-102", "8-103", "9-104");
   }
 
+  /**
+   * A key whose build side holds FLOATs only, as a property every type declares FLOAT does, keys a text and a double by the float
+   * they round to: '0.1000000001', ' 0.1000000001', '+123456789' and the double 0.1000000001 land in the bucket of the FLOAT they
+   * equal, and nowhere else (#15778). Keyed by their double reading, as without the declaration, they met no row.
+   */
+  @Test
+  void aFloatDeclaredKeyPairsTheTextsAndDoublesThatRoundToItsFloats() {
+    final List<Object> probes = List.of("0.1000000001", " 0.1000000001", "+0.1000000001", "1.000000001e-1", "0.1000000001f",
+        "+123456789", "123456789", 0.1000000001, "0.2", "x", "+14155552671");
+    final List<Map<String, Object>> leftRows = new ArrayList<>();
+    for (int i = 0; i < probes.size(); i++)
+      leftRows.add(row("l", i, "lk", probes.get(i)));
+    final List<Map<String, Object>> rightRows = List.of(row("r", 0, "rk", 0.1f), row("r", 1, "rk", 1.23456792E8f),
+        row("r", 2, "rk", 0.5f));
+
+    final EquiJoinKey key = EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk"));
+    assertThat(pairs(leftRows, rightRows, key.withFloatReading(EquiJoinKey.FloatReading.DECLARED))).containsExactlyInAnyOrder("0-0",
+        "1-0", "2-0", "3-0", "4-0", "5-1", "6-1", "7-0");
+    // without the declaration the texts and the double are keyed by their double reading and meet no FLOAT
+    assertThat(pairs(leftRows, rightRows, key)).isEmpty();
+    // a side that may read a FLOAT declaration pairs the texts its float reading tells apart with every row, the others with their bucket
+    assertThat(pairs(leftRows, rightRows, key.withFloatReading(EquiJoinKey.FloatReading.POSSIBLE))).containsExactlyInAnyOrder("0-0",
+        "0-1", "0-2", "1-0", "1-1", "1-2", "2-0", "2-1", "2-2", "3-0", "3-1", "3-2", "4-0", "4-1", "4-2", "5-0", "5-1", "5-2", "6-0",
+        "6-1", "6-2", "10-0", "10-1", "10-2");
+  }
+
+  // The pairs of a join on one key that decides nothing: every pair it hands out is one it formed
+  private List<String> pairs(final List<Map<String, Object>> leftRows, final List<Map<String, Object>> rightRows,
+      final EquiJoinKey key) {
+    final ValueHashJoin join = new ValueHashJoin(new ListRows(1, leftRows), new ListRows(10, rightRows), new EquiJoinKey[] { key }, 100,
+        8, null, false);
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final List<String> pairs = new ArrayList<>();
+    try (final ResultSet rs = join.execute(context, 1000)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        pairs.add(row.getProperty("l") + "-" + row.getProperty("r"));
+      }
+    }
+    return pairs;
+  }
+
   private List<String> run(final long budget, final boolean reexecute, final int[] executions) {
     return run(List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2), row("l", 4, "lk", "1")), budget,
         reexecute, executions);

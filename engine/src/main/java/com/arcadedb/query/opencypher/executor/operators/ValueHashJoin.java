@@ -396,7 +396,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           probeValues = new Object[keys.length];
         for (int i = 0; i < keys.length; i++)
           probeValues[i] = keys[i].evaluateLeft(currentProbe, context);
-        return EquiJoinKey.canonicalKeyOf(probeValues);
+        return EquiJoinKey.canonicalKeyOf(keys, probeValues);
       }
 
       // Whether the pair holds every key the join decides; when it does, the merged row is the one handed on

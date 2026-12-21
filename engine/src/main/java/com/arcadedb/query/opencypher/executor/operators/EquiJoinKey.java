@@ -46,17 +46,45 @@ import java.util.Arrays;
  * @param right        the side that reads the right (build, inner) part
  * @param viaEvaluator whether the comparison evaluates its sides with the expression evaluator, which it does when
  *                     either side is a function call: the key has to see the values the comparison sees
+ * @param floatReading whether a text of either side can meet a FLOAT through a FLOAT declaration, which reads it as the float
+ *                     it rounds to rather than as its double, see {@link FloatReading}
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluator) {
+public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluator, FloatReading floatReading) {
   /** The key of a value no value equals: null (null = x is null) and NaN (NaN = x is false). */
   public static final Object NO_MATCH   = new Object();
   /** The key of a value whose equality a hash key cannot follow. */
   public static final Object UNHASHABLE = new Object();
 
+  /**
+   * What the planner knows of the FLOAT declarations a side of the key reads (#15778). A text meets a FLOAT only through a property
+   * declared FLOAT, which reads it as the float it rounds to ({@code '0.1000000001'} is the FLOAT 0.1): the Cypher {@code =} never
+   * calls a text equal to a number without a declaration, and a number met with a FLOAT is keyed by its decimal form already.
+   */
+  public enum FloatReading {
+    /** No side reads a property a type declares FLOAT: a text is keyed as {@link #canonicalValue} keys it. */
+    NONE,
+    /**
+     * One side reads a property every type its node can be declares FLOAT, so that side holds FLOATs only: a text and a double of
+     * either side are keyed by the float they round to, through its decimal form, which is the key of the FLOAT they equal.
+     */
+    DECLARED,
+    /**
+     * A side may read a property declared FLOAT, and may read others: a text whose float reading differs from its double reading
+     * ({@code '0.1000000001'}, a number of 9 digits or more) is {@link #UNHASHABLE}, and every other text keeps its key.
+     */
+    POSSIBLE
+  }
+
   public static EquiJoinKey of(final Expression left, final Expression right) {
-    return new EquiJoinKey(left, right, left instanceof FunctionCallExpression || right instanceof FunctionCallExpression);
+    return new EquiJoinKey(left, right, left instanceof FunctionCallExpression || right instanceof FunctionCallExpression,
+        FloatReading.NONE);
+  }
+
+  /** This key with its texts keyed by the float reading given, see {@link FloatReading}. */
+  public EquiJoinKey withFloatReading(final FloatReading reading) {
+    return reading == floatReading ? this : new EquiJoinKey(left, right, viaEvaluator, reading);
   }
 
   public Object evaluateLeft(final Result row, final CommandContext context) {
@@ -84,12 +112,13 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   public static Object canonicalKey(final EquiJoinKey[] keys, final boolean leftSide, final Result row,
       final CommandContext context) {
     if (keys.length == 1)
-      return canonicalValue(leftSide ? keys[0].evaluateLeft(row, context) : keys[0].evaluateRight(row, context));
+      return canonicalValue(leftSide ? keys[0].evaluateLeft(row, context) : keys[0].evaluateRight(row, context), keys[0].floatReading);
 
     final Object[] values = new Object[keys.length];
     boolean unhashable = false;
     for (int i = 0; i < keys.length; i++) {
-      final Object value = canonicalValue(leftSide ? keys[i].evaluateLeft(row, context) : keys[i].evaluateRight(row, context));
+      final Object value = canonicalValue(leftSide ? keys[i].evaluateLeft(row, context) : keys[i].evaluateRight(row, context),
+          keys[i].floatReading);
       // One side of an AND that cannot be true makes the whole WHERE fail, whatever the others are
       if (value == NO_MATCH)
         return NO_MATCH;
@@ -101,14 +130,14 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   }
 
   /** {@link #canonicalKey} of values the keys of one side already evaluated to, in key order. */
-  public static Object canonicalKeyOf(final Object[] values) {
+  public static Object canonicalKeyOf(final EquiJoinKey[] keys, final Object[] values) {
     if (values.length == 1)
-      return canonicalValue(values[0]);
+      return canonicalValue(values[0], keys[0].floatReading);
 
     final Object[] canonical = new Object[values.length];
     boolean unhashable = false;
     for (int i = 0; i < values.length; i++) {
-      final Object value = canonicalValue(values[i]);
+      final Object value = canonicalValue(values[i], keys[i].floatReading);
       if (value == NO_MATCH)
         return NO_MATCH;
       if (value == UNHASHABLE)
@@ -169,6 +198,47 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
       return rid != null ? rid : UNHASHABLE;
     }
     return UNHASHABLE;
+  }
+
+  /**
+   * {@link #canonicalValue(Object)} of a key whose texts can meet a FLOAT, see {@link FloatReading} (#15778). With
+   * {@link FloatReading#DECLARED} a text and a double are keyed by the float they round to: a FLOAT equals a double that narrows to
+   * it, and a FLOAT declaration reads a text as the float it rounds to, so both land in the bucket of that FLOAT. The integers keep
+   * their key, which is the one of the FLOAT they equal: {@code =} reads a FLOAT against an integer through its decimal form.
+   */
+  public static Object canonicalValue(final Object value, final FloatReading reading) {
+    if (reading == FloatReading.DECLARED) {
+      if (value instanceof String text && !RID.is(text))
+        return floatTextKey(text);
+      if (value instanceof Double d) {
+        if (d.isNaN())
+          return NO_MATCH;
+        final double widened = Type.widenFloat(d.floatValue());
+        return widened == 0.0 ? 0.0 : widened;
+      }
+      return canonicalValue(value);
+    }
+    final Object key = canonicalValue(value);
+    // A text a FLOAT declaration may read as another number than its double: no bucket holds both, it is paired with every row
+    if (reading == FloatReading.POSSIBLE && value instanceof String text && key instanceof Double d && floatTextKey(text) instanceof Double f
+        && f.doubleValue() != d.doubleValue())
+      return UNHASHABLE;
+    return key;
+  }
+
+  /**
+   * The key of a text a FLOAT declaration reads: the decimal form of the float {@code Float.parseFloat} reads it as, edge whitespace
+   * trimmed as the declaration does, when its shape is the one of a number; {@link #canonicalValue(Object)} otherwise (a text that
+   * reads as NaN, a boolean, a word), which no FLOAT equals.
+   */
+  private static Object floatTextKey(final String text) {
+    if (!readsAsDouble(text))
+      return canonicalValue(text);
+    final float f = Float.parseFloat(text.trim()); // the shape was checked: this cannot throw
+    if (Float.isNaN(f))
+      return canonicalValue(text);
+    final double widened = Type.widenFloat(f);
+    return widened == 0.0 ? 0.0 : widened;
   }
 
   /**

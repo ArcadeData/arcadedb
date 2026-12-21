@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.PropertyReadExpression;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
@@ -104,6 +105,11 @@ final class DisconnectedPatternJoinPlanner {
    * seeks an index per row win over a hash join of the same CPU, which holds the whole of one side.
    */
   static final double JOIN_BUFFER_COST_PER_ROW = 3.0;
+
+  /** What {@link #floatDeclarations} answers: no type declares the property FLOAT, some do, every one does. */
+  private static final int NO_FLOAT   = 0;
+  private static final int SOME_FLOAT = 1;
+  private static final int ALL_FLOAT  = 2;
 
   private final DatabaseInternal        database;
   private final LogicalPlan             logicalPlan;
@@ -714,10 +720,74 @@ final class DisconnectedPatternJoinPlanner {
         key = EquiJoinKey.of(comparison.getRight(), comparison.getLeft());
       else
         continue;
-      keys.add(key);
-      keyConjuncts.put(key, conjunct);
+      final EquiJoinKey read = key.withFloatReading(floatReading(key));
+      keys.add(read);
+      keyConjuncts.put(read, conjunct);
     }
     return keys.toArray(new EquiJoinKey[0]);
+  }
+
+  /**
+   * How the texts of a key meet a FLOAT (#15778): a FLOAT declaration reads a text as the float it rounds to, so {@code '0.1000000001'}
+   * equals the FLOAT 0.1. {@link EquiJoinKey.FloatReading#DECLARED} when a side reads a property every type its node can be declares
+   * FLOAT; {@link EquiJoinKey.FloatReading#POSSIBLE} when a side may read one; {@link EquiJoinKey.FloatReading#NONE} otherwise, and
+   * then a text keeps its double key: without a declaration the Cypher {@code =} calls no text equal to a number, a FLOAT included.
+   */
+  private EquiJoinKey.FloatReading floatReading(final EquiJoinKey key) {
+    final int left = floatDeclarations(key.left());
+    final int right = floatDeclarations(key.right());
+    if (left == ALL_FLOAT || right == ALL_FLOAT)
+      return EquiJoinKey.FloatReading.DECLARED;
+    if (left == SOME_FLOAT || right == SOME_FLOAT)
+      return EquiJoinKey.FloatReading.POSSIBLE;
+    return EquiJoinKey.FloatReading.NONE;
+  }
+
+  /**
+   * Whether the property an expression reads is declared FLOAT: on every type a node of its labels can be ({@link #ALL_FLOAT}), on
+   * some ({@link #SOME_FLOAT}), or on none ({@link #NO_FLOAT}, also for an expression that reads no stored property). A read whose
+   * record the plan does not know (a node without label, a node of an earlier clause, a map or a link followed) is
+   * {@link #SOME_FLOAT} when any type declares the property FLOAT.
+   */
+  private int floatDeclarations(final Expression expression) {
+    if (!(expression instanceof PropertyReadExpression))
+      return NO_FLOAT;
+    if (!(expression instanceof PropertyAccessExpression access))
+      return anyFloatDeclaration(null) ? SOME_FLOAT : NO_FLOAT;
+    final String name = access.getPropertyName();
+    final LogicalNode node = logicalPlan.getPatternNode(access.getVariableName());
+    if (node == null || node.getLabels().isEmpty())
+      return anyFloatDeclaration(name) ? SOME_FLOAT : NO_FLOAT;
+    int floats = 0;
+    int others = 0;
+    final List<DocumentType> types = new ArrayList<>();
+    for (final String label : node.getLabels()) {
+      final DocumentType type = database.getSchema().getTypeOrNull(label);
+      if (type != null)
+        types.add(type);
+    }
+    // a node of a label is a record of its type or of a subtype, which can declare the property on its own
+    for (int i = 0; i < types.size(); i++) {
+      final DocumentType type = types.get(i);
+      final Property property = type.getPolymorphicPropertyIfExists(name);
+      if (property != null && property.getType() == Type.FLOAT)
+        floats++;
+      else
+        others++;
+      types.addAll(type.getSubTypes());
+    }
+    if (floats == 0)
+      return NO_FLOAT;
+    return others == 0 ? ALL_FLOAT : SOME_FLOAT;
+  }
+
+  /** Whether a type declares the property FLOAT, or any property when the name is null. */
+  private boolean anyFloatDeclaration(final String name) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      for (final Property property : type.getProperties())
+        if (property.getType() == Type.FLOAT && (name == null || name.equals(property.getName())))
+          return true;
+    return false;
   }
 
   /**

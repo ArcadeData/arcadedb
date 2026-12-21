@@ -100,4 +100,37 @@ class EquiJoinKeyTest {
         "0x1p3", "1F", "\t1\n"))
       assertThat(EquiJoinKey.canonicalValue(text)).as("'%s'", text).isNotSameAs(EquiJoinKey.UNHASHABLE);
   }
+
+  /**
+   * A key with a FLOAT-declared side keys a text and a double by the float they round to, the key of the FLOAT they equal; a key
+   * that may meet one leaves unhashable only the texts whose float reading differs from their double reading (#15778).
+   */
+  @Test
+  void aTextIsKeyedByItsFloatReadingWhereAFloatDeclarationReadsIt() {
+    final EquiJoinKey.FloatReading declared = EquiJoinKey.FloatReading.DECLARED;
+    final Object tenth = EquiJoinKey.canonicalValue(0.1f, declared);
+    assertThat(tenth).isEqualTo(0.1);
+    for (final Object value : List.of("0.1000000001", " 0.1000000001", "+0.1000000001", "1.000000001e-1", "0.1000000001f", "0.1",
+        0.1000000001, 0.1))
+      assertThat(EquiJoinKey.canonicalValue(value, declared)).as("'%s'", value).isEqualTo(tenth);
+    assertThat(EquiJoinKey.canonicalValue("+123456789", declared)).isEqualTo(EquiJoinKey.canonicalValue(1.23456792E8f, declared));
+    assertThat(EquiJoinKey.canonicalValue("-0.0", declared)).isEqualTo(0.0);
+    assertThat(EquiJoinKey.canonicalValue("x", declared)).isEqualTo("x");
+    assertThat(EquiJoinKey.canonicalValue("NaN", declared)).isEqualTo("NaN");
+    assertThat(EquiJoinKey.canonicalValue(Double.NaN, declared)).isSameAs(EquiJoinKey.NO_MATCH);
+    assertThat(EquiJoinKey.canonicalValue(123456789L, declared)).isEqualTo(123456789.0);
+    assertThat(EquiJoinKey.canonicalValue("#1:0", declared)).isSameAs(EquiJoinKey.UNHASHABLE);
+
+    final EquiJoinKey.FloatReading possible = EquiJoinKey.FloatReading.POSSIBLE;
+    for (final String text : List.of("0.1000000001", "+123456789", "123456789", "+14155552671", "1e39"))
+      assertThat(EquiJoinKey.canonicalValue(text, possible)).as("'%s'", text).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue("0.1", possible)).isEqualTo(0.1);
+    assertThat(EquiJoinKey.canonicalValue(" 42", possible)).isEqualTo(42.0);
+    assertThat(EquiJoinKey.canonicalValue("30d", possible)).isEqualTo(30.0);
+    assertThat(EquiJoinKey.canonicalValue("TRUE", possible)).isEqualTo(true);
+    assertThat(EquiJoinKey.canonicalValue(0.1000000001, possible)).isEqualTo(0.1000000001);
+
+    // no declaration: a phone number keeps its double key, never unhashable
+    assertThat(EquiJoinKey.canonicalValue("+14155552671", EquiJoinKey.FloatReading.NONE)).isEqualTo(14155552671.0);
+  }
 }
