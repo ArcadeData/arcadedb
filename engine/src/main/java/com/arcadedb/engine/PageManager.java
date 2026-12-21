@@ -662,7 +662,12 @@ public class PageManager extends LockContext {
    * page count of a file back over pages it wrote: a synchronous write of a page takes its pending copies out of the count that waits
    * for, but not a copy the flush thread is already writing (issue #13441), which raises the page count once it is on disk.
    *
-   * @return {@code false} when a wait gave up, bounded by {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT}
+   * <p>
+   * Both waits give up after {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT} of no progress, as the setting says. For the second the
+   * only progress is the end of the cycle, which ends the wait, so its bound is a plain deadline of that length from its start; the two
+   * together can take twice the setting.
+   *
+   * @return {@code false} when a wait gave up
    */
   public boolean waitAllPagesOfDatabaseAreWritten(final DatabaseInternal database) {
     final boolean flushed = waitAllPagesOfDatabaseAreFlushed(database);

@@ -247,7 +247,12 @@ public class LSMTreeIndexCompactor {
       // race this rollback and re-raise the count right after it was reset. The cycle in progress too (issue #14339): finishSeries
       // writes the data pages of a series again synchronously, which takes their queued copies out of the pending count but not one
       // the flush thread is writing
-      mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase());
+      if (!mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase()))
+        LogManager.instance().log(mainIndex, Level.WARNING,
+            "Index '%s': the flush made no progress for %s ms (arcadedb.flushAllPagesTimeout) before the page count of '%s' was rolled back "
+                + "to %d, a page written later can raise it again",
+            mainIndex.getName(), mutableIndex.getDatabase().getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT),
+            compactedIndex.getName(), preCompactionPages);
       compactedIndex.rollbackPageCountTo(preCompactionPages);
       // #5517: the rolled-back page range is reused by the next round, so a filter published for a series that lived
       // there must go with it - the new series at the same root page would otherwise be filtered by the old one's keys.

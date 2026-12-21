@@ -32,6 +32,9 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexCompacted;
+import com.arcadedb.log.DefaultLogger;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
@@ -50,12 +53,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.logging.Level;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -160,6 +165,37 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(kept.countEntries()).isEqualTo(2 * RECORDS);
     reopenDatabase();
     assertThat(index("Kept[id]").countEntries()).isEqualTo(2 * RECORDS);
+  }
+
+  /**
+   * A rollback whose wait for the flush gave up (arcadedb.flushAllPagesTimeout) can be raised again by a write that comes after it: it
+   * says so with a WARNING rather than nothing.
+   */
+  @Test
+  void aRollbackTheFlushGaveUpOnIsLogged() throws Exception {
+    createIndexed("Kept");
+    database.getSchema().createDocumentType("Other");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    assertThat(kept.scheduleCompaction() && kept.compact()).isTrue();
+    database.transaction(() -> insert("Kept", RECORDS, RECORDS));
+    final LSMTreeIndex bucketIndex = (LSMTreeIndex) kept.getIndexesOnBuckets()[0];
+    final LSMTreeIndexCompacted compacted = bucketIndex.getMutableIndex().getSubIndex();
+    database.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, 100L);
+    final List<String> warnings = new CopyOnWriteArrayList<>();
+    LogManager.instance().setLogger(new WarningsOf(warnings));
+    try {
+      during(Change.PLAIN_FRAME, () -> {
+        flushed();
+        // The held write waits for the round to be over: the round's wait gives up
+        giveUpARoundWithALateWrite(bucketIndex, compacted, compacted.getTotalPages(),
+            (compactor, flushThread) -> compactor.getState() == Thread.State.TERMINATED);
+      });
+    } finally {
+      LogManager.instance().setLogger(new DefaultLogger());
+    }
+
+    assertThat(warnings).anySatisfy(warning -> assertThat(warning).contains("rolled back").contains(compacted.getName()));
   }
 
   /**
@@ -540,6 +576,29 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
 
   private LocalDatabase local() {
     return (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
+  }
+
+  /** Keeps the text of each WARNING, its arguments in. */
+  private record WarningsOf(List<String> warnings) implements Logger {
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+        final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6, final Object arg7,
+        final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12, final Object arg13,
+        final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
+      log(requester, level, message, exception, context,
+          new Object[] { arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17 });
+    }
+
+    @Override
+    public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+        final Object... args) {
+      if (level == Level.WARNING)
+        warnings.add(args == null || args.length == 0 ? message : String.format(message, args));
+    }
+
+    @Override
+    public void flush() {
+    }
   }
 
   private static class NoOpTask implements DatabaseAsyncTask {
