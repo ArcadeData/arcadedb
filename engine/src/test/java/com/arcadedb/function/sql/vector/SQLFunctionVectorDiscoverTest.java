@@ -142,6 +142,23 @@ class SQLFunctionVectorDiscoverTest extends TestHelper {
     assertThat(names).containsExactly("B");
   }
 
+  /**
+   * The seed of the candidate search is the sum of {@code pos - neg} over the pairs. Pairs whose differences cancel out (two
+   * records carrying the same embedding, or mirrored pairs) make it zero, which a COSINE search refuses, although every
+   * discovery score is still defined (0 for a cancelled pair). The function answers, as the Javadoc of
+   * {@code vector.recommend} promises ("degrades gracefully when the centroid signal cancels"), rather than failing with the
+   * index's "zero vector" refusal.
+   */
+  @Test
+  void pairsWhoseDifferencesCancelOutStillAnswer() {
+    database.transaction(() -> ridByName.put("A2", insert("A2", new float[] { 1.0f, 0.0f, 0.0f })));
+    assertThat(discover(List.of(pair("A", "A2")), 2)).hasSize(2).doesNotContain("A", "A2");
+    assertThat(discover(List.of(pair("A", "C"), pair("C", "A")), 2)).hasSize(2).doesNotContain("A", "C");
+    // mirrored pairs over opposite vectors: the positives cancel out as well
+    database.transaction(() -> ridByName.put("Aopp", insert("Aopp", new float[] { -1.0f, 0.0f, 0.0f })));
+    assertThat(discover(List.of(pair("A", "Aopp"), pair("Aopp", "A")), 2)).hasSize(2).doesNotContain("A", "Aopp");
+  }
+
   // --- helpers ---
 
   private RID insert(final String name, final float[] embedding) {

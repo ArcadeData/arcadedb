@@ -186,6 +186,16 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
       for (int i = 0; i < expectedDim; i++)
         seedVector[i] += pair[0][i] - pair[1][i];
     }
+    // Pairs whose differences cancel out (two records carrying the same embedding, mirrored pairs) leave a zero seed, which a
+    // COSINE search refuses although every discovery score is still defined: the candidates are then drawn around the positives,
+    // or around the first positive when the positives cancel out too (a stored COSINE vector is never zero)
+    if (VectorUtils.isZeroVector(seedVector)) {
+      for (final float[][] pair : resolvedPairs)
+        for (int i = 0; i < expectedDim; i++)
+          seedVector[i] += pair[0][i];
+      if (VectorUtils.isZeroVector(seedVector))
+        System.arraycopy(resolvedPairs.getFirst()[0], 0, seedVector, 0, expectedDim);
+    }
 
     final SQLFunctionVectorNeighbors neighbors = new SQLFunctionVectorNeighbors();
     final LinkedHashMap<String, Object> innerOpts = new LinkedHashMap<>();
