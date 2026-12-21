@@ -31,6 +31,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockManager;
 
@@ -74,6 +75,12 @@ public class LSMTreeIndexCompactor {
 
     // reclaim compacted files retired by previous full compactions once their readers are gone
     mainIndex.dropRetiredCompactedIndexes();
+
+    // Before the commit lock below (issue #14339): the wait for the flush can last twice arcadedb.flushAllPagesTimeout, and no commit
+    // writes to the compacted file, which only this compaction changes
+    final LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
+    if (compactedIndex != null)
+      settleOwedRollback(mainIndex, compactedIndex);
 
     // The pages up to the last SEALED one are merged without a lock: a commit writes only into the last page of the file, a
     // sealed page never changes again, and the swap copies the pages after it under the commit lock. With no sealed page (the
@@ -208,9 +215,6 @@ public class LSMTreeIndexCompactor {
     final DatabaseInternal database = mutableIndex.getDatabase();
     LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
 
-    if (compactedIndex != null)
-      settleOwedRollback(mainIndex, compactedIndex);
-
     if (compactedIndex != null && isFullCompactionDue(database, mainIndex, compactedIndex)) {
       final Boolean fullResult = compactFull(mainIndex, mutableIndex, compactedIndex, lastPageToMerge, startTime);
       if (fullResult != null)
@@ -292,6 +296,7 @@ public class LSMTreeIndexCompactor {
   private static void settleOwedRollback(final LSMTreeIndex mainIndex, final LSMTreeIndexCompacted compactedIndex) {
     if (compactedIndex.getOwedRollback() < 0)
       return;
+    FailPoints.hit(FailPoints.INDEX_SETTLING_OWED_ROLLBACK);
     final DatabaseInternal database = compactedIndex.getDatabase();
     if (!database.getPageManager().waitAllPagesOfDatabaseAreWritten(database))
       throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages of a round that gave up on '"

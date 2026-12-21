@@ -28,6 +28,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.DatabaseAsyncTask;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PageManagerFlushThread;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -38,6 +39,7 @@ import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
+import com.arcadedb.utility.LockManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -652,6 +654,71 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
   }
 
   private record Task<T>(Thread thread, FutureTask<T> result) {
+  }
+
+  /**
+   * The rollback a round owes is settled before the next round takes the commit lock of the mutable file: the wait for the pages of the
+   * round that gave up can last twice arcadedb.flushAllPagesTimeout, and every commit on the index would wait as long.
+   */
+  @Test
+  void anOwedRollbackIsSettledOutsideTheCommitLockOfTheIndex() throws Exception {
+    createIndexed("Kept");
+    database.getSchema().createDocumentType("Other");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    assertThat(kept.scheduleCompaction() && kept.compact()).isTrue();
+    // A few entries, in the open page the swap carried over: with no sealed page, a round takes the commit lock of the file
+    database.transaction(() -> insert("Kept", RECORDS, 10));
+    final LSMTreeIndex bucketIndex = (LSMTreeIndex) kept.getIndexesOnBuckets()[0];
+    final String oldFile = bucketIndex.getMostRecentFileName();
+    final int mutableFileId = bucketIndex.getMutableIndex().getFileId();
+    database.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, 100L);
+    final AtomicReference<LockManager.LOCK_STATUS> commitLockDuringTheSettle = new AtomicReference<>();
+    FailPoints.arm(FailPoints.INDEX_SETTLING_OWED_ROLLBACK, point -> {
+      final TransactionManager transactionManager = ((DatabaseInternal) database).getTransactionManager();
+      final Object commit = new Object();
+      final LockManager.LOCK_STATUS status = transactionManager.tryLockFile(mutableFileId, 1L, commit);
+      commitLockDuringTheSettle.set(status);
+      if (status == LockManager.LOCK_STATUS.YES)
+        transactionManager.unlockFile(mutableFileId, commit);
+    });
+
+    // A round of one page has no write the flush thread takes: a page of another file, held until the round is over, makes its wait
+    // for the flush give up
+    final int otherFileId = database.getSchema().getType("Other").getBuckets(false).getFirst().getFileId();
+    final AtomicReference<Thread> compactor = new AtomicReference<>();
+    final AtomicBoolean held = new AtomicBoolean();
+    during(Change.PLAIN_FRAME, () -> {
+      flushed();
+      PageManager.setPageWriteFaultInjector(pageId -> {
+        if (pageId.getFileId() == otherFileId && Thread.currentThread() instanceof PageManagerFlushThread && held.compareAndSet(false,
+            true))
+          await().atMost(HANG).until(() -> compactor.get() != null && compactor.get().getState() == Thread.State.TERMINATED);
+      });
+      try {
+        database.transaction(() -> database.newDocument("Other").save());
+        await().atMost(HANG).untilTrue(held);
+        assertThat(join(start(() -> {
+          compactor.set(Thread.currentThread());
+          return bucketIndex.scheduleCompaction() && bucketIndex.compact();
+        }))).as("a compaction swapped").isFalse();
+      } finally {
+        PageManager.setPageWriteFaultInjector(null);
+      }
+      flushed();
+    });
+    // The round that gave up is repeated by itself once the change is over, and settles first. A settle whose wait gives up again (a
+    // loaded machine) leaves the round to the next trigger: asked for here
+    await().atMost(HANG).untilAsserted(() -> {
+      if (bucketIndex.getMostRecentFileName().equals(oldFile) && bucketIndex.scheduleCompaction())
+        bucketIndex.compact();
+      assertThat(bucketIndex.getMostRecentFileName()).isNotEqualTo(oldFile);
+    });
+    await().atMost(HANG).until(() -> !bucketIndex.isCompacting());
+
+    assertThat(commitLockDuringTheSettle.get()).as("the commit lock of the mutable file, while the owed rollback is settled")
+        .isEqualTo(LockManager.LOCK_STATUS.YES);
+    assertThat(kept.countEntries()).isEqualTo(RECORDS + 10);
   }
 
   /**

@@ -86,6 +86,8 @@ public final class FailPoints {
   public static final String INDEX_SWAP_LOCKED  = "index.swapLocked";
   /** Another thread has the database to itself: the compaction gives up and is about to undo its round. */
   public static final String INDEX_SWAP_REFUSED = "index.swapRefused";
+  /** A round of an LSM compaction is about to wait for the pages of a round that gave up before it, to settle the rollback it owes. */
+  public static final String INDEX_SETTLING_OWED_ROLLBACK = "index.settlingOwedRollback";
 
   /** Exit code of {@link #HALT}, the one a killed test child reports. */
   public static final int HALT_EXIT_CODE = 73;
