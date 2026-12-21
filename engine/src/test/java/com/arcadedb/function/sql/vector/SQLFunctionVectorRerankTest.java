@@ -160,6 +160,48 @@ class SQLFunctionVectorRerankTest extends TestHelper {
         .hasMessageContaining("dimension");
   }
 
+  /**
+   * Issue #15786: a candidate whose re-read vector holds a NaN element scores NaN, and
+   * {@code Float.compare} orders NaN above every number, so it used to win the top-k heap and
+   * evict the real best rows. It must be skipped, like a candidate whose vector cannot be read.
+   */
+  @Test
+  void nanScoredCandidateIsSkippedInsteadOfRankingFirst() {
+    final List<RID> rids = new ArrayList<>();
+    database.transaction(() -> {
+      database.getSchema().getOrCreateDocumentType(TYPE).createProperty("name", Type.STRING);
+      database.getSchema().getType(TYPE).createProperty("embedding", Type.ARRAY_OF_FLOATS);
+      rids.add(insert("nan", new float[] { Float.NaN, 1.0f, 0.0f }));
+      rids.add(insert("best", new float[] { 1.0f, 0.0f, 0.0f }));
+      rids.add(insert("far", new float[] { 0.0f, 0.0f, 1.0f }));
+    });
+
+    final List<Map<String, Object>> stage1 = new ArrayList<>();
+    for (final RID r : rids) {
+      final LinkedHashMap<String, Object> row = new LinkedHashMap<>();
+      row.put("@rid", r);
+      stage1.add(row);
+    }
+
+    // At k=1 the NaN row used to be the only row returned.
+    final ResultSet rs = database.query("sql",
+        "SELECT name FROM (SELECT expand(`vector.rerank`(?, ?, 'embedding', 1)))",
+        stage1, new float[] { 1.0f, 0.0f, 0.0f });
+    final List<String> top = new ArrayList<>();
+    while (rs.hasNext()) top.add(rs.next().getProperty("name"));
+    rs.close();
+    assertThat(top).containsExactly("best");
+
+    // With room for every candidate, the NaN row is dropped and the rest keep their ranking.
+    final ResultSet rsAll = database.query("sql",
+        "SELECT name FROM (SELECT expand(`vector.rerank`(?, ?, 'embedding', 3)))",
+        stage1, new float[] { 1.0f, 0.0f, 0.0f });
+    final List<String> all = new ArrayList<>();
+    while (rsAll.hasNext()) all.add(rsAll.next().getProperty("name"));
+    rsAll.close();
+    assertThat(all).containsExactly("best", "far");
+  }
+
   // --- helpers ---
 
   private RID insert(final String name, final float[] embedding) {

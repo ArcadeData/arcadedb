@@ -140,7 +140,13 @@ public class SQLFunctionVectorRerank extends SQLFunctionVectorAbstract {
             + " has embedding dimension " + candVec.length + ", expected " + expectedDim
             + " (matching the query vector)");
 
-      final Scored candidate = new Scored(rec, VectorUtils.cosineSimilarity(queryVector, candVec), sequence++);
+      final float score = VectorUtils.cosineSimilarity(queryVector, candVec);
+      // A NaN score (a NaN element in the re-read vector) is not a ranking:
+      // Float.compare orders NaN above every number, so the candidate would win the top-k heap and
+      // evict the real best rows. Skip it, like a candidate whose vector cannot be read (issue #15786).
+      if (Float.isNaN(score))
+        continue;
+      final Scored candidate = new Scored(rec, score, sequence++);
       if (best.size() < k)
         best.add(candidate);
       else if (EVICTION_ORDER.compare(candidate, best.peek()) > 0) {
