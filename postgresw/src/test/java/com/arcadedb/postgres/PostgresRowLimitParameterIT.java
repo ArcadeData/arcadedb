@@ -42,6 +42,7 @@ import static com.arcadedb.postgres.PostgresWireMessages.WireMessage;
 import static com.arcadedb.postgres.PostgresWireMessages.messageTypesOf;
 import static com.arcadedb.postgres.PostgresWireMessages.readUntilReadyForQuery;
 import static com.arcadedb.postgres.PostgresWireMessages.sendBind;
+import static com.arcadedb.postgres.PostgresWireMessages.sendBindWithFormats;
 import static com.arcadedb.postgres.PostgresWireMessages.sendDescribe;
 import static com.arcadedb.postgres.PostgresWireMessages.sendExecute;
 import static com.arcadedb.postgres.PostgresWireMessages.sendParse;
@@ -51,8 +52,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The count of a {@code LIMIT}, {@code SKIP} or {@code OFFSET} is a bigint in PostgreSQL whatever the client sent it as, so a driver that
  * binds it as text (node-postgres and libpq send every parameter with no type, pgjdbc does with {@code stringtype=unspecified}) is
- * understood. It was announced as {@code varchar} and bound as a string, which the engine refuses as "LIMIT takes a number", so the
- * pagination every application writes ({@code LIMIT $1 OFFSET $2}) failed for those drivers.
+ * understood, and so is the count of the SQL:2008 spelling {@code FETCH FIRST n ROWS ONLY}. It was announced as {@code varchar} and
+ * bound as a string, which the engine refuses as "LIMIT takes a number", so the pagination every application writes
+ * ({@code LIMIT $1 OFFSET $2}) failed for those drivers.
  */
 class PostgresRowLimitParameterIT extends PostgresWireProtocolTestBase {
   private static final int BIGINT = 20;
@@ -79,6 +81,8 @@ class PostgresRowLimitParameterIT extends PostgresWireProtocolTestBase {
       assertThat(ids(connection, "SELECT id FROM RowLimitT ORDER BY id LIMIT ?", "2")).containsExactly(0, 1);
       assertThat(ids(connection, "SELECT id FROM RowLimitT ORDER BY id LIMIT ? OFFSET ?", "2", "3")).containsExactly(3, 4);
       assertThat(ids(connection, "SELECT id FROM RowLimitT ORDER BY id SKIP ? LIMIT ?", "4", "10")).containsExactly(4, 5);
+      // the SQL:2008 spelling of the same two clauses, which ORMs emit
+      assertThat(ids(connection, "SELECT id FROM RowLimitT ORDER BY id OFFSET ? ROWS FETCH FIRST ? ROWS ONLY", "1", "2")).containsExactly(1, 2);
       // run again: the second execution of a statement the driver kept is bound the same way
       assertThat(ids(connection, "SELECT id FROM RowLimitT ORDER BY id LIMIT ? OFFSET ?", "1", "5")).containsExactly(5);
     }
@@ -109,6 +113,33 @@ class PostgresRowLimitParameterIT extends PostgresWireProtocolTestBase {
       final List<WireMessage> answer = readUntilReadyForQuery(in);
       assertThat(messageTypesOf(answer)).containsExactly('2', 'D', 'D', 'C', 'Z');
       assertThat(PostgresWireMessages.firstDataRowValue(answer)).isEqualTo("2");
+    }
+  }
+
+  /**
+   * A driver that encodes by the announced type (asyncpg, pgx, tokio-postgres) sends the count as the 8 bytes of an int8 once
+   * ParameterDescription says so: the same statement is bound that way, next to a text value for the parameter left as varchar.
+   */
+  @Test
+  void aBinaryBigintCountIsUnderstood() throws Exception {
+    try (final Socket socket = new Socket()) {
+      socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+      socket.setSoTimeout(20_000);
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      sendStartupMessage(out, "root", getDatabaseName());
+      readMessage(in); // AuthenticationCleartextPassword
+      sendPasswordMessage(out, DEFAULT_PASSWORD_FOR_TESTS);
+      readMessageOfType(in, 'Z');
+
+      sendParse(out, "paged", "SELECT id FROM RowLimitT WHERE id >= $1 ORDER BY id LIMIT $2 OFFSET $3");
+      // Format codes: text, binary, binary. Each binary value is the big-endian int8, whose bytes below 0x80 are their own UTF-8
+      sendBindWithFormats(out, "", "paged", new int[] { 0, 1, 1 }, "1", "\0\0\0\0\0\0\0\2", "\0\0\0\0\0\0\0\3");
+      sendExecute(out, "");
+      sendSync(out);
+      final List<WireMessage> answer = readUntilReadyForQuery(in);
+      assertThat(messageTypesOf(answer)).containsExactly('1', '2', 'D', 'D', 'C', 'Z');
+      assertThat(PostgresWireMessages.firstDataRowValue(answer)).isEqualTo("4");
     }
   }
 
