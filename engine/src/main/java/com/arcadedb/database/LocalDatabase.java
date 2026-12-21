@@ -3961,7 +3961,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * outlives its exclusive lock.
    */
   public void scheduleRefusedCompactions() {
-    if (refusedCompactions.isEmpty() || isWriteLockedByCurrentThread() || fileManager.getRecordedChanges() != null)
+    // With the locks off (arcadedb.backup.enabled=false) every thread reads as the holder of the exclusive lock, which no thread holds
+    if (refusedCompactions.isEmpty() || (isLockingEnabled() && isWriteLockedByCurrentThread())
+        || fileManager.getRecordedChanges() != null)
       return;
 
     // Counted first: a compaction refused again while this runs is for the writer that refused it

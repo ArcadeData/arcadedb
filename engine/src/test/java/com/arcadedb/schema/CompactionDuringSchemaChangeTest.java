@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
@@ -177,6 +178,26 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(kept.countEntries()).isEqualTo(2 * RECORDS);
     reopenDatabase();
     assertThat(index("Kept[id]").countEntries()).isEqualTo(2 * RECORDS);
+  }
+
+  /**
+   * With the locks off ({@code arcadedb.backup.enabled=false}) every thread reads as the holder of the exclusive lock, which kept the
+   * refused compactions queued forever: a retry still runs.
+   */
+  @Test
+  void aRetryRunsWithTheLocksOff() {
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    reopenDatabase();
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+
+    for (final IndexInternal bucketIndex : kept.getIndexesOnBuckets())
+      local().retryCompaction(bucketIndex);
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(RECORDS);
   }
 
   @Test
@@ -457,6 +478,10 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
       if (frame.getMethodName().equals("waitForTheCycleInProgressUntil"))
         return true;
     return false;
+  }
+
+  private LocalDatabase local() {
+    return (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
   }
 
   @FunctionalInterface
