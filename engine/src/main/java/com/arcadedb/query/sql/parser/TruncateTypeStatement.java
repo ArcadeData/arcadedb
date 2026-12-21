@@ -26,19 +26,17 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeHierarchy;
-import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -481,13 +479,13 @@ public class TruncateTypeStatement extends DDLStatement {
     // Capture index definitions BEFORE truncating records: the drop below is a committed schema change and the
     // definitions are all that is left to rebuild from. An index a super type covers is not among them (see
     // collectIndexDefinitions): it stays where it is, and is maintained by the deletes.
-    final List<IndexDefinition> indexDefs = collectIndexDefinitions(typez, polymorphic);
+    final List<PendingIndexRebuild> indexDefs = collectIndexDefinitions(typez, polymorphic);
 
     // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
     // came after the first was gone, and the truncate was refused with its indexes half dropped
     final List<String> indexNames = new ArrayList<>(indexDefs.size());
-    for (final IndexDefinition def : indexDefs)
-      indexNames.add(def.name);
+    for (final PendingIndexRebuild def : indexDefs)
+      indexNames.add(def.name());
     schema.getEmbedded().dropIndexes(indexNames);
 
     final int batchSize = Math.max(1, db.getConfiguration().getValueAsInteger(GlobalConfiguration.TRUNCATE_BATCH_SIZE));
@@ -517,7 +515,7 @@ public class TruncateTypeStatement extends DDLStatement {
    *
    * @return the failure to carry on with: the one passed in, or the first rebuild failure when there was none.
    */
-  private RuntimeException rebuildIndexes(final Schema schema, final List<IndexDefinition> indexDefs,
+  private RuntimeException rebuildIndexes(final Schema schema, final List<PendingIndexRebuild> indexDefs,
       RuntimeException deletionFailure) {
     if (indexDefs.isEmpty())
       return deletionFailure;
@@ -532,9 +530,9 @@ public class TruncateTypeStatement extends DDLStatement {
     // Every definition is attempted, and one that cannot be recreated does not take the others with it. Each
     // create() opens and commits its own transaction, so abandoning the loop at the first failure would leave the
     // type missing indexes that had nothing wrong with them - the opposite of what rebuilding on failure at all is for.
-    for (final IndexDefinition def : indexDefs) {
+    for (final PendingIndexRebuild def : indexDefs) {
       try {
-        recreateIndex(schema, def);
+        def.create(schema);
       } catch (final RuntimeException e) {
         if (deletionFailure == null)
           deletionFailure = e;
@@ -544,29 +542,6 @@ public class TruncateTypeStatement extends DDLStatement {
     }
 
     return deletionFailure;
-  }
-
-  private void recreateIndex(final Schema schema, final IndexDefinition def) {
-    // withType() may swap the builder to a type-specific subclass (e.g. TypeLSMVectorIndexBuilder
-    // for LSM_VECTOR), so call it first and keep the returned reference instead of chaining.
-    final TypeIndexBuilder builder = schema.buildTypeIndex(def.typeName, def.propertyNames).withType(def.indexType);
-    builder.withUnique(def.unique);
-    builder.withPageSize(def.pageSize);
-    builder.withNullStrategy(def.nullStrategy);
-
-    // Type-specific metadata must be carried over, otherwise the recreated index loses its configuration: a vector
-    // index comes back with dimensions 0 and rejects every insert (issue #4359), a full-text one with a different
-    // analyzer and a different ranking, a geospatial one with a different cell size (issue #5742). withType() above
-    // has already swapped in the builder subclass that owns those settings, so the polymorphic withMetadata() call
-    // lands on the override that reinstates them - no per-index-type branch here to forget one.
-    //
-    // A copy - rather than the original reference - keeps the dropped index's per-index runtime state (notably the
-    // vector index's buildState and the full-text corpus counters, which describe records that are about to be gone)
-    // off the rebuilt one, and resets associatedBucketId so the per-bucket builder sets it during create().
-    if (def.metadata != null)
-      builder.withMetadata(def.metadata.copy(def.typeName, def.propertyNames, -1));
-
-    builder.create();
   }
 
   /**
@@ -580,8 +555,8 @@ public class TruncateTypeStatement extends DDLStatement {
    * An index that a super type covers (see {@link #isCoveredBySuperType}) is NOT collected: it is neither dropped nor rebuilt, and the
    * deletes maintain it, as they do the indexes a type inherits and as a truncate inside a transaction of the caller does (issue #14324).
    */
-  private static List<IndexDefinition> collectIndexDefinitions(final DocumentType typez, final boolean polymorphic) {
-    final List<IndexDefinition> defs = new ArrayList<>();
+  private static List<PendingIndexRebuild> collectIndexDefinitions(final DocumentType typez, final boolean polymorphic) {
+    final List<PendingIndexRebuild> defs = new ArrayList<>();
     final Set<String> seen = new HashSet<>();
     collectIndexDefinitions(typez, seen, defs);
     if (polymorphic)
@@ -590,10 +565,10 @@ public class TruncateTypeStatement extends DDLStatement {
     return defs;
   }
 
-  private static void collectIndexDefinitions(final DocumentType type, final Set<String> seen, final List<IndexDefinition> defs) {
+  private static void collectIndexDefinitions(final DocumentType type, final Set<String> seen, final List<PendingIndexRebuild> defs) {
     for (final TypeIndex index : type.getAllIndexes(false))
       if (seen.add(index.getName()) && !isCoveredBySuperType(type, index))
-        defs.add(IndexDefinition.from(index));
+        defs.add(PendingIndexRebuild.of(index));
   }
 
   /**
@@ -615,41 +590,6 @@ public class TruncateTypeStatement extends DDLStatement {
     final Schema.INDEX_TYPE family = index.getType();
     return TypeHierarchy.anySuperType(type,
         superType -> superType instanceof LocalDocumentType local && local.getIndexByProperties(properties, family) != null);
-  }
-
-  private static final class IndexDefinition {
-    final String                              name;
-    final String                              typeName;
-    final String[]                            propertyNames;
-    final Schema.INDEX_TYPE                   indexType;
-    final boolean                             unique;
-    final int                                 pageSize;
-    final LSMTreeIndexAbstract.NULL_STRATEGY  nullStrategy;
-    final IndexMetadata                       metadata;
-
-    private IndexDefinition(final String name, final String typeName, final String[] propertyNames,
-        final Schema.INDEX_TYPE indexType, final boolean unique, final int pageSize,
-        final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy, final IndexMetadata metadata) {
-      this.name = name;
-      this.typeName = typeName;
-      this.propertyNames = propertyNames;
-      this.indexType = indexType;
-      this.unique = unique;
-      this.pageSize = pageSize;
-      this.nullStrategy = nullStrategy;
-      this.metadata = metadata;
-    }
-
-    static IndexDefinition from(final TypeIndex index) {
-      final List<String> props = index.getPropertyNames();
-      // getPageSizeForNewFile()/getMetadataForNewFile(), not getPageSize()/getMetadata(): this definition is replayed
-      // through the creation path after the index has been dropped, so the page size carried over has to be one that
-      // path accepts (#5713), and the configuration has to be the one the WRAPPER index types keep outside the
-      // underlying LSM-Tree - analyzers, geohash resolution, sparse dimensionality (#5742).
-      return new IndexDefinition(index.getName(), index.getTypeName(), props.toArray(new String[0]),
-          index.getType(), index.isUnique(), index.getPageSizeForNewFile(), index.getNullStrategy(),
-          index.getMetadataForNewFile());
-    }
   }
 
   @Override

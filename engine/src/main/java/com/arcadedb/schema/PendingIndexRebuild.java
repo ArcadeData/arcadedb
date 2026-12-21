@@ -1,0 +1,187 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.serializer.json.JSONObject;
+
+import java.util.List;
+
+/**
+ * The definition of an index that was dropped to be created again, as data: what TRUNCATE TYPE keeps while the index is gone
+ * (issue #14339). It is written as JSON into the schema, so a crash between the drop and the rebuild leaves the definition, and
+ * the next open builds the index from it.
+ * <p>
+ * The JSON is the index's own {@link TypeIndex#toJSON()} (the definition the schema persists for it, so a setting that survives a
+ * restart survives here) plus what that leaves out: the type, the user-supplied {@code TypeIndex} name and the page size. It is
+ * read back with the {@code fromJSON} of the metadata class of the kind, the reader a schema load uses. The definition is held
+ * only as that JSON: {@link #of} reads its own output back, so what a live definition creates and what one read from disk creates
+ * cannot differ.
+ * <p>
+ * Immutable: {@link #withTypeName} and {@link #withFailure} answer another definition.
+ */
+public final class PendingIndexRebuild {
+  private static final String TYPE            = "type";
+  private static final String TYPE_NAME       = "typeName";
+  private static final String TYPE_INDEX_NAME = "typeIndexName";
+  private static final String PROPERTIES      = "properties";
+  private static final String UNIQUE          = "unique";
+  private static final String NULL_STRATEGY   = "nullStrategy";
+  private static final String PAGE_SIZE       = "pageSize";
+  private static final String BUCKET          = "bucket";
+  private static final String FAILURE         = "failure";
+
+  private final String                             name;
+  private final JSONObject                         json;
+  private final String                             typeName;
+  private final List<String>                       propertyNames;
+  private final Schema.INDEX_TYPE                  indexType;
+  private final boolean                            unique;
+  private final int                                pageSize;
+  private final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy;
+  private final IndexMetadata                      metadata;
+  private final String                             failure;
+
+  private PendingIndexRebuild(final String name, final JSONObject json) {
+    this.name = name;
+    this.json = json;
+    this.typeName = json.getString(TYPE_NAME);
+    this.propertyNames = List.copyOf(json.getJSONArray(PROPERTIES).toListOfStrings());
+    this.indexType = Schema.INDEX_TYPE.valueOf(json.getString(TYPE));
+    this.unique = json.getBoolean(UNIQUE, false);
+    this.pageSize = json.getInt(PAGE_SIZE);
+    this.nullStrategy = LSMTreeIndexAbstract.NULL_STRATEGY.valueOf(
+        json.getString(NULL_STRATEGY, LSMTreeIndexAbstract.NULL_STRATEGY.ERROR.name()));
+    this.failure = json.getString(FAILURE, null);
+
+    // The JSON carries the typeName, so every metadata class reads the base settings too (collations, manual name), which the
+    // bucket-level JSON a schema load reads does not let it do
+    final String[] properties = propertyNames.toArray(new String[0]);
+    this.metadata = switch (indexType) {
+      case FULL_TEXT -> new FullTextIndexMetadata(typeName, properties, -1);
+      case GEOSPATIAL -> new GeoIndexMetadata(typeName, properties, -1);
+      case LSM_VECTOR -> new LSMVectorIndexMetadata(typeName, properties, -1);
+      case LSM_SPARSE_VECTOR -> new LSMSparseVectorIndexMetadata(typeName, properties, -1);
+      case COLUMNAR -> new ColumnarIndexMetadata(typeName, properties, -1);
+      case LSM_TREE, HASH -> new IndexMetadata(typeName, properties, -1);
+    };
+    metadata.fromJSON(json);
+  }
+
+  /**
+   * The definition of a live index, to create it again once it is dropped.
+   * <p>
+   * {@code getPageSizeForNewFile()}/{@code getMetadataForNewFile()}, not {@code getPageSize()}/{@code getMetadata()}: the
+   * definition is replayed through the creation path after the index has been dropped, so the page size carried over has to be
+   * one that path accepts (#5713), and the manual name has to be read where a WRAPPER index type keeps its definition, which a
+   * schema reload fills from both halves (#5742).
+   */
+  public static PendingIndexRebuild of(final TypeIndex index) {
+    final JSONObject json = index.toJSON();
+    // the file of one bucket of the type, which the drop removes: nothing a new index is created from
+    json.remove(BUCKET);
+    json.put(TYPE, index.getType().name());
+    json.put(TYPE_NAME, index.getTypeName());
+    json.put(PROPERTIES, index.getPropertyNames());
+    // a vector index writes neither: it is never unique and always skips nulls
+    if (!json.has(UNIQUE))
+      json.put(UNIQUE, index.isUnique());
+    if (!json.has(NULL_STRATEGY))
+      json.put(NULL_STRATEGY, index.getNullStrategy().name());
+    json.put(PAGE_SIZE, index.getPageSizeForNewFile());
+    final IndexMetadata metadata = index.getMetadataForNewFile();
+    if (metadata != null && metadata.typeIndexName != null)
+      json.put(TYPE_INDEX_NAME, metadata.typeIndexName);
+    return new PendingIndexRebuild(index.getName(), json);
+  }
+
+  /**
+   * Reads a definition {@link #toJSON()} wrote.
+   *
+   * @param name the name of the index, which the JSON does not carry: it is the key the definition is held under
+   */
+  public static PendingIndexRebuild fromJSON(final String name, final JSONObject json) {
+    return new PendingIndexRebuild(name, json.copy());
+  }
+
+  public JSONObject toJSON() {
+    return json.copy();
+  }
+
+  public String name() {
+    return name;
+  }
+
+  public String typeName() {
+    return typeName;
+  }
+
+  public List<String> propertyNames() {
+    return propertyNames;
+  }
+
+  public Schema.INDEX_TYPE indexType() {
+    return indexType;
+  }
+
+  /** Why the last attempt to create the index failed, or null when none did. */
+  public String failure() {
+    return failure;
+  }
+
+  /** The same definition for the type under another name, as a rename of the type asks. */
+  public PendingIndexRebuild withTypeName(final String newTypeName) {
+    final JSONObject renamed = json.copy();
+    renamed.put(TYPE_NAME, newTypeName);
+    return new PendingIndexRebuild(name, renamed);
+  }
+
+  /** The same definition, marked as one whose creation failed for {@code reason}. */
+  public PendingIndexRebuild withFailure(final String reason) {
+    final JSONObject failed = json.copy();
+    failed.put(FAILURE, reason);
+    return new PendingIndexRebuild(name, failed);
+  }
+
+  /** Creates the index this definition describes. */
+  public TypeIndex create(final Schema schema) {
+    final String[] properties = propertyNames.toArray(new String[0]);
+
+    // withType() may swap the builder to a type-specific subclass (e.g. TypeLSMVectorIndexBuilder
+    // for LSM_VECTOR), so call it first and keep the returned reference instead of chaining.
+    final TypeIndexBuilder builder = schema.buildTypeIndex(typeName, properties).withType(indexType);
+    builder.withUnique(unique);
+    builder.withPageSize(pageSize);
+    builder.withNullStrategy(nullStrategy);
+
+    // Type-specific metadata must be carried over, otherwise the recreated index loses its configuration: a vector
+    // index comes back with dimensions 0 and rejects every insert (issue #4359), a full-text one with a different
+    // analyzer and a different ranking, a geospatial one with a different cell size (issue #5742). withType() above
+    // has already swapped in the builder subclass that owns those settings, so the polymorphic withMetadata() call
+    // lands on the override that reinstates them - no per-index-type branch here to forget one.
+    //
+    // A copy - rather than the original reference - keeps the dropped index's per-index runtime state (notably the
+    // vector index's buildState and the full-text corpus counters, which describe records that are about to be gone)
+    // off the rebuilt one, and resets associatedBucketId so the per-bucket builder sets it during create().
+    builder.withMetadata(metadata.copy(typeName, properties, -1));
+
+    return builder.create();
+  }
+}
