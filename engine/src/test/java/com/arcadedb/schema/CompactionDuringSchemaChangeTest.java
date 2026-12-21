@@ -523,11 +523,12 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(join(start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact()))).isTrue();
     final boolean interruptKept = join(change.get());
 
-    // A change whose only save is the one at the end of its frame
-    database.getSchema().setZoneId(ZoneId.of("Pacific/Auckland"));
+    // A change whose only save is the one at the end of its frame, to a zone it does not have already: setting the same one changes nothing
+    final String zone = database.getSchema().getZoneId().getId().equals("Pacific/Auckland") ? "Europe/Lisbon" : "Pacific/Auckland";
+    database.getSchema().setZoneId(ZoneId.of(zone));
 
     assertThat(new JSONObject(Files.readString(databasePath().resolve(LocalSchema.SCHEMA_FILE_NAME))).getJSONObject("settings")
-        .getString("zoneId")).as("a later change is saved").isEqualTo("Pacific/Auckland");
+        .getString("zoneId")).as("a later change is saved").isEqualTo(zone);
     assertThat(interruptKept).as("the change failed, with the interrupt kept").isTrue();
     assertThat(database.getSchema().existsType("Interrupted")).isFalse();
   }
