@@ -7793,7 +7793,7 @@ public class LocalSchema implements Schema {
 
     // READ AND MARKED UNDER THE WRITE LOCK, INSIDE THE CALLBACK BELOW (issue #11040): read before the lock, it is stale by
     // the time a caller that waited for the lock decides whether to restore it
-    // (the -1 is never read: the restore below runs only after the callback has set it)
+    // (a -1 is left only by a frame that failed before it read the generation, so before it marked anything dirty: no restore then)
     final long[] prevGeneration = { -1L };
 
     final boolean[] executed = new boolean[1];
@@ -7821,20 +7821,27 @@ public class LocalSchema implements Schema {
           frameOwner = Thread.currentThread();
           bucketMapsWriter = Thread.currentThread();
         }
-      recordingDepth++;
-      prevGeneration[0] = dirtyGeneration.get();
-      dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
-      if (outermost) {
-        recordingThread = Thread.currentThread();
-        recordingSavePending = false;
-        // #14339: THE FILES THIS FRAME DROPS ARE DELETED BY THE SAVE THAT PUBLISHES THEIR DROP
-        database.getFileManager().beginDeferringDrops();
-      }
       // UNDER THE WRITE LOCK (#14339): SET WHILE THE CALLER STILL WAITED FOR IT, IT POSTPONED THE SAVES OF WHOEVER WAS RUNNING
       final boolean suspendIntermediateSaves = deferIntermediateSchemaSaves && !multipleUpdate;
-      if (suspendIntermediateSaves)
-        multipleUpdate = true;
+      // #14339: EVERY STATE CHANGE OF THE FRAME IS MADE INSIDE THE TRY, SO ITS FINALLY UNDOES IT AND RELEASES THE OWNERSHIP CLAIMED ABOVE
+      // WHATEVER IS THROWN ON THE WAY IN (AN OutOfMemoryError, A StackOverflowError): LEFT OWNED BY A THREAD NO LONGER IN IT, THE FRAME
+      // MADE A FRAME OF ANOTHER THREAD WAIT FOREVER, AND EVERY LATER ONE OF THIS THREAD A NESTED ONE THAT NEVER SAVES. THE LINE ABOVE
+      // ONLY READS FIELDS, AND THE DEPTH IS COUNTED FIRST, BY A FIELD WRITE THAT CANNOT THROW, SO THE FINALLY NEVER TAKES BACK A DEPTH
+      // THIS FRAME DID NOT ADD
       try {
+        recordingDepth++;
+        prevGeneration[0] = dirtyGeneration.get();
+        FailPoints.hit(FailPoints.SCHEMA_FRAME_AFTER_CLAIM);
+        dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
+        if (outermost) {
+          recordingThread = Thread.currentThread();
+          recordingSavePending = false;
+          // #14339: THE FILES THIS FRAME DROPS ARE DELETED BY THE SAVE THAT PUBLISHES THEIR DROP
+          database.getFileManager().beginDeferringDrops();
+        }
+        if (suspendIntermediateSaves)
+          multipleUpdate = true;
+
         final Object callbackResult = callback.call();
         executed[0] = true;
 
@@ -7907,7 +7914,7 @@ public class LocalSchema implements Schema {
               // FINALLY OF ITS OWN, SO AN ERROR OUT OF THE REBUILD OR THE SAVE CANNOT LEAVE THE MAPS OWNED BY A FRAME THAT ENDED:
               // A STALE MAP IS THEN REBUILT BY THE NEXT LOOKUP OR SAVE, AS ABOVE (issue #13696)
               try {
-                endOutermostFrame(!executed[0] && !keepDirty[0], prevGeneration[0]);
+                endOutermostFrame(!executed[0] && !keepDirty[0] && prevGeneration[0] >= 0, prevGeneration[0]);
               } finally {
                 database.getFileManager().endDeferringDrops();
               }
@@ -7928,7 +7935,7 @@ public class LocalSchema implements Schema {
         // was refused used to declare the schema clean over the change of the one that got it first, whose save an open
         // transaction had postponed, so neither the commit nor the close wrote it (issue #11040)
         // The outermost frame has done it already, in endOutermostFrame()
-        if (!outermost && !executed[0])
+        if (!outermost && !executed[0] && prevGeneration[0] >= 0)
           restoreDirtyStatus(prevGeneration[0]);
       }
     });

@@ -79,6 +79,11 @@ public final class FailPoints {
   public static final String SCHEMA_AFTER_DROP_PUBLISHED = "schema.afterDropPublished";
   /** One of the dropped files was deleted, once per file. Not reached by a file whose deletion failed or a snapshot window took over. */
   public static final String SCHEMA_AFTER_FILE_DELETED   = "schema.afterFileDeleted";
+  /**
+   * A schema change frame has started, outermost or nested: an outermost one owns the frame, and the frame has counted its depth and
+   * read the dirty generation it may have to restore, before any other of its state changes (issue #14339). Reached by every frame.
+   */
+  public static final String SCHEMA_FRAME_AFTER_CLAIM    = "schema.frame.afterClaim";
 
   /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
   public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";
