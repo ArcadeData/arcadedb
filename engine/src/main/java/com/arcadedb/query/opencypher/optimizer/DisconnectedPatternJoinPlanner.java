@@ -29,10 +29,13 @@ import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EquiJoinKey;
 import com.arcadedb.query.opencypher.executor.operators.FilterOperator;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeIndexNestedLoopJoin;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
@@ -73,7 +76,8 @@ import java.util.function.UnaryOperator;
  *   when the part is a lone node, above its expansion otherwise;</li>
  *   <li>the parts are then joined, cheapest first, each one onto what is already joined: by an
  *   {@link IndexNestedLoopJoin} when a lone node has an index on the property a {@code node.property = expression}
- *   conjunct compares, which seeks it per row and buffers nothing; by a {@link ValueHashJoin} on the
+ *   conjunct compares, which seeks it per row and buffers nothing, or a {@link MultiTypeIndexNestedLoopJoin} when the node has no
+ *   label and the indexes cover every vertex; by a {@link ValueHashJoin} on the
  *   {@code left = right} conjuncts relating the two sides; by a {@link CartesianProduct} when nothing relates them;</li>
  *   <li>the conjuncts relating several parts stay in a filter above the joins, which decides every pair the joins let
  *   through.</li>
@@ -130,10 +134,10 @@ final class DisconnectedPatternJoinPlanner {
 
   /** What joining a part onto the parts already joined would cost, and how. */
   private record JoinChoice(Unit left, Unit right, Strategy strategy, double cost, long cardinality, EquiJoinKey[] keys,
-                            IndexStatistics index) {
+                            IndexStatistics index, Map<String, EquiJoinKey> multiTypeKeys) {
   }
 
-  private enum Strategy {CARTESIAN_PRODUCT, HASH_JOIN, HASH_JOIN_BUILD_LEFT, INDEX_NESTED_LOOP}
+  private enum Strategy {CARTESIAN_PRODUCT, HASH_JOIN, HASH_JOIN_BUILD_LEFT, INDEX_NESTED_LOOP, MULTI_TYPE_INDEX_NESTED_LOOP}
 
   DisconnectedPatternJoinPlanner(final DatabaseInternal database, final LogicalPlan logicalPlan,
       final StatisticsProvider statisticsProvider, final boolean recordsReloadable) {
@@ -234,6 +238,12 @@ final class DisconnectedPatternJoinPlanner {
     if (unit.node != null && unit.operator instanceof NodeByLabelScan scan) {
       scan.pushDownFilter(rest);
       rest = null;
+    } else if (unit.node != null && unit.operator instanceof AllNodesScan scan) {
+      scan.pushDownFilter(rest);
+      rest = null;
+    } else if (unit.node != null && unit.operator instanceof MultiTypeNodeSeek seek) {
+      seek.pushDownFilter(rest);
+      rest = null;
     } else if (unit.node != null && unit.operator instanceof NodeIndexSeek seek) {
       // Evaluated once per vertex the seek returns (issue #8537)
       seek.pushDownFilter(rest);
@@ -260,7 +270,7 @@ final class DisconnectedPatternJoinPlanner {
     JoinChoice best = new JoinChoice(left, right, Strategy.CARTESIAN_PRODUCT,
         CostModel.saturatingAdd(inputCost, CostModel.saturatingAdd(
             CostModel.saturatingMultiply(productRows, CostModel.FILTER_COST_PER_ROW),
-            CostModel.saturatingMultiply(rightRows, JOIN_BUFFER_COST_PER_ROW))), productRows, null, null);
+            CostModel.saturatingMultiply(rightRows, JOIN_BUFFER_COST_PER_ROW))), productRows, null, null, null);
 
     final EquiJoinKey[] keys = equiJoinKeys(left, right);
     if (keys.length > 0) {
@@ -269,9 +279,9 @@ final class DisconnectedPatternJoinPlanner {
       // joined onto it
       final long joinedRows = Math.max(leftRows, rightRows);
       best = cheaper(best, new JoinChoice(left, right, Strategy.HASH_JOIN,
-          CostModel.saturatingAdd(inputCost, hashJoinCost(rightRows, leftRows)), joinedRows, keys, null));
+          CostModel.saturatingAdd(inputCost, hashJoinCost(rightRows, leftRows)), joinedRows, keys, null, null));
       best = cheaper(best, new JoinChoice(left, right, Strategy.HASH_JOIN_BUILD_LEFT,
-          CostModel.saturatingAdd(inputCost, hashJoinCost(leftRows, rightRows)), joinedRows, keys, null));
+          CostModel.saturatingAdd(inputCost, hashJoinCost(leftRows, rightRows)), joinedRows, keys, null, null));
     }
 
     return cheaper(best, indexNestedLoop(left, right, keys));
@@ -289,7 +299,7 @@ final class DisconnectedPatternJoinPlanner {
    */
   private JoinChoice indexNestedLoop(final Unit left, final Unit right, final EquiJoinKey[] crossKeys) {
     final LogicalNode node = right.node;
-    if (node == null || node.getLabels().size() != 1 || node.isLabelDisjunction())
+    if (node == null || node.getLabels().size() > 1 || node.isLabelDisjunction())
       return null;
     final String variable = node.getVariable();
     final String label = node.getFirstLabel();
@@ -307,6 +317,8 @@ final class DisconnectedPatternJoinPlanner {
         collectConstantEqualities(conjunct, variable, right.constantKeys);
     }
     final Map<String, EquiJoinKey> constants = right.constantKeys;
+    if (node.getLabels().isEmpty())
+      return multiTypeIndexNestedLoop(left, right, fromLeft, constants);
 
     IndexStatistics bestIndex = null;
     EquiJoinKey[] bestKeys = null;
@@ -354,7 +366,53 @@ final class DisconnectedPatternJoinPlanner {
     final double seeks = CostModel.saturatingMultiply(leftRows,
         CostModel.INDEX_SEEK_COST + rowsPerSeek * CostModel.INDEX_LOOKUP_COST_PER_ROW);
     return new JoinChoice(left, right, Strategy.INDEX_NESTED_LOOP, CostModel.saturatingAdd(left.operator.getEstimatedCost(), seeks),
-        CostModel.saturatingCardinalityProduct(leftRows, rowsPerSeek), bestKeys, bestIndex);
+        CostModel.saturatingCardinalityProduct(leftRows, rowsPerSeek), bestKeys, bestIndex, null);
+  }
+
+  /**
+   * The same for a node with no label (#15730), sought in the indexes of every vertex type. Null when no index reads the left row,
+   * and when a type no index covers holds vertices: they would be walked once per left row.
+   */
+  private JoinChoice multiTypeIndexNestedLoop(final Unit left, final Unit right, final Map<String, EquiJoinKey> fromLeft,
+      final Map<String, EquiJoinKey> constants) {
+    final StatisticsProvider.MultiTypeCover cover = statisticsProvider.coverOfEveryVertexType((properties, keyTypes) -> {
+      boolean readsLeft = false;
+      for (int i = 0; i < properties.size(); i++) {
+        final EquiJoinKey key = fromLeft.get(properties.get(i));
+        if (key != null)
+          readsLeft = true;
+        else if (!constants.containsKey(properties.get(i)))
+          return false;
+        if (!IndexNestedLoopJoin.isSeekableKeyType(keyTypes[i]) || key != null && isNoKeyOf(key.left(), keyTypes[i]))
+          return false;
+      }
+      return readsLeft;
+    });
+    if (cover == null || cover.walked() > 0)
+      return null;
+
+    final Map<String, EquiJoinKey> keys = new HashMap<>(constants);
+    keys.putAll(fromLeft);
+    final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+    final long rowsPerSeek = Math.max(1, (long) cover.rowsPerValue());
+    final double seeks = CostModel.saturatingMultiply(leftRows,
+        cover.indexes() * CostModel.INDEX_SEEK_COST + rowsPerSeek * CostModel.INDEX_LOOKUP_COST_PER_ROW);
+    return new JoinChoice(left, right, Strategy.MULTI_TYPE_INDEX_NESTED_LOOP,
+        CostModel.saturatingAdd(left.operator.getEstimatedCost(), seeks),
+        CostModel.saturatingCardinalityProduct(leftRows, rowsPerSeek), null, null, keys);
+  }
+
+  /**
+   * {@link #holdsOtherValuesThan}, and a number with a fraction against an integer key too, which the indexes of several types are
+   * not sought by ({@code MultiTypeNodeIndexPlan.isKeyableBy}).
+   */
+  private boolean isNoKeyOf(final Expression expression, final Type indexKeyType) {
+    final Property property = declaredPropertyOf(expression);
+    if (property == null)
+      return false;
+    final boolean fraction = property.getType() == Type.FLOAT || property.getType() == Type.DOUBLE;
+    return kindOf(property.getType()) != kindOf(indexKeyType) || property.getType() == Type.DECIMAL
+        || fraction && indexKeyType != Type.FLOAT && indexKeyType != Type.DOUBLE;
   }
 
   private Unit join(final JoinChoice choice, final BiPredicate<Result, Result> pairFilter) {
@@ -365,6 +423,8 @@ final class DisconnectedPatternJoinPlanner {
       case INDEX_NESTED_LOOP -> new IndexNestedLoopJoin(left.operator, right.node.getVariable(), right.node.getFirstLabel(),
           choice.index().getIndexName(), choice.index().getPropertyNames(), choice.keys(), right.localFilter, choice.cost(),
           choice.cardinality());
+      case MULTI_TYPE_INDEX_NESTED_LOOP -> new MultiTypeIndexNestedLoopJoin(left.operator, right.node.getVariable(),
+          choice.multiTypeKeys(), right.localFilter, choice.cost(), choice.cardinality());
       case HASH_JOIN, HASH_JOIN_BUILD_LEFT -> {
         final ValueHashJoin hashJoin = new ValueHashJoin(left.operator, right.operator, choice.keys(), choice.cost(),
             choice.cardinality(), pairFilter, choice.strategy() == Strategy.HASH_JOIN_BUILD_LEFT);
@@ -410,14 +470,19 @@ final class DisconnectedPatternJoinPlanner {
    * or another expression is not known, and is sought.
    */
   private boolean holdsOtherValuesThan(final Expression expression, final Type indexKeyType) {
+    final Property property = declaredPropertyOf(expression);
+    return property != null && kindOf(property.getType()) != kindOf(indexKeyType);
+  }
+
+  /** The declaration of the property an expression reads from a node of one label, null when it is not such an expression. */
+  private Property declaredPropertyOf(final Expression expression) {
     if (!(expression instanceof PropertyAccessExpression access))
-      return false;
+      return null;
     final LogicalNode node = logicalPlan.getPatternNode(access.getVariableName());
     if (node == null || node.getLabels().size() != 1 || node.isLabelDisjunction())
-      return false;
+      return null;
     final DocumentType type = database.getSchema().getTypeOrNull(node.getFirstLabel());
-    final Property property = type == null ? null : type.getPolymorphicPropertyIfExists(access.getPropertyName());
-    return property != null && kindOf(property.getType()) != kindOf(indexKeyType);
+    return type == null ? null : type.getPolymorphicPropertyIfExists(access.getPropertyName());
   }
 
   /** The kind of value a type holds, as far as an index seek is concerned: text, number, boolean, or anything else. */

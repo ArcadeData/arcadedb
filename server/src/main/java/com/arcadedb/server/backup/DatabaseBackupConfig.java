@@ -42,9 +42,20 @@ public class DatabaseBackupConfig {
   public static final int MAX_COMPRESSION_THREADS = 256;
   public static final int MIN_MAX_MB_PER_SECOND   = 0;
 
+  /** What {@link #isEnabled()} answers when neither this configuration nor the server defaults say. */
+  private static final boolean DEFAULT_ENABLED       = true;
+  /** What {@link #getRunOnServer()} answers when neither this configuration nor the server defaults say. */
+  private static final String  DEFAULT_RUN_ON_SERVER = "$leader";
+
   private final String          databaseName;
-  private       boolean         enabled     = true;
-  private       String          runOnServer = "$leader";
+  /**
+   * {@code null} means "not said here": {@link #mergeWithDefaults} then takes the server default, and without one
+   * {@link #isEnabled()} answers {@link #DEFAULT_ENABLED}. A flag that started out {@code true} could never be told from one the
+   * operator wrote, so a database entry that did not mention it always overrode a server default of {@code false}.
+   */
+  private       Boolean         enabled;
+  /** {@code null} means "not said here", the same way as {@link #enabled}; the fallback is {@link #DEFAULT_RUN_ON_SERVER}. */
+  private       String          runOnServer;
   private       ScheduleConfig  schedule;
   private       RetentionConfig retention;
   /**
@@ -127,9 +138,33 @@ public class DatabaseBackupConfig {
           "Backup setting '%s' must be between %d and %d, found %d".formatted(name, min, max, value));
   }
 
+  /**
+   * A copy that {@link #mergeWithDefaults} can fill in without touching this instance. The schedule and the retention are copied
+   * too, because their own merge writes into them; the tiered retention is shared, since no merge writes into it.
+   */
+  DatabaseBackupConfig copy() {
+    final DatabaseBackupConfig copy = new DatabaseBackupConfig(databaseName);
+    copy.enabled = enabled;
+    copy.runOnServer = runOnServer;
+    copy.schedule = schedule != null ? schedule.copy() : null;
+    copy.retention = retention != null ? retention.copy() : null;
+    copy.compressionLevel = compressionLevel;
+    copy.compressionThreads = compressionThreads;
+    copy.maxMBPerSecond = maxMBPerSecond;
+    return copy;
+  }
+
   public void mergeWithDefaults(final DatabaseBackupConfig defaults) {
     if (defaults == null)
       return;
+
+    // THE SAME RULE AS THE COMPRESSION OVERRIDES BELOW: A DATABASE THAT SET NOTHING INHERITS THE SERVER DEFAULT, ONE THAT SET A
+    // VALUE KEEPS IT. A DATABASE WITHOUT AN ENTRY GETS ALL THE DEFAULTS' VALUES (AutoBackupConfig.getEffectiveConfig), SO A
+    // DATABASE WITH AN ENTRY THAT ONLY CHANGES ITS SCHEDULE HAS TO GET THEM TOO
+    if (this.enabled == null)
+      this.enabled = defaults.enabled;
+    if (this.runOnServer == null)
+      this.runOnServer = defaults.runOnServer;
 
     if (this.schedule == null)
       this.schedule = defaults.schedule;
@@ -156,7 +191,7 @@ public class DatabaseBackupConfig {
   }
 
   public boolean isEnabled() {
-    return enabled;
+    return enabled != null ? enabled : DEFAULT_ENABLED;
   }
 
   public void setEnabled(final boolean enabled) {
@@ -164,7 +199,7 @@ public class DatabaseBackupConfig {
   }
 
   public String getRunOnServer() {
-    return runOnServer;
+    return runOnServer != null ? runOnServer : DEFAULT_RUN_ON_SERVER;
   }
 
   public void setRunOnServer(final String runOnServer) {
@@ -216,8 +251,12 @@ public class DatabaseBackupConfig {
    */
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
-    json.put("enabled", enabled);
-    json.put("runOnServer", runOnServer);
+    // ONLY WHAT WAS SET, LIKE THE COMPRESSION OVERRIDES BELOW: WRITING THE BUILT-IN FALLBACK WOULD TURN A get/set backup config
+    // ROUND TRIP INTO AN EXPLICIT VALUE AND THE ENTRY WOULD STOP INHERITING THE SERVER DEFAULT
+    if (enabled != null)
+      json.put("enabled", enabled);
+    if (runOnServer != null)
+      json.put("runOnServer", runOnServer);
 
     if (schedule != null)
       json.put("schedule", schedule.toJSON());
@@ -274,6 +313,16 @@ public class DatabaseBackupConfig {
       }
 
       return config;
+    }
+
+    ScheduleConfig copy() {
+      final ScheduleConfig copy = new ScheduleConfig();
+      copy.type = type;
+      copy.frequencyMinutes = frequencyMinutes;
+      copy.cronExpression = cronExpression;
+      copy.windowStart = windowStart;
+      copy.windowEnd = windowEnd;
+      return copy;
     }
 
     public void mergeWithDefaults(final ScheduleConfig defaults) {
@@ -391,6 +440,13 @@ public class DatabaseBackupConfig {
         config.tiered = TieredConfig.fromJSON(json.getJSONObject("tiered"));
 
       return config;
+    }
+
+    RetentionConfig copy() {
+      final RetentionConfig copy = new RetentionConfig();
+      copy.maxFiles = maxFiles;
+      copy.tiered = tiered;
+      return copy;
     }
 
     public void mergeWithDefaults(final RetentionConfig defaults) {

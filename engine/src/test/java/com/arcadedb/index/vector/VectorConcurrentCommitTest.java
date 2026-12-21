@@ -272,7 +272,7 @@ class VectorConcurrentCommitTest {
   class RebuildRemovedRecord {
     private static final String DB_PATH    = "target/test-databases/Issue13148RebuildRemovedRecordTest";
     private static final int    DIMENSIONS = 8;
-    /** Records: the even ones carry a vector, so the pages hold half of the bucket and the rebuild always scans the records. */
+    /** Records: the even ones carry a vector, so the pages hold half of the bucket and a rebuild of a freshly armed index scans the records. */
     private static final int    BASE       = 100;
 
     private final Random    random     = new Random(13148);
@@ -627,6 +627,9 @@ class VectorConcurrentCommitTest {
               .getIndexesOnBuckets()[0];
           index.buildVectorGraphNow();
           assertThat(index.countEntries()).as("precondition").isEqualTo(BASE / 2);
+          // The build above scanned the half-sparse bucket and recovered nothing, which turns the scan off until the index is
+          // loaded again (issue #11938). Every test here is about the scan, so it starts as a fresh load does: with it armed
+          index.rearmDocumentScanForTest();
           test.run(db, index);
         } finally {
           db.drop();
@@ -912,7 +915,7 @@ class VectorConcurrentCommitTest {
         final int[] liveIds = index.residentLocationsForTest().getVectorIdsForRid(reEmbedded);
         assertThat(liveIds).as("the replay made the new id live").hasSize(1);
         final int newId = liveIds[0];
-        final FlatVectorCache cache = index.getSearchVectorCache();
+        final FlatVectorCache cache = index.searchCaches().getSearchVectorCache();
         assertThat(cache).isNotNull();
         try {
           // A search reader over the new id, as a graph holding it would read it: the record is not published yet
@@ -939,7 +942,7 @@ class VectorConcurrentCommitTest {
 
     private static ArcadePageVectorValues searchReaderOf(final Database db, final LSMVectorIndex index, final int vectorId) {
       return ArcadePageVectorValues.forSearch((DatabaseInternal) db, DIMENSIONS, "vector", index.residentLocationsForTest(),
-          new int[] { vectorId }, index, index.getSearchVectorCache());
+          new int[] { vectorId }, index, index.searchCaches().getSearchVectorCache());
     }
 
     private void withIndex(final IndexTest test) throws Exception {

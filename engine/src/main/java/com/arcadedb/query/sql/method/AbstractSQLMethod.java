@@ -21,9 +21,11 @@ package com.arcadedb.query.sql.method;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.SQLMethod;
+import com.arcadedb.schema.Type;
 import com.arcadedb.utility.NumberUtils;
 
 import java.util.ArrayList;
@@ -175,6 +177,28 @@ public abstract class AbstractSQLMethod implements SQLMethod {
       return null;
     final String text = value.toString().trim();
     return text.isEmpty() ? null : text;
+  }
+
+  /**
+   * Converts a value to {@code targetClass} by the one rule that {@code convert()} and the four methods narrowing a number to an
+   * integral type ({@code asInteger()}, {@code asShort()}, {@code asByte()} and {@code asLong()}) share: {@link Type#convertOrNull}
+   * with the range of a LONG target held. A value the target cannot hold answers {@code null}: a conversion asked for inside a
+   * query is an ordinary miss, never a wrong number and never a refusal of the whole query.
+   * <p>
+   * The plain conversion has no range check for LONG, which it keeps for the comparison callers that rely on it, so a BigInteger or
+   * BigDecimal beyond 64 bits would wrap to its low 64 bits and a Double or Float would saturate, where INTEGER, SHORT and BYTE
+   * answer null (issue #13029). The range is the one a LONG property holds ({@link Type#isBeyondLongRange}).
+   * <p>
+   * The four methods used to take the raw {@code intValue()} of the number, so a value outside the target range answered its low
+   * bits ({@code 3000000000.asInteger()} was {@code -1294967296}) where {@code convert('INTEGER')} and the same number spelled as a
+   * string answered {@code null} (issue #13933).
+   * <p>
+   * The context can be {@code null}: a number needs no database to be narrowed, so a method called on its own converts it all the same.
+   */
+  protected static Object convertOrNull(final CommandContext context, final Object value, final Class<?> targetClass) {
+    if ((targetClass == Long.class || targetClass == Long.TYPE) && value instanceof Number number && Type.isBeyondLongRange(number))
+      return null;
+    return Type.convertOrNull(context != null ? context.getDatabase() : null, value, targetClass);
   }
 
   /**

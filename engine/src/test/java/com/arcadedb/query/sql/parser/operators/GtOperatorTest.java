@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * @author Luigi Dell'Aquila (luigi.dellaquila-(at)-gmail.com)
@@ -59,6 +60,7 @@ class GtOperatorTest {
     assertThat(op.execute(null, BigDecimal.ONE, 2)).isFalse();
     assertThat(op.execute(null, BigDecimal.ONE, 1.0001)).isFalse();
 
-    assertThat(op.execute(null, new Object(), new Object())).isFalse();
+    // a value with no order raises as the other ordering operators do (BinaryCondition answers it as a TypeMismatchException)
+    assertThatThrownBy(() -> op.execute(null, new Object(), new Object())).isInstanceOf(ClassCastException.class);
   }
 }

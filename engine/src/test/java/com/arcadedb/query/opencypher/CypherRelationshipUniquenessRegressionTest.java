@@ -19,15 +19,20 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for relationship uniqueness in Cypher: it is scoped to one MATCH clause, so a relationship an earlier clause
@@ -793,11 +798,20 @@ class CypherRelationshipUniquenessRegressionTest {
           "CALL { MATCH (x:C)-[*1..2]->(y:A), (p:E)-[]->(q:A) RETURN x.n AS a, p.n AS c } RETURN a, c")).hasSize(8);
     }
 
-    // Regression: #6310
+    // Regression: #6310, #14996
+    /**
+     * A shortestPath() part takes part in no relationship uniqueness with the other parts of its clause (as on Neo4j): 4
+     * shortest paths x 3 {@code (:E)-[]->(:A)} edges, whether the path is named or not and whichever part is written first.
+     * The named form used to answer 8, excluding the path's edges from the hop written after it only.
+     */
     @Test
-    void aShortestPathPartIsHeldToTheSameRule() {
+    void aShortestPathPartTakesPartInNoUniqueness() {
       assertThat(rows("MATCH p1 = shortestPath((x:C)-[*1..2]->(y:A)), (p:E)-[]->(q:A) RETURN x.n AS a, p.n AS c"))
-          .hasSize(8);
+          .hasSize(12);
+      assertThat(rows("MATCH shortestPath((x:C)-[*1..2]->(y:A)), (p:E)-[]->(q:A) RETURN x.n AS a, p.n AS c"))
+          .hasSize(12);
+      assertThat(rows("MATCH (p:E)-[]->(q:A), p1 = shortestPath((x:C)-[*1..2]->(y:A)) RETURN x.n AS a, p.n AS c"))
+          .hasSize(12);
     }
 
     // Regression: #6310
@@ -1033,6 +1047,425 @@ class CypherRelationshipUniquenessRegressionTest {
       try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
         return rs.getExecutionPlan().get().prettyPrint(0, 2);
       }
+    }
+  }
+
+  // Regression: #13867
+  /**
+   * Regression for issue #13867: a MATCH clause that named the same relationship variable in two of its patterns
+   * answered one row per edge, with the same edge bound to the variable in both patterns. Cypher's relationship
+   * uniqueness says that a relationship must not occur more than once in a result, so the clause cannot match, and
+   * Neo4j 5.26 answers it with no rows at all (with the RepeatedRelationshipReference notification).
+   * <p>
+   * The controls are the two spellings that are not a contradiction: the same variable in two MATCH clauses, and
+   * two variables compared with a WHERE.
+   *
+   * @author shaunpatterson
+   */
+  @Nested
+  class RepeatedRelationshipVariable extends TestHelper {
+    @BeforeEach
+    void createIssueGraph() {
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (a:RepeatedRel {nid: 0}), (b:RepeatedRel {nid: 1}), (c:RepeatedRel {nid: 2}),
+                 (a)-[:RR {rid: 0}]->(b), (b)-[:RR {rid: 1}]->(c), (c)-[:RR {rid: 2}]->(a)"""));
+    }
+
+    /**
+     * The failure the issue is about: the clause cannot match, so it answers no rows.
+     */
+    @Test
+    void aRelationshipVariableRepeatedInOneClauseAnswersNoRows() {
+      assertThat(count("MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN count(*) AS c")).isZero();
+    }
+
+    /**
+     * The same clause, with the rows it must not answer: no row carries an edge twice.
+     */
+    @Test
+    void noRowCarriesTheSameEdgeTwice() {
+      try (final ResultSet rs = database.query("opencypher",
+          "MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN a.nid AS id, b.nid AS b, c.nid AS c, d.nid AS d, r.rid AS rid")) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    /**
+     * The labelled spelling, which the optimizer would otherwise be allowed to plan.
+     */
+    @Test
+    void aLabelledRepeatedVariableAnswersNoRows() {
+      assertThat(count("MATCH (a:RepeatedRel)-[r:RR]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR]->(d:RepeatedRel) RETURN count(*) AS c"))
+          .isZero();
+    }
+
+    /**
+     * The variable-length spelling: the second [r*1..2] was not checked against the list the first one bound, and the
+     * clause answered the whole cross product of the two patterns.
+     */
+    @Test
+    void aVariableLengthVariableRepeatedInOneClauseAnswersNoRows() {
+      assertThat(count("MATCH (a)-[r*1..2]->(b), (c)-[r*1..2]->(d) RETURN count(*) AS c")).isZero();
+    }
+
+    /**
+     * The variable-length spelling with every node labelled, which the planner's optimizer gate let through to the
+     * optimizer, so a check on the step path alone missed it.
+     */
+    @Test
+    void aLabelledVariableLengthVariableRepeatedInOneClauseAnswersNoRows() {
+      assertThat(count("""
+          MATCH (a:RepeatedRel)-[r:RR*1..2]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR*1..2]->(d:RepeatedRel)
+          RETURN count(*) AS c""")).isZero();
+    }
+
+    /**
+     * A variable-length repetition where only one occurrence allows zero hops: the other needs a relationship, so the
+     * list cannot be empty, and a non-empty list cannot be in the row twice.
+     */
+    @Test
+    void aVariableLengthRepetitionWithOneNonEmptyOccurrenceAnswersNoRows() {
+      assertThat(count("MATCH (a)-[r*0..2]->(b), (c)-[r*1..2]->(d) RETURN count(*) AS c")).isZero();
+    }
+
+    /**
+     * Under OPTIONAL MATCH the clause matches nothing, so each input row comes out once with the clause's variables null.
+     */
+    @Test
+    void anOptionalMatchAnswersOneNullRowPerInputRow() {
+      final List<Object[]> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", """
+          MATCH (n:RepeatedRel)
+          OPTIONAL MATCH (n)-[r]->(b), (c)-[r]->(d)
+          RETURN n.nid AS nid, r AS r, b AS b, c AS c, d AS d ORDER BY nid""")) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          rows.add(new Object[] { row.getProperty("nid"), row.getProperty("r"), row.getProperty("b"), row.getProperty("c"),
+              row.getProperty("d") });
+        }
+      }
+      assertThat(rows).hasSize(3);
+      for (int i = 0; i < rows.size(); i++) {
+        assertThat(((Number) rows.get(i)[0]).intValue()).isEqualTo(i);
+        assertThat(rows.get(i)[1]).isNull();
+        assertThat(rows.get(i)[2]).isNull();
+        assertThat(rows.get(i)[3]).isNull();
+        assertThat(rows.get(i)[4]).isNull();
+      }
+    }
+
+    /**
+     * A leading OPTIONAL MATCH that cannot match answers one row of nulls.
+     */
+    @Test
+    void aLeadingOptionalMatchAnswersOneRowOfNulls() {
+      try (final ResultSet rs = database.query("opencypher", "OPTIONAL MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN a AS a, r AS r")) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result row = rs.next();
+        assertThat((Object) row.getProperty("a")).isNull();
+        assertThat((Object) row.getProperty("r")).isNull();
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    /**
+     * The clause answers no row, but a write before it still runs for every row it was handed.
+     */
+    @Test
+    void aWriteBeforeTheClauseStillRunsForEveryRow() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", """
+            UNWIND range(1, 3) AS i
+            CREATE (m:RepeatedRelMarker {i: i})
+            WITH m
+            MATCH (a)-[r]->(b), (c)-[r]->(d)
+            RETURN count(*) AS c""")) {
+          assertThat(((Number) rs.next().getProperty("c")).longValue()).isZero();
+        }
+      });
+      assertThat(count("MATCH (m:RepeatedRelMarker) RETURN count(m) AS c")).isEqualTo(3);
+    }
+
+    /**
+     * The clause is planned to no row without building the scans of its patterns.
+     */
+    @Test
+    void theClauseBuildsNoScan() {
+      try (final ResultSet rs = database.query("opencypher",
+          "PROFILE MATCH (a:RepeatedRel)-[r:RR]->(b:RepeatedRel), (c:RepeatedRel)-[r:RR]->(d:RepeatedRel) RETURN a")) {
+        assertThat(rs.hasNext()).isFalse();
+        final String plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
+        assertThat(plan).contains("NO MATCH");
+        assertThat(plan).doesNotContain("MATCH NODE").doesNotContain("MATCH RELATIONSHIP");
+      }
+    }
+
+    /**
+     * The control: the same variable in two MATCH clauses is two clauses, and both bind the edge once.
+     */
+    @Test
+    void theVariableInTwoClausesAnswersItsRows() {
+      assertThat(count("MATCH (a)-[r]->(b) MATCH (c)-[r]->(d) RETURN count(*) AS c")).isEqualTo(3);
+    }
+
+    /**
+     * The control: two variables compared with a WHERE cannot be the same edge in one clause, and answer no rows.
+     */
+    @Test
+    void twoVariablesComparedAnswerNoRows() {
+      assertThat(count("MATCH (a)-[r]->(b), (c)-[r2]->(d) WHERE r = r2 RETURN count(*) AS c")).isZero();
+    }
+
+    private long count(final String cypher) {
+      try (final ResultSet rs = database.query("opencypher", cypher)) {
+        final Result row = rs.next();
+        return ((Number) row.getProperty("c")).longValue();
+      }
+    }
+  }
+
+  // Regression: #14996
+  /**
+   * Issue #14996: a named shortestPath() / allShortestPaths() path took part in relationship uniqueness against the hops
+   * written after it in the same MATCH, so {@code MATCH p=shortestPath((x)-[*]->(y)), (x)-[r]->(y)} answered no row, while the
+   * same clause with the path unnamed or written second answered one. A shortest path takes part in no relationship uniqueness
+   * with the other patterns of its clause. Expected values are Neo4j 5.26's answers.
+   */
+  @Nested
+  class ShortestPathUniqueness extends TestHelper {
+    private static final String ENDS = "MATCH (x:N {id: 0}), (y:N {id: 1}) ";
+
+    @Test
+    void aHopAfterANamedShortestPathCanBindAnEdgeOfThePath() {
+      oneEdge();
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l"))
+          .containsExactly("1/1");
+      assertThat(rows(ENDS + "MATCH p = allShortestPaths((x)-[*]->(y)), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l"))
+          .containsExactly("1/1");
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y) WHERE length(p) = 1 "
+          + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+      // A relationship variable written inside the shortest path does not bring its edges into the scope either
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l"))
+          .containsExactly("1/1");
+      // Unchanged forms: the path unnamed, and the order swapped
+      assertThat(rows(ENDS + "MATCH shortestPath((x)-[*]->(y)), (x)-[r]->(y) RETURN r.k AS k, 1 AS l")).containsExactly("1/1");
+      assertThat(rows(ENDS + "MATCH (x)-[r]->(y), p = shortestPath((x)-[*]->(y)) RETURN r.k AS k, length(p) AS l"))
+          .containsExactly("1/1");
+    }
+
+    @Test
+    void optionalMatchKeepsTheRowAndStillNullsThePathWhenNothingMatches() {
+      oneEdge();
+      assertThat(rows(ENDS + "OPTIONAL MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l"))
+          .containsExactly("1/1");
+      assertThat(rows(ENDS + "OPTIONAL MATCH p = shortestPath((y)-[*]->(x)), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l"))
+          .containsExactly("null/null");
+    }
+
+    @Test
+    void thePathVariableStaysBoundForLaterClauses() {
+      oneEdge();
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y) WITH p, r "
+          + "MATCH ()-[s]->() WHERE s IN relationships(p) RETURN r.k AS k, s.k AS l")).containsExactly("1/1");
+    }
+
+    @Test
+    void aMultiHopPatternAfterTheShortestPathCanWalkItsEdges() {
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (a:N {id: 0})-[:R {k: 1}]->(b:N {id: 1}), (b)-[:R {k: 2}]->(:N {id: 2})"));
+      assertThat(rows("MATCH (x:N {id: 0}), (z:N {id: 2}) MATCH p = shortestPath((x)-[*]->(z)), (x)-[r]->(m)-[s]->(z) "
+          + "RETURN r.k * 10 + s.k AS k, length(p) AS l")).containsExactly("12/2");
+    }
+
+    @Test
+    void allShortestPathsOverParallelEdgesCombinesWithEveryEdge() {
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (a:N {id: 0})-[:R {k: 1}]->(b:N {id: 1}), (a)-[:R {k: 2}]->(b)"));
+      assertThat(rows(ENDS + "MATCH p = allShortestPaths((x)-[*]->(y)), (x)-[r]->(y) "
+          + "RETURN r.k AS k, relationships(p)[0].k AS l ORDER BY k, l")).containsExactly("1/1", "1/2", "2/1", "2/2");
+    }
+
+    /** The relationship list of an UNNAMED shortest path is kept out of the scope too: only the path variable used to be. */
+    @Test
+    void aHopAfterAnUnnamedShortestPathWithARelationshipVariableCanBindAnEdgeOfThePath() {
+      oneEdge();
+      assertThat(rows(ENDS + "MATCH shortestPath((x)-[rs*]->(y)), (x)-[r]->(y) RETURN r.k AS k, size(rs) AS l"))
+          .containsExactly("1/1");
+      assertThat(rows(ENDS + "MATCH p = allShortestPaths((x)-[rs*]->(y)), (x)-[r]->(y) RETURN r.k AS k, size(rs) AS l"))
+          .containsExactly("1/1");
+    }
+
+    /** A later pattern's WHERE and inline map that read the path or its relationship list still see them bound. */
+    @Test
+    void aPredicateOfALaterPatternReadsTheShortestPath() {
+      oneEdge();
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y) WHERE r.k = length(p) "
+          + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), (x)-[r {k: size(rs)}]->(y) "
+          + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), (x)-[r]->(y) WHERE r IN rs "
+          + "RETURN r.k AS k, length(p) AS l")).containsExactly("1/1");
+    }
+
+    /** The relationship variable of a shortest path stays bound in its clause: a second shortest path cannot name it again. */
+    @Test
+    void aRelationshipVariableOfAShortestPathIsStillBoundInItsClause() {
+      oneEdge();
+      assertThatThrownBy(() -> rows(ENDS + "MATCH p = shortestPath((x)-[rs*]->(y)), q = shortestPath((x)-[rs*]->(y)) "
+          + "RETURN 1 AS k, 1 AS l")).hasMessageContaining("VariableAlreadyBound");
+    }
+
+    /** The hops of the other patterns keep relationship uniqueness among themselves when the clause has a shortest path. */
+    @Test
+    void theOtherPatternsKeepRelationshipUniquenessAmongThemselves() {
+      oneEdge();
+      assertThat(rows(ENDS + "MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y), (x)-[s]->(y) RETURN r.k AS k, s.k AS l"))
+          .isEmpty();
+      assertThat(rows(ENDS + "MATCH (x)-[r]->(y), p = shortestPath((x)-[*]->(y)), (x)-[s]->(y) RETURN r.k AS k, s.k AS l"))
+          .isEmpty();
+    }
+
+    /** An ordinary named path keeps relationship uniqueness with the other patterns of its clause, as on Neo4j. */
+    @Test
+    void anOrdinaryNamedPathKeepsRelationshipUniqueness() {
+      oneEdge();
+      assertThat(rows(ENDS + "MATCH p = (x)-[*]->(y), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l")).isEmpty();
+      assertThat(rows(ENDS + "MATCH p = (x)-[:R]->(y), (x)-[r]->(y) RETURN r.k AS k, length(p) AS l")).isEmpty();
+    }
+
+    private void oneEdge() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:N {id: 0})-[:R {k: 1}]->(:N {id: 1})"));
+    }
+
+    private List<String> rows(final String query) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          rows.add(row.getProperty("k") + "/" + row.getProperty("l"));
+        }
+      }
+      return rows;
+    }
+  }
+
+  /**
+   * Regression tests for GitHub issue #15768: two hops over the types K1 and K2 can walk one relationship when its type extends both,
+   * although neither type extends the other. The optimizer and the count push-downs took the two hops for disjoint and answered
+   * matches that walk the relationship twice.
+   */
+  @Nested
+  class RelationshipOfATypeThatExtendsTheTypesOfTwoHops extends TestHelper {
+    @Override
+    protected void beginTest() {
+      for (final String type : new String[] { "VERTEX TYPE N", "EDGE TYPE K1", "EDGE TYPE K2", "EDGE TYPE E", "EDGE TYPE R" })
+        database.command("sql", "CREATE " + type);
+    }
+
+    // Issue #15768
+    @Test
+    void twoHopsDoNotShareIt() {
+      createBoth();
+      createGraph();
+      assertGraphRows();
+    }
+
+    // Issue #15768
+    @Test
+    void twoHopsDoNotShareItThroughAView() {
+      createBoth();
+      createGraph();
+      final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("commonSubtype").build();
+      try {
+        assertGraphRows();
+      } finally {
+        view.drop();
+      }
+    }
+
+    // Issue #15768
+    @Test
+    void theTypeCanExtendThemThroughOthers() {
+      database.command("sql", "CREATE EDGE TYPE S1 EXTENDS K1");
+      database.command("sql", "CREATE EDGE TYPE BOTH EXTENDS S1, K2");
+      createGraph();
+      assertGraphRows();
+    }
+
+    // Issue #15768
+    @Test
+    void aTypeCreatedAfterThePlanCounts() {
+      final String query = "MATCH (a:N)-[:K1]->(b:N)-[:K2]->(c:N) RETURN a.id, b.id, c.id";
+      final String count = "MATCH (a:N)-[:K1]->(b:N)-[:K2]->(c:N) RETURN count(*)";
+      database.transaction(() -> database.command("opencypher", "CREATE (:N {id: 2})-[:K1]->(:N {id: 1})-[:K2]->(:N {id: 3})").close());
+      for (int i = 0; i < 3; i++) {
+        assertThat(rows(query)).containsExactly("2-1-3");
+        assertThat(rows(count)).containsExactly("1");
+      }
+      createBoth();
+      database.transaction(() -> database.command("opencypher", "MATCH (n:N {id: 1}) CREATE (n)-[:BOTH]->(n)").close());
+      assertThat(rows(query)).containsExactlyInAnyOrder("1-1-3", "2-1-1", "2-1-3");
+      assertThat(rows(count)).containsExactly("3");
+    }
+
+    // Issue #15768
+    @Test
+    void theHopsOfACountWithANegatedPatternDoNotShareIt() {
+      final String end = "(a:N)-[:E]->(b:N)<-[:E]-(c:N)-[:R]->(d:N) WHERE NOT (a)-[:E]->(c) AND a <> c";
+      final String middle = "(a:N)<-[:E]-(b:N)<-[:R]-(c:N)-[:E]->(d:N) WHERE NOT (c)-[:E]->(a) AND a <> d";
+      database.command("sql", "CREATE EDGE TYPE ER EXTENDS E, R");
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (:N {id: 1})-[:E]->(b:N {id: 2})<-[:ER]-(:N {id: 3}), (b)-[:E]->(:N {id: 4})").close());
+      // 3-2 is the one relationship of 3: it would have to be the second hop and the third, or the middle hop and the last
+      assertRows(end);
+      assertRows(middle);
+      database.transaction(() -> database.command("opencypher", "MATCH (c:N {id: 3}) CREATE (c)-[:R]->(:N {id: 5})").close());
+      assertRows(end, "1-2-3-5");
+      assertRows(middle);
+    }
+
+    private void createBoth() {
+      database.command("sql", "CREATE EDGE TYPE BOTH EXTENDS K1, K2");
+    }
+
+    /** A loop on 1 of both types, 2-1 of the first type and 1-3 of the second, and 5-6 of both types apart from them. */
+    private void createGraph() {
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (one:N {id: 1})-[:BOTH]->(one), (:N {id: 2})-[:K1]->(one)-[:K2]->(:N {id: 3}),
+            (:N {id: 5})-[:BOTH]->(:N {id: 6})""").close());
+    }
+
+    private void assertGraphRows() {
+      assertRows("(a:N)-[:K1]->(b:N)-[:K2]->(c:N)", "1-1-3", "2-1-1", "2-1-3");
+      assertRows("(a:N)-[:K1|E]->(b:N)-[:K2|R]->(c:N)", "1-1-3", "2-1-1", "2-1-3");
+      assertRows("(a:N)-[:K2]->(b:N)-[:K1]->(c:N)");
+      // 5-6 would be walked there and back
+      assertRows("(a:N)-[:K1]->(b:N)<-[:K2]-(c:N)", "2-1-1");
+      assertRows("(a:N)-[:K1]->(b:N), (c:N)-[:K2]->(d:N) WHERE a.id = 5 AND c.id = 5");
+      assertRows("(a:N)-[:K1]->(b:N), (c:N)-[:K2]->(d:N) WHERE a.id = 5 AND c.id = 1", "5-6-1-1", "5-6-1-3");
+    }
+
+    /** The pattern has these matches, one string of node ids each, on both paths, and as many when they are only counted. */
+    private void assertRows(final String pattern, final String... expected) {
+      final String nodes = pattern.contains("(d:N)") ? "a.id, b.id, c.id, d.id" : "a.id, b.id, c.id";
+      assertThat(rows("MATCH " + pattern + " RETURN " + nodes)).as(pattern).containsExactlyInAnyOrder(expected);
+      assertThat(rows("MATCH " + pattern + " RETURN count(*)")).as("count of " + pattern).containsExactly("" + expected.length);
+      BothPaths.assertBothPathsAgree(database, "MATCH " + pattern + " RETURN " + nodes, Map.of());
+      BothPaths.assertBothPathsAgree(database, "MATCH " + pattern + " RETURN count(*)", Map.of());
+    }
+
+    private List<String> rows(final String query) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final List<String> values = new ArrayList<>();
+          for (final String name : row.getPropertyNames())
+            values.add(String.valueOf(row.<Object>getProperty(name)));
+          rows.add(String.join("-", values));
+        }
+      }
+      return rows;
     }
   }
 }
