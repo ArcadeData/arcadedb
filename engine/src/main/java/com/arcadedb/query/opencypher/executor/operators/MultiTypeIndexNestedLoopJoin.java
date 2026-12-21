@@ -34,6 +34,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
@@ -44,6 +45,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.LongSupplier;
 
 /**
  * Joins a node pattern onto the rows of the rest of the pattern by seeking, for each row, the indexes of every vertex type its labels
@@ -66,6 +68,9 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
    */
   public record InListJoinKey(String property, InExpression in) {
   }
+
+  /** No bound on the elements of a list read from the row: the steps put none on it either. */
+  private static final LongSupplier NO_SCAN_BOUND = () -> Long.MAX_VALUE;
 
   private final    String                   variable;
   private final    List<String>             labels;
@@ -129,6 +134,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     return new ResultSet() {
       private final NodeByLabelScan.VertexRowFilter rows = new NodeByLabelScan.VertexRowFilter(variable, rightFilter);
       private final MultiTypeNodeLookup lookup = new MultiTypeNodeLookup(context, "MultiTypeIndexNestedLoopJoin");
+      private final ExecutionPlan       plan   = new ExecutionPlan();
       private ResultSet leftResults = null;
       private Result currentLeft = null;
       private Iterator<Identifiable> candidates = null;
@@ -203,7 +209,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
         // the indexes the rows before sought: the seeks of this row are opened as its candidates are read
         if (lookup.getUsedIndexNames() != null)
           usedIndexes = lookup.getUsedIndexNames();
-        candidates = candidatesOf(currentLeft, context, lookup, leftValues);
+        candidates = candidatesOf(currentLeft, context, lookup, plan, leftValues);
       }
 
       @Override
@@ -224,11 +230,43 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     };
   }
 
+  /**
+   * The plan of the pattern for any value of its keys, made by the first left row that has keys and kept for the execution: the types
+   * the labels select, their buckets and their indexes do not change within one, so the rows after it are only asked whether the seeks
+   * of the plan can be keyed by their values (#15778). An index dropped or rebuilt meanwhile is walked in place of its seek by
+   * {@link MultiTypeNodeLookup}, as for a plan made for the row.
+   */
+  private final class ExecutionPlan {
+    private boolean                made;
+    private MultiTypeNodeIndexPlan forAnyValue;
+    private boolean                readableChecked;
+
+    /** The plan for any value, null when no index answers the keys, which no value can change. */
+    private MultiTypeNodeIndexPlan forAnyValue(final CommandContext context) {
+      if (!made) {
+        made = true;
+        final Schema schema = context.getDatabase().getSchema();
+        forAnyValue = inList != null ?
+            MultiTypeNodeIndexPlan.forAnyList(schema, labels, labelDisjunction, inList.property()) :
+            MultiTypeNodeIndexPlan.forAnyValues(schema, labels, labelDisjunction, keys.keySet());
+      }
+      return forAnyValue;
+    }
+
+    /** Refuses a user who may not read a type the plan seeks, once: the access does not change within the execution. */
+    private void checkReadable(final CommandContext context) {
+      if (!readableChecked) {
+        forAnyValue.checkReadable(context.getDatabase());
+        readableChecked = true;
+      }
+    }
+  }
+
   /** The vertices that can match a left row, or null when its WHERE cannot hold. */
   private Iterator<Identifiable> candidatesOf(final Result left, final CommandContext context, final MultiTypeNodeLookup lookup,
-      final Object[] leftValues) {
+      final ExecutionPlan executionPlan, final Object[] leftValues) {
     if (inList != null)
-      return candidatesOfList(left, context, lookup);
+      return candidatesOfList(left, context, lookup, executionPlan);
 
     final Map<String, Object> values = new HashMap<>();
     for (final Map.Entry<String, EquiJoinKey> key : keys.entrySet()) {
@@ -243,6 +281,14 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
       values.put(key.getKey(), value instanceof Float f ? Type.widenFloat(f) : value);
     }
 
+    final MultiTypeNodeIndexPlan forAnyValue = executionPlan.forAnyValue(context);
+    if (forAnyValue == null)
+      return walk(context, lookup);
+    if (forAnyValue.seeksAreKeyableBy(values)) {
+      executionPlan.checkReadable(context);
+      return lookup.open(forAnyValue, values);
+    }
+    // a value one of the seeks cannot be keyed by: the plan of this row leaves the buckets of that index to the walk
     final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.of(context.getDatabase().getSchema(), labels, labelDisjunction, values);
     if (plan != null && plan != MultiTypeNodeIndexPlan.UNKEYABLE) {
       plan.checkReadable(context.getDatabase());
@@ -256,10 +302,18 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
    * walk of the types for a list no index can be keyed by (an element that is a list, a value that is no list, a key of another
    * kind), which the WHERE above decides, as the steps do.
    */
-  private Iterator<Identifiable> candidatesOfList(final Result left, final CommandContext context, final MultiTypeNodeLookup lookup) {
-    final List<Object[]> listKeys = DistinctKeySeek.keysOfList(inList.in(), left, null,
-        () -> Long.MAX_VALUE, OpenCypherQueryEngine.getExpressionEvaluator(), context);
+  private Iterator<Identifiable> candidatesOfList(final Result left, final CommandContext context, final MultiTypeNodeLookup lookup,
+      final ExecutionPlan executionPlan) {
+    final List<Object[]> listKeys = DistinctKeySeek.keysOfList(inList.in(), left, null, NO_SCAN_BOUND,
+        OpenCypherQueryEngine.getExpressionEvaluator(), context);
     if (listKeys != null) {
+      final MultiTypeNodeIndexPlan forAnyValue = executionPlan.forAnyValue(context);
+      if (forAnyValue == null)
+        return walk(context, lookup);
+      if (forAnyValue.seeksAreKeyableByList(listKeys)) {
+        executionPlan.checkReadable(context);
+        return listKeys.isEmpty() ? Collections.emptyIterator() : lookup.openInList(forAnyValue, listKeys);
+      }
       final MultiTypeNodeIndexPlan plan = MultiTypeNodeIndexPlan.ofInList(context.getDatabase().getSchema(), labels, labelDisjunction,
           inList.property(), listKeys);
       if (plan != null && plan != MultiTypeNodeIndexPlan.UNKEYABLE) {
