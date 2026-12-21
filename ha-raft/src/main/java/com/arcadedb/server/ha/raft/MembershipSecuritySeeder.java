@@ -108,6 +108,9 @@ public class MembershipSecuritySeeder implements AutoCloseable {
   /** For a seeder that is told nothing about the capability gate: no peer is ever reported as withholding. */
   private static final Supplier<List<String>> NO_PEER_WITHHOLDING = List::of;
 
+  /** For a seeder that is told nothing about this node's own state: every seed may run. */
+  private static final Supplier<String> NO_SEED_REFUSAL = () -> null;
+
   /** The executor row of a pool that has no worker to report on: no thread, nothing queued, the one slot free. */
   static final PoolStats EMPTY_POOL_STATS = new PoolStats(0, 0, 0, 1, 0L, 0L, 0L);
 
@@ -121,6 +124,13 @@ public class MembershipSecuritySeeder implements AutoCloseable {
    * probe, because it is asked on the capability monitor's own thread.
    */
   private final Supplier<List<String>> peersWithholdingSecurityEntries;
+  /**
+   * Why this node must not publish its own security documents right now, or {@code null} when it may. Asked by every
+   * seed when it RUNS, whoever scheduled it (a configuration change, an admission or catch-up request, the owed-seed
+   * re-run), because a seed carries this node's copies as they are at that moment. In production this is
+   * {@code ArcadeStateMachine.securitySeedRefusal}. Must be cheap and must not throw.
+   */
+  private final Supplier<String> seedRefusal;
   private final Executor         executor;
   /** Non-null only when this instance built its own executor, and is then the same object as {@link #executor}. */
   private final ExecutorService  ownedExecutor;
@@ -249,11 +259,22 @@ public class MembershipSecuritySeeder implements AutoCloseable {
    */
   public MembershipSecuritySeeder(final BooleanSupplier isLeader, final LongSupplier retryBudgetMs,
       final SecuritySeed seed, final Supplier<List<String>> peersWithholdingSecurityEntries) {
+    this(isLeader, retryBudgetMs, seed, peersWithholdingSecurityEntries, NO_SEED_REFUSAL);
+  }
+
+  /**
+   * The production form, also told when this node must not publish its own security documents: see
+   * {@link #seedRefusal}.
+   */
+  public MembershipSecuritySeeder(final BooleanSupplier isLeader, final LongSupplier retryBudgetMs,
+      final SecuritySeed seed, final Supplier<List<String>> peersWithholdingSecurityEntries,
+      final Supplier<String> seedRefusal) {
     final ThreadPoolExecutor owned = createSeedExecutor(this);
     this.isLeader = isLeader;
     this.retryBudgetMs = retryBudgetMs;
     this.seed = seed;
     this.peersWithholdingSecurityEntries = peersWithholdingSecurityEntries;
+    this.seedRefusal = seedRefusal;
     this.executor = owned;
     this.ownedExecutor = owned;
   }
@@ -270,10 +291,18 @@ public class MembershipSecuritySeeder implements AutoCloseable {
   /** The test seam above, with the peers the capability gate is refusing for (issue #13447). */
   MembershipSecuritySeeder(final BooleanSupplier isLeader, final LongSupplier retryBudgetMs,
       final SecuritySeed seed, final Supplier<List<String>> peersWithholdingSecurityEntries, final Executor executor) {
+    this(isLeader, retryBudgetMs, seed, peersWithholdingSecurityEntries, NO_SEED_REFUSAL, executor);
+  }
+
+  /** The test seam above, with the refusal of {@link #seedRefusal}. */
+  MembershipSecuritySeeder(final BooleanSupplier isLeader, final LongSupplier retryBudgetMs,
+      final SecuritySeed seed, final Supplier<List<String>> peersWithholdingSecurityEntries,
+      final Supplier<String> seedRefusal, final Executor executor) {
     this.isLeader = isLeader;
     this.retryBudgetMs = retryBudgetMs;
     this.seed = seed;
     this.peersWithholdingSecurityEntries = peersWithholdingSecurityEntries;
+    this.seedRefusal = seedRefusal;
     this.executor = executor;
     this.ownedExecutor = null;
   }
@@ -541,6 +570,15 @@ public class MembershipSecuritySeeder implements AutoCloseable {
     synchronized (this) {
       lastRunReason = reason;
     }
+    // Asked when the seed RUNS rather than when it is scheduled: the documents are read now, and the state can change
+    // between the two. A refused seed is neither recorded for reuse nor owed: the caller that asked for it is told to
+    // ask again, and the node it was for asks a leader whose documents are confirmed (issue #7833's catch-up).
+    final String refusal = seedRefusal();
+    if (refusal != null) {
+      result.completeExceptionally(new IllegalStateException(refusal));
+      LogManager.instance().log(this, Level.WARNING, "The security seed for %s was not run: %s", reason, refusal);
+      return;
+    }
     try {
       final List<String> failed = seed.seed(retryBudgetMs.getAsLong());
       // What the outcome owes or pays is settled BEFORE the future is completed too (issue #13447): a caller that
@@ -615,6 +653,19 @@ public class MembershipSecuritySeeder implements AutoCloseable {
             + "node to /api/v1/cluster/peer on any other member, or reissue the change, to retry it";
   }
 
+  /**
+   * Why a seed must not run now, or {@code null} when it may. Never a throw: a supplier that fails refuses, since a seed
+   * held back is retried by whoever asked for it, while one run from documents that should not be published is not
+   * taken back.
+   */
+  private String seedRefusal() {
+    try {
+      return seedRefusal.get();
+    } catch (final RuntimeException e) {
+      return "could not read whether this node may seed its security documents: " + e.getMessage();
+    }
+  }
+
   /** The peers the gate is refusing for, never {@code null} and never a throw: it is read to write a log line. */
   private List<String> peersWithholdingSecurityEntries() {
     try {
@@ -669,7 +720,8 @@ public class MembershipSecuritySeeder implements AutoCloseable {
    * scheduled capability round, which is the moment the leader learns that a peer advertises its capabilities
    * again; cheap when nothing is owed, which is nearly always.
    * <p>
-   * Three conditions, each of them a reason the re-run would be wrong or wasted:
+   * Four conditions, each of them a reason the re-run would be wrong or wasted (the fourth, that this node may publish
+   * its documents at all, is {@link #seedRefusal}, and a re-run it holds back is not counted):
    * <ul>
    *   <li><b>no seed is queued or running</b>: its own outcome decides whether anything is still owed;</li>
    *   <li><b>this node leads</b>: a seed publishes the leader's documents, which are the cluster's reference. A node
@@ -709,6 +761,13 @@ public class MembershipSecuritySeeder implements AutoCloseable {
         LogManager.instance().log(this, Level.INFO,
             "This node no longer leads, so it will not run again the security seed for %s that could not commit; "
                 + "the node it was for asks the new leader itself (issue #13447)", reason);
+      return false;
+    }
+    // Before the re-run is counted: a seed this node may not run now is not a failed attempt
+    final String refusal = seedRefusal();
+    if (refusal != null) {
+      LogManager.instance().log(this, Level.FINE, "The security seed for %s is still owed and not run: %s", reason,
+          refusal);
       return false;
     }
     final List<String> withholding = peersWithholdingSecurityEntries();

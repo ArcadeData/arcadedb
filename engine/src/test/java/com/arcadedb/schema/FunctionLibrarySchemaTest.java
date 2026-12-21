@@ -24,7 +24,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
-import com.arcadedb.function.FunctionExecutionException;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.function.FunctionLibraryFactory;
 import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
 import com.arcadedb.function.sql.SQLFunctionDefinition;
@@ -116,7 +116,7 @@ class FunctionLibrarySchemaTest {
     @Test
     void brokenFirstDefinitionLeavesNoEmptyLibraryBehind() {
       assertThatThrownBy(() -> database.command("sql", "define function lib8404broken.bad \"return (\" language js"))
-          .isInstanceOf(FunctionExecutionException.class);
+          .isInstanceOf(CommandParsingException.class);
 
       assertThat(database.getSchema().hasFunctionLibrary("lib8404broken")).isFalse();
 
