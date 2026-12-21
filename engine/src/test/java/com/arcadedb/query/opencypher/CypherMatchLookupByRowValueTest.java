@@ -542,6 +542,72 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     assertBothPathsAgree(database, pin.query());
   }
 
+  /**
+   * A text with more digits than a FLOAT holds ({@code '0.1000000001'}, {@code '+123456789'}) is read by a FLOAT declaration as the
+   * float it rounds to, so it equals the stored value: a hash join keys it by that float reading, not by its double one, and loses no
+   * row the steps find, in a MATCH after UNWIND and in a first MATCH (#15778).
+   */
+  @Test
+  void textsAFloatDeclarationRoundsFindTheirFloat() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND ['0.1000000001', ' 0.1000000001', '+0.1000000001', '1.000000001e-1', '0.1000000001f', '0.1', '+123456789',
+                '123456789', '0.5000000001', 'x', '0.2'] AS k
+        MATCH (n:F {f: k}) RETURN k, n.name""", FLOAT_TEXT_ROWS);
+    assertThat(explain(pin.query())).contains("ValueHashJoin").contains("NodeByLabelScan(n:F)");
+    assertPins(pin);
+
+    final Pin firstMatch = new Pin("MATCH (a:FK), (n:F) WHERE n.f = a.s RETURN a.s, n.name", FLOAT_TEXT_ROWS);
+    assertThat(explain(firstMatch.query())).contains("ValueHashJoin");
+    assertPin(firstMatch);
+    assertBothPathsAgree(database, firstMatch.query());
+
+    // a label disjunction whose other type declares the property DOUBLE: the texts a FLOAT reads apart from their double are paired
+    // with every row, the others with their bucket
+    final List<String> rows = new ArrayList<>(List.of(FLOAT_TEXT_ROWS));
+    rows.add("0.1-htenth");
+    final Pin disjunction = new Pin("MATCH (a:FK), (n:F|H) WHERE n.f = a.s RETURN a.s, n.name", rows.toArray(new String[0]));
+    assertThat(explain(disjunction.query())).contains("ValueHashJoin");
+    assertPin(disjunction);
+    assertBothPathsAgree(database, disjunction.query());
+  }
+
+  /**
+   * A double that narrows to a stored FLOAT equals it, and a hash join pairs them as the steps do; an integer is read against the
+   * FLOAT through its decimal form, so 123456789 and 123456792 find no 1.23456792E8 on either path (#15778).
+   */
+  @Test
+  void numbersThatNarrowToAFloatFindIt() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND [0.1000000001, 0.1, 123456789, 123456792, 0.2] AS k
+        MATCH (n:F {f: k}) RETURN k, n.name""", "0.1000000001-tenth", "0.1-tenth");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+  }
+
+  private static final String[] FLOAT_TEXT_ROWS = { "0.1000000001-tenth", " 0.1000000001-tenth", "+0.1000000001-tenth",
+      "1.000000001e-1-tenth", "0.1000000001f-tenth", "0.1-tenth", "+123456789-big", "123456789-big", "0.5000000001-half" };
+
+  private void createFloatFixture() {
+    database.command("sql", "CREATE VERTEX TYPE F");
+    database.command("sql", "CREATE PROPERTY F.f FLOAT");
+    database.command("sql", "CREATE VERTEX TYPE FK");
+    database.command("sql", "CREATE PROPERTY FK.s STRING");
+    database.command("sql", "CREATE VERTEX TYPE H");
+    database.command("sql", "CREATE PROPERTY H.f DOUBLE");
+    database.transaction(() -> {
+      database.newVertex("F").set("name", "tenth").set("f", 0.1f).save();
+      database.newVertex("F").set("name", "big").set("f", 1.23456792E8f).save();
+      database.newVertex("F").set("name", "half").set("f", 0.5f).save();
+      database.newVertex("F").set("name", "none").save();
+      database.newVertex("H").set("name", "htenth").set("f", 0.1).save();
+      for (final String text : new String[] { "0.1000000001", " 0.1000000001", "+0.1000000001", "1.000000001e-1", "0.1000000001f",
+          "0.1", "+123456789", "123456789", "0.5000000001", "x", "0.2" })
+        database.newVertex("FK").set("s", text).save();
+    });
+  }
+
   /** Nothing keys the node: the input rows are crossed with the type. */
   @Test
   void noKeyIsAProduct() {
