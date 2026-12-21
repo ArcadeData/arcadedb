@@ -175,38 +175,78 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
    * The key of a text out of the canonical shape of a number or a boolean: the text itself, unless a declaration of a number or a
    * boolean reads it as one of its values ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} or {@code '1.5e0'} as
    * DOUBLE, see {@code InlineProperties}), when the Cypher {@code =} with the declared-type conversion can call it equal to a value of
-   * another key: then it cannot be hashed, and the comparison decides (#15778). Only a text made of the characters a number's text
-   * can hold is parsed, so {@code '1st'} or a UUID keeps its own key.
+   * another key: then it cannot be hashed, and the comparison decides (#15778). Whether a text is a number is decided by its shape
+   * alone, so {@code '1st'} or a UUID keeps its own key and nothing is parsed.
    */
   private static Object otherTextKey(final String text) {
     final String trimmed = text.trim();
     if (trimmed.isEmpty())
       return text;
-    if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed))
+    if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed) || readsAsDouble(trimmed))
       return UNHASHABLE;
-    final int start = trimmed.charAt(0) == '-' || trimmed.charAt(0) == '+' ? 1 : 0;
-    if (trimmed.startsWith("NaN", start) || trimmed.startsWith("Infinity", start))
-      return trimmed.length() == start + (trimmed.charAt(start) == 'N' ? 3 : 8) ? UNHASHABLE : text;
-    // Any other number's text starts with a digit or a dot
-    if (start == trimmed.length() || !(trimmed.charAt(start) >= '0' && trimmed.charAt(start) <= '9' || trimmed.charAt(start) == '.'))
-      return text;
-    for (int i = start; i < trimmed.length(); i++)
-      if (!isNumberTextCharacter(trimmed.charAt(i)))
-        return text;
-    try {
-      Double.parseDouble(trimmed);
-      return UNHASHABLE;
-    } catch (final NumberFormatException e) {
-      return text;
+    return text;
+  }
+
+  /**
+   * Whether {@code Double.parseDouble} reads the text, decided by its shape with the grammar of {@code Double.valueOf(String)}: edge
+   * whitespace trimmed as {@code String.trim}, an optional sign, then {@code NaN}, {@code Infinity}, a decimal number
+   * ({@code digits [. digits] | . digits}, an optional exponent {@code e|E [sign] digits}) or a hexadecimal one
+   * ({@code 0x|0X hexdigits [. hexdigits] | 0x|0X . hexdigits}, a mandatory exponent {@code p|P [sign] digits}), the last two
+   * with an optional {@code d|D|f|F} suffix. Nothing is parsed and nothing is thrown.
+   */
+  static boolean readsAsDouble(final String text) {
+    int end = text.length();
+    int i = 0;
+    while (i < end && text.charAt(i) <= ' ')
+      i++;
+    while (end > i && text.charAt(end - 1) <= ' ')
+      end--;
+    if (i == end)
+      return false;
+    if (text.charAt(i) == '+' || text.charAt(i) == '-')
+      i++;
+    if (text.startsWith("NaN", i))
+      return i + 3 == end;
+    if (text.startsWith("Infinity", i))
+      return i + 8 == end;
+    if (end > i && (text.charAt(end - 1) == 'd' || text.charAt(end - 1) == 'D' || text.charAt(end - 1) == 'f' || text.charAt(end - 1) == 'F'))
+      end--;
+    final boolean hex = end - i > 1 && text.charAt(i) == '0' && (text.charAt(i + 1) == 'x' || text.charAt(i + 1) == 'X');
+    if (hex)
+      i += 2;
+    int digits = 0;
+    while (i < end && isDigit(text.charAt(i), hex)) {
+      i++;
+      digits++;
     }
+    if (i < end && text.charAt(i) == '.') {
+      i++;
+      while (i < end && isDigit(text.charAt(i), hex)) {
+        i++;
+        digits++;
+      }
+    }
+    if (digits == 0)
+      return false;
+    if (i == end)
+      return !hex;
+    final char exponent = text.charAt(i);
+    if (hex ? exponent != 'p' && exponent != 'P' : exponent != 'e' && exponent != 'E')
+      return false;
+    i++;
+    if (i < end && (text.charAt(i) == '+' || text.charAt(i) == '-'))
+      i++;
+    if (i == end)
+      return false;
+    while (i < end)
+      if (!isDigit(text.charAt(i++), false))
+        return false;
+    return true;
   }
 
-  /** A character of the text of a number Double.parseDouble reads: digits, sign, dot, exponent, the hexadecimal form and the suffixes. */
-  private static boolean isNumberTextCharacter(final char c) {
-    return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' || c == '.' || c == '+' || c == '-' || c == 'x'
-        || c == 'X' || c == 'p' || c == 'P';
+  private static boolean isDigit(final char c, final boolean hex) {
+    return c >= '0' && c <= '9' || hex && (c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F');
   }
-
 
   /**
    * The key of a text: the key of the number or boolean it spells, or the text itself. A text is only parsed when it has
