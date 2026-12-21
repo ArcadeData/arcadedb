@@ -28,6 +28,7 @@ function searchInGraph() {
     for (let i in globalCy.elements()) {
       let el = globalCy.elements()[i];
       if (!el.data) continue;
+      if (graphFilterIsHidden(el)) continue;
 
       let data = el.data();
 
