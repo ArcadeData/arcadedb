@@ -396,6 +396,8 @@ public class LocalSchema implements Schema {
   // the schemas published since: what the manifest of dropped files has to list. Most are in the queue of the file manager too; one the
   // open could not delete, or refused to, is only here. Guarded by this monitor
   private final       Map<Path, List<String>>                publishedDrops                = new LinkedHashMap<>();
+  // How many of the schemas saved since a drop was published its entry keeps the checksum of, the most recent ones
+  static final        int                                    CHECKSUMS_KEPT_PER_DROP       = 16;
   // The files the manifest on disk lists, which the next open deletes: no file may be created at one of them. Guarded by this monitor
   private final       Set<Path>                              dropsInManifest               = new HashSet<>();
   // #10046: per type, the definitions of the bucket indexes whose file the last load refused for a missing header page,
@@ -7470,12 +7472,8 @@ public class LocalSchema implements Schema {
     final String checksum = DroppedFilesManifest.checksumOf(latestSchema.getBytes(StandardCharsets.UTF_8));
     final Path directory = absoluteDatabasePath();
     final List<DroppedFilesManifest.Entry> entries = new ArrayList<>(drops.size());
-    for (final Map.Entry<Path, List<String>> drop : drops.entrySet()) {
-      final List<String> checksums = new ArrayList<>(drop.getValue());
-      if (!checksums.contains(checksum))
-        checksums.add(checksum);
-      entries.add(DroppedFilesManifest.Entry.of(directory, drop.getKey(), checksums));
-    }
+    for (final Map.Entry<Path, List<String>> drop : drops.entrySet())
+      entries.add(DroppedFilesManifest.Entry.of(directory, drop.getKey(), withChecksum(drop.getValue(), checksum)));
 
     FailPoints.hit(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST);
     DroppedFilesManifest.write(directory, entries);
@@ -7493,10 +7491,11 @@ public class LocalSchema implements Schema {
     final FileManager fileManager = database.getFileManager();
     if (everyDropIsPublished)
       for (final Path path : fileManager.getPendingDrops())
-        publishedDrops.put(path, List.of());
-    // The schemas before this one are not on disk any more: one checksum is enough, whatever the number of saves a file outlives
-    final List<String> checksums = List.of(schemaChecksum);
-    publishedDrops.replaceAll((path, previous) -> checksums);
+        // A file still queued from an earlier publication (its deletion failed) keeps the evidence it has
+        publishedDrops.putIfAbsent(path, List.of());
+    // Every schema saved since the publication is kept, not only the one on disk: a copy that took schema.json between two saves finds
+    // the checksum of the one it took (see droppedFilesNotNamedBy). None of them names the file, since a path taken again leaves the map
+    publishedDrops.replaceAll((path, previous) -> withChecksum(previous, schemaChecksum));
 
     FailPoints.hit(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED);
 
@@ -7505,6 +7504,20 @@ public class LocalSchema implements Schema {
     if (everyDropIsPublished && database.getEmbedded() instanceof LocalDatabase local && local.isWriteLockedByCurrentThread())
       fileManager.deletePendingDrops();
     forgetDeletedDrops();
+  }
+
+  /**
+   * {@code checksums} with {@code checksum} last, keeping the {@link #CHECKSUMS_KEPT_PER_DROP} most recent: the evidence a copy taken
+   * while a few saves ran needs, without a list that grows with every save a file that cannot be deleted outlives.
+   */
+  private static List<String> withChecksum(final List<String> checksums, final String checksum) {
+    if (checksums.contains(checksum))
+      return checksums;
+    final int from = Math.max(0, checksums.size() + 1 - CHECKSUMS_KEPT_PER_DROP);
+    final List<String> result = new ArrayList<>(checksums.size() + 1 - from);
+    result.addAll(checksums.subList(from, checksums.size()));
+    result.add(checksum);
+    return List.copyOf(result);
   }
 
   /**
@@ -8092,9 +8105,10 @@ public class LocalSchema implements Schema {
    * that finishes a drop: a file is left out only when its checksums, the ones of the schemas known not to name it, carry the one of
    * the archived schema. So a file the archived schema names is never left out, whenever the drop was published.
    * <p>
-   * The checksums of a drop are replaced by the one of each new save, so {@code takenBefore} and {@code takenAfter} are
-   * {@link #getPublishedDrops()} right before and right after the copy: one of them knows the archived schema unless two saves ran,
-   * one on each side of the copy. Then the file is archived, which the restored database deletes or ignores, rather than left out.
+   * The checksums of a drop are those of every schema saved since its publication, the {@link #CHECKSUMS_KEPT_PER_DROP} most recent,
+   * so {@code takenAfter}, {@link #getPublishedDrops()} right after the copy, knows the archived schema however many saves ran around
+   * the copy, short of that many; {@code takenBefore}, taken right before it, knows it when the drop was released in between. A file
+   * neither knows is archived rather than left out.
    *
    * @param schemaJson the bytes archived, {@code null} when there is no {@code schema.json}
    */

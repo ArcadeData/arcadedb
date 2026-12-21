@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -203,6 +204,50 @@ class BackupLeavesOutADroppedSealedStoreTest {
     final List<String> archived = entriesOf(BACKUP_FILE);
     assertThat(archived).as("the scan still reaches the sealed store of a live type").contains("Kept_shard_0.ts.sealed");
     assertThat(archived).doesNotContain(DROPPED);
+    TestHelper.checkActiveDatabases();
+  }
+
+  /**
+   * Two saves straddle the moment schema.json is taken, long after the drop was published: each gives the schema a new checksum, so the
+   * published drops taken before the capture and those taken after it name a checksum each, neither of them the archived one's. The
+   * evidence of every schema saved since the publication is kept, so the archived one is found and the leftover is left out; archived,
+   * it would keep the restored database from creating the type again.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void twoSavesAroundTheSchemaCaptureStillLeaveOutTheSealedFile(final boolean snapshot) throws Exception {
+    GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(snapshot);
+
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      createWithSamples(database, "Kept");
+      createWithSamples(database, "Doomed");
+      dropLeavingItsSealedFile(database, "Doomed");
+      assertThat(Path.of(DATABASE_PATH, DROPPED)).as("the leftover the backup must leave out").exists();
+      final AtomicInteger saves = new AtomicInteger();
+      FullBackupFormat.beforeSchemaCapturedForTesting = () -> {
+        save(database);
+        saves.incrementAndGet();
+      };
+      FullBackupFormat.afterSchemaCapturedForTesting = () -> {
+        save(database);
+        saves.incrementAndGet();
+      };
+
+      new Backup(database, BACKUP_FILE).setVerboseLevel(0).backupDatabase();
+
+      assertThat(saves).as("a save on each side of the capture").hasValue(2);
+    }
+
+    final List<String> archived = entriesOf(BACKUP_FILE);
+    assertThat(archived).as("the scan still reaches the sealed store of a live type").contains("Kept_shard_0.ts.sealed");
+    assertThat(archived).doesNotContain(DROPPED);
+
+    new Restore(BACKUP_FILE, RESTORED_PATH).setVerboseLevel(0).restoreDatabase();
+    try (final DatabaseFactory factory = new DatabaseFactory(RESTORED_PATH); final Database restored = factory.open()) {
+      restored.command("sql", TS_DDL.formatted("Doomed")).close();
+      assertThat(count(restored, "Doomed")).isZero();
+      assertThat(count(restored, "Kept")).isEqualTo(100);
+    }
     TestHelper.checkActiveDatabases();
   }
 
