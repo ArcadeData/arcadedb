@@ -3897,14 +3897,22 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * names the new file, so it never overlaps a schema change of another thread: the save of the swap is then not postponed by that
    * change, and a commit the change makes does not land in a file the schema on disk does not name. Never waits, because the
    * compaction holds the commit lock of the index, and can run on a worker of the asynchronous executor or hold the recording
-   * session of an HA leader: a schema change waits for all of these while it has the exclusive lock.
+   * session of an HA leader: a schema change waits for all of these while it has the exclusive lock. With locking off
+   * ({@code arcadedb.backup.enabled=false}) the lock excludes nothing, and {@link LocalSchema#beginIndexSwap()} gives the same exclusion:
+   * the swap gives up while a schema change of another thread is open, and a change that starts during the swap waits for its end.
    *
-   * @return {@code false} when another thread has the exclusive lock: the compaction gives up its round and calls
+   * @return {@code false} when another thread has the exclusive lock, or a schema change open: the compaction gives up its round and calls
    * {@link #retryCompaction} once the index can be scheduled again
    */
   public boolean tryLockForIndexSwap() {
     FailPoints.hit(FailPoints.INDEX_BEFORE_SWAP);
     if (!tryReadLock()) {
+      FailPoints.hit(FailPoints.INDEX_SWAP_REFUSED);
+      return false;
+    }
+    // Locking off, the shared lock excludes nothing: the schema keeps the changes of other threads out of the swap itself
+    if (!schema.beginIndexSwap()) {
+      releaseReadLock();
       FailPoints.hit(FailPoints.INDEX_SWAP_REFUSED);
       return false;
     }
@@ -3914,6 +3922,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     } catch (final RuntimeException | Error e) {
       // An Error too (an assertion of a test hook): the caller never gets the lock to release, and a reader holding it refuses every
       // later exclusive lock on this thread
+      schema.endIndexSwap();
       releaseReadLock();
       throw e;
     }
@@ -3921,7 +3930,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /** Releases the lock {@link #tryLockForIndexSwap()} took. */
   public void unlockAfterIndexSwap() {
-    releaseReadLock();
+    try {
+      schema.endIndexSwap();
+    } finally {
+      releaseReadLock();
+    }
   }
 
   /**

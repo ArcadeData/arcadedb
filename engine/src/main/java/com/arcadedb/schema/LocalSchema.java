@@ -398,6 +398,8 @@ public class LocalSchema implements Schema {
   private final       Map<Path, List<String>>                publishedDrops                = new LinkedHashMap<>();
   // How many of the schemas saved since a drop was published its entry keeps the checksum of, the most recent ones
   static final        int                                    CHECKSUMS_KEPT_PER_DROP       = 16;
+  // #14339: the threads swapping the result of an index compaction in, see beginIndexSwap(). Guarded by this monitor
+  private final       List<Thread>                           indexSwapThreads              = new ArrayList<>(2);
   // The files the manifest on disk lists, which the next open deletes: no file may be created at one of them. Guarded by this monitor
   private final       Set<Path>                              dropsInManifest               = new HashSet<>();
   // #10046: per type, the definitions of the bucket indexes whose file the last load refused for a missing header page,
@@ -7571,6 +7573,34 @@ public class LocalSchema implements Schema {
    * Whether a schema change of another thread is running, so that the schema a thread without the database write lock saves now can
    * still name the files that change has queued. Asked under this monitor, which the change takes to start and for its own save.
    */
+  /**
+   * Starts the swap of an index compaction (issue #14339), unless a schema change of another thread is open: the save of the swap would
+   * be postponed to the end of that change, and the commits made in between would go to a file the schema on disk does not name. A
+   * change that starts during the swap waits for {@link #endIndexSwap()}. The database lock the swap takes does the same, except when
+   * locking is off.
+   *
+   * @return {@code false} when a schema change of another thread is open: nothing was started
+   */
+  public synchronized boolean beginIndexSwap() {
+    if (isFrameOpenOnAnotherThread())
+      return false;
+    indexSwapThreads.add(Thread.currentThread());
+    return true;
+  }
+
+  /** Ends the swap {@link #beginIndexSwap()} started, letting in a schema change that waits for it. */
+  public synchronized void endIndexSwap() {
+    indexSwapThreads.remove(Thread.currentThread());
+    notifyAll();
+  }
+
+  private boolean isIndexSwapInProgressOnAnotherThread() {
+    for (final Thread thread : indexSwapThreads)
+      if (thread != Thread.currentThread())
+        return true;
+    return false;
+  }
+
   private boolean isFrameOpenOnAnotherThread() {
     final Thread writer = bucketMapsWriter;
     return writer != null && writer != Thread.currentThread();
@@ -7756,6 +7786,10 @@ public class LocalSchema implements Schema {
         // UNDER THIS MONITOR, THE ORDER EVERY SAVE UNDER THE WRITE LOCK USES (#7457): A SAVE OF ANOTHER THREAD THAT IS
         // REBUILDING THE BUCKET MAPS FINISHES PUBLISHING THEM BEFORE THIS FRAME CHANGES A TYPE (issue #13696)
         synchronized (this) {
+          // #14339: NOR DURING THE SWAP OF AN INDEX COMPACTION OF ANOTHER THREAD, WHICH THE DATABASE LOCK DOES NOT KEEP OUT WHEN
+          // LOCKING IS OFF (arcadedb.backup.enabled=false): ITS SAVE WOULD WAIT FOR THE END OF THIS FRAME
+          while (isIndexSwapInProgressOnAnotherThread())
+            wait();
           bucketMapsWriter = Thread.currentThread();
         }
         recordingThread = Thread.currentThread();

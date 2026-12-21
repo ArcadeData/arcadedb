@@ -394,6 +394,59 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(database.getSchema().existsType("Other")).isTrue();
   }
 
+  /**
+   * With the locks off ({@code arcadedb.backup.enabled=false}) the shared lock of the swap excludes nothing: the swap still gives up while
+   * a schema change of another thread is open, or its save would be postponed to the end of that change, with the commits in between
+   * going to a file the schema on disk does not name.
+   */
+  @Test
+  void withTheLocksOffACompactionDuringASchemaChangeDoesNotSwap() throws Exception {
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    reopenDatabase();
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+
+    during(Change.PLAIN_FRAME, () -> {
+      assertThat(join(start(() -> kept.scheduleCompaction() && kept.compact()))).as("a compaction swapped").isFalse();
+      assertThat(filesOf(kept)).isEqualTo(oldFiles);
+    });
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(RECORDS);
+  }
+
+  /** With the locks off, a schema change that starts during a swap waits for it, as it waits for the shared lock with the locks on. */
+  @Test
+  void withTheLocksOffASchemaChangeThatStartsDuringASwapWaitsForIt() throws Exception {
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    reopenDatabase();
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+    final AtomicReference<Task<Boolean>> change = new AtomicReference<>();
+    FailPoints.arm(FailPoints.INDEX_SWAP_LOCKED, point -> {
+      if (change.get() != null)
+        return;
+      change.set(start(() -> {
+        database.getSchema().createDocumentType("Other");
+        return true;
+      }));
+      await().atMost(HANG).until(() -> change.get().thread().getState() == Thread.State.WAITING);
+      assertThat(database.getSchema().existsType("Other")).isFalse();
+    });
+    final IndexInternal bucketIndex = kept.getIndexesOnBuckets()[0];
+
+    assertThat(join(start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact()))).isTrue();
+    assertThat(join(change.get())).isTrue();
+
+    assertThat(bucketIndex.getMostRecentFileName()).isNotEqualTo(oldFiles.getFirst());
+    assertThat(filesInTheSchemaFile("Kept")).containsExactlyInAnyOrderElementsOf(filesOf(kept));
+    assertThat(database.getSchema().existsType("Other")).isTrue();
+  }
+
   @Test
   void aVectorCompactionDuringASchemaChangeKeepsTheDataFileTheSchemaNames() throws Exception {
     database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 1").close();
