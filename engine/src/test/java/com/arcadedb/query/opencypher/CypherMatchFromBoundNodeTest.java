@@ -76,6 +76,10 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
   static final Pin REUSED_ACROSS = new Pin("""
       MATCH (a:A {id: 3})-[r:R]->(m) WITH a, r, m
       MATCH (a)-[s:R]->(n) RETURN r.n, s.n""", "8-8");
+  static final Pin REUSED_IN_ONE_RUN = new Pin("""
+      MATCH (a:A {id: 2}) WITH a
+      MATCH (a)-[r:R]->(m), (a)-[q:R]->(o) MATCH (a)-[s:R]->(n), (a)-[t:R]->(p) RETURN r.n, q.n, s.n, t.n""",
+      "5-6-5-6", "5-6-6-5", "6-5-5-6", "6-5-6-5");
   static final Pin DISTINCT_WITHIN = new Pin("""
       MATCH (a:A {id: 1}) WITH a
       MATCH (a)-[r:R]->(b)<-[s:R]-(a) RETURN r.n, s.n""", "1-2", "2-1");
@@ -176,7 +180,7 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
       MATCH (b:B)-[:S]->(c) RETURN b.id, c.id""", "30-20");
 
   static final List<Pin> ALL = List.of(TWO_PARTS_ONE_CHAIN, DISTINCT_INSIDE_THE_RUN, SUBTYPE_LABEL, LABEL_DISJUNCTION,
-      LABEL_OF_A_REACHED_NODE, NOT_A_NODE, NOT_A_NODE_ALONE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, DISTINCT_WITHIN,
+      LABEL_OF_A_REACHED_NODE, NOT_A_NODE, NOT_A_NODE_ALONE, NOT_THE_LABEL, DUPLICATE_INPUT, REUSED_ACROSS, REUSED_IN_ONE_RUN, DISTINCT_WITHIN,
       LATER_CLAUSES, WITH_ALIAS, WITH_DISTINCT, WITH_AGGREGATE, WITH_ORDER_SKIP_LIMIT, WITH_WHERE, BOTH_ENDS_BOUND, CLOSES_A_CYCLE,
       FROM_THE_UNBOUND_END, TWO_HOPS, VARIABLE_LENGTH, UNDIRECTED, ALONE, ALONE_WITH_LABEL, WHERE_READS_CARRIED,
       WHERE_READS_ONLY_INPUT, TWO_BOUND_NODES, THREE_SEGMENTS, NO_INPUT_ROWS, UNWIND_COLLECT, FROM_OPTIONAL_MATCH);
@@ -228,6 +232,7 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
   @Test
   void aRelationshipOfAnEarlierMatchIsWalkedAgain() {
     assertPin(REUSED_ACROSS);
+    assertPin(REUSED_IN_ONE_RUN);
     assertPin(DISTINCT_WITHIN);
   }
 
