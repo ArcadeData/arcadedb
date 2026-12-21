@@ -150,18 +150,27 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
       final int pages = compacted.getTotalPages();
       final AtomicReference<Thread> compactor = new AtomicReference<>();
       final AtomicBoolean held = new AtomicBoolean();
-      // The first page of the round the flush thread writes waits until the round is over, or waits for that very write
+      final AtomicBoolean synchronousWriteSeen = new AtomicBoolean();
       PageManager.setPageWriteFaultInjector(pageId -> {
-        if (pageId.getFileId() == compacted.getFileId() && pageId.getPageNumber() >= pages
-            && Thread.currentThread() instanceof PageManagerFlushThread && held.compareAndSet(false, true))
+        if (pageId.getFileId() != compacted.getFileId() || pageId.getPageNumber() < pages)
+          return;
+        final Thread current = Thread.currentThread();
+        if (current instanceof PageManagerFlushThread && held.compareAndSet(false, true))
+          // The first page of the round the flush thread writes waits until the round is over, or waits for that very write
           await().atMost(HANG).until(() -> {
             final Thread thread = compactor.get();
-            return thread != null && (thread.getState() == Thread.State.TERMINATED || isWaitingForTheFlushCycle(thread));
+            return thread.getState() == Thread.State.TERMINATED || isWaitingForTheFlushCycle(thread);
           });
+        else if (current == compactor.get() && synchronousWriteSeen.compareAndSet(false, true))
+          // The first synchronous write of the round (finishSeries) waits for the flush thread to hold a queued page: written
+          // first, it would take every queued copy out of the pipeline before the flush thread got one
+          await().atMost(HANG).untilTrue(held);
       });
       try {
-        final Task<Boolean> round = start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact());
-        compactor.set(round.thread());
+        final Task<Boolean> round = start(() -> {
+          compactor.set(Thread.currentThread());
+          return bucketIndex.scheduleCompaction() && bucketIndex.compact();
+        });
         assertThat(join(round)).as("a compaction swapped").isFalse();
         // Behind the held write in the pipeline: flushed, it is past that write and the page count that follows it
         database.transaction(() -> database.newDocument("Other").save());
