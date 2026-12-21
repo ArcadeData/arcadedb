@@ -244,8 +244,10 @@ public class LSMTreeIndexCompactor {
         // later load reported as "File with id N was not found" and served without its sub-index
         throw e;
       // Drain in-flight flushes of the orphan pages FIRST: the flush path's updatePageCount would otherwise
-      // race this rollback and re-raise the count right after it was reset.
-      mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreFlushed(mutableIndex.getDatabase());
+      // race this rollback and re-raise the count right after it was reset. The cycle in progress too (issue #14339): finishSeries
+      // writes the data pages of a series again synchronously, which takes their queued copies out of the pending count but not one
+      // the flush thread is writing
+      mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase());
       compactedIndex.rollbackPageCountTo(preCompactionPages);
       // #5517: the rolled-back page range is reused by the next round, so a filter published for a series that lived
       // there must go with it - the new series at the same root page would otherwise be filtered by the old one's keys.

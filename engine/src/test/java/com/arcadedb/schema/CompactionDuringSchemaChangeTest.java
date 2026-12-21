@@ -24,6 +24,8 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
+import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.PageManagerFlushThread;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
@@ -49,6 +51,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -120,6 +123,60 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(local.executeInWriteLock(() -> true)).as("the exclusive lock is free for this thread").isTrue();
     database.getSchema().createDocumentType("AfterTheError");
     assertThat(database.getSchema().existsType("AfterTheError")).isTrue();
+  }
+
+  /**
+   * The round that gives up rolls the page count of the compacted file back. A data page of its series that the flush thread is still
+   * writing once finishSeries wrote it again synchronously is no longer counted as pending, so the rollback did not wait for it, and its
+   * write raised the count again: the next round published the pages of the one that gave up (CI failure of
+   * {@link #aRoundThatGivesUpLeavesTheCompactedFileAsItWas}).
+   */
+  @Test
+  void aPageOfTheRoundThatGivesUpWrittenLateDoesNotRaiseThePageCountAgain() throws Exception {
+    createIndexed("Kept");
+    database.getSchema().createDocumentType("Other");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    assertThat(kept.scheduleCompaction() && kept.compact()).isTrue();
+    database.transaction(() -> insert("Kept", RECORDS, RECORDS));
+    final LSMTreeIndex bucketIndex = (LSMTreeIndex) kept.getIndexesOnBuckets()[0];
+    final String oldFile = bucketIndex.getMostRecentFileName();
+    final LSMTreeIndexCompacted compacted = bucketIndex.getMutableIndex().getSubIndex();
+
+    during(Change.PLAIN_FRAME, () -> {
+      flushed();
+      final int pages = compacted.getTotalPages();
+      final AtomicReference<Thread> compactor = new AtomicReference<>();
+      final AtomicBoolean held = new AtomicBoolean();
+      // The first page of the round the flush thread writes waits until the round is over, or waits for that very write
+      PageManager.setPageWriteFaultInjector(pageId -> {
+        if (pageId.getFileId() == compacted.getFileId() && pageId.getPageNumber() >= pages
+            && Thread.currentThread() instanceof PageManagerFlushThread && held.compareAndSet(false, true))
+          await().atMost(HANG).until(() -> {
+            final Thread thread = compactor.get();
+            return thread != null && (thread.getState() == Thread.State.TERMINATED || isWaitingForTheFlushCycle(thread));
+          });
+      });
+      try {
+        final Task<Boolean> round = start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact());
+        compactor.set(round.thread());
+        assertThat(join(round)).as("a compaction swapped").isFalse();
+        // Behind the held write in the pipeline: flushed, it is past that write and the page count that follows it
+        database.transaction(() -> database.newDocument("Other").save());
+        flushed();
+      } finally {
+        PageManager.setPageWriteFaultInjector(null);
+      }
+
+      assertThat(held).as("the flush thread wrote a page of the round").isTrue();
+      assertThat(compacted.getTotalPages()).as("the page count of the compacted file").isEqualTo(pages);
+    });
+
+    // The round that gave up is repeated by itself once the change is over
+    await().atMost(HANG).until(() -> !bucketIndex.getMostRecentFileName().equals(oldFile) && !bucketIndex.isCompacting());
+    assertThat(kept.countEntries()).isEqualTo(2 * RECORDS);
+    reopenDatabase();
+    assertThat(index("Kept[id]").countEntries()).isEqualTo(2 * RECORDS);
   }
 
   @Test
@@ -393,6 +450,13 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
   }
 
   private record Task<T>(Thread thread, FutureTask<T> result) {
+  }
+
+  private static boolean isWaitingForTheFlushCycle(final Thread thread) {
+    for (final StackTraceElement frame : thread.getStackTrace())
+      if (frame.getMethodName().equals("waitForTheCycleInProgressUntil"))
+        return true;
+    return false;
   }
 
   @FunctionalInterface

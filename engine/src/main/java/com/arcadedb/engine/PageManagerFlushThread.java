@@ -200,6 +200,8 @@ public class PageManagerFlushThread extends Thread {
   private final        ConcurrentHashMap<PageId, long[]>          syncWrittenVersions = new ConcurrentHashMap<>();
   // Flush cycles completed by run(): see syncWrittenVersions
   private volatile     long                                       flushCycles         = 0;
+  // Whether run() waits for a batch, holding none: see waitForTheCycleInProgressUntil
+  private volatile     boolean                                    waitingForABatch;
 
   /**
    * Maximum bytes of dirty pages that may sit deferred (in {@link #deferredByDatabase}) while flushing is
@@ -789,7 +791,13 @@ public class PageManagerFlushThread extends Thread {
     // flushing would have RELIEVED the heap rather than added to it. The cap now throttles the committers of the
     // suspended databases directly, before that lock is taken - see awaitDeferredBacklogUnderCap - and this thread
     // always drains.
-    final PagesToFlush pagesToFlush = queue.poll(timeout, TimeUnit.MILLISECONDS);
+    final PagesToFlush pagesToFlush;
+    waitingForABatch = true;
+    try {
+      pagesToFlush = queue.poll(timeout, TimeUnit.MILLISECONDS);
+    } finally {
+      waitingForABatch = false;
+    }
 
     if (pagesToFlush != null) {
       // A slot of THIS batch's database is free again (issue #6281): give it back and admit a committer waiting for
@@ -1207,6 +1215,24 @@ public class PageManagerFlushThread extends Thread {
       suspended.merge(database, 1, Integer::sum);
       return true;
     }
+  }
+
+  /**
+   * Waits for the end of the flush cycle in progress, unless this thread is waiting for a batch and so holds none (issue #14339). The
+   * copies a synchronous write could not take out of the pipeline, the ones of the batch being written or polled and not yet published
+   * (see {@link #detachCopiesSupersededBy}), belong to that cycle at the latest, and they are written without being counted as pending:
+   * {@link #waitAllPagesOfDatabaseAreFlushed} can return before one of them is on disk and has raised the page count of its file.
+   *
+   * @return {@code false} when the deadline came first
+   */
+  boolean waitForTheCycleInProgressUntil(final long deadlineMillis) throws InterruptedException {
+    final long cycle = flushCycles;
+    while (flushCycles == cycle && !waitingForABatch && isAlive()) {
+      if (System.currentTimeMillis() >= deadlineMillis)
+        return false;
+      Thread.sleep(1);
+    }
+    return true;
   }
 
   public void waitForCurrentFlushToComplete(final Database database) throws InterruptedException {
