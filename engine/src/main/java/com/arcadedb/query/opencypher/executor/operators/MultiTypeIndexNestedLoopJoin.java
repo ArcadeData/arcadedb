@@ -23,6 +23,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.executor.steps.MultiTypeNodeIndexPlan;
 import com.arcadedb.query.opencypher.executor.steps.MultiTypeNodeLookup;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -32,6 +33,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Type;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -56,6 +58,9 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
   private final    BooleanExpression        rightFilter;
   /** The indexes the last execution sought, null when it sought none: shown by {@link #explain}. */
   private volatile String                   usedIndexes;
+  /** The keys the join decides, see {@link #decideKeys}, and the comparison each was written as; null when it decides none. */
+  private          EquiJoinKey[]            decidedKeys;
+  private          ComparisonExpression[]   decidedComparisons;
 
   public MultiTypeIndexNestedLoopJoin(final PhysicalOperator left, final String variable, final Map<String, EquiJoinKey> keys,
       final BooleanExpression rightFilter, final double estimatedCost, final long estimatedCardinality) {
@@ -63,6 +68,25 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
     this.variable = variable;
     this.keys = keys;
     this.rightFilter = rightFilter;
+  }
+
+  /**
+   * Makes the join decide the keys read from the left row (#15778), by property: each is evaluated once per left row, as the steps
+   * resolve an inline value once per row (#12179), and every row the join hands on holds it by the Cypher {@code =} it was written as,
+   * so the WHERE above does not evaluate it again. A property with no comparison is a key the join does not decide.
+   */
+  public void decideKeys(final Map<String, ComparisonExpression> comparisons) {
+    final List<EquiJoinKey> decided = new ArrayList<>();
+    final List<ComparisonExpression> written = new ArrayList<>();
+    for (final Map.Entry<String, EquiJoinKey> key : keys.entrySet()) {
+      final ComparisonExpression comparison = comparisons.get(key.getKey());
+      if (comparison != null) {
+        decided.add(key.getValue());
+        written.add(comparison);
+      }
+    }
+    decidedKeys = decided.isEmpty() ? null : decided.toArray(new EquiJoinKey[0]);
+    decidedComparisons = decided.isEmpty() ? null : written.toArray(new ComparisonExpression[0]);
   }
 
   public String getVariable() {
@@ -79,15 +103,26 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
       private Result currentLeft = null;
       private Iterator<Identifiable> candidates = null;
       private Result pending = null;
+      // The row handed on next, when the join decides its keys and so merged it to test them
+      private Result pendingMerged = null;
+      // The values the decided keys evaluated to on the current left row
+      private final Object[] leftValues = decidedKeys != null ? new Object[decidedKeys.length] : null;
       private boolean finished = false;
 
       @Override
       public boolean hasNext() {
         while (pending == null && !finished) {
           guard.check();
-          if (candidates != null && candidates.hasNext())
+          if (candidates != null && candidates.hasNext()) {
             pending = matching(candidates.next());
-          else
+            if (pending != null && leftValues != null) {
+              final Result merged = merge(pending);
+              if (EquiJoinKey.holds(decidedKeys, decidedComparisons, leftValues, merged, context))
+                pendingMerged = merged;
+              else
+                pending = null;
+            }
+          } else
             openNextLeftRow();
         }
         return pending != null;
@@ -99,8 +134,16 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
           throw new NoSuchElementException();
         final Result right = pending;
         pending = null;
+        if (pendingMerged != null) {
+          final Result merged = pendingMerged;
+          pendingMerged = null;
+          return merged;
+        }
+        return merge(right);
+      }
 
-        // The sought node's variable is bound by no other part of the pattern, so it overwrites nothing
+      // The sought node's variable is bound by no other part of the pattern, so it overwrites nothing
+      private Result merge(final Result right) {
         final ResultInternal merged = new ResultInternal();
         for (final String property : currentLeft.getPropertyNames())
           merged.setProperty(property, currentLeft.getProperty(property));
@@ -127,7 +170,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
           return;
         }
         currentLeft = leftResults.next();
-        candidates = candidatesOf(currentLeft, context, lookup);
+        candidates = candidatesOf(currentLeft, context, lookup, leftValues);
         usedIndexes = lookup.getUsedIndexNames();
       }
 
@@ -135,6 +178,7 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
       public void close() {
         finished = true;
         pending = null;
+        pendingMerged = null;
         candidates = null;
         lookup.close();
         rows.forgetRejected();
@@ -148,10 +192,15 @@ public class MultiTypeIndexNestedLoopJoin extends AbstractPhysicalOperator {
 
   /** The vertices that can match a left row, or null when its WHERE cannot hold. */
   @SuppressWarnings("unchecked")
-  private Iterator<Identifiable> candidatesOf(final Result left, final CommandContext context, final MultiTypeNodeLookup lookup) {
+  private Iterator<Identifiable> candidatesOf(final Result left, final CommandContext context, final MultiTypeNodeLookup lookup,
+      final Object[] leftValues) {
     final Map<String, Object> values = new HashMap<>();
     for (final Map.Entry<String, EquiJoinKey> key : keys.entrySet()) {
       final Object value = key.getValue().evaluateLeft(left, context);
+      if (leftValues != null)
+        for (int i = 0; i < decidedKeys.length; i++)
+          if (decidedKeys[i] == key.getValue())
+            leftValues[i] = value;
       if (value == null)
         return null; // a null equals nothing
       // Cypher reads a float through its decimal form: the index would widen its bits instead

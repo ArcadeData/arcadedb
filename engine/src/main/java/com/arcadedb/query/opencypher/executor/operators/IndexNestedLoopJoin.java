@@ -31,6 +31,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -83,6 +84,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
   private final BooleanExpression rightFilter;
   /** Whether the statement can write a key of the index, see {@link #setStatementWritesKey}. */
   private       boolean           statementWritesKey;
+  /** Per key, the comparison it was written as when the join decides it, see {@link #decideKeys}; null otherwise. */
+  private       ComparisonExpression[] keyComparisons;
 
   public IndexNestedLoopJoin(final PhysicalOperator left, final String variable, final String label, final String indexName,
       final List<String> indexProperties, final EquiJoinKey[] keys, final BooleanExpression rightFilter,
@@ -104,6 +107,15 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
    */
   public void setStatementWritesKey(final boolean statementWritesKey) {
     this.statementWritesKey = statementWritesKey;
+  }
+
+  /**
+   * Makes the join decide the keys read from the left row (#15778): each key is evaluated once per left row, as the steps resolve an
+   * inline value once per row (#12179), and every row the join hands on holds it by the Cypher {@code =} it was written as, so the
+   * WHERE above does not evaluate it again. A null entry is a key the join does not decide (a constant, decided with the node).
+   */
+  public void decideKeys(final ComparisonExpression[] comparisons) {
+    this.keyComparisons = comparisons;
   }
 
   public List<String> getIndexProperties() {
@@ -138,6 +150,10 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // ... charged to the heap budget all queries share (issue #9792), and given back at the next left row
       private OperationHeapLimit             servedHeapLimit;
       private Result                         pending;
+      // The row handed on next, when the join decides its keys and so merged it to test them
+      private Result                         pendingMerged;
+      // The values the keys evaluated to on the current left row
+      private Object[]                       leftValues;
       // The last row the conjuncts on the node rejected, rebound to the next vertex instead of a new row (issue #10818)
       private ResultInternal                 rejectedRight;
 
@@ -158,8 +174,16 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
           throw new NoSuchElementException();
         final Result rightRow = pending;
         pending = null;
+        if (pendingMerged != null) {
+          final Result merged = pendingMerged;
+          pendingMerged = null;
+          return merged;
+        }
+        return merge(rightRow);
+      }
 
-        // The sought node's variable is bound by no other part of the pattern, so it overwrites nothing
+      // The sought node's variable is bound by no other part of the pattern, so it overwrites nothing
+      private Result merge(final Result rightRow) {
         final ResultInternal merged = new ResultInternal();
         for (final String property : currentLeft.getPropertyNames())
           merged.setProperty(property, currentLeft.getProperty(property));
@@ -197,6 +221,12 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         while (!finished) {
           final Result rightRow = nextRight();
           if (rightRow != null) {
+            if (keyComparisons != null) {
+              final Result merged = merge(rightRow);
+              if (!EquiJoinKey.holds(keys, keyComparisons, leftValues, merged, context))
+                continue;
+              pendingMerged = merged;
+            }
             pending = rightRow;
             return true;
           }
@@ -258,9 +288,13 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
       private void openRight() {
         final Object[] key = new Object[keys.length];
+        if (keyComparisons != null && leftValues == null)
+          leftValues = new Object[keys.length];
         KeyUse use = KeyUse.SEEK;
         for (int i = 0; i < keys.length; i++) {
           key[i] = keys[i].evaluateLeft(currentLeft, context);
+          if (leftValues != null)
+            leftValues[i] = key[i];
           key[i] = declaredKey(declared[i], key[i], context.getDatabase());
           final KeyUse keyUse = keyUse(key[i], keyTypes[i]);
           if (keyUse == KeyUse.NONE)
@@ -333,6 +367,7 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       @Override
       public void close() {
         pending = null;
+        pendingMerged = null;
         finish();
       }
     };

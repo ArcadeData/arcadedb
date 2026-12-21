@@ -44,6 +44,7 @@ import com.arcadedb.query.opencypher.executor.operators.RowBuffer;
 import com.arcadedb.query.opencypher.executor.operators.ValueHashJoin;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
@@ -55,7 +56,9 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +108,8 @@ final class DisconnectedPatternJoinPlanner {
   private final int                     compactAfterRows;
   private final List<BooleanExpression> crossConjuncts    = new ArrayList<>();
   private final List<BooleanExpression> residualConjuncts = new ArrayList<>();
+  /** The conjunct each key {@link #equiJoinKeys} made comes from, by identity: what a join of an entry node decides (#15778). */
+  private final Map<EquiJoinKey, BooleanExpression> keyConjuncts = new IdentityHashMap<>();
   private       Set<String>             allVariables;
   private       Unit                    driver;
 
@@ -138,6 +143,17 @@ final class DisconnectedPatternJoinPlanner {
   }
 
   private enum Strategy {CARTESIAN_PRODUCT, HASH_JOIN, HASH_JOIN_BUILD_LEFT, INDEX_NESTED_LOOP, MULTI_TYPE_INDEX_NESTED_LOOP}
+
+  /**
+   * A part of the pattern of a segment joined onto the rows of the segment by one of its nodes (#15778).
+   *
+   * @param joined    the rows of the segment with the entry node bound
+   * @param entryNode the node of the part the join binds, which the rest of the part is expanded from
+   * @param decided   the conjuncts the join decides on every row it hands on: the entry node's own, pushed into its seek or scan,
+   *                  and the keys read from the left row, evaluated once per left row and tested on every row the join hands on
+   */
+  record EntryJoin(Unit joined, String entryNode, Set<BooleanExpression> decided) {
+  }
 
   DisconnectedPatternJoinPlanner(final DatabaseInternal database, final LogicalPlan logicalPlan,
       final StatisticsProvider statisticsProvider, final boolean recordsReloadable) {
@@ -208,6 +224,127 @@ final class DisconnectedPatternJoinPlanner {
           Math.max(1, input / 2));
     }
     return root;
+  }
+
+  /**
+   * Joins one part of the pattern of a segment onto the rows of the segment (#15778): {@code left} is what the input rows and the
+   * parts before bound, and stays the left side, so the rows keep the order of the input and a LIMIT after the segment stops its
+   * reading. The part is joined by one of its nodes, its entry node:
+   * <ul>
+   *   <li>sought per left row in an index whose key the left row gives, whenever one qualifies, whatever it costs: the steps
+   *   seek it per input row as well, and the estimate of the input rows is no count;</li>
+   *   <li>otherwise by a {@link ValueHashJoin} built on the node, or a {@link CartesianProduct} when no conjunct relates the two
+   *   sides, the cheaper. Both execute the node's side again for each left row past the budget of their buffer instead of
+   *   failing, as the steps walk the pattern again for each input row.</li>
+   * </ul>
+   * The hash join is never built on the left side, which would read every input row before the first answer.
+   *
+   * @param left       the rows of the segment so far; its variables are every name they hold
+   * @param candidates the lone-node units of the nodes of the part, in pattern order
+   * @param conjuncts  the top-level conjuncts of the WHERE of the segment, inline property maps included, not decided yet
+   */
+  EntryJoin joinEntry(final Unit left, final List<Unit> candidates, final List<BooleanExpression> conjuncts) {
+    allVariables = new LinkedHashSet<>(left.variables);
+    for (final Unit candidate : candidates)
+      allVariables.addAll(candidate.variables);
+    // A conjunct that reads another node of the pattern is no key of a candidate, nor decided by it
+    allVariables.addAll(logicalPlan.getPatternNodes().keySet());
+    for (final LogicalRelationship relationship : logicalPlan.getRelationships()) {
+      if (relationship.getVariable() != null && !relationship.getVariable().isEmpty())
+        allVariables.add(relationship.getVariable());
+      if (relationship.getPathVariable() != null && !relationship.getPathVariable().isEmpty())
+        allVariables.add(relationship.getPathVariable());
+    }
+
+    crossConjuncts.clear();
+    residualConjuncts.clear();
+    keyConjuncts.clear();
+    for (final BooleanExpression conjunct : conjuncts) {
+      final Set<String> read = variablesRead(conjunct);
+      if (read.isEmpty())
+        continue;
+      boolean local = false;
+      for (final Unit candidate : candidates)
+        if (candidate.variables.containsAll(read)) {
+          candidate.localConjuncts.add(conjunct);
+          local = true;
+          break;
+        }
+      if (!local)
+        crossConjuncts.add(conjunct);
+    }
+
+    JoinChoice seek = null;
+    JoinChoice other = null;
+    for (final Unit candidate : candidates) {
+      applyLocalConjuncts(candidate);
+      final EquiJoinKey[] keys = equiJoinKeys(left, candidate);
+      final JoinChoice sought = indexNestedLoop(left, candidate, keys);
+      if (sought != null) {
+        seek = cheaper(seek, sought);
+        continue;
+      }
+      if (seek == null)
+        other = cheaper(other, entryJoinWithoutIndex(left, candidate, keys));
+    }
+
+    final JoinChoice best = seek != null ? seek : other;
+    final Unit joined = join(best, null);
+    final Set<BooleanExpression> decided = Collections.newSetFromMap(new IdentityHashMap<>());
+    decided.addAll(best.right().localConjuncts);
+    // The join evaluates the keys read from the input row once per row and decides them, as the steps check every candidate against
+    // the value they resolved once for the row (#12179): the WHERE above does not evaluate them again
+    switch (joined.operator) {
+    case CartesianProduct product -> product.setReexecuteRightPastBudget(true);
+    case ValueHashJoin hashJoin -> {
+      hashJoin.setReexecuteRightPastBudget(true);
+      hashJoin.decideKeys(decidedComparisons(best.keys(), decided));
+    }
+    case IndexNestedLoopJoin indexSeek -> indexSeek.decideKeys(decidedComparisons(best.keys(), decided));
+    case MultiTypeIndexNestedLoopJoin multiTypeSeek -> {
+      final Map<String, ComparisonExpression> comparisons = new HashMap<>();
+      for (final Map.Entry<String, EquiJoinKey> key : best.multiTypeKeys().entrySet()) {
+        final BooleanExpression conjunct = keyConjuncts.get(key.getValue());
+        if (conjunct != null) {
+          comparisons.put(key.getKey(), (ComparisonExpression) unwrap(conjunct));
+          decided.add(conjunct);
+        }
+      }
+      multiTypeSeek.decideKeys(comparisons);
+    }
+    default -> {
+    }
+    }
+    return new EntryJoin(joined, best.right().node.getVariable(), decided);
+  }
+
+  /** Per key, the comparison it was written as when it comes from a conjunct relating the two sides, null for a constant. */
+  private ComparisonExpression[] decidedComparisons(final EquiJoinKey[] keys, final Set<BooleanExpression> decided) {
+    final ComparisonExpression[] comparisons = new ComparisonExpression[keys.length];
+    for (int i = 0; i < keys.length; i++) {
+      final BooleanExpression conjunct = keyConjuncts.get(keys[i]);
+      if (conjunct != null) {
+        comparisons[i] = (ComparisonExpression) unwrap(conjunct);
+        decided.add(conjunct);
+      }
+    }
+    return comparisons;
+  }
+
+  /** The product of the two sides, or the hash join built on the right one when conjuncts relate them: the cheaper. */
+  private JoinChoice entryJoinWithoutIndex(final Unit left, final Unit right, final EquiJoinKey[] keys) {
+    final double inputCost = CostModel.saturatingAdd(left.operator.getEstimatedCost(), right.operator.getEstimatedCost());
+    final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+    final long rightRows = Math.max(1, right.operator.getEstimatedCardinality());
+    final long productRows = CostModel.saturatingCardinalityProduct(leftRows, rightRows);
+    JoinChoice best = new JoinChoice(left, right, Strategy.CARTESIAN_PRODUCT,
+        CostModel.saturatingAdd(inputCost, CostModel.saturatingAdd(
+            CostModel.saturatingMultiply(productRows, CostModel.FILTER_COST_PER_ROW),
+            CostModel.saturatingMultiply(rightRows, JOIN_BUFFER_COST_PER_ROW))), productRows, null, null, null);
+    if (keys.length > 0)
+      best = cheaper(best, new JoinChoice(left, right, Strategy.HASH_JOIN,
+          CostModel.saturatingAdd(inputCost, hashJoinCost(rightRows, leftRows)), Math.max(leftRows, rightRows), keys, null, null));
+    return best;
   }
 
   /** The part the plan starts from: its anchor is the plan's anchor. */
@@ -455,10 +592,15 @@ final class DisconnectedPatternJoinPlanner {
       final Set<String> second = variablesRead(comparison.getRight());
       if (first.isEmpty() || second.isEmpty())
         continue;
+      final EquiJoinKey key;
       if (left.variables.containsAll(first) && right.variables.containsAll(second))
-        keys.add(EquiJoinKey.of(comparison.getLeft(), comparison.getRight()));
+        key = EquiJoinKey.of(comparison.getLeft(), comparison.getRight());
       else if (left.variables.containsAll(second) && right.variables.containsAll(first))
-        keys.add(EquiJoinKey.of(comparison.getRight(), comparison.getLeft()));
+        key = EquiJoinKey.of(comparison.getRight(), comparison.getLeft());
+      else
+        continue;
+      keys.add(key);
+      keyConjuncts.put(key, conjunct);
     }
     return keys.toArray(new EquiJoinKey[0]);
   }

@@ -267,7 +267,8 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     for (final String query : shapes) {
       assertThat(seqs(query, params)).as(query).containsExactlyElementsOf(expected);
       assertThat(seqs(query.replace(" RETURN", OPTIONAL + " RETURN"), params)).as(query + " + optional").containsExactlyElementsOf(expected);
-      assertThat(plan(query, params)).as(query).contains("[index: Chunk[external_id]]");
+      // looked up by the value of the row on the optimizer (#15778)
+      assertThat(plan(query, params)).as(query).contains("IndexNestedLoopJoin(n:Chunk) [index=Chunk[external_id], external_id=eid]");
     }
   }
 
@@ -318,18 +319,20 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       many.add("e" + i);
     final Map<String, Object> params = Map.of("many", many, "few", List.of("c1", "c2"), "xs", List.of(1));
 
+    // The choice between two fixed lists is the step's, which runs after a CALL (a MATCH after an UNWIND looks its node up on the
+    // optimizer, #15778)
     // external_id IN (12 keys) AND code IN (2 keys): the index with 2 keys is the cheaper seek
-    final String fewer = "UNWIND $xs AS x MATCH (n:Chunk) WHERE n.external_id IN $many AND n.code IN $few RETURN n.seq AS seq";
+    final String fewer = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.external_id IN $many AND n.code IN $few RETURN n.seq AS seq";
     assertThat(plan(fewer, params)).contains("[index: Chunk[code]]");
     assertThat(seqs(fewer, params)).containsExactlyInAnyOrder(1, 2, 6, 7, 11);
 
-    final String fewerFirst = "UNWIND $xs AS x MATCH (n:Chunk) WHERE n.code IN $few AND n.external_id IN $many RETURN n.seq AS seq";
+    final String fewerFirst = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.code IN $few AND n.external_id IN $many RETURN n.seq AS seq";
     assertThat(plan(fewerFirst, params)).contains("[index: Chunk[code]]");
     assertThat(seqs(fewerFirst, params)).containsExactlyInAnyOrder(1, 2, 6, 7, 11);
 
     // equally long lists: the first one written is the one sought
     final Map<String, Object> equal = Map.of("a", List.of("e1", "e2"), "b", List.of("c1", "c2"), "xs", List.of(1));
-    final String tie = "UNWIND $xs AS x MATCH (n:Chunk) WHERE n.external_id IN $a AND n.code IN $b RETURN n.seq AS seq";
+    final String tie = "CALL { RETURN 1 AS x } MATCH (n:Chunk) WHERE n.external_id IN $a AND n.code IN $b RETURN n.seq AS seq";
     assertThat(plan(tie, equal)).contains("[index: Chunk[external_id]]");
     assertThat(seqs(tie, equal)).containsExactlyInAnyOrder(1, 2);
   }
@@ -369,9 +372,10 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
 
     final String query = "UNWIND $keys AS k MATCH (n:Plain {key: k}) RETURN k, n.num AS seq";
     assertThat(seqs(query, params)).containsExactlyElementsOf(expected);
-    // 12 matches among 120 records: the first row scans the type, the second builds the hash, and the others visit their own
-    // match only, where a scan per row would visit 120 records for each of the 14 keys
-    assertThat(candidates(plan(query, params))).isLessThan(2 * PLAIN);
+    // 12 matches among 120 records: the optimizer hashes the type once and probes it with every row (#15778), where a scan per row
+    // would visit 120 records for each of the 14 keys
+    assertThat(plan(query, params)).contains("ValueHashJoin [on=k = n.key]");
+    assertThat(recordsRead(query, params)).isLessThan(2 * PLAIN);
   }
 
   @Test
@@ -430,15 +434,16 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       for (int x = 0; x < 10; x++)
         expected.add(tenant * 10 + x);
     assertThat(seqs(query, params)).containsExactlyInAnyOrderElementsOf(expected);
-    assertThat(plan(query, params)).contains("[index: Comp[tenant, ext], prefix: tenant]");
+    // looked up by the value of the row on the optimizer, the prefix of the index once per row (#15778)
+    assertThat(plan(query, params)).contains("IndexNestedLoopJoin(n:Comp) [index=Comp[tenant,ext], tenant=t]");
 
     final String whole = "UNWIND $ts AS t MATCH (n:Comp {tenant: t, ext: 'x4'}) RETURN t, n.n AS seq";
     assertThat(seqs(whole, params)).containsExactlyInAnyOrder(4, 24, 14);
-    assertThat(plan(whole, params)).contains("[index: Comp[tenant, ext]]").doesNotContain("prefix");
+    assertThat(plan(whole, params)).contains("IndexNestedLoopJoin(n:Comp) [index=Comp[tenant,ext], tenant=t, ext=");
 
     final String fromWhere = "UNWIND $ts AS t MATCH (n:Comp) WHERE n.tenant = t RETURN t, n.n AS seq";
     assertThat(seqs(fromWhere, params)).containsExactlyInAnyOrderElementsOf(expected);
-    assertThat(plan(fromWhere, params)).contains("prefix: tenant");
+    assertThat(plan(fromWhere, params)).contains("IndexNestedLoopJoin(n:Comp) [index=Comp[tenant,ext], tenant=t]");
   }
 
   @Test
@@ -468,7 +473,8 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     assertThat(seqs("UNWIND ['big', 'small'] AS t MATCH (n:Big {tenant: t}) RETURN t, count(n) AS seq ORDER BY t", Map.of()))
         .containsExactly(600, 40);
     assertThat(seqs("UNWIND ['big'] AS t MATCH (n:Big {tenant: t}) RETURN count(DISTINCT id(n)) AS seq", Map.of())).containsExactly(600);
-    assertThat(plan("UNWIND ['big'] AS t MATCH (n:Big {tenant: t}) RETURN n.k AS seq", Map.of())).contains("prefix: tenant");
+    assertThat(plan("UNWIND ['big'] AS t MATCH (n:Big {tenant: t}) RETURN n.k AS seq", Map.of()))
+        .contains("IndexNestedLoopJoin(n:Big) [index=Big[tenant,ext], tenant=t]");
     assertThat(seqs("UNWIND ['big'] AS t MATCH (n:Big {tenant: t}) RETURN n.k AS seq LIMIT 3", Map.of())).hasSize(3);
 
     // an IN list of 600 elements over a non unique index: each of the 300 keys twice in the list, two records each
@@ -485,7 +491,8 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     assertThat(answered.stream().distinct().count()).isEqualTo(300);
     assertThat(seqs("UNWIND [1] AS x MATCH (n:Big) WHERE n.k IN $ks RETURN count(DISTINCT id(n)) AS seq", params)).containsExactly(600);
     assertThat(seqs("UNWIND [1] AS x MATCH (n:Big) WHERE n.k IN $ks RETURN n.k AS seq LIMIT 5", params)).hasSize(5);
-    assertThat(plan("UNWIND [1] AS x MATCH (n:Big) WHERE n.k IN $ks RETURN n.k AS seq", params)).contains("[index: Big[k]]");
+    // the fixed list is sought once on the optimizer, and every row of the UNWIND gets its answer (#15778)
+    assertThat(plan("UNWIND [1] AS x MATCH (n:Big) WHERE n.k IN $ks RETURN n.k AS seq", params)).contains("NodeIndexSeek(n:Big) [index=Big[k]");
   }
 
   @Test
@@ -531,6 +538,13 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
         rs.next();
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
     }
+  }
+
+  /** The records the statement read. */
+  private long recordsRead(final String cypher, final Map<String, Object> params) {
+    final long before = ((Number) database.getStats().get("readRecord")).longValue();
+    seqs(cypher, params);
+    return ((Number) database.getStats().get("readRecord")).longValue() - before;
   }
 
   /** The candidates the first MATCH NODE step read, as PROFILE counts them (before the pattern and filter drop any). */

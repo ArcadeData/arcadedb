@@ -18,18 +18,16 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.index.Index;
 import com.arcadedb.query.opencypher.paths.BothPaths;
-import com.arcadedb.query.opencypher.paths.Outcome;
-import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -336,6 +334,81 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   @Test
   void aFreePartIsSoughtFromAnotherOne() {
     assertPins(KEYED_BY_ANOTHER);
+    // b is sought with the key a holds, not crossed with a
+    assertThat(explain(KEYED_BY_ANOTHER.query())).contains("IndexNestedLoopJoin(a:T)")
+        .contains("IndexNestedLoopJoin(b:T) [index=T[id], id=a.ref]").doesNotContain("CartesianProduct").doesNotContain("NodeByLabelScan");
+  }
+
+  /** A key the row gives to an index is sought once per input row: the type is never scanned. */
+  @Test
+  void aKeyWithAnIndexIsSoughtPerRow() {
+    for (final Pin pin : List.of(UNWIND_INLINE_MAP, WITH_KEY, WHERE_EQUALITY, WHERE_EQUALITY_REVERSED, COMPOSITE_KEY, COMPOSITE_PREFIX,
+        KEY_PLUS_A_CONSTANT))
+      assertThat(explain(pin.query())).as(pin.query()).contains("InputRows()").contains("IndexNestedLoopJoin(n:")
+          .doesNotContain("NodeByLabelScan").doesNotContain("CartesianProduct").doesNotContain("ValueHashJoin");
+    assertPins(UNWIND_INLINE_MAP, WITH_KEY);
+  }
+
+  /** A key the row gives to a property with no index probes one scan of the type, through a hash join built on it. */
+  @Test
+  void aKeyWithoutIndexProbesOneScan() {
+    for (final Pin pin : List.of(NO_INDEX, TEXT_AGAINST_NUMBER_NO_INDEX, TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX,
+        NUMBER_AGAINST_TEXT_NO_INDEX, KEYS_OF_SEVERAL_KINDS_NO_INDEX))
+      assertThat(explain(pin.query())).as(pin.query()).contains("ValueHashJoin").contains("NodeByLabelScan(n:U)")
+          .doesNotContain("[build=left]");
+    assertPins(NO_INDEX);
+  }
+
+  /** Nothing keys the node: the input rows are crossed with the type. */
+  @Test
+  void noKeyIsAProduct() {
+    for (final Pin pin : List.of(WITH_NO_KEY, WITH_NO_KEY_NO_INDEX))
+      assertThat(explain(pin.query())).as(pin.query()).contains("CartesianProduct").contains("InputRows()");
+    assertPins(WITH_NO_KEY, WITH_NO_KEY_NO_INDEX);
+  }
+
+  /** Review Focus 2: two relationships of one MATCH, one bound before the join and one after it, never bind the same relationship. */
+  @Test
+  void relationshipsOfOneMatchStayDistinctAcrossTheJoin() {
+    final Pin keyedByTheNode = new Pin("""
+        MATCH (a:A {id: 1}) WITH a
+        MATCH (a)-[r:R]->(b), (c:A {id: a.id})-[s:R]->(d) RETURN r.n, s.n""", "1-3", "3-1");
+    final Pin keyedByAValue = new Pin("""
+        MATCH (a:A {id: 1}) WITH a, 1 AS x
+        MATCH (a)-[r:R]->(b), (c:A {id: x})-[s:R]->(d) RETURN r.n, s.n""", "1-3", "3-1");
+    final Pin noBoundNode = new Pin("""
+        WITH 1 AS x
+        MATCH (a:A {id: 1})-[r:R]->(b), (c:A {id: x})-[s:R]->(d) RETURN r.n, s.n""", "1-3", "3-1");
+    assertPins(keyedByTheNode, keyedByAValue, noBoundNode);
+    assertThat(explain(keyedByTheNode.query())).contains("InputRows(a)").contains("IndexNestedLoopJoin(c:A)");
+  }
+
+  /**
+   * Review Focus 1: a type larger than the budget of a join buffer, joined onto few input rows, answers as on the steps. Past the
+   * budget the product and the hash join read the type again for each input row instead of failing.
+   */
+  @Test
+  void aLargeTypeJoinedOntoFewRowsStillAnswers() {
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++)
+        database.newVertex("U").set("id", 100 + i).set("name", "u" + i).save();
+    });
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 1_000L);
+    try {
+      final Pin oneRow = new Pin("UNWIND [1] AS x MATCH (n:U) RETURN count(n)", "5004");
+      final Pin threeRows = new Pin("UNWIND [1, 2, 3] AS x MATCH (n:U) RETURN count(n)", "15012");
+      final Pin withOne = new Pin("WITH 1 AS x MATCH (n:U) RETURN count(n)", "5004");
+      assertThat(explain(threeRows.query())).contains("CartesianProduct");
+      assertPins(oneRow, threeRows, withOne);
+
+      final Pin oneKey = new Pin("UNWIND [150] AS k MATCH (n:U {id: k}) RETURN n.name", "u50");
+      final Pin threeKeys = new Pin("UNWIND [150, 9, 5099] AS k MATCH (n:U {id: k}) RETURN k, n.name", "150-u50", "5099-u4999");
+      assertThat(explain(threeKeys.query())).contains("ValueHashJoin");
+      assertPins(oneKey, threeKeys);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP,
+          GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getDefValue());
+    }
   }
 
   @Test
@@ -472,7 +545,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   /** The same pins over a graph analytical view, and a free relationship component of two hops walked through it. */
   @Test
   void throughAViewTheRowsAreTheSame() {
-    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A) EDGE TYPES (R) PROPERTIES (id) UPDATE MODE OFF");
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (T, U, C, S, P, Q, A) EDGE TYPES (R) PROPERTIES (id) UPDATE MODE OFF");
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
 
     for (final Pin pin : ALL)
@@ -481,8 +554,10 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
         UNWIND [1, 2, 9] AS k
         MATCH (a:A {id: k})-[:R]->(b)-[:R]->(c) RETURN a.id, b.id, c.id""", "1-2-3", "1-3-1", "2-3-1");
     assertPins(twoHops);
-    // The steps walk a free part by its edges whether a view covers them or not (their PROFILE says "traversal: optimized" or
-    // "standard", never "GAV/CSR"), so only the rows are pinned here
+    // The steps walk a free part by its edges whether a view covers them or not; the optimizer walks it through the view, and fuses
+    // the two hops when nothing after the MATCH can stop the reading
+    assertThat(explain(FREE_HOP.query())).contains("IndexNestedLoopJoin(a:A)").contains("GAVExpandAll");
+    assertThat(explain(twoHops.query())).contains("IndexNestedLoopJoin(a:A)").contains("GAVFusedChain(a)");
   }
 
   /** Through a view, a LIMIT after the MATCH stops the reading too: of the input rows, and of the label when nothing keys it. */
@@ -496,7 +571,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
         b.newEdge("R", vertex("A", 20_000 + i)).set("n", 100 + i).save();
       }
     });
-    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A) EDGE TYPES (R) PROPERTIES (id) UPDATE MODE OFF");
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (T, U, C, S, P, Q, A) EDGE TYPES (R) PROPERTIES (id) UPDATE MODE OFF");
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
     final long scanAlone = readRecordsFor("MATCH (a:A) RETURN a.id LIMIT 1");
     assertThat(scanAlone).isLessThan(5_000);
@@ -505,11 +580,19 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     assertThat(readRecordsFor(keyed)).as(keyed).isLessThanOrEqualTo(10);
     final String notKeyed = "WITH 1 AS x MATCH (a:A)-[:R]->(b)-[:R]->(c) RETURN c.id LIMIT 1";
     assertThat(readRecordsFor(notKeyed)).as(notKeyed).isLessThanOrEqualTo(scanAlone + 10);
+    // walked through the view, hop by hop: a fused chain would read every input row before its first
+    for (final String query : List.of(keyed, notKeyed))
+      assertThat(explain(query)).as(query).contains("InputRows()").contains("GAVExpandAll").doesNotContain("GAVFusedChain");
+    final String distinct = "UNWIND range(1000, 5999) AS k MATCH (a:A {id: k})-[:R]->(b)-[:R]->(c) RETURN DISTINCT c.id LIMIT 1";
+    assertThat(readRecordsFor(distinct)).as(distinct).isLessThanOrEqualTo(10);
   }
 
+  /** The rows of each pin, the same on both paths, with the MATCH after the other clause planned by the optimizer. */
   private void assertPins(final Pin... pins) {
     for (final Pin pin : pins) {
       assertPin(pin);
+      assertThat(explain(pin.query())).as(pin.query()).contains("Using Cost-Based Query Optimizer for runs of MATCH clauses")
+          .contains("InputRows");
       assertBothPathsAgree(database, pin.query());
     }
   }
@@ -518,14 +601,15 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     assertThat(rows(pin.query())).as(pin.query()).containsExactlyInAnyOrder(pin.rows());
   }
 
-  /**
-   * The two paths return the same rows or refuse alike. While the steps plan the MATCH, a statement with no MATCH before it gives the
-   * optimizer path nothing of its own to plan ({@link Verdict#NOT_OPTIMIZED}); the rows are then pinned by {@link #assertPin}.
-   */
+  /** The two paths return the same rows or refuse alike. */
   private static void assertBothPathsAgree(final Database database, final String query) {
-    final Outcome outcome = BothPaths.compare((DatabaseInternal) database, query, Map.of());
-    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail())
-        .isIn(Verdict.AGREE, Verdict.COUNT_ONLY, Verdict.BOTH_FAILED, Verdict.NOT_OPTIMIZED);
+    BothPaths.assertBothPathsAgree(database, query, Map.of());
+  }
+
+  private String explain(final String query) {
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+      return rs.getExecutionPlan().get().prettyPrint(0, 2);
+    }
   }
 
   private String profile(final String query) {

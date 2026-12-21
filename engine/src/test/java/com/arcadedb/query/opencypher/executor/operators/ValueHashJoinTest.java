@@ -1,0 +1,101 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.executor.operators;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** The hash join of two inputs past the budget of its table, when it executes its right input again for each probe row (#15778). */
+class ValueHashJoinTest extends TestHelper {
+
+  @Test
+  void pastTheBudgetTheRightSideIsExecutedAgain() {
+    final List<String> buffered = run(0L, false, null);
+    // l1 (1) meets r1, r3 and the list r4; l2 (null) nothing; l3 (2) r2 and r4; l4 ('1', the key of 1) r1, r3 and r4
+    assertThat(buffered).containsExactly("1-1", "1-3", "1-4", "3-2", "3-4", "4-1", "4-3", "4-4");
+
+    final int[] executions = new int[1];
+    assertThat(run(3L, true, executions)).containsExactlyElementsOf(buffered);
+    // the build that overflowed, then once for each probe row with a key: not for l2, whose null key equals nothing
+    assertThat(executions[0]).isEqualTo(4);
+  }
+
+  @Test
+  void withoutTheModeThePastTheBudgetFails() {
+    assertThatThrownBy(() -> run(3L, false, null)).isInstanceOf(HeapLimitExceededException.class);
+  }
+
+  @Test
+  void withinTheBudgetTheRightSideIsExecutedOnce() {
+    final int[] executions = new int[1];
+    assertThat(run(100L, true, executions)).hasSize(8);
+    assertThat(executions[0]).isEqualTo(1);
+  }
+
+  private List<String> run(final long budget, final boolean reexecute, final int[] executions) {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, budget);
+    final ListRows left = new ListRows(1, List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2),
+        row("l", 4, "lk", "1")));
+    final ListRows right = new ListRows(10, List.of(row("r", 1, "rk", 1), row("r", 2, "rk", 2), row("r", 3, "rk", 1L),
+        row("r", 4, "rk", List.of(1)), row("r", 5, "rk", null), row("r", 6, "rk", 3)));
+    final ValueHashJoin join = new ValueHashJoin(left, right,
+        new EquiJoinKey[] { EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk")) }, 100, 8, null, false);
+    join.setReexecuteRightPastBudget(reexecute);
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = join.execute(context, 100)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final int l = row.getProperty("l");
+        // the probe side is never read ahead of the row being joined
+        assertThat(left.pulled).isEqualTo(l);
+        rows.add(l + "-" + row.getProperty("r"));
+      }
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP,
+          GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getDefValue());
+    }
+    if (executions != null)
+      executions[0] = right.executions;
+    return rows;
+  }
+
+  private static Map<String, Object> row(final String name, final int value, final String key, final Object keyValue) {
+    final Map<String, Object> row = new HashMap<>();
+    row.put(name, value);
+    row.put(key, keyValue);
+    return row;
+  }
+}

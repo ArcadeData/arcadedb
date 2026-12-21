@@ -228,7 +228,8 @@ class CypherIndexSeekPlanningTest {
       for (final String type : List.of("EA", "EB")) {
         final String query = "WITH $v AS v MATCH (e:" + type + " {tenantId: $t, id: v}) RETURN e.id AS id";
         assertThat(ids(query, type + "-33")).containsExactly(type + "-33");
-        assertThat(profile(query, type + "-33")).as("plan of %s", type).contains("[tenantId, id]");
+        // looked up by the value of the row on the optimizer (#15778)
+        assertThat(profile(query, type + "-33")).as("plan of %s", type).contains("IndexNestedLoopJoin(e:" + type + ") [index=" + type + "[tenantId,id]");
       }
     }
 
@@ -259,10 +260,11 @@ class CypherIndexSeekPlanningTest {
   /**
    * Regression tests for #11576: on the non-optimized path a node pattern that binds only the leading properties of a
    * composite index, {@code (n:T {a: $x})} on {@code T(a, b)}, never used the index and scanned the whole type: the step
-   * required every property of the index. A MATCH after a WITH, an OPTIONAL MATCH and {@code UNWIND $rows AS row MATCH ...}
-   * all run there. The step now reads the range of the bound prefix, and its row filter checks the rest as before. A MERGE matches
-   * through a lookup of its own, which required the whole key as well: it reads the prefix too, whole and against one committed
-   * state, since an entry it missed would make it create a node that exists.
+   * required every property of the index. A MATCH after a CALL and an OPTIONAL MATCH run there, as {@code UNWIND $rows AS row
+   * MATCH ...} did before it looked the node up by the value of the row on the optimizer, by a seek of the same prefix (#15778).
+   * The step now reads the range of the bound prefix, and its row filter checks the rest as before. A MERGE matches through a lookup
+   * of its own, which required the whole key as well: it reads the prefix too, whole and against one committed state, since an entry
+   * it missed would make it create a node that exists.
    */
   @Nested
   class CompositeIndexPrefixSeek extends TestHelper {
@@ -323,7 +325,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void aHashIndexDeclinesAPartialKey() {
       createUnbalancedTypes();
-      final String query = "WITH 1 AS one MATCH (n:H {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:H {a: $x}) RETURN n.b AS b ORDER BY b";
       assertThat(values(query, Map.of("x", "k1"))).containsExactly(1, 5, 9, 13, 17);
       assertThat(profile(query, Map.of("x", "k1"))).doesNotContain("prefix:");
     }
@@ -332,7 +334,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void anInheritedIndexDoesNotReturnSiblingRecords() {
       createUnbalancedTypes();
-      final String query = "WITH 1 AS one MATCH (n:C1 {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:C1 {a: $x}) RETURN n.b AS b ORDER BY b";
       assertThat(values(query, Map.of("x", "k1"))).containsExactly(1, 5, 9, 13, 17);
       assertThat(profile(query, Map.of("x", "k1"))).contains("prefix: a");
     }
@@ -342,10 +344,10 @@ class CypherIndexSeekPlanningTest {
     void aWholeKeyBeatsAPrefixOfAnotherIndex() {
       createUnbalancedTypes();
       final Map<String, Object> params = Map.of("x", "k3", "y", 1, "id", 7);
-      final String inline = "WITH 1 AS one MATCH (n:U {a: $x, b: $y}) WHERE n.id = $id RETURN n.c AS b";
+      final String inline = "CALL { RETURN 1 AS one } MATCH (n:U {a: $x, b: $y}) WHERE n.id = $id RETURN n.c AS b";
       assertThat(values(inline, params)).containsExactly(7);
       assertThat(profile(inline, params)).contains("U[id]").doesNotContain("prefix:");
-      final String mixed = "WITH 1 AS one MATCH (n:U {id: $id, a: $x}) RETURN n.c AS b";
+      final String mixed = "CALL { RETURN 1 AS one } MATCH (n:U {id: $id, a: $x}) RETURN n.c AS b";
       assertThat(values(mixed, params)).containsExactly(7);
       assertThat(profile(mixed, params)).contains("U[id]").doesNotContain("prefix:");
     }
@@ -354,7 +356,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void aPrefixHoldingManyEntriesIsStreamed() {
       createUnbalancedTypes();
-      final String query = "WITH 1 AS one MATCH (n:W {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:W {a: $x}) RETURN n.b AS b ORDER BY b";
       final List<Integer> all = new ArrayList<>();
       for (int i = 0; i < 600; i++)
         all.add(i);
@@ -367,7 +369,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void prefixLookupsSeekTheCompositeIndex() {
       final Object[][] cases = {
-          { "WITH 1 AS one MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
+          { "CALL { RETURN 1 AS one } MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "OPTIONAL MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "UNWIND $xs AS x MATCH (n:T {a: x}) RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
           { "UNWIND $xs AS x MATCH (n:T) WHERE n.a = x RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) } };
@@ -376,7 +378,9 @@ class CypherIndexSeekPlanningTest {
         final Map<String, Object> params = (Map<String, Object>) testCase[1];
         final String query = (String) testCase[0];
         assertThat(values(query, params)).as(query).containsExactly(7, 57, 107, 157);
-        assertThat(profile(query, params)).as(query).contains(PREFIX_SEEK);
+        // A MATCH after an UNWIND seeks the prefix once per row on the optimizer (#15778)
+        assertThat(profile(query, params)).as(query)
+            .contains(query.startsWith("UNWIND") ? "IndexNestedLoopJoin(n:T) [index=T[a,b], a=x]" : PREFIX_SEEK);
       }
     }
 
@@ -485,7 +489,7 @@ class CypherIndexSeekPlanningTest {
       for (final String label : List.of("X", "S")) {
         final boolean prefixRead = label.equals("S");
         final Map<String, Object> params = Map.of("v", label.toLowerCase(Locale.ROOT));
-        final String ordered = "WITH 1 AS one MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
+        final String ordered = "CALL { RETURN 1 AS one } MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
         assertThat(values(ordered, params)).as(ordered).hasSize(2);
         assertThat(profile(ordered, params).contains("prefix: a")).as(ordered).isEqualTo(prefixRead);
         final String optimized = "MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
@@ -516,7 +520,7 @@ class CypherIndexSeekPlanningTest {
     // Regression: #11576
     @Test
     void aFullKeyStillUsesTheExactLookup() {
-      final String query = "WITH 1 AS one MATCH (n:T {a: $x, b: $y}) RETURN n.b AS b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:T {a: $x, b: $y}) RETURN n.b AS b";
       assertThat(values(query, Map.of("x", "k7", "y", 57))).containsExactly(57);
       assertThat(profile(query, Map.of("x", "k7", "y", 57))).contains("[index: T[a, b]]");
     }
@@ -931,7 +935,8 @@ class CypherIndexSeekPlanningTest {
     void anUnwindValueSeeksTheIndexedLastNodeFirst() {
       final String query = "UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_PERSON;
       final String plan = profile(query);
-      assertThat(plan).as(plan).doesNotContain("MATCH NODE (p:Person").contains("MATCH NODE (t:Tag");
+      // the optimizer looks the Tag up by the value of the row, then expands from it (#15778)
+      assertThat(plan).as(plan).doesNotContain("MATCH NODE (p:Person").contains("IndexNestedLoopJoin(t:Tag)");
 
       final List<String> rows = rows(query);
       assertThat(rows).hasSize(2 * MESSAGES / TAGS);
@@ -1009,17 +1014,17 @@ class CypherIndexSeekPlanningTest {
           .contains("MATCH NODE (p:Person");
       assertThat(profile("UNWIND ['tag5'] AS v MATCH path = (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)"))
           .contains("MATCH NODE (p:Person");
-      // a first node that is itself pinned stays where it is
+      // the optimizer looks a node up by the value of the row whenever an index takes it, whatever node is written first (#15778): a
+      // first node pinned by a constant no index takes, and an unlabelled first node
       assertThat(profile("UNWIND ['tag5'] AS v MATCH (p:Person {id: 3})<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)"))
-          .contains("MATCH NODE (p:Person");
+          .contains("IndexNestedLoopJoin(t:Tag)");
       // the indexed node is bound already: nothing to seek
       assertThat(profile("UNWIND ['tag5'] AS v MATCH (t:Tag {name: v}) MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t) RETURN count(*)"))
           .doesNotContain("MATCH NODE (p:Person");
-      // an unlabelled first node keeps the rule of issue #12149 (only a UNIQUE key is sought first)
-      assertThat(profile("UNWIND ['tag5'] AS v MATCH (m)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)")).contains("MATCH NODE (m");
+      assertThat(profile("UNWIND ['tag5'] AS v MATCH (m)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)")).contains("IndexNestedLoopJoin(t:Tag)");
       // a label of no index is no seek
       assertThat(profile("UNWIND ['tag5'] AS v MATCH (m:Message)-[:HAS_CREATOR]->(p:Person {id: v}) RETURN count(*)"))
-          .contains("MATCH NODE (m:Message");
+          .doesNotContain("IndexNestedLoopJoin");
     }
 
     @Test

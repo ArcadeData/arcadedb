@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.opencypher.executor.operators;
 
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -50,7 +53,9 @@ import java.util.function.BiPredicate;
  * <p>
  * The build rows are held in a {@link RowBuffer}: compact past a few thousand rows when the statement cannot change a
  * record (issue #8583), and bounded by {@link com.arcadedb.GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP}
- * (issue #8585). The build input is not read at all when the probe one has no row.
+ * (issue #8585). The build input is not read at all when the probe one has no row. A join onto the input rows of a run of MATCH
+ * clauses ({@link #setReexecuteRightPastBudget}) does not fail past that bound: it drops its table and executes its right input
+ * again for each later probe row, keeping the rows of the probe row's key (#15778).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -61,6 +66,9 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
   /** Whether the left input is the one read into the hash table, the right one streamed. */
   private final boolean                     buildLeft;
   private       int                         compactAfterRows = 0;
+  private       boolean                     reexecuteRightPastBudget = false;
+  /** Per key, the comparison it was written as when the join decides it, see {@link #decideKeys}; null otherwise. */
+  private       ComparisonExpression[]      keyComparisons;
 
   /**
    * @param left       the left input
@@ -84,6 +92,29 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
     this.compactAfterRows = compactAfterRows;
   }
 
+  /**
+   * Past the budget of its table ({@link com.arcadedb.GlobalConfiguration#QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP}, or the heap budget
+   * of the query), a join built on its right input drops the table and executes the right input again for each probe row, keeping
+   * the rows of the probe row's key, instead of failing the query (#15778). The rows and their order are the ones of the table.
+   * Off by default; a join built on its left input fails as before.
+   */
+  public void setReexecuteRightPastBudget(final boolean reexecuteRightPastBudget) {
+    this.reexecuteRightPastBudget = reexecuteRightPastBudget;
+  }
+
+  /**
+   * Makes a join built on its right input decide its keys (#15778): the left side of each key is evaluated once per probe row, as the
+   * steps resolve an inline value once per row (#12179), and every row the join hands on holds each key by the Cypher {@code =} it was
+   * written as, so the WHERE above does not evaluate it again. Ignored by a join built on its left input.
+   */
+  public void decideKeys(final ComparisonExpression[] comparisons) {
+    this.keyComparisons = comparisons;
+  }
+
+  public boolean isReexecuteRightPastBudget() {
+    return reexecuteRightPastBudget;
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
@@ -98,6 +129,10 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       private OperationHeapLimit joinLimit;
       private boolean initialized = false;
       private boolean finished    = false;
+      /** Whether the table passed its budget: the right input is then executed again for each probe row. */
+      private boolean   overflowed;
+      private ResultSet rightAgain;
+      private Object    probeKey;
 
       private Result currentProbe;
       // The build rows the current probe row is paired with: every row, or the rows of its key merged with the
@@ -111,6 +146,10 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       private int     keyedIndex;
       private int     unhashableIndex;
       private Result  pending;
+      // The row handed on next, when the join decides its keys and so merged it to test them
+      private Result  pendingMerged;
+      // The values the keys evaluated to on the current probe row, when the join decides its keys
+      private Object[] probeValues;
 
       @Override
       public boolean hasNext() {
@@ -129,7 +168,15 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           throw new NoSuchElementException();
         final Result buildRow = pending;
         pending = null;
+        if (pendingMerged != null) {
+          final Result merged = pendingMerged;
+          pendingMerged = null;
+          return merged;
+        }
+        return merge(buildRow);
+      }
 
+      private Result merge(final Result buildRow) {
         final Result leftRow = buildLeft ? buildRow : currentProbe;
         final Result rightRow = buildLeft ? currentProbe : buildRow;
         // The two parts of a pattern bind disjoint variables, the synthetic ones included: the right properties overwrite
@@ -183,6 +230,11 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
                 limit.charge(Integer.BYTES);
             }
           }
+        } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
+          releaseBuffer();
+          if (!reexecuteRightPastBudget || buildLeft)
+            throw e;
+          overflowed = true;
         } catch (final RuntimeException e) {
           releaseBuffer();
           throw e;
@@ -190,12 +242,14 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           buildResults.close();
         }
 
-        if (buildRows.size() == 0)
+        if (!overflowed && buildRows.size() == 0)
           finish();
       }
 
       // Walks forward to the next (probe, build) pair of the same key the pair filter accepts
       private boolean advance() {
+        if (overflowed)
+          return advanceExecutingRightAgain();
         while (!finished) {
           if (currentProbe != null) {
             int index;
@@ -204,7 +258,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
               // A compact buffer answers null for a row whose record was deleted since it was buffered
               final Result buildRow = buildRows.get(index);
               if (buildRow != null && (pairFilter == null || (buildLeft ?
-                  pairFilter.test(buildRow, currentProbe) : pairFilter.test(currentProbe, buildRow)))) {
+                  pairFilter.test(buildRow, currentProbe) : pairFilter.test(currentProbe, buildRow))) && keysHold(buildRow)) {
                 pending = buildRow;
                 return true;
               }
@@ -217,9 +271,68 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
             break;
           }
           currentProbe = probeResults.next();
-          selectCandidates(EquiJoinKey.canonicalKey(keys, !buildLeft, currentProbe, context));
+          selectCandidates(probeKey());
         }
         return false;
+      }
+
+      /**
+       * Past the budget: each probe row reads the right input again and is paired with its rows of the same key, and with every
+       * row when either key cannot be hashed, in the order the right input produces them, as the table would pair them.
+       */
+      private boolean advanceExecutingRightAgain() {
+        while (!finished) {
+          if (rightAgain != null) {
+            while (rightAgain.hasNext()) {
+              guard.check();
+              final Result buildRow = rightAgain.next();
+              final Object buildKey = EquiJoinKey.canonicalKey(keys, false, buildRow, context);
+              if (buildKey == EquiJoinKey.NO_MATCH)
+                continue;
+              if (probeKey != EquiJoinKey.UNHASHABLE && buildKey != EquiJoinKey.UNHASHABLE && !probeKey.equals(buildKey))
+                continue;
+              if ((pairFilter == null || pairFilter.test(currentProbe, buildRow)) && keysHold(buildRow)) {
+                pending = buildRow;
+                return true;
+              }
+            }
+            rightAgain.close();
+            rightAgain = null;
+          }
+
+          if (!probeResults.hasNext()) {
+            finish();
+            break;
+          }
+          currentProbe = probeResults.next();
+          probeKey = probeKey();
+          // A probe row no key equals is paired with nothing: the right input is not read for it
+          if (probeKey != EquiJoinKey.NO_MATCH)
+            rightAgain = right.execute(context, nRecords);
+        }
+        return false;
+      }
+
+      // The hash key of the current probe row; its values kept when the join decides its keys, so they are evaluated once
+      private Object probeKey() {
+        if (keyComparisons == null || buildLeft)
+          return EquiJoinKey.canonicalKey(keys, !buildLeft, currentProbe, context);
+        if (probeValues == null)
+          probeValues = new Object[keys.length];
+        for (int i = 0; i < keys.length; i++)
+          probeValues[i] = keys[i].evaluateLeft(currentProbe, context);
+        return EquiJoinKey.canonicalKeyOf(probeValues);
+      }
+
+      // Whether the pair holds every key the join decides; when it does, the merged row is the one handed on
+      private boolean keysHold(final Result buildRow) {
+        if (keyComparisons == null || buildLeft)
+          return true;
+        final Result merged = merge(buildRow);
+        if (!EquiJoinKey.holds(keys, keyComparisons, probeValues, merged, context))
+          return false;
+        pendingMerged = merged;
+        return true;
       }
 
       private void selectCandidates(final Object key) {
@@ -266,6 +379,10 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       private void finish() {
         finished = true;
         currentProbe = null;
+        if (rightAgain != null) {
+          rightAgain.close();
+          rightAgain = null;
+        }
         if (probeResults != null) {
           probeResults.close();
           probeResults = null;
@@ -290,6 +407,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       @Override
       public void close() {
         pending = null;
+        pendingMerged = null;
         finish();
       }
     };
@@ -329,6 +447,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       sb.append(" [RelationshipUniquenessFilter pushed into join]");
     if (compactAfterRows > 0)
       sb.append(" [compact buffer]");
+    if (reexecuteRightPastBudget && !buildLeft)
+      sb.append(" [right side again per row past the buffer budget]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

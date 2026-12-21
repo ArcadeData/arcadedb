@@ -212,7 +212,7 @@ public class CypherExecutionPlanner {
    * for a statement planned by its segments (see {@link #plansBySegments}). A segment
    * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
    * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
-   * or path the input row holds, and, when there is an input row, every connected part of its pattern holds a node of it.
+   * or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778).
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
     if (!statement.isReadOnly())
@@ -242,9 +242,7 @@ public class CypherExecutionPlanner {
               return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
         }
 
-    // A segment after another clause starts from the input rows: a part of its pattern none of them reaches is a later PR's
-    if (segment.firstClause() > 0 && !everyPartHoldsABoundNode(segment))
-      return LegacyRoute.MATCH_WITHOUT_BOUND_NODE;
+    // A part of the pattern that holds no node of the input rows is joined onto them by the optimizer (#15778)
     return null;
   }
 

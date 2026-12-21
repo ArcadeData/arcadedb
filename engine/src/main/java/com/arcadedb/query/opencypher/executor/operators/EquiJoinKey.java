@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -97,6 +98,46 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
       values[i] = value;
     }
     return unhashable ? UNHASHABLE : Arrays.asList(values);
+  }
+
+  /** {@link #canonicalKey} of values the keys of one side already evaluated to, in key order. */
+  public static Object canonicalKeyOf(final Object[] values) {
+    if (values.length == 1)
+      return canonicalValue(values[0]);
+
+    final Object[] canonical = new Object[values.length];
+    boolean unhashable = false;
+    for (int i = 0; i < values.length; i++) {
+      final Object value = canonicalValue(values[i]);
+      if (value == NO_MATCH)
+        return NO_MATCH;
+      if (value == UNHASHABLE)
+        unhashable = true;
+      canonical[i] = value;
+    }
+    return unhashable ? UNHASHABLE : Arrays.asList(canonical);
+  }
+
+  /**
+   * Whether every key holds between a row and the values its left sides evaluated to on the row they were read from, decided by
+   * the comparison each key was written as ({@code comparisons[i]}, its operands in the order written), with the declared-type
+   * conversion of the Cypher {@code =}: what the WHERE above a join would decide, without evaluating the left sides again (#15778).
+   * A null comparison is a key some other test decides.
+   */
+  public static boolean holds(final EquiJoinKey[] keys, final ComparisonExpression[] comparisons, final Object[] leftValues,
+      final Result row, final CommandContext context) {
+    for (int i = 0; i < keys.length; i++) {
+      final ComparisonExpression comparison = comparisons[i];
+      if (comparison == null)
+        continue;
+      final Object rightValue = keys[i].evaluateRight(row, context);
+      final Object answer = keys[i].left() == comparison.getLeft() ?
+          comparison.evaluateWithValues(leftValues[i], rightValue, row, context) :
+          comparison.evaluateWithValues(rightValue, leftValues[i], row, context);
+      if (!Boolean.TRUE.equals(answer))
+        return false;
+    }
+    return true;
   }
 
   /**
