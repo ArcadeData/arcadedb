@@ -5646,6 +5646,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // yet (issue #12220). Handed to the scheduler thread, never run here
         schema.recoverIncrementalMaterializedViewsAfterOpen(recoveryPending);
 
+        // The indexes a truncate dropped and did not create again (issue #14339): after the WAL replay, so over the records it left, and
+        // before the open returns, so no write comes in without their UNIQUE check. Outside any schema frame, and never failing the open
+        schema.rebuildPendingIndexesAfterOpen();
+
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 
         Profiler.INSTANCE.registerDatabase(this);

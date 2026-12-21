@@ -33,12 +33,14 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.FailPoints;
 
 import java.io.IOException;
 import java.util.*;
@@ -474,30 +476,42 @@ public class TruncateTypeStatement extends DDLStatement {
    * (infinite-loop iteration, spurious duplicate-key errors). Dropping the indexes, clearing the records and
    * recreating the (empty) indexes is both faster and safer - and it is only ever correct here, where no caller
    * transaction can be committed through.
+   * <p>
+   * The definitions of the dropped indexes are kept in the schema by the save that drops them, and each one leaves it with the save
+   * that creates its index again (issue #14339). A process death in between loses no definition: the next open creates the indexes
+   * over the records that are still there. While this runs, the definitions are claimed for this thread, so nothing else takes the
+   * truncate for one a crash ended.
    */
   private void truncateInOwnTransaction(final Database db, final Schema schema, final DocumentType typez) {
+    final LocalSchema localSchema = schema.getEmbedded();
+
     // Capture index definitions BEFORE truncating records: the drop below is a committed schema change and the
     // definitions are all that is left to rebuild from. An index a super type covers is not among them (see
-    // collectIndexDefinitions): it stays where it is, and is maintained by the deletes.
-    final List<PendingIndexRebuild> indexDefs = collectIndexDefinitions(typez, polymorphic);
-
-    // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
-    // came after the first was gone, and the truncate was refused with its indexes half dropped
-    final List<String> indexNames = new ArrayList<>(indexDefs.size());
+    // collectIndexDefinitions): it stays where it is, and is maintained by the deletes. The definitions a previous truncate of
+    // these types kept are among them, their failure cleared: running the statement again creates them with the others
+    final List<PendingIndexRebuild> indexDefs = collectIndexDefinitions(localSchema, typez, polymorphic);
+    final Set<String> indexNames = new LinkedHashSet<>(indexDefs.size());
     for (final PendingIndexRebuild def : indexDefs)
       indexNames.add(def.name());
-    schema.getEmbedded().dropIndexes(indexNames);
 
-    final int batchSize = Math.max(1, db.getConfiguration().getValueAsInteger(GlobalConfiguration.TRUNCATE_BATCH_SIZE));
+    try (final LocalSchema.TruncateClaim claim = localSchema.truncateRunning(indexNames)) {
+      // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
+      // came after the first was gone, and the truncate was refused with its indexes half dropped
+      localSchema.dropIndexesKeepingDefinitions(indexDefs);
 
-    final RuntimeException failure = TruncateRecordDeleter.deleteAllInOwnTransaction(db, batchSize,
-        callback -> db.scanType(typeName.getStringValue(), polymorphic, callback::test),
-        deletionFailure -> rebuildIndexes(schema, indexDefs, deletionFailure),
-        "TYPE '" + typeName.getStringValue() + "'");
+      final int batchSize = Math.max(1, db.getConfiguration().getValueAsInteger(GlobalConfiguration.TRUNCATE_BATCH_SIZE));
 
-    // Report the failure rather than a partial truncate masquerading as success (issue #4817).
-    if (failure != null)
-      throw failure;
+      final RuntimeException failure = TruncateRecordDeleter.deleteAllInOwnTransaction(db, batchSize,
+          callback -> db.scanType(typeName.getStringValue(), polymorphic, callback::test),
+          // a batch is committed and the next one has not begun
+          () -> FailPoints.hit(FailPoints.TRUNCATE_AFTER_BATCH),
+          deletionFailure -> rebuildIndexes(localSchema, indexNames, deletionFailure),
+          "TYPE '" + typeName.getStringValue() + "'");
+
+      // Report the failure rather than a partial truncate masquerading as success (issue #4817).
+      if (failure != null)
+        throw failure;
+    }
   }
 
   /**
@@ -512,14 +526,14 @@ public class TruncateTypeStatement extends DDLStatement {
    * The rebuild survives the rollback that a failure triggers, and has to: the {@code dropIndex} above is a committed
    * schema change that nothing later can undo, so a rebuild discarded with the failing transaction would leave the
    * type carrying an EMPTY index over records that are all still there.
+   * <p>
+   * A definition whose index cannot be created (duplicates written while the truncate ran) stays in the schema, marked as failed with
+   * its cause (issue #14339), until {@code REBUILD INDEX}, {@code DROP INDEX}, a {@code CREATE INDEX} that replaces it or the next
+   * truncate of the type handles it.
    *
    * @return the failure to carry on with: the one passed in, or the first rebuild failure when there was none.
    */
-  private RuntimeException rebuildIndexes(final Schema schema, final List<PendingIndexRebuild> indexDefs,
-      RuntimeException deletionFailure) {
-    if (indexDefs.isEmpty())
-      return deletionFailure;
-
+  private RuntimeException rebuildIndexes(final LocalSchema schema, final Set<String> indexNames, RuntimeException deletionFailure) {
     // The deletion transaction is already closed, in whichever direction the outcome called for, by
     // TruncateRecordDeleter: committed when the deletes are good, so the build sees the empty buckets instead of
     // repopulating the index with records that are logically deleted but not yet flushed; rolled back when they are
@@ -528,16 +542,19 @@ public class TruncateTypeStatement extends DDLStatement {
     // #6324, item 1): a rebuild left in the failing one would be built and then thrown away with it.
 
     // Every definition is attempted, and one that cannot be recreated does not take the others with it. Each
-    // create() opens and commits its own transaction, so abandoning the loop at the first failure would leave the
+    // creation opens and commits its own transaction, so abandoning the loop at the first failure would leave the
     // type missing indexes that had nothing wrong with them - the opposite of what rebuilding on failure at all is for.
-    for (final PendingIndexRebuild def : indexDefs) {
+    for (final String indexName : indexNames) {
       try {
-        def.create(schema);
-      } catch (final RuntimeException e) {
-        if (deletionFailure == null)
-          deletionFailure = e;
-        else
-          deletionFailure.addSuppressed(e);
+        final RuntimeException e = schema.rebuildPendingIndexes(def -> def.name().equals(indexName));
+        if (e != null) {
+          if (deletionFailure == null)
+            deletionFailure = e;
+          else
+            deletionFailure.addSuppressed(e);
+        }
+      } finally {
+        FailPoints.hit(FailPoints.TRUNCATE_AFTER_INDEX);
       }
     }
 
@@ -555,13 +572,23 @@ public class TruncateTypeStatement extends DDLStatement {
    * An index that a super type covers (see {@link #isCoveredBySuperType}) is NOT collected: it is neither dropped nor rebuilt, and the
    * deletes maintain it, as they do the indexes a type inherits and as a truncate inside a transaction of the caller does (issue #14324).
    */
-  private static List<PendingIndexRebuild> collectIndexDefinitions(final DocumentType typez, final boolean polymorphic) {
+  private static List<PendingIndexRebuild> collectIndexDefinitions(final LocalSchema schema, final DocumentType typez,
+      final boolean polymorphic) {
     final List<PendingIndexRebuild> defs = new ArrayList<>();
     final Set<String> seen = new HashSet<>();
+    final Set<String> typeNames = new HashSet<>();
     collectIndexDefinitions(typez, seen, defs);
+    typeNames.add(typez.getName());
     if (polymorphic)
-      for (final DocumentType sub : TypeHierarchy.allSubTypes(typez))
+      for (final DocumentType sub : TypeHierarchy.allSubTypes(typez)) {
         collectIndexDefinitions(sub, seen, defs);
+        typeNames.add(sub.getName());
+      }
+
+    // the definitions an earlier truncate of these types kept, failed ones included, as the indexes they are of are gone
+    for (final PendingIndexRebuild pending : schema.getPendingIndexRebuilds())
+      if (typeNames.contains(pending.typeName()) && seen.add(pending.name()))
+        defs.add(pending.withoutFailure());
     return defs;
   }
 

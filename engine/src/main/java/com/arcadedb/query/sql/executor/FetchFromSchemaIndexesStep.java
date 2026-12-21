@@ -26,6 +26,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -125,6 +126,32 @@ public class FetchFromSchemaIndexesStep extends AbstractFetchFromSchemaListStep 
       } catch (Exception e) {
         LogManager.instance().log(this, Level.WARNING, "Requested information for index, but the index '%s' is not valid", e, index.getName());
       }
+    }
+
+    // The indexes a truncate dropped and did not create again (issue #14339), a failed one with its cause: listed as not valid, so
+    // they are found without reading the log, and hidden as the others from a user who cannot read their type
+    for (final PendingIndexRebuild pending : schema.getEmbedded().getPendingIndexRebuilds()) {
+      if (schema.existsIndex(pending.name()) || !schema.existsType(pending.typeName()))
+        continue;
+      if (!SecurityHelper.canAccessType(currentUser, schema.getType(pending.typeName()), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        continue;
+
+      final ResultInternal r = new ResultInternal(context.getDatabase());
+      r.setProperty("name", pending.name());
+      r.setProperty("indexType", pending.indexType());
+      r.setProperty("typeName", pending.typeName());
+      r.setProperty("properties", Collections.singletonList(pending.propertyNames()));
+      r.setProperty("unique", pending.unique());
+      r.setProperty("automatic", true);
+      r.setProperty("compacting", false);
+      r.setProperty("valid", false);
+      r.setProperty("upgradeWarning", pending.failure() != null ?
+          "Not created again after a TRUNCATE TYPE: " + pending.failure()
+              + ". Run REBUILD INDEX once the cause is removed, DROP INDEX to discard it, or CREATE INDEX of the same kind on the same "
+              + "properties to replace it" :
+          "Dropped by a TRUNCATE TYPE that creates it again when it ends, or by the next open");
+      r.setProperty("typeIndexName", pending.name());
+      result.add(r);
     }
   }
 

@@ -86,6 +86,13 @@ public final class FailPoints {
   public static final String SCHEMA_FRAME_AFTER_CLAIM    = "schema.frame.afterClaim";
   /** An index a truncate dropped is about to be created again from its definition, once per definition tried (issue #14339). */
   public static final String SCHEMA_BEFORE_PENDING_INDEX_REBUILD = "schema.beforePendingIndexRebuild";
+  /**
+   * A batch of the deletes of a TRUNCATE TYPE run outside a transaction has committed, and the next one has not begun (issue #14339).
+   * Once per batch the deletion loop commits, not reached by the commit of the last, partial, batch.
+   */
+  public static final String TRUNCATE_AFTER_BATCH                = "truncate.afterBatch";
+  /** A TRUNCATE TYPE has tried to create again one of the indexes it dropped, once per index, whether the creation succeeded or not. */
+  public static final String TRUNCATE_AFTER_INDEX                = "truncate.afterIndex";
 
   /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
   public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";

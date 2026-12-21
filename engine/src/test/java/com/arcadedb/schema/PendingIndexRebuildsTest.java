@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
@@ -70,8 +71,17 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
     assertThat(schema.getPendingIndexRebuild("Doc[k]").propertyNames()).containsExactly("k");
 
-    reopenDatabase();
+    // read back by an open that cannot write, which leaves them alone (issue #14339)
+    database.close();
+    database = factory.open(ComponentFile.MODE.READ_ONLY);
     assertThat(localSchema().getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name)
+        .containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+
+    // and created again by the next open that can
+    database.close();
+    database = factory.open();
+    assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
+    assertThat(localSchema().getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName)
         .containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
   }
 

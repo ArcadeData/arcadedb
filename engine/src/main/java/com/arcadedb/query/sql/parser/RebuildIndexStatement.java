@@ -108,6 +108,17 @@ public class RebuildIndexStatement extends DDLStatement {
 
     final Database database = context.getDatabase();
 
+    // The index a truncate dropped and did not create again (issue #14339) is no index of the schema, only its definition: it is
+    // created from it, a failed one included
+    if (!all && !statsOnly && !database.getSchema().existsIndex(name.getValue())
+        && database.getSchema().getEmbedded().rebuildPendingIndex(name.getValue())) {
+      result.setProperty("indexes", List.of(name.getValue()));
+      result.setProperty("totalIndexed", database.countType(database.getSchema().getIndexByName(name.getValue()).getTypeName(), false));
+      final InternalResultSet rs = new InternalResultSet();
+      rs.add(result);
+      return rs;
+    }
+
     // The index a named rebuild targets is resolved here, ahead of the waits and outside the try below (issue #11803): a name
     // the schema does not have is the caller's mistake, refused with the SchemaException the lookup raises, which the catch
     // below used to wrap in an IndexException carrying it as its cause - and a refusal with a cause reads as a server fault

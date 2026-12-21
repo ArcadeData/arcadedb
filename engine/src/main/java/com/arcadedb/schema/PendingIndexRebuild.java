@@ -160,6 +160,10 @@ public final class PendingIndexRebuild {
     return indexType;
   }
 
+  public boolean unique() {
+    return unique;
+  }
+
   /** Why the last attempt to create the index failed, or null when none did. */
   public String failure() {
     return failure;
@@ -177,6 +181,15 @@ public final class PendingIndexRebuild {
     final JSONObject failed = json.copy();
     failed.put(FAILURE, reason);
     return new PendingIndexRebuild(name, failed);
+  }
+
+  /** The same definition, without the mark of a failed creation: one a caller asks to try again. */
+  public PendingIndexRebuild withoutFailure() {
+    if (failure == null)
+      return this;
+    final JSONObject cleared = json.copy();
+    cleared.remove(FAILURE);
+    return new PendingIndexRebuild(name, cleared);
   }
 
   /** Creates the index this definition describes. */

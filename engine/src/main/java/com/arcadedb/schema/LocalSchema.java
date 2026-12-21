@@ -2438,7 +2438,7 @@ public class LocalSchema implements Schema {
    * Declares the truncate of this thread as running on {@code indexNames} until the answer is closed (issue #14339): meanwhile
    * {@link #rebuildPendingIndexes} of any other thread skips their definitions, so it does not take the truncate for one a crash ended.
    */
-  public AutoCloseable truncateRunning(final Collection<String> indexNames) {
+  public TruncateClaim truncateRunning(final Collection<String> indexNames) {
     final Thread current = Thread.currentThread();
     final List<String> claimed = List.copyOf(indexNames);
     for (final String indexName : claimed)
@@ -2447,6 +2447,106 @@ public class LocalSchema implements Schema {
       for (final String indexName : claimed)
         runningTruncates.remove(indexName, current);
     };
+  }
+
+  /** The claim {@link #truncateRunning} answers: closing it ends the claim, and throws nothing. */
+  public interface TruncateClaim extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  /**
+   * {@code REBUILD INDEX <name>} of an index a truncate dropped and did not create again (issue #14339): the definition is tried again,
+   * a failed one included, and what fails is thrown, the definition marked failed again. Answers false when no definition has the name.
+   */
+  public boolean rebuildPendingIndex(final String indexName) {
+    final PendingIndexRebuild definition = getPendingIndexRebuild(indexName);
+    if (definition == null)
+      return false;
+
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (definition.failure() != null)
+      recordChange(() -> changePendingIndexRebuilds(pending -> {
+        final PendingIndexRebuild latest = pending.get(indexName);
+        if (latest == null || latest.failure() == null)
+          return false;
+        pending.add(latest.withoutFailure());
+        return true;
+      }));
+
+    final RuntimeException failure = rebuildPendingIndexes(candidate -> candidate.name().equals(indexName));
+    if (failure != null)
+      throw failure;
+    if (lookupIndex(indexName) == null && getPendingIndexRebuild(indexName) != null)
+      throw new SchemaException("The index '" + indexName + "' was not created: the TRUNCATE TYPE running on type '"
+          + definition.typeName() + "' creates it when it ends");
+    return true;
+  }
+
+  /**
+   * {@code DROP INDEX *} (issue #14339): drops {@code indexNames} and discards every definition of an index a truncate dropped and did
+   * not create again, in one schema frame and so in one save. Answers the names of the definitions discarded.
+   */
+  public List<String> dropIndexesForgettingPendingRebuilds(final Collection<String> indexNames) {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final List<String> forgotten = new ArrayList<>();
+    if (getPendingIndexRebuilds().isEmpty()) {
+      dropIndexes(indexNames);
+      return forgotten;
+    }
+
+    recordFileChanges(() -> {
+      dropIndexes(indexNames);
+      changePendingIndexRebuilds(pending -> {
+        for (final PendingIndexRebuild definition : pending.list())
+          if (pending.remove(definition.name()))
+            forgotten.add(definition.name());
+        return !forgotten.isEmpty();
+      });
+      return null;
+    });
+    return forgotten;
+  }
+
+  /**
+   * Creates again, before the open returns, the indexes a truncate dropped and that a process death kept it from creating (issue
+   * #14339), so no write can slip in without their UNIQUE check. Over the records that are still there: the truncate is not resumed.
+   * <p>
+   * Nothing on a READ_ONLY open, which cannot write, nor on a node of a cluster, where the leader creates them through the replicated
+   * schema. A definition marked as failed is only logged. Never fails the open: a failure is marked on its definition and logged, and
+   * the type is served without that index. Called outside any schema frame, as the build waits for the asynchronous writers.
+   */
+  public void rebuildPendingIndexesAfterOpen() {
+    if (database.getMode() != ComponentFile.MODE.READ_WRITE || isReplicatedNode())
+      return;
+
+    try {
+      final List<PendingIndexRebuild> pending = getPendingIndexRebuilds();
+      if (pending.isEmpty())
+        return;
+
+      final List<String> toCreate = new ArrayList<>();
+      for (final PendingIndexRebuild definition : pending)
+        if (definition.failure() != null)
+          LogManager.instance().log(this, Level.SEVERE,
+              "The index '%s' of type '%s' was not created again after a truncate and is not tried again: %s. The type is served "
+                  + "without it. Run REBUILD INDEX `%s` to try again once the cause is removed, DROP INDEX `%s` to discard it, or "
+                  + "CREATE INDEX of the same kind on the same properties to replace it", null, definition.name(),
+              definition.typeName(), definition.failure(), definition.name(), definition.name());
+        else
+          toCreate.add(definition.name());
+      if (toCreate.isEmpty())
+        return;
+
+      LogManager.instance().log(this, Level.WARNING,
+          "Creating again the indexes %s of database '%s': a truncate dropped them and did not end. The records it did not delete "
+              + "are kept", null, toCreate, database.getName());
+      rebuildPendingIndexes(definition -> true);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Error on creating again the indexes a truncate dropped in database '%s': the database opens without them", e,
+          database.getName());
+    }
   }
 
   /**
@@ -6643,6 +6743,9 @@ public class LocalSchema implements Schema {
     if (root.has("extensions")) {
       final JSONObject extJSON = root.getJSONObject("extensions");
       for (final String extName : extJSON.keySet()) {
+        // INTERNAL TO THE DATABASE THAT WROTE IT (issue #14339): THE INDEXES ONE OF ITS TRUNCATES OWES, WHICH AN IMPORT DOES NOT OWE
+        if (source == SchemaMemberSource.IMPORTED_FILE && PENDING_INDEX_REBUILD.equals(extName))
+          continue;
         try {
           extensionTarget.put(extName, extJSON.getJSONObject(extName));
         } catch (final Exception e) {
