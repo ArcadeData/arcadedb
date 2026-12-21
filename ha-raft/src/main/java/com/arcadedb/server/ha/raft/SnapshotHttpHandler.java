@@ -1053,27 +1053,6 @@ public class SnapshotHttpHandler implements HttpHandler {
   }
 
   /**
-   * The sealed-store listing this handler uses, which refuses to answer "this database has none" for a directory
-   * it could not read (code review on PR #7708).
-   * <p>
-   * {@link TimeSeriesSealedStore#listSealedFiles(File)} maps an unreadable directory to an EMPTY array, which is
-   * the right answer for a caller that only wants to iterate whatever is there. For this one it is the very
-   * failure #7671 is about, reached by a different road: a listing that failed - a permission change, a transient
-   * I/O error, a directory that went away - would let the ship archive a {@code schema.json} declaring a
-   * TIMESERIES type with no sealed-store entry beside it, and the completeness manifest of #4831 would certify
-   * that archive, exactly as a {@code DROP TYPE} race used to. So the {@code ...OrNull} variant is used instead,
-   * for the reason its own javadoc gives, and the same way {@code PostVerifyDatabaseHandler.collectSealedStores}
-   * uses it (#7338).
-   * <p>
-   * Refusing costs one retried transfer. Answering "none" costs a follower that installs a database whose schema
-   * it cannot load, and reports success.
-   * <p>
-   * Each store is listed with its file's identity at this moment, which {@link #addSealedStoresToZip} checks before
-   * and after streaming it (issue #8738).
-   * <p>
-   * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
-   */
-  /**
    * What the fallback of {@link #serveSnapshotZip} ships of the live files: {@code schema.json} read once, {@code null} when it is
    * missing or a symbolic link (see {@link #addFileToZip}), and the sealed stores beside it, without the sealed file of a dropped type
    * that is still on disk and that those bytes do not name (issue #14339).
@@ -1108,6 +1087,27 @@ public class SnapshotHttpHandler implements HttpHandler {
     return null;
   }
 
+  /**
+   * The sealed-store listing this handler uses, which refuses to answer "this database has none" for a directory
+   * it could not read (code review on PR #7708).
+   * <p>
+   * {@link TimeSeriesSealedStore#listSealedFiles(File)} maps an unreadable directory to an EMPTY array, which is
+   * the right answer for a caller that only wants to iterate whatever is there. For this one it is the very
+   * failure #7671 is about, reached by a different road: a listing that failed - a permission change, a transient
+   * I/O error, a directory that went away - would let the ship archive a {@code schema.json} declaring a
+   * TIMESERIES type with no sealed-store entry beside it, and the completeness manifest of #4831 would certify
+   * that archive, exactly as a {@code DROP TYPE} race used to. So the {@code ...OrNull} variant is used instead,
+   * for the reason its own javadoc gives, and the same way {@code PostVerifyDatabaseHandler.collectSealedStores}
+   * uses it (#7338).
+   * <p>
+   * Refusing costs one retried transfer. Answering "none" costs a follower that installs a database whose schema
+   * it cannot load, and reports success.
+   * <p>
+   * Each store is listed with its file's identity at this moment, which {@link #addSealedStoresToZip} checks before
+   * and after streaming it (issue #8738).
+   * <p>
+   * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
+   */
   static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final Set<Path> leftOut,
       final String databaseName) {
     final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory, leftOut);

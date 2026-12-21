@@ -731,16 +731,6 @@ public class FullBackupFormat extends AbstractBackupFormat {
     return origSize;
   }
 
-  /**
-   * The sealed-store listing both backup paths use, which refuses to answer "this database has none" for a
-   * directory it could NOT read (issue #7705, the same refusal #7671 gave the ship).
-   * <p>
-   * {@link TimeSeriesSealedStore#listSealedFiles(File)} maps an unreadable directory to an EMPTY array, which is
-   * the right answer for a caller that only wants to iterate whatever is there and the wrong one here: a listing
-   * that failed - a permission change, a transient I/O error - would let the backup archive a {@code schema.json}
-   * declaring a TIMESERIES type with no sealed-store entry beside it, and report success. Refusing costs one
-   * re-run; answering "none" costs a restore that cannot open the type.
-   */
   private static void runHook(final Runnable hook) {
     if (hook != null)
       hook.run();
@@ -754,6 +744,16 @@ public class FullBackupFormat extends AbstractBackupFormat {
     return null;
   }
 
+  /**
+   * The sealed-store listing both backup paths use, which refuses to answer "this database has none" for a
+   * directory it could NOT read (issue #7705, the same refusal #7671 gave the ship).
+   * <p>
+   * {@link TimeSeriesSealedStore#listSealedFiles(File)} maps an unreadable directory to an EMPTY array, which is
+   * the right answer for a caller that only wants to iterate whatever is there and the wrong one here: a listing
+   * that failed - a permission change, a transient I/O error - would let the backup archive a {@code schema.json}
+   * declaring a TIMESERIES type with no sealed-store entry beside it, and report success. Refusing costs one
+   * re-run; answering "none" costs a restore that cannot open the type.
+   */
   private List<ListedSealedStore> listSealedStoresOrFail(final Set<Path> leftOut) {
     // #14339: not the sealed file of a dropped type that is still on disk and that the archived schema does not name
     final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()), leftOut);
