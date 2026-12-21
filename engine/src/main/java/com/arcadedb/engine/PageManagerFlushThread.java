@@ -200,6 +200,8 @@ public class PageManagerFlushThread extends Thread {
   private final        ConcurrentHashMap<PageId, long[]>          syncWrittenVersions = new ConcurrentHashMap<>();
   // Flush cycles completed by run(): see syncWrittenVersions
   private volatile     long                                       flushCycles         = 0;
+  // Threads in waitForTheCycleInProgressUntil
+  private final        AtomicInteger                              cycleWaiters        = new AtomicInteger();
 
   /**
    * Maximum bytes of dirty pages that may sit deferred (in {@link #deferredByDatabase}) while flushing is
@@ -1227,12 +1229,22 @@ public class PageManagerFlushThread extends Thread {
 
   boolean waitForTheCycleInProgressUntil(final long deadlineMillis) throws InterruptedException {
     final long cycle = flushCycles;
-    while (flushCycles == cycle && isAlive()) {
-      if (System.currentTimeMillis() >= deadlineMillis)
-        return false;
-      Thread.sleep(1);
+    cycleWaiters.incrementAndGet();
+    try {
+      while (flushCycles == cycle && isAlive()) {
+        if (System.currentTimeMillis() >= deadlineMillis)
+          return false;
+        Thread.sleep(1);
+      }
+      return true;
+    } finally {
+      cycleWaiters.decrementAndGet();
     }
-    return true;
+  }
+
+  /** Whether a thread waits for the end of the flush cycle in progress (see {@link #waitForTheCycleInProgressUntil}), for tests. */
+  public boolean isACycleWaitedFor() {
+    return cycleWaiters.get() > 0;
   }
 
   public void waitForCurrentFlushToComplete(final Database database) throws InterruptedException {
