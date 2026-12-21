@@ -5364,7 +5364,9 @@ public class PostgresNetworkExecutor extends Thread {
       final char... expectedMessageCodes) {
     try {
       // About to wait for the client: what it is owed goes out first, unless the next message is already here (a pipeline, answered
-      // by one write at its Sync)
+      // by one write at its Sync). "Already here" is any byte of it: a client that has started a message finishes it before it waits
+      // for a reply, so the replies held meanwhile go out at the read that follows it. Over TLS only the bytes already decrypted are
+      // seen, so a message still in the socket is not: that flushes once more than needed, never once less
       if (unflushedReplies && !reuseLastByte && !channel.inputHasData())
         flushReplies();
       final char type = (char) readNextByte();

@@ -159,6 +159,16 @@ class PostgresReplyCoalescingIT extends PostgresWireProtocolTestBase {
         assertThat(readWireMessage(in).type()).as("ParseComplete answered to a Flush").isEqualTo('1');
         assertThat(readWireMessage(in).type()).as("ParameterDescription").isEqualTo('t');
         assertThat(readWireMessage(in).type()).as("RowDescription").isEqualTo('T');
+
+        // And so does one it asked neither a Sync nor a Flush for: the server sends what it owes before it waits for the client
+        final ByteArrayOutputStream parse = new ByteArrayOutputStream();
+        sendParse(new DataOutputStream(parse), "unasked", "SELECT id FROM CoalesceT");
+        out.write(parse.toByteArray());
+        out.flush();
+        assertThat(readWireMessage(in).type()).as("ParseComplete answered to a client that only waits").isEqualTo('1');
+
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('Z');
       }
     }
   }
