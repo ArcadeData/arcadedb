@@ -26,6 +26,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.index.Index;
 import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
@@ -56,7 +57,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * The fixture:
  * <pre>
  * T (id unique index):      id 1 'a' ref 2, id 2 'b' ref 3, id 3 'c' ref 1, id 4 'ab' ref 4, id 5 'x5' ref 99, 'none' without id
- * U (no index):             id 1 'a', id 2 'b', id 3 'c', 'none' without id
+ * U (no index):             id 1 'a' code '1', id 2 'b', id 3 'c', 'none' without id
  * C (index on k1, k2):      (1, 1), (1, 2), (2, 1), 'none' without keys
  * S (code index):           'a1', '1', 'b2', 'none' without code
  * P (partitioned on tenant, no index): 'a', 'b', 'c'
@@ -184,6 +185,29 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       UNWIND ['1'] AS k
       MATCH (n:T {id: k}) RETURN n.id""", "1");
 
+  // The same on U, whose properties have no index: the key is converted as well
+  static final Pin KEYS_OF_SEVERAL_KINDS_NO_INDEX = new Pin("""
+      UNWIND [1, '1', 1.0, null, [1], {id: 1}, 2] AS k
+      MATCH (n:U {id: k}) RETURN n.id""", "1", "1", "1", "2");
+  static final Pin TEXT_AGAINST_NUMBER_NO_INDEX = new Pin("""
+      UNWIND ['1', '3'] AS k
+      MATCH (n:U {id: k}) RETURN k, n.name""", "1-a", "3-c");
+  static final Pin TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX = new Pin("""
+      UNWIND ['1', '3'] AS k
+      MATCH (n:U) WHERE n.id = k RETURN k, n.name""", "1-a", "3-c");
+  static final Pin NUMBER_AGAINST_TEXT_NO_INDEX = new Pin("""
+      UNWIND [1, 2] AS k
+      MATCH (n:U {code: k}) RETURN k, n.name""", "1-a");
+
+  // More input rows than the steps seek a range or a prefix for, before they walk the type once for all the rows
+  static final Pin RANGE_OVER_MANY_ROWS = new Pin("""
+      UNWIND range(1, 12) AS k
+      MATCH (n:T) WHERE n.id > k RETURN k, n.id""", "1-2", "1-3", "1-4", "1-5", "2-3", "2-4", "2-5", "3-4", "3-5", "4-5");
+  static final Pin STARTS_WITH_OVER_MANY_ROWS = new Pin("""
+      UNWIND ['a', 'b', '1', 'z', 'a', 'b', '1', 'z', 'a', 'b', '1', 'z'] AS p
+      MATCH (n:S) WHERE n.code STARTS WITH p RETURN p, n.code""",
+      "a-a1", "b-b2", "1-1", "a-a1", "b-b2", "1-1", "a-a1", "b-b2", "1-1");
+
   static final Pin DUPLICATE_KEYS = new Pin("""
       UNWIND [1, 1] AS k
       MATCH (n:T {id: k}) RETURN n.name""", "a", "a");
@@ -203,7 +227,8 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       WHERE_EQUALITY_REVERSED, KEY_THROUGH_A_FUNCTION, NO_INDEX, COMPOSITE_KEY, COMPOSITE_PREFIX, KEY_PLUS_A_CONSTANT, IN_LIST, RANGE,
       RANGE_BOTH_BOUNDS, STARTS_WITH, STARTS_WITH_NO_INDEX, DISJUNCTION, NO_LABEL, LABEL_DISJUNCTION, RECORD_ID, ELEMENT_ID, FREE_HOP,
       BOUND_AND_FREE, TWO_FREE_PARTS, KEYED_BY_ANOTHER, THREE_SEGMENTS, KEYS_OF_SEVERAL_KINDS, NULL_KEY, LIST_KEY, MAP_KEY,
-      NUMBER_AGAINST_TEXT, TEXT_AGAINST_NUMBER, DUPLICATE_KEYS, NO_INPUT_ROWS, NO_MATCHING_NODE, CONSTANT_PARTITION_KEY);
+      NUMBER_AGAINST_TEXT, TEXT_AGAINST_NUMBER, KEYS_OF_SEVERAL_KINDS_NO_INDEX, TEXT_AGAINST_NUMBER_NO_INDEX,
+      TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX, NUMBER_AGAINST_TEXT_NO_INDEX, RANGE_OVER_MANY_ROWS, STARTS_WITH_OVER_MANY_ROWS, DUPLICATE_KEYS, NO_INPUT_ROWS, NO_MATCHING_NODE, CONSTANT_PARTITION_KEY);
 
   @Override
   protected void beginTest() {
@@ -214,6 +239,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     database.command("sql", "CREATE INDEX ON T (id) UNIQUE");
     database.command("sql", "CREATE VERTEX TYPE U");
     database.command("sql", "CREATE PROPERTY U.id INTEGER");
+    database.command("sql", "CREATE PROPERTY U.code STRING");
     database.command("sql", "CREATE VERTEX TYPE C");
     database.command("sql", "CREATE PROPERTY C.k1 INTEGER");
     database.command("sql", "CREATE PROPERTY C.k2 INTEGER");
@@ -236,7 +262,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       database.command("sql", "ALTER TYPE P BucketSelectionStrategy `partitioned('tenant')`");
     });
     database.transaction(() -> {
-      for (final var index : database.getSchema().getType("P").getAllIndexes(false))
+      for (final Index index : database.getSchema().getType("P").getAllIndexes(false))
         database.getSchema().dropIndex(index.getName());
     });
 
@@ -247,7 +273,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       t(4, "ab", 4);
       t(5, "x5", 99);
       database.newVertex("T").set("name", "none").save();
-      database.newVertex("U").set("id", 1).set("name", "a").save();
+      database.newVertex("U").set("id", 1).set("name", "a").set("code", "1").save();
       database.newVertex("U").set("id", 2).set("name", "b").save();
       database.newVertex("U").set("id", 3).set("name", "c").save();
       database.newVertex("U").set("name", "none").save();
@@ -320,6 +346,17 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   @Test
   void aKeyOfAnotherKindLosesNoRowAndAddsNone() {
     assertPins(NULL_KEY, LIST_KEY, MAP_KEY, NUMBER_AGAINST_TEXT, TEXT_AGAINST_NUMBER);
+  }
+
+  @Test
+  void aKeyOfAnotherKindOnATypeWithoutIndex() {
+    assertPins(KEYS_OF_SEVERAL_KINDS_NO_INDEX, TEXT_AGAINST_NUMBER_NO_INDEX, TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX,
+        NUMBER_AGAINST_TEXT_NO_INDEX);
+  }
+
+  @Test
+  void aRangeAndAPrefixOverMoreRowsThanTheStepsSeekFor() {
+    assertPins(RANGE_OVER_MANY_ROWS, STARTS_WITH_OVER_MANY_ROWS);
   }
 
   @Test
@@ -440,9 +477,12 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
 
     for (final Pin pin : ALL)
       assertPin(pin);
-    assertPins(new Pin("""
+    final Pin twoHops = new Pin("""
         UNWIND [1, 2, 9] AS k
-        MATCH (a:A {id: k})-[:R]->(b)-[:R]->(c) RETURN a.id, b.id, c.id""", "1-2-3", "1-3-1", "2-3-1"));
+        MATCH (a:A {id: k})-[:R]->(b)-[:R]->(c) RETURN a.id, b.id, c.id""", "1-2-3", "1-3-1", "2-3-1");
+    assertPins(twoHops);
+    // The steps walk a free part by its edges whether a view covers them or not (their PROFILE says "traversal: optimized" or
+    // "standard", never "GAV/CSR"), so only the rows are pinned here
   }
 
   /** Through a view, a LIMIT after the MATCH stops the reading too: of the input rows, and of the label when nothing keys it. */
@@ -488,12 +528,6 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
         .isIn(Verdict.AGREE, Verdict.COUNT_ONLY, Verdict.BOTH_FAILED, Verdict.NOT_OPTIMIZED);
   }
 
-  String explain(final String query) {
-    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
-      return rs.getExecutionPlan().get().prettyPrint(0, 2);
-    }
-  }
-
   private String profile(final String query) {
     try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
       while (rs.hasNext())
@@ -502,7 +536,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     }
   }
 
-  long readRecords() {
+  private long readRecords() {
     return ((Number) ((LocalDatabase) database).getStats().get("readRecord")).longValue();
   }
 
