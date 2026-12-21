@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -44,28 +45,60 @@ final class PendingIndexRebuilds {
   /** The key of the user-supplied name in a definition, see {@link PendingIndexRebuild}. */
   private static final String TYPE_INDEX_NAME = "typeIndexName";
 
-  private final Map<String, PendingIndexRebuild> byName = new LinkedHashMap<>();
+  private final Map<String, PendingIndexRebuild> byName     = new LinkedHashMap<>();
+  /** The entries this version cannot read, by name, as they were: written back unchanged. */
+  private final Map<String, Object>              unreadable = new LinkedHashMap<>();
+  /** The whole extension when its version is not {@link #VERSION}: nothing in it is read, and it is written back unchanged. */
+  private       JSONObject                       unknownVersion;
 
   private PendingIndexRebuilds() {
   }
 
-  /** The set the extension holds, empty when it is absent. */
+  /**
+   * The set the extension holds, empty when it is absent.
+   * <p>
+   * Nothing in it can make the read fail, as every truncate, index creation, rename and drop of a type reads it: an entry this
+   * version cannot read (an index kind it does not know, a malformed definition) is logged and kept as it is, so the next write
+   * puts it back unchanged, and a set of another version is not read at all and refuses every addition, so it is never rewritten
+   * in a format it does not know.
+   */
   static PendingIndexRebuilds fromExtension(final JSONObject extension) {
     final PendingIndexRebuilds set = new PendingIndexRebuilds();
     if (extension == null)
       return set;
+    final int version = extension.getInt(VERSION_KEY, VERSION);
+    if (version != VERSION) {
+      LogManager.instance().log(PendingIndexRebuilds.class, Level.WARNING,
+          "The definitions of the indexes a truncate dropped are of version %d, which this version (%d) does not read: they are "
+              + "kept as they are and not created again", null, version, VERSION);
+      set.unknownVersion = extension.copy();
+      return set;
+    }
     final JSONObject indexes = extension.getJSONObject(INDEXES, null);
     if (indexes != null)
-      for (final String name : indexes.keySet())
-        set.byName.put(name, PendingIndexRebuild.fromJSON(name, indexes.getJSONObject(name)));
+      for (final String name : indexes.keySet()) {
+        final Object entry = indexes.get(name);
+        try {
+          set.byName.put(name, PendingIndexRebuild.fromJSON(name, (JSONObject) entry));
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(PendingIndexRebuilds.class, Level.WARNING,
+              "The definition of the index '%s' that a truncate dropped cannot be read, it is kept as it is and not created again: %s",
+              null, name, e.toString());
+          set.unreadable.put(name, entry);
+        }
+      }
     return set;
   }
 
   /** The extension that holds this set, or null when it is empty: the extension is then removed. */
   JSONObject toExtension() {
-    if (byName.isEmpty())
+    if (unknownVersion != null)
+      return unknownVersion.copy();
+    if (byName.isEmpty() && unreadable.isEmpty())
       return null;
     final JSONObject indexes = new JSONObject();
+    for (final Map.Entry<String, Object> entry : unreadable.entrySet())
+      indexes.put(entry.getKey(), entry.getValue());
     for (final PendingIndexRebuild definition : byName.values())
       indexes.put(definition.name(), definition.toJSON());
     final JSONObject extension = new JSONObject();
@@ -83,11 +116,16 @@ final class PendingIndexRebuilds {
   }
 
   void add(final PendingIndexRebuild definition) {
+    if (unknownVersion != null)
+      throw new SchemaException("The definitions of the indexes a truncate dropped are of version "
+          + unknownVersion.getInt(VERSION_KEY, VERSION) + ", which this version (" + VERSION + ") cannot write: no index of the "
+          + "database can be dropped to be created again until the database is opened by the version that wrote them");
+    unreadable.remove(definition.name());
     byName.put(definition.name(), definition);
   }
 
   boolean remove(final String indexName) {
-    return byName.remove(indexName) != null;
+    return byName.remove(indexName) != null || unreadable.remove(indexName) != null;
   }
 
   /** Marks the definition of {@code indexName} as failed, if it is still held. */
@@ -128,16 +166,17 @@ final class PendingIndexRebuilds {
     if (moving.isEmpty())
       return false;
 
+    // every moving one leaves its key before any is put back, so a derived name is compared with the keys of the definitions that do
+    // not move, and with those of the moved ones already put back
     for (final PendingIndexRebuild definition : moving)
       byName.remove(definition.name());
-    // the ones that do not move first, so a moved one cannot take the key of one met later
     for (final PendingIndexRebuild definition : moving) {
       final JSONObject moved = definition.withTypeName(newName).toJSON();
       final String derivedBefore = LocalDocumentType.defaultIndexName(oldName, definition.propertyNames(), definition.indexType());
       String name = definition.name();
       if (name.equals(derivedBefore)) {
         final String derivedAfter = LocalDocumentType.defaultIndexName(newName, definition.propertyNames(), definition.indexType());
-        if (byName.containsKey(derivedAfter)) {
+        if (byName.containsKey(derivedAfter) || unreadable.containsKey(derivedAfter)) {
           LogManager.instance().log(this, Level.WARNING,
               "The index '%s' that waits to be created again after a truncate keeps its name after the rename of type '%s' to '%s': "
                   + "the name the new type derives, '%s', is the one of another index that waits too", name, oldName, newName,

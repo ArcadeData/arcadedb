@@ -2352,8 +2352,9 @@ public class LocalSchema implements Schema {
       } catch (final RuntimeException e) {
         synchronized (this) {
           final PendingIndexRebuilds pending = PendingIndexRebuilds.fromExtension(before);
+          // only the definitions of the indexes this call dropped: one held before keeps what it was, its failure mark included
           for (final PendingIndexRebuild definition : definitions)
-            if (lookupIndex(definition.name()) == null)
+            if (pending.get(definition.name()) == null && lookupIndex(definition.name()) == null)
               pending.add(definition);
           storePendingIndexRebuilds(pending);
         }
@@ -2414,6 +2415,16 @@ public class LocalSchema implements Schema {
       if (latest == null || latest.failure() != null)
         continue;
 
+      // AN INDEX OF THE FAMILY IS ON THE PROPERTIES ALREADY (CREATED BEFORE THE DEFINITION WAS RECORDED, OR BY A NODE THAT DOES NOT
+      // KNOW THE DEFINITIONS): IT REPLACES THE DEFINITION AS A CREATE INDEX DOES, AND THE BUILD WOULD ONLY BE REFUSED AS A DUPLICATE
+      if (isReplacedByAnExistingIndex(latest)) {
+        LogManager.instance().log(this, Level.INFO,
+            "The index '%s' of type '%s' that a truncate dropped is not created again: the type has an index of the same kind on %s "
+                + "already", null, latest.name(), latest.typeName(), latest.propertyNames());
+        recordChange(() -> changePendingIndexRebuilds(pending -> pending.remove(latest.name())));
+        continue;
+      }
+
       try {
         FailPoints.hit(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD);
         latest.create(this);
@@ -2437,12 +2448,34 @@ public class LocalSchema implements Schema {
   /**
    * Declares the truncate of this thread as running on {@code indexNames} until the answer is closed (issue #14339): meanwhile
    * {@link #rebuildPendingIndexes} of any other thread skips their definitions, so it does not take the truncate for one a crash ended.
+   * <p>
+   * An index another live thread claimed is not taken over: its truncate would then skip the definition when it creates its indexes
+   * again and report success without it. What this call claimed is released, and it is refused with a retryable
+   * {@link ConcurrentModificationException}, before the caller has dropped anything. A name this thread holds already stays held
+   * by the outer claim.
    */
   public TruncateClaim truncateRunning(final Collection<String> indexNames) {
     final Thread current = Thread.currentThread();
-    final List<String> claimed = List.copyOf(indexNames);
-    for (final String indexName : claimed)
-      runningTruncates.put(indexName, current);
+    final List<String> claimed = new ArrayList<>(indexNames.size());
+    final boolean[] taken = new boolean[1];
+    for (final String indexName : indexNames) {
+      taken[0] = false;
+      final Thread holder = runningTruncates.compute(indexName, (name, running) -> {
+        if (running != null && running != current && running.isAlive())
+          return running;
+        taken[0] = running != current;
+        return current;
+      });
+      if (holder != current) {
+        for (final String name : claimed)
+          runningTruncates.remove(name, current);
+        throw new ConcurrentModificationException(
+            "The index '" + indexName + "' is dropped and created again by a TRUNCATE TYPE running in another thread: try again once "
+                + "it ends");
+      }
+      if (taken[0])
+        claimed.add(indexName);
+    }
     return () -> {
       for (final String indexName : claimed)
         runningTruncates.remove(indexName, current);
@@ -2565,6 +2598,12 @@ public class LocalSchema implements Schema {
       final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
       return type != null && type.getIndexByProperties(definition.propertyNames(), definition.indexType()) == index;
     }));
+  }
+
+  /** Whether the type of {@code definition} holds an index of its family on its properties, the one a create would be refused for. */
+  private boolean isReplacedByAnExistingIndex(final PendingIndexRebuild definition) {
+    final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
+    return type != null && type.getIndexByProperties(definition.propertyNames(), definition.indexType()) != null;
   }
 
   private boolean isRetryableRebuildFailure(final Throwable failure) {
@@ -5223,9 +5262,39 @@ public class LocalSchema implements Schema {
       return;
 
     final String oldName = type.getName();
+    checkNoTruncateRunningOn(type, newName);
     synchronized (this) {
       for (final TypeNameDependant dependant : getTypeNameDependants())
         dependant.checkTypeRename(this, oldName, newName);
+    }
+  }
+
+  /**
+   * Refuses the rename of {@code type} while a truncate of it, or of a type below it, runs (issue #14339): the truncate creates its
+   * indexes again by the names it claimed, which a rename moves to the derived names of the new type, so nothing would create them and
+   * the truncate would report success without them.
+   */
+  private void checkNoTruncateRunningOn(final LocalDocumentType type, final String newName) {
+    if (runningTruncates.isEmpty())
+      return;
+
+    final Set<String> typeNames = new HashSet<>();
+    typeNames.add(type.getName());
+    for (final DocumentType subType : TypeHierarchy.allSubTypes(type))
+      typeNames.add(subType.getName());
+
+    final PendingIndexRebuilds pending = readPendingIndexRebuilds();
+    for (final Map.Entry<String, Thread> running : runningTruncates.entrySet()) {
+      if (!running.getValue().isAlive())
+        continue;
+      final String indexName = running.getKey();
+      // the definition once the truncate dropped the index, the index itself before
+      final PendingIndexRebuild definition = pending.get(indexName);
+      final IndexInternal index = definition == null ? lookupIndex(indexName) : null;
+      final String indexTypeName = definition != null ? definition.typeName() : index != null ? index.getTypeName() : null;
+      if (indexTypeName != null && typeNames.contains(indexTypeName))
+        throw new SchemaException("Cannot rename type '" + type.getName() + "' to '" + newName + "' while a TRUNCATE TYPE runs on '"
+            + indexTypeName + "': it creates the index '" + indexName + "' again when it ends. Try again once it ends");
     }
   }
 

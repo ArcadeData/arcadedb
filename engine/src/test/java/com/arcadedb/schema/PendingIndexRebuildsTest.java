@@ -30,7 +30,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -402,6 +404,220 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(copy.getJSONObject("indexes").keySet()).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
     copy.getJSONObject("indexes").remove("Doc[k]");
     assertThat(schema.getPendingIndexRebuilds()).as("getExtension answers a copy").hasSize(2);
+  }
+
+  /**
+   * A truncate that finds the indexes of the type claimed by a truncate running in another thread is refused before it drops
+   * anything: taking the claim over made the running one skip the definitions when it created its indexes again, and report
+   * success with the UNIQUE index missing.
+   */
+  @Test
+  void aSecondTruncateOfTheSameIndexesIsRefusedBeforeItDropsAnything() throws Exception {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+
+    // the truncate of this thread, which claimed the index and has not dropped it yet
+    try (final LocalSchema.TruncateClaim running = schema.truncateRunning(List.of("Doc[k]"))) {
+      final Throwable[] refused = new Throwable[1];
+      final Thread second = new Thread(() -> {
+        try {
+          database.command("sql", "TRUNCATE TYPE Doc").close();
+        } catch (final Throwable e) {
+          refused[0] = e;
+        }
+      });
+      second.start();
+      second.join();
+
+      assertThat(refused[0]).as("the second truncate is refused").isNotNull();
+      assertThat(causesOf(refused[0])).as("with a retryable conflict").anyMatch(ConcurrentModificationException.class::isInstance);
+      assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName)
+          .as("nothing dropped").containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+      assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+      assertThat(database.countType("Doc", false)).as("nothing deleted").isEqualTo(1);
+
+      // what the refused one claimed is released: another thread claims it
+      final Throwable[] claimed = new Throwable[1];
+      final Thread third = new Thread(() -> {
+        try (final LocalSchema.TruncateClaim claim = schema.truncateRunning(List.of("Doc[v]"))) {
+          // claimed
+        } catch (final Throwable e) {
+          claimed[0] = e;
+        }
+      });
+      third.start();
+      third.join();
+      assertThat(claimed[0]).isNull();
+    }
+
+    // once the first one ends, the truncate runs
+    database.command("sql", "TRUNCATE TYPE Doc").close();
+    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * A rename moves the definitions to the names the new type derives, while the running truncate creates its indexes again by the
+   * names it claimed: nothing would create them. Refused while the truncate runs, on the type and on a type above the one truncated.
+   */
+  @Test
+  void aRenameIsRefusedWhileATruncateOfTheTypeRuns() {
+    docWithTwoIndexes();
+    database.command("sql", "CREATE DOCUMENT TYPE Sub EXTENDS Doc");
+    database.command("sql", "CREATE PROPERTY Sub.s STRING");
+    database.command("sql", "CREATE INDEX ON Sub (s) NOTUNIQUE");
+    database.command("sql", "CREATE DOCUMENT TYPE Other");
+    final LocalSchema schema = localSchema();
+
+    // claimed, the indexes not dropped yet
+    try (final LocalSchema.TruncateClaim running = schema.truncateRunning(List.of("Doc[k]", "Doc[v]"))) {
+      assertThatThrownBy(() -> database.command("sql", "ALTER TYPE Doc NAME Renamed"))
+          .satisfies(e -> assertThat(messagesOf(e)).contains("while a TRUNCATE TYPE runs on 'Doc'"));
+    }
+
+    // claimed, the indexes dropped and their definitions held
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Sub"));
+    try (final LocalSchema.TruncateClaim running = schema.truncateRunning(List.of("Sub[s]"))) {
+      assertThatThrownBy(() -> database.command("sql", "ALTER TYPE Sub NAME Renamed"))
+          .satisfies(e -> assertThat(messagesOf(e)).contains("while a TRUNCATE TYPE runs on 'Sub'"));
+      assertThatThrownBy(() -> database.command("sql", "ALTER TYPE Doc NAME Renamed"))
+          .as("the type above the one truncated").satisfies(e -> assertThat(messagesOf(e)).contains("while a TRUNCATE TYPE runs on 'Sub'"));
+      assertThat(schema.existsType("Doc")).isTrue();
+      assertThat(schema.existsType("Sub")).isTrue();
+      assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Sub[s]");
+
+      // a type the truncate does not touch
+      database.command("sql", "ALTER TYPE Other NAME Another");
+      assertThat(schema.existsType("Another")).isTrue();
+    }
+
+    // once it ends, the rename moves the definition
+    database.command("sql", "ALTER TYPE Sub NAME Renamed");
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Renamed[s]");
+  }
+
+  /** A drop that is refused puts back the definitions held before as they were: a failed one stays marked as failed. */
+  @Test
+  void aRefusedDropKeepsTheFailureMarksItFound() {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'y'"));
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNotNull();
+    final String failure = schema.getPendingIndexRebuild("Doc[k]").failure();
+    assertThat(failure).isNotNull();
+
+    // a truncate collects the held definition with its mark cleared, and an index whose drop is refused
+    database.command("sql", "CREATE VERTEX TYPE P");
+    database.command("sql", "CREATE EDGE TYPE Link UNIQUE");
+    final TypeIndex constraint = (TypeIndex) database.getSchema().getIndexByName(LocalEdgeType.uniqueIndexName("Link"));
+    assertThatThrownBy(() -> schema.dropIndexesKeepingDefinitions(
+        List.of(schema.getPendingIndexRebuild("Doc[k]").withoutFailure(), PendingIndexRebuild.of(constraint))))
+        .isInstanceOf(SchemaException.class);
+
+    assertThat(schema.getPendingIndexRebuild("Doc[k]").failure()).as("the mark of the held definition").isEqualTo(failure);
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Doc[k]");
+    assertThat(database.getSchema().existsIndex(constraint.getName())).isTrue();
+  }
+
+  /**
+   * A definition whose type has an index of its family on its properties already is replaced by it, as a CREATE INDEX replaces it:
+   * the build is not tried, which was refused as a duplicate at every open and marked the definition as failed.
+   */
+  @Test
+  void aDefinitionWhoseIndexIsThereAlreadyIsForgotten() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    final PendingIndexRebuild definition = PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Doc[k]"));
+    database.command("sql", "DROP INDEX `Doc[k]`");
+    database.command("sql", "CREATE INDEX otherName ON Doc (k) UNIQUE");
+    // recorded with the index of the family there: what a node that does not know the definitions leaves
+    schema.dropIndexesKeepingDefinitions(List.of(definition));
+    assertThat(schema.getPendingIndexRebuild("Doc[k]")).isNotNull();
+
+    assertThat(schema.rebuildPendingIndexes(candidate -> true)).as("no failure").isNull();
+
+    assertThat(schema.getPendingIndexRebuilds()).as("forgotten, not marked as failed").isEmpty();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("otherName", "Doc[v]");
+  }
+
+  /** An entry this version cannot read is kept as it is, and breaks nothing: the others are read, written and created. */
+  @Test
+  void anUnreadableEntryIsKeptAndBreaksNothing() {
+    final JSONObject valid = PendingIndexRebuild.of(docWithTwoIndexesAndGetK()).toJSON();
+    final JSONObject unknownKind = valid.copy().put("type", "NO_SUCH_KIND");
+    final JSONObject noType = valid.copy();
+    noType.remove("typeName");
+    final JSONObject extension = new JSONObject().put("version", PendingIndexRebuilds.VERSION).put("indexes",
+        new JSONObject().put("Doc[k]", valid).put("Doc[x]", unknownKind).put("Doc[y]", noType).put("Doc[z]", "not a definition"));
+
+    final PendingIndexRebuilds set = PendingIndexRebuilds.fromExtension(extension);
+    assertThat(set.list()).extracting(PendingIndexRebuild::name).containsExactly("Doc[k]");
+    assertThat(set.toExtension().toMap()).as("written back unchanged").isEqualTo(extension.toMap());
+
+    // changed: the unreadable ones stay
+    set.remove("Doc[k]");
+    assertThat(set.toExtension().getJSONObject("indexes").keySet()).containsExactlyInAnyOrder("Doc[x]", "Doc[y]", "Doc[z]");
+    assertThat(set.toExtension().getJSONObject("indexes").getJSONObject("Doc[x]").toMap()).isEqualTo(unknownKind.toMap());
+  }
+
+  /** The definitions of a version this one does not know are not read, and never rewritten in this version's format. */
+  @Test
+  void aSetOfAnUnknownVersionIsKeptAsItIs() {
+    final JSONObject valid = PendingIndexRebuild.of(docWithTwoIndexesAndGetK()).toJSON();
+    final JSONObject extension = new JSONObject().put("version", PendingIndexRebuilds.VERSION + 1).put("indexes",
+        new JSONObject().put("Doc[k]", valid));
+
+    final PendingIndexRebuilds set = PendingIndexRebuilds.fromExtension(extension);
+    assertThat(set.list()).isEmpty();
+    assertThat(set.removeType(List.of("Doc"))).isFalse();
+    assertThat(set.toExtension().toMap()).isEqualTo(extension.toMap());
+    assertThatThrownBy(() -> set.add(PendingIndexRebuild.fromJSON("Doc[k]", valid))).isInstanceOf(SchemaException.class);
+    assertThat(set.toExtension().toMap()).isEqualTo(extension.toMap());
+  }
+
+  /** Through a reopen: a truncate and a CREATE INDEX still run over a schema that holds an unreadable entry, which stays. */
+  @Test
+  void aSchemaWithAnUnreadableEntryStillTruncatesAndCreatesIndexes() throws IOException {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    database.command("sql", "CREATE DOCUMENT TYPE Gone");
+    database.command("sql", "CREATE PROPERTY Gone.g STRING");
+    database.command("sql", "CREATE INDEX ON Gone (g) NOTUNIQUE");
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Gone"));
+    final File file = schema.getConfigurationFile();
+    database.close();
+
+    final JSONObject onDisk = new JSONObject(FileUtils.readFileAsString(file));
+    onDisk.getJSONObject("extensions").getJSONObject(LocalSchema.PENDING_INDEX_REBUILD).getJSONObject("indexes")
+        .getJSONObject("Gone[g]").put("type", "NO_SUCH_KIND");
+    FileUtils.writeFile(file, onDisk.toString());
+
+    database = factory.open();
+    assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    database.command("sql", "TRUNCATE TYPE Doc").close();
+    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(localSchema().getType("Doc").getAllIndexes(false)).hasSize(2);
+    database.command("sql", "CREATE PROPERTY Doc.w STRING");
+    database.command("sql", "CREATE INDEX ON Doc (w) NOTUNIQUE");
+
+    assertThat(pendingOnDisk()).as("the unreadable entry stays").containsExactly("Gone[g]");
+  }
+
+  private TypeIndex docWithTwoIndexesAndGetK() {
+    docWithTwoIndexes();
+    return (TypeIndex) database.getSchema().getIndexByName("Doc[k]");
+  }
+
+  private static List<Throwable> causesOf(final Throwable failure) {
+    final List<Throwable> causes = new ArrayList<>();
+    for (Throwable cause = failure; cause != null && causes.size() < 100; cause = cause.getCause())
+      causes.add(cause);
+    return causes;
   }
 
   private void docWithTwoIndexes() {
