@@ -29,6 +29,7 @@ import com.arcadedb.schema.IndexBuildMode;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.SortedIndexBuildRecoveryMarker;
 import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -132,6 +133,8 @@ class LSMTreeSortedBuildCrashTest {
   }
 
   /** The recovery of the build deletes the files it does not know, and the dropped ones are still in use by the schema on disk (#14339). */
+  // Copies the whole database at every hook of the build: tens of seconds
+  @Tag("slow")
   @Test
   void aSortedIndexBuildInterruptedAfterADropKeepsTheDroppedFilesUntilPublished() {
     final String databasePath = tempDirectory.resolve("build-after-drop").toString();
