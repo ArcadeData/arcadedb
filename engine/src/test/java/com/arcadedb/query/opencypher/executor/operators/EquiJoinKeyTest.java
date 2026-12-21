@@ -69,10 +69,35 @@ class EquiJoinKeyTest {
     }
   }
 
-  /** A text a declaration reads as a number or a boolean out of that shape cannot be hashed: the comparison decides. */
+  /**
+   * A text a declaration reads as a number or a boolean out of that shape is hashed as the value the declaration reads it as, so it
+   * lands in the bucket of the values it can equal; the comparison above the join rejects the extra pairs the bucket holds ('+1'
+   * against a STRING '1'). A text that reads as NaN equals no number, and is hashed as itself (#15778).
+   */
   @Test
-  void aTextADeclarationReadsOutOfCanonicalShapeIsNotHashed() {
-    for (final String text : List.of("+1", " 2", " 1.5", "+1.5", "1.5e0", ".15e1", "1.", "TRUE", "False", " true", "NaN", "-Infinity "))
-      assertThat(EquiJoinKey.canonicalValue(text)).as(text).isSameAs(EquiJoinKey.UNHASHABLE);
+  void aTextADeclarationReadsOutOfCanonicalShapeIsHashedAsItsValue() {
+    assertThat(EquiJoinKey.canonicalValue("+1")).isEqualTo(1.0);
+    assertThat(EquiJoinKey.canonicalValue(" 2")).isEqualTo(2.0);
+    assertThat(EquiJoinKey.canonicalValue(" 42")).isEqualTo(42.0);
+    assertThat(EquiJoinKey.canonicalValue(" 1.5")).isEqualTo(1.5);
+    assertThat(EquiJoinKey.canonicalValue("+1.5")).isEqualTo(1.5);
+    assertThat(EquiJoinKey.canonicalValue("1.5e0")).isEqualTo(1.5);
+    assertThat(EquiJoinKey.canonicalValue(".15e1")).isEqualTo(1.5);
+    assertThat(EquiJoinKey.canonicalValue("1.")).isEqualTo(1.0);
+    assertThat(EquiJoinKey.canonicalValue("5.")).isEqualTo(5.0);
+    assertThat(EquiJoinKey.canonicalValue("30d")).isEqualTo(30.0);
+    assertThat(EquiJoinKey.canonicalValue("+0")).isEqualTo(0.0);
+    assertThat(EquiJoinKey.canonicalValue("-0.0e0")).isEqualTo(0.0);
+    assertThat(EquiJoinKey.canonicalValue("+14155552671")).isEqualTo(14155552671.0);
+    assertThat(EquiJoinKey.canonicalValue("-Infinity ")).isEqualTo(Double.NEGATIVE_INFINITY);
+    assertThat(EquiJoinKey.canonicalValue("TRUE")).isEqualTo(true);
+    assertThat(EquiJoinKey.canonicalValue("False")).isEqualTo(false);
+    assertThat(EquiJoinKey.canonicalValue(" true")).isEqualTo(true);
+    assertThat(EquiJoinKey.canonicalValue("NaN")).isEqualTo("NaN");
+    assertThat(EquiJoinKey.canonicalValue("+NaN")).isEqualTo("+NaN");
+    // no text of this shape is left unhashable: the hash join never pairs it with every row of the other side
+    for (final String text : List.of("+1", " 2", " 1.5", "+1.5", "1.5e0", ".15e1", "1.", "TRUE", "False", " true", "NaN", "-Infinity ",
+        "0x1p3", "1F", "\t1\n"))
+      assertThat(EquiJoinKey.canonicalValue(text)).as("'%s'", text).isNotSameAs(EquiJoinKey.UNHASHABLE);
   }
 }

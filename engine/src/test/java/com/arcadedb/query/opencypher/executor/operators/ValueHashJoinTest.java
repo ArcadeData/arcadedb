@@ -126,6 +126,46 @@ class ValueHashJoinTest extends TestHelper {
     assertThat(executions[0]).isEqualTo(0);
   }
 
+  /**
+   * Texts a declaration reads as numbers or booleans out of their canonical shape ('+14155552671', '30d', 'TRUE', '5.', ' 42') are
+   * hashed by the value they read as: each probe row is paired with the rows of its bucket only, not with every row of the build
+   * side (#15778). The join below decides nothing, so every pair it hands out is one it formed.
+   */
+  @Test
+  void numberShapedTextsArePairedWithTheirBucketOnly() {
+    final List<String> texts = List.of("+14155552671", "+14155552672", "+14155552673", "30d", "7D", "TRUE", "false", "5.", " 42",
+        "+1.5");
+    final List<Map<String, Object>> leftRows = new ArrayList<>();
+    final List<Map<String, Object>> rightRows = new ArrayList<>();
+    for (int i = 0; i < texts.size(); i++) {
+      leftRows.add(row("l", i, "lk", texts.get(i)));
+      rightRows.add(row("r", i, "rk", texts.get(i)));
+    }
+    // the values the texts read as, which the declared-type conversion of = can find them with
+    rightRows.add(row("r", 100, "rk", 14155552671L));
+    rightRows.add(row("r", 101, "rk", 30.0));
+    rightRows.add(row("r", 102, "rk", true));
+    rightRows.add(row("r", 103, "rk", 42));
+    rightRows.add(row("r", 104, "rk", 1.5f));
+
+    final ListRows left = new ListRows(1, leftRows);
+    final ListRows right = new ListRows(10, rightRows);
+    final ValueHashJoin join = new ValueHashJoin(left, right,
+        new EquiJoinKey[] { EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk")) }, 100, 8, null, false);
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final List<String> pairs = new ArrayList<>();
+    try (final ResultSet rs = join.execute(context, 1000)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        pairs.add(row.getProperty("l") + "-" + row.getProperty("r"));
+      }
+    }
+    // each text meets itself, and the value it reads as when there is one: 10 + 5 pairs, not 10 x 15
+    assertThat(pairs).containsExactlyInAnyOrder("0-0", "1-1", "2-2", "3-3", "4-4", "5-5", "6-6", "7-7", "8-8", "9-9", "0-100", "3-101",
+        "5-102", "8-103", "9-104");
+  }
+
   private List<String> run(final long budget, final boolean reexecute, final int[] executions) {
     return run(List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2), row("l", 4, "lk", "1")), budget,
         reexecute, executions);

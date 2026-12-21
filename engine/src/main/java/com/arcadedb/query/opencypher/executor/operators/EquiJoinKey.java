@@ -175,16 +175,26 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
    * The key of a text out of the canonical shape of a number or a boolean: the text itself, unless a declaration of a number or a
    * boolean reads it as one of its values ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} or {@code '1.5e0'} as
    * DOUBLE, see {@code InlineProperties}), when the Cypher {@code =} with the declared-type conversion can call it equal to a value of
-   * another key: then it cannot be hashed, and the comparison decides (#15778). Whether a text is a number is decided by its shape
-   * alone, so {@code '1st'} or a UUID keeps its own key and nothing is parsed.
+   * another key: then it is hashed as the value it reads as ({@code Double.parseDouble}, or the boolean in any case), so it lands in
+   * the bucket of the values it can equal, and the comparison above the join rejects the other pairs of that bucket ({@code '+1'}
+   * against a STRING {@code '1'}), as it does for {@code '5'} against {@code '5.0'} (#15778). A text that reads as NaN equals no
+   * number and keeps its own key. Whether a text is a number is decided by its shape first, so {@code '1st'} or a UUID keeps its own
+   * key and nothing is parsed for it, and a parse never throws.
    */
   private static Object otherTextKey(final String text) {
     final String trimmed = text.trim();
     if (trimmed.isEmpty())
       return text;
-    if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed) || readsAsDouble(trimmed))
-      return UNHASHABLE;
-    return text;
+    if ("true".equalsIgnoreCase(trimmed))
+      return Boolean.TRUE;
+    if ("false".equalsIgnoreCase(trimmed))
+      return Boolean.FALSE;
+    if (!readsAsDouble(trimmed))
+      return text;
+    final double d = Double.parseDouble(trimmed); // the shape was checked: this cannot throw
+    if (Double.isNaN(d))
+      return text;
+    return d == 0.0 ? 0.0 : d;
   }
 
   /**
