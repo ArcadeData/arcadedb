@@ -3758,6 +3758,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
               schemaSessionMarker.sessionEnded(schemaSessionMarkerStillOwed);
           } finally {
             proxied.getFileManager().stopRecordingChanges();
+            // The compactions this schema change kept from swapping, which an open session would skip (issue #14339)
+            proxied.scheduleRefusedCompactions();
           }
         }
       } finally {
@@ -4850,6 +4852,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       HALog.log(this, HALog.DETAILED,
           "Skipping compaction for database '%s' because a recording session is in progress; will retry on next schedule",
           getName());
+      // Issue #14339: an index compaction is scheduled again when that session ends (it calls scheduleRefusedCompactions), not only
+      // by the next commit past its threshold, which may never come. A compaction retried after a schema change refused its swap was
+      // otherwise lost when a second session met its retry
+      proxied.deferCompactionToTheSessionEnd();
       return false;
     }
 
@@ -4983,6 +4989,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         unbindSchemaSession(sessionTerm);
       } finally {
         proxied.getFileManager().stopRecordingChanges();
+        proxied.scheduleRefusedCompactions();
       }
     }
   }

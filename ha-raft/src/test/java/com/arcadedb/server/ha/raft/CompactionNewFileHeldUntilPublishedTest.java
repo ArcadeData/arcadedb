@@ -23,11 +23,13 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.server.TestServerHelper;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockManager;
 import org.apache.ratis.proto.RaftProtos.LogEntryProto;
@@ -44,6 +46,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
@@ -57,6 +60,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -248,6 +252,80 @@ class CompactionNewFileHeldUntilPublishedTest {
     // A commit on the compacted index goes through instead of waiting on a leaked lock
     // (a commit blocked on it would throw after COMMIT_LOCK_TIMEOUT, the hang detector set in setUp)
     leaderDb.transaction(() -> leaderDb.newDocument("Work").set("id", "later").save());  }
+
+  /**
+   * A schema change takes the exclusive lock first and then waits for the recording session, which the compaction holds: the swap
+   * must give up instead of waiting for the lock, and the compaction the session of the schema change would skip is run after it.
+   */
+  // Regression for #14339
+  @Test
+  void aCompactionGivesUpItsSwapForASchemaChangeThatWaitsForItsSession() throws Exception {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    broker.on("replicateSchema", args -> null);
+    leaderOver(broker);
+    final IndexInternal index = ((TypeIndex) leaderDb.getSchema().getIndexByName(INDEX_NAME)).getIndexesOnBuckets()[0];
+    final String oldFile = index.getMostRecentFileName();
+    final AtomicReference<Future<?>> change = new AtomicReference<>();
+    FailPoints.arm(FailPoints.INDEX_BEFORE_SWAP, point -> {
+      if (change.get() != null)
+        return;
+      final AtomicReference<Thread> changing = new AtomicReference<>();
+      change.set(racer.submit(() -> {
+        changing.set(Thread.currentThread());
+        replicated.getSchema().createDocumentType("Other");
+      }));
+      await().atMost(HANG).pollInterval(Duration.ofMillis(2)).until(() -> changing.get() != null && Arrays.stream(
+          changing.get().getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("acquireRecordingSession")));
+    });
+    try {
+      index.scheduleCompaction();
+      assertThat(index.compact()).as("the compaction swapped").isFalse();
+      change.get().get(HANG.toMillis(), TimeUnit.MILLISECONDS);
+
+      assertThat(leaderDb.getSchema().existsType("Other")).isTrue();
+      // Nothing is written to the index meanwhile
+      await().atMost(HANG).until(() -> !index.getMostRecentFileName().equals(oldFile) && !index.isCompacting());
+      assertThat(index.countEntries()).isEqualTo(RECORDS);
+    } finally {
+      FailPoints.disarmAll();
+    }
+  }
+
+  /**
+   * A compaction that meets the recording session of another schema change does not run: that session schedules it again when it
+   * ends. Otherwise only the next commit past the threshold would, and a compaction retried after a schema change refused its swap
+   * was lost when its retry met a second session.
+   */
+  // Regression for #14339
+  @Test
+  void aCompactionDeferredByAnotherRecordingSessionRunsWhenTheSessionEnds() throws Exception {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    broker.on("replicateSchema", args -> null);
+    leaderOver(broker);
+    final IndexInternal index = ((TypeIndex) leaderDb.getSchema().getIndexByName(INDEX_NAME)).getIndexesOnBuckets()[0];
+    final String oldFile = index.getMostRecentFileName();
+    final CountDownLatch inTheSession = new CountDownLatch(1);
+    final CountDownLatch endTheSession = new CountDownLatch(1);
+    final Future<?> session = racer.submit(() -> replicated.recordFileChanges(() -> {
+      inTheSession.countDown();
+      assertThat(endTheSession.await(HANG.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+      return null;
+    }));
+    try {
+      assertThat(inTheSession.await(HANG.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+
+      assertThat(index.scheduleCompaction()).isTrue();
+      assertThat(index.compact()).as("the compaction ran during another session").isFalse();
+      assertThat(index.getMostRecentFileName()).isEqualTo(oldFile);
+    } finally {
+      endTheSession.countDown();
+    }
+    session.get(HANG.toMillis(), TimeUnit.MILLISECONDS);
+
+    // Nothing is written to the index from here on
+    await().atMost(HANG).until(() -> !index.getMostRecentFileName().equals(oldFile) && !index.isCompacting());
+    assertThat(index.countEntries()).isEqualTo(RECORDS);
+  }
 
   private int waitersOnAnyOf(final Collection<Integer> fileIds) {
     int waiters = 0;

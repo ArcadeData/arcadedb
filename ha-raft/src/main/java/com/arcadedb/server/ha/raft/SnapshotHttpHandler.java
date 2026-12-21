@@ -101,6 +101,13 @@ import java.util.zip.ZipOutputStream;
 public class SnapshotHttpHandler implements HttpHandler {
 
   /**
+   * Test seams, {@code null} in production: called right before and right after the window captures {@code schema.json}, so a test can
+   * publish a drop on either side of it (issue #14339).
+   */
+  static volatile Runnable beforeWindowOpenedForTesting;
+  static volatile Runnable afterWindowOpenedForTesting;
+
+  /**
    * How many snapshots this server serves at once, and the permits enforcing it.
    * <p>
    * Both used to be {@code static final}, sized at class-initialisation from the {@link GlobalConfiguration} enum -
@@ -596,9 +603,16 @@ public class SnapshotHttpHandler implements HttpHandler {
         // would mean hoisting the fallback's listing out of serveSnapshotZip and handing it to the streamer, and
         // the streamer is handed a null image on that branch precisely so a caller can tell the paths apart
         image = db.executeInReadLock(() -> {
+          // ON BOTH SIDES OF THE WINDOW (issue #14339): a save can publish a drop just before or just after it takes schema.json, and
+          // only the checksum of the schema it took tells which side the publication is on, see LocalSchema.droppedFilesNotNamedBy
+          final LocalSchema schema = db.getSchema().getEmbedded();
+          final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+          runHook(beforeWindowOpenedForTesting);
           final PageSnapshot window = db.getPageManager().openSnapshot(db);
           try {
-            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName));
+            runHook(afterWindowOpenedForTesting);
+            final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJsonOf(window), dropsBefore, schema.getPublishedDrops());
+            return new SnapshotImage(window, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
           } catch (final RuntimeException | Error e) {
             // A WINDOW THAT NEVER REACHES A STREAMER IS NEVER CLOSED BY ONE: the finally below only covers the
             // image this block returns. SUPPRESSED RATHER THAN REPLACED - a close that fails on the way out must
@@ -848,9 +862,8 @@ public class SnapshotHttpHandler implements HttpHandler {
     // lock for this whole callback, so a listing taken here is already paired with the configuration files read
     // under that same lock; the window path has no such lock left, which is why its set was captured with the
     // window (see streamThroughPointInTimeImage)
-    final List<ListedSealedStore> sealedFiles = image != null ?
-        image.sealedFiles() :
-        listSealedStoresOrFail(new File(db.getDatabasePath()), databaseName);
+    final LiveCapture live = image != null ? null : captureLive(db, databaseName);
+    final List<ListedSealedStore> sealedFiles = image != null ? image.sealedFiles() : live.sealedFiles();
     final long writeTimeoutMs = httpServer.getServer().getConfiguration().getValueAsLong(GlobalConfiguration.HA_SNAPSHOT_WRITE_TIMEOUT);
     final AtomicBoolean completed = new AtomicBoolean(false);
 
@@ -885,7 +898,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       // final ZIP entry so the follower can detect a truncated download (issue #4831).
       final List<SnapshotManager.ManifestEntry> manifest = new ArrayList<>();
 
-      addConfigurationToZip(zipOut, db, snapshot, manifest);
+      addConfigurationToZip(zipOut, db, snapshot, live != null ? live.schemaJson() : null, manifest);
 
       // STREAMED BEFORE THE PAGE FILES, which is what lets the compaction pause be released early on the window
       // path (issue #7337): the page image is already fixed at the window's t0 no matter when its bytes go out,
@@ -1040,6 +1053,45 @@ public class SnapshotHttpHandler implements HttpHandler {
   }
 
   /**
+   * What the fallback of {@link #serveSnapshotZip} ships of the live files: {@code schema.json} read once, {@code null} when it is
+   * missing or a symbolic link (see {@link #addFileToZip}), and the sealed stores beside it, without the sealed file of a dropped type
+   * that is still on disk and that those bytes do not name (issue #14339).
+   */
+  record LiveCapture(byte[] schemaJson, List<ListedSealedStore> sealedFiles) {
+  }
+
+  static LiveCapture captureLive(final DatabaseInternal db, final String databaseName) {
+    final LocalSchema schema = db.getSchema().getEmbedded();
+    final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+    final byte[] schemaJson = readLiveSchemaJson(schema, databaseName);
+    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
+    return new LiveCapture(schemaJson, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
+  }
+
+  /** The live {@code schema.json}, {@code null} when it is missing or a symbolic link (see {@link #addFileToZip}). */
+  private static byte[] readLiveSchemaJson(final LocalSchema schema, final String databaseName) {
+    final Path schemaFile = schema.getConfigurationFile().toPath();
+    try {
+      return Files.exists(schemaFile) && !Files.isSymbolicLink(schemaFile) ? Files.readAllBytes(schemaFile) : null;
+    } catch (final IOException e) {
+      throw new DatabaseOperationException("Cannot read the schema of database '" + databaseName + "' to ship it", e);
+    }
+  }
+
+  private static void runHook(final Runnable hook) {
+    if (hook != null)
+      hook.run();
+  }
+
+  /** The {@code schema.json} the window took, {@code null} when it took none. */
+  private static byte[] schemaJsonOf(final PageSnapshot window) {
+    for (final PageSnapshot.SnapshotConfigFile config : window.getConfigurationFiles())
+      if (LocalSchema.SCHEMA_FILE_NAME.equals(config.fileName()))
+        return config.content();
+    return null;
+  }
+
+  /**
    * The sealed-store listing this handler uses, which refuses to answer "this database has none" for a directory
    * it could not read (code review on PR #7708).
    * <p>
@@ -1060,8 +1112,9 @@ public class SnapshotHttpHandler implements HttpHandler {
    * <p>
    * Package-private and static so the refusal can be driven from a test without an HTTP exchange.
    */
-  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final String databaseName) {
-    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory);
+  static List<ListedSealedStore> listSealedStoresOrFail(final File databaseDirectory, final Set<Path> leftOut,
+      final String databaseName) {
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(databaseDirectory, leftOut);
     if (sealedFiles == null)
       throw new DatabaseOperationException("Cannot list the directory of database '" + databaseName
           + "' to archive its TimeSeries sealed stores: a snapshot taken on the assumption that there are none "
@@ -1240,6 +1293,15 @@ public class SnapshotHttpHandler implements HttpHandler {
    */
   static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db,
       final PageSnapshot snapshot, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
+    addConfigurationToZip(zipOut, db, snapshot, snapshot != null ? null : readLiveSchemaJson(db.getSchema().getEmbedded(), db.getName()),
+        manifest);
+  }
+
+  /**
+   * @param liveSchemaJson on the fallback path, the {@code schema.json} {@link #captureLive} read, whose sealed stores the ship carries
+   */
+  static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db, final PageSnapshot snapshot,
+      final byte[] liveSchemaJson, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
     if (snapshot != null) {
       for (final PageSnapshot.SnapshotConfigFile config : snapshot.getConfigurationFiles())
         addBytesToZip(zipOut, config.fileName(), config.content(), manifest);
@@ -1250,9 +1312,8 @@ public class SnapshotHttpHandler implements HttpHandler {
     if (configFile.exists())
       addFileToZip(zipOut, configFile, manifest);
 
-    final File schemaFile = ((LocalSchema) db.getSchema()).getConfigurationFile();
-    if (schemaFile.exists())
-      addFileToZip(zipOut, schemaFile, manifest);
+    if (liveSchemaJson != null)
+      addBytesToZip(zipOut, LocalSchema.SCHEMA_FILE_NAME, liveSchemaJson, manifest);
   }
 
   /**

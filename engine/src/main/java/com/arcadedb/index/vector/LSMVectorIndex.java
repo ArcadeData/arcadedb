@@ -39,6 +39,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageApplyListener;
@@ -465,6 +466,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * index are held off for the page read, the document scan fallback when pages miss vectors, and the rewrite.
    */
   private          int     compactionFileLock = -1;
+  /** Whether the compaction in progress left the data file as it is because of a schema change of another thread. Its thread only. */
+  private          boolean swapRefused;
 
   // Dedicated ForkJoinPool for graph building, so we can shut it down on close() to cancel
   // long-running build operations that would otherwise block server shutdown.
@@ -798,6 +801,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     boolean swapNotPersisted = false;
     LSMVectorIndexMutable previousMutable = null;
     LSMVectorIndexCompacted previousCompacted = null;
+    // Whether the swap has the database lock, see LocalDatabase.tryLockForIndexSwap()
+    boolean swapLocked = false;
 
     try {
       lock.writeLock().lock();
@@ -826,6 +831,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         sorted.sort((a, b) -> Integer.compare(a.vectorId, b.vectorId));
         // the old id of each entry, ascending: the position of an old id is its new one (issue #9241)
         final int[] oldVectorIds = new int[sorted.size()];
+        final long[] newOffsets = new long[sorted.size()];
         for (int i = 0; i < oldVectorIds.length; i++)
           oldVectorIds[i] = sorted.get(i).vectorId;
 
@@ -876,10 +882,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           page.writeNumber(freeContent, newVectorId);
           page.writeByteArray(freeContent + newIdSize, buffer, oldIdSize, restLength);
 
-          // Re-point the entry at its new home and its new id before anything downstream reads it back.
-          entry.absoluteFileOffset = (long) pageNum * pageSize + BasePage.PAGE_HEADER_SIZE + freeContent;
-          entry.isCompacted = false;
-          entry.vectorId = newVectorId;
+          newOffsets[newVectorId] = (long) pageNum * pageSize + BasePage.PAGE_HEADER_SIZE + freeContent;
 
           freeContent += newEntryLength;
           entriesInPage++;
@@ -887,12 +890,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           page.writeInt(OFFSET_NUM_ENTRIES, entriesInPage);
         }
         newPages.add(page); // the last page stays mutable: new vectors append to it
-
-        // The live set now occupies exactly ids [0, denseId), so the dense count IS the next id to hand out: future
-        // inserts continue the dense sequence instead of resuming from whatever the pre-compaction high-water mark
-        // was, which is what keeps the id space dense rather than merely bounding the partially drained band
-        // (issue #5870). Set before publishLocationIndex(), which reads this field back below.
-        nextId.set(denseId);
 
         final List<MutablePage> versionedPages = new ArrayList<>(newPages.size());
         for (final MutablePage p : newPages) {
@@ -905,6 +902,29 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         newMutable.updatePageCount(newPages.size());
         newMutable.removeTempSuffix();
+
+        // Issue #14339: nothing but the new file has changed so far, so a swap another thread keeps out only has to drop it. The build
+        // goes on with the entries of the file that stays, and compact() schedules another round
+        swapLocked = ((LocalDatabase) database.getEmbedded()).tryLockForIndexSwap();
+        if (!swapLocked) {
+          swapRefused = true;
+          dropReplacedComponent(newMutable);
+          return false;
+        }
+
+        // Re-point the entries at their new home and their new id before anything downstream reads them back.
+        for (int i = 0; i < newOffsets.length; i++) {
+          final VectorEntryForGraphBuild entry = sorted.get(i);
+          entry.absoluteFileOffset = newOffsets[i];
+          entry.isCompacted = false;
+          entry.vectorId = i;
+        }
+
+        // The live set now occupies exactly ids [0, denseId), so the dense count IS the next id to hand out: future
+        // inserts continue the dense sequence instead of resuming from whatever the pre-compaction high-water mark
+        // was, which is what keeps the id space dense rather than merely bounding the partially drained band
+        // (issue #5870). Set before publishLocationIndex(), which reads this field back below.
+        nextId.set(denseId);
 
         // SWAP: from here on every reader sees the compacted file
         previousMutable = mutable;
@@ -999,6 +1019,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       return true;
     } finally {
+      if (swapLocked)
+        ((LocalDatabase) database.getEmbedded()).unlockAfterIndexSwap();
       if (newFileId > -1 && !newFileLockKept)
         database.getTransactionManager().unlockFile(newFileId, Thread.currentThread());
       if (locked == LockManager.LOCK_STATUS.YES)
@@ -12234,6 +12256,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // synthetic WAL ships the new component to followers atomically with the leader's commit. The compacted
         // pages are written synchronously, so the wait below is not what makes THEM durable: it is the guard that
         // the session ships nothing still pending from the rest of the rebuild (#4928).
+        // A mark left on this thread by a compaction that did not take it
+        ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
         final boolean success = database.getWrappedDatabaseInstance().runWithCompactionReplication(() -> {
           final int fileIdBefore = getFileId();
           buildGraphFromScratch(null, true);
@@ -12255,7 +12279,15 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // IGNORE IT, WILL RETRY LATER
         return false;
       } finally {
+        final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+        // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+        final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
+        swapRefused = false;
         status.set(INDEX_STATUS.AVAILABLE);
+        if (retry) {
+          LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: a schema change is in progress", null, indexName);
+          local.retryCompaction(this);
+        }
       }
 
     } finally {
@@ -12878,27 +12910,30 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // component registered in the file manager and in the schema for the rest of the open (issue #11568 review)
       final LSMVectorIndexGraphFile gf = graphFile;
       if (gf != null) {
+        boolean dropped = false;
         try {
           if (db != null && db.isOpen() && db.getFileManager().existsFile(gf.getFileId())) {
             db.getPageManager().deleteFile(db, gf.getFileId());
-            db.getFileManager().dropFile(gf.getFileId());
+            dropped = db.getFileManager().dropFile(gf.getFileId());
             db.getSchema().getEmbedded().removeFile(gf.getFileId());
           }
         } catch (final Exception e) {
           LogManager.instance()
               .log(this, Level.WARNING, "Error dropping the graph file of '%s': %s", indexName, e.getMessage());
         }
+        // Only a file the file manager did not drop: a dropped one can still be on disk, until the schema without the index is there
+        // (issue #14339) or a backup is done with it
         final File graphIndexFile = gf.getOSFile();
-        if (graphIndexFile != null && graphIndexFile.exists())
-          graphIndexFile.delete();
+        if (!dropped && graphIndexFile != null)
+          dropSideFiles(fileManager -> fileManager.deleteSideFile(graphIndexFile.toPath()));
         // And the sidecar that describes it: left behind, it would be read as vouching for whatever graph file a
         // later index happened to create under the same name (issue #6106).
-        gf.getManifest().invalidate();
+        dropSideFiles(gf.getManifest()::drop);
       }
 
       // And the Product Quantization file next to it, which no component owns: left behind by every DROP INDEX of a PRODUCT
       // index, and by the load sweep of a replaced one (issue #11568 review)
-      productQuantization.discardProductQuantization();
+      dropSideFiles(productQuantization::drop);
 
       // NOTE: Metadata is now embedded in the schema JSON via toJSON() and is automatically
       // deleted when the schema is updated. We no longer need to delete separate .metadata.json files.
@@ -12908,6 +12943,19 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       lock.writeLock().unlock();
       valid = false;
+    }
+  }
+
+  private interface SideFilesDrop {
+    void run(FileManager fileManager) throws IOException;
+  }
+
+  /** Runs one step of {@link #drop()} on files that no component holds. A failure is logged: the others have to go all the same. */
+  private void dropSideFiles(final SideFilesDrop step) {
+    try {
+      step.run(getDatabase().getFileManager());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Error dropping a side file of vector index '%s': %s", indexName, e.getMessage());
     }
   }
 

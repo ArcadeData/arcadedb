@@ -48,6 +48,7 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
@@ -67,6 +68,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -93,6 +95,13 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * files are opened, so a test can run a graph persist between the window's t0 and the copy (issue #9917).
    */
   static volatile Runnable beforeVectorGraphSideFilesOpenForTesting;
+
+  /**
+   * Test seams, {@code null} in production: called right before and right after {@code schema.json} is taken (the window opened, or
+   * the file read on the frozen-files path), so a test can publish a drop on either side of it (issue #14339).
+   */
+  static volatile Runnable beforeSchemaCapturedForTesting;
+  static volatile Runnable afterSchemaCapturedForTesting;
 
   /**
    * Whether this attempt has written a non-empty {@code schema.json} entry, set by the two methods that append
@@ -444,9 +453,16 @@ public class FullBackupFormat extends AbstractBackupFormat {
       // graphs listed are the ones the window is about to list, with no DROP INDEX in between. It adds two or three
       // file-attribute reads per vector graph to the time the lock is held, and opens nothing
       final Map<Integer, LSMVectorIndexGraphSideFiles> vectorGraphSideFiles = LSMVectorIndexGraphSideFiles.capture(database);
+      // ON BOTH SIDES OF THE WINDOW (issue #14339): a save can publish a drop just before or just after it takes schema.json, and only
+      // the checksum of the schema it took tells which side the publication is on, see LocalSchema.droppedFilesNotNamedBy
+      final LocalSchema schema = database.getSchema().getEmbedded();
+      final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+      runHook(beforeSchemaCapturedForTesting);
       final PageSnapshot window = database.getPageManager().openSnapshot(database);
       try {
-        return new SnapshotImage(window, listSealedStoresOrFail(), vectorGraphSideFiles);
+        runHook(afterSchemaCapturedForTesting);
+        final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJsonOf(window), dropsBefore, schema.getPublishedDrops());
+        return new SnapshotImage(window, listSealedStoresOrFail(leftOut), vectorGraphSideFiles);
       } catch (final RuntimeException | Error e) {
         try {
           window.close();
@@ -512,8 +528,17 @@ public class FullBackupFormat extends AbstractBackupFormat {
   private long backupFromFrozenFiles(final BackupArchiveWriter archive) throws IOException {
     long origSize = 0L;
     origSize += compressFile(archive, ((LocalDatabase) database.getEmbedded()).getConfigurationFile());
-    final File schemaFile = ((LocalSchema) database.getSchema()).getConfigurationFile();
-    origSize += compressFile(archive, schemaFile);
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    final File schemaFile = schema.getConfigurationFile();
+    // Read once, and archived as read: the sealed stores left out are the ones THESE bytes do not name, as on the snapshot path (issue
+    // #14339)
+    final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
+    runHook(beforeSchemaCapturedForTesting);
+    final byte[] schemaJson = schemaFile.exists() ? Files.readAllBytes(schemaFile.toPath()) : null;
+    runHook(afterSchemaCapturedForTesting);
+    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
+    if (schemaJson != null)
+      origSize += compressEntry(archive, schemaFile.getName(), schemaFile.lastModified(), new ByteArrayInputStream(schemaJson));
     // schema.prev.json, the copy LocalSchema.readConfiguration() falls back to when schema.json is missing,
     // zero-length or unparseable, and the second arm of DatabaseFactory.exists(). Archived so a restored database
     // keeps the corruption fallback the database it was copied from had, instead of having none until its first
@@ -529,7 +554,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
     // observation" guarantee the window path gets from its own frame (issue #7705). There is no t0 here: the page
     // image is the on-disk one the flush suspension is freezing, so the listing is coherent with it for as long as
     // both are held, and both are.
-    origSize += compressSealedStores(archive, listSealedStoresOrFail());
+    origSize += compressSealedStores(archive, listSealedStoresOrFail(leftOut));
 
     final Collection<ComponentFile> files = database.getFileManager().getFiles();
 
@@ -706,6 +731,19 @@ public class FullBackupFormat extends AbstractBackupFormat {
     return origSize;
   }
 
+  private static void runHook(final Runnable hook) {
+    if (hook != null)
+      hook.run();
+  }
+
+  /** The {@code schema.json} the window took, {@code null} when it took none. */
+  private static byte[] schemaJsonOf(final PageSnapshot window) {
+    for (final PageSnapshot.SnapshotConfigFile config : window.getConfigurationFiles())
+      if (LocalSchema.SCHEMA_FILE_NAME.equals(config.fileName()))
+        return config.content();
+    return null;
+  }
+
   /**
    * The sealed-store listing both backup paths use, which refuses to answer "this database has none" for a
    * directory it could NOT read (issue #7705, the same refusal #7671 gave the ship).
@@ -716,8 +754,9 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * declaring a TIMESERIES type with no sealed-store entry beside it, and report success. Refusing costs one
    * re-run; answering "none" costs a restore that cannot open the type.
    */
-  private List<ListedSealedStore> listSealedStoresOrFail() {
-    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()));
+  private List<ListedSealedStore> listSealedStoresOrFail(final Set<Path> leftOut) {
+    // #14339: not the sealed file of a dropped type that is still on disk and that the archived schema does not name
+    final List<ListedSealedStore> sealedFiles = ListedSealedStore.listOrNull(new File(database.getDatabasePath()), leftOut);
     if (sealedFiles == null)
       throw new BackupException("Cannot list the directory of database '" + database.getName()
           + "' to archive its TimeSeries sealed stores: a backup taken on the assumption that there are none would "
