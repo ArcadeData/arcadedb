@@ -24,6 +24,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.PendingIndexRebuild;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.AfterEach;
@@ -87,7 +88,9 @@ class PendingIndexStatementsTest extends TestHelper {
 
     switch (remedy) {
     case REBUILD_INDEX -> {
-      assertThatThrownBy(() -> database.command("sql", "REBUILD INDEX `" + UNIQUE_INDEX + "`").close()).isNotNull();
+      // refused for the duplicates still there, not for any other reason
+      assertThatThrownBy(() -> database.command("sql", "REBUILD INDEX `" + UNIQUE_INDEX + "`").close())
+          .hasStackTraceContaining("Duplicated key");
       assertThat(schema(database).getPendingIndexRebuild(UNIQUE_INDEX)).isNotNull();
 
       database.transaction(() -> database.command("sql", "DELETE FROM Doc WHERE id = -1 LIMIT 1").close());
@@ -196,6 +199,41 @@ class PendingIndexStatementsTest extends TestHelper {
 
     assertThat(schema.getExtension("someModule").getString("mode")).isEqualTo("fast");
     assertThat(schema.getExtension(LocalSchema.PENDING_INDEX_REBUILD).toMap()).isEqualTo(own.toMap());
+  }
+
+  /**
+   * The index REBUILD INDEX creates from a definition is not always named as the definition: a FULL_TEXT index created on the same
+   * properties meanwhile takes the derived name. The statement answers the index it created and counts the type of the definition.
+   */
+  @Test
+  void rebuildIndexAnswersTheIndexItCreated() {
+    database.command("sql", "CREATE DOCUMENT TYPE Note");
+    database.command("sql", "CREATE PROPERTY Note.k STRING");
+    database.command("sql", "CREATE INDEX ON Note (k) NOTUNIQUE");
+    database.transaction(() -> database.command("sql", "INSERT INTO Note SET k = 'a'"));
+    final LocalSchema schema = schema(database);
+    schema.dropIndexesKeepingDefinitions(List.of(PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Note[k]"))));
+
+    // after the statement found no index of the name, before the definition is built
+    final AtomicBoolean once = new AtomicBoolean();
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (once.compareAndSet(false, true))
+        database.command("sql", "CREATE INDEX ON Note (k) FULL_TEXT").close();
+    });
+    final Result result;
+    try (final ResultSet rs = database.command("sql", "REBUILD INDEX `Note[k]`")) {
+      result = rs.next();
+    } finally {
+      FailPoints.disarmAll();
+    }
+
+    assertThat(database.getSchema().getIndexByName("Note[k]").getType()).isEqualTo(Schema.INDEX_TYPE.FULL_TEXT);
+    final TypeIndex created = schema.getType("Note").getIndexByProperties(List.of("k"), Schema.INDEX_TYPE.LSM_TREE);
+    assertThat(created).isNotNull();
+    assertThat(created.getName()).isNotEqualTo("Note[k]");
+    assertThat(result.<List<String>>getProperty("indexes")).containsExactly(created.getName());
+    assertThat(result.<Long>getProperty("totalIndexed")).isEqualTo(1L);
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
   }
 
   /** The truncate drops the indexes, then two records with the same key are written before the unique index is created again. */

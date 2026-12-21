@@ -48,6 +48,8 @@ import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.InPlaceIndexRebuild;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -110,13 +112,20 @@ public class RebuildIndexStatement extends DDLStatement {
 
     // The index a truncate dropped and did not create again (issue #14339) is no index of the schema, only its definition: it is
     // created from it, a failed one included
-    if (!all && !statsOnly && !database.getSchema().existsIndex(name.getValue())
-        && database.getSchema().getEmbedded().rebuildPendingIndex(name.getValue())) {
-      result.setProperty("indexes", List.of(name.getValue()));
-      result.setProperty("totalIndexed", database.countType(database.getSchema().getIndexByName(name.getValue()).getTypeName(), false));
-      final InternalResultSet rs = new InternalResultSet();
-      rs.add(result);
-      return rs;
+    if (!all && !statsOnly && !database.getSchema().existsIndex(name.getValue())) {
+      final LocalSchema localSchema = database.getSchema().getEmbedded();
+      final PendingIndexRebuild pending = localSchema.getPendingIndexRebuild(name.getValue());
+      if (pending != null && localSchema.rebuildPendingIndex(name.getValue())) {
+        // the index created, found by its family on its properties: its name is not the definition's when another index took it
+        final TypeIndex created = localSchema.existsType(pending.typeName()) ?
+            localSchema.getType(pending.typeName()).getIndexByProperties(pending.propertyNames(), pending.indexType()) :
+            null;
+        result.setProperty("indexes", List.of(created != null ? created.getName() : name.getValue()));
+        result.setProperty("totalIndexed", database.countType(pending.typeName(), false));
+        final InternalResultSet rs = new InternalResultSet();
+        rs.add(result);
+        return rs;
+      }
     }
 
     // The index a named rebuild targets is resolved here, ahead of the waits and outside the try below (issue #11803): a name
