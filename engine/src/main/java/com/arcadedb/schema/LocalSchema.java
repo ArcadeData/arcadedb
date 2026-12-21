@@ -519,6 +519,11 @@ public class LocalSchema implements Schema {
   protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
   private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
+  /**
+   * What {@link #readPendingIndexRebuilds} logged it cannot read since the schema was loaded, by index name ({@code ""} for the whole
+   * set of an unknown version), so it is logged once per load and not at every read. Guarded by this monitor.
+   */
+  private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
@@ -2343,6 +2348,9 @@ public class LocalSchema implements Schema {
       synchronized (this) {
         before = extensions.get(PENDING_INDEX_REBUILD);
         final PendingIndexRebuilds pending = PendingIndexRebuilds.fromExtension(before);
+        // BEFORE ANYTHING IS DROPPED OR RECORDED: A DEFINITION READ BEFORE A RENAME OR A DROP OF ITS TYPE OR INDEX NAMES WHAT IS GONE
+        for (final PendingIndexRebuild definition : definitions)
+          checkDefinitionIsCurrent(definition, pending);
         for (final PendingIndexRebuild definition : definitions)
           pending.add(definition);
         storePendingIndexRebuilds(pending);
@@ -2364,6 +2372,23 @@ public class LocalSchema implements Schema {
     });
   }
 
+  /**
+   * Refuses, with a retryable {@link ConcurrentModificationException}, a definition that no longer describes what the schema holds
+   * (issue #14339): its type is gone, or its name is neither an index of its type nor a definition held. A truncate reads the
+   * definitions before it claims them and drops the indexes in a frame of its own, so a rename of the type in between (which moves the
+   * indexes and the held definitions to the names of the new type) would have it drop nothing and record definitions nothing creates.
+   */
+  private void checkDefinitionIsCurrent(final PendingIndexRebuild definition, final PendingIndexRebuilds pending) {
+    final IndexInternal index = lookupIndex(definition.name());
+    final boolean current = existsType(definition.typeName()) && (index != null ?
+        definition.typeName().equals(index.getTypeName()) :
+        pending.get(definition.name()) != null);
+    if (!current)
+      throw new ConcurrentModificationException(
+          "The index '" + definition.name() + "' of type '" + definition.typeName() + "' changed after it was read to be dropped and "
+              + "created again (a rename or a drop of the type or of the index ran meanwhile): try again");
+  }
+
   /** The definitions of the indexes a truncate dropped and that are not created again yet (issue #14339), failed ones included. */
   public List<PendingIndexRebuild> getPendingIndexRebuilds() {
     return readPendingIndexRebuilds().list();
@@ -2376,7 +2401,8 @@ public class LocalSchema implements Schema {
 
   /** Discards the definition of {@code indexName} ({@code DROP INDEX} of an index that waits for its rebuild). Whether there was one. */
   public boolean forgetPendingIndexRebuild(final String indexName) {
-    if (getPendingIndexRebuild(indexName) == null)
+    // an entry this version cannot read is held under its name too, and is discarded the same way
+    if (!readPendingIndexRebuilds().holds(indexName))
       return false;
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
@@ -2417,10 +2443,18 @@ public class LocalSchema implements Schema {
 
       // AN INDEX OF THE FAMILY IS ON THE PROPERTIES ALREADY (CREATED BEFORE THE DEFINITION WAS RECORDED, OR BY A NODE THAT DOES NOT
       // KNOW THE DEFINITIONS): IT REPLACES THE DEFINITION AS A CREATE INDEX DOES, AND THE BUILD WOULD ONLY BE REFUSED AS A DUPLICATE
-      if (isReplacedByAnExistingIndex(latest)) {
-        LogManager.instance().log(this, Level.INFO,
-            "The index '%s' of type '%s' that a truncate dropped is not created again: the type has an index of the same kind on %s "
-                + "already", null, latest.name(), latest.typeName(), latest.propertyNames());
+      final TypeIndex replacing = replacingIndex(latest);
+      if (replacing != null) {
+        if (latest.unique() && !replacing.isUnique())
+          LogManager.instance().log(this, Level.WARNING,
+              "The UNIQUE index '%s' of type '%s' that a truncate dropped is not created again: the type has the NOT UNIQUE index '%s' "
+                  + "of the same kind on %s, which replaces it. The UNIQUE constraint on %s is not enforced: drop '%s' and create the "
+                  + "index UNIQUE to restore it", null, latest.name(), latest.typeName(), replacing.getName(), latest.propertyNames(),
+              latest.propertyNames(), replacing.getName());
+        else
+          LogManager.instance().log(this, Level.INFO,
+              "The index '%s' of type '%s' that a truncate dropped is not created again: the type has the index '%s' of the same kind "
+                  + "on %s already", null, latest.name(), latest.typeName(), replacing.getName(), latest.propertyNames());
         recordChange(() -> changePendingIndexRebuilds(pending -> pending.remove(latest.name())));
         continue;
       }
@@ -2523,17 +2557,18 @@ public class LocalSchema implements Schema {
   public List<String> dropIndexesForgettingPendingRebuilds(final Collection<String> indexNames) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final List<String> forgotten = new ArrayList<>();
-    if (getPendingIndexRebuilds().isEmpty()) {
+    if (readPendingIndexRebuilds().names().isEmpty()) {
       dropIndexes(indexNames);
       return forgotten;
     }
 
     recordFileChanges(() -> {
       dropIndexes(indexNames);
+      // the entries this version cannot read included
       changePendingIndexRebuilds(pending -> {
-        for (final PendingIndexRebuild definition : pending.list())
-          if (pending.remove(definition.name()))
-            forgotten.add(definition.name());
+        for (final String name : pending.names())
+          if (pending.remove(name))
+            forgotten.add(name);
         return !forgotten.isEmpty();
       });
       return null;
@@ -2600,10 +2635,10 @@ public class LocalSchema implements Schema {
     }));
   }
 
-  /** Whether the type of {@code definition} holds an index of its family on its properties, the one a create would be refused for. */
-  private boolean isReplacedByAnExistingIndex(final PendingIndexRebuild definition) {
+  /** The index of the family of {@code definition} its type holds on its properties, the one a create would be refused for, or null. */
+  private TypeIndex replacingIndex(final PendingIndexRebuild definition) {
     final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
-    return type != null && type.getIndexByProperties(definition.propertyNames(), definition.indexType()) != null;
+    return type != null ? type.getIndexByProperties(definition.propertyNames(), definition.indexType()) : null;
   }
 
   private boolean isRetryableRebuildFailure(final Throwable failure) {
@@ -2632,9 +2667,23 @@ public class LocalSchema implements Schema {
     }
   }
 
-  /** The definitions held now, a working copy. */
+  /** The definitions held now, a working copy. What this version cannot read in them is logged once per load of the schema. */
   private synchronized PendingIndexRebuilds readPendingIndexRebuilds() {
-    return PendingIndexRebuilds.fromExtension(extensions.get(PENDING_INDEX_REBUILD));
+    final PendingIndexRebuilds pending = PendingIndexRebuilds.fromExtension(extensions.get(PENDING_INDEX_REBUILD));
+    if (pending.unknownVersion() != null) {
+      if (reportedPendingIndexRebuildProblems.add(""))
+        LogManager.instance().log(this, Level.WARNING,
+            "The definitions of the indexes a truncate dropped in database '%s' are of version '%s', which this version (%d) does not "
+                + "read: they are kept as they are and not created again", null, database.getName(), pending.unknownVersion(),
+            PendingIndexRebuilds.VERSION);
+    } else
+      for (final Map.Entry<String, String> unreadable : pending.unreadable().entrySet())
+        if (reportedPendingIndexRebuildProblems.add(unreadable.getKey()))
+          LogManager.instance().log(this, Level.WARNING,
+              "The definition of the index '%s' that a truncate dropped in database '%s' cannot be read, it is kept as it is and not "
+                  + "created again: %s. DROP INDEX `%s` discards it", null, unreadable.getKey(), database.getName(),
+              unreadable.getValue(), unreadable.getKey());
+    return pending;
   }
 
   /**
@@ -5273,8 +5322,13 @@ public class LocalSchema implements Schema {
    * Refuses the rename of {@code type} while a truncate of it, or of a type below it, runs (issue #14339): the truncate creates its
    * indexes again by the names it claimed, which a rename moves to the derived names of the new type, so nothing would create them and
    * the truncate would report success without them.
+   * <p>
+   * Asked before the rename starts, to refuse it early, and again inside the frame that moves the files, before the first one moves: a
+   * truncate that claimed and dropped in between is refused there, under the write lock the drop of the truncate takes too. The other
+   * order, a rename between the read of the definitions by a truncate and their drop, is refused by
+   * {@link #dropIndexesKeepingDefinitions}.
    */
-  private void checkNoTruncateRunningOn(final LocalDocumentType type, final String newName) {
+  void checkNoTruncateRunningOn(final LocalDocumentType type, final String newName) {
     if (runningTruncates.isEmpty())
       return;
 
@@ -6882,6 +6936,7 @@ public class LocalSchema implements Schema {
 
     extensions.clear();
     extensions.putAll(stage.extensions);
+    reportedPendingIndexRebuildProblems.clear();
 
     migratedFileIds.clear();
     migratedFileIds.putAll(stage.migratedFileIds);

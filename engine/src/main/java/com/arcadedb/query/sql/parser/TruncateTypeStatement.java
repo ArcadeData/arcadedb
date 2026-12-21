@@ -494,6 +494,7 @@ public class TruncateTypeStatement extends DDLStatement {
     for (final PendingIndexRebuild def : indexDefs)
       indexNames.add(def.name());
 
+    FailPoints.hit(FailPoints.TRUNCATE_BEFORE_CLAIM);
     try (final LocalSchema.TruncateClaim claim = localSchema.truncateRunning(indexNames)) {
       // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
       // came after the first was gone, and the truncate was refused with its indexes half dropped

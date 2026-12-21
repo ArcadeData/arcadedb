@@ -24,6 +24,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,7 +48,9 @@ final class PendingIndexRebuilds {
 
   private final Map<String, PendingIndexRebuild> byName     = new LinkedHashMap<>();
   /** The entries this version cannot read, by name, as they were: written back unchanged. */
-  private final Map<String, Object>              unreadable = new LinkedHashMap<>();
+  private final Map<String, Object>              unreadable        = new LinkedHashMap<>();
+  /** Why each of {@link #unreadable} cannot be read, by name. */
+  private final Map<String, String>              unreadableReasons = new LinkedHashMap<>();
   /** The whole extension when its version is not {@link #VERSION}: nothing in it is read, and it is written back unchanged. */
   private       JSONObject                       unknownVersion;
 
@@ -58,19 +61,16 @@ final class PendingIndexRebuilds {
    * The set the extension holds, empty when it is absent.
    * <p>
    * Nothing in it can make the read fail, as every truncate, index creation, rename and drop of a type reads it: an entry this
-   * version cannot read (an index kind it does not know, a malformed definition) is logged and kept as it is, so the next write
-   * puts it back unchanged, and a set of another version is not read at all and refuses every addition, so it is never rewritten
-   * in a format it does not know.
+   * version cannot read (an index kind it does not know, a malformed definition) is kept as it is, so the next write puts it back
+   * unchanged, and a set of another version, or of a version that is no number, is not read at all and refuses every addition, so it is
+   * never rewritten in a format it does not know. Nothing is logged here: {@link LocalSchema} logs what {@link #unreadable()} and
+   * {@link #unknownVersion()} answer once per load of the schema, as the set is read again at every use.
    */
   static PendingIndexRebuilds fromExtension(final JSONObject extension) {
     final PendingIndexRebuilds set = new PendingIndexRebuilds();
     if (extension == null)
       return set;
-    final int version = extension.getInt(VERSION_KEY, VERSION);
-    if (version != VERSION) {
-      LogManager.instance().log(PendingIndexRebuilds.class, Level.WARNING,
-          "The definitions of the indexes a truncate dropped are of version %d, which this version (%d) does not read: they are "
-              + "kept as they are and not created again", null, version, VERSION);
+    if (!isKnownVersion(extension)) {
       set.unknownVersion = extension.copy();
       return set;
     }
@@ -81,13 +81,22 @@ final class PendingIndexRebuilds {
         try {
           set.byName.put(name, PendingIndexRebuild.fromJSON(name, (JSONObject) entry));
         } catch (final RuntimeException e) {
-          LogManager.instance().log(PendingIndexRebuilds.class, Level.WARNING,
-              "The definition of the index '%s' that a truncate dropped cannot be read, it is kept as it is and not created again: %s",
-              null, name, e.toString());
           set.unreadable.put(name, entry);
+          set.unreadableReasons.put(name, e.toString());
         }
       }
     return set;
+  }
+
+  /** Whether the set is of {@link #VERSION}: absent counts as it, anything else (another number, no number) does not. */
+  private static boolean isKnownVersion(final JSONObject extension) {
+    if (!extension.has(VERSION_KEY))
+      return true;
+    try {
+      return extension.getInt(VERSION_KEY) == VERSION;
+    } catch (final RuntimeException e) {
+      return false;
+    }
   }
 
   /** The extension that holds this set, or null when it is empty: the extension is then removed. */
@@ -117,15 +126,39 @@ final class PendingIndexRebuilds {
 
   void add(final PendingIndexRebuild definition) {
     if (unknownVersion != null)
-      throw new SchemaException("The definitions of the indexes a truncate dropped are of version "
-          + unknownVersion.getInt(VERSION_KEY, VERSION) + ", which this version (" + VERSION + ") cannot write: no index of the "
+      throw new SchemaException("The definitions of the indexes a truncate dropped are of version '" + unknownVersion() + "', which this version (" + VERSION + ") cannot write: no index of the "
           + "database can be dropped to be created again until the database is opened by the version that wrote them");
     unreadable.remove(definition.name());
+    unreadableReasons.remove(definition.name());
     byName.put(definition.name(), definition);
   }
 
+  /** Removes what is held under {@code indexName}, a definition or an entry this version cannot read. */
   boolean remove(final String indexName) {
+    unreadableReasons.remove(indexName);
     return byName.remove(indexName) != null || unreadable.remove(indexName) != null;
+  }
+
+  /** Whether anything is held under {@code indexName}, a definition or an entry this version cannot read. */
+  boolean holds(final String indexName) {
+    return byName.containsKey(indexName) || unreadable.containsKey(indexName);
+  }
+
+  /** The names of everything held, the definitions and the entries this version cannot read. */
+  List<String> names() {
+    final List<String> names = new ArrayList<>(byName.keySet());
+    names.addAll(unreadable.keySet());
+    return names;
+  }
+
+  /** Why each entry this version cannot read cannot be read, by name. */
+  Map<String, String> unreadable() {
+    return Collections.unmodifiableMap(unreadableReasons);
+  }
+
+  /** The version of the set when this version does not read it, as written, or null. */
+  String unknownVersion() {
+    return unknownVersion != null ? String.valueOf(unknownVersion.get(VERSION_KEY, null)) : null;
   }
 
   /** Marks the definition of {@code indexName} as failed, if it is still held. */

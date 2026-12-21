@@ -93,6 +93,10 @@ public final class FailPoints {
   public static final String TRUNCATE_AFTER_BATCH                = "truncate.afterBatch";
   /** A TRUNCATE TYPE has tried to create again one of the indexes it dropped, once per index, whether the creation succeeded or not. */
   public static final String TRUNCATE_AFTER_INDEX                = "truncate.afterIndex";
+  /** A TRUNCATE TYPE has read the definitions of the indexes it drops and has not claimed them yet (issue #14339). */
+  public static final String TRUNCATE_BEFORE_CLAIM               = "truncate.beforeClaim";
+  /** A type rename has passed the checks made before its frame and is about to open the frame that moves its files (issue #14339). */
+  public static final String TYPE_RENAME_BEFORE_FRAME            = "type.renameBeforeFrame";
 
   /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
   public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";

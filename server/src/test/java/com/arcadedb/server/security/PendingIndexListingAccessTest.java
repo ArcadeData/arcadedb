@@ -63,6 +63,8 @@ class PendingIndexListingAccessTest extends BaseGraphServerTest {
       assertThat(listedIndexes(database)).as("root").contains("Readable[k]", "Hidden[k]");
     } finally {
       security.dropUser(USER);
+      security.getDatabaseGroupsConfiguration(getDatabaseName()).remove("pendingIndexReaders");
+      security.saveGroups();
     }
   }
 

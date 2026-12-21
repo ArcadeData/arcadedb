@@ -23,6 +23,8 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.log.Logger;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
@@ -33,9 +35,13 @@ import org.junit.jupiter.api.Timeout;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -524,24 +530,247 @@ class PendingIndexRebuildsTest extends TestHelper {
   }
 
   /**
-   * A definition whose type has an index of its family on its properties already is replaced by it, as a CREATE INDEX replaces it:
-   * the build is not tried, which was refused as a duplicate at every open and marked the definition as failed.
+   * A definition whose type has an index of its family on its properties already (what a node that does not know the definitions
+   * leaves) is replaced by it, as a CREATE INDEX replaces it: the build is not tried, which was refused as a duplicate at every open
+   * and marked the definition as failed.
    */
   @Test
-  void aDefinitionWhoseIndexIsThereAlreadyIsForgotten() {
+  void aDefinitionWhoseIndexIsThereAlreadyIsForgotten() throws IOException {
+    final List<String> logged = openWithADefinitionBesideAnIndexOfItsFamily(true);
+
+    assertThat(localSchema().getPendingIndexRebuilds()).as("forgotten, not marked as failed").isEmpty();
+    assertThat(localSchema().getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName)
+        .containsExactlyInAnyOrder("otherName", "Doc[v]");
+    assertThat(logged).as("no failure, no constraint lost").noneMatch(line -> line.startsWith("SEVERE"))
+        .noneMatch(line -> line.startsWith("WARNING") && line.contains("UNIQUE"));
+  }
+
+  /** The same, when the index there is not UNIQUE and the definition was: the constraint lost is a WARNING that names it. */
+  @Test
+  void aUniqueDefinitionForgottenForANotUniqueIndexIsAWarning() throws IOException {
+    final List<String> logged = openWithADefinitionBesideAnIndexOfItsFamily(false);
+
+    assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
+    assertThat(localSchema().getType("Doc").getIndexByProperties(List.of("k"), Schema.INDEX_TYPE.LSM_TREE).isUnique()).isFalse();
+    assertThat(logged).anyMatch(line -> line.startsWith("WARNING") && line.contains("UNIQUE") && line.contains("Doc[k]"));
+  }
+
+  /** {@code Doc[k]} UNIQUE recorded as a definition in {@code schema.json} while {@code otherName} is on {@code k}, then an open. */
+  private List<String> openWithADefinitionBesideAnIndexOfItsFamily(final boolean existingIsUnique) throws IOException {
     docWithTwoIndexes();
-    final LocalSchema schema = localSchema();
-    final PendingIndexRebuild definition = PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Doc[k]"));
+    final JSONObject definition = PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Doc[k]")).toJSON();
     database.command("sql", "DROP INDEX `Doc[k]`");
-    database.command("sql", "CREATE INDEX otherName ON Doc (k) UNIQUE");
-    // recorded with the index of the family there: what a node that does not know the definitions leaves
-    schema.dropIndexesKeepingDefinitions(List.of(definition));
-    assertThat(schema.getPendingIndexRebuild("Doc[k]")).isNotNull();
+    database.command("sql", "CREATE INDEX otherName ON Doc (k) " + (existingIsUnique ? "UNIQUE" : "NOTUNIQUE"));
+    writePendingOnDisk(new JSONObject().put("version", PendingIndexRebuilds.VERSION)
+        .put("indexes", new JSONObject().put("Doc[k]", definition)));
+    return openCapturingTheLog();
+  }
 
-    assertThat(schema.rebuildPendingIndexes(candidate -> true)).as("no failure").isNull();
+  /** Closes the database, writes {@code pending} as the extension in its {@code schema.json}. */
+  private void writePendingOnDisk(final JSONObject pending) throws IOException {
+    final File file = localSchema().getConfigurationFile();
+    database.close();
+    final JSONObject onDisk = new JSONObject(FileUtils.readFileAsString(file));
+    if (!onDisk.has("extensions"))
+      onDisk.put("extensions", new JSONObject());
+    onDisk.getJSONObject("extensions").put(LocalSchema.PENDING_INDEX_REBUILD, pending);
+    FileUtils.writeFile(file, onDisk.toString());
+  }
 
-    assertThat(schema.getPendingIndexRebuilds()).as("forgotten, not marked as failed").isEmpty();
-    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("otherName", "Doc[v]");
+  /** Opens the database, and answers what was logged by the open, as {@code LEVEL message [args]}. */
+  private List<String> openCapturingTheLog() {
+    final List<String> logged = new CopyOnWriteArrayList<>();
+    final Logger original = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(capturing(original, logged));
+    try {
+      database = factory.open();
+    } finally {
+      LogManager.instance().setLogger(original);
+    }
+    return logged;
+  }
+
+  private static Logger capturing(final Logger delegate, final List<String> logged) {
+    return new Logger() {
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+          final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6,
+          final Object arg7, final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12,
+          final Object arg13, final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
+        logged.add(level.getName() + " " + message + " " + Arrays.asList(arg1, arg2, arg3, arg4, arg5, arg6));
+        delegate.log(requester, level, message, exception, context, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11,
+            arg12, arg13, arg14, arg15, arg16, arg17);
+      }
+
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+          final Object... args) {
+        logged.add(level.getName() + " " + message + " " + Arrays.toString(args));
+        delegate.log(requester, level, message, exception, context, args);
+      }
+
+      @Override
+      public void flush() {
+        delegate.flush();
+      }
+    };
+  }
+
+  /**
+   * A truncate that claims and drops the indexes between the checks of a rename and the frame that moves its files: the frame refuses
+   * the rename. Before, the frame moved the definitions to the derived names of the new type, the truncate created nothing by the names
+   * it claimed, and the type lost its UNIQUE index until the next open.
+   */
+  @Test
+  @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD) // a hang detector, not a bound
+  void aTruncateThatDropsBeforeTheFrameOfARenameRefusesTheRename() throws Exception {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+
+    final CountDownLatch dropped = new CountDownLatch(1);
+    final CountDownLatch renameEnded = new CountDownLatch(1);
+    final Throwable[] truncateFailure = new Throwable[1];
+    final Thread truncate = new Thread(() -> {
+      try {
+        database.command("sql", "TRUNCATE TYPE Doc").close();
+      } catch (final Throwable e) {
+        truncateFailure[0] = e;
+      }
+    });
+    // the truncate stops once it dropped the indexes and deleted the records, before it creates the first index again
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (Thread.currentThread() == truncate && dropped.getCount() > 0) {
+        dropped.countDown();
+        awaitLatch(renameEnded);
+      }
+    });
+    // the rename passed the checks before its frame: the truncate claims and drops now
+    final AtomicBoolean once = new AtomicBoolean();
+    FailPoints.arm(FailPoints.TYPE_RENAME_BEFORE_FRAME, point -> {
+      if (once.compareAndSet(false, true)) {
+        truncate.start();
+        awaitLatch(dropped);
+      }
+    });
+
+    try {
+      assertThatThrownBy(() -> database.command("sql", "ALTER TYPE Doc NAME Renamed"))
+          .satisfies(e -> assertThat(messagesOf(e)).contains("while a TRUNCATE TYPE runs on 'Doc'"));
+    } finally {
+      renameEnded.countDown();
+      truncate.join();
+      FailPoints.disarmAll();
+    }
+
+    assertThat(truncateFailure[0]).isNull();
+    assertThat(schema.existsType("Renamed")).isFalse();
+    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+    assertThat(schema.getType("Doc").getIndexByProperties(List.of("k"), Schema.INDEX_TYPE.LSM_TREE).isUnique()).isTrue();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * A rename between the read of the definitions by a truncate and their drop: the definitions name indexes that are gone under those
+   * names, of a type that is gone. The drop refuses them with a retryable conflict before it drops or records anything.
+   */
+  @Test
+  void aRenameBeforeTheDropOfATruncateRefusesTheTruncate() {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+
+    final AtomicBoolean once = new AtomicBoolean();
+    FailPoints.arm(FailPoints.TRUNCATE_BEFORE_CLAIM, point -> {
+      if (once.compareAndSet(false, true))
+        database.command("sql", "ALTER TYPE Doc NAME Renamed");
+    });
+    try {
+      assertThatThrownBy(() -> database.command("sql", "TRUNCATE TYPE Doc").close())
+          .satisfies(e -> assertThat(causesOf(e)).anyMatch(ConcurrentModificationException.class::isInstance));
+    } finally {
+      FailPoints.disarmAll();
+    }
+
+    assertThat(schema.existsType("Renamed")).isTrue();
+    assertThat(database.countType("Renamed", false)).as("nothing deleted").isEqualTo(1);
+    assertThat(schema.getType("Renamed").getAllIndexes(false)).extracting(TypeIndex::getName)
+        .containsExactlyInAnyOrder("Renamed[k]", "Renamed[v]");
+    assertThat(schema.getPendingIndexRebuilds()).as("nothing recorded").isEmpty();
+    assertThat(schema.getExtension(LocalSchema.PENDING_INDEX_REBUILD)).isNull();
+  }
+
+  /** DROP INDEX of the name of an entry this version cannot read discards it, and so does DROP INDEX *. */
+  @Test
+  void anUnreadableEntryIsDiscardedByDropIndex() throws IOException {
+    for (final String statement : new String[] { "DROP INDEX `Gone[g]`", "DROP INDEX *" }) {
+      if (database.getSchema().existsType("Gone"))
+        database.command("sql", "DROP TYPE Gone");
+      if (database.getSchema().existsType("Doc"))
+        database.command("sql", "DROP TYPE Doc");
+      openWithAnUnreadableEntry();
+
+      database.command("sql", statement).close();
+
+      assertThat(localSchema().getExtension(LocalSchema.PENDING_INDEX_REBUILD)).as(statement).isNull();
+      reopenDatabase();
+      assertThat(localSchema().getExtension(LocalSchema.PENDING_INDEX_REBUILD)).as(statement).isNull();
+    }
+  }
+
+  /** An entry this version cannot read is logged once per load of the schema, not at every read of the definitions. */
+  @Test
+  void anUnreadableEntryIsLoggedOncePerLoad() throws IOException {
+    List<String> logged = openWithAnUnreadableEntry();
+    for (int i = 0; i < 5; i++)
+      localSchema().getPendingIndexRebuilds();
+    database.command("sql", "CREATE PROPERTY Doc.w STRING");
+    database.command("sql", "CREATE INDEX ON Doc (w) NOTUNIQUE");
+    assertThat(logged.stream().filter(line -> line.contains("cannot be read"))).as("once by the open").hasSize(1);
+
+    database.close();
+    logged = openCapturingTheLog();
+    assertThat(logged.stream().filter(line -> line.contains("cannot be read"))).as("once by the next open").hasSize(1);
+  }
+
+  /** {@code Gone[g]} held with an index kind this version does not know, and {@code Doc[k]}, {@code Doc[v]} held readable. Logs the open. */
+  private List<String> openWithAnUnreadableEntry() throws IOException {
+    docWithTwoIndexes();
+    database.command("sql", "CREATE DOCUMENT TYPE Gone");
+    database.command("sql", "CREATE PROPERTY Gone.g STRING");
+    database.command("sql", "CREATE INDEX ON Gone (g) NOTUNIQUE");
+    final JSONObject indexes = new JSONObject();
+    for (final PendingIndexRebuild definition : definitionsOf("Doc"))
+      indexes.put(definition.name(), definition.toJSON());
+    indexes.put("Gone[g]", definitionsOf("Gone").getFirst().toJSON().put("type", "NO_SUCH_KIND"));
+    localSchema().dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+    localSchema().dropIndexesKeepingDefinitions(definitionsOf("Gone"));
+    writePendingOnDisk(new JSONObject().put("version", PendingIndexRebuilds.VERSION).put("indexes", indexes));
+    return openCapturingTheLog();
+  }
+
+  /** A version that is not even a number is a version this one does not know. */
+  @Test
+  void aSetWhoseVersionIsNotANumberIsKeptAsItIs() {
+    final JSONObject valid = PendingIndexRebuild.of(docWithTwoIndexesAndGetK()).toJSON();
+    final JSONObject extension = new JSONObject().put("version", "two").put("indexes", new JSONObject().put("Doc[k]", valid));
+
+    final PendingIndexRebuilds set = PendingIndexRebuilds.fromExtension(extension);
+    assertThat(set.list()).isEmpty();
+    assertThat(set.toExtension().toMap()).isEqualTo(extension.toMap());
+    assertThatThrownBy(() -> set.add(PendingIndexRebuild.fromJSON("Doc[k]", valid))).isInstanceOf(SchemaException.class);
+  }
+
+  private static void awaitLatch(final CountDownLatch latch) {
+    try {
+      // a hang detector: the other side counts down in a finally
+      if (!latch.await(60, TimeUnit.SECONDS))
+        throw new IllegalStateException("the other side of the test never came");
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
   }
 
   /** An entry this version cannot read is kept as it is, and breaks nothing: the others are read, written and created. */
