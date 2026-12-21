@@ -470,6 +470,78 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     assertPins(TEXTS_A_DECLARATION_READS_NO_INDEX, BOOLEAN_TEXTS_NO_INDEX, DOUBLE_TEXTS_NO_INDEX);
   }
 
+  /**
+   * Texts shaped like numbers or booleans out of their canonical shape (an E.164 phone number, a duration code, an upper-case
+   * boolean, a trailing dot, edge whitespace) on a STRING property without index are joined by the value they read as, and each
+   * finds itself only: the comparison above the join rejects the texts that share a bucket without being equal (#15778).
+   */
+  @Test
+  void numberShapedTextsOnATypeWithoutIndexFindThemselves() {
+    database.command("sql", "CREATE VERTEX TYPE Phone");
+    database.command("sql", "CREATE PROPERTY Phone.number STRING");
+    final List<String> texts = List.of("+14155552671", "14155552671", "+14155552672", "30d", "30", "7D", "TRUE", "true", "5.", "5",
+        " 42", "42");
+    database.transaction(() -> {
+      for (final String text : texts)
+        database.newVertex("Phone").set("number", text).save();
+    });
+    final Pin pin = new Pin("""
+        UNWIND ['+14155552671', '30d', 'TRUE', '5.', ' 42', 'x'] AS k
+        MATCH (n:Phone {number: k}) RETURN n.number""", "+14155552671", "30d", "TRUE", "5.", " 42");
+    assertThat(explain(pin.query())).contains("ValueHashJoin").contains("NodeByLabelScan(n:Phone)");
+    assertPins(pin);
+
+    // the first MATCH joins two types the same way
+    final Pin firstMatch = new Pin("MATCH (a:Phone), (b:Phone) WHERE a.number = b.number RETURN a.number, b.number",
+        texts.stream().map(t -> t + "-" + t).toArray(String[]::new));
+    assertThat(explain(firstMatch.query())).contains("ValueHashJoin");
+    assertThat(rows(firstMatch.query())).containsExactlyInAnyOrder(firstMatch.rows());
+    assertBothPathsAgree(database, firstMatch.query());
+  }
+
+  /**
+   * A first MATCH that joins two types by a hash join pairs a text the declaration of the other side reads as one of its values
+   * ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} as DOUBLE) on a type without index, as the steps do: the
+   * hash join used to key such a text apart from the value and lose the pair (#15778).
+   */
+  @Test
+  void aFirstMatchHashJoinPairsATextTheDeclarationReads() {
+    database.command("sql", "CREATE VERTEX TYPE K");
+    database.command("sql", "CREATE PROPERTY K.k STRING");
+    database.transaction(() -> {
+      for (final String text : new String[] { "+1", "1", "01", " 2", "TRUE", "False", " 1.5", "+1.5", "1.5e0", "x" })
+        database.newVertex("K").set("k", text).save();
+    });
+    for (final Pin pin : List.of(
+        new Pin("MATCH (a:K), (n:U) WHERE n.id = a.k RETURN a.k, n.name", "+1-a", "1-a", "01-a"),
+        new Pin("MATCH (a:K), (n:U) WHERE n.flag = a.k RETURN a.k, n.name", "TRUE-a"),
+        new Pin("MATCH (a:K), (n:U) WHERE n.v = a.k RETURN a.k, n.name", " 1.5-a", "+1.5-a", "1.5e0-a"))) {
+      assertThat(explain(pin.query())).as(pin.query()).contains("ValueHashJoin");
+      assertPin(pin);
+      assertBothPathsAgree(database, pin.query());
+    }
+  }
+
+  /**
+   * A first MATCH whose second node is a label disjunction keyed by the first one seeks the index of each label for each row of the
+   * first, with the rows the steps give (#15778).
+   */
+  @Test
+  void aFirstMatchLabelDisjunctionKeyedByAnotherNodeIsSought() {
+    // labels large enough for a seek per row of T to cost less than a hash join built on them
+    database.transaction(() -> {
+      for (int i = 0; i < 2_000; i++) {
+        vertex("A", 1_000 + i);
+        vertex("Q", 1_000 + i);
+      }
+    });
+    final Pin pin = new Pin("MATCH (a:T), (b:A|Q) WHERE b.id = a.id RETURN a.id, labels(b)[0], b.id", "1-A-1", "1-Q-1", "2-A-2",
+        "3-A-3", "4-A-4");
+    assertThat(explain(pin.query())).contains("MultiTypeIndexNestedLoopJoin").doesNotContain("InputRows");
+    assertPin(pin);
+    assertBothPathsAgree(database, pin.query());
+  }
+
   /** Nothing keys the node: the input rows are crossed with the type. */
   @Test
   void noKeyIsAProduct() {
