@@ -66,6 +66,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
   private int compactAfterRows = 0;
   /** Whether the right side is executed again for each left row once the buffer passes its budget, instead of failing. */
   private boolean reexecuteRightPastBudget = false;
+  private boolean oneLeftRow               = false;
 
   public CartesianProduct(final PhysicalOperator left, final PhysicalOperator right,
                           final double estimatedCost, final long estimatedCardinality) {
@@ -107,6 +108,20 @@ public class CartesianProduct extends AbstractPhysicalOperator {
     return reexecuteRightPastBudget;
   }
 
+  /**
+   * Marks the left input as giving at most one row, as the planner knows it (#15778): with {@link #setReexecuteRightPastBudget}, the
+   * right input is then streamed to the first left row and never buffered. A second left row, which the planner did not expect, is
+   * crossed with the right input executed again and buffered from then on: the rows are the same, the left input is never asked for
+   * a row before it is needed.
+   */
+  public void setOneLeftRow(final boolean oneLeftRow) {
+    this.oneLeftRow = oneLeftRow;
+  }
+
+  public boolean isOneLeftRow() {
+    return oneLeftRow;
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     // A cartesian product emits |right| rows per left row without touching a source, so guarding the scans
@@ -126,6 +141,10 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       private Result pendingRight;
       /** Whether the buffer passed its budget: the right side is then streamed, and executed again for each left row. */
       private boolean overflowed = false;
+      /** Whether the right side is streamed to the first left row, unbuffered: the planner knows the left side holds one row. */
+      private boolean streamingFirstLeftRow = false;
+      /** Whether that stream met a right row: none, and a later left row is crossed with nothing. */
+      private boolean streamedARightRow = false;
 
       @Override
       public boolean hasNext() {
@@ -165,12 +184,17 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           }
           // An empty right side crosses to nothing, so there is no point walking the remaining left rows: nor one whose
           // compact rows were all found deleted since they were buffered.
-          if (!overflowed && rightExhausted && rightBuffer.liveSize() == 0)
+          if (streamingFirstLeftRow ? !streamedARightRow : !overflowed && rightExhausted && rightBuffer.liveSize() == 0)
             break;
           if (leftResults != null && leftResults.hasNext()) {
             currentLeft = leftResults.next();
             rightIndex = 0;
-            if (overflowed)
+            if (streamingFirstLeftRow) {
+              // A second left row the planner did not expect: the right side is executed again, and buffered from here on
+              streamingFirstLeftRow = false;
+              rightBuffer.clear();
+              rightResults = right.execute(context, nRecords);
+            } else if (overflowed)
               // Nothing buffered to replay: the right side is read again for this left row
               rightResults = right.execute(context, nRecords);
           } else
@@ -192,6 +216,22 @@ public class CartesianProduct extends AbstractPhysicalOperator {
        * second and later left rows.
        */
       private Result nextRight() {
+        if (streamingFirstLeftRow) {
+          // The row a right-first probe buffered comes first, then the rest of the right side, held nowhere
+          while (rightIndex < rightBuffer.size()) {
+            final Result buffered = rightBuffer.get(rightIndex++);
+            if (buffered != null) {
+              streamedARightRow = true;
+              return buffered;
+            }
+          }
+          if (rightResults != null && rightResults.hasNext()) {
+            streamedARightRow = true;
+            return rightResults.next();
+          }
+          closeRight();
+          return null;
+        }
         if (overflowed) {
           if (rightResults != null && rightResults.hasNext())
             return rightResults.next();
@@ -273,6 +313,7 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           return;
         }
         currentLeft = leftResults.next();
+        streamingFirstLeftRow = oneLeftRow && reexecuteRightPastBudget;
 
         if (!rightFirst || overflowed)
           rightResults = right.execute(ctx, n);
@@ -341,6 +382,8 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       sb.append(" [compact buffer]");
     if (reexecuteRightPastBudget)
       sb.append(" [right side again per row past the buffer budget]");
+    if (oneLeftRow && reexecuteRightPastBudget)
+      sb.append(" [one input row]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

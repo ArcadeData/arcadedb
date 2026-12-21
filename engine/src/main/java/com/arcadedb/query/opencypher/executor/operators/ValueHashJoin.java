@@ -67,6 +67,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
   private final boolean                     buildLeft;
   private       int                         compactAfterRows = 0;
   private       boolean                     reexecuteRightPastBudget = false;
+  private       boolean                     oneLeftRow               = false;
   /** Per key, the comparison it was written as when the join decides it, see {@link #decideKeys}; null otherwise. */
   private       ComparisonExpression[]      keyComparisons;
 
@@ -113,6 +114,20 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
 
   public boolean isReexecuteRightPastBudget() {
     return reexecuteRightPastBudget;
+  }
+
+  /**
+   * Marks the probe input as giving at most one row, as the planner knows it (#15778): with {@link #setReexecuteRightPastBudget}, the
+   * right input is then compared with the first probe row as it streams and no table is built. A second probe row, which the planner
+   * did not expect, builds the table from the right input executed again: the rows are the same, the probe input is never asked for
+   * a row before it is needed.
+   */
+  public void setOneLeftRow(final boolean oneLeftRow) {
+    this.oneLeftRow = oneLeftRow;
+  }
+
+  public boolean isOneLeftRow() {
+    return oneLeftRow;
   }
 
   @Override
@@ -205,7 +220,9 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           probeKey = probeKey();
           // A probe row no key equals pairs with nothing: the table is then built when a second probe row arrives
           if (probeKey != EquiJoinKey.NO_MATCH) {
-            newTable();
+            // A probe input of one row, as the planner knows it, needs no table: a second row builds it, unexpected
+            if (!oneLeftRow)
+              newTable();
             rightAgain = right.execute(context, nRecords);
           }
           return;
@@ -331,7 +348,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
               guard.check();
               final Result buildRow = rightAgain.next();
               final Object buildKey = EquiJoinKey.canonicalKey(keys, false, buildRow, context);
-              if (streamingFirstProbe)
+              if (streamingFirstProbe && buildRows != null)
                 fillTable(buildRow, buildKey);
               if (buildKey == EquiJoinKey.NO_MATCH)
                 continue;
@@ -507,6 +524,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       sb.append(" [compact buffer]");
     if (reexecuteRightPastBudget && !buildLeft)
       sb.append(" [right side again per row past the buffer budget]");
+    if (oneLeftRow && reexecuteRightPastBudget && !buildLeft)
+      sb.append(" [one input row]");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

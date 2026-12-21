@@ -35,6 +35,8 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.IsNullExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.MergeClause;
@@ -45,6 +47,7 @@ import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
@@ -567,6 +570,38 @@ public class CypherOptimizer {
   }
 
   /**
+   * Whether the clauses before {@code firstClause} give at most one row, as their shape alone tells, whatever the parameters are
+   * (#15778): the statement starts from one row, an UNWIND of a list written with at most one element and a WITH keep at most
+   * one row, a WITH that aggregates with no grouping key or ends with {@code LIMIT 0} or {@code LIMIT 1} gives at most one, and
+   * every other clause may give more. A plan is cached by the text of its statement, so a value of a parameter decides nothing.
+   */
+  static boolean inputHoldsAtMostOneRow(final CypherStatement statement, final int firstClause) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    boolean atMostOne = true;
+    for (int i = 0; i < firstClause && i < clauses.size(); i++) {
+      final ClauseEntry entry = clauses.get(i);
+      switch (entry.getType()) {
+      case UNWIND -> {
+        final Expression list = ((UnwindClause) entry.getClause()).getListExpression();
+        if (!(list instanceof ListExpression written && written.getElements().size() <= 1))
+          atMostOne = false;
+      }
+      case WITH -> {
+        final WithClause with = entry.getTypedClause();
+        if (with.hasAggregations() && !with.hasNonAggregations())
+          atMostOne = true;
+        else if (with.getLimit() instanceof LiteralExpression limit && limit.getValue() instanceof Number number
+            && number.doubleValue() <= 1)
+          atMostOne = true;
+        // Any other WITH hands on at most the rows it is given: its DISTINCT, WHERE, ORDER BY and SKIP only drop rows
+      }
+      default -> atMostOne = false;
+      }
+    }
+    return atMostOne;
+  }
+
+  /**
    * Plans a segment after another clause with parts of its pattern that hold no node of the input rows (#15778), such as
    * {@code UNWIND $rows AS r MATCH (n:T {id: r.id})}: the parts that hold one are expanded from the {@link InputRows} first, as
    * {@link #planFromInputRows} does; then each free part, in pattern order, is joined onto those rows by one of its nodes
@@ -576,13 +611,16 @@ public class CypherOptimizer {
    */
   private PhysicalPlan planFreeParts(final LogicalPlan logicalPlan, final List<String> inputNodes, final List<PatternPart> freeParts) {
     final TargetLabels[] labels = new TargetLabels[inputNodes.size()];
-    long estimatedRows = inputNodes.isEmpty() ? InputRows.ROWS_WITHOUT_ESTIMATE : 1;
+    // Rows the clauses before can only give one of are estimated as one: the joins onto them then hold no right side
+    final boolean atMostOneRow = inputHoldsAtMostOneRow(statement, segment.firstClause());
+    long estimatedRows = inputNodes.isEmpty() && !atMostOneRow ? InputRows.ROWS_WITHOUT_ESTIMATE : 1;
     for (int i = 0; i < labels.length; i++) {
       final LogicalNode node = logicalPlan.getNodes().get(inputNodes.get(i));
       labels[i] = TargetLabels.of(node.getLabels());
       final long nodes = node.getLabels().isEmpty() ? statisticsProvider.getReadableVertexCardinality() :
           statisticsProvider.getMatchingVertexCardinality(node.getLabels(), true);
-      estimatedRows = Math.max(estimatedRows, nodes);
+      if (!atMostOneRow)
+        estimatedRows = Math.max(estimatedRows, nodes);
     }
     final InputRows input = new InputRows(segment.firstClause(), inputNodes.toArray(new String[0]), labels, estimatedRows);
 

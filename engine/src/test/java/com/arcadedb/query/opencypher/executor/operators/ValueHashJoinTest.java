@@ -87,6 +87,23 @@ class ValueHashJoinTest extends TestHelper {
     assertThat(right.pulled).isEqualTo(2);
   }
 
+  /**
+   * A probe side the planner knows holds one row builds no table: its row is compared with the right rows as they stream, so no
+   * budget of a table applies; a second probe row nobody expected builds the table from the right side executed again, and the
+   * rows stay the join's (#15778).
+   */
+  @Test
+  void aProbeSideOfOneRowBuildsNoTable() {
+    final int[] executions = new int[1];
+    assertThat(run(List.of(row("l", 1, "lk", 1)), 3L, true, true, executions)).containsExactly("1-1", "1-3", "1-4");
+    assertThat(executions[0]).isEqualTo(1);
+
+    final List<String> buffered = run(0L, false, null);
+    assertThat(run(List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2), row("l", 4, "lk", "1")), 100L,
+        true, true, executions)).containsExactlyElementsOf(buffered);
+    assertThat(executions[0]).isEqualTo(2);
+  }
+
   /** A join whose right side may not be executed again builds its table first, as before. */
   @Test
   void withoutTheModeTheRightSideIsExecutedOnce() {
@@ -116,6 +133,11 @@ class ValueHashJoinTest extends TestHelper {
 
   private List<String> run(final List<Map<String, Object>> leftRows, final long budget, final boolean reexecute,
       final int[] executions) {
+    return run(leftRows, budget, reexecute, false, executions);
+  }
+
+  private List<String> run(final List<Map<String, Object>> leftRows, final long budget, final boolean reexecute,
+      final boolean oneLeftRow, final int[] executions) {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, budget);
     final ListRows left = new ListRows(1, leftRows);
     final ListRows right = new ListRows(10, List.of(row("r", 1, "rk", 1), row("r", 2, "rk", 2), row("r", 3, "rk", 1L),
@@ -123,6 +145,7 @@ class ValueHashJoinTest extends TestHelper {
     final ValueHashJoin join = new ValueHashJoin(left, right,
         new EquiJoinKey[] { EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk")) }, 100, 8, null, false);
     join.setReexecuteRightPastBudget(reexecute);
+    join.setOneLeftRow(oneLeftRow);
 
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);

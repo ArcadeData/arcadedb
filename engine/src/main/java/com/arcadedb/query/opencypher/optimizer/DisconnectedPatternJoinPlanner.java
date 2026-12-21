@@ -319,10 +319,16 @@ final class DisconnectedPatternJoinPlanner {
     decided.addAll(best.right().localConjuncts);
     // The join evaluates the keys read from the input row once per row and decides them, as the steps check every candidate against
     // the value they resolved once for the row (#12179): the WHERE above does not evaluate them again
+    // Left rows estimated as one are the ones the clauses before can only give one of: the right side is streamed to that row
+    final boolean oneLeftRow = left.operator.getEstimatedCardinality() <= 1;
     switch (joined.operator) {
-    case CartesianProduct product -> product.setReexecuteRightPastBudget(true);
+    case CartesianProduct product -> {
+      product.setReexecuteRightPastBudget(true);
+      product.setOneLeftRow(oneLeftRow);
+    }
     case ValueHashJoin hashJoin -> {
       hashJoin.setReexecuteRightPastBudget(true);
+      hashJoin.setOneLeftRow(oneLeftRow);
       hashJoin.decideKeys(decidedComparisons(best.keys(), decided));
     }
     case IndexNestedLoopJoin indexSeek -> indexSeek.decideKeys(decidedComparisons(best.keys(), decided));
@@ -366,9 +372,13 @@ final class DisconnectedPatternJoinPlanner {
         CostModel.saturatingAdd(inputCost, CostModel.saturatingAdd(
             CostModel.saturatingMultiply(productRows, CostModel.FILTER_COST_PER_ROW),
             CostModel.saturatingMultiply(rightRows, JOIN_BUFFER_COST_PER_ROW))), productRows, null, null, null);
-    if (keys.length > 0)
-      best = cheaper(best, new JoinChoice(left, right, Strategy.HASH_JOIN,
-          CostModel.saturatingAdd(inputCost, hashJoinCost(rightRows, leftRows)), Math.max(leftRows, rightRows), keys, null, null));
+    if (keys.length > 0) {
+      final JoinChoice hashJoin = new JoinChoice(left, right, Strategy.HASH_JOIN,
+          CostModel.saturatingAdd(inputCost, hashJoinCost(rightRows, leftRows)), Math.max(leftRows, rightRows), keys, null, null);
+      // Onto one left row neither join holds the right side: the hash join compares the key of each right row as it streams, where
+      // the product would merge every right row with the left one for the filter above to read the key
+      best = leftRows <= 1 ? hashJoin : cheaper(best, hashJoin);
+    }
     return best;
   }
 

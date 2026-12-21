@@ -549,6 +549,30 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   }
 
   /**
+   * A join onto input rows the clauses before can only give one of streams its right side to that row, with no buffer or table, when
+   * the planner knows it: an UNWIND of a one-element list, a WITH over an aggregation without grouping keys, a WITH ... LIMIT 1, a
+   * chain of them. Rows the count of which is not known keep the table the first row fills (#15778).
+   */
+  @Test
+  void aJoinOntoOneInputRowStreamsItsRightSide() {
+    final Pin unwindOfOne = new Pin("UNWIND [2] AS k MATCH (n:U {id: k}) RETURN k, n.name", "2-b");
+    final Pin aggregation = new Pin("MATCH (a:A) WITH count(a) AS c MATCH (n:U) WHERE n.id = c - 2 RETURN c, n.name", "5-c");
+    final Pin limitOne = new Pin("UNWIND [3, 1, 2] AS k WITH k LIMIT 1 MATCH (n:U {id: k}) RETURN k, n.name", "3-c");
+    final Pin chain = new Pin("WITH 2 AS x UNWIND [x] AS k MATCH (n:U {id: k}) RETURN k, n.name", "2-b");
+    for (final Pin pin : List.of(unwindOfOne, WITH_NO_KEY_NO_INDEX, aggregation, limitOne, chain))
+      assertThat(explain(pin.query())).as(pin.query()).contains("[one input row]");
+    // with a key, the right rows are compared with it as they stream, never merged with the row for a filter to read it
+    assertThat(explain(unwindOfOne.query())).contains("ValueHashJoin").doesNotContain("CartesianProduct");
+    assertPins(unwindOfOne, WITH_NO_KEY_NO_INDEX, aggregation, limitOne, chain);
+
+    final Pin bound = new Pin("MATCH (a:A) WITH a.id AS k MATCH (n:U {id: k}) RETURN k, n.name", "1-a", "2-b", "3-c");
+    final Pin collected = new Pin("WITH collect(2) AS l UNWIND l AS k MATCH (n:U {id: k}) RETURN k, n.name", "2-b");
+    for (final Pin pin : List.of(NO_INDEX, bound, collected))
+      assertThat(explain(pin.query())).as(pin.query()).doesNotContain("[one input row]");
+    assertPins(NO_INDEX, bound, collected);
+  }
+
+  /**
    * A count over the free part answers as the steps do: {@code WITH x MATCH (n:T) RETURN count(n)} counts the type once per input
    * row.
    */

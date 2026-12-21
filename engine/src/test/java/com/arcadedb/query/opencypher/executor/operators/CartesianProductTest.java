@@ -76,20 +76,45 @@ class CartesianProductTest extends TestHelper {
   }
 
   /**
+   * A left side the planner knows holds one row: the right side is streamed to it, never buffered, so no budget of a buffer applies;
+   * a second left row nobody expected is crossed with the right side executed again, and the rows stay the product's (#15778).
+   */
+  @Test
+  void aLeftSideOfOneRowStreamsTheRightSide() {
+    for (final boolean rightFirst : new boolean[] { false, true }) {
+      final int[] executions = new int[1];
+      assertThat(run(rightFirst, 1, 3L, true, true, executions)).as("right first: %s", rightFirst)
+          .containsExactly("1-1", "1-2", "1-3", "1-4", "1-5");
+      assertThat(executions[0]).as("right first: %s", rightFirst).isEqualTo(1);
+
+      final List<String> buffered = run(rightFirst, 0L, false, null);
+      assertThat(run(rightFirst, 3, 100L, true, true, executions)).as("right first: %s", rightFirst)
+          .containsExactlyElementsOf(buffered);
+      assertThat(executions[0]).as("right first: %s", rightFirst).isEqualTo(2);
+    }
+  }
+
+  /**
    * The rows of a product of 3 left rows and 5 right rows, each as "left-right", with the left row pulled checked on every row: the
    * left side is never read ahead of the row being crossed.
    */
   private List<String> run(final boolean rightFirst, final long budget, final boolean reexecute, final int[] executions) {
-    return run(rightFirst, 3, budget, reexecute, executions);
+    return run(rightFirst, 3, budget, reexecute, false, executions);
   }
 
   private List<String> run(final boolean rightFirst, final int leftRows, final long budget, final boolean reexecute,
       final int[] executions) {
+    return run(rightFirst, leftRows, budget, reexecute, false, executions);
+  }
+
+  private List<String> run(final boolean rightFirst, final int leftRows, final long budget, final boolean reexecute,
+      final boolean oneLeftRow, final int[] executions) {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, budget);
     final ListRows left = new ListRows(rightFirst ? 10 : 1, values("l", leftRows));
     final ListRows right = new ListRows(rightFirst ? 1 : 10, values("r", 5));
     final CartesianProduct product = new CartesianProduct(left, right, 100, leftRows * 5L);
     product.setReexecuteRightPastBudget(reexecute);
+    product.setOneLeftRow(oneLeftRow);
 
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
