@@ -6954,6 +6954,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return ordinalToVectorId;
   }
 
+  /** Visible for tests: the ordinals of the resident graph that its build left unreachable, or {@code null}. */
+  int[] graphUnreachableOrdinalsForTest() {
+    return graphUnreachableOrdinals;
+  }
+
   /**
    * Which record holds each vector id after a replay of the pages, in primitives.
    * <p>
