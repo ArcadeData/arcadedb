@@ -586,6 +586,93 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     assertPins(pin);
   }
 
+  /**
+   * A FLOAT declaration added to a type that holds data converts nothing: the Long written before it still equals the double of its
+   * value, and a hash join keys both by the float they narrow to (#15778).
+   */
+  @Test
+  void dataWrittenBeforeAFloatDeclarationKeepsItsRows() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND [123456789.0, 123456789, 0.1000000001, 7] AS k
+        MATCH (n:L {f: k}) RETURN k, n.name""", "1.23456789E8-long", "123456789-long", "0.1000000001-double");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+  }
+
+  /** A double that narrows to a FLOAT of one type of a label disjunction finds it, after UNWIND and in a first MATCH (#15778). */
+  @Test
+  void aDoubleFindsTheFloatOfALabelDisjunction() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND [0.1000000001, 0.1] AS k
+        MATCH (n:F|H {f: k}) RETURN k, n.name""", "0.1000000001-tenth", "0.1-tenth", "0.1-htenth");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+
+    final Pin firstMatch = new Pin("MATCH (a:D), (n:F|H) WHERE n.f = a.d RETURN a.d, n.name", "0.1000000001-tenth", "0.1-tenth",
+        "0.1-htenth");
+    assertThat(explain(firstMatch.query())).contains("ValueHashJoin");
+    assertPin(firstMatch);
+    assertBothPathsAgree(database, firstMatch.query());
+  }
+
+  /**
+   * A FLOAT in a property no type declares (written through the API) equals a double that narrows to it: a hash join finds it after
+   * UNWIND and in a first MATCH (#15778).
+   */
+  @Test
+  void aDoubleFindsAnUndeclaredFloat() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND [0.1000000001, 0.1, 0.2] AS k
+        MATCH (n:G {f: k}) RETURN k, n.name""", "0.1000000001-gtenth", "0.1-gtenth");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+
+    final Pin firstMatch = new Pin("MATCH (a:D), (n:G) WHERE n.f = a.d RETURN a.d, n.name", "0.1000000001-gtenth", "0.1-gtenth");
+    assertThat(explain(firstMatch.query())).contains("ValueHashJoin");
+    assertPin(firstMatch);
+    assertBothPathsAgree(database, firstMatch.query());
+  }
+
+  /** A label whose subtype alone declares the property FLOAT: its texts and doubles find the subtype's FLOAT (#15778). */
+  @Test
+  void aSubtypeDeclaringFloatUnderTheLabelIsFound() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND ['0.1000000001', 0.1000000001, '+123456789', 'x'] AS k
+        MATCH (n:FP {f: k}) RETURN k, n.name""", "0.1000000001-ptenth", "0.1000000001-ptenth", "+123456789-pbig");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+  }
+
+  /**
+   * A read whose record the plan does not know (a node without label, a node of an earlier clause) may meet a FLOAT declaration:
+   * the text of an integer a FLOAT reads apart from its value ('+123456789') still finds its FLOAT (#15778).
+   */
+  @Test
+  void aReadOfAnUnknownRecordFindsTheFloatADeclarationReads() {
+    createFloatFixture();
+    final Pin unlabelled = new Pin("""
+        UNWIND ['+123456789', 0.1000000001] AS k
+        MATCH (n) WHERE n.f = k RETURN k, n.name""", "+123456789-big", "+123456789-pbig", "0.1000000001-tenth",
+        "0.1000000001-ptenth", "0.1000000001-gtenth", "0.1000000001-double");
+    assertPins(unlabelled);
+
+    final Pin earlierClause = new Pin("""
+        MATCH (n:F) WITH n
+        MATCH (a:FK) WHERE n.f = a.s RETURN a.s, n.name""", FLOAT_TEXT_ROWS);
+    assertThat(explain(earlierClause.query())).contains("ValueHashJoin");
+    assertPins(earlierClause);
+
+    final Pin earlierClauseDoubles = new Pin("""
+        MATCH (n:F) WITH n
+        MATCH (a:D) WHERE n.f = a.d RETURN a.d, n.name""", "0.1000000001-tenth", "0.1-tenth");
+    assertThat(explain(earlierClauseDoubles.query())).contains("ValueHashJoin");
+    assertPins(earlierClauseDoubles);
+  }
+
   private static final String[] FLOAT_TEXT_ROWS = { "0.1000000001-tenth", " 0.1000000001-tenth", "+0.1000000001-tenth",
       "1.000000001e-1-tenth", "0.1000000001f-tenth", "0.1-tenth", "+123456789-big", "123456789-big", "0.5000000001-half" };
 
@@ -596,6 +683,13 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY FK.s STRING");
     database.command("sql", "CREATE VERTEX TYPE H");
     database.command("sql", "CREATE PROPERTY H.f DOUBLE");
+    database.command("sql", "CREATE VERTEX TYPE G");
+    database.command("sql", "CREATE VERTEX TYPE D");
+    database.command("sql", "CREATE PROPERTY D.d DOUBLE");
+    database.command("sql", "CREATE VERTEX TYPE L");
+    database.command("sql", "CREATE VERTEX TYPE FP");
+    database.command("sql", "CREATE VERTEX TYPE FPF EXTENDS FP");
+    database.command("sql", "CREATE PROPERTY FPF.f FLOAT");
     database.transaction(() -> {
       database.newVertex("F").set("name", "tenth").set("f", 0.1f).save();
       database.newVertex("F").set("name", "big").set("f", 1.23456792E8f).save();
@@ -605,7 +699,22 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       for (final String text : new String[] { "0.1000000001", " 0.1000000001", "+0.1000000001", "1.000000001e-1", "0.1000000001f",
           "0.1", "+123456789", "123456789", "0.5000000001", "x", "0.2" })
         database.newVertex("FK").set("s", text).save();
+      // a FLOAT in a property no type declares, written through the API
+      database.newVertex("G").set("name", "gtenth").set("f", 0.1f).save();
+      database.newVertex("D").set("d", 0.1000000001).save();
+      database.newVertex("D").set("d", 0.1).save();
+      // enough rows for a first MATCH to join them by a hash join
+      for (int i = 0; i < 300; i++) {
+        database.newVertex("D").set("d", 1000.5 + i).save();
+        database.newVertex("G").set("name", "g" + i).set("f", 5000.5f + i).save();
+      }
+      database.newVertex("L").set("name", "long").set("f", 123456789L).save();
+      database.newVertex("L").set("name", "double").set("f", 0.1000000001).save();
+      database.newVertex("FPF").set("name", "ptenth").set("f", 0.1f).save();
+      database.newVertex("FPF").set("name", "pbig").set("f", 1.23456792E8f).save();
     });
+    // declared after the data: the Long and the Double stay as they were written
+    database.command("sql", "CREATE PROPERTY L.f FLOAT");
   }
 
   /** Nothing keys the node: the input rows are crossed with the type. */
