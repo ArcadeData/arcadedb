@@ -296,6 +296,52 @@ class SealedStoreSnapshotAndVerifyTest {
     }
 
     /**
+     * Issue #14339: the sealed file of a dropped type whose deletion failed is still in the directory, but the snapshot ship leaves it
+     * out, so a follower installed from it does not have it. Checksummed, it would read as missing on that follower.
+     */
+    @Test
+    void theSealedFileOfADroppedTypeIsNotChecksummed() throws Exception {
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS 1");
+        database.transaction(() -> {
+          for (int i = 0; i < 100; i++)
+            database.command("sql", "INSERT INTO Doomed SET ts = ?, host = ?, value = ?", BASE_TS + i, "h", (double) i).close();
+        });
+        ((LocalTimeSeriesType) database.getSchema().getType("Doomed")).getEngine().compactAll();
+        final String doomed = "Doomed_shard_0" + TimeSeriesSealedStore.FILE_EXTENSION;
+        final Path sealed = Path.of(db.getDatabasePath(), doomed);
+        final Path aside = sealed.resolveSibling("aside");
+        FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
+          FailPoints.disarm(point);
+          try {
+            Files.move(sealed, aside);
+            Files.createDirectory(sealed);
+            Files.createFile(sealed.resolve("child"));
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+        });
+        try {
+          database.getSchema().dropType("Doomed");
+        } finally {
+          FailPoints.disarmAll();
+        }
+        Files.delete(sealed.resolve("child"));
+        Files.delete(sealed);
+        Files.move(aside, sealed);
+        assertThat(sealed).as("the leftover the verify must leave out").exists();
+
+        for (final boolean window : new boolean[] { true, false }) {
+          GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(window);
+          final JSONObject checksums = localChecksums(db);
+          assertThat(checksums.keySet()).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
+          assertThat(checksums.keySet()).doesNotContain(doomed);
+        }
+      }
+    }
+
+    /**
      * One handler for the whole class: the constructor creates a cached peer-query pool, and a fresh instance per
      * assertion would leak one per call. Closed in {@link #clean()}.
      */
