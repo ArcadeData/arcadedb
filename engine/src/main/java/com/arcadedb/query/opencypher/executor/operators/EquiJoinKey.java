@@ -173,9 +173,10 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
 
   /**
    * The key of a text out of the canonical shape of a number or a boolean: the text itself, unless a declaration of a number or a
-   * boolean could read it as one of its values ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} or
-   * {@code '1.5e0'} as DOUBLE, see {@code InlineProperties}), when the Cypher {@code =} with the declared-type conversion can call it
-   * equal to a value of another key: then it cannot be hashed, and the comparison decides (#15778).
+   * boolean reads it as one of its values ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} or {@code '1.5e0'} as
+   * DOUBLE, see {@code InlineProperties}), when the Cypher {@code =} with the declared-type conversion can call it equal to a value of
+   * another key: then it cannot be hashed, and the comparison decides (#15778). Only a text made of the characters a number's text
+   * can hold is parsed, so {@code '1st'} or a UUID keeps its own key.
    */
   private static Object otherTextKey(final String text) {
     final String trimmed = text.trim();
@@ -184,12 +185,28 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed))
       return UNHASHABLE;
     final int start = trimmed.charAt(0) == '-' || trimmed.charAt(0) == '+' ? 1 : 0;
-    if (start == trimmed.length())
+    if (trimmed.startsWith("NaN", start) || trimmed.startsWith("Infinity", start))
+      return trimmed.length() == start + (trimmed.charAt(start) == 'N' ? 3 : 8) ? UNHASHABLE : text;
+    // Any other number's text starts with a digit or a dot
+    if (start == trimmed.length() || !(trimmed.charAt(start) >= '0' && trimmed.charAt(start) <= '9' || trimmed.charAt(start) == '.'))
       return text;
-    final char first = trimmed.charAt(start);
-    return first >= '0' && first <= '9' || first == '.' || trimmed.startsWith("NaN", start) || trimmed.startsWith("Infinity", start) ?
-        UNHASHABLE : text;
+    for (int i = start; i < trimmed.length(); i++)
+      if (!isNumberTextCharacter(trimmed.charAt(i)))
+        return text;
+    try {
+      Double.parseDouble(trimmed);
+      return UNHASHABLE;
+    } catch (final NumberFormatException e) {
+      return text;
+    }
   }
+
+  /** A character of the text of a number Double.parseDouble reads: digits, sign, dot, exponent, the hexadecimal form and the suffixes. */
+  private static boolean isNumberTextCharacter(final char c) {
+    return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' || c == '.' || c == '+' || c == '-' || c == 'x'
+        || c == 'X' || c == 'p' || c == 'P';
+  }
+
 
   /**
    * The key of a text: the key of the number or boolean it spells, or the text itself. A text is only parsed when it has
