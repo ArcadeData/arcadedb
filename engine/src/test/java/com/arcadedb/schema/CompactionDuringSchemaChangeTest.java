@@ -26,6 +26,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.DatabaseAsyncTask;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PageManagerFlushThread;
 import com.arcadedb.engine.TransactionManager;
@@ -46,14 +48,17 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -533,6 +538,39 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(database.getSchema().existsType("Interrupted")).isFalse();
   }
 
+  /**
+   * With the locks off, a schema change of another thread that starts while a frame is open waits for that frame to end: taken for a
+   * frame nested in it, it did not defer the deletion of the files it drops, and deleted them while schema.json still named them.
+   */
+  @Test
+  void withTheLocksOffAChangeOfAnotherThreadDuringAFrameDoesNotDeleteFilesSchemaJsonStillNames() throws Exception {
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    reopenDatabase();
+    database.getSchema().createDocumentType("Doomed");
+    final List<File> doomedFiles = new ArrayList<>();
+    for (final Bucket bucket : database.getSchema().getType("Doomed").getBuckets(false))
+      doomedFiles.add(((LocalBucket) bucket).getOSFile());
+    assertThat(doomedFiles).isNotEmpty().allMatch(File::exists);
+    final AtomicReference<Task<Boolean>> drop = new AtomicReference<>();
+
+    during(Change.PLAIN_FRAME, () -> {
+      drop.set(start(() -> {
+        database.getSchema().dropType("Doomed");
+        return true;
+      }));
+      await().atMost(HANG).until(() -> {
+        final Thread.State state = drop.get().thread().getState();
+        return state == Thread.State.WAITING || state == Thread.State.TERMINATED;
+      });
+      assertThat(typesInTheSchemaFile()).contains("Doomed");
+      assertThat(doomedFiles).as("the files of a drop schema.json does not publish yet").allMatch(File::exists);
+    });
+
+    assertThat(join(drop.get())).isTrue();
+    assertThat(database.getSchema().existsType("Doomed")).isFalse();
+    assertThat(typesInTheSchemaFile()).doesNotContain("Doomed");
+  }
+
   @Test
   void aVectorCompactionDuringASchemaChangeKeepsTheDataFileTheSchemaNames() throws Exception {
     database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 1").close();
@@ -656,6 +694,10 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     } catch (final IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  private Set<String> typesInTheSchemaFile() throws IOException {
+    return new JSONObject(Files.readString(databasePath().resolve(LocalSchema.SCHEMA_FILE_NAME))).getJSONObject("types").keySet();
   }
 
   private Path databasePath() {

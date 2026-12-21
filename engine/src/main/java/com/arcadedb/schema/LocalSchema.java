@@ -604,6 +604,13 @@ public class LocalSchema implements Schema {
    */
   private volatile    Thread                                 bucketMapsWriter              = null;
   /**
+   * The thread whose outermost {@link #recordFileChanges} frame is open (issue #14339), from before the frame changes any state to after
+   * the last. A frame of the same thread is nested in it, and one of another thread waits for it to end: with locking off
+   * ({@code arcadedb.backup.enabled=false}) the database write lock does not keep two threads out of each other's frames. Set and cleared
+   * under this monitor.
+   */
+  private volatile    Thread                                 frameOwner                    = null;
+  /**
    * Whether another thread asked for a save while a frame was open (issue #14339). The schema the frame is changing must not reach
    * the disk half done, so that save was postponed, and nothing would repeat it: the frame writes it before it ends. Guarded by this
    * monitor, together with {@link #bucketMapsWriter}.
@@ -7590,6 +7597,12 @@ public class LocalSchema implements Schema {
     notifyAll();
   }
 
+  /** Ends the ownership of the frame of this thread, letting in a frame of another thread that waits for it (issue #14339). */
+  private synchronized void releaseFrame() {
+    frameOwner = null;
+    notifyAll();
+  }
+
   private boolean isIndexSwapInProgressOnAnotherThread() {
     for (final Thread thread : indexSwapThreads)
       if (thread != Thread.currentThread())
@@ -7786,23 +7799,26 @@ public class LocalSchema implements Schema {
     final boolean[] executed = new boolean[1];
     final boolean[] keepDirty = new boolean[1];
     final RET result = database.getWrappedDatabaseInstance().recordFileChanges(() -> {
-      // UNDER THE WRITE LOCK, SO THE DEPTH IS CONSISTENT: A NESTED FRAME (A TYPE CREATION AND THE BUCKET CREATIONS
-      // INSIDE IT) SEES THE FRAME ENCLOSING IT
-      final boolean outermost = recordingDepth == 0;
+      // A NESTED FRAME (A TYPE CREATION AND THE BUCKET CREATIONS INSIDE IT) IS ONE OF THE THREAD THAT OWNS THE FRAME ENCLOSING IT
+      // (#14339): NOT ANY FRAME OPEN, SINCE WITH LOCKING OFF (arcadedb.backup.enabled=false) THE WRITE LOCK DOES NOT KEEP OTHER THREADS
+      // OUT. ONLY THIS THREAD SETS THE OWNER TO ITSELF, SO THE READ IS STABLE WITHOUT THE MONITOR
+      final boolean outermost = frameOwner != Thread.currentThread();
       if (outermost)
         // UNDER THIS MONITOR, THE ORDER EVERY SAVE UNDER THE WRITE LOCK USES (#7457): A SAVE OF ANOTHER THREAD THAT IS
         // REBUILDING THE BUCKET MAPS FINISHES PUBLISHING THEM BEFORE THIS FRAME CHANGES A TYPE (issue #13696)
         synchronized (this) {
-          // #14339: NOR DURING THE SWAP OF AN INDEX COMPACTION OF ANOTHER THREAD, WHICH THE DATABASE LOCK DOES NOT KEEP OUT WHEN
-          // LOCKING IS OFF (arcadedb.backup.enabled=false): ITS SAVE WOULD WAIT FOR THE END OF THIS FRAME. WAITED FOR BEFORE THE
-          // FRAME CHANGES ANY STATE, SO AN INTERRUPTED WAIT LEAVES NOTHING TO UNDO
+          // #14339: NOR DURING THE SWAP OF AN INDEX COMPACTION OF ANOTHER THREAD, OR THE FRAME OF ANOTHER THREAD, WHICH THE WRITE LOCK
+          // DOES NOT KEEP OUT WHEN LOCKING IS OFF: THE SAVE OF THE SWAP WOULD WAIT FOR THE END OF THIS FRAME, AND TWO FRAMES AT ONCE
+          // SHARE ONE DEPTH AND ONE DEFERRAL OF THE DROPS. WITH LOCKING ON, THE WRITE LOCK THIS FRAME HOLDS ALREADY KEEPS BOTH OUT, AND
+          // THIS NEVER WAITS. WAITED FOR BEFORE THE FRAME CHANGES ANY STATE, SO AN INTERRUPTED WAIT LEAVES NOTHING TO UNDO
           try {
-            while (isIndexSwapInProgressOnAnotherThread())
+            while (isIndexSwapInProgressOnAnotherThread() || (frameOwner != null && frameOwner != Thread.currentThread()))
               wait();
           } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             throw e;
           }
+          frameOwner = Thread.currentThread();
           bucketMapsWriter = Thread.currentThread();
         }
       recordingDepth++;
@@ -7901,6 +7917,10 @@ public class LocalSchema implements Schema {
           if (suspendIntermediateSaves)
             multipleUpdate = false;
           --recordingDepth;
+          // THE LAST STEP OF THE FRAME, AFTER EVERY FIELD IT SHARES WITH THE NEXT ONE: WITH LOCKING OFF, A FRAME OF ANOTHER THREAD
+          // WAITS FOR THIS (#14339)
+          if (outermost)
+            releaseFrame();
         }
         // ROLLBACK THE DIRTY STATUS - restore only if we were the ones who made it dirty, and never over the work of
         // a nested frame that is still waiting to be written (#8635). Under the write lock, so that "we made it dirty"
