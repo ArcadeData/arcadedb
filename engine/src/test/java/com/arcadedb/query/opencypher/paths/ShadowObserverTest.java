@@ -132,10 +132,11 @@ class ShadowObserverTest extends TestHelper {
   void everyClockAndRandomFunctionIsNondeterministic() {
     for (final String call : new String[] { "sysdate()", "uuid()", "apoc.create.uuid()", "apoc.text.random(5)", "apoc.coll.shuffle([1, 2])",
         "apoc.coll.randomItem([1, 2])", "apoc.date.currentTimestamp()", "datetime.realtime()", "datetime.statement()", "date.transaction()",
-        "datetime({timezone: 'UTC'})" })
+        "datetime({timezone: 'UTC'})", "create.uuidBase64()", "text.random(8)", "date.currentTimestamp()", "datetime('Europe/Rome')" })
       assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN a, " + call + " AS r")).as(call).isTrue();
     assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN datetime({year: 2020, timezone: 'UTC'}) AS r")).isFalse();
     assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN a.uuidOf AS r")).isFalse();
+    assertThat(ShadowObserver.isNondeterministic("MATCH (a:A) RETURN datetime('2020-01-01T00:00:00Z') AS r")).isFalse();
   }
 
   @Test

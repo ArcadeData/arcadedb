@@ -54,9 +54,9 @@ public final class ShadowObserver implements CypherPlanningObserver {
    * statement or a transaction is one of them: each path is a statement of its own.
    */
   private static final Pattern NONDETERMINISTIC = Pattern.compile("(?i)"//
-      + "\\b(rand|randomUUID|timestamp|sysdate|uuid|apoc\\.create\\.uuid|apoc\\.text\\.random|apoc\\.coll\\.shuffle|apoc\\.coll\\.randomItems?"
-      + "|apoc\\.date\\.currentTimestamp)\\s*\\("//
-      + "|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*(\\)|\\{\\s*timezone\\s*:[^,}]*\\})"//
+      + "\\b(rand|randomUUID|timestamp|sysdate|uuid|(apoc\\.)?create\\.uuid\\w*|(apoc\\.)?text\\.random|apoc\\.coll\\.shuffle"
+      + "|apoc\\.coll\\.randomItems?|(apoc\\.)?date\\.currentTimestamp)\\s*\\("//
+      + "|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*(\\)|\\{\\s*timezone\\s*:[^,}]*\\}|'[A-Za-z]+/[A-Za-z_/]+'\\s*\\))"//
       + "|\\b(datetime|date|time|localdatetime|localtime)\\.(realtime|statement|transaction)\\s*\\(");
   private static final int     SAMPLES          = 5;
   /** How long each path of one comparison may run: a legacy path can take far longer than a test run can wait (#15432). */
