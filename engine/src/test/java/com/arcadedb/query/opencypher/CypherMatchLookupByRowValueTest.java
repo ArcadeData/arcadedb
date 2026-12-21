@@ -801,6 +801,58 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   }
 
   /**
+   * An index dropped or rebuilt after the first row was handed out loses no row: the rows after it read the label, as the steps do
+   * (#15778). The seek of each later row meets the index gone and scans the type for that row instead of failing the statement.
+   */
+  @Test
+  void anIndexDroppedOrRebuiltWhileTheRowsStreamLosesNoRow() {
+    manyRowsOf("T");
+    final String single = "UNWIND range(1000, 3999) AS k MATCH (n:T {id: k}) RETURN n.id";
+    assertThat(explain(single)).contains("IndexNestedLoopJoin(n:T)");
+    assertThat(rowsWithDdlAfterTheFirst(single, "REBUILD INDEX `T[id]`")).hasSize(3_000).doesNotHaveDuplicates();
+    assertThat(rowsWithDdlAfterTheFirst(single, "DROP INDEX `T[id]`")).hasSize(3_000).doesNotHaveDuplicates();
+  }
+
+  /** The same for the seeks of a label disjunction and of an IN list from the row, which read several indexes or keys (#15778). */
+  @Test
+  void anIndexDroppedWhileTheRowsOfAMultiTypeSeekStreamLosesNoRow() {
+    manyRowsOf("T");
+    manyRowsOf("Q");
+    final String disjunction = "UNWIND range(1000, 3999) AS k MATCH (n:T|Q {id: k}) RETURN labels(n)[0] + n.id";
+    assertThat(explain(disjunction)).contains("MultiTypeIndexNestedLoopJoin");
+    assertThat(rowsWithDdlAfterTheFirst(disjunction, "DROP INDEX `Q[id]`")).hasSize(6_000).doesNotHaveDuplicates();
+
+    final String inList = "UNWIND range(1000, 3999) AS k MATCH (n:T) WHERE n.id IN [k, k + 10000] RETURN n.id";
+    assertThat(explain(inList)).contains("MultiTypeIndexNestedLoopJoin");
+    assertThat(rowsWithDdlAfterTheFirst(inList, "DROP INDEX `T[id]`")).hasSize(3_000).doesNotHaveDuplicates();
+  }
+
+  /** Vertices of the type with the ids 1000 to 3999: more input rows than the first batch of the answer reads. */
+  private void manyRowsOf(final String type) {
+    database.transaction(() -> {
+      for (int i = 1_000; i < 4_000; i++)
+        vertex(type, i);
+    });
+  }
+
+  /** The rows of a query of one column, with a schema command run after the first one was read. */
+  private List<String> rowsWithDdlAfterTheFirst(final String query, final String ddl) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      assertThat(rs.hasNext()).isTrue();
+      rows.add(firstColumn(rs.next()));
+      database.command("sql", ddl);
+      while (rs.hasNext())
+        rows.add(firstColumn(rs.next()));
+    }
+    return rows;
+  }
+
+  private static String firstColumn(final Result row) {
+    return String.valueOf(row.<Object>getProperty(row.getPropertyNames().iterator().next()));
+  }
+
+  /**
    * A user without read permission on the type gets the same rows as on the steps: the statement is refused whatever the key is,
    * and a statement that reads only types the user may read is answered.
    */

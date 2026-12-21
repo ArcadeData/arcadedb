@@ -26,6 +26,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
@@ -202,8 +203,7 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         }
         // The very index the planner chose, by name: one dropped and created again with other properties or of another
         // kind since the plan was made (a hash index cannot walk the key prefix a range seek needs) asks for a new plan
-        final Index named = schema.existsIndex(indexName) ? schema.getIndexByName(indexName) : null;
-        index = named instanceof TypeIndex typeIndex && typeIndex.getPropertyNames().equals(indexProperties) ? typeIndex : null;
+        index = namedIndex();
         if (index == null)
           throw new StaleIndexException(
               "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
@@ -307,18 +307,42 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
             key[i] = Type.widenFloat(f);
         }
 
-        if (use == KeyUse.SEEK) {
+        if (use == KeyUse.SEEK && (index != null || reresolveIndex())) {
           try {
             cursor = seek(key);
             return;
+          } catch (final IndexException e) {
+            // A DROP or REBUILD INDEX since the statement began, after rows were handed out: this row reads the label, as the steps
+            // do (#9651), and a later row seeks the index of that name again once one is ready (#15778)
+            index = null;
           } catch (final IllegalArgumentException e) {
-            // A key the index refuses to convert: read the label, where the comparison decides
+            // A key the index refuses to convert, or a sub-index a drop deleted under the read: read the label, where the comparison
+            // decides
+            if (TypeIndex.isStaleRead(index, e))
+              index = null;
           }
         }
         @SuppressWarnings("unchecked")
         final Iterator<? extends Identifiable> all = (Iterator<? extends Identifiable>) (Object) context.getDatabase()
             .iterateType(label, true);
         scan = all;
+      }
+
+      // The index the planner chose, by name and properties: one dropped and created again with other properties since the plan
+      // was made is not it
+      private TypeIndex namedIndex() {
+        final Index named = schema.existsIndex(indexName) ? schema.getIndexByName(indexName) : null;
+        return named instanceof TypeIndex typeIndex && typeIndex.getPropertyNames().equals(indexProperties) ? typeIndex : null;
+      }
+
+      // After the index went stale under the statement: whether an index of that name is ready again, a rebuilt one
+      private boolean reresolveIndex() {
+        final TypeIndex named = namedIndex();
+        if (named == null || !named.isReadyForQueries())
+          return false;
+        index = named;
+        inheritedIndex = Labels.isInheritedIndex(named, label);
+        return true;
       }
 
       // A key covering every index property is a single-entry lookup; a prefix is a range of the ordered index. Both read through the
