@@ -79,7 +79,8 @@ function renderedTable(records) {
   // everything renderTable() calls that is defined in the table and utility sources, taken as they are
   const code = [
     utilsSrc.includes("function escapeHtml(") ? extractFn(utilsSrc, "escapeHtml") : "",
-    tableSrc.includes("TABLE_METADATA_COLUMNS") ? 'var TABLE_METADATA_COLUMNS = ["@rid", "@type", "@cat", "@props", "@in", "@out"];' : "",
+    // the declaration as the source writes it, so the test cannot drift from the list the table uses
+    (tableSrc.match(/^var TABLE_METADATA_COLUMNS = .*;$/m) || [""])[0],
     tableSrc.includes("function tableColumnNames(") ? extractFn(tableSrc, "tableColumnNames") : "",
     tableSrc.includes("function tableCellValue(") ? extractFn(tableSrc, "tableCellValue") : "",
     extractFn(tableSrc, "renderTable"),
