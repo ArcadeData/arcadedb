@@ -417,6 +417,48 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(kept.countEntries()).isEqualTo(RECORDS);
   }
 
+  /**
+   * With the locks off ({@code arcadedb.backup.enabled=false}) the shared lock a retry asks for is always free: a compaction refused
+   * during a schema change of another thread was queued again at once, and merged and gave up again for as long as the change lasted.
+   * It is attempted again once the change is over, and only then.
+   */
+  @Test
+  void withTheLocksOffARefusedCompactionIsAttemptedAgainOnlyOnceTheSchemaChangeIsOver() throws Exception {
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    reopenDatabase();
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final IndexInternal bucketIndex = kept.getIndexesOnBuckets()[0];
+    final String oldFile = bucketIndex.getMostRecentFileName();
+    // The automatic compactions of the inserts are over: every round counted below is the one of this test
+    database.async().waitCompletion();
+    final AtomicBoolean changeOpen = new AtomicBoolean();
+    final AtomicInteger roundsDuringTheChange = new AtomicInteger();
+    final AtomicInteger roundsAfterTheChange = new AtomicInteger();
+    FailPoints.arm(FailPoints.INDEX_BEFORE_SWAP, point -> {
+      if (!changeOpen.get())
+        roundsAfterTheChange.incrementAndGet();
+      else if (roundsDuringTheChange.incrementAndGet() > 1)
+        // Ends the repeats, which would otherwise go on until the change is over
+        throw new IllegalStateException("a round of compaction repeated during the schema change of another thread");
+    });
+
+    during(Change.PLAIN_FRAME, () -> {
+      changeOpen.set(true);
+      assertThat(join(start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact()))).as("a compaction swapped").isFalse();
+      // Whatever the round that gave up queued again has run
+      database.async().waitCompletion();
+      assertThat(roundsDuringTheChange.get()).as("the rounds during the change").isEqualTo(1);
+      changeOpen.set(false);
+    });
+
+    await().atMost(HANG).until(() -> !bucketIndex.getMostRecentFileName().equals(oldFile) && !bucketIndex.isCompacting());
+    assertThat(roundsAfterTheChange.get()).as("the rounds once the change is over").isEqualTo(1);
+    assertThat(filesInTheSchemaFile("Kept")).containsExactlyInAnyOrderElementsOf(filesOf(kept));
+    assertThat(kept.countEntries()).isEqualTo(RECORDS);
+  }
+
   /** With the locks off, a schema change that starts during a swap waits for it, as it waits for the shared lock with the locks on. */
   @Test
   void withTheLocksOffASchemaChangeThatStartsDuringASwapWaitsForIt() throws Exception {

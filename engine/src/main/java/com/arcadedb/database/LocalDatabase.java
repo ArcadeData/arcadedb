@@ -3939,7 +3939,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /**
    * Schedules again the compaction of {@code index} that {@link #tryLockForIndexSwap()} refused, as soon as the thread that has the
-   * exclusive lock releases it, or at once when it already has.
+   * exclusive lock releases it, or at once when it already has. With the locks off, as soon as the schema change that refused it ends.
    */
   public void retryCompaction(final IndexInternal index) {
     // Registered before the lock is asked for: a writer that ends in between finds it
@@ -3975,8 +3975,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   public void scheduleRefusedCompactions() {
     // With the locks off (arcadedb.backup.enabled=false) every thread reads as the holder of the exclusive lock, which no thread holds
+    // Nor while a schema change is open (issue #14339): with the locks off a retry would be refused at once again, and the change
+    // schedules them when it ends
     if (refusedCompactions.isEmpty() || (isLockingEnabled() && isWriteLockedByCurrentThread())
-        || fileManager.getRecordedChanges() != null)
+        || fileManager.getRecordedChanges() != null || schema.isChangeOpen())
       return;
 
     // Counted first: a compaction refused again while this runs is for the writer that refused it

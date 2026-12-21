@@ -7598,6 +7598,15 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Whether a schema change is open on any thread (issue #14339). A compaction it refused is scheduled again only when it is over: with
+   * the locks off ({@code arcadedb.backup.enabled=false}) nothing else holds the retry back, and it would merge and give up again for as
+   * long as the change lasts. The change ends its frame before it releases the database lock, which schedules the refused compactions.
+   */
+  public boolean isChangeOpen() {
+    return bucketMapsWriter != null;
+  }
+
+  /**
    * Whether a schema change of another thread is running, so that the schema a thread without the database write lock saves now can
    * still name the files that change has queued. Asked under this monitor, which the change takes to start and for its own save.
    */
