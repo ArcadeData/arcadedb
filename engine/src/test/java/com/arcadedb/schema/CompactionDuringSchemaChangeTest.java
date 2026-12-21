@@ -672,6 +672,7 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     final LSMTreeIndex bucketIndex = (LSMTreeIndex) kept.getIndexesOnBuckets()[0];
     final String oldFile = bucketIndex.getMostRecentFileName();
     final int mutableFileId = bucketIndex.getMutableIndex().getFileId();
+    final long flushTimeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
     database.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, 100L);
     final AtomicReference<LockManager.LOCK_STATUS> commitLockDuringTheSettle = new AtomicReference<>();
     FailPoints.arm(FailPoints.INDEX_SETTLING_OWED_ROLLBACK, point -> {
@@ -704,6 +705,9 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
         }))).as("a compaction swapped").isFalse();
       } finally {
         PageManager.setPageWriteFaultInjector(null);
+        // Only the round in the frame has to give up: the flush thread is still in the injector's poll for a moment, and a 100 ms
+        // timeout would make the waits that follow give up on a slow machine too
+        database.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, flushTimeout);
       }
       flushed();
     });
