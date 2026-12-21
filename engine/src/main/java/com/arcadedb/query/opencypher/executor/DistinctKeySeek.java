@@ -24,9 +24,13 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.RidHashSet;
@@ -39,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 /**
  * Streams the records of a list of single-column index keys, opening the next key's cursor only when the current one is
@@ -125,6 +130,44 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     for (final Object key : distinct)
       keys.add(new Object[] { key });
     return keys;
+  }
+
+  /**
+   * The distinct keys of the list of {@code in} on one row, as {@link #keysOf} makes them, or null when the list cannot be resolved
+   * there, holds an element that is not a plain scalar, or is a list the statement computes that the WHERE filter answers more
+   * cheaply than a seek of each of its items (issue #13966). Shared by the IN-list seeks of {@code MatchNodeStep} and the optimizer's
+   * {@code MultiTypeIndexNestedLoopJoin} (#15778), so that both read one list alike.
+   *
+   * @param keyTypes the key types of the index sought, null when it is not known yet
+   * @param scanned  the number of records the scan that answers in place of the seek reads, asked only for a computed list
+   */
+  public static List<Object[]> keysOfList(final InExpression in, final Result currentInputResult, final Type[] keyTypes,
+      final LongSupplier scanned, final ExpressionEvaluator evaluator, final CommandContext context) {
+    final List<Expression> list = in.getList();
+    final List<Object> elements = new ArrayList<>();
+    try {
+      if (list.size() == 1) {
+        final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
+        if (listValue instanceof Collection<?> collection) {
+          if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
+              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
+              keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
+            return null;
+          elements.addAll(collection);
+        }
+        else if (MultiValue.isSequenceArray(listValue))
+          elements.addAll(MultiValue.getMultiValueAsList(listValue));
+        else
+          return null;
+      } else
+        for (final Expression element : list)
+          elements.add(evaluator.evaluate(element, currentInputResult, context));
+    } catch (final Exception e) {
+      // An element only an input row can answer (a leading MATCH has none): the scan and the WHERE filter answer it
+      return null;
+    }
+
+    return keysOf(elements, keyTypes);
   }
 
   @Override

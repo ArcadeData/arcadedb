@@ -62,10 +62,29 @@ class ValueHashJoinTest extends TestHelper {
     assertThat(executions[0]).isEqualTo(1);
   }
 
+  /**
+   * One probe row is compared with the right rows as they stream, read once, with no table and so no budget of one (#15778); a
+   * probe row whose key equals nothing does not read them at all.
+   */
+  @Test
+  void oneProbeRowStreamsTheRightSide() {
+    final int[] executions = new int[1];
+    assertThat(run(List.of(row("l", 1, "lk", 1)), 3L, false, executions)).containsExactly("1-1", "1-3", "1-4");
+    assertThat(executions[0]).isEqualTo(1);
+
+    assertThat(run(List.of(row("l", 1, "lk", null)), 3L, false, executions)).isEmpty();
+    assertThat(executions[0]).isEqualTo(0);
+  }
+
   private List<String> run(final long budget, final boolean reexecute, final int[] executions) {
+    return run(List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2), row("l", 4, "lk", "1")), budget,
+        reexecute, executions);
+  }
+
+  private List<String> run(final List<Map<String, Object>> leftRows, final long budget, final boolean reexecute,
+      final int[] executions) {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, budget);
-    final ListRows left = new ListRows(1, List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2),
-        row("l", 4, "lk", "1")));
+    final ListRows left = new ListRows(1, leftRows);
     final ListRows right = new ListRows(10, List.of(row("r", 1, "rk", 1), row("r", 2, "rk", 2), row("r", 3, "rk", 1L),
         row("r", 4, "rk", List.of(1)), row("r", 5, "rk", null), row("r", 6, "rk", 3)));
     final ValueHashJoin join = new ValueHashJoin(left, right,

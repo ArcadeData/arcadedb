@@ -957,12 +957,12 @@ class CypherIndexSeekPlanningTest {
       assertThat(rows(where)).isEqualTo(rows(with));
     }
 
-    /** An IN-list seeks once per element and its size is not known at planning: it is not the one-value seek an equality is, so the written order stays. */
+    /** An IN-list the row gives on the last node: the optimizer seeks its keys in the index of the Tag, then expands from it (#15778). */
     @Test
-    void anInListOnTheLastNodeStaysInTheWrittenOrderAndAnswersTheSameRows() {
+    void anInListOnTheLastNodeIsSoughtFirstAndAnswersTheSameRows() {
       final String in = "UNWIND ['tag5'] AS v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag) WHERE t.name IN [v, 'tag6'] "
           + "RETURN p.id AS p, m.id AS m ORDER BY m";
-      assertThat(profile(in)).contains("MATCH NODE (p:Person");
+      assertThat(profile(in)).contains("MultiTypeIndexNestedLoopJoin(t:Tag) [index: Tag[name]").doesNotContain("NodeByLabelScan(p:Person");
       assertThat(rows(in)).isEqualTo(rows("UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_TAG));
     }
 

@@ -76,5 +76,11 @@ public enum LegacyRoute {
   /** A run of MATCH clauses of a statement that writes (#15769, a later PR). */
   STATEMENT_WRITES,
   /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
-  RELATIONSHIP_BOUND_BEFORE
+  RELATIONSHIP_BOUND_BEFORE,
+  /**
+   * A run of MATCH clauses with a part of its pattern that holds no node of the input rows, bounded by a range or a
+   * {@code STARTS WITH} whose value the input row gives, on a property an ordered index covers:
+   * {@code UNWIND $rows AS lo MATCH (n:T) WHERE n.id > lo}. The steps read the range in the index for each input row (#15778).
+   */
+  RANGE_FROM_THE_INPUT_ROW
 }

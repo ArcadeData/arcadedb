@@ -107,9 +107,9 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       final String query = "UNWIND $rids AS rid MATCH (n:Chunk) WHERE " + where + " RETURN rid, n.seq AS seq";
       assertThat(seqs(query, params)).as(where).containsExactly(3, 7, 12);
 
-      final String plan = plan(query, params);
-      assertThat(plan).as(where).contains("MATCH NODE (n:Chunk) [id: per-row]");
-      assertThat(candidates(plan)).as(where + ": one record fetched per id, no scan of the type").isEqualTo(3);
+      // looked up by the id of each row on the optimizer (#15778)
+      assertThat(plan(query, params)).as(where).contains("IdNestedLoopJoin(n:Chunk) [id=rid");
+      assertThat(recordsRead(query, params)).as(where + ": one record fetched per id, no scan of the type").isEqualTo(3);
     }
   }
 
@@ -131,9 +131,8 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
       assertThat(seqs(query, params)).as(where).containsExactly(6, 8);
       assertThat(seqs(query + " ORDER BY seq DESC", params)).as(where + " (ordered)").containsExactly(8, 6);
 
-      final String plan = plan(query, params);
-      assertThat(plan).as(where).contains("[id: per-row]");
-      assertThat(candidates(plan)).as(where + ": one record fetched per id").isEqualTo(10);
+      assertThat(plan(query, params)).as(where).contains("IdNestedLoopJoin(n:Chunk) [id=rid");
+      assertThat(recordsRead(query, params)).as(where + ": one record fetched per id").isEqualTo(10);
     }
   }
 
@@ -143,8 +142,8 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     final Map<String, Object> params = Map.of("rids", new ArrayList<Object>(chunkRids.subList(0, 4)));
     final String plan = plan("UNWIND $rids AS rid MATCH (n:Chunk) WHERE n.seq > 1 AND id(n) = rid AND n.flag = true RETURN n.seq AS seq",
         params);
-    final String matchLine = Arrays.stream(plan.split("\n")).filter(l -> l.contains("MATCH NODE (n:Chunk)")).findFirst().orElseThrow();
-    assertThat(matchLine).contains("[filter: ").contains("n.seq").contains("n.flag").doesNotContain("id(n)");
+    final String matchLine = Arrays.stream(plan.split("\n")).filter(l -> l.contains("IdNestedLoopJoin(n:Chunk)")).findFirst().orElseThrow();
+    assertThat(matchLine).contains("filter: ").contains("n.seq").contains("n.flag").doesNotContain("id(n)");
   }
 
   @Test
@@ -190,7 +189,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     for (final String where : List.of("id(n) = rid", "rid = id(n)", "elementId(n) = rid")) {
       final String query = "UNWIND $rids AS rid MATCH (n:Chunk) WHERE " + where + " RETURN rid, n.seq AS seq";
       assertThat(seqs(query, params)).as(where).containsExactly(3);
-      assertThat(candidates(plan(query, params))).as(where + ": only the valid id reads a record").isEqualTo(1);
+      assertThat(recordsRead(query, params)).as(where + ": only the valid id reads a record").isEqualTo(1);
     }
 
     final List<Object> onlyNulls = new ArrayList<>();
@@ -198,8 +197,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     onlyNulls.add(null);
     final String query = "UNWIND $rids AS rid MATCH (n:Chunk) WHERE id(n) = rid RETURN rid, n.seq AS seq";
     assertThat(seqs(query, Map.of("rids", onlyNulls))).isEmpty();
-    // PROFILE prints a row count for a step that read at least one candidate
-    assertThat(MATCH_ROWS.matcher(plan(query, Map.of("rids", onlyNulls))).find()).as("no candidate read").isFalse();
+    assertThat(recordsRead(query, Map.of("rids", onlyNulls))).as("no candidate read").isZero();
   }
 
   @Test
@@ -235,7 +233,7 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
     assertThat(numeric).hasSize(2);
     final String query = "UNWIND $ids AS i MATCH (n:Chunk) WHERE id(n) = i RETURN i, n.seq AS seq";
     assertThat(seqs(query, Map.of("ids", numeric))).containsExactly(4, 11);
-    assertThat(plan(query, Map.of("ids", numeric))).contains("[id: per-row]");
+    assertThat(plan(query, Map.of("ids", numeric))).contains("IdNestedLoopJoin(n:Chunk) [id=i");
 
     // a node bound earlier is its own id: MATCH (m) ... MATCH (n) WHERE id(n) = id(m)
     final String viaNode = "MATCH (m:Chunk {external_id: 'e6'}) WITH m MATCH (n:Chunk) WHERE id(n) = id(m) RETURN n.seq AS seq";

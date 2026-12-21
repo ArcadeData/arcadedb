@@ -23,11 +23,19 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.index.Index;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.query.opencypher.paths.BothPaths;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.LegacyRoute;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -325,9 +333,24 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
         KEY_PLUS_A_CONSTANT);
   }
 
+  /** The list of an IN the row gives is sought in the index, one key at a time, for every input row. */
   @Test
-  void anInListARangeAndAPrefixFromTheRow() {
-    assertPins(IN_LIST, RANGE, RANGE_BOTH_BOUNDS, STARTS_WITH, STARTS_WITH_NO_INDEX);
+  void anInListFromTheRowIsSought() {
+    assertPins(IN_LIST);
+    assertThat(explain(IN_LIST.query())).contains("MultiTypeIndexNestedLoopJoin(n:T) [list: n.id IN").doesNotContain("NodeByLabelScan");
+    assertThat(profile(IN_LIST.query())).contains("MultiTypeIndexNestedLoopJoin(n:T) [index: T[id]");
+  }
+
+  /**
+   * A range or a prefix the row bounds, on a property an ordered index covers, keeps the steps, which read it in the index for each
+   * input row. Without such an index the bound is a filter of the optimizer's join.
+   */
+  @Test
+  void aRangeFromTheRowKeepsItsRoute() {
+    assertKeepTheSteps(RANGE, RANGE_BOTH_BOUNDS, STARTS_WITH);
+    assertThat(profile(RANGE.query())).contains("MATCH NODE (n:T) [index: T[id], range");
+    assertThat(profile(STARTS_WITH.query())).contains("MATCH NODE (n:S) [index: S[code], range");
+    assertPins(STARTS_WITH_NO_INDEX);
   }
 
   @Test
@@ -338,6 +361,70 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   @Test
   void aNodeWithoutLabelALabelDisjunctionAndARecordId() {
     assertPins(NO_LABEL, LABEL_DISJUNCTION, RECORD_ID, ELEMENT_ID);
+  }
+
+  /**
+   * A node without a label is sought in the indexes of every vertex type, once per input row, when they cover every vertex; with a
+   * type no index covers ({@link #NO_LABEL}), the hash join reads the vertices once.
+   */
+  @Test
+  void aNodeWithoutLabelIsSought() {
+    assertThat(explain(NO_LABEL.query())).contains("ValueHashJoin");
+
+    final DatabaseFactory factory = new DatabaseFactory(getDatabasePath() + "-unlabelled");
+    if (factory.exists())
+      factory.open().drop();
+    final Database indexed = factory.create();
+    try {
+      for (final String type : List.of("X", "Y")) {
+        indexed.command("sql", "CREATE VERTEX TYPE " + type);
+        indexed.command("sql", "CREATE PROPERTY " + type + ".uuid STRING");
+        indexed.command("sql", "CREATE INDEX ON " + type + " (uuid) UNIQUE");
+      }
+      indexed.transaction(() -> {
+        indexed.newVertex("X").set("uuid", "x1").save();
+        indexed.newVertex("Y").set("uuid", "y1").save();
+      });
+      for (final Pin pin : List.of(new Pin("UNWIND ['y1', 'x1', 'z'] AS k MATCH (n {uuid: k}) RETURN n.uuid", "y1", "x1"),
+          new Pin("UNWIND [['x1', 'z'], [], ['y1']] AS ks MATCH (n) WHERE n.uuid IN ks RETURN n.uuid", "x1", "y1"))) {
+        assertThat(rows(indexed, pin.query())).as(pin.query()).containsExactly(pin.rows());
+        try (final ResultSet rs = indexed.query("opencypher", "PROFILE " + pin.query())) {
+          while (rs.hasNext())
+            rs.next();
+          assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).as(pin.query()).contains("MultiTypeIndexNestedLoopJoin(n) [index: ")
+              .contains("X[uuid]").contains("Y[uuid]").doesNotContain("AllNodesScan");
+        }
+        assertBothPathsAgree(indexed, pin.query());
+      }
+    } finally {
+      indexed.drop();
+      factory.close();
+    }
+  }
+
+  /** A label disjunction is sought in the indexes of the types of its labels, once per input row. */
+  @Test
+  void aLabelDisjunctionIsSought() {
+    assertThat(explain(LABEL_DISJUNCTION.query())).contains("MultiTypeIndexNestedLoopJoin(n:T|Q) [id=k")
+        .doesNotContain("NodeByLabelDisjunctionScan");
+    assertThat(profile(LABEL_DISJUNCTION.query())).contains("T[id]").contains("Q[id]").doesNotContain("A[id]");
+  }
+
+  /** A record id the row names is looked up, one record per input row: the types are never walked. */
+  @Test
+  void aRecordIdFromTheRowIsLookedUp() {
+    assertThat(explain(RECORD_ID.query())).contains("IdNestedLoopJoin(n) [id=r.rid").doesNotContain("AllNodesScan");
+    assertThat(explain(ELEMENT_ID.query())).contains("IdNestedLoopJoin(n) [id=r.eid").doesNotContain("AllNodesScan");
+    final String byId = "MATCH (t:T) WHERE t.id IN [1, 3] WITH collect(id(t)) AS ids UNWIND ids AS i MATCH (n:T) WHERE id(n) = i "
+        + "RETURN n.name";
+    assertPins(new Pin(byId, "a", "c"));
+    // the two T read to make the ids, then one record per id
+    long before = readRecords();
+    rows(byId);
+    final long lookedUp = readRecords() - before;
+    before = readRecords();
+    rows("MATCH (t:T) WHERE t.id IN [1, 3] RETURN t.name");
+    assertThat(lookedUp).isLessThanOrEqualTo(readRecords() - before + 2);
   }
 
   @Test
@@ -353,14 +440,17 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
         .contains("IndexNestedLoopJoin(b:T) [index=T[id], id=a.ref]").doesNotContain("CartesianProduct").doesNotContain("NodeByLabelScan");
   }
 
-  /** A key the row gives to an index is sought once per input row: the type is never scanned. */
+  /**
+   * A key the row gives to an index is sought once per input row, whichever way it is written: inline map, WHERE equality either way
+   * round, through a function, a whole composite key, its prefix, a key plus a constant. The type is never scanned.
+   */
   @Test
-  void aKeyWithAnIndexIsSoughtPerRow() {
-    for (final Pin pin : List.of(UNWIND_INLINE_MAP, WITH_KEY, WHERE_EQUALITY, WHERE_EQUALITY_REVERSED, COMPOSITE_KEY, COMPOSITE_PREFIX,
-        KEY_PLUS_A_CONSTANT))
+  void everyKeyShapeIsSought() {
+    for (final Pin pin : List.of(UNWIND_INLINE_MAP, WITH_KEY, WHERE_EQUALITY, WHERE_EQUALITY_REVERSED, KEY_THROUGH_A_FUNCTION,
+        COMPOSITE_KEY, COMPOSITE_PREFIX, KEY_PLUS_A_CONSTANT))
       assertThat(explain(pin.query())).as(pin.query()).contains("InputRows()").contains("IndexNestedLoopJoin(n:")
           .doesNotContain("NodeByLabelScan").doesNotContain("CartesianProduct").doesNotContain("ValueHashJoin");
-    assertPins(UNWIND_INLINE_MAP, WITH_KEY);
+    assertPins(UNWIND_INLINE_MAP, WITH_KEY, KEY_THROUGH_A_FUNCTION);
   }
 
   /** A key the row gives to a property with no index probes one scan of the type, through a hash join built on it. */
@@ -450,12 +540,82 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
 
   @Test
   void aRangeAndAPrefixOverMoreRowsThanTheStepsSeekFor() {
-    assertPins(RANGE_OVER_MANY_ROWS, STARTS_WITH_OVER_MANY_ROWS);
+    assertKeepTheSteps(RANGE_OVER_MANY_ROWS, STARTS_WITH_OVER_MANY_ROWS);
   }
 
   @Test
   void duplicateKeysNoInputRowsAndAKeyMatchingNoNode() {
     assertPins(DUPLICATE_KEYS, NO_INPUT_ROWS, NO_MATCHING_NODE);
+  }
+
+  /**
+   * A count over the free part answers as the steps do: {@code WITH x MATCH (n:T) RETURN count(n)} counts the type once per input
+   * row.
+   */
+  @Test
+  void aCountOverAFreePartAnswersAsTheSteps() {
+    final Pin withOne = new Pin("WITH 1 AS x MATCH (n:T) RETURN count(n)", "6");
+    final Pin twoRows = new Pin("UNWIND [1, 2] AS x MATCH (n:T) RETURN x, count(n)", "1-6", "2-6");
+    final Pin countStar = new Pin("UNWIND [1, 2] AS x MATCH (n:T) RETURN count(*)", "12");
+    assertPins(withOne, twoRows, countStar);
+  }
+
+  /**
+   * Review Focus 5: one text run with one input row and with ten thousand is planned once, and the run with one row reads no more
+   * than the records of one seek.
+   */
+  @Test
+  void oneCachedPlanServesOneRowAndManyRows() {
+    database.transaction(() -> {
+      for (int i = 0; i < 10_000; i++)
+        t(1_000 + i, "n" + i, 0);
+    });
+    final List<Integer> many = new ArrayList<>();
+    for (int i = 0; i < 10_000; i++)
+      many.add(1_000 + i);
+    final String query = "UNWIND $keys AS k MATCH (n:T {id: k}) RETURN n.id";
+
+    final CypherPlanningObserver previous = CypherPlanningObserver.installed();
+    final int[] planned = new int[1];
+    CypherPlanningObserver.install(new CypherPlanningObserver() {
+      @Override
+      public void routed(final DatabaseInternal db, final CypherStatement statement, final Map<String, Object> parameters,
+          final String queryText, final LegacyRoute route, final OptimizerDecline decline, final boolean optimizerFailed,
+          final PhysicalPlan physicalPlan) {
+      }
+
+      @Override
+      public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
+      }
+
+      @Override
+      public void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
+          final LegacyRoute route, final OptimizerDecline decline) {
+        if (query.equals(queryText))
+          ++planned[0];
+      }
+    });
+    try {
+      assertThat(count(query, Map.of("keys", many))).isEqualTo(10_000);
+      final long before = readRecords();
+      assertThat(count(query, Map.of("keys", List.of(1_500)))).isEqualTo(1);
+      assertThat(readRecords() - before).as("the records of one seek").isLessThanOrEqualTo(2);
+      assertThat(count(query, Map.of("keys", many))).isEqualTo(10_000);
+    } finally {
+      CypherPlanningObserver.install(previous);
+    }
+    assertThat(planned[0]).as("segments planned").isEqualTo(1);
+  }
+
+  private long count(final String query, final Map<String, Object> parameters) {
+    long count = 0;
+    try (final ResultSet rs = database.query("opencypher", query, parameters)) {
+      while (rs.hasNext()) {
+        rs.next();
+        ++count;
+      }
+    }
+    return count;
   }
 
   @Test
@@ -615,6 +775,14 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       assertThat(explain(pin.query())).as(pin.query()).contains("Using Cost-Based Query Optimizer for runs of MATCH clauses")
           .contains("InputRows");
       assertBothPathsAgree(database, pin.query());
+    }
+  }
+
+  /** The rows of each pin, the same on both paths, with the MATCH after the other clause kept on the steps by its route. */
+  private void assertKeepTheSteps(final Pin... pins) {
+    for (final Pin pin : pins) {
+      assertPin(pin);
+      assertThat(explain(pin.query())).as(pin.query()).contains("Using Traditional Execution").doesNotContain("InputRows");
     }
   }
 

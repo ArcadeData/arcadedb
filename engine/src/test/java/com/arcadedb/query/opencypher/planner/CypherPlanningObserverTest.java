@@ -109,6 +109,20 @@ class CypherPlanningObserverTest extends TestHelper {
     assertThat(events).containsExactly("segment 1:null:UNREPRESENTABLE_LABEL_SET", "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
+  /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */
+  @Test
+  void aRangeFromTheInputRowNamesItsRoute() {
+    database.command("sql", "CREATE PROPERTY A.id INTEGER");
+    database.command("sql", "CREATE INDEX ON A (id) NOTUNIQUE");
+    rows("UNWIND [0, 1] AS x MATCH (c:A) WHERE c.id > x RETURN c");
+    assertThat(events).containsExactly("segment 1:RANGE_FROM_THE_INPUT_ROW:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+
+    // without an ordered index the bound is a filter of the optimizer's join
+    events.clear();
+    rows("UNWIND [0, 1] AS x MATCH (c:B) WHERE c.id > x RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+  }
+
   /**
    * A part with no node of the input rows whose predicate may answer differently each time keeps the steps, which evaluate it once per
    * candidate of each input row (#15778). A value computed from the row is evaluated once per row by the join.

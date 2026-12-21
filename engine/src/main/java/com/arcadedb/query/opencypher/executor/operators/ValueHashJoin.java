@@ -181,11 +181,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         final Result rightRow = buildLeft ? currentProbe : buildRow;
         // The two parts of a pattern bind disjoint variables, the synthetic ones included: the right properties overwrite
         // none of the left ones, unlike the rows NodeHashJoin merges, which share the variable they are joined on
-        final ResultInternal merged = new ResultInternal();
-        for (final String property : leftRow.getPropertyNames())
-          merged.setProperty(property, leftRow.getProperty(property));
-        for (final String property : rightRow.getPropertyNames())
-          merged.setProperty(property, rightRow.getProperty(property));
+        final ResultInternal merged = ResultInternal.copyBindings(leftRow, 2);
+        ResultInternal.addBindings(rightRow, merged);
         return merged;
       }
 
@@ -196,6 +193,17 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         if (!probeResults.hasNext()) {
           finish();
           return;
+        }
+
+        Result firstProbe = null;
+        if (!buildLeft) {
+          firstProbe = probeResults.next();
+          if (!probeResults.hasNext()) {
+            // One probe row: the right input is read once and compared with it as it streams, with no table to build
+            overflowed = true;
+            startProbe(firstProbe);
+            return;
+          }
         }
 
         // The rows and the hash table over them are charged to one operation, released with the buffer
@@ -242,8 +250,27 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           buildResults.close();
         }
 
-        if (!overflowed && buildRows.size() == 0)
+        if (!overflowed && buildRows.size() == 0) {
           finish();
+          return;
+        }
+        // The probe row read to tell one probe row from many is paired first
+        if (firstProbe != null) {
+          if (overflowed)
+            startProbe(firstProbe);
+          else {
+            currentProbe = firstProbe;
+            selectCandidates(probeKey());
+          }
+        }
+      }
+
+      // Past the budget, or with one probe row: the right input is read again for this probe row, unless no key equals it
+      private void startProbe(final Result probe) {
+        currentProbe = probe;
+        probeKey = probeKey();
+        if (probeKey != EquiJoinKey.NO_MATCH)
+          rightAgain = right.execute(context, nRecords);
       }
 
       // Walks forward to the next (probe, build) pair of the same key the pair filter accepts
@@ -304,11 +331,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
             finish();
             break;
           }
-          currentProbe = probeResults.next();
-          probeKey = probeKey();
           // A probe row no key equals is paired with nothing: the right input is not read for it
-          if (probeKey != EquiJoinKey.NO_MATCH)
-            rightAgain = right.execute(context, nRecords);
+          startProbe(probeResults.next());
         }
         return false;
       }

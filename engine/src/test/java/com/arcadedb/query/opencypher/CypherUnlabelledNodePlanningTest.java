@@ -540,10 +540,10 @@ class CypherUnlabelledNodePlanningTest {
         final String query = "UNWIND $keys AS k MATCH (x)-[:OF]->(d:Doc) WHERE " + where + " RETURN x.i AS i";
 
         final String plan = profile(query, params);
-        if (where.contains(" IN ")) {
-          assertThat(plan).as(where).doesNotContain("Cost-Based");
-          assertThat(lineOf(plan, "MATCH NODE")).as(plan).contains("(d:Doc)").contains("[index:").matches(".*, 2 rows\\)$");
-        } else
+        if (where.contains(" IN "))
+          // the optimizer seeks the list of each row in the index of the Doc, then expands from it (#15778)
+          assertThat(lineOf(plan, "MultiTypeIndexNestedLoopJoin")).as(plan).contains("(d:Doc) [index: Doc[key]");
+        else
           // the optimizer looks the Doc up by the key of each row, then expands from it (#15778)
           assertThat(lineOf(plan, "IndexNestedLoopJoin")).as(plan).contains("(d:Doc) [index=Doc[key], key=k]");
         assertThat(ints(query, params)).as(where).hasSize(12)
