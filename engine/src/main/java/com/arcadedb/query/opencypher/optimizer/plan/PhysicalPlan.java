@@ -32,6 +32,8 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Physical execution plan.
@@ -51,6 +53,8 @@ public class PhysicalPlan {
   private final long totalEstimatedCardinality;
   private final boolean indexOrdered;
   private final boolean firstWithIndexOrdered;
+  /** The plans of the segments of the statement by their first clause (#15769), null for the plan of one operator tree. */
+  private final Map<Integer, PhysicalPlan> segments;
   // The views the planner passed over because they were not ready, see passesOverAReadyView(). Set once, before the plan is put
   // in the plan cache; volatile so the threads reusing the plan see it whatever map the cache keeps plans in
   private volatile GraphTraversalProvider[] viewsPassedOver = NO_VIEWS;
@@ -86,6 +90,46 @@ public class PhysicalPlan {
     this.totalEstimatedCardinality = totalEstimatedCardinality;
     this.indexOrdered = indexOrdered;
     this.firstWithIndexOrdered = firstWithIndexOrdered;
+    this.segments = null;
+  }
+
+  private PhysicalPlan(final Map<Integer, PhysicalPlan> segments) {
+    this.logicalPlan = null;
+    this.anchor = null;
+    this.rootOperator = null;
+    double cost = 0;
+    long cardinality = 0;
+    boolean estimatedForItsUser = false;
+    for (final PhysicalPlan segment : segments.values()) {
+      cost += segment.totalEstimatedCost;
+      cardinality = Math.max(cardinality, segment.totalEstimatedCardinality);
+      estimatedForItsUser |= segment.estimatedForItsUser;
+    }
+    this.totalEstimatedCost = cost;
+    this.totalEstimatedCardinality = cardinality;
+    this.indexOrdered = false;
+    this.firstWithIndexOrdered = false;
+    this.segments = segments;
+    this.estimatedForItsUser = estimatedForItsUser;
+  }
+
+  /**
+   * The plan of a statement whose segments of MATCH clauses are planned one by one (#15769): it has no operator tree of its own,
+   * and holds the plan of each segment, keyed by the position of the segment's first clause in the statement. The checks a reused
+   * plan makes (the types its user may read, the views it reads) are made on this one and cover every segment.
+   */
+  public static PhysicalPlan ofSegments(final Map<Integer, PhysicalPlan> segments) {
+    return new PhysicalPlan(Map.copyOf(segments));
+  }
+
+  /** Whether this is the plan of the segments of a statement, which has no operator tree of its own (#15769). */
+  public boolean hasSegments() {
+    return segments != null;
+  }
+
+  /** The plan of the segment that starts at clause {@code firstClause}, null when no plan of segments holds one there. */
+  public PhysicalPlan getSegment(final int firstClause) {
+    return segments != null ? segments.get(firstClause) : null;
   }
 
   /**
@@ -150,6 +194,12 @@ public class PhysicalPlan {
    * would otherwise keep reading a view the planner would no longer choose; the caller plans again instead.
    */
   public boolean readsAnUnavailableView() {
+    if (segments != null) {
+      for (final PhysicalPlan segment : segments.values())
+        if (segment.readsAnUnavailableView())
+          return true;
+      return false;
+    }
     return readsAnUnavailableView(rootOperator);
   }
 
@@ -244,6 +294,11 @@ public class PhysicalPlan {
     final StringBuilder sb = new StringBuilder();
     sb.append("Physical Plan:\n");
     sb.append("-------------\n");
+    if (segments != null) {
+      for (final Map.Entry<Integer, PhysicalPlan> segment : new TreeMap<>(segments).entrySet())
+        sb.append("\nSegment at clause ").append(segment.getKey()).append(":\n").append(segment.getValue().explain());
+      return sb.toString();
+    }
     sb.append("Anchor: ").append(anchor).append("\n");
 
     if (rootOperator != null) {
@@ -259,6 +314,8 @@ public class PhysicalPlan {
 
   @Override
   public String toString() {
+    if (segments != null)
+      return "PhysicalPlan{segments=" + new TreeMap<>(segments) + '}';
     return "PhysicalPlan{" +
         "anchor=" + anchor +
         ", cost=" + String.format(Locale.ROOT, "%.2f", totalEstimatedCost) +

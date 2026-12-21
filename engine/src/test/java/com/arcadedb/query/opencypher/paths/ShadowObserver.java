@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.LegacyRoute;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
 
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -53,9 +54,9 @@ public final class ShadowObserver implements CypherPlanningObserver {
    * statement or a transaction is one of them: each path is a statement of its own.
    */
   private static final Pattern NONDETERMINISTIC = Pattern.compile("(?i)"//
-      + "\\b(rand|randomUUID|timestamp|sysdate|uuid|apoc\\.create\\.uuid|apoc\\.text\\.random|apoc\\.coll\\.shuffle|apoc\\.coll\\.randomItems?"
-      + "|apoc\\.date\\.currentTimestamp)\\s*\\("//
-      + "|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*(\\)|\\{\\s*timezone\\s*:[^,}]*\\})"//
+      + "\\b(rand|randomUUID|timestamp|sysdate|uuid|(apoc\\.)?create\\.uuid\\w*|(apoc\\.)?text\\.random|apoc\\.coll\\.shuffle"
+      + "|apoc\\.coll\\.randomItems?|(apoc\\.)?date\\.currentTimestamp)\\s*\\("//
+      + "|\\b(datetime|date|time|localdatetime|localtime)\\s*\\(\\s*(\\)|\\{\\s*timezone\\s*:[^,}]*\\}|'[A-Za-z]+/[A-Za-z_/]+'\\s*\\))"//
       + "|\\b(datetime|date|time|localdatetime|localtime)\\.(realtime|statement|transaction)\\s*\\(");
   private static final int     SAMPLES          = 5;
   /** How long each path of one comparison may run: a legacy path can take far longer than a test run can wait (#15432). */
@@ -88,6 +89,8 @@ public final class ShadowObserver implements CypherPlanningObserver {
       key = "DECLINE:" + decline;
     else if (optimizerFailed)
       key = "OPTIMIZER_FAILED";
+    else if (physicalPlan != null && physicalPlan.hasSegments())
+      key = "OPTIMIZER_BY_SEGMENTS";
     else if (physicalPlan != null)
       key = "OPTIMIZER";
     else
@@ -127,6 +130,30 @@ public final class ShadowObserver implements CypherPlanningObserver {
   }
 
   /**
+   * Counts the route of each run of MATCH clauses of a statement planned by its runs (#15769), once per run of a statement text: what
+   * the optimizer planned ({@code SEGMENT:OPTIMIZER}), what stayed on the steps and why ({@code SEGMENT_ROUTE:...},
+   * {@code SEGMENT_DECLINE:...}).
+   */
+  @Override
+  public void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
+      final LegacyRoute route, final OptimizerDecline decline) {
+    if (BothPaths.isComparing())
+      return;
+    final String key;
+    if (route != null)
+      key = "SEGMENT_ROUTE:" + route;
+    else if (decline != null)
+      key = "SEGMENT_DECLINE:" + decline;
+    else
+      key = "SEGMENT:OPTIMIZER";
+    final String text = queryText != null ? withoutBranchKey(queryText) : null;
+    if (counted.add(key + "\t" + segment.firstClause() + "\t" + (text != null ? text : System.identityHashCode(statement)))) {
+      count(routes, key);
+      sample(key, text);
+    }
+  }
+
+  /**
    * The text of a branch of a conditional query is its plan-cache key, {@code "\0WHEN#<i>\0<query>"} or {@code "\0ELSE\0<query>"}:
    * the query, behind the key's prefix.
    */
@@ -147,7 +174,10 @@ public final class ShadowObserver implements CypherPlanningObserver {
       count(routes, "GATELESS:" + site);
   }
 
-  /** How many times {@code key} was counted, a route key ({@code ROUTE:...}, {@code GATELESS:...}) or a verdict. */
+  /**
+   * How many times {@code key} was counted, a route key ({@code ROUTE:...}, {@code GATELESS:...}, {@code SEGMENT_ROUTE:...}) or a
+   * verdict.
+   */
   public long count(final String key) {
     final LongAdder adder = routes.containsKey(key) ? routes.get(key) : verdicts.get(key);
     return adder == null ? 0 : adder.sum();

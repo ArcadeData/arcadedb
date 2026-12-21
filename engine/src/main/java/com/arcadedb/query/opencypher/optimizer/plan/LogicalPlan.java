@@ -57,6 +57,10 @@ import java.util.TreeSet;
  */
 public class LogicalPlan {
   private final CypherStatement statement;
+  /** The MATCH clauses the plan is made of: the statement's, or those of one of its segments (#15769). */
+  private final List<MatchClause> matchClauses;
+  /** Whether the WHERE of the statement itself is one of the filters: not for a segment, which is only some of its clauses. */
+  private final boolean wholeStatement;
   private final Map<String, LogicalNode> nodes;
   /**
    * Every node written in a pattern, anonymous ones included, keyed by the variable the plan binds it
@@ -78,13 +82,15 @@ public class LogicalPlan {
   private final ReturnClause returnClause;
   private int anonNodeCounter = 0;
 
-  private LogicalPlan(final CypherStatement statement) {
+  private LogicalPlan(final CypherStatement statement, final List<MatchClause> matchClauses, final boolean wholeStatement) {
     this.statement = statement;
+    this.matchClauses = matchClauses;
+    this.wholeStatement = wholeStatement;
     this.nodes = new HashMap<>();
     this.patternNodes = new LinkedHashMap<>();
     this.relationships = new ArrayList<>();
     this.whereFilters = new ArrayList<>();
-    this.returnClause = statement.getReturnClause();
+    this.returnClause = wholeStatement ? statement.getReturnClause() : null;
   }
 
   /**
@@ -95,6 +101,8 @@ public class LogicalPlan {
    */
   LogicalPlan(final Map<String, LogicalNode> nodes) {
     this.statement = null;
+    this.matchClauses = null;
+    this.wholeStatement = true;
     this.nodes = new HashMap<>(nodes);
     this.patternNodes = new LinkedHashMap<>(nodes);
     this.relationships = new ArrayList<>();
@@ -120,7 +128,21 @@ public class LogicalPlan {
    * @return logical plan
    */
   public static LogicalPlan fromAST(final CypherStatement statement) {
-    final LogicalPlan plan = new LogicalPlan(statement);
+    return build(new LogicalPlan(statement, statement.getMatchClauses(), true));
+  }
+
+  /**
+   * Extracts the logical plan of some MATCH clauses of a statement, one of its segments (#15769): their patterns and the WHERE of
+   * each of them, without the WHERE of the statement itself. The relationships are numbered by their clause among {@code matches}.
+   *
+   * @param statement the statement the clauses are part of
+   * @param matches   the clauses
+   */
+  public static LogicalPlan fromMatches(final CypherStatement statement, final List<MatchClause> matches) {
+    return build(new LogicalPlan(statement, matches, false));
+  }
+
+  private static LogicalPlan build(final LogicalPlan plan) {
     plan.extractPatterns();
     plan.extractFilters();
     plan.lowerInlinePropertiesToFilters();
@@ -131,7 +153,6 @@ public class LogicalPlan {
    * Extracts node and relationship patterns from MATCH clauses.
    */
   private void extractPatterns() {
-    final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses == null || matchClauses.isEmpty()) {
       return;
     }
@@ -314,13 +335,12 @@ public class LogicalPlan {
    */
   private void extractFilters() {
     // Statement-level WHERE clause
-    final WhereClause statementWhere = statement.getWhereClause();
+    final WhereClause statementWhere = wholeStatement ? statement.getWhereClause() : null;
     if (statementWhere != null) {
       whereFilters.add(statementWhere);
     }
 
     // MATCH-level WHERE clauses
-    final List<MatchClause> matchClauses = statement.getMatchClauses();
     if (matchClauses != null) {
       for (final MatchClause matchClause : matchClauses) {
         final WhereClause matchWhere = matchClause.getWhereClause();

@@ -119,6 +119,8 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - the bodies of `CALL { }`, `EXISTS { }`, `COUNT { }` and `COLLECT { }`;
    - seeded `UNION` branches, and `executeWithSeedRow`.
 
+   **Done in #15769 (step 3a):** in a statement that only reads, a run of `MATCH` clauses that is not `OPTIONAL` and whose every connected part holds a node the input rows bind (`MATCH (a:A) WITH a MATCH (a)-[:R]->(b)`) runs on the optimizer, planned once per statement by an `InputRows` leaf that streams the rows of the clause before. Still on the steps: a `MATCH` with a part that binds no node of the input (`UNWIND $rows AS r MATCH (n:T {id: r.id})`, step 3b), `OPTIONAL MATCH`, statements that write, subquery bodies, a pattern that names a relationship an earlier clause bound, and whatever `legacyRoute()` refuses for the pattern itself.
+
    They all need one capability: the optimizer plans a `MATCH` whose variables can be bound by rows from outside, not only the first `MATCH` of a statement. This item is expected to split into several PRs, one per kind of input.
 3. Properties and `WHERE` on a fixed-length relationship (line 307). `VarLengthExpand` already handles them, so the fixed-length expand gets the same filter.
 

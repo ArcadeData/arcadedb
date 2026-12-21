@@ -59,10 +59,22 @@ public enum LegacyRoute {
   ANONYMOUS_NODE_PROPERTIES,
   /** A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). */
   WRITE_AFTER_ROW_SOURCE,
-  /** A MATCH after any clause that is not a MATCH. */
+  /**
+   * A MATCH after any clause that is not a MATCH, in a statement that writes. A statement that only reads is planned by its runs of
+   * MATCH clauses instead (#15769), each run routed on its own: it keeps this route only when the optimizer plans none of them.
+   */
   MATCH_AFTER_NON_MATCH,
   /** A CALL or FOREACH clause. */
   CALL_OR_FOREACH,
   /** More than one MERGE, or a MERGE together with a DELETE. */
-  SEVERAL_MERGES_OR_MERGE_WITH_DELETE
+  SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
+  /**
+   * A run of MATCH clauses after another clause with a part of its pattern that holds no node the input row binds, such as
+   * {@code UNWIND $rows AS r MATCH (n:T {id: r.id})} (#15769, a later PR).
+   */
+  MATCH_WITHOUT_BOUND_NODE,
+  /** A run of MATCH clauses of a statement that writes (#15769, a later PR). */
+  STATEMENT_WRITES,
+  /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
+  RELATIONSHIP_BOUND_BEFORE
 }

@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -29,13 +30,16 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -55,6 +59,11 @@ class OptimizerFailureTest extends TestHelper {
   private static final String FAILURE_LINE = "Optimizer failed: IllegalStateException, see the log";
 
   private static final IllegalStateException FAILURE = new IllegalStateException("boom");
+  /** Three runs of MATCH clauses, at clauses 0, 2 and 4, each one planned by the optimizer. */
+  private static final String SEGMENTS_QUERY = """
+      MATCH (p:Person {name: 'Alice'}) WITH p
+      MATCH (p)-[:KNOWS]->(q) WITH q
+      MATCH (q)-[:KNOWS]->(r) RETURN q.name""";
 
   private final List<String>        warnings  = new CopyOnWriteArrayList<>();
   private final List<String>        fineLines = new CopyOnWriteArrayList<>();
@@ -63,9 +72,12 @@ class OptimizerFailureTest extends TestHelper {
   @BeforeEach
   void captureWarnings() {
     database.getSchema().createVertexType("Person");
+    database.getSchema().createEdgeType("KNOWS");
     database.transaction(() -> {
-      database.newVertex("Person").set("name", "Alice").save();
-      database.newVertex("Person").set("name", "Bob").save();
+      final MutableVertex alice = database.newVertex("Person").set("name", "Alice").save();
+      final MutableVertex bob = database.newVertex("Person").set("name", "Bob").save();
+      alice.newEdge("KNOWS", bob).save();
+      bob.newEdge("KNOWS", alice).save();
     });
     OptimizerFailures.resetThrottleForTest();
     LogManager.instance().setLogger(new WarningCollector());
@@ -253,6 +265,89 @@ class OptimizerFailureTest extends TestHelper {
     assertThat(warnings).isEmpty();
   }
 
+  /**
+   * A run of MATCH clauses the optimizer owns has no fallback (#15769): what the optimizer throws while planning it is the answer to
+   * the statement, outside the strict mode too, and is not recorded as a failure the steps answered for. A failure on the second run
+   * does not leave the first one planned and the second on the steps.
+   */
+  @Test
+  void aFailureWhilePlanningARunOfMatchClausesReachesTheUser() {
+    final long before = OptimizerFailures.getCount();
+    final List<Integer> planned = new ArrayList<>();
+    final String query = SEGMENTS_QUERY;
+    final CypherExecutionPlanner planner = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(),
+        query) {
+      @Override
+      protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+        planned.add(segment.firstClause());
+        if (segment.firstClause() == 2)
+          throw FAILURE;
+        return super.optimizeSegment(segment);
+      }
+    };
+    assertThatThrownBy(() -> planner.createExecutionPlan(database.getConfiguration())).isSameAs(FAILURE);
+    assertThat(planned).containsExactly(0, 2);
+    assertThat(OptimizerFailures.getCount()).isEqualTo(before);
+    assertThat(warnings).isEmpty();
+  }
+
+  /** The same while the plan of a run runs: the rows are not answered by the steps instead. */
+  @Test
+  void aFailureWhileRunningARunOfMatchClausesReachesTheUser() {
+    final String query = SEGMENTS_QUERY;
+    final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(), query) {
+      @Override
+      protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+        final PhysicalPlan real = super.optimizeSegment(segment);
+        if (segment.firstClause() != 2)
+          return real;
+        return new PhysicalPlan(real.getLogicalPlan(), real.getAnchor(), new FailingOperator(), 0, 0);
+      }
+    }.createExecutionPlan(database.getConfiguration());
+    assertThat(plan.getPhysicalPlan().hasSegments()).isTrue();
+    assertThatThrownBy(() -> {
+      try (final ResultSet result = plan.execute()) {
+        while (result.hasNext())
+          result.next();
+      }
+    }).isSameAs(FAILURE);
+  }
+
+  /** A run the optimizer declines is not a failure: it keeps its steps, beside the runs the optimizer planned. */
+  @Test
+  void aDeclinedRunOfMatchClausesKeepsItsSteps() {
+    final long before = OptimizerFailures.getCount();
+    final String query = SEGMENTS_QUERY;
+    final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(), query) {
+      @Override
+      protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+        return segment.firstClause() == 2 ? null : super.optimizeSegment(segment);
+      }
+    }.createExecutionPlan(database.getConfiguration());
+    assertThat(plan.getPhysicalPlan().getSegment(0)).isNotNull();
+    assertThat(plan.getPhysicalPlan().getSegment(2)).isNull();
+    assertThat(plan.getOptimizerFailure()).isNull();
+    try (final ResultSet result = plan.execute()) {
+      assertThat(result.stream().map(r -> r.<String>getProperty("q.name")).toList()).containsExactly("Bob");
+    }
+    assertThat(OptimizerFailures.getCount()).isEqualTo(before);
+  }
+
+  /** A run its route keeps on the steps is never given to the optimizer, so the optimizer cannot fail on it. */
+  @Test
+  void aRunOfMatchClausesTheStepsKeepNeverReachesTheOptimizer() {
+    final String query = "UNWIND ['Alice'] AS name MATCH (p:Person {name: name}) RETURN p.name";
+    final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(), query) {
+      @Override
+      protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+        throw FAILURE;
+      }
+    }.createExecutionPlan(database.getConfiguration());
+    try (final ResultSet result = plan.execute()) {
+      assertThat(result.stream().map(r -> r.<String>getProperty("p.name")).toList()).containsExactly("Alice");
+    }
+  }
+
   private static String explain(final CypherExecutionPlan plan) {
     try (final ResultSet result = plan.explain()) {
       return result.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
@@ -330,6 +425,43 @@ class OptimizerFailureTest extends TestHelper {
     @Override
     protected PhysicalPlan optimize() {
       throw FAILURE;
+    }
+  }
+
+  /** An operator whose execution throws. */
+  private static final class FailingOperator implements PhysicalOperator {
+    @Override
+    public ResultSet execute(final CommandContext context, final int nRecords) {
+      throw FAILURE;
+    }
+
+    @Override
+    public double getEstimatedCost() {
+      return 0;
+    }
+
+    @Override
+    public long getEstimatedCardinality() {
+      return 0;
+    }
+
+    @Override
+    public String getOperatorType() {
+      return "Failing";
+    }
+
+    @Override
+    public String explain(final int depth) {
+      return "+ Failing\n";
+    }
+
+    @Override
+    public PhysicalOperator getChild() {
+      return null;
+    }
+
+    @Override
+    public void setChild(final PhysicalOperator child) {
     }
   }
 

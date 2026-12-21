@@ -1,0 +1,297 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.planner;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The runs of consecutive MATCH clauses of a statement (#15769): where each one starts and ends, which of its nodes the input row
+ * binds, what the clauses after it read, and whether the optimizer plans it on its own.
+ */
+class MatchSegmentTest extends TestHelper {
+
+  @BeforeEach
+  void schema() {
+    database.getSchema().createVertexType("A").createProperty("id", Type.INTEGER);
+    database.getSchema().createVertexType("B");
+    database.getSchema().createVertexType("C");
+    database.getSchema().createEdgeType("R");
+    database.getSchema().createEdgeType("S");
+    database.getSchema().getType("A").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "id");
+    database.transaction(() -> {
+      for (int i = 0; i < 20; i++) {
+        final var a = database.newVertex("A").set("id", i).save();
+        final var b = database.newVertex("B").save();
+        a.newEdge("R", b).save();
+      }
+    });
+  }
+
+  /** One segment: where it starts and ends in the clauses of the statement, how many MATCH clauses it holds, its bound nodes. */
+  private record Expected(int first, int last, int matches, Set<String> boundNodes, LegacyRoute route) {
+  }
+
+  private static Expected segment(final int first, final int last, final int matches, final Set<String> boundNodes,
+      final LegacyRoute route) {
+    return new Expected(first, last, matches, boundNodes, route);
+  }
+
+  static Stream<Arguments> segments() {
+    return Stream.of(//
+        Arguments.of("MATCH (a:A)-[:R]->(b) RETURN b", List.of(segment(0, 0, 1, Set.of(), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) MATCH (a)-[:R]->(b) WITH b MATCH (b)-[:S]->(c) RETURN c",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(3, 3, 1, Set.of("b"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) WITH b MATCH (b)-[:S]->(c) RETURN c",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null), segment(4, 4, 1, Set.of("b"), null))),//
+        // an alias binds the node under its new name
+        Arguments.of("MATCH (a:A) WITH a AS x MATCH (x)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("x"), null))),//
+        // b is dropped by the WITH, so the next MATCH binds it afresh
+        Arguments.of("MATCH (a:A)-[:R]->(b:B) WITH a MATCH (a)-[:S]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A)-[:R]->(b) WITH * MATCH (b)-[:S]->(c) RETURN c",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("b"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R*1..2]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a) RETURN a",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("UNWIND [1, 1] AS x MATCH (a:A) WITH x, a MATCH (a)-[:R]->(b) RETURN x, b",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE), segment(3, 3, 1, Set.of("a"), null))),//
+        // two parts of the pattern, each with a node of the input
+        Arguments.of("MATCH (a:A), (c:C) WITH a, c MATCH (a)-[:R]->(b), (c)-[:S]->(d) RETURN b, d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "c"), null))),//
+        // a part of the pattern with no node of the input
+        Arguments.of("UNWIND $rows AS r MATCH (n:A {id: r.id}) RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+        Arguments.of("WITH 1 AS x MATCH (a:A) RETURN a, x", List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b), (c:C)-[:S]->(d) RETURN b, d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+        // a statement that writes
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) SET b.x = 1",
+            List.of(segment(0, 0, 1, Set.of(), LegacyRoute.STATEMENT_WRITES), segment(2, 2, 1, Set.of("a"), LegacyRoute.STATEMENT_WRITES))),//
+        // a relationship an earlier clause bound
+        Arguments.of("MATCH (a:A)-[r:R]->(b) WITH r MATCH ()-[r]->(c) RETURN c",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), LegacyRoute.RELATIONSHIP_BOUND_BEFORE))),//
+        // the shape of the pattern itself
+        Arguments.of("MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.PATH_VARIABLE))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R {w: 1}]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a:A:B)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.LABEL_CONJUNCTION))),//
+        Arguments.of("MATCH (a:A) WITH a OPTIONAL MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.OPTIONAL_MATCH))),//
+        // a clause before the segment whose bindings are not modelled
+        Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(1, 1, 1, Set.of("a"), LegacyRoute.CALL_OR_FOREACH))));
+  }
+
+  @ParameterizedTest
+  @MethodSource("segments")
+  void segmentsOfAStatement(final String query, final List<Expected> expected) {
+    final CypherStatement statement = parse(query);
+    final List<MatchSegment> segments = MatchSegment.of(statement);
+    final CypherExecutionPlanner planner = planner(statement, query);
+
+    assertThat(segments).as(query).hasSize(expected.size());
+    for (int i = 0; i < segments.size(); i++) {
+      final MatchSegment segment = segments.get(i);
+      final Expected wanted = expected.get(i);
+      assertThat(segment.firstClause()).as(query + " first clause of segment " + i).isEqualTo(wanted.first());
+      assertThat(segment.lastClause()).as(query + " last clause of segment " + i).isEqualTo(wanted.last());
+      assertThat(segment.matches()).as(query + " MATCH clauses of segment " + i).hasSize(wanted.matches());
+      assertThat(segment.boundNodes()).as(query + " bound nodes of segment " + i).containsExactlyInAnyOrderElementsOf(wanted.boundNodes());
+      assertThat(planner.segmentRoute(segment)).as(query + " route of segment " + i).isEqualTo(wanted.route());
+    }
+  }
+
+  @Test
+  void theInputRowHoldsWhatTheClausesBeforeBind() {
+    assertThat(segment("UNWIND [1, 1] AS x MATCH (a:A) WITH x, a MATCH (a)-[:R]->(b) RETURN x, b", 1).boundNames())
+        .containsExactlyInAnyOrder("x", "a");
+    assertThat(segment("MATCH (a:A) WITH a AS x MATCH (x)-[:R]->(b) RETURN b", 1).boundNames()).containsExactly("x");
+    assertThat(segment("MATCH (a:A)-[:R]->(b:B) WITH a MATCH (a)-[:S]->(b) RETURN b", 1).boundNames()).containsExactly("a");
+    assertThat(segment("MATCH (a:A)-[r:R]->(b) WITH *, 1 AS k MATCH (b)-[:S]->(c) RETURN c", 1).boundNames())
+        .containsExactlyInAnyOrder("a", "r", "b", "k");
+    assertThat(segment("MATCH (a:A) RETURN a", 0).boundNames()).isEmpty();
+  }
+
+  @Test
+  void readLaterIsWhatTheClausesAfterRead() {
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) RETURN b", 1).readLater()).containsExactly("b");
+    assertThat(segment("MATCH (a:A) WITH a, 200 AS x MATCH (a)-[r:R]->(b) WITH x, r WITH x, r RETURN x, r.w", 1).readLater())
+        .containsExactlyInAnyOrder("x", "r");
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) WITH b ORDER BY b.id LIMIT 3 RETURN 1", 1).readLater())
+        .containsExactly("b");
+    assertThat(segment("MATCH (a:A)-[r:R]->(b) WITH a MATCH (a)-[:S]->(c) RETURN c", 0).readLater()).contains("a")
+        .doesNotContain("r");
+  }
+
+  @Test
+  void aNameReadOnlyByALaterOrderByOrWhereIsReadLater() {
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) WITH a ORDER BY b.id RETURN a", 1).readLater()).contains("b");
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) UNWIND [1] AS k MATCH (c:C) WHERE c.id = b.id RETURN c", 1).readLater())
+        .contains("b");
+    assertThat(segment("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b) RETURN a ORDER BY b.id", 1).readLater()).contains("b");
+  }
+
+  @Test
+  void aSegmentAfterAnotherClauseStartsFromItsRows() {
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:B) RETURN b";
+    final CypherStatement statement = parse(query);
+    final PhysicalPlan plan = CypherOptimizer.forSegment((DatabaseInternal) database, statement, MatchSegment.of(statement).get(1),
+        Map.of()).optimize();
+    final String explain = plan.explain();
+    assertThat(explain).contains("InputRows(a)").doesNotContain("NodeByLabelScan").doesNotContain("AllNodesScan");
+  }
+
+  @Test
+  void returnStarReadsEverything() {
+    assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) RETURN *", 1).readLater())
+        .containsExactlyInAnyOrder("a", "k", "r", "b");
+  }
+
+  @Test
+  void aClauseWhoseReadsAreUnknownReadsEverything() {
+    assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) CALL db.labels() YIELD label RETURN b, label", 1).readLater())
+        .containsExactlyInAnyOrder("a", "k", "r", "b");
+  }
+
+  @Test
+  void aMovedSegmentIsPlannedOnItsOwn() {
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:B) RETURN b";
+    final CypherStatement statement = parse(query);
+    final List<MatchSegment> segments = MatchSegment.of(statement);
+
+    final PhysicalPlan first = CypherOptimizer.forSegment((DatabaseInternal) database, statement, segments.get(0), Map.of()).optimize();
+    assertThat(first).isNotNull();
+    assertThat(first.getLogicalPlan().getPatternNodes().keySet()).containsExactly("a");
+
+    final PhysicalPlan second = CypherOptimizer.forSegment((DatabaseInternal) database, statement, segments.get(1), Map.of()).optimize();
+    assertThat(second).isNotNull();
+    assertThat(second.getLogicalPlan().getPatternNodes().keySet()).containsExactlyInAnyOrder("a", "b");
+    assertThat(second.getLogicalPlan().getRelationships()).hasSize(1);
+
+    final CypherExecutionPlanner planner = planner(statement, query);
+    assertThat(planner.optimizeSegment(segments.get(1))).isNotNull();
+  }
+
+  @Test
+  void aSegmentOnTheStepsHasNoPlan() {
+    final String query = "MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p";
+    final CypherStatement statement = parse(query);
+    final CypherExecutionPlanner planner = planner(statement, query);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.PATH_VARIABLE);
+    // and the statement, refused for the shape of that clause, keeps the steps of its every run
+    assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
+  }
+
+  @Test
+  void theWhereOfAnotherSegmentIsNotRead() {
+    final String query = "MATCH (a:A) WHERE a.id = 3 WITH a MATCH (a)-[:R]->(b:B) WHERE b.x = 1 RETURN b";
+    final CypherStatement statement = parse(query);
+    final List<MatchSegment> segments = MatchSegment.of(statement);
+    assertThat(CypherOptimizer.forSegment((DatabaseInternal) database, statement, segments.get(0), Map.of()).optimize()
+        .getLogicalPlan().getWhereFilters()).hasSize(1);
+    assertThat(CypherOptimizer.forSegment((DatabaseInternal) database, statement, segments.get(1), Map.of()).optimize()
+        .getLogicalPlan().getWhereFilters()).hasSize(1).first().satisfies(where -> assertThat(where.toString()).contains("b"));
+  }
+
+  @Test
+  void aSegmentThatIsTheWholeStatementPlansAsTheStatement() {
+    final String query = "MATCH (a:A)-[:R]->(b:B) WHERE a.id > 3 RETURN b ORDER BY b.id LIMIT 4";
+    final CypherStatement statement = parse(query);
+    final PhysicalPlan whole = new CypherOptimizer((DatabaseInternal) database, statement, Map.of()).optimize();
+    final PhysicalPlan segment = CypherOptimizer.forSegment((DatabaseInternal) database, statement, MatchSegment.of(statement).getFirst(),
+        Map.of()).optimize();
+    assertThat(segment.explain()).isEqualTo(whole.explain());
+  }
+
+  @Test
+  void theSortOfTheNextClauseIsNotTakenFromTheIndex() {
+    // the statement that ends after the WITH has its sort answered by the index, so the rewrite is one that would apply
+    final String control = "MATCH (a:A) WHERE a.id > 0 WITH a ORDER BY a.id LIMIT 2 RETURN a";
+    assertThat(new CypherOptimizer((DatabaseInternal) database, parse(control), Map.of()).optimize().isFirstWithIndexOrdered()).isTrue();
+
+    final String query = "MATCH (a:A) WHERE a.id > 0 WITH a ORDER BY a.id LIMIT 2 MATCH (a)-[:R]->(b) RETURN b";
+    final CypherStatement statement = parse(query);
+    final PhysicalPlan plan = CypherOptimizer.forSegment((DatabaseInternal) database, statement, MatchSegment.of(statement).getFirst(),
+        Map.of()).optimize();
+    assertThat(plan.isFirstWithIndexOrdered()).isFalse();
+    assertThat(plan.isIndexOrdered()).isFalse();
+  }
+
+  @Test
+  void segmentPlansHangFromOnePlan() {
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:B) RETURN b";
+    final CypherStatement statement = parse(query);
+    final List<MatchSegment> segments = MatchSegment.of(statement);
+    final PhysicalPlan first = CypherOptimizer.forSegment((DatabaseInternal) database, statement, segments.get(0), Map.of()).optimize();
+    final PhysicalPlan second = CypherOptimizer.forSegment((DatabaseInternal) database, statement, segments.get(1), Map.of()).optimize();
+
+    final PhysicalPlan plan = PhysicalPlan.ofSegments(Map.of(0, first, 2, second));
+    assertThat(plan.getRootOperator()).isNull();
+    assertThat(plan.getSegment(0)).isSameAs(first);
+    assertThat(plan.getSegment(2)).isSameAs(second);
+    assertThat(plan.getSegment(1)).isNull();
+    assertThat(plan.readsAnUnavailableView()).isFalse();
+    assertThat(plan.explain()).contains("Segment at clause 0").contains("Segment at clause 2");
+    assertThat(plan.toString()).isNotEmpty();
+
+    final PhysicalPlan single = new CypherOptimizer((DatabaseInternal) database, parse("MATCH (a:A) RETURN a"), Map.of()).optimize();
+    assertThat(single.getSegment(0)).isNull();
+  }
+
+  private MatchSegment segment(final String query, final int index) {
+    return MatchSegment.of(parse(query)).get(index);
+  }
+
+  private static CypherStatement parse(final String query) {
+    return new Cypher25AntlrParser().parse(query);
+  }
+
+  private CypherExecutionPlanner planner(final CypherStatement statement, final String query) {
+    return new CypherExecutionPlanner((DatabaseInternal) database, statement, Map.of(),
+        new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance())), query);
+  }
+}

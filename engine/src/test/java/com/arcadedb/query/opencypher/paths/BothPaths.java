@@ -30,6 +30,7 @@ import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -259,7 +260,7 @@ public final class BothPaths {
     return rows;
   }
 
-  /** The legacy path: the optimizer has no plan, for the statement and for each branch of a UNION. */
+  /** The legacy path: the optimizer has no plan, for the statement, for each of its runs of MATCH clauses and for each branch of a UNION. */
   private static final class LegacyPlanner extends CypherExecutionPlanner {
     private final DatabaseInternal    database;
     private final Map<String, Object> parameters;
@@ -273,6 +274,11 @@ public final class BothPaths {
 
     @Override
     protected PhysicalPlan optimize() {
+      return null;
+    }
+
+    @Override
+    protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
       return null;
     }
 

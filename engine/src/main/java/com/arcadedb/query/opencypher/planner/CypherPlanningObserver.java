@@ -35,9 +35,19 @@ public interface CypherPlanningObserver {
   /**
    * A statement was planned through the gate. {@code route} is the gate's reason for the legacy path, {@code decline} the optimizer's
    * reason for having no plan; both are null when {@code physicalPlan} is not, and when the optimizer failed ({@code optimizerFailed}).
+   * A statement planned by its runs of MATCH clauses (#15769) has the plan of its runs, {@link PhysicalPlan#hasSegments()}, when the
+   * optimizer planned at least one of them, and the gate's route otherwise; {@link #segmentRouted} told the route of each run before.
    */
   void routed(DatabaseInternal database, CypherStatement statement, Map<String, Object> parameters, String queryText,
       LegacyRoute route, OptimizerDecline decline, boolean optimizerFailed, PhysicalPlan physicalPlan);
+
+  /**
+   * One run of MATCH clauses of a statement planned by its runs (#15769) was planned: {@code route} is why it stays on the steps,
+   * {@code decline} why the optimizer it was given to had no plan for it; both are null when the optimizer planned it.
+   */
+  default void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
+      final LegacyRoute route, final OptimizerDecline decline) {
+  }
 
   /** A plan was built without the gate, so its MATCH clauses run on the legacy path. */
   void plannedWithoutGate(GatelessPlan site, CypherStatement statement);
