@@ -1398,12 +1398,14 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
   /**
    * @return {@code false} when the compaction of the index is not going to run and asking again later can change that: the queue of
-   * the worker is full, the executor is shut down, or a backup suspends the flush. {@code true} when it is queued now, or when one is
-   * already scheduled or running, which is the compaction asked for
+   * the worker is full, the executor is shut down, or the index refused (a backup suspends the flush, or a compaction is scheduled but
+   * not running yet). {@code true} when it is queued now, or when one is already running, which is the compaction asked for
    */
   public boolean compact(final IndexInternal index) {
     if (!index.scheduleCompaction())
-      return !database.getPageManager().isPageFlushingSuspended(database);
+      // Decided from the index, not from the suspension read again: a backup that resumes after the refusal would answer that a
+      // compaction runs when none does. A compaction that ends in between answers false, which only costs a repeat
+      return index.isCompacting();
 
     // scheduleCompaction() has reserved the index (AVAILABLE -> COMPACTION_SCHEDULED) and only the compaction
     // itself gives that back. So when nothing is going to run it, hand it back here: a full worker queue answers
