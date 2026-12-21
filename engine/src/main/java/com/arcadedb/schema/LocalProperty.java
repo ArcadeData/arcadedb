@@ -609,6 +609,8 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       throw new SchemaException("Cannot set the custom value '" + key + "' on property '" + owner.getName() + "." + name
           + "' because the type is a TIMESERIES type: the samples are stored without a modifier, so it would have no effect");
     TypeModifier.requireUsable(owner.getName(), this, value);
+    // a cluster with a peer that cannot apply the limit refuses the declaration: that peer, as leader, would store what it forbids
+    ((DatabaseInternal) owner.getSchema().getEmbedded().getDatabase()).getWrappedDatabaseInstance().checkTypeModifierCanBeDeclared();
   }
 
   @Override

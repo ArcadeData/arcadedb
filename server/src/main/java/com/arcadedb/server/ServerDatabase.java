@@ -824,6 +824,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public void checkTypeModifierCanBeDeclared() {
+    current().checkTypeModifierCanBeDeclared();
+  }
+
+  @Override
   public void runFileRenames(final Runnable renames) {
     current().runFileRenames(renames);
   }

@@ -5383,6 +5383,30 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * Declaring a type modifier ({@code arcadedb_typeModifier}) is refused while a peer has not advertised
+   * {@link PeerCapabilities#TYPE_MODIFIER}. The limit is applied by the node that executes the write, the leader (a follower forwards its
+   * writes), before the page bytes are serialized, and the Raft entry carries those bytes: so in a cluster whose nodes all know the
+   * custom value every node holds the same limited values, whichever one leads. A peer that does not know it applies nothing, so the
+   * records it wrote as leader would break the declaration; the custom value itself replicates as an ordinary schema change and an
+   * older peer keeps it as an unknown string. Asked of {@code peersMissingCapabilityNow}, as {@link #checkFileRenamesCanBePublished}.
+   */
+  @Override
+  public void checkTypeModifierCanBeDeclared() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return;
+
+    final List<String> missing = raft.peersMissingCapabilityNow(PeerCapabilities.TYPE_MODIFIER);
+    if (missing.isEmpty())
+      return;
+
+    throw new ClusterCapabilityNotReadyException("Refusing to declare a type modifier on database '" + getName() + "': peer(s) " + missing
+        + " have not advertised the '" + PeerCapabilities.TYPE_MODIFIER + "' capability, so a record written through one of them as leader "
+        + "would not be limited. Finish the rolling upgrade - or restore contact with those peers - and reissue the request. Nothing was changed.",
+        PeerCapabilities.TYPE_MODIFIER, missing);
+  }
+
+  /**
    * The refusal names the leader the way every leader refusal does ({@link RaftHAServer#getLeaderForRefusal}): by its HTTP
    * address, or by its server name when that address is this node's own, so it never sends the client back to the follower that
    * just refused it (issues #6191, #10060). No address at all still names nobody: the refusal stays the retryable one an

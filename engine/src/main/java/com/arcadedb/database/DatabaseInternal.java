@@ -505,6 +505,14 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Refuses the declaration of a type modifier ({@code arcadedb_typeModifier}: varchar(n), numeric(p,s)) when a peer of the cluster could not
+   * apply it, since a peer that does not know the custom value would store values the declaration forbids once it is the leader. Nothing
+   * to refuse on an embedded database.
+   */
+  default void checkTypeModifierCanBeDeclared() {
+  }
+
+  /**
    * Runs a schema change that renames component files, from the first file it moves to the publication of the renames, or
    * their undoing. A replicated database marks its copy for the whole run (issue #14585): a node that dies after a file moved and
    * before the entry that publishes the move is committed restarts with files under names the cluster never heard of. A type

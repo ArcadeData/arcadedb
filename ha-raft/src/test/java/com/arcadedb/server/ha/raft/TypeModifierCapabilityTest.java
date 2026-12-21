@@ -1,0 +1,122 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.ha.raft;
+
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.schema.TypeModifier;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ClusterCapabilityNotReadyException;
+import com.arcadedb.server.TestServerHelper;
+import org.apache.ratis.protocol.ClientId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Declaring a type modifier ({@code arcadedb_typeModifier}: varchar(n), numeric(p,s)) is refused while a peer has not advertised
+ * {@link PeerCapabilities#TYPE_MODIFIER}: that peer, as leader, would store values the declaration forbids. With every peer
+ * advertising it the declaration goes through, and removing one is never refused.
+ */
+class TypeModifierCapabilityTest {
+
+  @TempDir
+  Path tempDir;
+
+  private LocalDatabase db;
+
+  @AfterEach
+  void tearDown() {
+    if (db != null && db.isOpen())
+      db.drop();
+  }
+
+  @Test
+  void thisBuildAdvertisesTheCapability() {
+    assertThat(PeerCapabilities.LOCAL).contains(PeerCapabilities.TYPE_MODIFIER);
+  }
+
+  @Test
+  void aPeerWithoutTheCapabilityRefusesTheDeclarationAndNothingIsStored() {
+    final RaftReplicatedDatabase replicated = replicated(List.of("peer-old"));
+
+    assertThatThrownBy(() -> replicated.getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5"))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining(PeerCapabilities.TYPE_MODIFIER)
+        .hasMessageContaining("peer-old");
+
+    assertThat(db.getSchema().getType("P").getProperty("name").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+  }
+
+  @Test
+  void everyPeerWithTheCapabilityAcceptsTheDeclaration() {
+    final RaftReplicatedDatabase replicated = replicated(List.of());
+
+    replicated.getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5");
+
+    assertThat(db.getSchema().getType("P").getProperty("name").getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("5");
+  }
+
+  @Test
+  void removingADeclarationIsNeverRefused() {
+    final RaftReplicatedDatabase declared = replicated(List.of());
+    declared.getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5");
+
+    final RaftReplicatedDatabase oldPeerPresent = replicated(List.of("peer-old"));
+    oldPeerPresent.getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, null);
+
+    assertThat(db.getSchema().getType("P").getProperty("name").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+  }
+
+  private RaftReplicatedDatabase replicated(final List<String> peersMissingTheCapability) {
+    if (db == null) {
+      db = (LocalDatabase) new DatabaseFactory(tempDir.resolve("tm").toString()).create();
+      db.command("sql", "CREATE DOCUMENT TYPE P");
+      db.command("sql", "CREATE PROPERTY P.name STRING");
+    }
+    final ArcadeStateMachine stateMachine = new ArcadeStateMachine() {
+      @Override
+      DatabaseInternal databaseFor(final String databaseName) {
+        return db;
+      }
+
+      @Override
+      ClientId localClientId() {
+        return null;
+      }
+
+      @Override
+      long currentRaftTerm() {
+        return 7L;
+      }
+    };
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().stateMachine(stateMachine).leader(true).currentTerm(7L)
+        .transactionBroker(new FakeRaftTransactionBroker()).returns("peersMissingCapabilityNow", peersMissingTheCapability);
+    stateMachine.setRaftHAServer(raft);
+    final ArcadeDBServer server = TestServerHelper.unstartedServer();
+    return new RaftReplicatedDatabase(server, db, raft);
+  }
+}
