@@ -665,6 +665,34 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     assertThat(rows("UNWIND [3, 1, 2] AS k MATCH (n:U {id: k}) RETURN n.id")).containsExactly("3", "1", "2");
   }
 
+  /** A type without index joined onto many input rows streams them: a LIMIT stops the reading of the records that give the keys. */
+  @Test
+  void aLimitAfterAJoinWithoutIndexStopsReadingTheInput() {
+    database.transaction(() -> {
+      for (int i = 0; i < 10_000; i++)
+        t(1_000 + i, "n" + i, 0);
+    });
+    final String query = "MATCH (t:T) WITH t.id % 3 + 1 AS k MATCH (n:U {id: k}) RETURN n.id LIMIT 1";
+    assertThat(explain(query)).contains("InputRows").doesNotContain("IndexNestedLoopJoin");
+    assertThat(readRecordsFor(query)).as(query).isLessThan(5_000);
+  }
+
+  /**
+   * A null key of an input row matches nothing in a hash join over a type without index, as on the steps. The join decides each pair
+   * it hands on with the Cypher {@code =} again, so mapping a null key to a hashable value in {@code EquiJoinKey} does not change
+   * these rows; {@code ValueHashJoinTest} pins the key itself.
+   */
+  @Test
+  void aNullKeyMatchesNothingInAHashJoin() {
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++)
+        database.newVertex("U").set("id", 100 + i).set("name", "u" + i).save();
+    });
+    final Pin pin = new Pin("UNWIND [1, null, 150, null, 9] AS k MATCH (n:U {id: k}) RETURN k, n.name", "1-a", "150-u50");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+  }
+
   /** The input is read a row at a time: one row of the answer reads the records of a few seeks, not one per input row. */
   @Test
   void aLimitAfterTheMatchStopsReadingTheInput() throws IOException {
