@@ -542,7 +542,8 @@ public class CypherOptimizer {
 
   /**
    * Whether a LIMIT after the segment can stop the reading of its rows, and so of the rows of the clauses before it: a LIMIT with no
-   * clause in between that reads every row before it hands one on (an aggregation, a DISTINCT, an ORDER BY).
+   * clause in between that reads every row before it hands one on (an aggregation, an ORDER BY). A DISTINCT hands on each new row
+   * as it meets it, so it does not stop the cut.
    */
   private boolean rowsAfterTheSegmentCanBeCutShort() {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
@@ -550,13 +551,13 @@ public class CypherOptimizer {
       if (clauses.get(i).getType() != ClauseEntry.ClauseType.WITH)
         continue;
       final WithClause with = clauses.get(i).getTypedClause();
-      if (with.hasAggregations() || with.isDistinct() || with.getOrderByClause() != null)
+      if (with.hasAggregations() || with.getOrderByClause() != null)
         return false;
       if (with.getLimit() != null)
         return true;
     }
     final ReturnClause returnClause = statement.getReturnClause();
-    if (returnClause != null && (returnClause.hasAggregations() || returnClause.isDistinct()) || statement.getOrderByClause() != null)
+    if (returnClause != null && returnClause.hasAggregations() || statement.getOrderByClause() != null)
       return false;
     return statement.getLimit() != null;
   }

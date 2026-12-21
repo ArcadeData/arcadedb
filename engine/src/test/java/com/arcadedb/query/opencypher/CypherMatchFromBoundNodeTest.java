@@ -540,6 +540,30 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
   /** The same over a view, two hops: the walk through the view streams its input rows too, so a LIMIT stops the reading. */
   @Test
   void aLimitAfterTheSegmentStopsTheReadingThroughAView() {
+    final long scanAlone = fiveThousandTwoHopChainsUnderAView();
+    final String query = """
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b)-[:R]->(c) RETURN c.id LIMIT 1""";
+    assertThat(readRecordsFor(query)).as("records read for one row").isLessThanOrEqualTo(scanAlone + 10);
+    assertThat(explain(query)).contains("InputRows(a)").contains("GAVExpandAll");
+  }
+
+  /** A DISTINCT streams its rows, so a LIMIT after it stops the reading through a view as well. */
+  @Test
+  void aDistinctBeforeALimitStopsTheReadingThroughAView() {
+    final long scanAlone = fiveThousandTwoHopChainsUnderAView();
+    for (final String query : List.of("""
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b)-[:R]->(c) RETURN DISTINCT c.id LIMIT 1""", """
+        MATCH (a:A) WITH a
+        MATCH (a)-[:R]->(b)-[:R]->(c) WITH DISTINCT c LIMIT 1 RETURN c.id""")) {
+      assertThat(readRecordsFor(query)).as(query).isLessThanOrEqualTo(scanAlone + 10);
+      assertThat(explain(query)).as(query).contains("InputRows(a)").contains("GAVExpandAll");
+    }
+  }
+
+  /** Builds 5,000 two-hop chains A->B->B under a ready view; returns the records a one-row label scan of A reads. */
+  private long fiveThousandTwoHopChainsUnderAView() {
     database.transaction(() -> {
       for (int i = 0; i < 5_000; i++) {
         final MutableVertex a = vertex("A", 1_000 + i);
@@ -551,14 +575,9 @@ class CypherMatchFromBoundNodeTest extends TestHelper {
     database.command("sql",
         "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, B, C, BC) EDGE TYPES (R, S) PROPERTIES (id) UPDATE MODE OFF");
     assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
-
-    final String query = """
-        MATCH (a:A) WITH a
-        MATCH (a)-[:R]->(b)-[:R]->(c) RETURN c.id LIMIT 1""";
     final long scanAlone = readRecordsFor("MATCH (a:A) RETURN a.id LIMIT 1");
     assertThat(scanAlone).isLessThan(5_000);
-    assertThat(readRecordsFor(query)).as("records read for one row").isLessThanOrEqualTo(scanAlone + 10);
-    assertThat(explain(query)).contains("InputRows(a)").contains("GAVExpandAll");
+    return scanAlone;
   }
 
   /** Without a LIMIT after it, the two hops through the view are still walked as one fused chain. */
