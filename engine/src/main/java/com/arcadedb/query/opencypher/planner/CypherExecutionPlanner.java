@@ -18,18 +18,18 @@
  */
 package com.arcadedb.query.opencypher.planner;
 
-import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
-import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
-import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
-import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
@@ -218,7 +218,8 @@ public class CypherExecutionPlanner {
    * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
    * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
    * or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
-   * bounded by a range the input row gives on a property an ordered index covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
+   * bounded by a range or a STARTS WITH the input row gives on a property an ordered index covers
+   * ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
    * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
