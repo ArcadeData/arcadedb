@@ -92,6 +92,8 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
         add();
     });
     compact();
+    // Captured by RID before the deletes and the renumbering below, the only identity both compactions agree on
+    final Set<RID> unreachableRids = unreachableRidsOf(index);
     database.transaction(() -> {
       for (int i = 0; i < deletes; i++)
         database.lookupByRID(rids.get(i), true).delete();
@@ -110,6 +112,7 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
     final AtomicLong orphansInHook = new AtomicLong(-1);
     final AtomicLong orphansResidentInHook = new AtomicLong(-1);
     final AtomicLong unreachableInHook = new AtomicLong(-1);
+    final List<RID> strayOrphansInHook = new ArrayList<>();
     index.setAfterBuildPoolTakenForTest(() -> {
       if (nextIdInHook.get() >= 0)
         return;
@@ -127,6 +130,8 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
             fromRecentResident++;
         } else {
           orphans++;
+          if (!unreachableRids.contains(entry.rid))
+            strayOrphansInHook.add(entry.rid);
           if (entry.vector != null)
             orphansResident++;
         }
@@ -140,8 +145,9 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
 
     final long bytesPerVector = VectorHeapBudget.bytesPerCachedVector(DIMENSIONS);
     assertThat(nextIdInHook.get()).as("precondition: the compaction renumbered the ids").isEqualTo(base - deletes + recent);
-    assertThat(orphansInHook.get()).as("the only other entries are nodes the first compaction's build left unreachable")
-        .isLessThanOrEqualTo(unreachableInHook.get());
+    assertThat(strayOrphansInHook).as("the only other entries are nodes the first compaction's build left unreachable")
+        .isEmpty();
+    assertThat(orphansInHook.get()).isLessThanOrEqualTo(unreachableInHook.get()).isLessThanOrEqualTo(unreachableRids.size());
     assertThat(recentInHook.get()).as("every recent write is buffered once").isEqualTo(recent);
     assertThat(countInHook.get()).isEqualTo(recent + orphansInHook.get());
     assertThat(recentResidentInHook.get()).as("the renumbered entries keep their payloads").isEqualTo(recent);
@@ -180,6 +186,21 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
     });
     insert(records);
     return (LSMVectorIndex) ((TypeIndex) database.getSchema().getIndexByName("V[emb]")).getIndexesOnBuckets()[0];
+  }
+
+  private static Set<RID> unreachableRidsOf(final LSMVectorIndex index) {
+    final int[] unreachableOrdinals = index.graphUnreachableOrdinalsForTest();
+    final Set<RID> result = new HashSet<>();
+    if (unreachableOrdinals == null)
+      return result;
+    final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
+    final VectorLocationIndex locations = index.residentLocationsForTest();
+    for (final int ordinal : unreachableOrdinals) {
+      final RID rid = locations.getRid(ordinalToVectorId[ordinal]);
+      if (rid != null)
+        result.add(rid);
+    }
+    return result;
   }
 
   private void insert(final int count) {
