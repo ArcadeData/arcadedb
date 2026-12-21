@@ -7570,10 +7570,6 @@ public class LocalSchema implements Schema {
   }
 
   /**
-   * Whether a schema change of another thread is running, so that the schema a thread without the database write lock saves now can
-   * still name the files that change has queued. Asked under this monitor, which the change takes to start and for its own save.
-   */
-  /**
    * Starts the swap of an index compaction (issue #14339), unless a schema change of another thread is open: the save of the swap would
    * be postponed to the end of that change, and the commits made in between would go to a file the schema on disk does not name. A
    * change that starts during the swap waits for {@link #endIndexSwap()}. The database lock the swap takes does the same, except when
@@ -7601,6 +7597,10 @@ public class LocalSchema implements Schema {
     return false;
   }
 
+  /**
+   * Whether a schema change of another thread is running, so that the schema a thread without the database write lock saves now can
+   * still name the files that change has queued. Asked under this monitor, which the change takes to start and for its own save.
+   */
   private boolean isFrameOpenOnAnotherThread() {
     final Thread writer = bucketMapsWriter;
     return writer != null && writer != Thread.currentThread();
