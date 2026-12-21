@@ -61,8 +61,13 @@ class ConsoleRedirectedOutputTest {
     command.add("select 'the output of the last command' as marker");
 
     final Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(out).start();
-    assertThat(process.waitFor(120, TimeUnit.SECONDS)).isTrue();
-    assertThat(process.exitValue()).isZero();
+    try {
+      assertThat(process.waitFor(120, TimeUnit.SECONDS)).isTrue();
+      assertThat(process.exitValue()).isZero();
+    } finally {
+      // A CHILD THAT DID NOT END IN TIME MUST NOT OUTLIVE THE TEST: IT WOULD KEEP THE DATABASE FILES OF THE TEMP DIRECTORY OPEN
+      process.destroyForcibly();
+    }
 
     final String text = Files.readString(out.toPath());
 
