@@ -62,6 +62,7 @@ class BackupLeavesOutADroppedSealedStoreTest {
   @AfterEach
   void clean() {
     FailPoints.disarmAll();
+    FullBackupFormat.beforeSchemaCapturedForTesting = null;
     FullBackupFormat.afterSchemaCapturedForTesting = null;
     GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.reset();
     FileUtils.deleteRecursively(new File(DATABASE_PATH));
@@ -143,6 +144,61 @@ class BackupLeavesOutADroppedSealedStoreTest {
       assertThat(count(restored, "Doomed")).isEqualTo(100);
     }
     TestHelper.checkActiveDatabases();
+  }
+
+  /**
+   * The other side: the drop is published right before schema.json is taken. The archived schema no longer names the type, so its
+   * sealed file is left out as if the drop had been published long before.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aDropPublishedRightBeforeTheSchemaIsTakenLeavesOutItsSealedFile(final boolean snapshot) throws Exception {
+    GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(snapshot);
+
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      createWithSamples(database, "Kept");
+      createWithSamples(database, "Doomed");
+      queueTheDrop(database, "Doomed");
+      final AtomicBoolean saved = new AtomicBoolean();
+      FullBackupFormat.beforeSchemaCapturedForTesting = () -> {
+        save(database);
+        saved.set(true);
+      };
+
+      new Backup(database, BACKUP_FILE).setVerboseLevel(0).backupDatabase();
+
+      assertThat(saved).as("the save ran right before the schema was taken").isTrue();
+      assertThat(Path.of(DATABASE_PATH, DROPPED)).as("the leftover the backup must leave out").exists();
+    }
+
+    try (final ZipFile zip = new ZipFile(BACKUP_FILE)) {
+      assertThat(new String(zip.getInputStream(zip.getEntry("schema.json")).readAllBytes())).doesNotContain("\"Doomed\"");
+    }
+    final List<String> archived = entriesOf(BACKUP_FILE);
+    assertThat(archived).as("the scan still reaches the sealed store of a live type").contains("Kept_shard_0.ts.sealed");
+    assertThat(archived).doesNotContain(DROPPED);
+    TestHelper.checkActiveDatabases();
+  }
+
+  /** The drop stands in memory, queued, and schema.json still names the type. */
+  private static void queueTheDrop(final Database database, final String typeName) throws IOException {
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+    try {
+      database.getSchema().dropType(typeName);
+    } catch (final FailPoints.FailPointException expected) {
+      // what leaves the drop queued
+    } finally {
+      FailPoints.disarmAll();
+    }
+    assertThat(Files.readString(Path.of(DATABASE_PATH, "schema.json"))).contains("\"" + typeName + "\"");
+  }
+
+  private static void save(final Database database) {
+    try {
+      database.getSchema().getEmbedded().saveConfigurationOrThrow();
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   private static void createWithSamples(final Database database, final String typeName) throws Exception {

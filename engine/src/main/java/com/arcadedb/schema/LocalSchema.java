@@ -8078,6 +8078,41 @@ public class LocalSchema implements Schema {
     return paths;
   }
 
+  /**
+   * The dropped files whose drop a schema on disk published, each with the checksums of the schemas that no longer name it: what
+   * {@link #droppedFilesNotNamedBy} reads. A copy.
+   */
+  public synchronized Map<Path, List<String>> getPublishedDrops() {
+    return publishedDrops.isEmpty() ? Map.of() : new HashMap<>(publishedDrops);
+  }
+
+  /**
+   * The dropped files that a copy of {@code schema.json} holding {@code schemaJson} does not name, for a backup or a snapshot that
+   * lists files by their presence in the directory and archives that copy beside them (issue #14339). The same authority as the open
+   * that finishes a drop: a file is left out only when its checksums, the ones of the schemas known not to name it, carry the one of
+   * the archived schema. So a file the archived schema names is never left out, whenever the drop was published.
+   * <p>
+   * The checksums of a drop are replaced by the one of each new save, so {@code takenBefore} and {@code takenAfter} are
+   * {@link #getPublishedDrops()} right before and right after the copy: one of them knows the archived schema unless two saves ran,
+   * one on each side of the copy. Then the file is archived, which the restored database deletes or ignores, rather than left out.
+   *
+   * @param schemaJson the bytes archived, {@code null} when there is no {@code schema.json}
+   */
+  public static Set<Path> droppedFilesNotNamedBy(final byte[] schemaJson, final Map<Path, List<String>> takenBefore,
+      final Map<Path, List<String>> takenAfter) {
+    if (schemaJson == null || (takenBefore.isEmpty() && takenAfter.isEmpty()))
+      return Set.of();
+    final String checksum = DroppedFilesManifest.checksumOf(schemaJson);
+    final Set<Path> leftOut = new HashSet<>();
+    for (final Map.Entry<Path, List<String>> drop : takenBefore.entrySet())
+      if (drop.getValue().contains(checksum))
+        leftOut.add(drop.getKey());
+    for (final Map.Entry<Path, List<String>> drop : takenAfter.entrySet())
+      if (drop.getValue().contains(checksum))
+        leftOut.add(drop.getKey());
+    return leftOut;
+  }
+
   /** Whether {@code path} is the one of a dropped file that is still on disk, or that the manifest on disk still lists. */
   synchronized boolean isDroppedFile(final Path path) {
     final Path absolutePath = path.toAbsolutePath().normalize();

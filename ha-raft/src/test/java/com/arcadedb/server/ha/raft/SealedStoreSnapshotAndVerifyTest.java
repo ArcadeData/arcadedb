@@ -665,7 +665,7 @@ class SealedStoreSnapshotAndVerifyTest {
       try (final Database database = createDatabaseWithSealedStore()) {
         final DatabaseInternal db = (DatabaseInternal) database;
 
-        assertThat(SnapshotHttpHandler.listSealedStoresOrFail(db, database.getName()))
+        assertThat(SnapshotHttpHandler.captureLive(db, database.getName()).sealedFiles())
             .isNotEmpty()
             .allMatch(file -> file.name().endsWith(TimeSeriesSealedStore.FILE_EXTENSION));
       }
@@ -705,7 +705,7 @@ class SealedStoreSnapshotAndVerifyTest {
         assertThat(sealed).as("the leftover the ship must leave out").exists();
 
         final List<String> atT0 = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
-        final List<String> live = SnapshotHttpHandler.listSealedStoresOrFail(db, database.getName()).stream()
+        final List<String> live = SnapshotHttpHandler.captureLive(db, database.getName()).sealedFiles().stream()
             .map(ListedSealedStore::name).toList();
         for (final List<String> names : List.of(atT0, live)) {
           assertThat(names).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
@@ -754,6 +754,48 @@ class SealedStoreSnapshotAndVerifyTest {
         assertThat(db.getSchema().getEmbedded().getPublishedDropPaths()).as("the save published the drop")
             .contains(Path.of(db.getDatabasePath(), "Doomed_shard_0.ts.sealed").toAbsolutePath().normalize());
         assertThat(names).contains(TYPE + "_shard_0.ts.sealed", "Doomed_shard_0.ts.sealed");
+      }
+    }
+
+    /**
+     * Issue #14339, the other side: the drop is published right before the window takes schema.json. The shipped schema no longer names
+     * the type, so its sealed file is left out as if the drop had been published long before.
+     */
+    @Test
+    void aDropPublishedRightBeforeTheWindowLeavesOutItsSealedFile() throws Exception {
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(true);
+
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        createDoomed(database);
+        FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+        try {
+          database.getSchema().dropType("Doomed");
+        } catch (final FailPoints.FailPointException expected) {
+          // The drop stands in memory, queued, and schema.json still names the type
+        } finally {
+          FailPoints.disarmAll();
+        }
+        final AtomicBoolean saved = new AtomicBoolean();
+        SnapshotHttpHandler.beforeWindowOpenedForTesting = () -> {
+          try {
+            db.getSchema().getEmbedded().saveConfigurationOrThrow();
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          saved.set(true);
+        };
+        final List<String> names;
+        try {
+          names = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
+        } finally {
+          SnapshotHttpHandler.beforeWindowOpenedForTesting = null;
+        }
+
+        assertThat(saved).as("the save ran right before the window").isTrue();
+        assertThat(Path.of(db.getDatabasePath(), "Doomed_shard_0.ts.sealed")).as("the leftover the ship must leave out").exists();
+        assertThat(names).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
+        assertThat(names).doesNotContain("Doomed_shard_0.ts.sealed");
       }
     }
 
