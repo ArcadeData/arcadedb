@@ -7788,19 +7788,27 @@ public class LocalSchema implements Schema {
     final RET result = database.getWrappedDatabaseInstance().recordFileChanges(() -> {
       // UNDER THE WRITE LOCK, SO THE DEPTH IS CONSISTENT: A NESTED FRAME (A TYPE CREATION AND THE BUCKET CREATIONS
       // INSIDE IT) SEES THE FRAME ENCLOSING IT
-      final boolean outermost = recordingDepth++ == 0;
-      prevGeneration[0] = dirtyGeneration.get();
-      dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
-      if (outermost) {
+      final boolean outermost = recordingDepth == 0;
+      if (outermost)
         // UNDER THIS MONITOR, THE ORDER EVERY SAVE UNDER THE WRITE LOCK USES (#7457): A SAVE OF ANOTHER THREAD THAT IS
         // REBUILDING THE BUCKET MAPS FINISHES PUBLISHING THEM BEFORE THIS FRAME CHANGES A TYPE (issue #13696)
         synchronized (this) {
           // #14339: NOR DURING THE SWAP OF AN INDEX COMPACTION OF ANOTHER THREAD, WHICH THE DATABASE LOCK DOES NOT KEEP OUT WHEN
-          // LOCKING IS OFF (arcadedb.backup.enabled=false): ITS SAVE WOULD WAIT FOR THE END OF THIS FRAME
-          while (isIndexSwapInProgressOnAnotherThread())
-            wait();
+          // LOCKING IS OFF (arcadedb.backup.enabled=false): ITS SAVE WOULD WAIT FOR THE END OF THIS FRAME. WAITED FOR BEFORE THE
+          // FRAME CHANGES ANY STATE, SO AN INTERRUPTED WAIT LEAVES NOTHING TO UNDO
+          try {
+            while (isIndexSwapInProgressOnAnotherThread())
+              wait();
+          } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+          }
           bucketMapsWriter = Thread.currentThread();
         }
+      recordingDepth++;
+      prevGeneration[0] = dirtyGeneration.get();
+      dirtyGeneration.updateAndGet(cur -> Math.max(cur, savedGeneration + 1));
+      if (outermost) {
         recordingThread = Thread.currentThread();
         recordingSavePending = false;
         // #14339: THE FILES THIS FRAME DROPS ARE DELETED BY THE SAVE THAT PUBLISHES THEIR DROP

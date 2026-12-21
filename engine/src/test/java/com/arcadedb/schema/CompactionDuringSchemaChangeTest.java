@@ -51,6 +51,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.List;
 import java.util.TreeSet;
@@ -489,6 +490,46 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(bucketIndex.getMostRecentFileName()).isNotEqualTo(oldFiles.getFirst());
     assertThat(filesInTheSchemaFile("Kept")).containsExactlyInAnyOrderElementsOf(filesOf(kept));
     assertThat(database.getSchema().existsType("Other")).isTrue();
+  }
+
+  /**
+   * With the locks off, a schema change interrupted while it waits for the swap of another thread leaves the schema as it found it: it
+   * used to leave its frame counted as open, so every later change took itself for a nested one and never saved schema.json.
+   */
+  @Test
+  void withTheLocksOffASchemaChangeInterruptedWhileItWaitsForASwapLeavesNoFrameOpen() throws Exception {
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    reopenDatabase();
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final AtomicReference<Task<Boolean>> change = new AtomicReference<>();
+    FailPoints.arm(FailPoints.INDEX_SWAP_LOCKED, point -> {
+      if (change.get() != null)
+        return;
+      change.set(start(() -> {
+        try {
+          database.getSchema().createDocumentType("Interrupted");
+          return false;
+        } catch (final RuntimeException e) {
+          return Thread.currentThread().isInterrupted();
+        }
+      }));
+      await().atMost(HANG).until(() -> change.get().thread().getState() == Thread.State.WAITING);
+      change.get().thread().interrupt();
+      await().atMost(HANG).until(() -> change.get().thread().getState() == Thread.State.TERMINATED);
+    });
+    final IndexInternal bucketIndex = kept.getIndexesOnBuckets()[0];
+    assertThat(join(start(() -> bucketIndex.scheduleCompaction() && bucketIndex.compact()))).isTrue();
+    final boolean interruptKept = join(change.get());
+
+    // A change whose only save is the one at the end of its frame
+    database.getSchema().setZoneId(ZoneId.of("Pacific/Auckland"));
+
+    assertThat(new JSONObject(Files.readString(databasePath().resolve(LocalSchema.SCHEMA_FILE_NAME))).getJSONObject("settings")
+        .getString("zoneId")).as("a later change is saved").isEqualTo("Pacific/Auckland");
+    assertThat(interruptKept).as("the change failed, with the interrupt kept").isTrue();
+    assertThat(database.getSchema().existsType("Interrupted")).isFalse();
   }
 
   @Test
