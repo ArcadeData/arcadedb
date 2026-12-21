@@ -113,6 +113,7 @@ import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -4184,24 +4185,31 @@ public class PostgresNetworkExecutor extends Thread {
       // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
       // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
       final String engineText = toEngineText(query.language, query.query);
-      final int highestPlaceholder = highestParameterPlaceholder(engineText);
+      // The type PostgreSQL infers for a placeholder the client left untyped: the count of a LIMIT, SKIP, OFFSET or FETCH FIRST is a
+      // bigint, so a driver that sends it as text (node-postgres, libpq, pgjdbc with stringtype=unspecified) or reads the type out of
+      // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number.
+      // Collected by the scan that counts the placeholders, so the statement text is still read once per Parse
+      final BitSet rowCountPlaceholders = new BitSet();
+      final int highestPlaceholder = scanPlaceholders(engineText, rowCountPlaceholders);
+      final long rowCountType = PostgresType.LONG.code;
 
       if (paramCount > 0) {
         portal.parameterTypes = new ArrayList<>(Math.max(paramCount, Math.min(highestPlaceholder, MAX_STATEMENT_PARAMETERS)));
-        for (final long declaredType : declaredTypes)
-          portal.parameterTypes.add(declaredType);
+        // A type the client declared is kept: only the ones it left to the server (0) are inferred
+        for (int i = 0; i < paramCount; i++)
+          portal.parameterTypes.add(declaredTypes[i] == 0L && rowCountPlaceholders.get(i + 1) ? rowCountType : declaredTypes[i]);
         // The statement requires a value for every $N up to the highest its text references, declared or not (issue #11018):
         // PostgreSQL infers the type of the ones the client left out, and bindCommand() checks the count against this list.
         // UNSPECIFIED is what bindCommand() already deserialized those values as.
         if (highestPlaceholder <= MAX_STATEMENT_PARAMETERS)
           for (int i = paramCount; i < highestPlaceholder; i++)
-            portal.parameterTypes.add(0L);
+            portal.parameterTypes.add(rowCountPlaceholders.get(i + 1) ? rowCountType : 0L);
       } else if (highestPlaceholder > 0 && highestPlaceholder <= MAX_STATEMENT_PARAMETERS) {
         // Client sent paramCount=0 (e.g., asyncpg, node-postgres): the $N placeholders in the query are the parameter count.
         // VARCHAR (OID 1043) rather than 0 (unspecified) keeps asyncpg from introspecting unknown types via pg_type.
         portal.parameterTypes = new ArrayList<>(highestPlaceholder);
         for (int i = 0; i < highestPlaceholder; i++)
-          portal.parameterTypes.add((long) PostgresType.VARCHAR.code);
+          portal.parameterTypes.add(rowCountPlaceholders.get(i + 1) ? rowCountType : (long) PostgresType.VARCHAR.code);
       }
 
       final int actualParamCount = portal.parameterTypes != null ? portal.parameterTypes.size() : 0;
@@ -5712,7 +5720,35 @@ public class PostgresNetworkExecutor extends Thread {
    * the raw text, which counted {@code '$5'} as a fifth parameter.
    */
   static int highestParameterPlaceholder(final String query) {
+    return scanPlaceholders(query, null);
+  }
+
+  /**
+   * The numbers of the placeholders {@code $N} of {@code query} that are the count of rows of a {@code LIMIT}, {@code SKIP},
+   * {@code OFFSET} or {@code FETCH FIRST | NEXT}: a bigint whatever the client sent it as, which is what PostgreSQL infers for them.
+   */
+  static BitSet rowLimitPlaceholders(final String query) {
+    final BitSet rowCounts = new BitSet();
+    scanPlaceholders(query, rowCounts);
+    return rowCounts;
+  }
+
+  /**
+   * One pass over {@code query} for both answers Parse needs: returns what {@link #highestParameterPlaceholder} documents and, when
+   * {@code rowCounts} is given, sets in it the number of each placeholder that is the operand of a row-count keyword (those above
+   * {@link #MAX_STATEMENT_PARAMETERS} left out: no Bind supplies them, and the set stays bounded whatever number the text spells).
+   * <p>
+   * The operand of a keyword is the placeholder whose preceding token, whitespace and comments apart, is that keyword:
+   * {@code LIMIT /* count *}{@code / $1} is one, and neither a keyword inside a comment or a literal nor {@code LIMIT (1) + $1} is.
+   * The words are compared where they stand in the text, so the scan allocates nothing per word.
+   */
+  private static int scanPlaceholders(final String query, final BitSet rowCounts) {
     int highest = 0;
+    // The word right before the current position (-1: what precedes is not a word), and the word right before that one
+    int wordStart = -1;
+    int wordEnd = -1;
+    int earlierStart = -1;
+    int earlierEnd = -1;
     final int length = query.length();
     int i = 0;
     while (i < length) {
@@ -5723,28 +5759,65 @@ public class PostgresNetworkExecutor extends Thread {
         while (i < length && query.charAt(i) != c)
           i += query.charAt(i) == '\\' ? 2 : 1;
         ++i;
+        wordStart = -1;
       } else if (c == '-' && i + 2 < length && query.charAt(i + 1) == '-' && query.charAt(i + 2) == ' ') {
         while (i < length && query.charAt(i) != '\n')
           ++i;
       } else if (c == '/' && i + 1 < length && query.charAt(i + 1) == '*') {
         final int end = query.indexOf("*/", i + 2);
         i = end < 0 ? length : end + 2;
+      } else if (Character.isWhitespace(c)) {
+        ++i;
+      } else if (Character.isLetter(c)) {
+        int end = i + 1;
+        while (end < length && (Character.isLetterOrDigit(query.charAt(end)) || query.charAt(end) == '_'))
+          ++end;
+        earlierStart = wordStart;
+        earlierEnd = wordEnd;
+        wordStart = i;
+        wordEnd = end;
+        i = end;
       } else if (c == '$' && i + 1 < length && query.charAt(i + 1) >= '0' && query.charAt(i + 1) <= '9') {
         long position = 0;
         int j = i + 1;
         for (; j < length && query.charAt(j) >= '0' && query.charAt(j) <= '9'; ++j)
           position = Math.min(position * 10 + (query.charAt(j) - '0'), Integer.MAX_VALUE);
         final boolean partOfIdentifier = j < length && (Character.isLetterOrDigit(query.charAt(j)) || query.charAt(j) == '_');
-        if (!partOfIdentifier && position > highest)
-          highest = (int) position;
+        if (!partOfIdentifier) {
+          if (position > highest)
+            highest = (int) position;
+          if (rowCounts != null && wordStart >= 0 && position <= MAX_STATEMENT_PARAMETERS
+              && isRowCountKeyword(query, wordStart, wordEnd, earlierStart, earlierEnd))
+            rowCounts.set((int) position);
+        }
+        wordStart = -1;
         i = j;
       } else if (c == '$') {
         final int end = endOfDollarQuotedLiteral(query, i);
         i = end > 0 ? end : i + 1;
-      } else
+        wordStart = -1;
+      } else {
+        wordStart = -1;
         ++i;
+      }
     }
     return highest;
+  }
+
+  /**
+   * Whether the word at {@code [start, end)} of {@code query} takes a count of rows as its operand: {@code LIMIT}, {@code SKIP},
+   * {@code OFFSET}, or the {@code FIRST} / {@code NEXT} of a {@code FETCH}, whose own word is at {@code [earlierStart, earlierEnd)}.
+   */
+  private static boolean isRowCountKeyword(final String query, final int start, final int end, final int earlierStart,
+      final int earlierEnd) {
+    if (isWord(query, start, end, "LIMIT") || isWord(query, start, end, "SKIP") || isWord(query, start, end, "OFFSET"))
+      return true;
+    return earlierStart >= 0 && isWord(query, earlierStart, earlierEnd, "FETCH") && (isWord(query, start, end, "FIRST") || isWord(query,
+        start, end, "NEXT"));
+  }
+
+  private static boolean isWord(final String query, final int start, final int end, final String keyword) {
+    return end - start == keyword.length() && query.regionMatches(true, start, keyword, 0, keyword.length());
   }
 
   /**
