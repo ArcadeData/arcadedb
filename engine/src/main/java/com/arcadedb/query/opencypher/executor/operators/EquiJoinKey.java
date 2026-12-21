@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
 
+import java.math.BigDecimal;
 import java.util.Arrays;
 
 /**
@@ -57,22 +58,28 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   /** The key of a value whose equality a hash key cannot follow. */
   public static final Object UNHASHABLE = new Object();
 
+  /** The integers up to this magnitude are floats, each the shortest decimal of itself (see {@link Type#widenFloat}). */
+  private static final double EXACT_FLOAT_INTEGER      = 1 << 24;
+  /** The midpoint between the largest float and the infinity a narrowing rounds to past it. */
+  private static final double FLOAT_OVERFLOW_THRESHOLD = (double) Float.MAX_VALUE + Math.ulp(Float.MAX_VALUE) / 2.0;
+
   /**
-   * What the planner knows of the FLOAT declarations a side of the key reads (#15778). A text meets a FLOAT only through a property
-   * declared FLOAT, which reads it as the float it rounds to ({@code '0.1000000001'} is the FLOAT 0.1): the Cypher {@code =} never
-   * calls a text equal to a number without a declaration, and a number met with a FLOAT is keyed by its decimal form already.
+   * What the planner knows of the FLOAT declarations a side of the key reads (#15778). A FLOAT declaration reads a text as the float
+   * it rounds to ({@code '0.1000000001'} is the FLOAT 0.1), and only a declaration makes the Cypher {@code =} call a text equal to a
+   * number. A FLOAT met as a value is keyed by its value in every mode, and a double by the float it narrows to, see
+   * {@link #canonicalValue(Object, FloatReading)}.
    */
   public enum FloatReading {
-    /** No side reads a property a type declares FLOAT: a text is keyed as {@link #canonicalValue} keys it. */
+    /** No side reads a property a type declares FLOAT: the text of an integer keeps its exact key. */
     NONE,
     /**
-     * One side reads a property every type its node can be declares FLOAT, so that side holds FLOATs only: a text and a double of
-     * either side are keyed by the float they round to, through its decimal form, which is the key of the FLOAT they equal.
+     * One side reads a property every type its node can be declares FLOAT. That side holds FLOATs, and whatever it held before the
+     * declaration, which converts nothing: every number and number-shaped text of either side is keyed by the float it narrows to.
      */
     DECLARED,
     /**
-     * A side may read a property declared FLOAT, and may read others: a text whose float reading differs from its double reading
-     * ({@code '0.1000000001'}, a number of 9 digits or more) is {@link #UNHASHABLE}, and every other text keeps its key.
+     * A side may read a property declared FLOAT, and may read others: the text of an integer that its float reading does not read
+     * back ({@code '123456789'}, a number of 9 digits or more) is {@link #UNHASHABLE}, every other value keeps its key.
      */
     POSSIBLE
   }
@@ -170,10 +177,29 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   }
 
   /**
-   * The value two values the Cypher {@code =} calls equal share. Numbers compare as doubles, a Float through its
-   * decimal form, and minus zero equals zero; graph elements compare by identity.
+   * The value two values the Cypher {@code =} calls equal share, for a key that meets no FLOAT declaration: see
+   * {@link #canonicalValue(Object, FloatReading)}.
    */
   public static Object canonicalValue(final Object value) {
+    return canonicalValue(value, FloatReading.NONE);
+  }
+
+  /**
+   * The value two values the Cypher {@code =} calls equal share, or {@link #NO_MATCH} / {@link #UNHASHABLE}. Graph elements compare
+   * by identity, minus zero equals zero. A FLOAT equals the integer of its decimal form and every double that narrows to it
+   * ({@code Type.floatEqualsDouble}), whatever the declaration says, since a declaration added after the data converts nothing
+   * (#15778). So:
+   * <ul>
+   * <li>a FLOAT is keyed by its value ({@link #floatKey}), a double (or a decimal, or the text of one) by the float it narrows to: the
+   * key of every FLOAT it equals;</li>
+   * <li>an integer keeps its exact key, so 14155552671 and 14155552672 stay apart, except under {@link FloatReading#DECLARED}, where
+   * it is keyed by the float it narrows to too;</li>
+   * <li>a double with an integral value that its float narrowing does not read back equals an integer in one bucket and a FLOAT in
+   * another: it is {@link #UNHASHABLE}, as is a double on the midpoint of two floats, which a text or a decimal can round to either
+   * of them.</li>
+   * </ul>
+   */
+  public static Object canonicalValue(final Object value, final FloatReading reading) {
     if (value == null)
       return NO_MATCH;
     if (value instanceof String string) {
@@ -183,14 +209,10 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
       // A property declared STRING holds the text of a number or a boolean written into it, which = finds again with that
       // number or boolean (issue #9695): such a text shares their key. Two texts that differ but spell the same number
       // ('5', '5.0') share it too, which only lets through a pair the comparison above the join then rejects
-      return textKey(string);
+      return textKey(string, reading);
     }
-    if (value instanceof Number number) {
-      final double d = number instanceof Float f ? Type.widenFloat(f) : number.doubleValue();
-      if (Double.isNaN(d))
-        return NO_MATCH;
-      return d == 0.0 ? 0.0 : d;
-    }
+    if (value instanceof Number number)
+      return numberKey(number, reading);
     if (value instanceof Boolean)
       return value;
     if (value instanceof Identifiable identifiable) {
@@ -200,58 +222,83 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     return UNHASHABLE;
   }
 
-  /**
-   * {@link #canonicalValue(Object)} of a key whose texts can meet a FLOAT, see {@link FloatReading} (#15778). With
-   * {@link FloatReading#DECLARED} a text and a double are keyed by the float they round to: a FLOAT equals a double that narrows to
-   * it, and a FLOAT declaration reads a text as the float it rounds to, so both land in the bucket of that FLOAT. The integers keep
-   * their key, which is the one of the FLOAT they equal: {@code =} reads a FLOAT against an integer through its decimal form.
-   */
-  public static Object canonicalValue(final Object value, final FloatReading reading) {
-    if (reading == FloatReading.DECLARED) {
-      if (value instanceof String text && !RID.is(text))
-        return floatTextKey(text);
-      if (value instanceof Double d) {
-        if (d.isNaN())
-          return NO_MATCH;
-        final double widened = Type.widenFloat(d.floatValue());
-        return widened == 0.0 ? 0.0 : widened;
-      }
-      return canonicalValue(value);
+  private static Object numberKey(final Number number, final FloatReading reading) {
+    if (number instanceof Float f)
+      return f.isNaN() ? NO_MATCH : floatKey(f);
+    if (number instanceof Double d)
+      return doubleKey(d, reading == FloatReading.DECLARED);
+    if (number instanceof BigDecimal decimal) {
+      final double d = decimal.doubleValue();
+      // the decimal narrows to a FLOAT on its own (Type.narrowsTo), which can differ from the narrowing of its double on a midpoint
+      return isFloatMidpoint(d) ? UNHASHABLE : doubleKey(d, reading == FloatReading.DECLARED);
     }
-    final Object key = canonicalValue(value);
-    // A text a FLOAT declaration may read as another number than its double: no bucket holds both, it is paired with every row
-    if (reading == FloatReading.POSSIBLE && value instanceof String text && key instanceof Double d && floatTextKey(text) instanceof Double f
-        && f.doubleValue() != d.doubleValue())
-      return UNHASHABLE;
-    return key;
+    return integerKey(number.doubleValue(), number.floatValue(), reading == FloatReading.DECLARED);
+  }
+
+  /** The key of an integer of value {@code d} that narrows to {@code f}: exact, or the decimal form of {@code f} under DECLARED. */
+  private static Object integerKey(final double d, final float f, final boolean declared) {
+    if (d == 0.0)
+      return 0.0;
+    if (!declared || Math.abs(d) <= EXACT_FLOAT_INTEGER)
+      return d;
+    return floatKey(f);
   }
 
   /**
-   * The key of a text a FLOAT declaration reads: the decimal form of the float {@code Float.parseFloat} reads it as, edge whitespace
-   * trimmed as the declaration does, when its shape is the one of a number; {@link #canonicalValue(Object)} otherwise (a text that
-   * reads as NaN, a boolean, a word), which no FLOAT equals.
+   * The key of a FLOAT, and of every value that narrows to it: its own value, which a double holds exactly, so nothing is allocated.
+   * Past 2^24 a float is an integer and equals the integer of its decimal form ({@link Type#widenFloat}: 33554448f equals
+   * 33554450), which is then its key, so an integer meets it in its exact bucket.
    */
-  private static Object floatTextKey(final String text) {
-    if (!readsAsDouble(text))
-      return canonicalValue(text);
-    final float f = Float.parseFloat(text.trim()); // the shape was checked: this cannot throw
-    if (Float.isNaN(f))
-      return canonicalValue(text);
-    final double widened = Type.widenFloat(f);
-    return widened == 0.0 ? 0.0 : widened;
+  private static double floatKey(final float f) {
+    if (f == 0.0f)
+      return 0.0;
+    return Math.abs(f) > EXACT_FLOAT_INTEGER && !Float.isInfinite(f) ? Type.widenFloat(f) : f;
+  }
+
+  /** The key of a double: the decimal form of the float it narrows to, see {@link #canonicalValue(Object, FloatReading)}. */
+  private static Object doubleKey(final double d, final boolean declared) {
+    if (Double.isNaN(d))
+      return NO_MATCH;
+    if (d == 0.0)
+      return 0.0;
+    final boolean integral = d == Math.rint(d);
+    // a float holds such an integer exactly, and its decimal form is that integer
+    if (integral && Math.abs(d) <= EXACT_FLOAT_INTEGER)
+      return d;
+    final float f = (float) d;
+    // past the range of a float no FLOAT equals the double (an infinity keeps its key, the one of a FLOAT infinity)
+    if (Float.isInfinite(f))
+      return d;
+    final double key = floatKey(f);
+    // an integral double equals the integer of its value, whose exact key is not the one of the FLOAT it narrows to
+    return integral && !declared && key != d ? UNHASHABLE : key;
+  }
+
+  /**
+   * Whether a double lies on the midpoint of two adjacent floats, the one double whose narrowing can differ from the narrowing of
+   * the text or the decimal it was read from: every other double rounds to the float its source rounds to, because the midpoint
+   * between them would be a nearer double.
+   */
+  static boolean isFloatMidpoint(final double d) {
+    final float f = (float) d;
+    if (f == d || Double.isNaN(d))
+      return false;
+    if (Float.isInfinite(f))
+      return Math.abs(d) == FLOAT_OVERFLOW_THRESHOLD;
+    final float other = d > f ? Math.nextUp(f) : Math.nextDown(f);
+    return ((double) f + (double) other) / 2.0 == d;
   }
 
   /**
    * The key of a text out of the canonical shape of a number or a boolean: the text itself, unless a declaration of a number or a
    * boolean reads it as one of its values ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} or {@code '1.5e0'} as
    * DOUBLE, see {@code InlineProperties}), when the Cypher {@code =} with the declared-type conversion can call it equal to a value of
-   * another key: then it is hashed as the value it reads as ({@code Double.parseDouble}, or the boolean in any case), so it lands in
-   * the bucket of the values it can equal, and the comparison above the join rejects the other pairs of that bucket ({@code '+1'}
-   * against a STRING {@code '1'}), as it does for {@code '5'} against {@code '5.0'} (#15778). A text that reads as NaN equals no
-   * number and keeps its own key. Whether a text is a number is decided by its shape first, so {@code '1st'} or a UUID keeps its own
-   * key and nothing is parsed for it, and a parse never throws.
+   * another key: then it is hashed as the value it reads as, so it lands in the bucket of the values it can equal, and the comparison
+   * above the join rejects the other pairs of that bucket ({@code '+1'} against a STRING {@code '1'}), as it does for {@code '5'}
+   * against {@code '5.0'} (#15778). A text that reads as NaN equals no number and keeps its own key. Whether a text is a number is
+   * decided by its shape first, so {@code '1st'} or a UUID keeps its own key and nothing is parsed for it, and a parse never throws.
    */
-  private static Object otherTextKey(final String text) {
+  private static Object otherTextKey(final String text, final FloatReading reading) {
     final String trimmed = text.trim();
     if (trimmed.isEmpty())
       return text;
@@ -261,10 +308,50 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
       return Boolean.FALSE;
     if (!readsAsDouble(trimmed))
       return text;
+    // a sign and digits: the shape an integer declaration reads
+    final int start = trimmed.charAt(0) == '+' || trimmed.charAt(0) == '-' ? 1 : 0;
+    if (digits(trimmed, start) == trimmed.length())
+      return integerTextKey(trimmed, start, reading);
     final double d = Double.parseDouble(trimmed); // the shape was checked: this cannot throw
     if (Double.isNaN(d))
       return text;
-    return d == 0.0 ? 0.0 : d;
+    return doubleTextKey(d, reading);
+  }
+
+  /**
+   * The key of the text of an integer ({@code [sign] digits} from {@code start} on): exact, as an integer is; under
+   * {@link FloatReading#DECLARED} the decimal form of the float a FLOAT declaration reads it as; under {@link FloatReading#POSSIBLE}
+   * exact when that float reads back as the same number, {@link #UNHASHABLE} otherwise, since a FLOAT declaration and an integer one
+   * read it into two buckets. Up to 18 digits are read as a long, without a parse.
+   */
+  private static Object integerTextKey(final String text, final int start, final FloatReading reading) {
+    final int length = text.length();
+    final double d;
+    final float f;
+    if (length - start <= 18) {
+      long value = 0;
+      for (int k = start; k < length; k++)
+        value = value * 10 + (text.charAt(k) - '0');
+      if (text.charAt(0) == '-')
+        value = -value;
+      d = value;
+      f = value;
+    } else {
+      d = Double.parseDouble(text); // the shape was checked: this cannot throw
+      if (reading != FloatReading.NONE && isFloatMidpoint(d))
+        return UNHASHABLE;
+      f = (float) d;
+    }
+    if (reading != FloatReading.POSSIBLE)
+      return integerKey(d, f, reading == FloatReading.DECLARED);
+    final Object exact = integerKey(d, f, false);
+    return Math.abs(d) <= EXACT_FLOAT_INTEGER || floatKey(f) == d ? exact : UNHASHABLE;
+  }
+
+  /** The key of the text of a double that is no integer's text: its double's key, or {@link #UNHASHABLE} on a float midpoint. */
+  private static Object doubleTextKey(final double d, final FloatReading reading) {
+    // Float.parseFloat of the text can round the other way than the narrowing of its double
+    return isFloatMidpoint(d) ? UNHASHABLE : doubleKey(d, reading == FloatReading.DECLARED);
   }
 
   /**
@@ -329,52 +416,44 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   }
 
   /**
-   * The key of a text: the key of the number or boolean it spells, or the text itself. A text is only parsed when it has
-   * the exact shape of a number's text ({@code -?digits(.digits)?(E-?digits)?}, what a number is stored as), so an
-   * ordinary text costs a character scan that stops at the first character out of place and never a thrown exception,
-   * and an integer's digits are read as a long without a parse at all.
+   * The key of a text: the key of the number or boolean it spells, or the text itself. A text is only parsed when it has the shape of
+   * a number's text, so an ordinary text costs a character scan that stops at the first character out of place and never a thrown
+   * exception, and an integer's digits are read as a long without a parse at all.
    */
-  private static Object textKey(final String text) {
+  private static Object textKey(final String text, final FloatReading reading) {
     final int length = text.length();
     if (length == 0)
       return text;
     final char first = text.charAt(0);
     if (first == 't' && text.equals("true") || first == 'f' && text.equals("false"))
       return Boolean.valueOf(text);
-    if (text.equals("Infinity") || text.equals("-Infinity"))
-      return Double.parseDouble(text);
+    if (text.equals("Infinity"))
+      return Double.POSITIVE_INFINITY;
+    if (text.equals("-Infinity"))
+      return Double.NEGATIVE_INFINITY;
 
     final int start = first == '-' ? 1 : 0;
     int i = digits(text, start);
     if (i == start)
-      return otherTextKey(text); // no leading digit
-    final int integralEnd = i;
-    if (i < length && text.charAt(i) == '.') {
+      return otherTextKey(text, reading); // no leading digit
+    if (i == length)
+      return integerTextKey(text, start, reading);
+    if (text.charAt(i) == '.') {
       final int fraction = digits(text, i + 1);
       if (fraction == i + 1)
-        return otherTextKey(text); // a dot with no digit after it
+        return otherTextKey(text, reading); // a dot with no digit after it
       i = fraction;
     }
     if (i < length && text.charAt(i) == 'E') {
       final int exponentStart = i + 1 < length && text.charAt(i + 1) == '-' ? i + 2 : i + 1;
       final int exponent = digits(text, exponentStart);
       if (exponent == exponentStart)
-        return otherTextKey(text); // an E with no digit after it
+        return otherTextKey(text, reading); // an E with no digit after it
       i = exponent;
     }
     if (i != length)
-      return otherTextKey(text);
-
-    final double d;
-    if (integralEnd == length && length - start <= 18) {
-      // Up to 18 digits always fit a long; the key of a number is its double, like canonicalValue's
-      long value = 0;
-      for (int k = start; k < length; k++)
-        value = value * 10 + (text.charAt(k) - '0');
-      d = start == 1 ? -(double) value : (double) value;
-    } else
-      d = Double.parseDouble(text); // the shape was checked: this cannot throw
-    return d == 0.0 ? 0.0 : d;
+      return otherTextKey(text, reading);
+    return doubleTextKey(Double.parseDouble(text), reading); // the shape was checked: this cannot throw
   }
 
   /** The index just past the run of decimal digits starting at {@code from}. */

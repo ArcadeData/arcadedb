@@ -23,9 +23,12 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
+import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.ListIndexExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.PropertyReadExpression;
@@ -753,7 +756,7 @@ final class DisconnectedPatternJoinPlanner {
     if (!(expression instanceof PropertyReadExpression))
       return NO_FLOAT;
     if (!(expression instanceof PropertyAccessExpression access))
-      return anyFloatDeclaration(null) ? SOME_FLOAT : NO_FLOAT;
+      return anyFloatDeclaration(propertyNameRead(expression)) ? SOME_FLOAT : NO_FLOAT;
     final String name = access.getPropertyName();
     final LogicalNode node = logicalPlan.getPatternNode(access.getVariableName());
     if (node == null || node.getLabels().isEmpty())
@@ -779,6 +782,16 @@ final class DisconnectedPatternJoinPlanner {
     if (floats == 0)
       return NO_FLOAT;
     return others == 0 ? ALL_FLOAT : SOME_FLOAT;
+  }
+
+  /** The name of the property a read other than {@code n.p} reads when the query spells it ({@code a.link.p}, {@code n['p']}); else null. */
+  private static String propertyNameRead(final Expression expression) {
+    if (expression instanceof ChainedPropertyAccessExpression chained)
+      return chained.getPropertyName();
+    if (expression instanceof ListIndexExpression index && index.getIndexExpression() instanceof LiteralExpression literal
+        && literal.getValue() instanceof String name)
+      return name;
+    return null;
   }
 
   /** Whether a type declares the property FLOAT, or any property when the name is null. */

@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -109,7 +110,7 @@ class EquiJoinKeyTest {
   void aTextIsKeyedByItsFloatReadingWhereAFloatDeclarationReadsIt() {
     final EquiJoinKey.FloatReading declared = EquiJoinKey.FloatReading.DECLARED;
     final Object tenth = EquiJoinKey.canonicalValue(0.1f, declared);
-    assertThat(tenth).isEqualTo(0.1);
+    assertThat(tenth).isEqualTo((double) 0.1f);
     for (final Object value : List.of("0.1000000001", " 0.1000000001", "+0.1000000001", "1.000000001e-1", "0.1000000001f", "0.1",
         0.1000000001, 0.1))
       assertThat(EquiJoinKey.canonicalValue(value, declared)).as("'%s'", value).isEqualTo(tenth);
@@ -118,19 +119,69 @@ class EquiJoinKeyTest {
     assertThat(EquiJoinKey.canonicalValue("x", declared)).isEqualTo("x");
     assertThat(EquiJoinKey.canonicalValue("NaN", declared)).isEqualTo("NaN");
     assertThat(EquiJoinKey.canonicalValue(Double.NaN, declared)).isSameAs(EquiJoinKey.NO_MATCH);
-    assertThat(EquiJoinKey.canonicalValue(123456789L, declared)).isEqualTo(123456789.0);
+    // a FLOAT declaration added after the data converts nothing: an integer is keyed by its float too, as the double of its value
+    assertThat(EquiJoinKey.canonicalValue(123456789L, declared)).isEqualTo(EquiJoinKey.canonicalValue(1.23456792E8f, declared))
+        .isEqualTo(EquiJoinKey.canonicalValue(123456789.0, declared));
+    assertThat(EquiJoinKey.canonicalValue(new BigDecimal("0.1000000001"), declared)).isEqualTo(tenth);
     assertThat(EquiJoinKey.canonicalValue("#1:0", declared)).isSameAs(EquiJoinKey.UNHASHABLE);
 
+    // the text of an integer a FLOAT reads apart from its value meets an integer and a FLOAT in two buckets
     final EquiJoinKey.FloatReading possible = EquiJoinKey.FloatReading.POSSIBLE;
-    for (final String text : List.of("0.1000000001", "+123456789", "123456789", "+14155552671", "1e39"))
+    for (final String text : List.of("+123456789", "123456789", "+14155552671"))
       assertThat(EquiJoinKey.canonicalValue(text, possible)).as("'%s'", text).isSameAs(EquiJoinKey.UNHASHABLE);
-    assertThat(EquiJoinKey.canonicalValue("0.1", possible)).isEqualTo(0.1);
+    assertThat(EquiJoinKey.canonicalValue("0.1000000001", possible)).isEqualTo(tenth);
+    assertThat(EquiJoinKey.canonicalValue("0.1", possible)).isEqualTo(tenth);
     assertThat(EquiJoinKey.canonicalValue(" 42", possible)).isEqualTo(42.0);
+    assertThat(EquiJoinKey.canonicalValue("16777216", possible)).isEqualTo(16777216.0);
     assertThat(EquiJoinKey.canonicalValue("30d", possible)).isEqualTo(30.0);
     assertThat(EquiJoinKey.canonicalValue("TRUE", possible)).isEqualTo(true);
-    assertThat(EquiJoinKey.canonicalValue(0.1000000001, possible)).isEqualTo(0.1000000001);
+    assertThat(EquiJoinKey.canonicalValue(123456789L, possible)).isEqualTo(123456789.0);
 
-    // no declaration: a phone number keeps its double key, never unhashable
-    assertThat(EquiJoinKey.canonicalValue("+14155552671", EquiJoinKey.FloatReading.NONE)).isEqualTo(14155552671.0);
+    // no declaration: a phone number keeps its exact key, never unhashable
+    final EquiJoinKey.FloatReading none = EquiJoinKey.FloatReading.NONE;
+    assertThat(EquiJoinKey.canonicalValue("+14155552671", none)).isEqualTo(14155552671.0);
+    assertThat(EquiJoinKey.canonicalValue(14155552671L, none)).isEqualTo(14155552671.0);
+  }
+
+  /**
+   * In every mode a double is keyed by the float it narrows to, the key of a FLOAT it equals, also one no type declares; a double of
+   * an integral value that float does not read back equals an integer in another bucket, and is unhashable (#15778).
+   */
+  @Test
+  void aDoubleIsKeyedByTheFloatItNarrowsTo() {
+    for (final EquiJoinKey.FloatReading reading : EquiJoinKey.FloatReading.values()) {
+      assertThat(EquiJoinKey.canonicalValue(0.1000000001, reading)).as("%s", reading).isEqualTo(EquiJoinKey.canonicalValue(0.1f, reading));
+      assertThat(EquiJoinKey.canonicalValue(1.5, reading)).isEqualTo(1.5);
+      assertThat(EquiJoinKey.canonicalValue(16777216.0, reading)).isEqualTo(16777216.0);
+      assertThat(EquiJoinKey.canonicalValue(-0.0, reading)).isEqualTo(0.0);
+      assertThat(EquiJoinKey.canonicalValue(1e300, reading)).isEqualTo(1e300);
+      assertThat(EquiJoinKey.canonicalValue(Double.POSITIVE_INFINITY, reading)).isEqualTo(
+          EquiJoinKey.canonicalValue(Float.POSITIVE_INFINITY, reading));
+      assertThat(EquiJoinKey.canonicalValue(Double.NaN, reading)).isSameAs(EquiJoinKey.NO_MATCH);
+      assertThat(EquiJoinKey.canonicalValue("1.000000001e-1", reading)).isEqualTo((double) 0.1f);
+    }
+    assertThat(EquiJoinKey.canonicalValue(123456789.0, EquiJoinKey.FloatReading.NONE)).isSameAs(EquiJoinKey.UNHASHABLE);
+    assertThat(EquiJoinKey.canonicalValue(123456789.0, EquiJoinKey.FloatReading.POSSIBLE)).isSameAs(EquiJoinKey.UNHASHABLE);
+    // 123456790 is the decimal form of the float it narrows to, so the integer and the FLOAT share its key
+    assertThat(EquiJoinKey.canonicalValue(123456790.0, EquiJoinKey.FloatReading.NONE)).isEqualTo(123456790.0);
+  }
+
+  /** A double on the midpoint of two floats can come from a text or a decimal that rounds to either of them: it is unhashable. */
+  @Test
+  void aValueOnAFloatMidpointIsUnhashable() {
+    // 1 + 2^-24 lies halfway between 1f and the next float
+    final double midpoint = 1.0 + Math.ulp(1.0f) / 2.0;
+    assertThat(EquiJoinKey.isFloatMidpoint(midpoint)).isTrue();
+    assertThat(EquiJoinKey.isFloatMidpoint(1.0)).isFalse();
+    assertThat(EquiJoinKey.isFloatMidpoint(0.1)).isFalse();
+    assertThat(EquiJoinKey.isFloatMidpoint(Math.nextUp(midpoint))).isFalse();
+    // a text a little above the midpoint, whose double is the midpoint: Float.parseFloat rounds it up, the double's narrowing to even
+    final String text = new BigDecimal(midpoint).add(new BigDecimal("1e-30")).toPlainString();
+    assertThat(Double.parseDouble(text)).isEqualTo(midpoint);
+    assertThat(Float.parseFloat(text)).isNotEqualTo((float) Double.parseDouble(text));
+    for (final EquiJoinKey.FloatReading reading : EquiJoinKey.FloatReading.values()) {
+      assertThat(EquiJoinKey.canonicalValue(text, reading)).as("%s", reading).isSameAs(EquiJoinKey.UNHASHABLE);
+      assertThat(EquiJoinKey.canonicalValue(new BigDecimal(text), reading)).as("%s", reading).isSameAs(EquiJoinKey.UNHASHABLE);
+    }
   }
 }

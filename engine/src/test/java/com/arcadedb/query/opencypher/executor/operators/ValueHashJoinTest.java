@@ -169,7 +169,7 @@ class ValueHashJoinTest extends TestHelper {
   /**
    * A key whose build side holds FLOATs only, as a property every type declares FLOAT does, keys a text and a double by the float
    * they round to: '0.1000000001', ' 0.1000000001', '+123456789' and the double 0.1000000001 land in the bucket of the FLOAT they
-   * equal, and nowhere else (#15778). Keyed by their double reading, as without the declaration, they met no row.
+   * equal, and nowhere else (#15778).
    */
   @Test
   void aFloatDeclaredKeyPairsTheTextsAndDoublesThatRoundToItsFloats() {
@@ -184,12 +184,11 @@ class ValueHashJoinTest extends TestHelper {
     final EquiJoinKey key = EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk"));
     assertThat(pairs(leftRows, rightRows, key.withFloatReading(EquiJoinKey.FloatReading.DECLARED))).containsExactlyInAnyOrder("0-0",
         "1-0", "2-0", "3-0", "4-0", "5-1", "6-1", "7-0");
-    // without the declaration the texts and the double are keyed by their double reading and meet no FLOAT
-    assertThat(pairs(leftRows, rightRows, key)).isEmpty();
-    // a side that may read a FLOAT declaration pairs the texts its float reading tells apart with every row, the others with their bucket
+    // without the declaration a double and the text of one still narrow to the FLOAT, the text of an integer keeps its exact key
+    assertThat(pairs(leftRows, rightRows, key)).containsExactlyInAnyOrder("0-0", "1-0", "2-0", "3-0", "4-0", "7-0");
+    // a side that may read a FLOAT declaration pairs the text of an integer its float reads apart with every row
     assertThat(pairs(leftRows, rightRows, key.withFloatReading(EquiJoinKey.FloatReading.POSSIBLE))).containsExactlyInAnyOrder("0-0",
-        "0-1", "0-2", "1-0", "1-1", "1-2", "2-0", "2-1", "2-2", "3-0", "3-1", "3-2", "4-0", "4-1", "4-2", "5-0", "5-1", "5-2", "6-0",
-        "6-1", "6-2", "10-0", "10-1", "10-2");
+        "1-0", "2-0", "3-0", "4-0", "5-0", "5-1", "5-2", "6-0", "6-1", "6-2", "7-0", "10-0", "10-1", "10-2");
   }
 
   // The pairs of a join on one key that decides nothing: every pair it hands out is one it formed
