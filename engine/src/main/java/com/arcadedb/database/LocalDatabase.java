@@ -3972,8 +3972,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (index == null)
         return;
       try {
-        if (index.isValid())
-          DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index);
+        if (index.isValid() && !DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index))
+          // No room in the queue of the worker, or a backup suspends the flush: kept for the next end of an exclusive lock or of a
+          // recording session rather than waited for here, on the thread of the schema change
+          refusedCompactions.add(index);
       } catch (final RuntimeException e) {
         // Dropped meanwhile, or the database is closing: never a failure of the schema change that just ended
         LogManager.instance().log(this, Level.FINE, "Cannot schedule again the compaction of index '%s': %s", null, index.getName(),

@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
+import com.arcadedb.database.async.DatabaseAsyncTask;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PageManagerFlushThread;
 import com.arcadedb.index.IndexInternal;
@@ -195,6 +196,54 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
 
     for (final IndexInternal bucketIndex : kept.getIndexesOnBuckets())
       local().retryCompaction(bucketIndex);
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(RECORDS);
+  }
+
+  /** A retry the workers have no room for is kept, and scheduled again when the next exclusive lock is released. */
+  @Test
+  void aRetryTheWorkersHaveNoRoomForIsKept() throws Exception {
+    // One worker with a queue of two, from the executor the reopened database creates
+    GlobalConfiguration.ASYNC_WORKER_THREADS.setValue(1);
+    GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE.setValue(2);
+    reopenDatabase();
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+    final DatabaseAsyncExecutorImpl async = (DatabaseAsyncExecutorImpl) database.async();
+
+    final CountDownLatch wedged = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    try {
+      async.scheduleTask(0, new DatabaseAsyncTask() {
+        @Override
+        public void execute(final DatabaseAsyncExecutorImpl.AsyncThread asyncThread, final DatabaseInternal db) {
+          wedged.countDown();
+          awaitLatch(release);
+        }
+
+        @Override
+        public boolean requiresActiveTx() {
+          return false;
+        }
+      }, true, 0);
+      awaitLatch(wedged);
+      int queued = 0;
+      while (async.scheduleTask(0, new NoOpTask(), false, 0))
+        ++queued;
+      assertThat(queued).as("the queue of the only worker is full").isPositive();
+
+      for (final IndexInternal bucketIndex : kept.getIndexesOnBuckets())
+        local().retryCompaction(bucketIndex);
+    } finally {
+      release.countDown();
+    }
+    assertThat(async.waitCompletion(HANG.toMillis())).isTrue();
+    assertThat(filesOf(kept)).as("nothing was compacted while the queue was full").isEqualTo(oldFiles);
+
+    local().executeInWriteLock(() -> null);
 
     awaitCompacted(kept, oldFiles);
     assertThat(kept.countEntries()).isEqualTo(RECORDS);
@@ -482,6 +531,18 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
 
   private LocalDatabase local() {
     return (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
+  }
+
+  private static class NoOpTask implements DatabaseAsyncTask {
+    @Override
+    public void execute(final DatabaseAsyncExecutorImpl.AsyncThread asyncThread, final DatabaseInternal db) {
+      // NO ACTIONS
+    }
+
+    @Override
+    public boolean requiresActiveTx() {
+      return false;
+    }
   }
 
   @FunctionalInterface

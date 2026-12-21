@@ -1382,20 +1382,28 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    *
    * @param database the database the index belongs to, whichever wrapper it is served through
    * @param index    the index that crossed its compaction threshold
+   *
+   * @return what {@link #compact(IndexInternal)} returns, {@code true} when the database is closing: nothing to ask again then
    */
-  public static void compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
+  public static boolean compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
     // The embedded instance, as Profiler does: scheduling background work of the engine is not a client request, so the
     // client gates of the wrappers do not apply to it
     if (database.getEmbedded() instanceof final LocalDatabase local) {
       final DatabaseAsyncExecutorImpl executor = local.getAsyncUnlessClosing();
       if (executor != null)
-        executor.compact(index);
+        return executor.compact(index);
     }
+    return true;
   }
 
-  public void compact(final IndexInternal index) {
+  /**
+   * @return {@code false} when the compaction of the index is not going to run and asking again later can change that: the queue of
+   * the worker is full, the executor is shut down, or a backup suspends the flush. {@code true} when it is queued now, or when one is
+   * already scheduled or running, which is the compaction asked for
+   */
+  public boolean compact(final IndexInternal index) {
     if (!index.scheduleCompaction())
-      return;
+      return !database.getPageManager().isPageFlushingSuspended(database);
 
     // scheduleCompaction() has reserved the index (AVAILABLE -> COMPACTION_SCHEDULED) and only the compaction
     // itself gives that back. So when nothing is going to run it, hand it back here: a full worker queue answers
@@ -1433,6 +1441,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
             IndexInternal.INDEX_STATUS.AVAILABLE);
     }
+    return scheduled;
   }
 
   /**
