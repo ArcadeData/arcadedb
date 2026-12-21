@@ -24,12 +24,19 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -272,6 +279,64 @@ class TypeModifierTest extends TestHelper {
     assertThat(label.getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
     // taking it away stays allowed
     label.setCustomValue(TypeModifier.CUSTOM_KEY, null);
+  }
+
+  @Test
+  void aModifierStoredOnATimeSeriesTypeStillLoadsAndIsIgnored() throws Exception {
+    command("sql", "CREATE TIMESERIES TYPE metrics TIMESTAMP ts FIELDS (label STRING) SHARDS 1");
+    database.close();
+
+    // A schema written before the setter refused the declaration: edit the file, the setter paths cannot write it any more
+    final Path schemaFile = Path.of(database.getDatabasePath(), "schema.json");
+    final JSONObject schema = new JSONObject(Files.readString(schemaFile));
+    final JSONObject label = schema.getJSONObject("types").getJSONObject("metrics").getJSONObject("properties").getJSONObject("label");
+    label.put("custom", new JSONObject().put(TypeModifier.CUSTOM_KEY, "3"));
+    Files.writeString(schemaFile, schema.toString());
+
+    // the load succeeds and warns once, naming the statement that removes the value
+    final com.arcadedb.log.Logger original = LogManager.instance().getLogger();
+    final List<String> warnings = new CopyOnWriteArrayList<>();
+    LogManager.instance().setLogger(new com.arcadedb.log.Logger() {
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+          final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6,
+          final Object arg7, final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12,
+          final Object arg13, final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
+        log(requester, level, message, exception, context, new Object[] { arg1, arg2, arg3, arg4, arg5, arg6 });
+      }
+
+      @Override
+      public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
+          final Object... args) {
+        if (level == Level.WARNING)
+          warnings.add(args == null || args.length == 0 ? message : String.format(message, args));
+        original.log(requester, level, message, exception, context, args);
+      }
+
+      @Override
+      public void flush() {
+        original.flush();
+      }
+    });
+    try {
+      reopenDatabase();
+    } finally {
+      LogManager.instance().setLogger(original);
+    }
+    assertThat(warnings).filteredOn(w -> w.contains("metrics.label")).singleElement().asString()
+        .contains("ALTER PROPERTY `metrics`.`label` CUSTOM arcadedb_typeModifier = null");
+    final Property loaded = database.getSchema().getType("metrics").getProperty("label");
+    assertThat(loaded.getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("3");
+
+    // nothing applies it: a sample longer than the stored limit is written
+    database.transaction(() -> database.command("sql", "INSERT INTO metrics SET ts = 1000, label = 'longer than three'").close());
+    try (final ResultSet rs = database.query("sql", "SELECT label FROM metrics")) {
+      assertThat(rs.next().<String>getProperty("label")).isEqualTo("longer than three");
+    }
+
+    // and the remedy the warning names removes it
+    command("sql", "ALTER PROPERTY metrics.label CUSTOM arcadedb_typeModifier = null");
+    assertThat(database.getSchema().getType("metrics").getProperty("label").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
   }
 
   @Test

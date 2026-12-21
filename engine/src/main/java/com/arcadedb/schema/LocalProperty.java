@@ -595,8 +595,16 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    * stored without a modifier. Not for the load: a value a schema file already holds is kept, and refuses the writes that meet it.
    */
   private void checkTypeModifierAccepted(final String key, final Object value) {
-    if (value == null || !TypeModifier.CUSTOM_KEY.equals(key) || owner.getSchema().getEmbedded().isReadingFromFile())
+    if (value == null || !TypeModifier.CUSTOM_KEY.equals(key))
       return;
+    if (owner.getSchema().getEmbedded().isReadingFromFile()) {
+      // A schema written before the setter refused it still opens: the value is kept, nothing applies it, and the load says how to remove it
+      if (owner instanceof LocalTimeSeriesType)
+        LogManager.instance().log(this, Level.WARNING, "The custom value '%s' stored on property '%s.%s' has no effect, because the type is a "
+            + "TIMESERIES type and its samples are stored without a modifier. Remove it with ALTER PROPERTY `%s`.`%s` CUSTOM %s = null",
+            key, owner.getName(), name, owner.getName(), name, key);
+      return;
+    }
     if (owner instanceof LocalTimeSeriesType)
       throw new SchemaException("Cannot set the custom value '" + key + "' on property '" + owner.getName() + "." + name
           + "' because the type is a TIMESERIES type: the samples are stored without a modifier, so it would have no effect");
