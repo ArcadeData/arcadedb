@@ -372,7 +372,9 @@ class CypherIndexSeekPlanningTest {
           { "CALL { RETURN 1 AS one } MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "OPTIONAL MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "UNWIND $xs AS x MATCH (n:T {a: x}) RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
-          { "UNWIND $xs AS x MATCH (n:T) WHERE n.a = x RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) } };
+          { "UNWIND $xs AS x MATCH (n:T) WHERE n.a = x RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
+          // an OPTIONAL MATCH keeps the statement on the steps, which seek the prefix with the value of each row
+          { "UNWIND $xs AS x MATCH (n:T {a: x}) OPTIONAL MATCH (n)-[:NONE]->(z) RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) } };
       for (final Object[] testCase : cases) {
         @SuppressWarnings("unchecked")
         final Map<String, Object> params = (Map<String, Object>) testCase[1];
@@ -380,7 +382,7 @@ class CypherIndexSeekPlanningTest {
         assertThat(values(query, params)).as(query).containsExactly(7, 57, 107, 157);
         // A MATCH after an UNWIND seeks the prefix once per row on the optimizer (#15778)
         assertThat(profile(query, params)).as(query)
-            .contains(query.startsWith("UNWIND") ? "IndexNestedLoopJoin(n:T) [index=T[a,b], a=x]" : PREFIX_SEEK);
+            .contains(query.startsWith("UNWIND") && !query.contains("OPTIONAL") ? "IndexNestedLoopJoin(n:T) [index=T[a,b], a=x]" : PREFIX_SEEK);
       }
     }
 

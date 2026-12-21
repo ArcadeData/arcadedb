@@ -172,6 +172,26 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   }
 
   /**
+   * The key of a text out of the canonical shape of a number or a boolean: the text itself, unless a declaration of a number or a
+   * boolean could read it as one of its values ({@code '+1'} as INTEGER, {@code 'TRUE'} as BOOLEAN, {@code ' 1.5'} or
+   * {@code '1.5e0'} as DOUBLE, see {@code InlineProperties}), when the Cypher {@code =} with the declared-type conversion can call it
+   * equal to a value of another key: then it cannot be hashed, and the comparison decides (#15778).
+   */
+  private static Object otherTextKey(final String text) {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty())
+      return text;
+    if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed))
+      return UNHASHABLE;
+    final int start = trimmed.charAt(0) == '-' || trimmed.charAt(0) == '+' ? 1 : 0;
+    if (start == trimmed.length())
+      return text;
+    final char first = trimmed.charAt(start);
+    return first >= '0' && first <= '9' || first == '.' || trimmed.startsWith("NaN", start) || trimmed.startsWith("Infinity", start) ?
+        UNHASHABLE : text;
+  }
+
+  /**
    * The key of a text: the key of the number or boolean it spells, or the text itself. A text is only parsed when it has
    * the exact shape of a number's text ({@code -?digits(.digits)?(E-?digits)?}, what a number is stored as), so an
    * ordinary text costs a character scan that stops at the first character out of place and never a thrown exception,
@@ -190,23 +210,23 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
     final int start = first == '-' ? 1 : 0;
     int i = digits(text, start);
     if (i == start)
-      return text; // no leading digit
+      return otherTextKey(text); // no leading digit
     final int integralEnd = i;
     if (i < length && text.charAt(i) == '.') {
       final int fraction = digits(text, i + 1);
       if (fraction == i + 1)
-        return text; // a dot with no digit after it
+        return otherTextKey(text); // a dot with no digit after it
       i = fraction;
     }
     if (i < length && text.charAt(i) == 'E') {
       final int exponentStart = i + 1 < length && text.charAt(i + 1) == '-' ? i + 2 : i + 1;
       final int exponent = digits(text, exponentStart);
       if (exponent == exponentStart)
-        return text; // an E with no digit after it
+        return otherTextKey(text); // an E with no digit after it
       i = exponent;
     }
     if (i != length)
-      return text;
+      return otherTextKey(text);
 
     final double d;
     if (integralEnd == length && length - start <= 18) {

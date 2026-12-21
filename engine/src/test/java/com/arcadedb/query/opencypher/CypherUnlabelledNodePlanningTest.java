@@ -521,6 +521,14 @@ class CypherUnlabelledNodePlanningTest {
       final String withRow = "WITH 5 AS k MATCH (x)-[r:OF]->(:Doc {key: k}) RETURN x.i AS i";
       assertThat(lineOf(profile(withRow, Map.of()), "IndexNestedLoopJoin")).contains(":Doc) [index=Doc[key], key=k]");
       assertThat(ints(withRow, Map.of())).containsExactlyInAnyOrder(5, 15, 25, 35, 45, 55);
+
+      // an OPTIONAL MATCH keeps the statement on the steps, which start from the Doc once per row
+      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH (x)-[:NONE]->(z) RETURN x.i AS i";
+      final String stepPlan = profile(onTheSteps, params);
+      assertThat(stepPlan).doesNotContain("Cost-Based");
+      assertThat(stepPlan.indexOf(":Doc)")).as(stepPlan).isLessThan(stepPlan.indexOf("MATCH RELATIONSHIP"));
+      assertThat(lineOf(stepPlan, ":Doc)")).as(stepPlan).contains("[index:").matches(".*, 2 rows\\)$");
+      assertThat(ints(onTheSteps, params)).containsExactlyInAnyOrderElementsOf(ints(query, params));
     }
 
     // Regression: #12149

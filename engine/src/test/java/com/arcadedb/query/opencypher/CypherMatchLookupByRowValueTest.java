@@ -55,7 +55,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * The fixture:
  * <pre>
  * T (id unique index):      id 1 'a' ref 2, id 2 'b' ref 3, id 3 'c' ref 1, id 4 'ab' ref 4, id 5 'x5' ref 99, 'none' without id
- * U (no index):             id 1 'a' code '1', id 2 'b', id 3 'c', 'none' without id
+ * U (no index):             id 1 'a' code '1' flag true v 1.5, id 2 'b', id 3 'c', 'none' without id
  * C (index on k1, k2):      (1, 1), (1, 2), (2, 1), 'none' without keys
  * S (code index):           'a1', '1', 'b2', 'none' without code
  * P (partitioned on tenant, no index): 'a', 'b', 'c'
@@ -190,6 +190,17 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   static final Pin TEXT_AGAINST_NUMBER_NO_INDEX = new Pin("""
       UNWIND ['1', '3'] AS k
       MATCH (n:U {id: k}) RETURN k, n.name""", "1-a", "3-c");
+  // Texts a declaration reads as one of its values though they are not in the shape a value is stored as: the hash join cannot key
+  // them, the comparison with the declared-type conversion decides
+  static final Pin TEXTS_A_DECLARATION_READS_NO_INDEX = new Pin("""
+      UNWIND ['+1', '1', '01', ' 2'] AS k
+      MATCH (n:U {id: k}) RETURN k, n.name""", "+1-a", "1-a", "01-a");
+  static final Pin BOOLEAN_TEXTS_NO_INDEX = new Pin("""
+      UNWIND ['TRUE', 'true', 'False', 'yes'] AS k
+      MATCH (n:U {flag: k}) RETURN k, n.name""", "TRUE-a", "true-a");
+  static final Pin DOUBLE_TEXTS_NO_INDEX = new Pin("""
+      UNWIND [' 1.5', '1.5', '+1.5', '1.5e0', '15E-1', '.15e1', 'x1.5'] AS k
+      MATCH (n:U {v: k}) RETURN k, n.name""", " 1.5-a", "1.5-a", "+1.5-a", "1.5e0-a", "15E-1-a", ".15e1-a");
   static final Pin TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX = new Pin("""
       UNWIND ['1', '3'] AS k
       MATCH (n:U) WHERE n.id = k RETURN k, n.name""", "1-a", "3-c");
@@ -226,7 +237,8 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       RANGE_BOTH_BOUNDS, STARTS_WITH, STARTS_WITH_NO_INDEX, DISJUNCTION, NO_LABEL, LABEL_DISJUNCTION, RECORD_ID, ELEMENT_ID, FREE_HOP,
       BOUND_AND_FREE, TWO_FREE_PARTS, KEYED_BY_ANOTHER, THREE_SEGMENTS, KEYS_OF_SEVERAL_KINDS, NULL_KEY, LIST_KEY, MAP_KEY,
       NUMBER_AGAINST_TEXT, TEXT_AGAINST_NUMBER, KEYS_OF_SEVERAL_KINDS_NO_INDEX, TEXT_AGAINST_NUMBER_NO_INDEX,
-      TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX, NUMBER_AGAINST_TEXT_NO_INDEX, RANGE_OVER_MANY_ROWS, STARTS_WITH_OVER_MANY_ROWS, DUPLICATE_KEYS, NO_INPUT_ROWS, NO_MATCHING_NODE, CONSTANT_PARTITION_KEY);
+      TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX, NUMBER_AGAINST_TEXT_NO_INDEX, TEXTS_A_DECLARATION_READS_NO_INDEX, BOOLEAN_TEXTS_NO_INDEX,
+      DOUBLE_TEXTS_NO_INDEX, RANGE_OVER_MANY_ROWS, STARTS_WITH_OVER_MANY_ROWS, DUPLICATE_KEYS, NO_INPUT_ROWS, NO_MATCHING_NODE, CONSTANT_PARTITION_KEY);
 
   @Override
   protected void beginTest() {
@@ -238,6 +250,8 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE U");
     database.command("sql", "CREATE PROPERTY U.id INTEGER");
     database.command("sql", "CREATE PROPERTY U.code STRING");
+    database.command("sql", "CREATE PROPERTY U.flag BOOLEAN");
+    database.command("sql", "CREATE PROPERTY U.v DOUBLE");
     database.command("sql", "CREATE VERTEX TYPE C");
     database.command("sql", "CREATE PROPERTY C.k1 INTEGER");
     database.command("sql", "CREATE PROPERTY C.k2 INTEGER");
@@ -271,7 +285,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       t(4, "ab", 4);
       t(5, "x5", 99);
       database.newVertex("T").set("name", "none").save();
-      database.newVertex("U").set("id", 1).set("name", "a").set("code", "1").save();
+      database.newVertex("U").set("id", 1).set("name", "a").set("code", "1").set("flag", true).set("v", 1.5).save();
       database.newVertex("U").set("id", 2).set("name", "b").save();
       database.newVertex("U").set("id", 3).set("name", "c").save();
       database.newVertex("U").set("name", "none").save();
@@ -353,10 +367,17 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
   @Test
   void aKeyWithoutIndexProbesOneScan() {
     for (final Pin pin : List.of(NO_INDEX, TEXT_AGAINST_NUMBER_NO_INDEX, TEXT_AGAINST_NUMBER_IN_A_WHERE_NO_INDEX,
-        NUMBER_AGAINST_TEXT_NO_INDEX, KEYS_OF_SEVERAL_KINDS_NO_INDEX))
+        NUMBER_AGAINST_TEXT_NO_INDEX, KEYS_OF_SEVERAL_KINDS_NO_INDEX, TEXTS_A_DECLARATION_READS_NO_INDEX, BOOLEAN_TEXTS_NO_INDEX,
+        DOUBLE_TEXTS_NO_INDEX))
       assertThat(explain(pin.query())).as(pin.query()).contains("ValueHashJoin").contains("NodeByLabelScan(n:U)")
           .doesNotContain("[build=left]");
     assertPins(NO_INDEX);
+  }
+
+  /** A text a declaration reads as one of its values finds the node through the hash join as on the steps. */
+  @Test
+  void aTextTheDeclarationReadsIsFoundThroughTheHashJoin() {
+    assertPins(TEXTS_A_DECLARATION_READS_NO_INDEX, BOOLEAN_TEXTS_NO_INDEX, DOUBLE_TEXTS_NO_INDEX);
   }
 
   /** Nothing keys the node: the input rows are crossed with the type. */
