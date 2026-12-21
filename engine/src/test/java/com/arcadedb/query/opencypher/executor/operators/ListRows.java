@@ -33,6 +33,8 @@ final class ListRows extends AbstractPhysicalOperator {
   private final List<Result> rows;
   int executions;
   int pulled;
+  /** The most rows of one execution the consumer knew of: a hasNext() answered true counts the row it announces, as next() does. */
+  int asked;
 
   ListRows(final double estimatedCost, final List<Map<String, Object>> values) {
     super(estimatedCost, values.size());
@@ -49,7 +51,10 @@ final class ListRows extends AbstractPhysicalOperator {
 
       @Override
       public boolean hasNext() {
-        return next < rows.size();
+        if (next >= rows.size())
+          return false;
+        asked = Math.max(asked, next + 1);
+        return true;
       }
 
       @Override

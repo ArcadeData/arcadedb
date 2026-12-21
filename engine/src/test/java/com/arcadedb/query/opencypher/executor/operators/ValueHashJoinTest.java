@@ -46,8 +46,9 @@ class ValueHashJoinTest extends TestHelper {
 
     final int[] executions = new int[1];
     assertThat(run(3L, true, executions)).containsExactlyElementsOf(buffered);
-    // the build that overflowed, then once for each probe row with a key: not for l2, whose null key equals nothing
-    assertThat(executions[0]).isEqualTo(4);
+    // the stream to l1, whose table overflowed, then once for each later probe row with a key: not for l2, whose null key equals
+    // nothing
+    assertThat(executions[0]).isEqualTo(3);
   }
 
   @Test
@@ -55,6 +56,10 @@ class ValueHashJoinTest extends TestHelper {
     assertThatThrownBy(() -> run(3L, false, null)).isInstanceOf(HeapLimitExceededException.class);
   }
 
+  /**
+   * Within the budget the right side is read once: the stream to the first probe row fills the table the later ones are paired with,
+   * and the join never asks for a second probe row before it has paired the first one (#15778).
+   */
   @Test
   void withinTheBudgetTheRightSideIsExecutedOnce() {
     final int[] executions = new int[1];
@@ -62,17 +67,45 @@ class ValueHashJoinTest extends TestHelper {
     assertThat(executions[0]).isEqualTo(1);
   }
 
+  /** A LIMIT met on the first probe row stops the reading of both sides: the right one where the row was found (#15778). */
+  @Test
+  void aLimitMetOnTheFirstProbeRowStopsTheReading() {
+    final ListRows left = new ListRows(1, List.of(row("l", 1, "lk", 2), row("l", 2, "lk", 1)));
+    final ListRows right = new ListRows(10, List.of(row("r", 1, "rk", 1), row("r", 2, "rk", 2), row("r", 3, "rk", 1),
+        row("r", 4, "rk", 2)));
+    final ValueHashJoin join = new ValueHashJoin(left, right,
+        new EquiJoinKey[] { EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk")) }, 100, 4, null, false);
+    join.setReexecuteRightPastBudget(true);
+
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    try (final ResultSet rs = join.execute(context, 100)) {
+      assertThat(rs.hasNext()).isTrue();
+      assertThat(rs.next().<Integer>getProperty("r")).isEqualTo(2);
+    }
+    assertThat(left.asked).isEqualTo(1);
+    assertThat(right.pulled).isEqualTo(2);
+  }
+
+  /** A join whose right side may not be executed again builds its table first, as before. */
+  @Test
+  void withoutTheModeTheRightSideIsExecutedOnce() {
+    final int[] executions = new int[1];
+    assertThat(run(100L, false, executions)).hasSize(8);
+    assertThat(executions[0]).isEqualTo(1);
+  }
+
   /**
-   * One probe row is compared with the right rows as they stream, read once, with no table and so no budget of one (#15778); a
+   * One probe row is compared with the right rows as they stream, read once, the table passing its budget on the way (#15778); a
    * probe row whose key equals nothing does not read them at all.
    */
   @Test
   void oneProbeRowStreamsTheRightSide() {
     final int[] executions = new int[1];
-    assertThat(run(List.of(row("l", 1, "lk", 1)), 3L, false, executions)).containsExactly("1-1", "1-3", "1-4");
+    assertThat(run(List.of(row("l", 1, "lk", 1)), 3L, true, executions)).containsExactly("1-1", "1-3", "1-4");
     assertThat(executions[0]).isEqualTo(1);
 
-    assertThat(run(List.of(row("l", 1, "lk", null)), 3L, false, executions)).isEmpty();
+    assertThat(run(List.of(row("l", 1, "lk", null)), 3L, true, executions)).isEmpty();
     assertThat(executions[0]).isEqualTo(0);
   }
 
@@ -100,6 +133,8 @@ class ValueHashJoinTest extends TestHelper {
         final int l = row.getProperty("l");
         // the probe side is never read ahead of the row being joined
         assertThat(left.pulled).isEqualTo(l);
+        // nor asked whether a further row is there: a LIMIT met on this row must not drive the left side on (#15778)
+        assertThat(left.asked).isEqualTo(l);
         rows.add(l + "-" + row.getProperty("r"));
       }
     } finally {

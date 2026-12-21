@@ -126,8 +126,6 @@ public class CartesianProduct extends AbstractPhysicalOperator {
       private Result pendingRight;
       /** Whether the buffer passed its budget: the right side is then streamed, and executed again for each left row. */
       private boolean overflowed = false;
-      /** Whether the left side has one row: the right side is then read once and streamed, never buffered. */
-      private boolean oneLeftRow = false;
 
       @Override
       public boolean hasNext() {
@@ -194,18 +192,6 @@ public class CartesianProduct extends AbstractPhysicalOperator {
        * second and later left rows.
        */
       private Result nextRight() {
-        if (oneLeftRow) {
-          // The row a right-first probe buffered comes first, then the rest of the right side, held nowhere
-          while (rightIndex < rightBuffer.size()) {
-            final Result buffered = rightBuffer.get(rightIndex++);
-            if (buffered != null)
-              return buffered;
-          }
-          if (rightResults != null && rightResults.hasNext())
-            return rightResults.next();
-          closeRight();
-          return null;
-        }
         if (overflowed) {
           if (rightResults != null && rightResults.hasNext())
             return rightResults.next();
@@ -287,8 +273,6 @@ public class CartesianProduct extends AbstractPhysicalOperator {
           return;
         }
         currentLeft = leftResults.next();
-        // One left row replays nothing: the right side is streamed to it, which spares the buffer and its heap accounting
-        oneLeftRow = !leftResults.hasNext();
 
         if (!rightFirst || overflowed)
           rightResults = right.execute(ctx, n);

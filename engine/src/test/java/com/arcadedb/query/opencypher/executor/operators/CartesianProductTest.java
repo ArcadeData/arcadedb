@@ -57,17 +57,19 @@ class CartesianProductTest extends TestHelper {
 
   @Test
   void withinTheBudgetTheRightSideIsExecutedOnce() {
-    final int[] executions = new int[1];
-    assertThat(run(false, 100L, true, executions)).hasSize(15);
-    assertThat(executions[0]).isEqualTo(1);
-  }
-
-  /** One left row replays nothing: the right side is read once and streamed, so no budget of a buffer applies (#15778). */
-  @Test
-  void oneLeftRowStreamsTheRightSide() {
     for (final boolean rightFirst : new boolean[] { false, true }) {
       final int[] executions = new int[1];
-      assertThat(run(rightFirst, 1, 3L, false, executions)).as("right first: %s", rightFirst)
+      assertThat(run(rightFirst, 100L, true, executions)).as("right first: %s", rightFirst).hasSize(15);
+      assertThat(executions[0]).as("right first: %s", rightFirst).isEqualTo(1);
+    }
+  }
+
+  /** One left row past the budget: the rows the buffer could not hold are streamed to it, and the right side is read once (#15778). */
+  @Test
+  void oneLeftRowPastTheBudgetReadsTheRightSideOnce() {
+    for (final boolean rightFirst : new boolean[] { false, true }) {
+      final int[] executions = new int[1];
+      assertThat(run(rightFirst, 1, 3L, true, executions)).as("right first: %s", rightFirst)
           .containsExactly("1-1", "1-2", "1-3", "1-4", "1-5");
       assertThat(executions[0]).as("right first: %s", rightFirst).isEqualTo(1);
     }
@@ -97,6 +99,8 @@ class CartesianProductTest extends TestHelper {
         final Result row = rs.next();
         final int l = row.getProperty("l");
         assertThat(left.pulled).isEqualTo(l);
+        // nor asked whether a further row is there: a LIMIT met on this row must not drive the left side on (#15778)
+        assertThat(left.asked).isEqualTo(l);
         rows.add(l + "-" + row.getProperty("r"));
       }
     } finally {

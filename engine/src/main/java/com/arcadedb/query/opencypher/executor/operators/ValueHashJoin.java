@@ -131,6 +131,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       private boolean finished    = false;
       /** Whether the table passed its budget: the right input is then executed again for each probe row. */
       private boolean   overflowed;
+      /** Whether the right input is streamed to the first probe row, filling the table as it is read. */
+      private boolean   streamingFirstProbe;
       private ResultSet rightAgain;
       private Object    probeKey;
 
@@ -195,48 +197,61 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           return;
         }
 
-        Result firstProbe = null;
-        if (!buildLeft) {
-          firstProbe = probeResults.next();
-          if (!probeResults.hasNext()) {
-            // One probe row: the right input is read once and compared with it as it streams, with no table to build
-            overflowed = true;
-            startProbe(firstProbe);
-            return;
+        if (reexecuteRightPastBudget && !buildLeft) {
+          // The first probe row is paired as the right input streams, which fills the table on the way: a LIMIT met on that row
+          // stops the reading, and the probe side is never asked for a row before it is needed (#15778)
+          streamingFirstProbe = true;
+          currentProbe = probeResults.next();
+          probeKey = probeKey();
+          // A probe row no key equals pairs with nothing: the table is then built when a second probe row arrives
+          if (probeKey != EquiJoinKey.NO_MATCH) {
+            newTable();
+            rightAgain = right.execute(context, nRecords);
           }
+          return;
         }
 
+        build();
+        if (!overflowed && buildRows.size() == 0)
+          finish();
+      }
+
+      private void newTable() {
         // The rows and the hash table over them are charged to one operation, released with the buffer
         joinLimit = OperationHeapLimit.of(context, "hash join");
-        final OperationHeapLimit limit = joinLimit;
-        buildRows = new RowBuffer(compactAfterRows > 0 ? context.getDatabase() : null, limit, compactAfterRows);
+        buildRows = new RowBuffer(compactAfterRows > 0 ? context.getDatabase() : null, joinLimit, compactAfterRows);
         rowsByKey = new HashMap<>();
         unhashableRows = new IntList();
+      }
 
+      // Adds a build row of the key given to the table; a row no key equals is never paired, and left out
+      private void addToTable(final Result row, final Object key) {
+        if (key == EquiJoinKey.NO_MATCH)
+          return;
+        final int index = buildRows.size();
+        buildRows.add(row);
+        if (key == EquiJoinKey.UNHASHABLE) {
+          unhashableRows.add(index);
+          joinLimit.charge(Integer.BYTES);
+        } else {
+          final int sizeBefore = rowsByKey.size();
+          rowsByKey.merge(key, index, ValueHashJoin::appendRow);
+          if (rowsByKey.size() > sizeBefore)
+            // A new key: the table grew by an entry
+            joinLimit.charge(HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.OBJECT_BYTES + HeapEstimator.estimate(key));
+          else
+            joinLimit.charge(Integer.BYTES);
+        }
+      }
+
+      private void build() {
+        newTable();
         final ResultSet buildResults = (buildLeft ? child : right).execute(context, nRecords);
         try {
           while (buildResults.hasNext()) {
             guard.check();
             final Result row = buildResults.next();
-            final Object key = EquiJoinKey.canonicalKey(keys, buildLeft, row, context);
-            // A build row no key equals is never paired
-            if (key == EquiJoinKey.NO_MATCH)
-              continue;
-
-            final int index = buildRows.size();
-            buildRows.add(row);
-            if (key == EquiJoinKey.UNHASHABLE) {
-              unhashableRows.add(index);
-              limit.charge(Integer.BYTES);
-            } else {
-              final int sizeBefore = rowsByKey.size();
-              rowsByKey.merge(key, index, ValueHashJoin::appendRow);
-              if (rowsByKey.size() > sizeBefore)
-                // A new key: the table grew by an entry
-                limit.charge(HeapEstimator.HASH_ENTRY_BYTES + HeapEstimator.OBJECT_BYTES + HeapEstimator.estimate(key));
-              else
-                limit.charge(Integer.BYTES);
-            }
+            addToTable(row, EquiJoinKey.canonicalKey(keys, buildLeft, row, context));
           }
         } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
           releaseBuffer();
@@ -249,23 +264,25 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         } finally {
           buildResults.close();
         }
+      }
 
-        if (!overflowed && buildRows.size() == 0) {
-          finish();
+      /** Adds a row of the stream to the first probe row to the table, until the table passes its budget. */
+      private void fillTable(final Result row, final Object key) {
+        if (overflowed)
           return;
-        }
-        // The probe row read to tell one probe row from many is paired first
-        if (firstProbe != null) {
-          if (overflowed)
-            startProbe(firstProbe);
-          else {
-            currentProbe = firstProbe;
-            selectCandidates(probeKey());
-          }
+        try {
+          addToTable(row, key);
+        } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
+          // Past the budget: every later probe row reads the right input again
+          releaseBuffer();
+          overflowed = true;
+        } catch (final RuntimeException e) {
+          releaseBuffer();
+          throw e;
         }
       }
 
-      // Past the budget, or with one probe row: the right input is read again for this probe row, unless no key equals it
+      // Past the budget, or for the first probe row: the right input is read again for this probe row, unless no key equals it
       private void startProbe(final Result probe) {
         currentProbe = probe;
         probeKey = probeKey();
@@ -275,7 +292,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
 
       // Walks forward to the next (probe, build) pair of the same key the pair filter accepts
       private boolean advance() {
-        if (overflowed)
+        if (overflowed || streamingFirstProbe)
           return advanceExecutingRightAgain();
         while (!finished) {
           if (currentProbe != null) {
@@ -314,6 +331,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
               guard.check();
               final Result buildRow = rightAgain.next();
               final Object buildKey = EquiJoinKey.canonicalKey(keys, false, buildRow, context);
+              if (streamingFirstProbe)
+                fillTable(buildRow, buildKey);
               if (buildKey == EquiJoinKey.NO_MATCH)
                 continue;
               if (probeKey != EquiJoinKey.UNHASHABLE && buildKey != EquiJoinKey.UNHASHABLE && !probeKey.equals(buildKey))
@@ -330,6 +349,21 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           if (!probeResults.hasNext()) {
             finish();
             break;
+          }
+          if (streamingFirstProbe) {
+            // A second probe row: the stream to the first one filled the table, or it is built now, unless it passed the budget
+            streamingFirstProbe = false;
+            if (buildRows == null && !overflowed)
+              build();
+            if (!overflowed) {
+              if (buildRows.size() == 0) {
+                finish();
+                break;
+              }
+              currentProbe = probeResults.next();
+              selectCandidates(probeKey());
+              return advance();
+            }
           }
           // A probe row no key equals is paired with nothing: the right input is not read for it
           startProbe(probeResults.next());
