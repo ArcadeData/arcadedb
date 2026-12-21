@@ -84,6 +84,8 @@ public final class FailPoints {
    * read the dirty generation it may have to restore, before any other of its state changes (issue #14339). Reached by every frame.
    */
   public static final String SCHEMA_FRAME_AFTER_CLAIM    = "schema.frame.afterClaim";
+  /** An index a truncate dropped is about to be created again from its definition, once per definition tried (issue #14339). */
+  public static final String SCHEMA_BEFORE_PENDING_INDEX_REBUILD = "schema.beforePendingIndexRebuild";
 
   /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
   public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";

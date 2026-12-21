@@ -746,6 +746,12 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           deferralHeld[0] = false;
         }
 
+        // THE DEFINITION A TRUNCATE KEPT FOR THIS INDEX, OR FOR ONE OF ITS FAMILY ON THESE PROPERTIES, IS REPLACED BY IT: REMOVED IN THE
+        // SAVE THAT PUBLISHES THE INDEX, SO NO schema.json HOLDS BOTH (issue #14339)
+        final TypeIndex built = type.getIndexByProperties(metadata.propertyNames, indexType);
+        if (built != null)
+          schema.pendingIndexCreated(built);
+
         return null;
       })), sortedBuild);
       // The build was refused and the session ended with the replaced index already back (issue #10569): the failure goes out

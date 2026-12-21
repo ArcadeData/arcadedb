@@ -47,6 +47,11 @@ public final class PendingIndexRebuild {
   private static final String PAGE_SIZE       = "pageSize";
   private static final String BUCKET          = "bucket";
   private static final String FAILURE         = "failure";
+  /** The state of the dropped vector index's build, and the name of its file: per index, nothing a new index is created from. */
+  private static final String BUILD_STATE     = "buildState";
+  private static final String FILE_NAME       = "indexName";
+  /** The prefix of the corpus counters of a full-text index, which describe the records of the dropped index. */
+  private static final String FULL_TEXT_STATE = "ft_";
 
   private final String                             name;
   private final JSONObject                         json;
@@ -97,6 +102,7 @@ public final class PendingIndexRebuild {
     final JSONObject json = index.toJSON();
     // the file of one bucket of the type, which the drop removes: nothing a new index is created from
     json.remove(BUCKET);
+    removeRuntimeState(json);
     json.put(TYPE, index.getType().name());
     json.put(TYPE_NAME, index.getTypeName());
     json.put(PROPERTIES, index.getPropertyNames());
@@ -110,6 +116,19 @@ public final class PendingIndexRebuild {
     if (metadata != null && metadata.typeIndexName != null)
       json.put(TYPE_INDEX_NAME, metadata.typeIndexName);
     return new PendingIndexRebuild(index.getName(), json);
+  }
+
+  /**
+   * Takes out of an index's own JSON what describes the index that is dropped rather than the one to create (the vector index's build
+   * state and file name, the full-text corpus counters), so the schema holds only the definition. {@link #create} would not carry them
+   * over anyway: it creates the index from a copy of the metadata, which leaves them out.
+   */
+  private static void removeRuntimeState(final JSONObject json) {
+    json.remove(BUILD_STATE);
+    json.remove(FILE_NAME);
+    for (final String key : List.copyOf(json.keySet()))
+      if (key.startsWith(FULL_TEXT_STATE) && !key.equals(FullTextIndexMetadata.FIELD_ANALYZERS_APPLIED))
+        json.remove(key);
   }
 
   /**

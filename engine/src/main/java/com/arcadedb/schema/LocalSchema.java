@@ -133,6 +133,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -151,6 +152,11 @@ public class LocalSchema implements Schema {
   public static final int                                    SCHEMA_JSON_NESTING_LIMIT     = 1000;
   public static final String                                 CACHED_COUNT_FILE_NAME_LEGACY = "cached-count.json"; // DEPRECATED FROM v25.2.1
   public static final String                                 STATISTICS_FILE_NAME          = "statistics.json";
+  /**
+   * The schema extension that holds the definitions of the indexes a truncate dropped and has not created again (issue #14339),
+   * see {@link PendingIndexRebuilds}. Reserved: {@link #setExtension} refuses it.
+   */
+  public static final String                                 PENDING_INDEX_REBUILD         = "pendingIndexRebuild";
   private static final String                                TYPES                         = "types";
   /**
    * Format version of {@link #STATISTICS_FILE_NAME}, written as a reserved top-level key and bumped whenever a
@@ -511,6 +517,8 @@ public class LocalSchema implements Schema {
    */
   private volatile    Map<String, BackingTypeOwner>         backingTypeOwners             = Map.of();
   protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
+  /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
+  private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
@@ -2301,6 +2309,9 @@ public class LocalSchema implements Schema {
 
   @Override
   public void setExtension(final String name, final JSONObject value) {
+    if (PENDING_INDEX_REBUILD.equals(name))
+      throw new SchemaException("The schema extension '" + name + "' is reserved: it holds the definitions of the indexes a TRUNCATE "
+          + "TYPE has to create again. Use REBUILD INDEX or DROP INDEX on them instead");
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     // Inside a schema recording session, not followed by a bare saveConfiguration(): under HA only the session ships the
     // schema, so the extension existed on the leader alone (issue #9747)
@@ -2310,6 +2321,184 @@ public class LocalSchema implements Schema {
       else
         extensions.put(name, value);
     });
+  }
+
+  /**
+   * Drops the indexes of {@code definitions} and records the definitions under {@link #PENDING_INDEX_REBUILD}, in one schema frame
+   * and so in one save (issue #14339): no {@code schema.json} has the indexes gone and their definitions not recorded. A drop that is
+   * refused leaves the definitions as they were, except those of the indexes it dropped before it failed.
+   */
+  public void dropIndexesKeepingDefinitions(final List<PendingIndexRebuild> definitions) {
+    if (definitions.isEmpty())
+      return;
+
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
+    final List<String> indexNames = new ArrayList<>(definitions.size());
+    for (final PendingIndexRebuild definition : definitions)
+      indexNames.add(definition.name());
+
+    recordFileChanges(() -> {
+      final JSONObject before;
+      synchronized (this) {
+        before = extensions.get(PENDING_INDEX_REBUILD);
+        final PendingIndexRebuilds pending = PendingIndexRebuilds.fromExtension(before);
+        for (final PendingIndexRebuild definition : definitions)
+          pending.add(definition);
+        storePendingIndexRebuilds(pending);
+      }
+      try {
+        dropIndexes(indexNames);
+      } catch (final RuntimeException e) {
+        synchronized (this) {
+          final PendingIndexRebuilds pending = PendingIndexRebuilds.fromExtension(before);
+          for (final PendingIndexRebuild definition : definitions)
+            if (lookupIndex(definition.name()) == null)
+              pending.add(definition);
+          storePendingIndexRebuilds(pending);
+        }
+        throw e;
+      }
+      return null;
+    });
+  }
+
+  /** The definitions of the indexes a truncate dropped and that are not created again yet (issue #14339), failed ones included. */
+  public List<PendingIndexRebuild> getPendingIndexRebuilds() {
+    return readPendingIndexRebuilds().list();
+  }
+
+  /** The definition of the index {@code indexName} a truncate dropped and that is not created again yet, or null. */
+  public PendingIndexRebuild getPendingIndexRebuild(final String indexName) {
+    return readPendingIndexRebuilds().get(indexName);
+  }
+
+  /** Discards the definition of {@code indexName} ({@code DROP INDEX} of an index that waits for its rebuild). Whether there was one. */
+  public boolean forgetPendingIndexRebuild(final String indexName) {
+    if (getPendingIndexRebuild(indexName) == null)
+      return false;
+
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final boolean[] removed = new boolean[1];
+    recordChange(() -> changePendingIndexRebuilds(pending -> removed[0] = pending.remove(indexName)));
+    return removed[0];
+  }
+
+  /**
+   * Creates the indexes of the definitions {@code which} accepts (issue #14339). Each creation removes its definition in its own save.
+   * Skipped: a definition marked as failed, and one a truncate of another thread is running on ({@link #truncateRunning}). Every one is
+   * tried, whatever the ones before did.
+   * <p>
+   * A failure is marked on its definition, with a SEVERE line, and the definition is not tried again by a later call, unless it is one
+   * that a retry can cure: a {@link NeedRetryException} (a leader refusal extends it), a {@link DatabaseIsReadOnlyException}, or any
+   * failure once the database is closed.
+   *
+   * @return the first failure, or null when every definition tried was created
+   */
+  public RuntimeException rebuildPendingIndexes(final Predicate<PendingIndexRebuild> which) {
+    final Thread current = Thread.currentThread();
+    RuntimeException first = null;
+    for (final PendingIndexRebuild definition : getPendingIndexRebuilds()) {
+      if (definition.failure() != null || !which.test(definition))
+        continue;
+      final Thread truncating = runningTruncates.get(definition.name());
+      if (truncating != null && truncating != current)
+        continue;
+
+      try {
+        FailPoints.hit(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD);
+        definition.create(this);
+      } catch (final RuntimeException e) {
+        if (first == null)
+          first = e;
+        if (isRetryableRebuildFailure(e))
+          LogManager.instance().log(this, Level.WARNING,
+              "The index '%s' of type '%s' was not created again after a truncate, it will be tried again: %s", null,
+              definition.name(), definition.typeName(), e.toString());
+        else
+          markPendingIndexRebuildFailed(definition, e);
+      }
+    }
+    return first;
+  }
+
+  /**
+   * Declares the truncate of this thread as running on {@code indexNames} until the answer is closed (issue #14339): meanwhile
+   * {@link #rebuildPendingIndexes} of any other thread skips their definitions, so it does not take the truncate for one a crash ended.
+   */
+  public AutoCloseable truncateRunning(final Collection<String> indexNames) {
+    final Thread current = Thread.currentThread();
+    final List<String> claimed = List.copyOf(indexNames);
+    for (final String indexName : claimed)
+      runningTruncates.put(indexName, current);
+    return () -> {
+      for (final String indexName : claimed)
+        runningTruncates.remove(indexName, current);
+    };
+  }
+
+  /**
+   * Removes the definitions the index just created replaces (issue #14339): called by the frame that creates it, so the removal is
+   * published by the same save as the index.
+   */
+  void pendingIndexCreated(final TypeIndex index) {
+    synchronized (this) {
+      if (!extensions.containsKey(PENDING_INDEX_REBUILD))
+        return;
+    }
+    changePendingIndexRebuilds(
+        pending -> pending.removeReplacedBy(index.getTypeName(), index.getPropertyNames(), index.getType()));
+  }
+
+  private boolean isRetryableRebuildFailure(final Throwable failure) {
+    if (!database.isOpen())
+      return true;
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof NeedRetryException || cause instanceof DatabaseIsReadOnlyException)
+        return true;
+      if (cause.getCause() == cause)
+        break;
+    }
+    return false;
+  }
+
+  private void markPendingIndexRebuildFailed(final PendingIndexRebuild definition, final RuntimeException failure) {
+    final String reason = failure.getMessage() != null ? failure.getMessage() : failure.getClass().getName();
+    LogManager.instance().log(this, Level.SEVERE,
+        "The index '%s' of type '%s' cannot be created again after a truncate, the type is served without it: %s. It is not tried "
+            + "again by itself. Run REBUILD INDEX `%s` to try again once the cause is removed, DROP INDEX `%s` to discard it, or CREATE "
+            + "INDEX of the same kind on the same properties to replace it", failure, definition.name(), definition.typeName(), reason,
+        definition.name(), definition.name());
+    try {
+      recordChange(() -> changePendingIndexRebuilds(pending -> pending.markFailed(definition.name(), reason)));
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot mark the definition of the index '%s' as failed: %s", e,
+          definition.name(), e.getMessage());
+    }
+  }
+
+  /** The definitions held now, a working copy. */
+  private synchronized PendingIndexRebuilds readPendingIndexRebuilds() {
+    return PendingIndexRebuilds.fromExtension(extensions.get(PENDING_INDEX_REBUILD));
+  }
+
+  /**
+   * Applies {@code change} to the definitions held and stores them when it answers true. Called inside the schema frame that publishes
+   * the change, so under the database write lock, and takes this monitor after it: the order every save takes.
+   */
+  private synchronized void changePendingIndexRebuilds(final Predicate<PendingIndexRebuilds> change) {
+    final PendingIndexRebuilds pending = readPendingIndexRebuilds();
+    if (change.test(pending))
+      storePendingIndexRebuilds(pending);
+  }
+
+  /** Replaces the extension by {@code pending}, or removes it when it is empty. A new object, so a copy read before stays as it was. */
+  private synchronized void storePendingIndexRebuilds(final PendingIndexRebuilds pending) {
+    final JSONObject extension = pending.toExtension();
+    if (extension == null)
+      extensions.remove(PENDING_INDEX_REBUILD);
+    else
+      extensions.put(PENDING_INDEX_REBUILD, extension);
   }
 
   @Override
@@ -4227,6 +4416,12 @@ public class LocalSchema implements Schema {
         triggers.remove(trigger.getName());
       }
 
+    // THE DEFINITIONS OF THE INDEXES A TRUNCATE OF THE TYPE HAS STILL TO CREATE AGAIN GO WITH IT, IN THE SAME SAVE (#14339). As late as
+    // the triggers, for the same reason: a step above that fails leaves the type with them
+    final List<String> namesOfTheType = new ArrayList<>(type.getAliases());
+    namesOfTheType.add(type.getName());
+    changePendingIndexRebuilds(pending -> pending.removeType(namesOfTheType));
+
     for (final String alias : type.getAliases())
       typeMap().remove(alias, type);
 
@@ -4946,6 +5141,8 @@ public class LocalSchema implements Schema {
     synchronized (this) {
       for (final TypeNameDependant dependant : getTypeNameDependants())
         dependant.carryTypeRename(this, oldName, newName);
+      // NOT A TypeNameDependant, WHICH WOULD REFUSE DROP TYPE: THE DEFINITIONS A TRUNCATE HOLDS FOLLOW THE TYPE TOO (#14339)
+      changePendingIndexRebuilds(pending -> pending.renameType(oldName, newName));
     }
   }
 
