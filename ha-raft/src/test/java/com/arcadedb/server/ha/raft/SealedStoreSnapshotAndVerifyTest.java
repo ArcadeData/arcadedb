@@ -27,6 +27,7 @@ import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.timeseries.ListedSealedStore;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedInstallLock;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -47,6 +48,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -699,6 +701,29 @@ class SealedStoreSnapshotAndVerifyTest {
           .as("an unlistable directory must not be archived as a database that simply has no sealed stores")
           .hasMessageContaining("unlistable-db")
           .hasMessageContaining("TimeSeries sealed stores");
+    }
+
+    /**
+     * Issue #14339: archiving the configuration off the live files reads {@code schema.json} by its name, and does not list the directory
+     * on the way, so a directory that cannot be listed does not fail it: the listing is the sealed stores' business.
+     */
+    @Test
+    void theLiveConfigurationIsArchivedWithoutListingTheDirectory() throws Exception {
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        final Path directory = Path.of(db.getDatabasePath());
+        final Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(directory);
+        final List<SnapshotManager.ManifestEntry> manifest = new ArrayList<>();
+        Files.setPosixFilePermissions(directory, Set.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
+        try (final ZipOutputStream zip = new ZipOutputStream(new ByteArrayOutputStream())) {
+          assertThat(directory.toFile().list()).as("the fixture: the directory cannot be listed").isNull();
+          SnapshotHttpHandler.addConfigurationToZip(zip, db, null, manifest);
+        } finally {
+          Files.setPosixFilePermissions(directory, permissions);
+        }
+
+        assertThat(manifest.stream().map(SnapshotManager.ManifestEntry::name)).contains(LocalSchema.SCHEMA_FILE_NAME);
+      }
     }
 
     /**

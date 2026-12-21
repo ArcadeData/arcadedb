@@ -1062,16 +1062,20 @@ public class SnapshotHttpHandler implements HttpHandler {
 
   static LiveCapture captureLive(final DatabaseInternal db, final String databaseName) {
     final LocalSchema schema = db.getSchema().getEmbedded();
-    final Path schemaFile = schema.getConfigurationFile().toPath();
     final Map<Path, List<String>> dropsBefore = schema.getPublishedDrops();
-    final byte[] schemaJson;
+    final byte[] schemaJson = readLiveSchemaJson(schema, databaseName);
+    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
+    return new LiveCapture(schemaJson, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
+  }
+
+  /** The live {@code schema.json}, {@code null} when it is missing or a symbolic link (see {@link #addFileToZip}). */
+  private static byte[] readLiveSchemaJson(final LocalSchema schema, final String databaseName) {
+    final Path schemaFile = schema.getConfigurationFile().toPath();
     try {
-      schemaJson = Files.exists(schemaFile) && !Files.isSymbolicLink(schemaFile) ? Files.readAllBytes(schemaFile) : null;
+      return Files.exists(schemaFile) && !Files.isSymbolicLink(schemaFile) ? Files.readAllBytes(schemaFile) : null;
     } catch (final IOException e) {
       throw new DatabaseOperationException("Cannot read the schema of database '" + databaseName + "' to ship it", e);
     }
-    final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJson, dropsBefore, schema.getPublishedDrops());
-    return new LiveCapture(schemaJson, listSealedStoresOrFail(new File(db.getDatabasePath()), leftOut, databaseName));
   }
 
   private static void runHook(final Runnable hook) {
@@ -1289,7 +1293,8 @@ public class SnapshotHttpHandler implements HttpHandler {
    */
   static void addConfigurationToZip(final ZipOutputStream zipOut, final DatabaseInternal db,
       final PageSnapshot snapshot, final List<SnapshotManager.ManifestEntry> manifest) throws Exception {
-    addConfigurationToZip(zipOut, db, snapshot, snapshot != null ? null : captureLive(db, db.getName()).schemaJson(), manifest);
+    addConfigurationToZip(zipOut, db, snapshot, snapshot != null ? null : readLiveSchemaJson(db.getSchema().getEmbedded(), db.getName()),
+        manifest);
   }
 
   /**
