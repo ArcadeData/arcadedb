@@ -30,6 +30,7 @@ import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
@@ -42,6 +43,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
@@ -223,10 +225,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // The parser's own exception carries its kind (a CommandSemanticException is an undefined variable, not a syntax error) and
       // its reason: a wrapper would hide both from every caller that analyzes before executing (an HA follower, apoc.do.when), as
       // the execution path does not (issue #11785). GremlinQueryEngine.analyze() rethrows it the same way
+      e.setCompiledStatement(query);
       throw e;
     } catch (final UnknownProcedureException e) {
       // The procedure a refused subquery body names, which nothing answers: it keeps its kind too, as the execution reports it
       // (issue #13808)
+      e.setCompiledStatement(query);
       throw e;
     } catch (final Exception e) {
       throw new CommandParsingException("Error analyzing Cypher query: " + query, e);
@@ -270,19 +274,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // check below costs no extra lookup. The literals of the text may come back extracted into parameters (issue #8307):
       // they are bound with the caller's, and the plan is cached under the key they were extracted into. EXPLAIN and PROFILE
       // plan the text as written, as SQL's do: their plans are never cached, and they show the values the caller wrote.
-      final Lookup<ParsedQuery> lookup = explain || profile ?
-          database.getCypherStatementCache().getAsWritten(actualQuery) :
-          database.getCypherStatementCache().getParameterized(actualQuery);
+      // The names a function or a procedure call needs are resolved before the idempotency refusal below, which a call of a name
+      // nothing answers would otherwise trip first (issue #13564)
+      final Lookup<ParsedQuery> lookup = compile(query, actualQuery, explain || profile);
       final ParsedQuery parsed = lookup.statement();
       final CypherStatement statement = parsed.statement();
-      // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
-      // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
-      CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-      // A procedure no registry answers is refused when the statement is planned, whether or not a row reaches the CALL: Neo4j
-      // resolves the name while it plans. EXPLAIN never runs the statement (issue #13721), and a misspelt name after a MATCH that
-      // finds nothing otherwise reads as "no data" (issue #13919). Before the idempotency refusal below, which a dotted name nothing
-      // answers would otherwise trip first (issue #13564). The names were collected once at parse time
-      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
 
       // Make any session parameters (SESSION SET) visible to this query as $name.
       final QuerySession session = currentQuerySession();
@@ -333,6 +329,36 @@ public class OpenCypherQueryEngine implements QueryEngine {
   @Override
   public ResultSet query(final String query, final ContextConfiguration configuration, final Object... parameters) {
     return query(query, configuration, convertPositionalParameters(parameters));
+  }
+
+  /**
+   * Compiles the statement before anything of it runs: the parse, and the names its calls need to resolve. A failure here is the
+   * refusal of the text the caller sent, and it is marked as such ({@link ArcadeDBException#setCompiledStatement}, issue #15765):
+   * what it says is built from that text and from the names of the server's functions and procedures, so a surface that conceals
+   * the engine's text in production mode may answer it in full. Nothing raised later, while the statement runs, is marked.
+   *
+   * @param query       the text as the caller gave it, which a refusal remembers
+   * @param actualQuery the text the parser sees: without the comments and the {@code EXPLAIN} or {@code PROFILE} in front of it
+   * @param asWritten   whether the literals stay in the statement ({@code EXPLAIN} and {@code PROFILE} plan the text as written)
+   */
+  private Lookup<ParsedQuery> compile(final String query, final String actualQuery, final boolean asWritten) {
+    try {
+      final Lookup<ParsedQuery> lookup = asWritten ?
+          database.getCypherStatementCache().getAsWritten(actualQuery) :
+          database.getCypherStatementCache().getParameterized(actualQuery);
+      final ParsedQuery parsed = lookup.statement();
+      // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
+      // (issue #11115)
+      CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      // A procedure no registry answers is refused when the statement is planned, whether or not a row reaches the CALL: Neo4j
+      // resolves the name while it plans. EXPLAIN never runs the statement (issue #13721), and a misspelt name after a MATCH that
+      // finds nothing otherwise reads as "no data" (issue #13919). The names were collected once at parse time
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
+      return lookup;
+    } catch (final CommandParsingException | UnknownFunctionException e) {
+      e.setCompiledStatement(query);
+      throw e;
+    }
   }
 
   /**
@@ -387,10 +413,19 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * statement as a write without executing it, such as Bolt in READ access mode: a dotted name no built-in answers counts as a
    * possible write, since it can be a user-defined function (issue #6418), and the refusal would name a write where the mistake
    * is the name (issue #13564). A statement whose names all resolve passes, whatever it writes.
+   * <p>
+   * The refusal is one of the compilation of {@code statement} ({@link ArcadeDBException#setCompiledStatement}, issue #15765).
+   *
+   * @param statement the text the caller gave the engine, which a refusal remembers
    */
-  public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database) {
-    CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-    CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
+  public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database, final String statement) {
+    try {
+      CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
+    } catch (final CommandParsingException | UnknownFunctionException e) {
+      e.setCompiledStatement(statement);
+      throw e;
+    }
   }
 
   /**
@@ -585,19 +620,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // check below costs no extra lookup. The literals of the text may come back extracted into parameters (issue #8307):
       // they are bound with the caller's, and the plan is cached under the key they were extracted into. EXPLAIN and PROFILE
       // plan the text as written, as SQL's do: their plans are never cached, and they show the values the caller wrote.
-      final Lookup<ParsedQuery> lookup = explain || profile ?
-          database.getCypherStatementCache().getAsWritten(actualQuery) :
-          database.getCypherStatementCache().getParameterized(actualQuery);
+      // Nothing of the statement runs before its names are resolved, so no write is made before a refusal
+      final Lookup<ParsedQuery> lookup = compile(query, actualQuery, explain || profile);
       final ParsedQuery parsed = lookup.statement();
       final CypherStatement statement = parsed.statement();
-      // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
-      // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
-      CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-      // A procedure no registry answers is refused when the statement is planned, whether or not a row reaches the CALL: Neo4j
-      // resolves the name while it plans. EXPLAIN never runs the statement (issue #13721), and a misspelt name after a MATCH that
-      // finds nothing otherwise reads as "no data" (issue #13919): nothing of the statement runs first, so no write is made before
-      // the refusal. The names were collected once at parse time
-      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
 
       // Make any session parameters (SESSION SET) visible to this command as $name. Resolve the session
       // once and thread it to the merge, the parameter check and executeSession (avoids repeated
