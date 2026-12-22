@@ -665,24 +665,53 @@ public class BoltStructureMapper {
    * Recursively convert a value read from a Bolt PackStream request into engine-friendly types,
    * decoding temporal structures into {@code java.time} values. Maps and lists are walked so nested
    * parameters are handled too. Non-temporal values are returned unchanged.
+   * <p>
+   * A map or a list is copied only when something inside it changes: the parameters of a request are almost always
+   * plain values, and a bulk write of 500 rows of 1024 floats was copied whole, every map and every list of it, to
+   * hand on the same values (issue #12641).
    */
-  @SuppressWarnings("unchecked")
+  // identity says whether a value was converted: a copy is built only then, and equals() would walk every list of floats
+  @SuppressWarnings({ "unchecked", "PMD.CompareObjectsWithEquals" })
   public static Object fromPackStreamValue(final Object value) {
     if (value instanceof PackStreamReader.StructureValue structure)
       return fromInboundStructure(structure);
 
     if (value instanceof Map<?, ?> map) {
-      final Map<String, Object> converted = new LinkedHashMap<>(map.size());
-      for (final Map.Entry<?, ?> entry : map.entrySet())
-        converted.put(String.valueOf(entry.getKey()), fromPackStreamValue(entry.getValue()));
-      return converted;
+      Map<String, Object> converted = null;
+      int unchanged = 0;
+      for (final Map.Entry<?, ?> entry : map.entrySet()) {
+        final Object item = entry.getValue();
+        final Object convertedItem = fromPackStreamValue(item);
+        if (converted == null) {
+          if (convertedItem == item && entry.getKey() instanceof String) {
+            unchanged++;
+            continue;
+          }
+          // the first entry that changes: the entries before it are copied as they are. They are counted, not compared
+          // with this entry: not every map hands out the same entry object twice
+          converted = new LinkedHashMap<>(map.size());
+          for (final Map.Entry<?, ?> before : map.entrySet()) {
+            if (unchanged-- == 0)
+              break;
+            converted.put((String) before.getKey(), before.getValue());
+          }
+        }
+        converted.put(String.valueOf(entry.getKey()), convertedItem);
+      }
+      return converted != null ? converted : map;
     }
 
     if (value instanceof List<?> list) {
-      final List<Object> converted = new ArrayList<>(list.size());
-      for (final Object item : list)
-        converted.add(fromPackStreamValue(item));
-      return converted;
+      List<Object> converted = null;
+      for (int i = 0; i < list.size(); i++) {
+        final Object item = list.get(i);
+        final Object convertedItem = fromPackStreamValue(item);
+        if (converted == null && convertedItem != item)
+          converted = new ArrayList<>(list);
+        if (converted != null)
+          converted.set(i, convertedItem);
+      }
+      return converted != null ? converted : list;
     }
 
     return value;

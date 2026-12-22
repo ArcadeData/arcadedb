@@ -7,7 +7,7 @@
     </div>
   </div>
 
-  <div class="d-flex" style="flex: 1; min-height: 0;">
+  <div class="d-flex" id="queryLayout" style="flex: 1; min-height: 0;">
     <!-- Icon Sidebar -->
     <div id="queryIconSidebar">
       <button class="icon-sidebar-btn active" data-panel="overview" data-on-click="switchSidebarPanel" data-args='["overview"]' title="Database Overview">
@@ -247,6 +247,13 @@
             <div id="commandProgressLabel" style="font-size: 12px;"></div>
             <div class="progress" style="height: 6px;">
               <div id="commandProgressBar" class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 0%"></div>
+            </div>
+          </div>
+          <div id="queryError" class="query-error" role="alert" style="display: none;">
+            <i class="fa fa-circle-exclamation query-error-icon"></i>
+            <div>
+              <div id="queryErrorTitle" class="query-error-title"></div>
+              <div id="queryErrorMessage" class="query-error-message"></div>
             </div>
           </div>
         </div>

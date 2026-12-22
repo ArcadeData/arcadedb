@@ -28,6 +28,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -312,7 +313,13 @@ public class SQLQueryEngine implements QueryEngine {
    * it (issue #8307): the caller binds {@link Lookup#parameters()} with its own.
    */
   private Lookup<Statement> parseParameterized(final String query) {
-    return database.getStatementCache().getParameterized(query);
+    try {
+      return database.getStatementCache().getParameterized(query);
+    } catch (final CommandParsingException e) {
+      // The refusal of the text the caller sent, which a surface that conceals the engine's text may answer in full (issue #15765)
+      e.setCompiledStatement(query);
+      throw e;
+    }
   }
 
   /** Positional parameters keyed the way every statement keys them: by their position, as a string. */

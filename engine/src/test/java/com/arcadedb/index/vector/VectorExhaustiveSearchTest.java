@@ -620,9 +620,9 @@ class VectorExhaustiveSearchTest extends TestHelper {
     }
   }
 
-  // Regression: #13149
+  // Regression: #13149, #15652
   /**
-   * Control: a BINARY index with a hierarchical graph leaves some of its nodes out of every walk (issue #13128). A batch that
+   * Control: a BINARY index with a hierarchical graph leaves some of its nodes out of the walk (issue #13128). A batch that
    * names every record, half of them without a vector, still has those unreached members to answer, so the scan must run and
    * complete the answer: the cap counts members with a vector, it does not hide them.
    */
@@ -630,7 +630,7 @@ class VectorExhaustiveSearchTest extends TestHelper {
   void aMemberWithAVectorTheWalkDidNotReachStillGetsTheScan() {
     countTheWarnings();
     final Random random = new Random(1);
-    createTypeSparseAllowList("BINARY", true);
+    createTypeWithMembersTheWalkDoesNotReach();
     final Map<RID, float[]> vectors = new HashMap<>();
     final List<RID> all = insertSparse(random, 2200, 50, vectors);
     final LSMVectorIndex index = vectorIndex();
@@ -649,7 +649,7 @@ class VectorExhaustiveSearchTest extends TestHelper {
   void pendingRowsOfTheBatchDoNotHideAMemberTheWalkDidNotReach() {
     countTheWarnings();
     final Random random = new Random(2);
-    createTypeSparseAllowList("BINARY", true);
+    createTypeWithMembersTheWalkDoesNotReach();
     final Map<RID, float[]> vectors = new HashMap<>();
     final List<RID> all = insertSparse(random, 2200, 50, vectors);
     final LSMVectorIndex index = vectorIndex();
@@ -663,19 +663,38 @@ class VectorExhaustiveSearchTest extends TestHelper {
         vectors.put(rid, vector);
         all.add(rid);
       }
+      final long scansBefore = bruteForceScans(index);
       final List<Pair<RID, Float>> answer = index.findNeighborsFromVector(gaussian(random), all.size(), 2000, new HashSet<>(all));
       assertThat(ridsOf(answer)).containsExactlyInAnyOrderElementsOf(vectors.keySet());
+      assertThat(bruteForceScans(index) - scansBefore).as("completed by the scan, the walk alone leaves some out").isPositive();
     } finally {
       database.rollback();
     }
   }
 
   private void createTypeSparseAllowList(final String quantization, final boolean hierarchy) {
+    createTypeSparseAllowList(quantization, hierarchy, 16);
+  }
+
+  private void createTypeSparseAllowList(final String quantization, final boolean hierarchy, final int maxConnections) {
     database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create().createProperty("v", Type.ARRAY_OF_FLOATS);
     database.command("sql",
         "CREATE INDEX ON Doc (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS + ", similarity: 'COSINE', quantization: '"
-            + quantization + "', addHierarchy: " + hierarchy
-            + ", maxConnections: 16, beamWidth: 100, inactivityRebuildTimeoutMs: 3600000}").close();
+            + quantization + "', addHierarchy: " + hierarchy + ", maxConnections: " + maxConnections
+            + ", beamWidth: 100, inactivityRebuildTimeoutMs: 3600000}").close();
+  }
+
+  /**
+   * The index of the two controls: one whose graph walk leaves members out on every run (issue #15652). A BINARY hierarchical
+   * graph usually does, but not always: the graph is built by several threads at once, so which nodes the walk reaches changed
+   * from run to run, and a rare build (one run in 26 in the report) let the walk reach every member. The scan then never ran,
+   * and the control failed on a complete answer. Built by one thread, the graph is the same on every run, and with 8
+   * connections per node instead of 16 its walk leaves hundreds of the 1,100 members out rather than a handful, so the premise
+   * holds by a wide margin on every platform, whatever the float arithmetic does to the graph.
+   */
+  private void createTypeWithMembersTheWalkDoesNotReach() {
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM, 1);
+    createTypeSparseAllowList("BINARY", true, 8);
   }
 
   /** {@code n} records, {@code percentWithVector}% of which carry the vector: the sparse property of the report. */

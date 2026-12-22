@@ -60,6 +60,8 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -148,11 +150,31 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // Raw request body, kept on the exchange for the handlers that need the text rather than the JSONObject
   // parsed from it: the request body is consumed once and cannot be read again from the exchange.
   public static final AttachmentKey<String> RAW_PAYLOAD = AttachmentKey.create(String.class);
+
+  /**
+   * The command text of the request exactly as the caller sent it, put by the handlers that run a command. The position of a
+   * syntax error is where the parser saw it, in a text the server has trimmed and the engine may have stripped further, and
+   * the client wants it in the text it typed: it is rebased onto this one before it is sent (issue #15691).
+   */
+  public static final AttachmentKey<String> COMMAND_TEXT = AttachmentKey.create(String.class);
+  /**
+   * The command text as the server handed it to the engine, put when the handler changed what the caller sent: a script gets
+   * the closing semicolon it lacks. A failure of that statement names this text, not {@link #COMMAND_TEXT}, and is still the
+   * refusal of the caller's own statement (issue #15765).
+   */
+  public static final AttachmentKey<String> ENGINE_COMMAND_TEXT = AttachmentKey.create(String.class);
   /**
    * The id the statement of this request has on the cluster peer that forwarded it here, from
    * {@link LeaderForwardContext#FORWARDED_QUERY_HEADER} under a valid cluster token (issue #9689).
    */
   private static final AttachmentKey<String> FORWARDED_QUERY_ID = AttachmentKey.create(String.class);
+  /**
+   * Set when the principal of this request was resolved from the forwarded-user header under a valid cluster token, rather than
+   * from an {@code Authorization} header (issue #15642). Such a caller has no credential another node could check, so a node that
+   * forwards the request on has to name the principal again: {@link LeaderCommandForwarder} reads this. It is set here, after the
+   * token has been validated, and never derived from the headers by the reader, which would trust a name nothing proved.
+   */
+  static final AttachmentKey<Boolean> PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN = AttachmentKey.create(Boolean.class);
   /**
    * Key under which the HTTP request's {@link Observation.Context} carries the raw request path (issue #7295), so an
    * attached tracer can decide - before any span exists - to leave a request untraced, e.g. the readiness and health
@@ -168,8 +190,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // handling in DatabaseAbstractHandler).
   public static final AttachmentKey<JSONArray> ARRAY_PAYLOAD = AttachmentKey.create(JSONArray.class);
 
-  private static final String AUTHORIZATION_BASIC  = "Basic";
-  private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The two authentication schemes of an Authorization header. Public with hasAuthorizationScheme, so every reader of the
+  // header (the logout handler, the leader forwarder, the gRPC interceptor, the snapshot endpoint) matches them one way
+  public static final String AUTHORIZATION_BASIC  = "Basic";
+  public static final String AUTHORIZATION_BEARER = "Bearer";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
@@ -895,6 +919,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
+          // The Authorization check below is skipped for this request, whatever that header holds: a forward of it must
+          // name this principal too, and not relay a header nobody validated (issue #15642)
+          exchange.putAttachment(PRINCIPAL_NAMED_UNDER_CLUSTER_TOKEN, Boolean.TRUE);
         } else if (authorization == null || authorization.isEmpty()) {
           // Neither a forwarded identity nor credentials of the caller's own: the cluster token proves a
           // hop, it has never been a principal. Refused here rather than falling through, so the answer to
@@ -926,7 +953,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           try {
             final String auth = authorization.getFirst();
 
-            if (auth.startsWith(AUTHORIZATION_BEARER)) {
+            if (hasAuthorizationScheme(auth, AUTHORIZATION_BEARER)) {
               // Bearer token authentication
               final String token = auth.substring(AUTHORIZATION_BEARER.length()).trim();
 
@@ -975,11 +1002,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 user = sessionUser;
               }
 
-            } else if (auth.startsWith(AUTHORIZATION_BASIC)) {
+            } else if (hasAuthorizationScheme(auth, AUTHORIZATION_BASIC)) {
               // Basic authentication
               final String authPairClear;
               try {
-                final String authPairCypher = auth.substring(AUTHORIZATION_BASIC.length() + 1);
+                final String authPairCypher = auth.substring(AUTHORIZATION_BASIC.length()).trim();
                 authPairClear = new String(Base64.getDecoder().decode(authPairCypher), DatabaseFactory.getDefaultCharset());
               } catch (final IllegalArgumentException | IndexOutOfBoundsException e) {
                 // A header the client mistyped is a CLIENT error, answered exactly as a header that decodes to
@@ -1374,6 +1401,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               + ")", bodyTooLarge, String.valueOf(bodyTooLarge.getMaxSize()), ErrorLogKind.USER);
     }
 
+    // 415 Unsupported Media Type: the body declared a Content-Encoding the route does not decode (issue #11509),
+    // which is the status RFC 9110 gives it. Independent of every other arm, like the two above. The codings the
+    // route does decode go in the label, and the one that was declared in exceptionArgs: 'detail' - where the full
+    // sentence lives - is concealed in production mode, and a caller told only "unsupported" cannot correct its
+    // client.
+    final UnsupportedContentEncodingException unsupportedEncoding = firstOf(e, cause,
+        UnsupportedContentEncodingException.class);
+    if (unsupportedEncoding != null)
+      return new ErrorClassification(415,
+          "Unsupported Content-Encoding (this endpoint accepts only " + unsupportedEncoding.getSupported() + ")",
+          unsupportedEncoding, unsupportedEncoding.getDeclared(), ErrorLogKind.USER);
+
     // Before the NeedRetryException arm below, which it extends: the refusal names the leader the caller has to
     // dial instead of merely saying "try again", and the forwarding peer rebuilds the typed exception from it
     // (issue #6191).
@@ -1764,8 +1803,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A value a declared constraint refuses - NOT NULL, a MAX, a REGEXP - or that a listener vetoed (RecordVetoedException):
     // the request is refused, the server is fine. It answered 500 "Internal error" with a stack trace in the log, since no arm
     // named the type (issue #11314). The constraint goes in exceptionArgs, so the Java client rebuilds the kind, and in the
-    // label, which survives production mode where 'detail' is concealed
-    final ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    // label, which survives production mode where 'detail' is concealed. Searched down the whole chain when the classifier finds one
+    // there, as the duplicated key above is: a CREATE INDEX over a stored value too big for an index page fails with it under the
+    // index builder's IndexException and the commit wrapper, and answered 500 while gRPC answered INVALID_ARGUMENT (issue #14927)
+    ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    if (invalid == null && ErrorCategory.of(e) == ErrorCategory.VALIDATION)
+      invalid = CauseChain.find(e, ValidationException.class);
     if (invalid != null) {
       final ValidationException.Kind kind = invalid.getKind();
       return new ErrorClassification(400, kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
@@ -1887,6 +1930,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private void sendMappedErrorResponse(final HttpServerExchange exchange, final Throwable e) {
     final ErrorClassification classification = classifyError(e);
+    rebaseSyntaxErrorPosition(exchange, classification.reported());
     logClassifiedError(classification);
     if (classification.retryAfter() != null && !exchange.isResponseStarted())
       exchange.getResponseHeaders().put(RETRY_AFTER_HEADER, classification.retryAfter());
@@ -2155,6 +2199,28 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
+   * database created again under the name registers its timers again.
+   * <p>
+   * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
+   * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
+   * {@link #UNKNOWN_DB_TAG}: {@link #databaseTag} asks whether the database is there right before the timer is resolved, and
+   * {@link #httpRequestTimer} refuses, on a miss, the name of a request that asked a moment before the drop and resolves its
+   * timer a moment after, by the rule the two other caches follow ({@link DroppedDatabaseMetrics#isDropped}).
+   */
+  public static void removeDatabaseTimers(final String database) {
+    if (DroppedDatabaseMetrics.isReservedDbTag(database))
+      return;
+    HTTP_REQUEST_TIMERS.values().removeIf(timer -> {
+      if (!database.equals(timer.getId().getTag("db")))
+        return false;
+      Metrics.globalRegistry.remove(timer);
+      return true;
+    });
+  }
+
+  /**
    * Returns the bounded {@code method} tag for a request: the method itself when it is one of the standard HTTP
    * methods, {@link #OTHER_METHOD_TAG} for any other token. Idempotent. Package-private for direct unit testing.
    */
@@ -2184,6 +2250,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final Timer cached = HTTP_REQUEST_TIMERS.get(key);
     if (cached != null)
       return cached;
+
+    // The late sample of a request that was tagged with its database right before the database was dropped (issue #15083): it
+    // is counted as databaseTag would have tagged it a moment later. The reserved values are never dropped names, so this
+    // recurses once.
+    if (DroppedDatabaseMetrics.isDropped(db, null))
+      return httpRequestTimer(method, path, status, UNKNOWN_DB_TAG);
 
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))
@@ -3052,9 +3124,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   static boolean authenticationNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
-    // Matched the same way the authentication below does - startsWith, not equalsIgnoreCase on a split scheme - so
-    // the dispatch decision and the branch it is taken for cannot drift apart.
-    return authorization != null && authorization.startsWith(AUTHORIZATION_BASIC);
+    // Matched the same way the authentication below does, so the dispatch decision and the branch it is taken for cannot
+    // drift apart.
+    return authorization != null && hasAuthorizationScheme(authorization, AUTHORIZATION_BASIC);
+  }
+
+  /**
+   * Whether an {@code Authorization} header value uses {@code scheme}: the scheme is a token the value starts with, followed by
+   * whitespace or by nothing, and it is matched without regard to case ({@code RFC 9110 11.1}: "the authentication scheme is
+   * case-insensitive"). {@code startsWith("Basic")} refused {@code basic <credentials>}, which many clients send, as an
+   * unsupported scheme, and took {@code BasicX} for Basic.
+   */
+  public static boolean hasAuthorizationScheme(final String authorization, final String scheme) {
+    final int length = scheme.length();
+    return authorization != null && authorization.regionMatches(true, 0, scheme, 0, length)
+        && (authorization.length() == length || authorization.charAt(length) == ' ' || authorization.charAt(length) == '\t');
   }
 
   /**
@@ -3077,7 +3161,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   boolean sessionTokenNeedsWorkerThread(final HttpServerExchange exchange) {
     final String authorization = exchange.getRequestHeaders().getFirst(Headers.AUTHORIZATION);
-    if (authorization == null || !authorization.startsWith(AUTHORIZATION_BEARER))
+    if (authorization == null || !hasAuthorizationScheme(authorization, AUTHORIZATION_BEARER))
       return false;
     // Read exactly as the Bearer branch of handleRequest reads it, API tokens first.
     final String token = authorization.substring(AUTHORIZATION_BEARER.length()).trim();
@@ -3223,6 +3307,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Whether the body of the failure {@code e} of this request carries the free-form {@code detail}: outside production mode, and
+   * in it when {@code e} is the refusal of the statement the request sent at compilation (it did not parse, or names a function,
+   * a procedure or a variable nothing answers, issue #15765). That message is built from the caller's own text and says what
+   * the caller needs to fix it, so it is answered in every mode, as {@link CommandParsingException#hasPosition the position} of
+   * a syntax error is. A failure raised while the statement runs is not one and stays concealed.
+   */
+  protected boolean isVerbose(final HttpServerExchange exchange, final Throwable e) {
+    return !isProductionMode() || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(COMMAND_TEXT))
+        || ErrorConcealment.isCompileRefusal(e, exchange.getAttachment(ENGINE_COMMAND_TEXT));
+  }
+
+  /**
    * The arithmetic error - a 64-bit overflow or a division by zero (issue #5602) - anywhere in the cause chain, or
    * {@code null} when there is none. Returning the exception itself rather than a boolean lets the caller report
    * ArcadeDB's message ({@code long overflow}) instead of whatever the wrapper happened to say.
@@ -3255,7 +3351,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // Reuse the correlation id already echoed in the response header so operators can cross-reference a
     // concealed production error with the detailed server log entry.
     final String correlationId = exchange.getResponseHeaders().getFirst(REQUEST_ID_HEADER);
-    final String body = buildErrorBody(!isProductionMode(), errorMessage, e, exceptionArgs, correlationId);
+    final String body = buildErrorBody(isVerbose(exchange, e), errorMessage, e, exceptionArgs, correlationId);
 
     if (afterResponse == null) {
       exchange.getResponseSender().send(body);
@@ -3271,6 +3367,17 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
+   * Moves the position of a syntax error from the text the parser saw onto the command text the caller sent, or drops it when it
+   * names no place in that text (a statement a procedure runs from a string): see {@link CommandParsingException#rebaseTo}. A
+   * request that put no command text (an endpoint that runs none) cannot say, so the position is dropped there too.
+   */
+  private static void rebaseSyntaxErrorPosition(final HttpServerExchange exchange, final Throwable reported) {
+    final CommandParsingException syntaxError = reported != null ? CauseChain.find(reported, CommandParsingException.class) : null;
+    if (syntaxError != null && syntaxError.hasPosition())
+      syntaxError.rebaseTo(exchange.getAttachment(COMMAND_TEXT));
+  }
+
+  /**
    * Builds the JSON error body sent to the client. The exception class name ({@code exception}) and the structured
    * {@code exceptionArgs} are a wire contract consumed by the remote Java driver
    * ({@code RemoteHttpComponent.manageException}) and by HA leader-exception reconstruction
@@ -3278,8 +3385,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * duplicate-key details; they are bounded, non-sensitive values and are therefore emitted in every mode. The one
    * exception is the duplicated-key VALUES, which {@code classifyError} replaces in production (issue #7760). Only the
    * free-form cause chain ({@code detail}), which can carry file paths and engine internals, is concealed in
-   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. Package-private for
-   * direct unit testing.
+   * production ({@code verbose == false}) so it is never leaked to a client probing endpoints. A syntax error also
+   * carries its {@code position} ({@code line}, {@code column}, {@code length}, see {@link CommandParsingException}) in
+   * every mode: it is bounded, names nothing but a place in the caller's own text, and is what lets a client mark the
+   * failing token where the message is concealed. A parsing failure that has no position (it was refused after the grammar
+   * accepted it, or the position names no place in the caller's text) sends {@code "position": null}, so a client can tell it
+   * from a server that predates the member. Package-private for direct unit testing.
    */
   String buildErrorBody(final boolean verbose, final String errorMessage, final Throwable e, final String exceptionArgs,
                         final String correlationId) {
@@ -3292,6 +3403,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       json.put("exception", e.getClass().getName());
     if (exceptionArgs != null)
       json.put("exceptionArgs", exceptionArgs);
+
+    // Where the grammar failed (issue #15691): three bounded numbers about the caller's own text, so they are sent in
+    // every mode, unlike the message that carries them in 'detail'. A client marks the failing token from them.
+    // A parsing failure that has none says so with a null: a server that predates the member sends nothing, which a client
+    // may still read from the message, while this one has dropped it on purpose (a statement a procedure runs from a string)
+    final CommandParsingException syntaxError = e != null ? CauseChain.find(e, CommandParsingException.class) : null;
+    if (syntaxError != null)
+      json.put("position", syntaxError.hasPosition() ? new JSONObject().put("line", syntaxError.getLine())
+          .put("column", syntaxError.getColumn()).put("length", syntaxError.getLength()) : JSONObject.NULL);
 
     // The cause chain is the only free-form field: conceal it outside development/test to avoid leaking
     // internal file paths and engine errors to a client probing endpoints.
@@ -3309,7 +3429,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * seconds - a header can no longer be added once the response has started (issue #8899).
    */
   protected JSONObject buildStreamedErrorLine(final HttpServerExchange exchange, final ErrorClassification classification) {
-    final JSONObject error = new JSONObject(buildErrorBody(!isProductionMode(), classification.message(),
+    rebaseSyntaxErrorPosition(exchange, classification.reported());
+    final JSONObject error = new JSONObject(buildErrorBody(isVerbose(exchange, classification.reported()), classification.message(),
         classification.reported(), classification.exceptionArgs(), getCorrelationId(exchange)))
         .put("status", classification.status());
     if (classification.retryAfter() != null)
