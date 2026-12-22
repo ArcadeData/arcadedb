@@ -82,10 +82,16 @@ class ConcurrentInsertScanTest extends TestHelper {
     final int firstId = nextId;
     nextId += count;
     final AtomicReference<List<RID>> rids = new AtomicReference<>();
+    runOnAnotherThread(() -> database.transaction(() -> rids.set(insert(firstId, count))));
+    return rids.get();
+  }
+
+  /** Runs {@code work} on another thread, waits for it and fails the test when it failed. */
+  private static void runOnAnotherThread(final Runnable work) throws Exception {
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final Thread other = new Thread(() -> {
       try {
-        database.transaction(() -> rids.set(insert(firstId, count)));
+        work.run();
       } catch (final Throwable e) {
         failure.set(e);
       }
@@ -93,7 +99,6 @@ class ConcurrentInsertScanTest extends TestHelper {
     other.start();
     other.join();
     assertThat(failure.get()).isNull();
-    return rids.get();
   }
 
   @Test
@@ -184,15 +189,16 @@ class ConcurrentInsertScanTest extends TestHelper {
   void theHolesSkippedForAnotherTransactionAreReusedOnceItRolledBack() throws Exception {
     createTypeWithRecords();
 
-    final Thread other = new Thread(() -> {
-      database.begin();
-      insert(-1_000, OTHERS);
-      database.rollback();
-    });
     database.begin();
     final List<RID> all = new ArrayList<>(insertNext(1));
-    other.start();
-    other.join();
+    runOnAnotherThread(() -> {
+      database.begin();
+      try {
+        assertThat(insert(-1_000, OTHERS)).hasSize(OTHERS);
+      } finally {
+        database.rollback();
+      }
+    });
     all.addAll(insertNext(20));
     database.commit();
     verify(all);
