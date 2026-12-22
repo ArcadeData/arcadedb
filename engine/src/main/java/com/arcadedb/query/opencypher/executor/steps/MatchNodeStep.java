@@ -56,6 +56,7 @@ import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -1330,8 +1331,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (polymorphicIndexes == null || indexesResolvedForType != type) {
       indexesResolvedForType = type;
       // A filtered snapshot, not the live view of the schema map: an index being created or dropped by a concurrent DDL has no
-      // type yet, or is invalid, and is not a candidate (issue #8918)
-      polymorphicIndexes = TypeIndex.filterReadyForQueries(type.getAllIndexes(true));
+      // type yet, or is invalid, and is not a candidate (issue #8918). Nor is a key index on the last attempt of a statement whose
+      // index kept going away (issue #15397)
+      polymorphicIndexes = WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true));
     }
     return polymorphicIndexes;
   }
