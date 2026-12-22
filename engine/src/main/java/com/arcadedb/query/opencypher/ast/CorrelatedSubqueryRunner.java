@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.SubqueryPlans;
@@ -138,6 +140,7 @@ public final class CorrelatedSubqueryRunner {
     // leaves them readable (issue #14315)
     final CypherExecutionPlan plan = new CypherExecutionPlan(database, body, parameters != null ? parameters : Map.of(),
         context.getConfiguration(), null, OpenCypherQueryEngine.getExpressionEvaluator()).withSeedGlobalToBody(true);
+    CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.EXISTS_COUNT_COLLECT_BODY, body);
     if (subqueryPlans != null)
       subqueryPlans.put(body, plan);
     return plan;
