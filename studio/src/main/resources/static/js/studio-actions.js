@@ -107,7 +107,7 @@ var STUDIO_ACTIONS = new Set([
   "toggleApiPlayground", "toggleApiRespHeaders", "toggleBackupScheduleFields", "toggleExportMenu",
   "toggleGraphAppearanceSection", "toggleGraphFilterPanel", "togglePhysics", "toggleReferenceSection",
   "toggleSelectAllHistory",
-  "toggleServerInfoPopover",
+  "toggleServerInfoPopover", "toggleSplitView",
   "toggleTieredRetention", "toggleTocSection", "toggleWorkareaFullscreen", "transferLeadershipPrompt",
   "triggerDatabaseBackup", "tsAddColumnRow", "tsAddDownsamplingPolicy", "tsAddDownsamplingTierRow",
   "tsDropDownsamplingPolicy", "tsDropType", "tsExecuteQuery", "tsGetLatest", "tsLoadSchema", "tsQueryEditorKeydown",
