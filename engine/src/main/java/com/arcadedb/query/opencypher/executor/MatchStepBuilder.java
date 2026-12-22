@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
@@ -67,9 +68,9 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
-import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -1535,24 +1536,35 @@ final class MatchStepBuilder {
     if (!readsOnlyEarlierClauses(last.getProperties(), boundVariables))
       return false;
 
-    final Set<String> pinned = new HashSet<>();
-    if (last.hasProperties())
-      pinned.addAll(last.getProperties().keySet());
-    if (lastVar != null)
-      pinned.addAll(wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables)));
-    if (pinned.isEmpty())
-      return false;
-    // An IN-list seeks once per element: a list whose size only a row knows (a variable) does not tell what the seek reads
-    final Map<String, Long> listSizes = lastVar != null ? whereListSizes(lastVar, where, context) : Map.of();
-    final List<TypeIndex> seekable = new ArrayList<>(2);
-    for (final TypeIndex index : lastType.getAllIndexes(true)) {
-      final List<String> keys = index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
-      // an IN-list is sought through a single-property index only, as the node step seeks it
-      if (keys != null && pinned.containsAll(keys) && (keys.size() == 1 || Collections.disjoint(keys, listSizes.keySet()))
-          && keys.stream().noneMatch(key -> listSizes.getOrDefault(key, 1L) < 0))
-        seekable.add(index);
+    // The index the node step will seek, in its order of preference: the inline map, the equalities of the WHERE, an IN-list
+    TypeIndex sought = longestKeyIndex(lastType, last.hasProperties() ? last.getProperties().keySet() : Set.of());
+    long values = 1;
+    if (sought == null && lastVar != null) {
+      final Set<String> equal = wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables));
+      equal.removeAll(whereListedProperties(lastVar, where));
+      sought = longestKeyIndex(lastType, equal);
+      if (sought == null) {
+        values = Long.MAX_VALUE;
+        for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where)) {
+          if (!(conjunct instanceof InExpression in && in.getExpression() instanceof PropertyAccessExpression property
+              && lastVar.equals(property.getVariableName())))
+            continue;
+          // an IN-list is sought through a single-property index only
+          final TypeIndex index = longestKeyIndex(lastType, Set.of(property.getPropertyName()));
+          if (index == null)
+            continue;
+          final long size = listSize(in, context);
+          // the node step takes the list of the fewest keys, so one of a size only a row knows may be the one it takes
+          if (size < 0)
+            return false;
+          if (size < values) {
+            values = size;
+            sought = index;
+          }
+        }
+      }
     }
-    if (seekable.isEmpty() || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
+    if (sought == null || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
       return false;
 
     // An unlabelled first node is the case of issue #12149, which seeks only a key a UNIQUE index pins: a seek of any other key may
@@ -1560,17 +1572,8 @@ final class MatchStepBuilder {
     if (!first.hasLabels())
       return false;
     try {
-      final StatisticsProvider statistics = new StatisticsProvider(database);
-      final long lastCount = database.countType(lastLabel, true);
-      long seekRows = Long.MAX_VALUE;
-      for (final TypeIndex index : seekable) {
-        final List<String> keys = index.getPropertyNamesIfExactKeyLookup();
-        long values = 1;
-        for (final String key : keys)
-          values = CostModel.saturatingCardinalityProduct(values, listSizes.getOrDefault(key, 1L));
-        seekRows = Math.min(seekRows, CostModel.saturatingCardinalityProduct(values,
-            statistics.estimateRowsPerKey(index.getName(), keys.size(), lastCount)));
-      }
+      final long seekRows = CostModel.saturatingCardinalityProduct(values, new StatisticsProvider(database).estimateRowsPerKey(
+          sought.getName(), sought.getPropertyNames().size(), database.countType(lastLabel, true)));
       long scanRows = 0;
       for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), first.getLabels(), first.isLabelDisjunction()))
         scanRows += database.countType(type.getName(), false);
@@ -1582,39 +1585,61 @@ final class MatchStepBuilder {
   }
 
   /**
-   * How many values each property of {@code variable} that an IN-list pins is sought with, -1 when only the execution knows: the
-   * list is a variable, or is computed ({@code range()}, a property of a map). A parameter holding a list or an array counts as
-   * its items.
+   * The key index of the type the node step seeks for an equality on these properties: the one with the most columns among those
+   * they cover whole, the first of them on a tie ({@code MatchNodeStep.bestKeyIndex}).
    */
-  private static Map<String, Long> whereListSizes(final String variable, final BooleanExpression where, final CommandContext context) {
-    final Set<String> listed = whereListedProperties(variable, where);
-    if (listed.isEmpty())
-      return Map.of();
-    final Map<String, Object> rowIndependent = new LinkedHashMap<>();
-    EdgeIndexSeedPlanner.collectWherePredicates(variable, where, rowIndependent);
-    final Map<String, Long> sizes = new HashMap<>();
-    for (final String property : listed)
-      sizes.put(property, rowIndependent.get(property) instanceof InListValues list ? listSize(list, context) : -1L);
-    return sizes;
+  private static TypeIndex longestKeyIndex(final DocumentType type, final Set<String> bound) {
+    TypeIndex best = null;
+    int columns = 0;
+    for (final TypeIndex index : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
+      final List<String> keys = index.getPropertyNamesIfExactKeyLookup();
+      if (keys != null && keys.size() > columns && bound.containsAll(keys)) {
+        best = index;
+        columns = keys.size();
+      }
+    }
+    return best;
   }
 
-  private static long listSize(final InListValues list, final CommandContext context) {
-    long size = 0;
-    for (final Expression value : list.getValues()) {
-      if (value instanceof LiteralExpression)
-        ++size;
-      else if (value instanceof ParameterExpression parameter && context.getInputParameters() != null) {
-        final Object bound = context.getInputParameters().get(parameter.getParameterName());
-        if (bound instanceof Collection<?> items)
-          size += items.size();
-        else if (MultiValue.isSequenceArray(bound))
-          size += MultiValue.getSize(bound);
-        else
+  /**
+   * How many keys the node step seeks for an IN-list, -1 when only the execution knows (the list is a variable or is computed:
+   * {@code range()}, a property of a map) or when an element is no key (a list or a map), which leaves the node step scanning.
+   * A parameter holding a list or an array counts as its items.
+   */
+  private static long listSize(final InExpression in, final CommandContext context) {
+    List<Expression> list = in.getList();
+    if (list.size() == 1) {
+      if (list.getFirst() instanceof ListExpression literal)
+        list = literal.getElements();
+      else if (list.getFirst() instanceof ParameterExpression parameter) {
+        final Object bound = parameterValue(parameter, context);
+        final Iterable<?> items = bound instanceof Collection<?> collection ? collection :
+            MultiValue.isSequenceArray(bound) ? MultiValue.getMultiValueAsList(bound) : null;
+        if (items == null)
+          return -1L;
+        long size = 0;
+        for (final Object item : items) {
+          if (!isKeyValue(item))
+            return -1L;
           ++size;
+        }
+        return size;
       } else
         return -1L;
     }
-    return size;
+    for (final Expression element : list)
+      if (!(element instanceof LiteralExpression literal && isKeyValue(literal.getValue())
+          || element instanceof ParameterExpression parameter && isKeyValue(parameterValue(parameter, context))))
+        return -1L;
+    return list.size();
+  }
+
+  private static Object parameterValue(final ParameterExpression parameter, final CommandContext context) {
+    return context.getInputParameters() != null ? context.getInputParameters().get(parameter.getParameterName()) : null;
+  }
+
+  private static boolean isKeyValue(final Object value) {
+    return value == null || !(value instanceof Collection<?> || value instanceof Map<?, ?> || value.getClass().isArray());
   }
 
   /**

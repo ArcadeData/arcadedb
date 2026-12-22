@@ -336,7 +336,8 @@ public class StatisticsProvider {
         tx.endPinRecording(mark);
       }
     }
-    if (graphStatisticsCache != null)
+    // a sample that read the uncommitted entries of this transaction is not for the others, which may never see them
+    if (graphStatisticsCache != null && (tx == null || !tx.isActive() || tx.hasChangedNothing()))
       graphStatisticsCache.putRowsPerKey(cacheKey, rows, recordCount);
     return rows;
   }

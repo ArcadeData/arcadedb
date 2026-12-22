@@ -157,6 +157,43 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     }
   }
 
+  /** The node step seeks an equality before an IN-list, so the reversal is costed with the index of the equality. */
+  @Test
+  void theReversalIsCostedWithTheIndexTheNodeStepSeeks() {
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
+        + "WHERE n.shared = 'all' AND n.uuid IN $ids RETURN n.uuid AS uuid";
+    final Map<String, Object> params = Map.of("ids", List.of("ent1"));
+
+    assertThat(explain(query, params)).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(column(query, params, "uuid")).containsExactly("ent1", "ent1");
+  }
+
+  /** An element that is no key leaves the node step scanning, so it is no reason to start from the target. */
+  @Test
+  void anInListHoldingAListKeepsTheWrittenOrder() {
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
+
+    assertThat(explain(query, Map.of("ids", List.of(List.of("ent1"))))).doesNotContain("MATCH NODE (n:Entity)");
+  }
+
+  @Test
+  void aSampleOfUncommittedEntriesIsNotCached() {
+    database.command("sql", "CREATE VERTEX TYPE U");
+    database.command("sql", "CREATE PROPERTY U.k INTEGER");
+    database.command("sql", "CREATE INDEX ON U (k) NOTUNIQUE");
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++)
+        database.newVertex("U").set("k", i).save();
+    });
+
+    database.begin();
+    database.command("sql", "UPDATE U SET k = 1");
+    assertThat(rowsPerKey("U[k]", 1)).isEqualTo(100);
+    database.rollback();
+
+    assertThat(rowsPerKey("U[k]", 1)).isEqualTo(1);
+  }
+
   @Test
   void theRowsOfAKeyAreReadFromTheIndex() {
     database.command("sql", "CREATE VERTEX TYPE K BUCKETS 4");
