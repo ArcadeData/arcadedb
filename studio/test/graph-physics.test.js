@@ -58,7 +58,7 @@ assert.ok(constants && constants.length > 0, "studio-graph.js declares the physi
 eval(constants.join("\n"));
 
 eval(extractFn("physicsForceParameters"));
-eval(extractFn("physicsLinkDistance"));
+eval(extractFn("physicsLabelClearedDistance"));
 eval(extractFn("physicsLabelGap"));
 eval(src.match(/var PHYSICS_LABEL_CHAR_WIDTH = [^;]+;/)[0]);
 
@@ -183,10 +183,10 @@ test("a measured label gets the room of its measured width, not of the estimate"
 
 test("small nodes keep the edge length of the settings, big ones keep the label clear", () => {
   const small = { source: { r: 12.5 }, target: { r: 12.5 }, labelGap: 50 };
-  assert.equal(physicsLinkDistance(small, 150), 150);
+  assert.equal(physicsLabelClearedDistance(small, 150), 150);
 
   const big = { source: { r: 200 }, target: { r: 150 }, labelGap: 120 };
-  assert.equal(physicsLinkDistance(big, 150), 470);
+  assert.equal(physicsLabelClearedDistance(big, 150), 470);
 });
 
 test("the simulation pushes the graph apart, holds the edges and brings the strays back", () => {
