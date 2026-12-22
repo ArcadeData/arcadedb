@@ -112,9 +112,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static final int          DOCUMENT_VALIDATION_FAILURE     = 121;
   private static final int          NOT_IMPLEMENTED                 = 238;
   private static final int          COMMAND_NOT_FOUND               = 59;
-  private static final int          TYPE_MISMATCH                   = 14;
+  /** What mongod answers a field of the wrong BSON type: the handlers here and {@link MongoCommandFields} answer the same one. */
+  static final int                  TYPE_MISMATCH                   = 14;
   /** What mongod answers a command that lacks a field it requires. */
-  private static final int          MISSING_FIELD                   = 40414;
+  static final int                  MISSING_FIELD                   = 40414;
   private static final int          PATH_NOT_VIABLE                 = 28;
   private static final int          IMMUTABLE_FIELD                 = 66;
   private static final int          CONFLICTING_UPDATE_OPERATORS    = 40;
@@ -147,7 +148,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static final Set<Integer> STATEMENT_ERROR_CODES           = Set.of(ErrorCode.BadValue.getValue(), ErrorCode.FailedToParse.getValue(),
       TYPE_MISMATCH, PATH_NOT_VIABLE, IMMUTABLE_FIELD, DOCUMENT_VALIDATION_FAILURE, NOT_IMPLEMENTED, ErrorCode.DuplicateKey.getValue(),
       MALFORMED_LOGICAL_OPERATOR, CONFLICTING_UPDATE_OPERATORS, MongoUpdatePaths.EMPTY_FIELD_NAME, MongoUpdatePaths.DOLLAR_PREFIXED_FIELD_NAME,
-      ErrorCode.NotSingleValueField.getValue());
+      ErrorCode.NotSingleValueField.getValue(), ErrorCode.CannotIndexParallelArrays.getValue());
 
   // THE INSTANCE THE SERVER SERVES UNDER THIS NAME: REPLACED BY bind() WHEN A RESTORE, A CLOSE + OPEN OR A DROP + CREATE SWAPS IT
   protected volatile Database                        database;
@@ -546,59 +547,25 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * The documents of a pipeline, its top-level {@code $match} stages tested with {@link MongoQueryMatcher} (issue #12074): the
    * library's own match stage answers differently from {@code mongod}, and {@code countDocuments} is a pipeline. The stages between
    * two {@code $match} run as the library runs them, on the stream the previous part produced; the failures are reported as
-   * {@link Aggregation#computeResult()} reports them. A {@code $match} nested in a sub-pipeline ({@code $facet}, {@code $lookup},
-   * {@code $unionWith}) is still the library's.
+   * {@link Aggregation#computeResult()} reports them. The branches of a {@code $facet} are run the same way (issue #15101), each over
+   * the documents that reach the stage. A {@code $match} nested in the pipeline of a {@code $lookup} or of a {@code $unionWith} is
+   * still the library's.
    * <p>
    * The collection is read as the stages consume it, so a pipeline that keeps little (a count, a group, a limit) never holds the
    * collection. What is held is counted against the heap limits, as the buffers of the SQL operations are: the documents a
-   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document: only the
-   * answer is cut at the quota.
+   * {@code $sort} or a {@code $facet} takes in, which it all holds, the groups of a {@code $group}, and the documents of the answer. The documents a branch of a
+   * {@code $facet} answers are held to the cap on elements, branch by branch, and their bytes are counted with the one document of
+   * the answer they end in. The pipeline runs over every document: only the answer is cut at the quota.
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
       final Oplog oplog, final long quota) {
-    // a malformed $match or $sort is refused before any document is read, as mongod refuses it when it parses the pipeline: the order
-    // of each top-level $sort is built here and kept by the position of its stage (null for the other stages)
-    final MongoSortOrder[] sortOrders = new MongoSortOrder[pipeline.size()];
-    for (int i = 0; i < sortOrders.length; i++) {
-      final Document stage = pipeline.get(i);
-      if (stage.size() == 1 && stage.get("$match") instanceof Document query)
-        new MongoQueryMatcher().validate(query);
-      else {
-        final Document sort = topLevelSort(stage);
-        if (sort != null)
-          sortOrders[i] = new MongoSortOrder(sort);
-      }
-    }
+    // a malformed $match or $sort is refused before any document is read, as mongod refuses it when it parses the pipeline
+    validateStages(pipeline);
 
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
     try {
-      Stream<Document> stream = input;
-      List<Document> segment = new ArrayList<>();
-      boolean split = false;
-      for (int i = 0; i < sortOrders.length; i++) {
-        final Document stage = pipeline.get(i);
-        if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
-          stream = runSegment(segment, stream, collection, oplog);
-          segment = new ArrayList<>();
-          split = true;
-          final MongoQueryMatcher matcher = new MongoQueryMatcher();
-          stream = stream.filter(candidate -> matcher.matches(candidate, query));
-        } else {
-          final MongoSortOrder sortOrder = sortOrders[i];
-          if (sortOrder != null) {
-            // the documents that reach the sort are all held until it has seen the last one. They are ordered as find().sort() orders
-            // them, which is as mongod does: the library's own sort stage compares an array, a missing value or mixed types differently
-            stream = runSegment(segment, stream, collection, oplog);
-            segment = new ArrayList<>();
-            split = true;
-            stream = sortedBy(heldBy(stream, heap), sortOrder);
-            continue;
-          }
-          segment.add(stage);
-        }
-      }
-      stream = split ? runSegment(segment, stream, collection, oplog) : aggregation.runStagesAsStream(stream);
+      final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap);
 
       final List<Document> result = new ArrayList<>();
       stream.forEach(document -> {
@@ -623,6 +590,117 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
+   * Refuses the malformed {@code $match}, {@code $sort}, {@code $group} and {@code $bucket} stages of {@code pipeline}, the ones of the branches of a {@code $facet}
+   * included: every stage that {@link #runPipeline} runs with the matcher and the order of this plugin, before any of them reads a
+   * document.
+   */
+  private static void validateStages(final List<Document> pipeline) {
+    for (final Document stage : pipeline) {
+      if (stage.size() != 1)
+        continue;
+      if (stage.get("$match") instanceof Document query)
+        new MongoQueryMatcher().validate(query);
+      else if (stage.get("$facet") instanceof Document facets)
+        for (final Object branch : facets.values())
+          validateStages(Aggregation.parse(branch));
+      else {
+        final Document sort = sortOf(stage);
+        if (sort != null)
+          new MongoSortOrder(sort);
+        else
+          groupOf(stage);
+      }
+    }
+  }
+
+  /**
+   * Runs the stages over {@code input}. A {@code $match} is run here, with the matcher of this plugin, as is the one of every branch of
+   * a {@code $facet} (the library's {@code $match} stage answers as its own matcher does, not as mongod: {@code {a: {}}} selected every
+   * document), and so are a {@code $sort}, in the order of {@code find().sort()} (issue #15099), and the stages that group
+   * ({@code $group}, {@code $sortByCount}, {@code $bucket}), which tell their keys apart in that same order (issue #15638); the other
+   * stages are run by the library, in the segments between them. The stages that are run here were validated by
+   * {@link #validateStages} before the first document was read.
+   *
+   * @param whole the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
+   */
+  private Stream<Document> runPipeline(final Stream<Document> input, final List<Document> pipeline, final Aggregation whole,
+      final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap) {
+    Stream<Document> stream = input;
+    List<Document> segment = new ArrayList<>();
+    // whether a stage was run here: the library then runs what is left of the pipeline, and no longer the whole of it
+    boolean split = false;
+    for (final Document stage : pipeline) {
+      if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        final MongoQueryMatcher matcher = new MongoQueryMatcher();
+        stream = stream.filter(candidate -> matcher.matches(candidate, query));
+      } else if (stage.size() == 1 && stage.get("$facet") instanceof Document facets) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        // every branch reads the documents that reach the stage: they are all held, as a $sort holds its own
+        final List<Document> held = new ArrayList<>();
+        heldBy(stream, heap).forEach(held::add);
+        final Document answer = new Document();
+        for (final Map.Entry<String, Object> branch : facets.entrySet()) {
+          // a branch that is not a list of documents is refused as the library refuses it (it was, when the pipeline was parsed)
+          final List<Document> stages = Aggregation.parse(branch.getValue());
+          // a mutable list, as the library answers: its bytes are counted with the answer, the one document that holds it
+          final List<Document> answered = new ArrayList<>();
+          // the library's $addFields writes a nested field into the sub-document it is given, which the branches share: such a
+          // branch reads copies, made one at a time as it consumes them, so that the next one reads what reached the stage
+          final Stream<Document> read = writesIntoDocuments(stages) ? held.stream().map(Document::cloneDeeply) : held.stream();
+          runPipeline(read, stages, null, collection, oplog, heap).forEach(document -> {
+            answered.add(document);
+            heap.check(answered.size());
+          });
+          answer.put(branch.getKey(), answered);
+        }
+        stream = Stream.of(answer);
+      } else if (stage.size() == 1 && stage.containsKey("$sortByCount")) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        // a group and a sort, as mongod runs it; groups with the same count are answered in the order of their keys
+        final Document group = new Document("_id", stage.get("$sortByCount")).append("count", new Document("$sum", 1));
+        final Document order = new Document("count", -1).append("_id", 1);
+        stream = runPipeline(stream, List.of(new Document("$group", group), new Document("$sort", order)), null, collection, oplog, heap);
+      } else if (groupOf(stage) instanceof MongoGroupStage group) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        stream = group.apply(stream, heap);
+      } else {
+        final Document sort = sortOf(stage);
+        if (sort != null) {
+          // the documents that reach the sort are all held until it has seen the last one. They are ordered as find().sort() orders
+          // them, which is as mongod does: the library's own sort stage compares an array, a missing value or mixed types differently
+          stream = runSegment(segment, stream, collection, oplog);
+          segment = new ArrayList<>();
+          split = true;
+          stream = sortedBy(heldBy(stream, heap), new MongoSortOrder(sort));
+        } else
+          segment.add(stage);
+      }
+    }
+    return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
+  }
+
+  /**
+   * Whether a stage of the branch of a {@code $facet} changes the documents it reads in place: {@code $addFields} is the one stage of
+   * the library that does (a nested field is put into the sub-document of the input, the others copy what they change). The branches
+   * of a {@code $facet} nested in this one are asked on their own, when that stage is run.
+   */
+  private static boolean writesIntoDocuments(final List<Document> stages) {
+    for (final Document stage : stages)
+      if (stage.containsKey("$addFields"))
+        return true;
+    return false;
+  }
+
+  /**
    * The documents of {@code stream}, each counted against {@code heap} as a stage that holds them all takes it in. The documents of the
    * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
    * both.
@@ -633,11 +711,25 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * The specification of a top-level {@code $sort} stage that {@link MongoSortOrder} runs, or {@code null}: for another stage, and
-   * for a {@code $sort} whose value is not a document with at least one key, which is left to the library (it refuses it).
+   * The specification of a {@code $sort} stage that {@link MongoSortOrder} runs, at the top level or in a branch of a {@code $facet},
+   * or {@code null}: for another stage, and for a {@code $sort} whose value is not a document with at least one key, which is left to
+   * the library (it refuses it).
    */
-  private static Document topLevelSort(final Document stage) {
+  private static Document sortOf(final Document stage) {
     return stage.size() == 1 && stage.get("$sort") instanceof Document sort && !sort.isEmpty() ? sort : null;
+  }
+
+  /**
+   * The {@code $group} or {@code $bucket} of {@code stage}, or {@code null} for another stage. Most malformed ones never get here, the
+   * library refused them when it parsed the pipeline; a {@code $bucket} whose boundaries are out of order for
+   * {@link MongoQueryMatcher#compareValues}, or whose {@code output} has an unknown accumulator, is refused here.
+   */
+  private static MongoGroupStage groupOf(final Document stage) {
+    if (stage.size() != 1)
+      return null;
+    if (stage.get("$group") instanceof Document specification)
+      return MongoGroupStage.ofGroup(specification);
+    return stage.get("$bucket") instanceof Document specification ? MongoGroupStage.ofBucket(specification) : null;
   }
 
   /**
@@ -657,11 +749,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * The pipeline of an aggregate command with its regular expressions bounded by {@code arcadedb.command.regexTimeout}, one budget
-   * for the whole command (#9164).
+   * The pipeline of an aggregate command as the library runs it: its regular expressions bounded by {@code arcadedb.command.regexTimeout},
+   * one budget for the whole command (#9164), its array literals made into expressions the library evaluates (#15556), and its
+   * {@code $map}, {@code $filter} and {@code $reduce} reading the elements they iterate as values (#15635). The literals go first:
+   * each one becomes a {@code $map}, which the last step rewrites as any other.
    */
   private List<Document> boundedPipeline(final Object pipeline) {
-    return MongoFilter.boundPipeline(Aggregation.parse(Aggregation.parse(pipeline)), MongoFilter.RegexBudget.ofAggregation(database));
+    return MongoArrayIteration.safe(MongoArrayLiterals.evaluated(
+        MongoFilter.boundPipeline(Aggregation.parse(Aggregation.parse(pipeline)), MongoFilter.RegexBudget.ofAggregation(database))));
   }
 
   private static boolean startsWithChangeStream(final Object pipeline) {
@@ -898,20 +993,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final String[] propertyNames = key.keySet().toArray(new String[0]);
 
     if (Utils.isTrue(index.get("unique"))) {
-      // a unique index is built on the derived key of its fields (issue #12073): an index on the fields themselves converts every
-      // value to one key type, so 1 and "1" would be one key. The documents already stored get their keys first, under the
-      // collection's exclusive lock so no write of the plugin goes in between
-      final String property = MongoKeys.propertyOf(propertyNames);
+      // a unique index is built on the derived keys of its fields (issue #12073): an index on the fields themselves converts every
+      // value to one key type, so 1 and "1" would be one key, and takes an array as one value. The documents already stored get
+      // their keys first, under the collection's exclusive lock so no write of the plugin goes in between
       // before the exclusive lock is asked for: building an index is a schema change, as it is for the other indexes
       ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
       final Lock lock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).writeLock();
       lock.lock();
       try {
         // the unique index of the _id is the one every collection has, built on its own key
-        if (MongoKeys.ID_KEY.equals(property))
+        if (propertyNames.length == 1 && "_id".equals(propertyNames[0]))
           MongoDBCollectionWrapper.ensureIdIndex(database, collectionName);
         else
-          MongoDBCollectionWrapper.ensureUniqueKeyIndex(database, collectionName, property, propertyNames);
+          MongoDBCollectionWrapper.ensureUniqueKeyIndex(database, collectionName, propertyNames);
       } finally {
         lock.unlock();
       }
@@ -1808,8 +1902,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return new MongoServerError(CONFLICTING_UPDATE_OPERATORS, "ConflictingUpdateOperators", "Updating the path '" + path + "' would create a conflict at '" + at + "'");
   }
 
-  /** The BSON type name of a value, for an error message. */
-  private static String typeName(final Object value) {
+  /** The BSON type name of a value, for an error message: the one name every refusal of a type uses ({@link MongoCommandFields} too). */
+  static String typeName(final Object value) {
     return switch (value) {
       case null -> "null";
       case String ignored -> "string";
@@ -1868,7 +1962,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // in turn: only identities are held on the heap, not every matching document. An update of one record selects again, a few times,
     // when its candidate stopped matching since the selection while another record still matches. A candidate that still matched
     // but whose update a listener vetoed is not retried: selecting again would find it again and ask the listener again
-    final List<String[]> unique = MongoKeys.uniquePaths(database.getSchema().getType(collectionName));
+    final List<MongoKeys.UniqueKey> unique = MongoKeys.uniquePaths(database.getSchema().getType(collectionName));
     UpdateCount count = UpdateCount.NONE;
     for (int attempt = 0; attempt < (multi ? 1 : SINGLE_RECORD_ATTEMPTS); attempt++) {
       final List<RID> rids = filter.select(database, collectionName, multi ? 0 : 1);
@@ -1879,7 +1973,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return count;
   }
 
-  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u, final List<String[]> unique) {
+  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u, final List<MongoKeys.UniqueKey> unique) {
     final boolean replacement = isReplacement(u);
     // the top-level properties the operators touch: only their values can change
     final String[] touched = replacement ? null : touchedProperties(u);

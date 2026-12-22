@@ -23,15 +23,20 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.TransactionCommittedRemotelyException;
+import com.arcadedb.exception.TransactionException;
+import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.backup.BackupCoordinator;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.utility.FileUtils;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -44,6 +49,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -903,6 +911,225 @@ class ServerControlPlaneOperationsTest {
       @Override
       public void disconnectCluster() {
       }
+    }
+  }
+
+  // Regression: #15760
+  // A restore or an import whose install entry is committed, or may still commit, dropped the copy the other servers are about to
+  // fetch. The Raft side is {@code RaftRestoreDatabase3NodesIT} in the ha-raft module; here a proxy that is also an
+  // {@link HAReplicatedDatabase} supplies the failure of the install.
+  @Nested
+  class InstallOutcomeOfRestoreAndImport extends StaticBaseServerTest {
+    private static final String SOURCE = "source15760";
+    private static final String TARGET = "target15760";
+
+    private ArcadeDBServer     server;
+    private ServerControlPlane controlPlane;
+    private Path               archive;
+    private RuntimeException   installFailure;
+    private RuntimeException   dropFailure;
+    private boolean            dropApplied = true;
+
+    @BeforeEach
+    @Override
+    public void beginTest() {
+      super.beginTest();
+
+      final ContextConfiguration config = new ContextConfiguration();
+      config.setValue(GlobalConfiguration.SERVER_ROOT_PATH, "./target");
+      config.setValue(GlobalConfiguration.SERVER_ROOT_PASSWORD, DEFAULT_PASSWORD_FOR_TESTS);
+      config.setValue(GlobalConfiguration.SERVER_HTTP_IO_THREADS, 2);
+      config.setValue(GlobalConfiguration.TYPE_DEFAULT_BUCKETS, 2);
+      config.setValue(GlobalConfiguration.SERVER_RESTORE_IMPORT_ALLOW_LOCAL_URLS, true);
+
+      server = new ArcadeDBServer(config);
+      server.start();
+      controlPlane = new ServerControlPlane(server);
+
+      final ServerDatabase source = server.createDatabase(SOURCE, ComponentFile.MODE.READ_WRITE);
+      source.command("sql", "CREATE DOCUMENT TYPE Restored");
+      source.transaction(() -> source.newDocument("Restored").save());
+      final String file = source.command("sql", "BACKUP DATABASE").next().getProperty("backupFile");
+      archive = Path.of(server.getRootPath(), "backups", SOURCE, file);
+      assertThat(archive).exists();
+    }
+
+    @AfterEach
+    @Override
+    public void endTest() {
+      try {
+        if (server != null && server.isStarted()) {
+          installFailure = null;
+          dropFailure = null;
+          dropApplied = true;
+          for (final String name : List.of(SOURCE, TARGET))
+            if (server.existsDatabase(name))
+              controlPlane.dropDatabase(name);
+          server.stop();
+        }
+        if (archive != null)
+          FileUtils.deleteRecursively(archive.getParent().toFile());
+      } finally {
+        super.endTest();
+      }
+    }
+
+    @Test
+    void restoreDatabaseKeepsTheCopyWhenTheOutcomeIsUnknown() {
+      failInstallWith(new TransactionOutcomeUnknownException("dispatched"));
+      assertOutcomeUnknown(this::restoreDatabase);
+      assertRestoredCopyIsKept();
+    }
+
+    @Test
+    void restoreDatabaseKeepsTheCopyWhenTheInstallIsCommitted() {
+      failInstallWith(new TransactionCommittedRemotelyException("committed by the majority"));
+      assertThatThrownBy(this::restoreDatabase).isSameAs(installFailure);
+      assertRestoredCopyIsKept();
+    }
+
+    @Test
+    void restoreDatabaseDropsTheCopyOnADefiniteFailure() {
+      failInstallWith(new TransactionException("refused"));
+      assertThatThrownBy(this::restoreDatabase).isSameAs(installFailure);
+      assertNoTarget();
+    }
+
+    /** The previous database is gone from the whole cluster by then, so the restored copy is the only one left. */
+    @Test
+    void restoreBackupWithOverwriteKeepsTheCopyWhenTheOutcomeIsUnknown() {
+      server.createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+      failInstallWith(new TransactionOutcomeUnknownException("dispatched"));
+      assertOutcomeUnknown(this::restoreBackup);
+      assertRestoredCopyIsKept();
+    }
+
+    @Test
+    void restoreBackupWithOverwriteKeepsTheCopyWhenTheInstallIsCommitted() {
+      server.createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+      failInstallWith(new TransactionCommittedRemotelyException("committed by the majority"));
+      assertThatThrownBy(this::restoreBackup).isSameAs(installFailure);
+      assertRestoredCopyIsKept();
+    }
+
+    @Test
+    void restoreBackupDropsTheCopyOnADefiniteFailure() {
+      failInstallWith(new TransactionException("refused"));
+      assertThatThrownBy(this::restoreBackup).isSameAs(installFailure);
+      assertNoTarget();
+    }
+
+    /** The previous database is dropped on the cluster: giving up would leave neither that one nor the restored one. */
+    @Test
+    void restoreBackupWithOverwriteGoesOnAfterADropThatIsCommitted() {
+      server.createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+      dropFailure = new TransactionCommittedRemotelyException("committed by the majority");
+      failInstallWith(null);
+      restoreBackup();
+      assertRestoredCopyIsKept();
+    }
+
+    /** This server still has to delete the previous database, and would delete the restored files with it. */
+    @Test
+    void restoreBackupWithOverwriteStopsWhenTheCommittedDropIsNotAppliedHere() {
+      server.createDatabase(TARGET, ComponentFile.MODE.READ_WRITE).command("sql", "CREATE DOCUMENT TYPE Previous");
+      dropFailure = new TransactionCommittedRemotelyException("committed by the majority");
+      dropApplied = false;
+      failInstallWith(null);
+      assertThatThrownBy(this::restoreBackup).isInstanceOf(CommandExecutionException.class).hasCause(dropFailure);
+      assertThat(server.getDatabaseForOperator(TARGET).getSchema().existsType("Previous")).isTrue();
+    }
+
+    @Test
+    void importDatabaseKeepsTheDatabaseWhenTheOutcomeIsUnknown() {
+      failInstallWith(new TransactionOutcomeUnknownException("dispatched"));
+      assertOutcomeUnknown(this::importDatabase);
+      assertThat(server.existsDatabase(TARGET)).isTrue();
+    }
+
+    @Test
+    void importDatabaseLoadsTheDataWhenTheCreationIsCommitted(@TempDir final Path directory) throws IOException {
+      final Path csv = Files.writeString(directory.resolve("people.csv"), "id,name\n1,Jay\n2,Joe\n");
+      failInstallWith(new TransactionCommittedRemotelyException("committed by the majority"));
+
+      final JSONObject report = controlPlane.importDatabase(TARGET, "file://" + csv.toAbsolutePath(),
+          ServerControlPlane.ProgressListener.NOOP);
+
+      assertThat(report).isNotNull();
+      final Database imported = server.getDatabaseForOperator(TARGET);
+      assertThat(imported.getSchema().getTypes().stream().mapToLong(t -> imported.countType(t.getName(), false)).sum()).isEqualTo(2);
+    }
+
+    @Test
+    void importDatabaseDropsTheDatabaseOnADefiniteFailure() {
+      failInstallWith(new TransactionException("refused"));
+      assertThatThrownBy(this::importDatabase).isSameAs(installFailure);
+      assertNoTarget();
+    }
+
+    private void restoreDatabase() {
+      controlPlane.restoreDatabase(TARGET, "file://" + archive.toAbsolutePath(), ServerControlPlane.ProgressListener.NOOP);
+    }
+
+    private void restoreBackup() {
+      controlPlane.restoreBackup(SOURCE, archive.getFileName().toString(), TARGET, true, ServerControlPlane.ProgressListener.NOOP);
+    }
+
+    /** Not a source the importer can read: an import that starts fails in the importer, one that does not in the install. */
+    private void importDatabase() {
+      controlPlane.importDatabase(TARGET, "file://" + archive.toAbsolutePath(), ServerControlPlane.ProgressListener.NOOP);
+    }
+
+    /** From here on every database is a replicated one whose install fails with {@code failure}, or succeeds when it is null. */
+    private void failInstallWith(final RuntimeException failure) {
+      installFailure = failure;
+      server.setDatabaseWrapper(this::wrap);
+      server.rewrapDatabases();
+    }
+
+    private DatabaseInternal wrap(final LocalDatabase database) {
+      return (DatabaseInternal) Proxy.newProxyInstance(getClass().getClassLoader(),
+          new Class<?>[] { DatabaseInternal.class, HAReplicatedDatabase.class }, (proxy, method, args) -> {
+            if (method.getDeclaringClass() == HAReplicatedDatabase.class) {
+              switch (method.getName()) {
+              case "createInReplicas":
+                if (installFailure != null)
+                  throw installFailure;
+                return null;
+              case "dropInReplicas":
+                if (dropApplied)
+                  server.dropLocalDatabase(database, database.getName());
+                if (dropFailure != null)
+                  throw dropFailure;
+                return null;
+              default:
+                return method.isDefault() ? InvocationHandler.invokeDefault(proxy, method, args) : null;
+              }
+            }
+            try {
+              return method.invoke(database, args);
+            } catch (final InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+    }
+
+    private void assertOutcomeUnknown(final ThrowingCallable command) {
+      assertThatThrownBy(command).isInstanceOf(TransactionOutcomeUnknownException.class).hasNoCause()
+          .hasSuppressedException(installFailure)
+          .hasMessageContaining("'" + TARGET + "'").hasMessageContaining("unknown").hasMessageContaining("is kept")
+          .hasMessageContaining("before retrying");
+    }
+
+    private void assertRestoredCopyIsKept() {
+      assertThat(server.existsDatabase(TARGET)).as("'%s' is registered", TARGET).isTrue();
+      assertThat(server.getDatabaseForOperator(TARGET).countType("Restored", true)).isEqualTo(1);
+    }
+
+    private void assertNoTarget() {
+      assertThat(server.existsDatabase(TARGET)).as("'%s' is registered", TARGET).isFalse();
+      assertThat(new File(server.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY), TARGET))
+          .doesNotExist();
     }
   }
 
