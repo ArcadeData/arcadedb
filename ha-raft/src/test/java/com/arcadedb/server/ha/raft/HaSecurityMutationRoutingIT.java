@@ -465,7 +465,9 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
             .query("sql", "SELECT `lib8370.mint`() AS r")) {
           rs.next();
         }
-      }).as("host code on server %d must not mutate the user document", node).isInstanceOf(Exception.class);
+      }).as("host code on server %d must not mutate the user document", node)
+          // The member does not exist for the script
+          .satisfies(e -> assertThat(messageChainOf(e)).contains("createUser"));
 
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServer(i).getSecurity().existsUser(user)).as("server %d must not hold the refused user", i)

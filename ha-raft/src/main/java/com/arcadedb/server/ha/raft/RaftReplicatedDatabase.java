@@ -1968,6 +1968,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
+      // Before the analysis, which runs a script: refused after it, the script would have done its work already
+      if (!isInAClientBlock())
+        refuseScriptOfUserCode(queryEngine);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
       if (analyzed.inspectsTheLocalNode())
         // A diagnostic of this node's own files (CHECK DATABASE without FIX): forwarded, it would answer for the leader's
@@ -2001,6 +2004,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
     return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
         "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
+  }
+
+  /** Whether the current transaction ends as one block of several statements, see {@link #runsInTheClientTransaction}. */
+  private boolean isInAClientBlock() {
+    final TransactionContext tx = proxied.getTransactionIfExists();
+    return tx != null && tx.isActive() && tx.isEndedAsOneBlock();
   }
 
   /**
@@ -2050,8 +2059,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not.
    */
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
-    final TransactionContext tx = proxied.getTransactionIfExists();
-    if (tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
+    if (!isInAClientBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())
       // A script that writes nothing has nothing to keep in the transaction, and may hold an operation that belongs on the
@@ -2248,6 +2256,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
+      // Before the analysis, which runs a script: refused after it, the script would have done its work already
+      if (!isInAClientBlock())
+        refuseScriptOfUserCode(queryEngine);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
       if (analyzed.inspectsTheLocalNode())
         return runInspectionOfThisNode(language, query, configuration, args);
