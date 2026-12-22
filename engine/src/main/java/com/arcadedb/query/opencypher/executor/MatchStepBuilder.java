@@ -1186,7 +1186,7 @@ final class MatchStepBuilder {
       return false;
     final Set<String> inline = node.hasProperties() ? node.getProperties().keySet() : Set.of();
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys == null)
         continue;
       int listedOnly = 0;
@@ -1206,6 +1206,15 @@ final class MatchStepBuilder {
   }
 
   /**
+   * The properties of a UNIQUE index a lookup can seek by, or null when it is not one now. {@link TypeIndex#isUnique()} is asked last:
+   * it fails on an index a concurrent DDL took away, which the last attempt of a read, planned with no key index, must not see.
+   */
+  private static List<String> uniqueKeyPropertiesOf(final TypeIndex index) {
+    final List<String> keys = index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+    return keys != null && index.isUnique() ? keys : null;
+  }
+
+  /**
    * A UNIQUE index of the one label of a node pattern whose every column the pattern's property map pins by an equality, or null
    * when there is none (issues #11699, #11594).
    */
@@ -1217,7 +1226,7 @@ final class MatchStepBuilder {
     if (!schema.existsType(node.getLabels().getFirst()))
       return null;
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && node.getProperties().keySet().containsAll(keys))
         return index;
     }
@@ -1698,7 +1707,7 @@ final class MatchStepBuilder {
     if (pinned.isEmpty())
       return false;
     for (final TypeIndex index : database.getSchema().getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && pinned.containsAll(keys))
         return true;
     }
