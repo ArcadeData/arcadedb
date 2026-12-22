@@ -104,6 +104,11 @@ eval(extractFn(read("js/studio-utils.js"), "ownProperty"));
 var GRAPH_NODE_GROWTH_PER_DOUBLING = 0.3;
 var GRAPH_NODE_MAX_GROWTH = 1.5;
 var GRAPH_OUTSIDE_LABEL_WIDTH = 120;
+var globalGraphTheme = { background: "#ffffff", label: "#222222" };
+// the colour of a label is not what these tests are about
+function graphReadableLabelColor(color) {
+  return color;
+}
 for (const name of [
   "sqlRid",
   "getOrCreateStyleTypeAttrib",
@@ -132,6 +137,7 @@ for (const name of [
   "graphPathWalk",
   "graphPathDescribe",
   "graphPathIsCurrent",
+  "graphFinderFreePosition",
 ])
   eval(extractFn(functions, name));
 
@@ -467,16 +473,71 @@ test("a route that would pass the canvas ceiling is refused and changes nothing"
   assert.equal(cy.elements().length, 2);
 });
 
-test("a route whose endpoint has left the canvas is refused and changes nothing", () => {
-  const cy = page([ENTITY, RECORD], []);
-  cy.getElementById("#8:0").remove();
+test("an endpoint chosen by name that is not on the canvas is added with the route, in a row from the one that is", () => {
+  const cy = page([ENTITY], []);
+  const before = cy.getElementById("#1:0").position();
+
+  const result = commitPathPreview(preview(TWO_HOP_STEPS, "#1:0", "#8:0"));
+
+  assert.deepEqual(result, { ok: true, vertices: 2, edges: 2 }, "the Chunk and the Record");
+  assert.deepEqual(cy.getElementById("#1:0").position(), before, "the endpoint that was loaded does not move");
+  const chunk = cy.getElementById("#5:0").position();
+  const record = cy.getElementById("#8:0").position();
+  assert.ok(chunk.x > before.x && record.x > chunk.x, "one step per hop away from the loaded endpoint");
+  assert.deepEqual(Object.keys(globalRenderedVerticesRID).sort(), ["#1:0", "#5:0", "#8:0"]);
+  assert.equal(globalResultset.vertices.filter((v) => v.r === "#8:0").length, 1, "the added endpoint is published exactly once");
+  assert.equal(cy.elements(":selected").length, 5, "the whole route is highlighted, endpoints included");
+});
+
+test("when it is the first endpoint that is missing the row runs back from the loaded last one", () => {
+  const cy = page([RECORD], []);
+
+  const result = commitPathPreview(preview(TWO_HOP_STEPS, "#1:0", "#8:0"));
+
+  assert.deepEqual(result, { ok: true, vertices: 2, edges: 2 });
+  const record = cy.getElementById("#8:0").position();
+  assert.ok(cy.getElementById("#5:0").position().x < record.x);
+  assert.ok(cy.getElementById("#1:0").position().x < cy.getElementById("#5:0").position().x);
+});
+
+test("with neither endpoint loaded the route is added around one spot, vertices apart", () => {
+  const cy = page([vertex("#2:0", "Entity", { name: "Orlando" })], []);
+
+  const result = commitPathPreview(preview(TWO_HOP_STEPS, "#1:0", "#8:0"));
+
+  assert.deepEqual(result, { ok: true, vertices: 3, edges: 2 });
+  const ids = ["#1:0", "#5:0", "#8:0"];
+  for (let i = 0; i < ids.length; i++)
+    for (let j = i + 1; j < ids.length; j++) {
+      const a = cy.getElementById(ids[i]).position();
+      const b = cy.getElementById(ids[j]).position();
+      assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= 75, ids[i] + " and " + ids[j] + " are not stacked");
+    }
+});
+
+test("the ceiling counts the endpoints that have to be added too", () => {
+  const cy = page([ENTITY], []);
+  globalGraphMaxResult = 2;
   const before = snapshot();
 
   const result = commitPathPreview(preview(TWO_HOP_STEPS, "#1:0", "#8:0"));
 
   assert.equal(result.ok, false);
-  assert.match(result.error, /endpoint|canvas/i);
+  assert.match(result.error, /2 vertices|limit of 2/);
   assert.equal(snapshot(), before);
+  assert.equal(cy.elements().length, 1);
+});
+
+test("a failure while adding a missing endpoint puts everything back, endpoints included", () => {
+  const cy = page([ENTITY], []);
+  const before = snapshot();
+  failStyleRefresh = true;
+
+  const result = commitPathPreview(preview(TWO_HOP_STEPS, "#1:0", "#8:0"));
+
+  assert.equal(result.ok, false);
+  assert.equal(snapshot(), before);
+  assert.equal(cy.getElementById("#8:0").length, 0);
 });
 
 test("an edge whose endpoint is neither loaded nor part of the route is refused", () => {
@@ -535,6 +596,46 @@ test("a retry after a failure succeeds: nothing from the failed attempt was left
 
   assert.deepEqual(result, { ok: true, vertices: 1, edges: 2 });
   assert.equal(cy.elements().length, 5);
+});
+
+test("a find answer is current only for the text, canvas, database and request it was asked for", () => {
+  const realCy = globalCy;
+  globalCy = {};
+  var graphPath = { find: { seq: 4 } };
+  var text = "Kissimmee";
+  var database = "db";
+  var getCurrentDatabase = () => database;
+  var graphPathFindText = () => text;
+  eval(extractFn(functions, "graphPathFindIsCurrent"));
+  const token = { seq: 4, cy: globalCy, database: "db", text: "Kissimmee" };
+
+  assert.equal(graphPathFindIsCurrent(token), true);
+  text = "Kissimme";
+  assert.equal(graphPathFindIsCurrent(token), false, "the text was edited");
+  text = "Kissimmee";
+  graphPath.find.seq = 5;
+  assert.equal(graphPathFindIsCurrent(token), false, "a newer search, the finder closed, or the endpoint chosen");
+  graphPath.find.seq = 4;
+  database = "other";
+  assert.equal(graphPathFindIsCurrent(token), false, "another database");
+  database = "db";
+  globalCy = {};
+  assert.equal(graphPathFindIsCurrent(token), false, "another canvas");
+  globalCy = realCy;
+});
+
+test("a lone selected vertex is not left selected while the route is added, so its editor does not open", () => {
+  const cy = page([ENTITY], []);
+  cy.getElementById("#1:0").select();
+  const selectedWhenBatchEnded = [];
+  displaySelectedNode = () => selectedWhenBatchEnded.push(cy.nodes(":selected").length);
+
+  commitPathPreview(preview(TWO_HOP_STEPS, "#1:0", "#8:0"));
+  displaySelectedNode = () => {};
+
+  assert.ok(selectedWhenBatchEnded.length > 0);
+  assert.equal(selectedWhenBatchEnded[0], 0, "after the add batch nothing is selected: the editor panel is only opened for exactly one");
+  assert.equal(selectedWhenBatchEnded[selectedWhenBatchEnded.length - 1], 3, "after the highlight the whole route is");
 });
 
 test("a one-hop route does not open the editor of its lone edge: the edge handler honours the batch guard", () => {

@@ -5488,6 +5488,7 @@ body.col-resizing * {
 
 .graph-finder-notice:not(:empty) {
   margin-top: 6px;
+}
 
 /* Shortest path dialog */
 .graph-path-endpoints {
@@ -5580,6 +5581,10 @@ body.col-resizing * {
 }
 
 .query-tab-name {
+}
+
+/* Shortest path: choosing an endpoint by name */
+.graph-path-endpoint {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -5659,4 +5664,16 @@ body.col-resizing * {
 
 .query-graph-canvas[hidden] {
   display: none;
+}
+
+.graph-path-find {
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+}
+
+.graph-path-find-rows {
+  max-height: 220px;
+  overflow-y: auto;
 }
