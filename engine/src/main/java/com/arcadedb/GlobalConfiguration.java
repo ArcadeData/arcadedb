@@ -1379,7 +1379,6 @@ public enum GlobalConfiguration {
       a full pool slows a parallel scan down without stopping it. A queued row is charged with the whole page image it keeps in \
       the heap, not with the size of its record (issue #15315). When left at the default it is an eighth of the JVM max heap, \
       never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
-      // AN UNBOUNDED HEAP (Long.MAX_VALUE) TAKES THE CEILING
       Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
@@ -1393,7 +1392,8 @@ public enum GlobalConfiguration {
       its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
       that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
-      the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables the byte bound (row count only)""",
+      the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \
+      bounded by its row count alone when the pool is disabled too""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER

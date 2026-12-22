@@ -54,13 +54,17 @@ class ParallelScanRetainedPagesTest extends TestHelper {
   private static final int    PAYLOAD_BYTES = 5 * 1024;
   // ABOUT 12 RECORDS PER PAGE, ONE OF THEM KEPT: EVERY PAGE OF THE TYPE HAS A ROW IN THE RESULT
   private static final int    KEEP_EVERY    = 10;
-  private static final int    ROWS          = 9_600;
-  private static final int    KEPT          = ROWS / KEEP_EVERY;
   private static final int    POOL_MB       = 4;
   private static final int    BATCH_BYTES   = 2 * PAGE_BYTES;
 
   private final Set<byte[]> retained = Collections.newSetFromMap(new IdentityHashMap<>());
   private       Object      previousPool;
+  // THE POOL, PLUS FOR EVERY WORKER THE BATCH IT MAY QUEUE PAST THE LIMIT (THE ROOM IS CHECKED BEFORE A BATCH IS LOADED) AND THE PAGE
+  // THAT CLOSES IT, PLUS THE SAME FOR THE UNIT THE CONSUMER WAITS ON, ALWAYS ADMITTED, AND FOR THE BATCH THE CONSUMER HAS
+  private final long        bound       =
+      POOL_MB * 1024L * 1024 + (ParallelScanProducerPool.getInstance().getMaxParallelism() + 2L) * (BATCH_BYTES + PAGE_BYTES);
+  // THE KEPT ROWS SIT ON FAR MORE PAGES THAN THE BOUND ALLOWS, HOWEVER MANY WORKERS THE MACHINE HAS
+  private final int         rows        = KEEP_EVERY * Math.max(960, (int) (3 * bound / PAGE_BYTES));
 
   @BeforeEach
   void setUpFixture() {
@@ -72,7 +76,7 @@ class ParallelScanRetainedPagesTest extends TestHelper {
     database.getSchema().createDocumentType("Narrow", 1, PAGE_BYTES);
     final String payload = "x".repeat(PAYLOAD_BYTES);
     database.transaction(() -> {
-      for (int i = 0; i < ROWS; i++)
+      for (int i = 0; i < rows; i++)
         database.newDocument("Narrow").set("id", i, "payload", payload).save();
     });
   }
@@ -129,12 +133,6 @@ class ParallelScanRetainedPagesTest extends TestHelper {
     assertThat(rs.hasNext()).isTrue();
     assertThat(idOf(rs.next(), variable)).isZero();
 
-    // THE POOL, PLUS FOR EVERY WORKER THE BATCH IT MAY QUEUE PAST THE LIMIT (THE ROOM IS CHECKED BEFORE A BATCH IS LOADED) AND THE
-    // PAGE THAT CLOSES IT, PLUS THE SAME FOR THE UNIT THE CONSUMER WAITS ON, ALWAYS ADMITTED, AND FOR THE BATCH THE CONSUMER HAS
-    final int workers = ParallelScanProducerPool.getInstance().getMaxParallelism();
-    final long bound = POOL_MB * 1024L * 1024 + (workers + 2L) * (BATCH_BYTES + PAGE_BYTES);
-    assertThat(bound).as("the fixture is larger than the bound").isLessThan((long) KEPT * PAGE_BYTES / 2);
-
     assertThat(settledRetainedBytes()).as("bytes of the arrays behind the rows an open scan holds").isLessThanOrEqualTo(bound);
 
     int expected = KEEP_EVERY;
@@ -142,7 +140,7 @@ class ParallelScanRetainedPagesTest extends TestHelper {
       assertThat(idOf(rs.next(), variable)).isEqualTo(expected);
       expected += KEEP_EVERY;
     }
-    assertThat(expected).isEqualTo(ROWS);
+    assertThat(expected).isEqualTo(rows);
   }
 
   private static int idOf(final Result row, final String variable) {

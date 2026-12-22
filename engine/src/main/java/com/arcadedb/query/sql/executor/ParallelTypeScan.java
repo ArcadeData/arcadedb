@@ -139,9 +139,11 @@ final class ParallelTypeScan {
   private volatile long                    lastConsumed;
   // VOLATILE: THE PRODUCERS READ IT TO KNOW WHICH OF THEM THE CONSUMER WAITS ON, THE ONE ALWAYS ADMITTED BY A FULL POOL
   private volatile int                     consumerUnit;
-  // WHAT THE BATCHES QUEUED IN THE CHANNELS HOLD OF THE JVM-WIDE READ-AHEAD POOL (#15491), AND THE POOL'S LIMIT, 0 WHEN DISABLED
+  // THE LIMIT OF THE JVM-WIDE READ-AHEAD POOL, 0 WHEN DISABLED: READ ONCE PER SCAN, SO THE ROOM A PRODUCER WAITS FOR AND THE SIZE OF
+  // ITS BATCHES FOLLOW THE SAME VALUE
+  private final    long                    readAheadLimit = ScanReadAheadBudget.getLimitBytes();
+  // WHAT THE BATCHES QUEUED IN THE CHANNELS HOLD OF THE POOL (#15491)
   private          ScanReadAheadBudget.Reservation readAhead;
-  private          long                    readAheadLimit;
   private final    Object                  roomMonitor = new Object();
   private final    AtomicInteger           roomWaiters = new AtomicInteger();
   private          List<Result>            consumerBatch;
@@ -447,7 +449,7 @@ final class ParallelTypeScan {
   private long maxBatchBytes() {
     // 0 OR NEGATIVE DISABLES THE BYTE BOUND (ROW COUNT ONLY): TAKEN AS A LIMIT IT WOULD NEVER ADMIT A ROW
     final long configured = database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES);
-    return maxBatchBytes(configured, ScanReadAheadBudget.getLimitBytes(), ParallelScanProducerPool.getInstance().getMaxParallelism());
+    return maxBatchBytes(configured, readAheadLimit, ParallelScanProducerPool.getInstance().getMaxParallelism());
   }
 
   /**
@@ -622,7 +624,6 @@ final class ParallelTypeScan {
       channels[i] = new UnitChannel();
     // GIVEN BACK BY close(), OR BY THE GARBAGE COLLECTOR FOR A RESULT SET NEVER CLOSED
     readAhead = ScanReadAheadBudget.newReservation(this);
-    readAheadLimit = ScanReadAheadBudget.getLimitBytes();
     lastConsumed = System.currentTimeMillis();
 
     final long abandonedTimeoutMs = database.getConfiguration().getValueAsLong(GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT);
