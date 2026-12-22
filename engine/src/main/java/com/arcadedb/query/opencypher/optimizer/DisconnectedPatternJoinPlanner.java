@@ -244,8 +244,10 @@ final class DisconnectedPatternJoinPlanner {
    * parts before bound, and stays the left side, so the rows keep the order of the input and a LIMIT after the segment stops its
    * reading. The part is joined by one of its nodes, its entry node:
    * <ul>
-   *   <li>sought per left row in an index whose key the left row gives, whenever one qualifies, whatever it costs: the steps
-   *   seek it per input row as well, and the estimate of the input rows is no count;</li>
+   *   <li>sought per left row in an index whose key the left row gives, whenever one qualifies, whatever the input rows are estimated
+   *   at: the steps seek it per input row as well, and the estimate of the input rows is no count. Only a key the index holds more
+   *   entries of than another node of the part has vertices enters at that node instead, as the steps keep the written order then
+   *   (#15776);</li>
    *   <li>otherwise by a {@link ValueHashJoin} built on the node, or a {@link CartesianProduct} when no conjunct relates the two
    *   sides, the cheaper. Both execute the node's side again for each left row past the budget of their buffer instead of
    *   failing, as the steps walk the pattern again for each input row.</li>
@@ -288,7 +290,7 @@ final class DisconnectedPatternJoinPlanner {
     }
 
     // A record id the left row names looks one record up, an index seek whose key the left row gives a few: either wins over a join
-    // that reads the node's side whole, whatever the estimates say, as the steps make them per input row (#15778)
+    // that reads the node's side whole, whatever the estimates of the input rows say, as the steps make them per input row (#15778)
     JoinChoice byId = null;
     JoinChoice seek = null;
     JoinChoice other = null;
@@ -309,11 +311,12 @@ final class DisconnectedPatternJoinPlanner {
         seek = cheaper(seek, sought);
         continue;
       }
-      if (seek == null)
-        other = cheaper(other, entryJoinWithoutIndex(left, candidate, keys));
+      other = cheaper(other, entryJoinWithoutIndex(left, candidate, keys));
     }
 
-    final JoinChoice best = byId != null ? byId : seek != null ? seek : other;
+    // A seek whose key the index holds more entries of than another node of the part has vertices is no reason to enter the part
+    // there: that node is read once and expanded instead, as the steps keep the written order then (#15776)
+    final JoinChoice best = byId != null ? byId : seek != null && !readsFewerThanTheSeek(other, seek, left) ? seek : other;
     final Unit joined = join(best, null);
     final Set<BooleanExpression> decided = Collections.newSetFromMap(new IdentityHashMap<>());
     decided.addAll(best.right().localConjuncts);
@@ -337,7 +340,7 @@ final class DisconnectedPatternJoinPlanner {
       for (final Map.Entry<String, EquiJoinKey> key : best.multiTypeKeys().entrySet()) {
         final BooleanExpression conjunct = keyConjuncts.get(key.getValue());
         if (conjunct != null) {
-          comparisons.put(key.getKey(), (ComparisonExpression) unwrap(conjunct));
+          comparisons.put(key.getKey(), equalityOf(conjunct));
           decided.add(conjunct);
         }
       }
@@ -349,13 +352,25 @@ final class DisconnectedPatternJoinPlanner {
     return new EntryJoin(joined, best.right().node.getVariable(), decided);
   }
 
+  /**
+   * Whether entering the part at the node of {@code other}, read whole and expanded from, reads fewer vertices per left row than the
+   * seek would find: the seek's key holds more entries of the index than that node has vertices (#15776).
+   */
+  private static boolean readsFewerThanTheSeek(final JoinChoice other, final JoinChoice seek, final Unit left) {
+    if (other == null)
+      return false;
+    final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+    final long rowsPerSeek = seek.cardinality() / leftRows;
+    return Math.max(1, other.right().operator.getEstimatedCardinality()) < rowsPerSeek;
+  }
+
   /** Per key, the comparison it was written as when it comes from a conjunct relating the two sides, null for a constant. */
   private ComparisonExpression[] decidedComparisons(final EquiJoinKey[] keys, final Set<BooleanExpression> decided) {
     final ComparisonExpression[] comparisons = new ComparisonExpression[keys.length];
     for (int i = 0; i < keys.length; i++) {
       final BooleanExpression conjunct = keyConjuncts.get(keys[i]);
       if (conjunct != null) {
-        comparisons[i] = (ComparisonExpression) unwrap(conjunct);
+        comparisons[i] = equalityOf(conjunct);
         decided.add(conjunct);
       }
     }
@@ -620,8 +635,8 @@ final class DisconnectedPatternJoinPlanner {
       return null;
     final String variable = node.getVariable();
     for (final BooleanExpression conjunct : crossConjuncts) {
-      if (!(unwrap(conjunct) instanceof ComparisonExpression comparison)
-          || comparison.getOperator() != ComparisonExpression.Operator.EQUALS)
+      final ComparisonExpression comparison = equalityOf(conjunct);
+      if (comparison == null)
         continue;
       final Expression id;
       if (RowIdLookup.isIdOf(comparison.getLeft(), variable))
@@ -700,8 +715,8 @@ final class DisconnectedPatternJoinPlanner {
   private EquiJoinKey[] equiJoinKeys(final Unit left, final Unit right) {
     final List<EquiJoinKey> keys = new ArrayList<>();
     for (final BooleanExpression conjunct : crossConjuncts) {
-      if (!(unwrap(conjunct) instanceof ComparisonExpression comparison)
-          || comparison.getOperator() != ComparisonExpression.Operator.EQUALS)
+      final ComparisonExpression comparison = equalityOf(conjunct);
+      if (comparison == null)
         continue;
       final Set<String> first = variablesRead(comparison.getLeft());
       final Set<String> second = variablesRead(comparison.getRight());
@@ -793,8 +808,8 @@ final class DisconnectedPatternJoinPlanner {
   /** The {@code variable.property = constant} conjuncts, keyed by property: the constant side is the key. */
   private static void collectConstantEqualities(final BooleanExpression conjunct, final String variable,
       final Map<String, EquiJoinKey> constants) {
-    if (!(unwrap(conjunct) instanceof ComparisonExpression comparison)
-        || comparison.getOperator() != ComparisonExpression.Operator.EQUALS)
+    final ComparisonExpression comparison = equalityOf(conjunct);
+    if (comparison == null)
       return;
     if (comparison.getLeft() instanceof PropertyAccessExpression access && variable.equals(access.getVariableName())
         && isConstant(comparison.getRight()))
@@ -861,6 +876,22 @@ final class DisconnectedPatternJoinPlanner {
       collectConjuncts(logical.getRight(), conjuncts);
     } else
       conjuncts.add(expression);
+  }
+
+  /**
+   * The equality a conjunct holds on: {@code a = b} itself, or {@code a = b} for {@code NOT (a <> b)}, which holds exactly where the
+   * equality does and is null where it is null (#12281), as the anchor and the steps read it; null for any other conjunct.
+   */
+  private static ComparisonExpression equalityOf(final BooleanExpression conjunct) {
+    final BooleanExpression unwrapped = unwrap(conjunct);
+    if (unwrapped instanceof ComparisonExpression comparison)
+      return comparison.getOperator() == ComparisonExpression.Operator.EQUALS ? comparison : null;
+    if (unwrapped instanceof LogicalExpression logical) {
+      final ComparisonExpression inequality = logical.getNegatedInequality();
+      if (inequality != null)
+        return new ComparisonExpression(inequality.getLeft(), ComparisonExpression.Operator.EQUALS, inequality.getRight());
+    }
+    return null;
   }
 
   private static BooleanExpression unwrap(BooleanExpression expression) {

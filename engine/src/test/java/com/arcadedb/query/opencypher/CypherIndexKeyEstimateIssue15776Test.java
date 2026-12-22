@@ -34,7 +34,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Issue #15776 (#13267, #13272): a seek of a NOTUNIQUE index is estimated from the entries a key holds in the index, not as
- * a tenth of its type.
+ * a tenth of its type. A MATCH that reads a value of the row is planned by the optimizer (#15778): the step plan of the same
+ * shape is kept by a {@code CALL} subquery in front ({@link #STEPS}), which the optimizer does not plan.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -42,6 +43,8 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
   private static final int ENTITIES = 2_000;
   private static final int EPISODES = 40;
   private static final int EDGES    = 3_000;
+  /** A clause in front that keeps the statement on the step plan. */
+  private static final String STEPS = "CALL { RETURN 1 AS one } ";
 
   @Override
   protected void beginTest() {
@@ -88,18 +91,29 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     final String query = "UNWIND $ids AS id MATCH (e:Episodic)-[:MENTIONS]->(n:Entity {uuid: id}) RETURN count(*) AS score, n.uuid AS uuid";
     final Map<String, Object> params = Map.of("ids", List.of("ent1", "ent2", "ent1500"));
 
-    assertStartsAtEntity(explain(query, params));
+    assertStartsAtEntity(explain(STEPS + query, params));
+    assertThat(column(STEPS + query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent2", "ent1500");
+
+    // the optimizer seeks the key the row gives and expands from it
+    assertThat(explain(query, params)).contains("Anchor: AnchorSelection{variable='n'").contains("IndexNestedLoopJoin(n:Entity)")
+        .doesNotContain("NodeByLabelScan(e:Episodic)");
     assertThat(column(query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent2", "ent1500");
   }
 
   /** #13267: a key pinned by an IN list of a known size reverses the hop too. */
   @Test
   void anInListParameterReversesTheHop() {
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
+    final String query = "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
     final Map<String, Object> params = Map.of("ids", List.of("ent1", "ent2", "ent1500"));
 
-    assertStartsAtEntity(explain(query, params));
-    assertThat(column(query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2", "ent1500");
+    assertStartsAtEntity(explain(STEPS + query, params));
+    assertThat(column(STEPS + query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2", "ent1500");
+
+    // the optimizer, after a WITH, starts from the seek of the list as well
+    final String afterWith = "WITH 1 AS one " + query;
+    assertThat(explain(afterWith, params)).contains("Anchor: AnchorSelection{variable='n'").contains("NodeIndexSeek(n:Entity)")
+        .doesNotContain("NodeByLabelScan(e:Episodic)");
+    assertThat(column(afterWith, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2", "ent1500");
   }
 
   /** A key every vertex of the target holds is no reason to start from the target. */
@@ -107,11 +121,27 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
   void aKeySharedByEveryVertexKeepsTheWrittenOrder() {
     final String query = "UNWIND ['all'] AS v MATCH (e:Episodic)-[:MENTIONS]->(n:Entity {shared: v}) RETURN count(*) AS c";
 
-    final String plan = explain(query, Map.of());
+    final String plan = explain(STEPS + query, Map.of());
     assertThat(plan).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
+    try (final ResultSet rs = database.query("opencypher", STEPS + query)) {
+      assertThat(rs.next().<Long>getProperty("c")).isEqualTo(EDGES);
+    }
+
+    // nor for the optimizer, which would seek every vertex of the target per row instead of reading the source once
+    assertThat(explain(query, Map.of())).contains("Anchor: AnchorSelection{variable='e'").contains("NodeByLabelScan(e:Episodic)")
+        .doesNotContain("IndexNestedLoopJoin(n:Entity)");
     try (final ResultSet rs = database.query("opencypher", query)) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo(EDGES);
     }
+  }
+
+  /** A key the row gives that pins one vertex of the target is still sought, whatever the size of the source. */
+  @Test
+  void aKeyOfOneVertexIsSoughtFromTheRow() {
+    final String query = "UNWIND ['ent3'] AS v MATCH (e:Episodic)-[:MENTIONS]->(n:Entity {uuid: v}) RETURN e.uuid AS uuid";
+
+    assertThat(explain(query, Map.of())).contains("IndexNestedLoopJoin(n:Entity)").doesNotContain("NodeByLabelScan(e:Episodic)");
+    assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ep3", "ep3");
   }
 
   /** A list only the execution can size keeps the written order. */
@@ -119,10 +149,12 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
   void anInListOfAnUnknownSizeKeepsTheWrittenOrder() {
     for (final String list : new String[] { "[x IN range(1, 2) | 'ent' + x]", "$map.ids" }) {
       final Map<String, Object> params = Map.of("map", Map.of("ids", List.of("ent1", "ent2")));
-      final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN " + list + " RETURN n.uuid AS uuid";
+      final String query = "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN " + list + " RETURN n.uuid AS uuid";
 
-      assertThat(explain(query, params)).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
-      assertThat(column(query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
+      assertThat(explain(STEPS + query, params)).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
+      assertThat(column(STEPS + query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
+      // the optimizer seeks the list it evaluates once, and answers the same rows
+      assertThat(column("WITH 1 AS one " + query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
     }
   }
 
@@ -132,9 +164,9 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     final String[] ids = new String[EPISODES + 1];
     for (int i = 0; i < ids.length; i++)
       ids[i] = "ent" + i;
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
+    final String query = STEPS + "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
 
-    assertThat(explain(query, Map.of("ids", ids))).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(explain(query, Map.of("ids", ids))).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
   }
 
   /** A composite index answers no IN-list in the node step, so it is no reason to start from the target. */
@@ -149,32 +181,35 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
       for (int i = 0; i < 100; i++)
         episode.newEdge("MENTIONS", database.newVertex("Pair").set("a", i).set("b", i).save());
     });
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Pair) WHERE n.a IN [1] AND n.b IN [1] RETURN n.a AS a";
+    final String query = "MATCH (e:Episodic)-[:MENTIONS]->(n:Pair) WHERE n.a IN [1] AND n.b IN [1] RETURN n.a AS a";
 
-    assertThat(explain(query, Map.of())).contains("MATCH NODE (e:Episodic)");
-    try (final ResultSet rs = database.query("opencypher", query)) {
-      assertThat(rs.next().<Integer>getProperty("a")).isEqualTo(1);
-    }
+    assertThat(explain(STEPS + query, Map.of())).contains("MATCH NODE (e:Episodic)");
+    assertThat(column(STEPS + query, Map.of(), "a")).containsExactly(1);
+
+    // the optimizer seeks the IN-list on the leading key of the composite index, so the target is the start there
+    final String afterWith = "WITH 1 AS one " + query;
+    assertThat(explain(afterWith, Map.of())).contains("NodeIndexSeek(n:Pair) [index=Pair[a,b]");
+    assertThat(column(afterWith, Map.of(), "a")).containsExactly(1);
   }
 
   /** The node step seeks an equality before an IN-list, so the reversal is costed with the index of the equality. */
   @Test
   void theReversalIsCostedWithTheIndexTheNodeStepSeeks() {
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
+    final String query = STEPS + "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
         + "WHERE n.shared = 'all' AND n.uuid IN $ids RETURN n.uuid AS uuid";
     final Map<String, Object> params = Map.of("ids", List.of("ent1"));
 
-    assertThat(explain(query, params)).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(explain(query, params)).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
     assertThat(column(query, params, "uuid")).containsExactly("ent1", "ent1");
   }
 
   /** The node step takes the IN-list of the fewest distinct keys, so repeated items are counted once. */
   @Test
   void theListOfTheFewestDistinctKeysIsTheOneCosted() {
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
+    final String query = STEPS + "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
         + "WHERE n.uuid IN ['ent1', 'ent2'] AND n.shared IN ['all', 'all', 'all'] RETURN n.uuid AS uuid";
 
-    assertThat(explain(query, Map.of())).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(explain(query, Map.of())).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
     assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
   }
 
@@ -186,27 +221,30 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     database.command("sql", "CREATE INDEX ON N (num) NOTUNIQUE");
 
     for (final String rid : new String[] { "#99999999:0", "#2147483648:0" }) {
-      final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:N) WHERE n.num IN ['" + rid + "'] RETURN n.num AS num";
+      final String query = "MATCH (e:Episodic)-[:MENTIONS]->(n:N) WHERE n.num IN ['" + rid + "'] RETURN n.num AS num";
 
-      assertThat(explain(query, Map.of())).contains("MATCH NODE (e:Episodic)");
+      assertThat(explain(STEPS + query, Map.of())).contains("MATCH NODE (e:Episodic)");
+      // nor that of the optimizer
+      assertThat(explain("WITH 1 AS one " + query, Map.of())).contains("OPTIMIZED MATCH").contains("NodeIndexSeek(n:N)");
     }
   }
 
   /** An element that is no key leaves the node step scanning, so it is no reason to start from the target. */
   @Test
   void anInListHoldingAListKeepsTheWrittenOrder() {
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
+    final String query = STEPS + "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
 
-    assertThat(explain(query, Map.of("ids", List.of(List.of("ent1"))))).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(explain(query, Map.of("ids", List.of(List.of("ent1"))))).contains("MATCH NODE (e:Episodic)")
+        .doesNotContain("MATCH NODE (n:Entity)");
   }
 
   /** The node step seeks no OR of equalities, so it is no reason to start from the target. */
   @Test
   void anOrOfKeysKeepsTheWrittenOrder() {
-    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
+    final String query = STEPS + "MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
         + "WHERE n.uuid = 'ent1' OR n.uuid = 'ent2' RETURN n.uuid AS uuid";
 
-    assertThat(explain(query, Map.of())).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(explain(query, Map.of())).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
     assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
   }
 
@@ -272,8 +310,8 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     }
   }
 
-  private List<String> column(final String query, final Map<String, Object> params, final String name) {
-    final List<String> values = new ArrayList<>();
+  private List<Object> column(final String query, final Map<String, Object> params, final String name) {
+    final List<Object> values = new ArrayList<>();
     try (final ResultSet rs = database.query("opencypher", query, params)) {
       while (rs.hasNext()) {
         final Result row = rs.next();
