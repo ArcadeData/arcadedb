@@ -235,7 +235,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   }
 
   /** Every name the patterns of {@code matches} bind: their nodes, relationships and paths. */
-  static Set<String> variablesOf(final List<MatchClause> matches) {
+  public static Set<String> variablesOf(final List<MatchClause> matches) {
     final Set<String> variables = new LinkedHashSet<>();
     for (final MatchClause match : matches)
       if (match.hasPathPatterns())
