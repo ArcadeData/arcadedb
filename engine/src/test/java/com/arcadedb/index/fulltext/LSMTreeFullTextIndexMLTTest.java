@@ -17,7 +17,6 @@
  */
 package com.arcadedb.index.fulltext;
 
-import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
@@ -309,13 +308,6 @@ class LSMTreeFullTextIndexMLTTest {
   class MoreLikeThisTypeWideTerms extends TestHelper {
     private static final String[] OPTIONS = { "{}", "{minTermFreq: 1}", "{minTermFreq: 1, minDocFreq: 1, maxQueryTerms: 1}",
         "{minTermFreq: 1, minDocFreq: 1, maxQueryTerms: 2}", "{minTermFreq: 1, minDocFreq: 3}" };
-
-    @Override
-    protected void beginTest() {
-      // The functions are evaluated as the filter of the scan, and a type of 4 buckets is scanned in parallel, where the $score a
-      // worker sets does not reach the projection (#15442): that is another defect than the one tested here
-      database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
-    }
 
     // Regression: #14748
     @Test

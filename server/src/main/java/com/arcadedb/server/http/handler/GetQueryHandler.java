@@ -76,6 +76,9 @@ public class GetQueryHandler extends AbstractQueryHandler {
       if (language == null)
         return new ExecutionResponse(400, "{ \"error\" : \"Language is null\"}");
 
+      // As the caller sent it: the position of a syntax error is rebased onto this text (issue #15691)
+      exchange.putAttachment(COMMAND_TEXT, text);
+
       String serializer = getQueryParameter(exchange, "serializer");
       if (serializer == null)
         serializer = "record";

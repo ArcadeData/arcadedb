@@ -76,7 +76,11 @@ test.describe('ArcadeDB Studio Content-Security-Policy', () => {
     await page.locator('a[href="#tab-graph"]').click();
     await page.locator('#tab-graph a.dropdown-toggle', { hasText: 'Export' }).click();
     await page.locator('#tab-graph a[data-on-click="exportSettings"]').click();
+    // toHaveText holds with the dialog hidden (the label is filled in before the dialog is shown), so check it is shown, and
+    // wait for its text area to take the focus (the shown handler): Bootstrap ignores Escape while the dialog is still fading in
+    await expect(page.locator('#popup')).toBeVisible();
     await expect(page.locator('#popupLabel')).toHaveText('Export Settings');
+    await expect(page.locator('#exportContent')).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(page.locator('#popup')).toBeHidden();
 

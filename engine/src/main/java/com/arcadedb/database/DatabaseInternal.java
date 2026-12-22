@@ -496,19 +496,20 @@ public interface DatabaseInternal extends Database {
 
   /**
    * Refuses, before a single file is moved, a schema change that renames component files when this database could not
-   * publish the renames (issue #9762). A type rename moves its files first and opens a {@link #recordFileChanges} frame
-   * only to publish them, so a refusal from that frame would come after the files were already moved. Nothing to refuse
-   * on an embedded database; a replicated one refuses on a node that is not the leader, and when a peer could not decode
-   * the renames.
+   * publish the renames (issue #9762). A type rename moves its files inside the {@link #recordFileChanges} frame that publishes
+   * them (issue #15037), so a refusal of that frame finds nothing moved either: this check answers the common refusal before the
+   * rename drains the flush queue and opens the frame. Nothing to refuse on an embedded database; a replicated one refuses on a
+   * node that is not the leader, and when a peer could not decode the renames.
    */
   default void checkFileRenamesCanBePublished() {
   }
 
   /**
    * Runs a schema change that renames component files, from the first file it moves to the publication of the renames, or
-   * their undoing. A type rename moves its files before the {@link #recordFileChanges} frame that publishes them, so a
-   * replicated database marks its copy for the whole run (issue #14585): a node that dies in between restarts with files
-   * under names the cluster never heard of. Nothing to mark on an embedded database.
+   * their undoing. A replicated database marks its copy for the whole run (issue #14585): a node that dies after a file moved and
+   * before the entry that publishes the move is committed restarts with files under names the cluster never heard of. A type
+   * rename moves its files inside the {@link #recordFileChanges} frame that publishes them (issue #15037), and the mark still
+   * brackets the whole run, the frame included. Nothing to mark on an embedded database.
    */
   default void runFileRenames(final Runnable renames) {
     renames.run();
