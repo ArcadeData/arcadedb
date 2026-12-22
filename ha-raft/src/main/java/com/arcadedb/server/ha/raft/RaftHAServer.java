@@ -2268,7 +2268,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   /** Serialises {@link #prepareForShutdown()}: a second caller waits for the hand-off the first one runs, then finds it done. */
   private final Object shutdownPreparationLock = new Object();
   private       boolean shutdownPrepared;
-  /** Whether the last shutdown hand-off had a follower to transfer to, so a failure of it cost (part of) the budget. */
+  /**
+   * Whether the last shutdown hand-off had a follower to transfer to, so a failure of it cost (part of) the budget. Written by
+   * the hand-off thread, and at worst by one that was abandoned at its bound: that costs a skipped second attempt, no more.
+   */
   private volatile boolean shutdownHandOffTried;
 
   /**
@@ -2324,8 +2327,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
    * election timeout this exists to avoid (#8557). A leader elected moments ago first waits, up to
    * {@link #SHUTDOWN_HAND_OFF_TARGET_GRACE_MS} of the budget, for a follower to answer it (issue #15802). It moves the
-   * leadership and nothing else: the node stays a member of the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
-   * shutdown goes on as it would without it.
+   * leadership and nothing else: the node stays a member of the configuration (#5275). When no follower is
+   * eligible or the budget runs out, it logs and returns, and the shutdown goes on as it would without it.
    */
   ShutdownHandOff handOffLeadershipOnShutdown() {
     final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
