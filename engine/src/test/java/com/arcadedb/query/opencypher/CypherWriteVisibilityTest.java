@@ -34,7 +34,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -856,6 +859,141 @@ class CypherWriteVisibilityTest {
           rows.add(rs.next());
       }
       return rows;
+    }
+  }
+
+  /**
+   * Issue #15815: a MATCH the step pipeline answers from a prefix of a composite index streamed what is past the entries it reads
+   * whole, so a SET of a later column of the index moved the entries ahead of the walk and the statement met them again, without
+   * end. Every write is capped, so that a walk that meets its own entries ends with a wrong key instead of hanging.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class Issue15815PrefixSeekHalloween extends TestHelper {
+    private static final int    N     = 700;
+    private static final String RAISE = "CASE WHEN n.k2 < 20000 THEN n.k2 + 1000 ELSE n.k2 END";
+
+    private void createNodes(final int buckets, final Class<?> prefixType) {
+      database.transaction(() -> {
+        database.getSchema().buildVertexType().withName("C").withTotalBuckets(buckets).create();
+        database.getSchema().getType("C").createProperty("k1", prefixType);
+        database.getSchema().getType("C").createProperty("k2", Integer.class);
+        database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "C", "k1", "k2");
+      });
+      database.transaction(() -> database.command("opencypher",
+          "UNWIND range(0, " + (N - 1) + ") AS i CREATE (:C {k1: 1, k2: i, id: i}), (:C {k1: 2, k2: i, id: -1})").close());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 8 })
+    void aSetOfALaterColumnWritesEachNodeOnce(final int buckets) {
+      createNodes(buckets, Integer.class);
+      final String[] statements = {
+          "UNWIND [1] AS k MATCH (n:C {k1: 1}) SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C {k1: k}) SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C) WHERE n.k1 = 1 SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) WITH n SET n.k2 = $raise",
+          "MATCH (n:C {k1: 1}) WITH n SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) SET n += {k2: $raise}",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) SET n = {k1: 1, id: n.id, k2: $raise}",
+          "WITH 'k2' AS k MATCH (n:C {k1: 1}) SET n[k] = $raise",
+          "OPTIONAL MATCH (n:C {k1: 1}) SET n.k2 = $raise",
+          "MATCH (n:C {k1: 1}) CALL { WITH n SET n.k2 = $raise }",
+          "MATCH (n:C {k1: 1}) CALL { WITH n SET n.k2 = $raise } IN TRANSACTIONS OF 10 ROWS",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) FOREACH (x IN [1] | SET n.k2 = $raise)",
+          "WITH 1 AS k CALL { MATCH (n:C {k1: 1}) SET n.k2 = $raise }",
+          "WITH 1 AS k CALL (k) { MATCH (n:C {k1: k}) SET n.k2 = $raise RETURN count(n) AS c } RETURN c",
+          "WITH 1 AS k CALL { MATCH (n:C {k1: 1}) RETURN n } SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) MERGE (m:M {id: 1}) ON CREATE SET n.k2 = $raise ON MATCH SET n.k2 = $raise",
+          "WITH 1 AS k MATCH (n:C {k1: 1}) MATCH (m:C {k1: n.k1, k2: n.k2}) SET m.k2 = CASE WHEN m.k2 < 20000 THEN m.k2 + 1000 ELSE m.k2 END" };
+      for (int i = 0; i < statements.length; i++) {
+        final String statement = statements[i].replace("$raise", RAISE);
+        database.command("opencypher", statement).close();
+        // EACH STATEMENT RAISES THE KEYS THE ONE BEFORE IT LEFT
+        assertThat(offsets(1)).as(statement).hasSize(N).containsOnly((i + 1) * 1000);
+      }
+    }
+
+    @Test
+    void aRemoveOfALaterColumnMeetsEachNodeOnce() {
+      createNodes(1, Integer.class);
+      assertThat(rows("WITH 1 AS k MATCH (n:C {k1: 1}) REMOVE n.k2 RETURN n.id AS id")).hasSize(N).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aDecimalPrefixSoughtWithADoubleIsReadFirst() {
+      createNodes(1, BigDecimal.class);
+      final String statement = "WITH 1.0 AS k MATCH (n:C {k1: k}) SET n.k2 = " + RAISE;
+      database.command("opencypher", statement).close();
+      assertThat(offsets(1)).hasSize(N).containsOnly(1000);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "WITH 1 AS k MATCH (n:C {k1: 1})", "MATCH (n:C {k1: 1})", "MATCH (x:G), (n:C) WHERE n.k1 = x.k1" })
+    void aWriteThroughAnotherVariableHidesNoNodeFromTheWalk(final String match) {
+      createNodes(1, Integer.class);
+      database.transaction(() -> database.command("opencypher", "CREATE (:G {k1: 1})").close());
+      database.transaction(
+          () -> database.command("opencypher", "MATCH (a:C {k1: 1}), (b:C {k1: 1}) WHERE b.id = " + (N - 1) + " - a.id CREATE (a)-[:R]->(b)")
+              .close());
+      // EACH NODE MOVES ITS MIRROR TO THE FRONT OF THE PREFIX, BEHIND THE WALK FOR THE ONES NOT YET SERVED
+      final List<Object> served = rows(match + " MATCH (n)-[:R]->(m) SET m.k2 = -1 - m.id RETURN n.id AS id");
+      assertThat(served).hasSize(N).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aCreateOrMergeInThePrefixIsNotMet() {
+      createNodes(1, Integer.class);
+      database.command("opencypher", "WITH 1 AS k MATCH (n:C {k1: 1}) CREATE (:C {k1: 1, k2: n.k2 + 1000, id: n.id + 1000})").close();
+      assertThat(offsets(1)).hasSize(2 * N);
+      database.command("opencypher", "WITH 1 AS k MATCH (n:C {k1: 2}) MERGE (:C {k1: 2, k2: n.k2 + 1000, id: 7})").close();
+      assertThat(offsets(2)).hasSize(2 * N);
+    }
+
+    @Test
+    void theEntriesAreReadFirstOnlyWhenTheStatementWritesAColumnOfTheIndex() {
+      createNodes(1, Integer.class);
+      // MORE ADDRESSES THAN A BUDGET OF 1MB HOLDS: ONLY A WALK THAT STREAMS THEM REACHES THE LIMIT
+      database.transaction(() -> database.command("opencypher", "UNWIND range(1, 150000) AS i CREATE (:C {k1: 3, k2: i})").close());
+      final long baseline = QueryHeapBudget.getReservedBytes();
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      try {
+        for (final String match : List.of("WITH 1 AS k MATCH (n:C {k1: 3})", "MATCH (n:C {k1: 3})")) {
+          assertThat(rows(match + " WITH n LIMIT 3 SET n.other = 1 RETURN n.k2 AS id")).as(match).hasSize(3);
+          assertThat(rows(match + " RETURN n.k2 AS id LIMIT 3")).as(match).hasSize(3);
+          assertThatThrownBy(() -> rows(match + " WITH n LIMIT 3 SET n.k2 = 0 RETURN n.k2 AS id")).as(match)
+              .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+          assertThat(QueryHeapBudget.getReservedBytes()).as(match).isLessThanOrEqualTo(baseline);
+        }
+      } finally {
+        GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+      }
+      // THE HEAP GOES BACK WHEN THE WALK ENDS TOO
+      database.command("opencypher", "WITH 1 AS k MATCH (n:C {k1: 1}) SET n.k2 = " + RAISE).close();
+      assertThat(QueryHeapBudget.getReservedBytes()).isLessThanOrEqualTo(baseline);
+    }
+
+    /** How far each node of the prefix is from the key it was created with. */
+    private List<Integer> offsets(final int prefix) {
+      final List<Integer> offsets = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", "SELECT k2, id FROM C WHERE k1 = " + prefix)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          offsets.add(row.<Number>getProperty("k2").intValue() - row.<Number>getProperty("id").intValue());
+        }
+      }
+      return offsets;
+    }
+
+    private List<Object> rows(final String cypher) {
+      final List<Object> ids = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", cypher)) {
+        while (rs.hasNext())
+          ids.add(rs.next().getProperty("id"));
+      }
+      return ids;
     }
   }
 
