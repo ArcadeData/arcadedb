@@ -20,9 +20,11 @@ package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.utility.Pair;
 
 import java.util.AbstractMap;
 import java.util.Collection;
@@ -56,7 +58,13 @@ import java.util.Set;
  * The record itself can be one whose content is not read yet (issue #10973, see {@code SQLFunctionVectorNeighbors}): its
  * {@code @rid} and {@code @type} are answered without reading it, and the first property asked of the row reads it. A record
  * found gone by that read (removed from its bucket behind the index's back) answers no property, rather than failing the
- * query that asked, and is reported by {@link StaleVectorEntryReporter} (issue #11202).
+ * query that asked, and is reported by {@link StaleVectorEntryReporter} (issue #11202). A record that took the RID of the one ranked
+ * since the search (a delete freed it, an insert took it) is the record of another vector: found so by the first read, it answers no
+ * property, as a deleted one does, and the {@code record} key answers null (issue #14881), in the eager copy too, where it is then an
+ * entry, so a copy of the row carries the verdict to whoever reads it (the vector search service). An update that gave the record
+ * another vector since the search is answered the same way: the distance is no longer that of the record's vector. The row is told
+ * by the vector the search scored for it, which the neighbour it was made from remembers (issue #15392): the window starts when the
+ * search scored the vector, not when the row was made, and a compaction of the index in between does not close it.
  */
 final class ScoredRecordRow extends AbstractMap<String, Object> {
   static final         String RECORD = "record";
@@ -70,22 +78,31 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   private       LinkedHashMap<String, Object> materialized;
   // set once the `record` key was removed from the row: it no longer answers the record
   private       boolean                       recordKeyRemoved;
-  // set once a read found the record gone (issue #11202)
+  // set once a read found the record gone (issue #11202), or replaced by one that took its RID (issue #14881)
   private       boolean                       recordGone;
+  // the neighbour the search answered, which remembers the vector it was scored by (issue #15392), asked once after the first read
+  // whether that vector is still the record's; null when the record was read and asked when the row was made, or once asked
+  // (issue #14881). Dropped then, so a row holds no location index past its first read. Plain fields: a row is read by one thread
+  private       Pair<RID, Float>              rankedBy;
+  private       boolean                       recordReplaced;
 
   ScoredRecordRow(final Document record, final String scoreKey, final float score) {
-    this(record, scoreKey, score, null);
+    this(record, scoreKey, score, null, null);
   }
 
   /**
-   * @param deferredBy the vector index that made this row without reading its record (issue #10973), asked whether it still holds
-   *                   the vector when the record turns out to be gone; null for a row whose record was read when it was made
+   * @param deferredBy the vector index that made this row without reading its record (issue #10973), asked whether it still
+   *                   holds the vector when the record turns out to be gone; null for a row whose record was read when it was made
+   * @param rankedBy   the neighbour {@code deferredBy} answered for the record, asked after the first read of a record that is not
+   *                   read yet ({@link LSMVectorIndex#isStillRanked}); null when there is nothing left to ask
    */
-  ScoredRecordRow(final Document record, final String scoreKey, final float score, final LSMVectorIndex deferredBy) {
+  ScoredRecordRow(final Document record, final String scoreKey, final float score, final LSMVectorIndex deferredBy,
+      final Pair<RID, Float> rankedBy) {
     this.record = record;
     this.scoreKey = scoreKey;
     this.score = score;
     this.deferredBy = deferredBy;
+    this.rankedBy = deferredBy != null ? rankedBy : null;
   }
 
   /**
@@ -99,7 +116,7 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   public Object get(final Object key) {
     if (materialized != null) {
       final Object value = materialized.get(key);
-      return value != null || materialized.containsKey(key) || !isRecordKey(key) ? value : record;
+      return value != null || materialized.containsKey(key) || !isRecordKey(key) ? value : rankedRecordOrNull();
     }
     if (!(key instanceof String name))
       return null;
@@ -110,8 +127,9 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     if (name.equals(TYPE))
       return record.getTypeName();
     if (name.equals(RECORD))
-      // a property of the same name wins over the record, as it did in the eager copy
-      return has(RECORD) ? property(RECORD) : record;
+      // a property of the same name wins over the record, as it did in the eager copy. has() reads the record, so one replaced
+      // since the search is known as such here and not handed on (issue #14881)
+      return has(RECORD) ? property(RECORD) : rankedRecordOrNull();
     return property(name);
   }
 
@@ -163,7 +181,7 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     // whether the key held a real entry or only answered the record, it answers nothing once removed
     final boolean answeredTheRecord = isRecordKey(key) && !copy.containsKey(RECORD);
     recordKeyRemoved = true;
-    return answeredTheRecord ? record : copy.remove(key);
+    return answeredTheRecord ? rankedRecordOrNull() : copy.remove(key);
   }
 
   @Override
@@ -189,7 +207,8 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     if (recordGone)
       return null;
     try {
-      return record.get(name);
+      final Object value = record.get(name);
+      return isTheRankedRecord() ? value : null;
     } catch (final RecordNotFoundException e) {
       recordFoundGone();
       return null;
@@ -200,11 +219,39 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     if (recordGone)
       return false;
     try {
-      return record.has(name);
+      final boolean has = record.has(name);
+      return isTheRankedRecord() && has;
     } catch (final RecordNotFoundException e) {
       recordFoundGone();
       return false;
     }
+  }
+
+  /** The record, or null once a read found it replaced by one that took its RID (issue #14881). */
+  private Document rankedRecordOrNull() {
+    return recordReplaced ? null : record;
+  }
+
+  /**
+   * Whether the record just read is the one the search ranked (issues #14881, #15392). Asked once, after the first read: the read
+   * pins the content, and a delete takes the vector of its record out of the index in its own commit, so the vector the search scored
+   * being still live after the read proves the read found the record ranked. A record that took the RID since has a vector of its
+   * own, and so has a record an update re-embedded. The vector is followed through a compaction, which renumbers it
+   * ({@link LSMVectorIndex#isStillRanked}).
+   * <p>
+   * Also asked by a function that takes the record off the row instead of reading it through the row
+   * ({@code SQLFunctionVectorAbstract.candidateRecord}), once it has read the record.
+   */
+  boolean isTheRankedRecord() {
+    final Pair<RID, Float> ranked = rankedBy;
+    if (ranked == null)
+      return !recordReplaced;
+    rankedBy = null;
+    if (LSMVectorIndex.isStillRanked(ranked))
+      return true;
+    recordGone = true;
+    recordReplaced = true;
+    return false;
   }
 
   /**
@@ -235,6 +282,8 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
       if (!recordGone)
         try {
           names = record.getPropertyNames();
+          if (!isTheRankedRecord())
+            names = Set.of();
         } catch (final RecordNotFoundException e) {
           recordFoundGone();
         }
@@ -244,6 +293,9 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
       copy.put(RID, record.getIdentity());
       copy.put(TYPE, record.getTypeName());
       copy.put(scoreKey, score);
+      if (recordReplaced)
+        // an entry, unlike the record of a row read as ranked: a copy of the row keeps answering null for it (issue #14881)
+        copy.put(RECORD, null);
       materialized = copy;
     }
     return materialized;

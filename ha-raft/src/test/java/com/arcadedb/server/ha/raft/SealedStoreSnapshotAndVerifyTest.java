@@ -27,9 +27,11 @@ import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.timeseries.ListedSealedStore;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedInstallLock;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,10 +42,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -57,6 +62,7 @@ import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Consistency of the TimeSeries sealed stores with the HA cluster verify and the snapshot ship: they are checksummed,
@@ -289,6 +295,52 @@ class SealedStoreSnapshotAndVerifyTest {
         assertThat(checksums.keySet()).isNotEmpty();
         assertThat(checksums.keySet().stream().anyMatch(n -> n.endsWith(TimeSeriesSealedStore.FILE_EXTENSION)))
             .isFalse();
+      }
+    }
+
+    /**
+     * Issue #14339: the sealed file of a dropped type whose deletion failed is still in the directory, but the snapshot ship leaves it
+     * out, so a follower installed from it does not have it. Checksummed, it would read as missing on that follower.
+     */
+    @Test
+    void theSealedFileOfADroppedTypeIsNotChecksummed() throws Exception {
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS 1");
+        database.transaction(() -> {
+          for (int i = 0; i < 100; i++)
+            database.command("sql", "INSERT INTO Doomed SET ts = ?, host = ?, value = ?", BASE_TS + i, "h", (double) i).close();
+        });
+        ((LocalTimeSeriesType) database.getSchema().getType("Doomed")).getEngine().compactAll();
+        final String doomed = "Doomed_shard_0" + TimeSeriesSealedStore.FILE_EXTENSION;
+        final Path sealed = Path.of(db.getDatabasePath(), doomed);
+        final Path aside = sealed.resolveSibling("aside");
+        FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
+          FailPoints.disarm(point);
+          try {
+            Files.move(sealed, aside);
+            Files.createDirectory(sealed);
+            Files.createFile(sealed.resolve("child"));
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+        });
+        try {
+          database.getSchema().dropType("Doomed");
+        } finally {
+          FailPoints.disarmAll();
+        }
+        Files.delete(sealed.resolve("child"));
+        Files.delete(sealed);
+        Files.move(aside, sealed);
+        assertThat(sealed).as("the leftover the verify must leave out").exists();
+
+        for (final boolean window : new boolean[] { true, false }) {
+          GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(window);
+          final JSONObject checksums = localChecksums(db);
+          assertThat(checksums.keySet()).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
+          assertThat(checksums.keySet()).doesNotContain(doomed);
+        }
       }
     }
 
@@ -646,10 +698,35 @@ class SealedStoreSnapshotAndVerifyTest {
     @Test
     void aDirectoryThatCannotBeListedFailsTheShipInsteadOfReadingAsNoSealedStores() {
       assertThatThrownBy(() -> SnapshotHttpHandler.listSealedStoresOrFail(
-          new File(DATABASE_PATH, "a-directory-that-does-not-exist"), "unlistable-db"))
+          new File(DATABASE_PATH, "a-directory-that-does-not-exist"), Set.of(), "unlistable-db"))
           .as("an unlistable directory must not be archived as a database that simply has no sealed stores")
           .hasMessageContaining("unlistable-db")
           .hasMessageContaining("TimeSeries sealed stores");
+    }
+
+    /**
+     * Issue #14339: archiving the configuration off the live files reads {@code schema.json} by its name, and does not list the directory
+     * on the way, so a directory that cannot be listed does not fail it: the listing is the sealed stores' business.
+     */
+    @Test
+    void theLiveConfigurationIsArchivedWithoutListingTheDirectory() throws Exception {
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        final Path directory = Path.of(db.getDatabasePath());
+        assumeThat(directory.getFileSystem().supportedFileAttributeViews()).as("POSIX permissions").contains("posix");
+        final Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(directory);
+        final List<SnapshotManager.ManifestEntry> manifest = new ArrayList<>();
+        Files.setPosixFilePermissions(directory, Set.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
+        try (final ZipOutputStream zip = new ZipOutputStream(new ByteArrayOutputStream())) {
+          // root lists the directory whatever its permissions: the fixture does not hold there
+          assumeThat(directory.toFile().list()).as("the fixture: the directory cannot be listed").isNull();
+          SnapshotHttpHandler.addConfigurationToZip(zip, db, null, manifest);
+        } finally {
+          Files.setPosixFilePermissions(directory, permissions);
+        }
+
+        assertThat(manifest.stream().map(SnapshotManager.ManifestEntry::name)).contains(LocalSchema.SCHEMA_FILE_NAME);
+      }
     }
 
     /**
@@ -662,10 +739,147 @@ class SealedStoreSnapshotAndVerifyTest {
       try (final Database database = createDatabaseWithSealedStore()) {
         final DatabaseInternal db = (DatabaseInternal) database;
 
-        assertThat(SnapshotHttpHandler.listSealedStoresOrFail(new File(db.getDatabasePath()), database.getName()))
+        assertThat(SnapshotHttpHandler.captureLive(db, database.getName()).sealedFiles())
             .isNotEmpty()
             .allMatch(file -> file.name().endsWith(TimeSeriesSealedStore.FILE_EXTENSION));
       }
+    }
+
+    /**
+     * Issue #14339: the sealed file of a dropped type whose deletion failed is still in the directory, but the schema the ship carries
+     * no longer names it. Shipped, it would be an orphan on the follower, opened by the next TIMESERIES type created under that name.
+     */
+    @Test
+    void theSealedFileOfADroppedTypeIsNotShipped() throws Exception {
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(true);
+
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        createDoomed(database);
+        final Path sealed = Path.of(db.getDatabasePath(), "Doomed_shard_0" + TimeSeriesSealedStore.FILE_EXTENSION);
+        final Path aside = sealed.resolveSibling("aside");
+        FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
+          FailPoints.disarm(point);
+          try {
+            Files.move(sealed, aside);
+            Files.createDirectory(sealed);
+            Files.createFile(sealed.resolve("child"));
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+        });
+        try {
+          database.getSchema().dropType("Doomed");
+        } finally {
+          FailPoints.disarmAll();
+        }
+        Files.delete(sealed.resolve("child"));
+        Files.delete(sealed);
+        Files.move(aside, sealed);
+        assertThat(sealed).as("the leftover the ship must leave out").exists();
+
+        final List<String> atT0 = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
+        final List<String> live = SnapshotHttpHandler.captureLive(db, database.getName()).sealedFiles().stream()
+            .map(ListedSealedStore::name).toList();
+        for (final List<String> names : List.of(atT0, live)) {
+          assertThat(names).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
+          assertThat(names).doesNotContain(sealed.getFileName().toString());
+        }
+      }
+    }
+
+    /**
+     * Issue #14339: the window captures schema.json first. A drop still queued then is published by a save before the sealed stores are
+     * listed: the shipped schema names the type, so its sealed file must be shipped too. The drops to leave out are the ones published
+     * before the window.
+     */
+    @Test
+    void aDropPublishedAfterTheWindowOpenedKeepsItsSealedFileInTheShip() throws Exception {
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(true);
+
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        createDoomed(database);
+        FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+        try {
+          database.getSchema().dropType("Doomed");
+        } catch (final FailPoints.FailPointException expected) {
+          // The drop stands in memory, queued, and schema.json still names the type
+        } finally {
+          FailPoints.disarmAll();
+        }
+        final AtomicBoolean saved = new AtomicBoolean();
+        SnapshotHttpHandler.afterWindowOpenedForTesting = () -> {
+          try {
+            db.getSchema().getEmbedded().saveConfigurationOrThrow();
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          saved.set(true);
+        };
+        final List<String> names;
+        try {
+          names = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
+        } finally {
+          SnapshotHttpHandler.afterWindowOpenedForTesting = null;
+        }
+
+        assertThat(saved).as("the save ran between the window and the listing").isTrue();
+        assertThat(db.getSchema().getEmbedded().getPublishedDropPaths()).as("the save published the drop")
+            .contains(Path.of(db.getDatabasePath(), "Doomed_shard_0.ts.sealed").toAbsolutePath().normalize());
+        assertThat(names).contains(TYPE + "_shard_0.ts.sealed", "Doomed_shard_0.ts.sealed");
+      }
+    }
+
+    /**
+     * Issue #14339, the other side: the drop is published right before the window takes schema.json. The shipped schema no longer names
+     * the type, so its sealed file is left out as if the drop had been published long before.
+     */
+    @Test
+    void aDropPublishedRightBeforeTheWindowLeavesOutItsSealedFile() throws Exception {
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(true);
+
+      try (final Database database = createDatabaseWithSealedStore()) {
+        final DatabaseInternal db = (DatabaseInternal) database;
+        createDoomed(database);
+        FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, FailPoints.THROW);
+        try {
+          database.getSchema().dropType("Doomed");
+        } catch (final FailPoints.FailPointException expected) {
+          // The drop stands in memory, queued, and schema.json still names the type
+        } finally {
+          FailPoints.disarmAll();
+        }
+        final AtomicBoolean saved = new AtomicBoolean();
+        SnapshotHttpHandler.beforeWindowOpenedForTesting = () -> {
+          try {
+            db.getSchema().getEmbedded().saveConfigurationOrThrow();
+          } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          saved.set(true);
+        };
+        final List<String> names;
+        try {
+          names = captureSealedSetAtT0(db, database.getName()).stream().map(ListedSealedStore::name).toList();
+        } finally {
+          SnapshotHttpHandler.beforeWindowOpenedForTesting = null;
+        }
+
+        assertThat(saved).as("the save ran right before the window").isTrue();
+        assertThat(Path.of(db.getDatabasePath(), "Doomed_shard_0.ts.sealed")).as("the leftover the ship must leave out").exists();
+        assertThat(names).as("the scan still reaches the sealed store of a live type").contains(TYPE + "_shard_0.ts.sealed");
+        assertThat(names).doesNotContain("Doomed_shard_0.ts.sealed");
+      }
+    }
+
+    private void createDoomed(final Database database) throws Exception {
+      database.command("sql", "CREATE TIMESERIES TYPE Doomed TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE) SHARDS 1");
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.command("sql", "INSERT INTO Doomed SET ts = ?, host = ?, value = ?", BASE_TS + i, "h", (double) i).close();
+      });
+      ((LocalTimeSeriesType) database.getSchema().getType("Doomed")).getEngine().compactAll();
     }
 
     /**

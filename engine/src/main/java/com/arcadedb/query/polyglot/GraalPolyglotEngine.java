@@ -27,6 +27,7 @@ import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.SecurityUser;
 import com.arcadedb.utility.DedicatedThreadPool;
 import org.graalvm.polyglot.Context;
@@ -125,6 +126,8 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(DatabaseContext.DatabaseContextTL.class)//
       .denyAccess(SecurityDatabaseUser.class)//
       .denyAccess(SecurityUser.class)//
+      // USERS BELONG TO THE SERVER, NOT TO THE DATABASE A SCRIPT WORKS WITH
+      .denyAccess(SecurityManager.class)//
       // QUERY ENGINES: A SCRIPT RUNS STATEMENTS THROUGH database.command()/query(), NEVER THROUGH AN ENGINE INSTANCE
       .denyAccess(QueryEngine.class)//
       .denyAccess(QueryEngine.QueryEngineFactory.class)//
@@ -159,7 +162,18 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(Flushable.class, false)//
       .denyAccess(Closeable.class, false)//
       .denyAccess(AutoCloseable.class, false)//
+      // A PROXY THAT STANDS FOR A JAVA OBJECT (THE RECORD OF A TRIGGER) REACHES A HOST METHOD AS THAT OBJECT, NEVER AS THE PROXY
+      .targetTypeMapping(Value.class, Object.class, GraalPolyglotEngine::isHostBackedProxy,
+          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST)//
       .build();
+
+  private static boolean isHostBackedProxy(final Value value) {
+    return value.isProxyObject() && value.asProxyObject() instanceof HostBackedProxy;
+  }
+
+  private static Object hostObjectOfProxy(final Value value) {
+    return ((HostBackedProxy) value.asProxyObject()).hostObject();
+  }
 
   private GraalPolyglotEngine(final Database database, final Engine engine, final String language, final OutputStream output,
       final List<String> allowedPackages, final List<String> restrictedPackages, final long maxExecutionTimeMs) {
@@ -488,6 +502,19 @@ public class GraalPolyglotEngine implements AutoCloseable {
       return true;
 
     return msg.contains("invalid literal");
+  }
+
+  /**
+   * Whether {@code e} is a failure the guest itself raised: a {@code throw}, a name it does not define, a syntax error. The one
+   * definition both a script command and a script trigger classify a failure with (issues #14073, #14980).
+   * <p>
+   * Not one: a <b>host</b> exception, which is a Java one thrown by what the script called and is what it is whoever issued
+   * the statement; an <b>internal</b> error of the language; a script that was cancelled, interrupted or made the context
+   * exit; one that exhausted a resource. Nothing the script wrote is established as wrong by any of them.
+   */
+  public static boolean isRaisedByGuest(final PolyglotException e) {
+    return !e.isHostException() && !e.isInternalError() && !e.isCancelled() && !e.isInterrupted() && !e.isResourceExhausted()
+        && !e.isExit();
   }
 
   public static String endUserMessage(final Throwable e, final boolean includePosition) {
