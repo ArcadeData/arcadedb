@@ -312,16 +312,15 @@ final class DropDatabaseApplier {
       return;
     }
 
-    // A restore moves its copy to this very directory before it registers it: the files found there in between are the restored
-    // ones, not those of the drop (issue #15760). The next retry runs after it
-    final BackupCoordinator coordinator = sm.server.getBackupCoordinator();
-    if (coordinator != null && coordinator.isInProgress(databaseName, BackupCoordinator.Operation.RESTORE))
-      return;
-
     final Path staged;
     synchronized (sm.server.getDatabasesLock()) {
       // Registered again, by an operator's `open database`: not closed under them here, the replay on restart drops it
       if (sm.server.existsDatabase(databaseName))
+        return;
+      // A restore moves its copy to this very directory before it registers it: the files found there in between are the restored
+      // ones, not those of the drop (issue #15760). The next retry runs after it. Asked under the lock the restore moves it under
+      final BackupCoordinator coordinator = sm.server.getBackupCoordinator();
+      if (coordinator != null && coordinator.isInProgress(databaseName, BackupCoordinator.Operation.RESTORE))
         return;
       final Path databaseDirectory = closedDatabaseDirectory(databaseName);
       if (databaseDirectory == null)
