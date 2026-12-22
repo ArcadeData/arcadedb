@@ -88,6 +88,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Property;
@@ -1535,7 +1536,8 @@ final class AggregationShortcutPlanner {
       return null;
 
     final TypeIndex index = type.getIndexByProperties(propertyName);
-    if (!(index instanceof RangeIndex) || !index.isReadyForQueries())
+    // not on the last attempt of a statement whose index kept going away, which reads no key index (issue #15397)
+    if (!(index instanceof RangeIndex) || !index.isReadyForQueries() || WithoutKeyIndexes.isWithheld(index))
       return null;
     // The metadata is read once (issue #9332) and the whole check is guarded: a concurrent DROP INDEX can take the index
     // away between any two of these reads, and the planner then answers as it does for an index that is not there

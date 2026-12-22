@@ -4951,6 +4951,47 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Hands every REFRESH INCREMENTAL materialized view whose listeners were registered after the committing transaction wrote to one
+   * of its source types the pass that reads what it wrote (issue #15582): the records it saved before the registration reached no
+   * listener of the view, and the full pass of the statement that registered them could not read them uncommitted. A transaction
+   * that wrote to the source only after the registration had every change caught as it was made, and owes nothing.
+   * <p>
+   * The view is told through its listener, as if the transaction had changed more records than a delta can carry: a per-record or
+   * grouped view takes a full pass, and a view refreshed as a whole the pass it takes after every commit.
+   *
+   * @param sequence the registration sequence the transaction took when it began, see {@link TransactionManager#getIndexRegistrationSequence}
+   */
+  public void reconcileMaterializedViewsRegisteredSince(final TransactionContext tx, final long sequence) {
+    final MaterializedViewImpl[] views;
+    synchronized (this) {
+      if (materializedViews.isEmpty())
+        return;
+      views = materializedViews.values().toArray(new MaterializedViewImpl[0]);
+    }
+    for (final MaterializedViewImpl view : views) {
+      final MaterializedViewChangeListener listener = view.getChangeListener();
+      if (listener == null)
+        continue;
+      final long registeredAt = listener.getRegistrationSequence();
+      if (registeredAt > sequence && wroteToSourceBefore(tx, view, registeredAt))
+        listener.missedChangesOf(tx);
+    }
+  }
+
+  private boolean wroteToSourceBefore(final TransactionContext tx, final MaterializedViewImpl view, final long registeredAt) {
+    for (final String sourceTypeName : view.getSourceTypeNames()) {
+      final LocalDocumentType sourceType = getTypeOrNull(sourceTypeName);
+      if (sourceType == null)
+        continue;
+      // polymorphic, as the listeners are: a record of a subtype fires them
+      for (final Bucket bucket : sourceType.getBuckets(true))
+        if (tx.wroteToBucketBefore(bucket.getFileId(), registeredAt))
+          return true;
+    }
+    return false;
+  }
+
+  /**
    * The one way a statement that deletes component files runs its mutation (issues #10421, #10589): the files are probed
    * ({@link #requireFilesCanBeDeleted}) and their locks taken once, and only then does the mutation start. The probe is private and
    * this is its only door, so reaching a file delete without asking whether it can be done is not expressible - it was easy to

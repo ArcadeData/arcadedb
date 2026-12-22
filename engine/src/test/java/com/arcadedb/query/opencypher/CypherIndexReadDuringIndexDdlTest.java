@@ -23,7 +23,6 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.bucketselectionstrategy.RoundRobinBucketSelectionStrategy;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
@@ -143,9 +142,10 @@ class CypherIndexReadDuringIndexDdlTest {
   /**
    * Issue #14060: a read answered through an index while another thread drops and creates indexes of the type does not fail: the
    * statement is planned again when its index is gone by the time it reads it, as a SQL SELECT is (issues #9331, #9615). What such a
-   * read answers is not asserted here, only that it answers, or is refused as stale after the three attempts a statement gets.
+   * read answers is not asserted here, only that it answers: since issue #15397 the last of its three attempts reads the label
+   * without the key indexes, as the last attempt of a SQL SELECT does, so a DDL that never rests cannot refuse it any more.
    */
-  // Regression: #14060
+  // Regression: #14060, #15397
   @Nested
   @Tag("slow")
   class ReadWhileItsIndexIsDropped extends TestHelper {
@@ -173,11 +173,8 @@ class CypherIndexReadDuringIndexDdlTest {
                 rs.next();
               reads.incrementAndGet();
             } catch (final Throwable e) {
-              // Three attempts in all is the limit (StaleIndexRetryResultSet.MAX_ATTEMPTS), and the DDL below never rests, so a read can meet
-              // a dropped index on every one of them: that StaleIndexException is the documented answer, not a failure. Any other error
-              // is: a retry that does not apply to it, a refusal that is not a stale index.
-              if (CauseChain.find(e, StaleIndexException.class) == null)
-                failures.add(e);
+              // A stale index too: the DDL below never rests, but the last attempt reads no key index it could take away
+              failures.add(e);
             }
         }));
       threads.forEach(Thread::start);
@@ -207,11 +204,12 @@ class CypherIndexReadDuringIndexDdlTest {
    * through {@code TypeIndex.getForQuery} and refuses such an index, with the {@link IndexException} a statement answers by planning
    * again.
    * <p>
-   * What the readers may do, besides answering exactly: fail with a stale-index error ({@link IndexException}, or the "re-plan the
-   * query" refusal an operator raises when its index is gone). That is a visible answer, which a caller retries. What they may never
-   * do is complete with another answer than the one the data holds.
+   * A read meets a stale-index error ({@link IndexException}, or the "re-plan the query" refusal an operator raises when its index is
+   * gone) only on its way: the statement is planned again (issue #14060), and its last attempt reads the labels without their key
+   * indexes (issue #15397), so every read answers, and answers exactly. What they may never do is complete with another answer than the
+   * one the data holds, or fail.
    */
-  // Regression: #14062
+  // Regression: #14062, #15397
   @Nested
   @Tag("slow")
   class ReadWhileIndexesAreCreatedAndDropped extends TestHelper {
@@ -267,7 +265,6 @@ class CypherIndexReadDuringIndexDdlTest {
 
       final AtomicBoolean stop = new AtomicBoolean();
       final AtomicInteger completed = new AtomicInteger();
-      final AtomicInteger refused = new AtomicInteger();
       final List<String> wrong = new CopyOnWriteArrayList<>();
       final List<Throwable> failures = new CopyOnWriteArrayList<>();
       final List<Thread> threads = new ArrayList<>();
@@ -286,10 +283,7 @@ class CypherIndexReadDuringIndexDdlTest {
               else
                 wrong.add("[" + reader.name() + "] expected " + reader.expected() + " but was " + rows);
             } catch (final Throwable e) {
-              if (isStaleIndexRefusal(e))
-                refused.incrementAndGet();
-              else
-                failures.add(e);
+              failures.add(e);
             }
         }, "reader-" + reader.name()));
       threads.forEach(Thread::start);
@@ -311,10 +305,10 @@ class CypherIndexReadDuringIndexDdlTest {
           thread.join();
       }
 
-      assertThat(wrong).as("completed reads that answered another way than the data holds, beside " + completed.get() + " exact ones and "
-          + refused.get() + " refused as stale").isEmpty();
+      assertThat(wrong).as("completed reads that answered another way than the data holds, beside " + completed.get() + " exact ones")
+          .isEmpty();
       if (!failures.isEmpty())
-        throw new AssertionError(failures.size() + " read(s) failed with something else than a stale index, beside " + completed.get()
+        throw new AssertionError(failures.size() + " read(s) failed, beside " + completed.get()
             + " exact ones, distinct: " + failures.stream().map(e -> e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage())
             .replace('\n', ' ')).distinct().limit(8).toList(), failures.getFirst());
       assertThat(completed.get()).as("the readers must have answered").isGreaterThan(0);
@@ -325,21 +319,6 @@ class CypherIndexReadDuringIndexDdlTest {
       rows.addAll(Collections.nCopies(firstCount, first));
       rows.addAll(Collections.nCopies(secondCount, second));
       return rows;
-    }
-
-    /**
-     * A read refused because its index is gone or changing: visible to the caller, who runs it again. Whatever form the refusal takes
-     * (the stale-index error, the "re-plan the query" an operator raises when its index is gone, the schema refusing a name that was
-     * just dropped): the statement of issue #14060 plans these again, and this test is about what a read that completes answers.
-     */
-    private static boolean isStaleIndexRefusal(final Throwable e) {
-      if (CauseChain.contains(e, IndexException.class))
-        return true;
-      for (Throwable cause = e; cause != null; cause = cause.getCause())
-        if (cause.getMessage() != null && (cause.getMessage().contains("re-plan the query")
-            || cause instanceof SchemaException && cause.getMessage().startsWith("Index with name")))
-          return true;
-      return false;
     }
   }
 

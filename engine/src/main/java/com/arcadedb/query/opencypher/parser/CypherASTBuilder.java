@@ -440,7 +440,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    * issue #5656 made that AST the thing that runs, a node inline {@code WHERE} inside it stopped being applied. One
    * factory, so a new normalization cannot reach one caller and miss the other.
    */
-  static MatchClause newMatchClause(final List<PathPattern> pathPatterns, final boolean optional,
+  public static MatchClause newMatchClause(final List<PathPattern> pathPatterns, final boolean optional,
       final WhereClause whereClause) {
     // Normalize a node inline "(n WHERE ...)" predicate into the clause WHERE so that every planner
     // path enforces it, exactly like the equivalent "MATCH (n) WHERE ..." spelling (issue #5464)
