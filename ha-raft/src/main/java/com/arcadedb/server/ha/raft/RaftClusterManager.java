@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
@@ -524,6 +525,40 @@ class RaftClusterManager {
     if (remaining <= 0)
       return false;
     return stepDownWithoutTarget(remaining);
+  }
+
+  /**
+   * Waits until a peer is eligible to receive the leadership, at most {@code graceMs} (issue #15802). For the hand-off of a
+   * leader that is shutting down, which has one chance: just after its election no follower has acknowledged an append yet,
+   * so {@link StepDownTargets#selectStepDownTargets} answers an empty list that fills within a round trip.
+   * <p>
+   * It waits only while a follower has yet to answer this leader ({@link StepDownTargets#isAnyFollowerYetToAnswer}). When
+   * they all did and none is eligible (gone silent, lagging, stalled), it answers at once, so a leader whose followers left
+   * before it does not stop slower.
+   *
+   * @return true when a peer is eligible; false when none was within the grace, this node stopped being the leader, or the
+   *         thread was interrupted
+   */
+  boolean awaitStepDownTarget(final long graceMs) {
+    final RaftPeerId selfId = raftHAServer.getLocalPeerId();
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMs);
+    while (raftHAServer.isLeader()) {
+      // Read BEFORE the selection: a follower that answers between the two reads is then seen by the selection, or by the
+      // next round, never missed by both.
+      final boolean yetToAnswer = StepDownTargets.isAnyFollowerYetToAnswer(raftHAServer.getFollowerStates());
+      if (!StepDownTargets.selectStepDownTargets(raftHAServer.getLivePeers(), selfId, raftHAServer.getClusterMonitor(),
+          raftHAServer.handoffReachablePeers()).isEmpty())
+        return true;
+      if (!yetToAnswer || System.nanoTime() - deadline >= 0)
+        return false;
+      try {
+        Thread.sleep(LEADER_CONFIRM_POLL_MS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
+    return false;
   }
 
   /** How many slices of the caller's budget one candidate of {@link #transferLeadership(long)} gets (issue #8556). */
