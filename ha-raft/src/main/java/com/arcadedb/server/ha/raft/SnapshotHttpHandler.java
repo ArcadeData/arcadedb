@@ -41,6 +41,7 @@ import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
@@ -319,6 +320,7 @@ public class SnapshotHttpHandler implements HttpHandler {
       exchange.getResponseSender().send("{\"error\":\"Too many concurrent snapshots\"}");
       return;
     }
+    KeepOpen keepOpen = null;
     try {
       final Route route = resolveRoute(exchange.getRelativePath());
       if (route.error() != null) {
@@ -328,13 +330,17 @@ public class SnapshotHttpHandler implements HttpHandler {
       }
 
       final String databaseName = route.databaseName();
+      // Streaming or hashing the files can last longer than the idle timeout and moves no activity count (issue #15621)
+      keepOpen = httpServer.getServer().getDatabaseIdleCloser().keepOpen(databaseName);
       if (route.checksums()) {
         handleChecksums(exchange, databaseName);
         return;
       }
 
       final var server = httpServer.getServer();
-      if (!server.existsDatabase(databaseName)) {
+      // One closed because nobody used it is held, and opened again below (issue #15621): a 404 tells the follower that the
+      // cluster's leader lost it
+      if (!server.isDatabaseOpenOrIdle(databaseName)) {
         exchange.setStatusCode(404);
         exchange.getResponseSender().send("Database '" + databaseName + "' not found");
         return;
@@ -441,6 +447,8 @@ public class SnapshotHttpHandler implements HttpHandler {
           configuredFallbackLock.unlock();
       }
     } finally {
+      if (keepOpen != null)
+        keepOpen.close();
       concurrencySemaphore.release();
     }
   }
@@ -662,7 +670,7 @@ public class SnapshotHttpHandler implements HttpHandler {
 
   private void handleChecksums(final HttpServerExchange exchange, final String databaseName) throws Exception {
     final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName)) {
+    if (!server.isDatabaseOpenOrIdle(databaseName)) {
       exchange.setStatusCode(404);
       exchange.getResponseSender().send("Database '" + databaseName + "' not found");
       return;
