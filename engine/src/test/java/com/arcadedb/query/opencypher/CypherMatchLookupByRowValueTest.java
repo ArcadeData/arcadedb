@@ -657,7 +657,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     final Pin unlabelled = new Pin("""
         UNWIND ['+123456789', 0.1000000001] AS k
         MATCH (n) WHERE n.f = k RETURN k, n.name""", "+123456789-big", "+123456789-pbig", "0.1000000001-tenth",
-        "0.1000000001-ptenth", "0.1000000001-gtenth", "0.1000000001-double");
+        "0.1000000001-ptenth", "0.1000000001-gtenth", "0.1000000001-double", "+123456789-pdbig", "0.1000000001-pdtenth");
     assertPins(unlabelled);
 
     final Pin earlierClause = new Pin("""
@@ -671,6 +671,27 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
         MATCH (a:D) WHERE n.f = a.d RETURN a.d, n.name""", "0.1000000001-tenth", "0.1-tenth");
     assertThat(explain(earlierClauseDoubles.query())).contains("ValueHashJoin");
     assertPins(earlierClauseDoubles);
+  }
+
+  /**
+   * A FLOAT written into a property before it was declared DOUBLE equals the text of an integer the DOUBLE declaration reads as the
+   * double that narrows to it: a hash join finds it after UNWIND and in a first MATCH (#15778).
+   */
+  @Test
+  void aFloatWrittenBeforeADoubleDeclarationIsFoundByAText() {
+    createFloatFixture();
+    final Pin pin = new Pin("""
+        UNWIND ['123456789', '0.1000000001', 'x'] AS k
+        MATCH (n:PD {f: k}) RETURN k, n.name""", "123456789-pdbig", "0.1000000001-pdtenth");
+    assertThat(explain(pin.query())).contains("ValueHashJoin");
+    assertPins(pin);
+
+    final Pin firstMatch = new Pin("MATCH (a:FK), (n:PD) WHERE n.f = a.s RETURN a.s, n.name", "123456789-pdbig", "+123456789-pdbig",
+        "0.1000000001-pdtenth", " 0.1000000001-pdtenth", "+0.1000000001-pdtenth", "1.000000001e-1-pdtenth", "0.1000000001f-pdtenth",
+        "0.1-pdtenth");
+    assertThat(explain(firstMatch.query())).contains("ValueHashJoin");
+    assertPin(firstMatch);
+    assertBothPathsAgree(database, firstMatch.query());
   }
 
   private static final String[] FLOAT_TEXT_ROWS = { "0.1000000001-tenth", " 0.1000000001-tenth", "+0.1000000001-tenth",
@@ -690,6 +711,7 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE FP");
     database.command("sql", "CREATE VERTEX TYPE FPF EXTENDS FP");
     database.command("sql", "CREATE PROPERTY FPF.f FLOAT");
+    database.command("sql", "CREATE VERTEX TYPE PD");
     database.transaction(() -> {
       database.newVertex("F").set("name", "tenth").set("f", 0.1f).save();
       database.newVertex("F").set("name", "big").set("f", 1.23456792E8f).save();
@@ -712,9 +734,12 @@ class CypherMatchLookupByRowValueTest extends TestHelper {
       database.newVertex("L").set("name", "double").set("f", 0.1000000001).save();
       database.newVertex("FPF").set("name", "ptenth").set("f", 0.1f).save();
       database.newVertex("FPF").set("name", "pbig").set("f", 1.23456792E8f).save();
+      database.newVertex("PD").set("name", "pdbig").set("f", 1.23456792E8f).save();
+      database.newVertex("PD").set("name", "pdtenth").set("f", 0.1f).save();
     });
-    // declared after the data: the Long and the Double stay as they were written
+    // declared after the data: the Long, the Double and the FLOATs stay as they were written
     database.command("sql", "CREATE PROPERTY L.f FLOAT");
+    database.command("sql", "CREATE PROPERTY PD.f DOUBLE");
   }
 
   /** Nothing keys the node: the input rows are crossed with the type. */
