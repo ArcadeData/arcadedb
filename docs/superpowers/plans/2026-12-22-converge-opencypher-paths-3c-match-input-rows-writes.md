@@ -101,7 +101,7 @@
 - Modify: `engine/src/test/java/com/arcadedb/query/opencypher/paths/ShadowObserver.java`, `ShadowObserverTest.java`, `Verdict.java` if needed
 
 - [ ] **Step 1: Tests**, then compare a writing statement in shadow mode. Run each path in a transaction of its own that is rolled back, and compare rows and graph with the comparison of Task 0. Compare only when no transaction with changes is open, the graph is small enough to read (state the cap), and the statement creates no type; count everything else as `WRITE_SKIPPED`, one counter per reason. The comparison must not leave anything behind for the test that runs the statement.
-- [ ] **Step 2: Run the shadow census** (command in the ledger) and compare with `/Users/frank/projects/arcade/arcadedb/.superpowers/sdd/census-after-15778/report-66945.tsv`. Save the new report under `/Users/frank/projects/arcade/arcadedb/.superpowers/sdd/census-after-15799/`.
+- [ ] **Step 2: Run the shadow census** (command in the ledger) and compare with `.superpowers/sdd/census-after-15778/report-66945.tsv`. Save the new report under `.superpowers/sdd/census-after-15799/`.
 - [ ] **Step 3: Explain every new mismatch** on a moved shape. A real difference is a defect of this PR and is reported as such. Commit.
 
 ### Task 4: Full checks, benchmark, mutations, design doc
