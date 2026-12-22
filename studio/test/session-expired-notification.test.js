@@ -131,6 +131,7 @@ function setupToastEnv() {
   var notificationQueue = [];
 
   eval(extractFn(notifySrc, "processNotificationQueue"));
+  eval(notifySrc.match(/var ERROR_TOAST_DELAY_MS = \d+;/)[0]);
   eval(extractFn(notifySrc, "showNotification"));
   eval(extractFn(notifySrc, "globalNotify"));
   eval(extractFn(notifySrc, "dismissNotification"));
@@ -146,6 +147,27 @@ test("the Session Expired toast is tagged and does not auto-hide", () => {
   const toastEl = env.container.children[0];
   assert.equal(toastEl.getAttribute("data-notify-tag"), "session-expired");
   assert.equal(toastEl._toastInstance.options.autohide, false, "a warning toast must stay until dismissed");
+});
+
+// An error toast used to stay until the user closed it (issue: it never went away on its own). It now hides after 15
+// seconds and is removed from the page; a warning such as Session Expired still has to be dismissed.
+test("an error toast auto-hides after 15 seconds and is removed when it hides", () => {
+  const env = setupToastEnv();
+  env.globalNotify("Cannot execute command", "Error on execution of the command", "danger");
+
+  const toastEl = env.container.children[0];
+  assert.notEqual(toastEl._toastInstance.options.autohide, false, "an error toast must auto-hide");
+  assert.equal(toastEl._toastInstance.options.delay, 15000);
+
+  toastEl._toastInstance.hide();
+  assert.equal(env.container.children.length, 0, "the hidden toast must leave the page");
+});
+
+test("an error toast keeps the delay its caller asks for", () => {
+  const env = setupToastEnv();
+  env.globalNotify("Error", "...", "error", 60000);
+
+  assert.equal(env.container.children[0]._toastInstance.options.delay, 60000);
 });
 
 test("dismissNotification removes a visible tagged toast", () => {

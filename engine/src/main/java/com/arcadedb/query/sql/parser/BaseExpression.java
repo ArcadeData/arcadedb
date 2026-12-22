@@ -209,6 +209,14 @@ public class BaseExpression extends MathExpression {
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Identifiable currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -229,12 +237,22 @@ public class BaseExpression extends MathExpression {
       result = inputParam.getValue(context.getInputParameters());
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
+    return execute(currentRecord, context, false);
+  }
+
+  /**
+   * @param answerIsRead whether the caller reads the records this answers ({@code @in:{name}}, {@code outE().in:{name}}), so an edge
+   *                     endpoint is answered as its vertex: see {@link Modifier#readsVertex(boolean)}
+   */
+  Object execute(final Result currentRecord, final CommandContext context, final boolean answerIsRead) {
     Object result = null;
     if (isNull)
       result = null;
@@ -261,7 +279,9 @@ public class BaseExpression extends MathExpression {
     }
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, identifier, result, context, answerIsRead);
+    else if (answerIsRead && identifier != null)
+      result = identifier.endpointVertex(currentRecord, result);
 
     return result;
   }

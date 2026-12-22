@@ -134,6 +134,14 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   private volatile int rolledBackPagesHorizon = 0;
 
   /**
+   * The page count a failed round could not roll back to, -1 when none is owed (issue #14339): its wait for the flush gave up, so a
+   * page of that round can still reach the file and raise the count again, and the next round would start past it and publish it.
+   * Settled by the next round once those writes are on disk ({@link #settleOwedRollback}). Only the compaction of the owning index
+   * writes it.
+   */
+  private volatile int owedRollbackTo = -1;
+
+  /**
    * Scratch buffer for the bloom key hash, one per THREAD and shared by every index - deliberately static.
    * <p>
    * A per-instance ThreadLocal would leave one Binary pinned in every worker thread's map for every compacted index
@@ -1260,6 +1268,30 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   void rollbackPageCountTo(final int pages) {
     rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
     pageCount.set(pages);
+  }
+
+  /**
+   * Records that a failed round could not roll the page count back to {@code pages} yet (issue #14339): the count stays as it is, and
+   * nothing appends to the file until {@link #settleOwedRollback} has run. The pages the round wrote are its rolled-back horizon from
+   * now on, as with {@link #rollbackPageCountTo}.
+   */
+  void oweRollbackTo(final int pages) {
+    rolledBackPagesHorizon = Math.max(rolledBackPagesHorizon, pageCount.get());
+    owedRollbackTo = pages;
+  }
+
+  /** The page count a failed round still owes the file a rollback to, -1 when none. */
+  int getOwedRollback() {
+    return owedRollbackTo;
+  }
+
+  /** Makes the owed rollback, once no write of the round that owes it can reach the file any more. */
+  void settleOwedRollback() {
+    final int pages = owedRollbackTo;
+    if (pages < 0)
+      return;
+    rollbackPageCountTo(pages);
+    owedRollbackTo = -1;
   }
 
   protected MutablePage setCompactedTotalPages() throws IOException {

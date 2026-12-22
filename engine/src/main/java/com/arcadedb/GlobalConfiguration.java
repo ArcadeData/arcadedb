@@ -826,7 +826,17 @@ public enum GlobalConfiguration {
   COMMIT_LOCK_TIMEOUT("arcadedb.commitLockTimeout", SCOPE.DATABASE, "Timeout in ms to lock resources during commit", Long.class,
       5000),
 
-  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE, "Number of retries in case of MVCC exception", Integer.class, 3),
+  /**
+   * Read with two meanings (issue #14937). As the total number of executions, the first one included, by
+   * {@code Database.transaction()} (LocalDatabase and RemoteDatabase) and by the auto-commit retry of the HTTP handler, gRPC,
+   * Bolt and the Cypher and Gremlin engines. As the number of retries after the first run by the asynchronous executor
+   * ({@code DatabaseAsyncTransaction} and the batch replay of {@code DatabaseAsyncExecutorImpl.commitBatch}), by the apply
+   * retry of a replicated transaction ({@code EntryApplyRetry}) and by the re-read of a multi-page record
+   * ({@code LocalBucket.loadMultiPageRecord}), where a negative value is no retry and so one run (issue #15574).
+   */
+  TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE,
+      "Retry budget in case of MVCC exception. Transactions run by the API or a server request count every execution: 3 means the first run and at most two retries, a value below 1 runs once. The asynchronous executor and the internal replays (HA apply, multi-page record re-read) count the retries after the first run: 3 means up to four runs, a value below 0 runs once",
+      Integer.class, 3),
 
   TX_RETRY_DELAY("arcadedb.txRetryDelay", SCOPE.DATABASE,
       "Cap in milliseconds on the random wait before the next transaction retry (issue #5587: exponential backoff with full jitter, min(this cap, TX_RETRY_DELAY_BASE * 2^attempt)). Helpful in case of high concurrency on the same pages (multi-thread insertion over the same bucket). Set to 0 to disable the delay entirely",
@@ -998,6 +1008,33 @@ public enum GlobalConfiguration {
 
   OPENCYPHER_PLAN_CACHE("arcadedb.opencypher.planCache", SCOPE.DATABASE,
       "Maximum number of OpenCypher execution plans to keep in cache (frequency-based eviction)", Integer.class, 300),
+
+  OPENCYPHER_PERIODIC_JOB_THREADS("arcadedb.opencypher.periodic.jobThreads", SCOPE.JVM,
+      """
+      Threads of the JVM-wide pool that runs the background jobs of apoc.periodic.submit, repeat and countdown, so a long \
+      statement of a job never occupies a query or an async worker. Read once, at the pool's lazy initialization. \
+      0 = available cores (min 2). Default is 2""",
+      Integer.class, 2),
+
+  OPENCYPHER_PERIODIC_MAX_JOBS("arcadedb.opencypher.periodic.maxJobs", SCOPE.JVM,
+      """
+      Maximum number of background jobs (apoc.periodic.submit, repeat and countdown) a database holds at a time, finished \
+      ones included until they are cancelled or a new job needs the room. A call that would go past it is refused. \
+      Default is 100""",
+      Integer.class, 100),
+
+  OPENCYPHER_PERIODIC_MIN_RATE_SECONDS("arcadedb.opencypher.periodic.minRateSeconds", SCOPE.JVM,
+      """
+      Smallest rate, in seconds, of apoc.periodic.repeat and smallest delay of apoc.periodic.countdown. A statement given \
+      a shorter one is refused, so a query cannot flood the server with background runs. Default is 1""",
+      Integer.class, 1),
+
+  OPENCYPHER_OPTIMIZER_STRICT("arcadedb.opencypher.optimizerStrict", SCOPE.JVM, """
+      Makes an openCypher query fail when the cost-based optimizer throws on it, instead of running without the optimizer. \
+      For tests and diagnosis: by default the failure is logged at WARNING, at most once a minute, and the query is answered. \
+      The default follows the JVM system property of the same name, so a test run that sets it keeps it across \
+      GlobalConfiguration.resetAll()""",
+      Boolean.class, false, null, value -> Boolean.getBoolean("arcadedb.opencypher.optimizerStrict")),
 
   OPENCYPHER_BULK_CREATE_BATCH_SIZE("arcadedb.opencypher.bulkCreateBatchSize", SCOPE.DATABASE,
       """
@@ -1177,7 +1214,7 @@ public enum GlobalConfiguration {
       a SET value, a CREATE EDGE endpoint: its bytes are charged to the budget while the list is built, and given back when it is returned) and the rows of a user defined SQL function (against this cap only: no bytes are charged for \
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
-      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, and the rows the \
+      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
       YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
@@ -1200,7 +1237,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1339,19 +1376,24 @@ public enum GlobalConfiguration {
       by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
       consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
       loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
-      a full pool slows a parallel scan down without stopping it. 0 or a negative value disables the pool""",
-      Long.class, 200L),
+      a full pool slows a parallel scan down without stopping it. A queued row is charged with the whole page image it keeps in \
+      the heap, not with the size of its record (issue #15315). When left at the default it is an eighth of the JVM max heap, \
+      never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
+      Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
       """
       Memory backpressure bound that complements the parallel scan's row-count batch size (256): a producer \
       loads each scanned record's content before queuing it (issue #8265), so unlike the lazy shells the \
       queue used to carry, a batch of wide or multi-page records can retain far more heap than a row count \
-      alone predicts. Once a batch's total loaded bytes reach this bound, the producer stops adding to it \
-      early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
+      alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
+      that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
+      producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
       its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
-      that budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
+      that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
+      the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \
+      bounded by its row count alone when the pool is disabled too""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER
@@ -2200,8 +2242,9 @@ public enum GlobalConfiguration {
       Closes a database no client has used for this long, in milliseconds (0 = never). Used means any query, command, \
       transaction or record operation, from any protocol; a database with a transaction open, a statement running or \
       asynchronous work queued is never closed, however long it has been quiet. The files stay where they are and the \
-      next request of any protocol reopens the database, as one not opened at startup is. A replicated (HA) database is \
-      never closed, nor one listed in arcadedb.server.databaseIdleExclude""", Long.class, 0L),
+      next request of any protocol reopens the database, as one not opened at startup is. In a cluster every node closes \
+      its own copy on its own clock: applying a replicated write counts as a use, and the next one reopens a closed \
+      copy. A database listed in arcadedb.server.databaseIdleExclude is never closed""", Long.class, 0L),
 
   SERVER_DATABASE_IDLE_CHECK_INTERVAL("arcadedb.server.databaseIdleCheckInterval", SCOPE.SERVER, """
       How often, in milliseconds, the server looks for databases to close for idleness \
@@ -2220,7 +2263,7 @@ public enum GlobalConfiguration {
       The most databases kept open at once (0 = no cap). Beyond it, each idle check closes the least recently used \
       databases that are not in use, idle timeout or not, until the count is back under the cap. A database in use is \
       never closed, so the cap can be exceeded while more databases than that are busy. The same exclusions as the idle \
-      timeout apply""", Integer.class, 0),
+      timeout apply. In a cluster each node applies the cap to its own copies""", Integer.class, 0),
 
   SERVER_QUERY_WARM_UP("arcadedb.server.queryWarmUp", SCOPE.SERVER, """
       Once the server is online, warms the query stack in the background: parses a SQL statement and runs a trivial \
@@ -2424,17 +2467,19 @@ public enum GlobalConfiguration {
       Budget in milliseconds a single blocking write of a STREAMED HTTP response may make no progress for: \
       the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
       encoding of /query and /command (Accept: application/x-ndjson), the Server-Sent Events of the AI chat and \
-      of the long-running server commands, and a follower's relay of any of them. Their size grows with the \
-      size of a load, a result set or a conversation, so a client that stops reading fills the socket buffers \
-      and the server blocks inside a response write - on /batch, while not reading the upload either (issue \
-      #7381); everywhere else, holding a worker thread for as long as the client keeps the connection open \
-      (issue #7806). This bounds that block instead of leaving it indefinite - the connection is closed, the \
-      failure is logged with a diagnosis and the worker thread is released. It is the write-side counterpart \
-      of 'arcadedb.server.httpStreamingReadTimeout' and is shorter than it on purpose: that budget covers a \
-      pause nobody is at fault for (the server committing), while a write that has made no progress at all \
-      for this long means the peer stopped consuming. The timer is armed around each hand-off of at most \
-      64 KB to the socket and disarmed as soon as it returns, so a long server-side pause BETWEEN two writes \
-      never trips it, and a large response sent to a slow but reading client restarts it with every chunk. \
+      of the long-running server commands, a follower's relay of any of them, and the download of a backup \
+      archive. Their size grows with the size of a load, a result set, a conversation or a database, so a \
+      client that stops reading fills the socket buffers and the server blocks inside a response write - on \
+      /batch, while not reading the upload either (issue #7381); everywhere else, holding a worker thread for \
+      as long as the client keeps the connection open (issue #7806). This bounds that block instead of leaving \
+      it indefinite - the response is ended, the failure is logged with a diagnosis and the worker thread is \
+      released. It is the write-side counterpart of 'arcadedb.server.httpStreamingReadTimeout' and is shorter \
+      than it on purpose: that budget covers a pause nobody is at fault for (the server committing), while a \
+      write that has made no progress at all for this long means the peer stopped consuming. The timer is armed \
+      around each hand-off of at most 64 KB to the socket and disarmed as soon as it returns, so a long \
+      server-side pause BETWEEN two writes never trips it, and a large response sent to a slow but reading \
+      client restarts it with every chunk. It applies on HTTP/2 too, where only the stream of the response is \
+      ended and progress also depends on the client granting window, so a client that reads very slowly can be cut. \
       Set to 0, or to any negative value, to leave streamed writes unbounded (WARNING: restores the indefinite \
       block). Default is 1 minute""",
       Integer.class, 60_000), // 1 MINUTE DEFAULT
@@ -3616,7 +3661,7 @@ public enum GlobalConfiguration {
       behaviour where a double-quoted token is a string literal. Default is true""", Boolean.class, true),
 
   POSTGRES_MAX_PARAM_SIZE("arcadedb.postgres.maxParamSize", SCOPE.SERVER,
-      "Maximum size in bytes accepted for a single bind-message parameter value on the Postgres wire protocol. Values declaring a larger size are rejected before allocation. Default is 16MB",
+      "Maximum size in bytes accepted on the Postgres wire protocol for a single bind-message parameter value and for the text of a single statement (Parse and simple Query messages). A parameter declaring a larger size is rejected before allocation, a statement text is read as its bytes arrive and refused once it passes the limit. A statement text of up to 32767 bytes is accepted whatever the value, as it was before the setting covered statements. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   POSTGRES_QUERY_MAX_ROWS("arcadedb.postgres.queryMaxRows", SCOPE.SERVER, """

@@ -750,7 +750,8 @@ class GavViewQueryTest {
     @CsvSource(delimiter = '|', value = {
         "MATCH (a:P)-[:K]->(b:Q) RETURN a.id AS a, b.id AS b | GAVExpandAll",
         "MATCH (a:P)-[:K]->(b:Q)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | GAVFusedChain",
-        "MATCH (a:P)-[:K]->(b:Q) WITH a, b MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | InputRows(b)",
+        "MATCH (a:P)-[:K]->(b:Q) WITH a, b OPTIONAL MATCH (b)-[:L]->(c:Q) RETURN a.id AS a, c.id AS b | MATCH RELATIONSHIP" })
     void aRebuildWhileTheRowsStreamDoesNotChangeTheVerticesTheyName(final String query, final String operator) {
       final GraphAnalyticalView view = createView();
       try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
@@ -1658,6 +1659,45 @@ class GavViewQueryTest {
 
       assertThat(count()).isEqualTo(EXPECTED);
       assertThat(cachedPlanReadsTheView()).as("the build is over, so the query reads the view").isTrue();
+    }
+
+    /** A MATCH after another clause is planned on its own, and planned again too once the view it passed over is built (#15769). */
+    @Test
+    void aRunOfMatchClausesCachedWhileTheFirstBuildRanReadsTheBuiltView() {
+      final String query = "MATCH (a:P) WITH a MATCH (a)-[:K]->(b:P) RETURN count(*) AS n";
+      final GraphAnalyticalView view;
+      GraphAnalyticalView.acquireAllBuildPermitsForTest();
+      try {
+        view = GraphAnalyticalView.builder(database)
+            .withName(VIEW_NAME)
+            .withVertexTypes("P")
+            .withEdgeTypes("K")
+            .withUpdateMode(GraphAnalyticalView.UpdateMode.OFF)
+            .buildAsync();
+        assertThat(view.isReady()).isFalse();
+        assertThat(count(query)).isEqualTo(12L);
+        assertThat(cachedRunsOfMatchClauses(query)).as("planned while the view was building").doesNotContain("provider=" + VIEW_NAME);
+      } finally {
+        GraphAnalyticalView.releaseAllBuildPermitsForTest();
+      }
+
+      assertThat(view.awaitReady(30, TimeUnit.SECONDS)).isTrue();
+
+      assertThat(count(query)).isEqualTo(12L);
+      assertThat(cachedRunsOfMatchClauses(query)).as("the build is over, so the run reads the view").contains("provider=" + VIEW_NAME);
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return ((Number) rs.next().getProperty("n")).longValue();
+      }
+    }
+
+    private String cachedRunsOfMatchClauses(final String query) {
+      final PhysicalPlan plan = ((DatabaseInternal) database).getCypherPlanCache().get(query);
+      assertThat(plan).as("the query's plan is cached").isNotNull();
+      assertThat(plan.hasSegments()).isTrue();
+      return plan.explain();
     }
 
     @Test

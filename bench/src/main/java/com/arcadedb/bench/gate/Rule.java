@@ -29,6 +29,13 @@ final class Rule {
    */
   private static final double CHECK_MIN_BAND = 0.25;
 
+  /**
+   * The minimum band of a native {@code peak_rss_bytes}. The native image touches only the part of its fixed 8 GB heap it has needed so
+   * far, so the peak moves with the moment its collector runs: it has been seen to move by more than 10% in a third of the nights, both
+   * ways. The JVM image holds the whole heap from the start and keeps {@link #MIN_BAND}.
+   */
+  private static final double NATIVE_RSS_MIN_BAND = 0.25;
+
   private static final double MS_FLOOR       = 1.0;
   private static final double S_FLOOR        = 0.5;
   private static final double BYTE_FLOOR     = 1048576;
@@ -79,7 +86,9 @@ final class Rule {
   }
 
   static double minBand(final LineKey key) {
-    return "correctness".equals(key.workload()) && "check_s".equals(key.metric()) ? CHECK_MIN_BAND : MIN_BAND;
+    if ("correctness".equals(key.workload()) && "check_s".equals(key.metric()))
+      return CHECK_MIN_BAND;
+    return "native".equals(key.variant()) && "peak_rss_bytes".equals(key.metric()) ? NATIVE_RSS_MIN_BAND : MIN_BAND;
   }
 
   static double band(final Point baseline, final Point newest, final double minBand) {

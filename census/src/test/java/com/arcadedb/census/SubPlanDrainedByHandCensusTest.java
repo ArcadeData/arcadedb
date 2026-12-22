@@ -70,7 +70,7 @@ class SubPlanDrainedByHandCensusTest {
       "query/opencypher/ast/CountExpression#countRows", "counts the rows of a COUNT { ... } subquery and keeps none",//
       "query/opencypher/procedures/merge/MergeNode#findMatchingNodeInType",
       "walks the candidates lazily and returns at the first one that passes, keeping none of the rows (#14660)",//
-      "query/opencypher/procedures/periodic/PeriodicCommit#numericResult", "sums one number per row of the statement's answer and keeps none",//
+      "query/opencypher/procedures/periodic/PeriodicCommit#consumeRows", "sums one number per row of the statement's answer (or drops the rows) and keeps none",//
       "query/opencypher/procedures/periodic/PeriodicIterate#execute",
       "holds at most one batch of the iterate rows, each charged to the operation's OperationHeapLimit and given back batch by batch",//
       "query/opencypher/procedures/periodic/PeriodicIterate#runStatement", "reads the rows an action answers and keeps none"));

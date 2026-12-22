@@ -1917,35 +1917,14 @@ class VectorTransactionSearchTest {
       withDatabase(db -> {
         final RID rid = insertWith(db, unit(0));
         final LSMVectorIndex idx = vectorIndex(db);
-        final String nameWhenQueued = idx.getName();
 
         db.begin();
         try {
           final MutableDocument doc = db.lookupByRID(rid, true).asDocument(true).modify();
           doc.set("embedding", unit(1)).save();
 
-          // The rename, on a thread of its own, with the first write already queued under the old name.
-          final Throwable[] failure = new Throwable[1];
-          final Thread compactor = new Thread(() -> {
-            try {
-              db.command("sql", "COMPACT INDEX `" + nameWhenQueued + "`");
-            } catch (final Throwable t) {
-              failure[0] = t;
-            }
-          }, "issue7971-compactor");
-          compactor.start();
-          try {
-            compactor.join(120_000);
-          } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("interrupted while waiting for the compaction", e);
-          }
-
-          assertThat(compactor.isAlive()).as("the compaction must have finished").isFalse();
-          assertThat(failure[0]).as("the compaction must not have failed").isNull();
-          assertThat(idx.getName())
-              .as("the fixture is only a regression test once the compaction really renamed the index")
-              .isNotEqualTo(nameWhenQueued);
+          // The rename, with the first write already queued under the old name.
+          compactOnAnotherThread(db, idx);
 
           // ...and the second write, which opens a lane under the new name.
           doc.set("embedding", unit(2)).save();
@@ -1958,6 +1937,38 @@ class VectorTransactionSearchTest {
         assertThat(vectorIndex(db).countEntries())
             .as("a rewrite either side of a rename is still ONE record with one embedding, not one per lane")
             .isEqualTo(1L);
+      });
+    }
+
+    /**
+     * The removal side of the same rule (issue #15588): the rewrite sits on the lane opened before the rename and the delete on
+     * the one opened after it, so only a last write chosen across both lanes keeps the commit from adding the record back.
+     */
+    @Test
+    @Tag("slow")
+    void aRecordDeletedAfterACompactionDoesNotComeBack() {
+      withDatabase(db -> {
+        final RID rid = insertWith(db, unit(0));
+        final RID survivor = insertWith(db, unit(3));
+        final LSMVectorIndex idx = vectorIndex(db);
+
+        db.begin();
+        try {
+          final MutableDocument doc = db.lookupByRID(rid, true).asDocument(true).modify();
+          doc.set("embedding", unit(1)).save();
+
+          compactOnAnotherThread(db, idx);
+
+          doc.delete();
+          assertThat(((DatabaseInternal) db).getTransaction().getIndexChanges().getIndexKeyLanes(idx))
+              .as("the delete must have opened a second lane, under the new name").hasSize(2);
+          db.commit();
+        } catch (final RuntimeException e) {
+          db.rollback();
+          throw e;
+        }
+
+        assertOneVectorPerRecord(db, survivor);
       });
     }
 
@@ -2016,6 +2027,32 @@ class VectorTransactionSearchTest {
       assertThat(idx.getStats().get("graphNodeCount"))
           .as("the graph must carry one node for the record, not one per embedding it held during the transaction")
           .isEqualTo(1L);
+    }
+
+    /** Compacts, and so renames, the index on a thread of its own: a compaction refuses to run inside a transaction. */
+    private static void compactOnAnotherThread(final Database db, final LSMVectorIndex idx) {
+      final String nameWhenQueued = idx.getName();
+      final Throwable[] failure = new Throwable[1];
+      final Thread compactor = new Thread(() -> {
+        try {
+          db.command("sql", "COMPACT INDEX `" + nameWhenQueued + "`");
+        } catch (final Throwable t) {
+          failure[0] = t;
+        }
+      }, "issue7971-compactor");
+      compactor.start();
+      try {
+        compactor.join(120_000);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("interrupted while waiting for the compaction", e);
+      }
+
+      assertThat(compactor.isAlive()).as("the compaction must have finished").isFalse();
+      assertThat(failure[0]).as("the compaction must not have failed").isNull();
+      assertThat(idx.getName())
+          .as("the fixture is only a regression test once the compaction really renamed the index")
+          .isNotEqualTo(nameWhenQueued);
     }
 
     private static void withDatabase(final java.util.function.Consumer<Database> body) {
