@@ -280,7 +280,6 @@ public class GraphBatch implements AutoCloseable {
   // are checked against the stored lists, see checkStoredUniqueLightEdges (#14686)
   private int[]       uniqueLightTypeBuckets = new int[0];
   private String[]    uniqueLightTypeNames   = new String[0];
-  private LongHashSet uniqueLightDestinations; // reused across the sources of a flush, created on first use
   private Object[][] edgeProperties;      // null for light edges
   private int        edgeCount;
 
@@ -3719,10 +3718,8 @@ public class GraphBatch implements AutoCloseable {
     }
 
     // Several edges: one walk of the list for all of them, O(degree + k) instead of O(degree * k)
-    if (uniqueLightDestinations == null)
-      uniqueLightDestinations = new LongHashSet();
-    else
-      uniqueLightDestinations.clear();
+    // Sized for this source and not reused: clearing a set costs its whole table, which one huge source would make every later one pay
+    final LongHashSet uniqueLightDestinations = new LongHashSet((to - from) * 2);
     for (int i = from; i < to; i++) {
       final int edge = sortIndex[i];
       if (isUniqueLightEdge(edge))
