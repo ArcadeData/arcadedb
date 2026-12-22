@@ -26,6 +26,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
 import com.arcadedb.query.opencypher.ast.CypherTypeName;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -34,8 +35,10 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.logging.Level;
 
@@ -67,6 +70,8 @@ import java.util.logging.Level;
  */
 final class CypherConstraintRegistry {
   static final String KEY_PREFIX = "cypher.constraint.";
+  /** The custom value of a type that records the properties an index declared for itself: {@code <prefix><index name>} (#13725). */
+  static final String INDEX_DECLARED_PREFIX = "cypher.index.declared.";
   // One monitor per open database, held only by the constraint statements themselves: never the schema's own monitor, which
   // the schema takes internally while it changes files. Weakly keyed by the database instance, so a database closed or
   // dropped takes its monitor with it
@@ -279,6 +284,148 @@ final class CypherConstraintRegistry {
           return key.substring(KEY_PREFIX.length());
       }
     return null;
+  }
+
+  /**
+   * Whether a recorded constraint of that name enforces through a unique index, which is how {@code SHOW INDEXES} lists that
+   * index: under the constraint's name, as Neo4j does.
+   */
+  static boolean enforcesThroughIndex(final Schema schema, final String constraintName) {
+    final DocumentType type = findOwner(schema, constraintName);
+    if (type == null)
+      return false;
+    for (final Entry entry : entries(type))
+      if (entry.name().equals(constraintName) && (entry.kind() == ConstraintKind.UNIQUE || entry.kind() == ConstraintKind.KEY)
+          && uniqueIndexOver(type, entry.properties()) != null)
+        return true;
+    return false;
+  }
+
+  /**
+   * Records that an index created the declarations of these properties for itself: a vector index reads its property as an
+   * {@code ARRAY_OF_FLOATS}, so a Cypher {@code CREATE VECTOR INDEX} declares an undeclared one (#10678). The declaration is part
+   * of the index, as a declaration a constraint makes for itself is part of that constraint (the {@code declared} of its entry):
+   * {@code SHOW CONSTRAINTS} does not list it as a type constraint of its own, and dropping the index undoes it (issue #13725).
+   * Stored as a custom value of the indexed type, which persists with the schema and replicates with it.
+   */
+  static void recordIndexDeclaration(final DocumentType type, final String indexName, final List<String> declared) {
+    // a marker whose index is gone (dropped by SQL, or by any path but Cypher DROP INDEX) would come back to life with a later
+    // index of the same name: it goes now, before it can claim a declaration it never made
+    clearStaleIndexDeclarations(type);
+    type.setCustomValue(INDEX_DECLARED_PREFIX + indexName, new JSONArray(declared).toString());
+  }
+
+  /**
+   * The properties of the type declared by an index of THIS type that still exists: what is part of that index, not a
+   * constraint. A marker is matched by the name and the type of its index, so an index of the same name on another type, created
+   * after the one that wrote the marker was dropped outside Cypher, claims nothing here.
+   */
+  static Set<String> declaredByIndexes(final DocumentType type) {
+    Set<String> declared = null;
+    for (final String key : type.getCustomKeys())
+      if (key.startsWith(INDEX_DECLARED_PREFIX) && isIndexOfType(type, key.substring(INDEX_DECLARED_PREFIX.length()))) {
+        if (declared == null)
+          declared = new HashSet<>();
+        declared.addAll(indexDeclared(type, key));
+      }
+    return declared == null ? Set.of() : declared;
+  }
+
+  /** Forgets what the index declared, without touching the declarations: the statement that made them is taking them back itself. */
+  static void forgetIndexDeclaration(final DocumentType type, final String indexName) {
+    type.setCustomValue(INDEX_DECLARED_PREFIX + indexName, null);
+  }
+
+  /** The name of the type the index is on, read before the index is dropped; {@code null} for an unknown index. */
+  static String indexTypeName(final Schema schema, final String indexName) {
+    return schema.existsIndex(indexName) ? schema.getIndexByName(indexName).getTypeName() : null;
+  }
+
+  /**
+   * Undoes what a dropped index declared for itself on the type it was on ({@link #indexTypeName}, read before the drop): the
+   * declarations are removed unless something else needs them, which is a constraint over the property, another index over it
+   * (the schema refuses to undeclare an indexed property), or anything the declaration carries besides its type
+   * ({@link #undeclareIfUnused}). Called after the index is gone. Only the marker of that type is read: a stale marker of the same
+   * name on another type is not the dropped index's.
+   */
+  static void releaseIndexDeclaration(final Schema schema, final String typeName, final String indexName) {
+    if (typeName == null || !schema.existsType(typeName))
+      return;
+    final DocumentType type = schema.getType(typeName);
+    final String key = INDEX_DECLARED_PREFIX + indexName;
+    if (type.getCustomValue(key) == null)
+      return;
+    final List<String> declared = indexDeclared(type, key);
+    type.setCustomValue(key, null);
+    for (final String propertyName : declared) {
+      // the one declaration an index makes is the ARRAY_OF_FLOATS of a vector index (#10678): a property of another type was
+      // declared again since, by someone else, and is not the index's to take back
+      final Property property = type.getPropertyIfExists(propertyName);
+      if (property == null || property.getType() != Type.ARRAY_OF_FLOATS)
+        continue;
+      // a constraint created since over the property needs the declaration: it is handed over, as a dropped constraint hands
+      // its own, so dropping that constraint later takes it back
+      final String heir = findUser(type, null, propertyName);
+      if (heir != null)
+        handDeclarationTo(type, heir, propertyName);
+      else
+        undeclareIfUnused(type, propertyName);
+    }
+  }
+
+  /**
+   * The type among {@code typeNames} that holds the marker of the index, for an index already gone: a multi-label drop that
+   * failed half-way dropped some member indexes, and its retry can no longer read their types from the schema. The member
+   * indexes are named after their own type, so the marker is looked for only on the labels of the logical index.
+   */
+  static String typeHoldingIndexDeclaration(final Schema schema, final List<String> typeNames, final String indexName) {
+    final String key = INDEX_DECLARED_PREFIX + indexName;
+    for (final String typeName : typeNames)
+      if (schema.existsType(typeName) && schema.getType(typeName).getCustomValue(key) != null)
+        return typeName;
+    return null;
+  }
+
+  /** Whether an index of that name exists and is on THIS type: a marker kept under the name of a gone index claims nothing. */
+  static boolean isIndexOfType(final DocumentType type, final String indexName) {
+    final Schema schema = type.getSchema();
+    return schema.existsIndex(indexName) && type.getName().equals(schema.getIndexByName(indexName).getTypeName());
+  }
+
+  /** Removes the markers of the type whose index no longer exists on it: they claim nothing and must not be revived. */
+  static void clearStaleIndexDeclarations(final DocumentType type) {
+    List<String> stale = null;
+    List<String> pendingMembers = null;
+    for (final String key : type.getCustomKeys()) {
+      if (!key.startsWith(INDEX_DECLARED_PREFIX))
+        continue;
+      final String indexName = key.substring(INDEX_DECLARED_PREFIX.length());
+      if (isIndexOfType(type, indexName))
+        continue;
+      // a member of a logical index still registered was taken by a drop that failed half-way: its retry needs the marker
+      if (pendingMembers == null)
+        pendingMembers = MultiTypeIndexes.ownedIndexNames(type.getSchema());
+      if (pendingMembers.contains(indexName))
+        continue;
+      if (stale == null)
+        stale = new ArrayList<>();
+      stale.add(key);
+    }
+    if (stale != null)
+      for (final String key : stale)
+        type.setCustomValue(key, null);
+  }
+
+  /** The properties an index-declaration entry holds; an entry this class did not write claims nothing. */
+  private static List<String> indexDeclared(final DocumentType type, final String key) {
+    final Object value = type.getCustomValue(key);
+    if (!(value instanceof String text))
+      return List.of();
+    try {
+      return toStrings(new JSONArray(text));
+    } catch (final RuntimeException e) {
+      return List.of();
+    }
   }
 
   /**
@@ -547,7 +694,8 @@ final class CypherConstraintRegistry {
   static boolean carriesOnlyItsType(final Property property) {
     return !property.isMandatory() && !property.isNotNull() && !property.isReadonly() && !property.isHidden()
         && property.getDefaultValueDefinition() == null && property.getMin() == null && property.getMax() == null
-        && property.getRegexp() == null;
+        && property.getRegexp() == null && !property.isExternal() && "none".equalsIgnoreCase(property.getCompression())
+        && property.getCustomKeys().isEmpty();
   }
 
   /**

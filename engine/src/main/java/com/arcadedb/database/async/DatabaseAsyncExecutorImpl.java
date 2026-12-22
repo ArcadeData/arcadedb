@@ -25,17 +25,20 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesRowSource;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -53,6 +56,7 @@ import com.arcadedb.utility.StringUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalTimeSeriesType;
+import com.arcadedb.schema.VertexType;
 import com.conversantmedia.util.concurrent.DisruptorBlockingQueue;
 
 import java.util.ArrayDeque;
@@ -85,16 +89,26 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * counting up from there across every {@code commitBatch()} call the worker makes for the rest of its
    * lifetime, not reset per call (code review) - right before each attempt of
    * {@code AsyncThread#commitBatch}'s commit of the shared per-worker batch transaction - both the periodic
-   * {@code commitEvery} boundary reached from {@code executeTask()} and the dangling-tail-batch flush
-   * {@code DatabaseAsyncCompletion} runs at {@code waitCompletion()}/shutdown time - and, with a constant
-   * call number of 1 (there is no retry loop to count attempts of), right before the two other tasks that
-   * commit this same shared transaction out of band: {@code DatabaseAsyncIndexCompaction} and
-   * {@code DatabaseAsyncParkWorker}. A test throwing a {@link ConcurrentModificationException} here
-   * reproduces issue #7615's conflict deterministically, without needing genuine concurrent contention (or,
-   * for the last two, a real index compaction / quiesce race) to produce it. Always {@code null} in
-   * production.
+   * {@code commitEvery} boundary reached from {@code executeTask()} and the dangling-batch flushes
+   * {@code DatabaseAsyncCompletion}, {@code DatabaseAsyncTransaction} and {@code DatabaseAsyncIndexCompaction} run
+   * through it - and, with a constant call number of 1 (there is no retry loop to count attempts of), right before
+   * the one task that commits this same shared transaction out of band: {@code DatabaseAsyncParkWorker}. A test
+   * throwing a {@link ConcurrentModificationException} here reproduces issue #7615's conflict deterministically,
+   * without needing genuine concurrent contention (or a real index compaction / quiesce race) to produce it. Always
+   * {@code null} in production.
    */
   public static volatile IntConsumer TEST_BEFORE_BATCH_COMMIT_HOOK = null;
+
+  /**
+   * How long a worker waits on its empty queue, in milliseconds, before it commits the batch it holds open (issue #14681).
+   */
+  private static final long IDLE_BATCH_FLUSH_MS = 500;
+
+  /**
+   * The worker every {@code newEdgeByKeys()} that may create a vertex runs on (issue #14448). Slot 0 is in the pool at every parallel
+   * level: a resize keeps it, with its queue and its open batch.
+   */
+  private static final int KEY_CREATOR_SLOT = 0;
 
   /**
    * Test-only observation hook (issue #9529). Receives the backoff in milliseconds {@code commitBatch()} is about to
@@ -381,6 +395,33 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       pendingUnreplayableTasks.clear();
     }
 
+    /**
+     * Commits the shared batch of a worker that has had nothing to run for {@link #IDLE_BATCH_FLUSH_MS} (issue #14681). Nothing
+     * else commits it until the batch fills ({@code arcadedb.asyncTxBatchSize} operations), somebody waits for completion or the
+     * database closes, so a caller that submitted a few commands and walked away - an HTTP {@code POST /command} with
+     * {@code awaitResponse=false} is one command - saw them uncommitted, invisible to every other reader, and lost with a
+     * process that did not close cleanly.
+     * <p>
+     * A worker that keeps receiving work never gets here, so a bulk load keeps committing once per batch, which is what the
+     * batch is for: this only commits what would otherwise sit there until the next load, if any.
+     * <p>
+     * It is the commit {@link DatabaseAsyncCompletion} makes at {@code waitCompletion()}: with the same retry by replay of the
+     * buffered commands (issue #7615) and the same signal to {@code onOk()}, and it leaves no transaction open, the next task
+     * that needs one begins it. Runs on this worker, between two tasks, so no task can be in the middle of the transaction.
+     */
+    private void commitIdleBatch() {
+      if ((pendingBatchCommands.isEmpty() && pendingUnreplayableTasks.isEmpty()) || !database.isTransactionActive())
+        return;
+
+      try {
+        final TransactionContext activeTx = database.getTransaction();
+        commitBatch(activeTx.isUseWAL(), activeTx.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() has already told every buffered command; this is the executor-wide channel, as at waitCompletion()
+        onError(e);
+      }
+    }
+
     boolean isReplayingBatch() {
       return replayingBatch;
     }
@@ -516,13 +557,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           // TASKS PARKED BY THE HELP-WHILE-WAITING PATH RUN FIRST, IN POLL ORDER, NOW THAT THE TASK
           // THAT WAS SUSPENDED WHILE THEY WERE POLLED HAS FULLY UNWOUND (SEE offerHelping)
           final DatabaseAsyncTask message =
-              helpDeferredTasks.isEmpty() ? queue.poll(500, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
+              helpDeferredTasks.isEmpty() ? queue.poll(IDLE_BATCH_FLUSH_MS, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
           if (message != null) {
             if (message == FORCE_EXIT)
               break;
             executeTask(message);
           } else if (shutdown)
             break;
+          else
+            commitIdleBatch();
 
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();
@@ -787,11 +830,16 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     void commitBatch(final boolean currentUseWAL, final WALFile.FlushType currentSync,
         final boolean beginFreshTransaction) {
       final ContextConfiguration configuration = database.getConfiguration();
-      final int maxRetries = configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+      // The retries after the first run, so a negative value is no retry: the commit is always attempted once. Bounded by the raw
+      // value, the loop ran zero times for a negative one and abandoned every batch without trying to commit it (#15574)
+      final int maxRetries = Math.max(0, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES));
       final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
       Throwable lastFailure = null;
 
       for (int attempt = 0; attempt <= maxRetries; ++attempt) {
+        // The transaction a replay runs in and its commit count, sampled right after its begin() (see the catch below)
+        TransactionContext replayTx = null;
+        long replayTxCommitCount = 0;
         try {
           if (attempt > 0) {
             // #9529: the same jittered exponential backoff LocalDatabase.transaction() applies between attempts. A
@@ -803,6 +851,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             replayingBatch = true;
             try {
               database.begin();
+              replayTx = database.getTransactionIfExists();
+              replayTxCommitCount = replayTx != null ? replayTx.getCommitCount() : 0;
               database.getTransaction().setUseWAL(currentUseWAL);
               database.getTransaction().setWALFlush(currentSync);
               for (final DatabaseAsyncCommand command : pendingBatchCommands) {
@@ -820,8 +870,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             hook.accept(++batchCommitAttempt);
 
           database.commit();
-          onOk();
+          // Dropped BEFORE the callback: it is user code guarded against an Exception only, and an Error out of it reached the
+          // abandon below, which told the tasks of a durable batch it was lost (#14450)
           clearBatchState();
+          onOk();
 
           if (beginFreshTransaction) {
             database.begin();
@@ -838,6 +890,19 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           lastFailure = e;
           if (database.isTransactionActive())
             database.rollback();
+          // The guard DatabaseAsyncTransaction's retry loop takes (#7916): a replayed command buffered as replayable can
+          // still cross a BATCH n boundary this time (more rows match than when it first ran), which published part of the
+          // replay. The rollback took back only the rest, so one more replay would apply the durable part a second time.
+          // Checked first, whatever the failure: a retryable conflict is turned into one nobody retries as is, anything else
+          // is kept as it is (notReplayable() returns it unchanged)
+          if (TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount)) {
+            if (e instanceof final ArcadeDBException conflict)
+              lastFailure = TransactionContext.notReplayable(conflict, "Replay of the async batch", replayTx, replayTxCommitCount);
+            // That commit moved the count the running task's snapshot compares against (#7667), which would read it as the
+            // task committing the batch and drop the notification below. Part of the batch is not durable: its tasks are told
+            taskBatchTx = null;
+            break;
+          }
           // RETRIED IF ATTEMPTS REMAIN WHEN IT IS IN THE FAMILY EVERY RETRY LOOP RETRIES - AN MVCC CONFLICT, BUT ALSO A
           // LockTimeoutException FROM THE COMMIT'S OWN FILE LOCKS, WHICH N WORKERS COMMITTING INTO THE SAME BUCKETS
           // PRODUCE BY CONSTRUCTION (#10759) - AND ITS RULES ALLOW ONE MORE ATTEMPT. ANYTHING ELSE IS NOT TRANSIENT, AN Error
@@ -847,7 +912,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             // held a write it cannot reconstruct would silently omit that write while still reporting
             // success. No safe retry available: stop here and fall through to the abandon path below,
             // exactly as an un-retried commit failure always has for this batch shape. Checked before
-            // mayRetry(), which spends the one retry a duplicated key is given
+            // mayRetry(), which records the duplicated key it retries
             break;
           if (!retryPolicy.mayRetry(e))
             break;
@@ -887,7 +952,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * the worker's shared batch transaction is given up on instead of committed (issue #7615): a
      * {@link #commitBatch} whose retries are exhausted, and the other commit sites that close this same
      * shared transaction ({@link #closeTransactionBoundaryIfDurabilityPolicyChanged}, the shutdown commit
-     * in {@link #runLoop}, and the dangling-batch commit in {@link DatabaseAsyncTransaction#executeTransaction}).
+     * in {@link #runLoop}, and the commit of {@link DatabaseAsyncParkWorker}).
      * <p>
      * {@code cause} is attributed to the batch as a whole, not diagnosed per command: when {@code commitBatch}'s
      * replay fails partway through a multi-command pass, every command buffered in this same batch is told
@@ -942,12 +1007,40 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * Drops every command buffered in {@link #pendingBatchCommands}, and every task in
      * {@link #pendingUnreplayableTasks} (code review: both, via {@link #clearBatchState}, not just the
      * former), without notifying anybody - for a caller that just durably committed them through a path
-     * other than {@link #commitBatch} (issue #7615: {@link DatabaseAsyncTransaction#executeTransaction}'s
-     * own flush of a dangling prior batch). Replaying them on a LATER, unrelated retry would silently
+     * other than {@link #commitBatch} (issue #7615: {@link DatabaseAsyncParkWorker}'s own flush of a dangling
+     * prior batch). Replaying them on a LATER, unrelated retry would silently
      * duplicate writes that are already durable.
      */
     void clearPendingBatchCommands() {
       clearBatchState();
+    }
+
+    /**
+     * Commits the batch this worker holds open, for a task that runs outside it ({@link DatabaseAsyncTransaction},
+     * {@link DatabaseAsyncIndexCompaction}) and needs it closed first: the same commit as the periodic boundary, so through
+     * {@link #commitBatch}. A failure belongs to the tasks of the batch, which {@code commitBatch} tells before it throws, never
+     * to the caller, which still has its own work to do (issue #14450): it is reported to the executor-wide callback and the
+     * caller carries on with no transaction open. An {@link Error} propagates, for the caller to end its task.
+     */
+    void flushBatchBeforeTask() {
+      if (!database.isTransactionActive())
+        return;
+
+      final TransactionContext batch = database.getTransaction();
+      try {
+        commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() rolls back and tells the batch before it throws, unless the rollback itself threw: then it is done here
+        notifyPendingBatchCommandsAndAbandon(e);
+        onError(e);
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING, "Error rolling back the batch after its commit failed (asyncThread=%s)",
+              rollbackError, getName());
+        }
+      }
     }
 
     /**
@@ -1009,9 +1102,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
       try {
         database.commit();
+        // Dropped before the callback can fail, as in commitBatch(): this catch would tell them a durable batch was lost
+        clearBatchState();
         // #6470: another real commit of the shared batch, so the executor-wide durability signal fires here too.
         onOk();
-        clearBatchState();
       } catch (final Throwable e) {
         // This commit closes out EARLIER tasks' accumulated work, not the task that triggered this check -
         // which has not run yet - so the failure must not be attributed to it: left uncaught, the caller's
@@ -1280,9 +1374,40 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     onErrorCallback = callback;
   }
 
-  public void compact(final IndexInternal index) {
+  /**
+   * What an index's after-commit hook calls to schedule its compaction (issue #14191): creates the executor of the database like
+   * {@code database.async()} does, but SKIPS the compaction instead of creating it - or throwing - when the database is closing
+   * or closed. The hook runs inside a commit, after the WAL point of no return, where an exception fences the database (#6505),
+   * and an executor created once the close has decided it has none to stop is one the close can only stop by joining workers
+   * that wait for the lock it holds. Nothing is lost by the skip: the close flushes the index, and a compaction still due is
+   * scheduled by the first commit past the threshold after the reopen.
+   *
+   * @param database the database the index belongs to, whichever wrapper it is served through
+   * @param index    the index that crossed its compaction threshold
+   *
+   * @return what {@link #compact(IndexInternal)} returns, {@code true} when the database is closing: nothing to ask again then
+   */
+  public static boolean compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
+    // The embedded instance, as Profiler does: scheduling background work of the engine is not a client request, so the
+    // client gates of the wrappers do not apply to it
+    if (database.getEmbedded() instanceof final LocalDatabase local) {
+      final DatabaseAsyncExecutorImpl executor = local.getAsyncUnlessClosing();
+      if (executor != null)
+        return executor.compact(index);
+    }
+    return true;
+  }
+
+  /**
+   * @return {@code false} when the compaction of the index is not going to run and asking again later can change that: the queue of
+   * the worker is full, the executor is shut down, or the index refused (a backup suspends the flush, or a compaction is scheduled but
+   * not running yet). {@code true} when it is queued now, or when one is already running, which is the compaction asked for
+   */
+  public boolean compact(final IndexInternal index) {
     if (!index.scheduleCompaction())
-      return;
+      // Decided from the index, not from the suspension read again: a backup that resumes after the refusal would answer that a
+      // compaction runs when none does. A compaction that ends in between answers false, which only costs a repeat
+      return index.isCompacting();
 
     // scheduleCompaction() has reserved the index (AVAILABLE -> COMPACTION_SCHEDULED) and only the compaction
     // itself gives that back. So when nothing is going to run it, hand it back here: a full worker queue answers
@@ -1320,6 +1445,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
             IndexInternal.INDEX_STATUS.AVAILABLE);
     }
+    return scheduled;
   }
 
   /**
@@ -1369,6 +1495,17 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
   @Override
   public boolean waitCompletion(long timeout) {
+    // REFUSED, not attempted, when the caller is one of this executor's own workers (a task, a record callback, the
+    // executor-wide onOk/onError): the marker below is queued on every worker, this one included, and the only consumer of a
+    // worker's queue is that worker. Without a bound the call parked this worker for good - a worker lost for the life of the
+    // process, and a database whose close had to give up on it - and with one it always waited the whole timeout and answered
+    // false. LocalDatabase.waitForAsyncCompletion() and quiesceWorkers() refuse for the same reason.
+    if (isCurrentThreadOneOfMyWorkers())
+      throw new NeedRetryException(
+          "Cannot wait for the asynchronous executor of database '" + database.getName()
+              + "' from one of its own worker threads (a task, a callback, onOk or onError): the wait would never end. "
+              + "Wait from outside the asynchronous executor");
+
     if (timeout <= 0)
       timeout = Long.MAX_VALUE;
     final long beginTime = System.currentTimeMillis();
@@ -1987,9 +2124,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       // type had been scanned.
       final AtomicReference<Throwable> firstError = new AtomicReference<>();
 
+      // ONE SCAN, ONE STOP (#14456): a callback that returns false ends the scan of the type, not only the scan of the
+      // bucket it was reading. Each bucket is scanned by the worker that owns it, all of them at the same time, so without
+      // this every other bucket went on delivering records to a callback that had already asked to stop. Shared by every
+      // bucket task like firstError, so a task queued after the stop returns before it loads a page.
+      final AtomicBoolean stopped = new AtomicBoolean();
+
       for (final Bucket b : buckets) {
         final int slot = getSlot(b.getFileId());
-        scheduleTask(slot, new DatabaseAsyncScanBucket(semaphore, callback, errorRecordCallback, b, firstError), true,
+        scheduleTask(slot, new DatabaseAsyncScanBucket(semaphore, callback, errorRecordCallback, b, firstError, stopped), true,
             backPressurePercentage);
       }
 
@@ -2046,10 +2189,24 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
     if (record.getIdentity() == null) {
       // NEW
+      final boolean partitioned = type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy;
+      if (partitioned)
+        // The key a DEFAULT sets is part of the record's partition key (issue #14697). Applied here, as the create would apply it
+        // (only on the properties the record does not carry, so the create applies nothing more), it picks the worker of the bucket
+        // the record lands in, and an async update or delete of the record chained from the create's callback, routed by the new
+        // RID, runs on that same worker after the create
+        type.applyDefaultValues(record);
+
       final Bucket bucket = type.getBucketIdByRecord(record, false);
       final int slot = getSlot(bucket.getFileId());
 
-      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback), true,
+      // The caller named no bucket: on a partitioned type the record is routed again by its key once the before-create listeners
+      // ran, since one can still set the key (issue #14697). Other strategies keep the bucket picked here, so each worker keeps
+      // writing its own buckets. Only a key a listener sets moves a record to another bucket than the one picked here, possibly one
+      // another worker writes too: bucket ownership by slot is an affinity, not an invariant (async transactions and commands write
+      // any bucket already). Concurrent inserts into one bucket take different insert slots, the commit merges them per slot, and a
+      // batch that still conflicts is replayed by commitBatch (AsyncBatchCommitRetryTest)
+      scheduleTask(slot, new DatabaseAsyncCreateRecord(record, bucket, newRecordCallback, errorCallback, partitioned), true,
           backPressurePercentage);
 
     } else
@@ -2085,9 +2242,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
                            final ErrorCallback errorCallback) {
     if (record.getIdentity() != null) {
       // UPDATE
-      final int slot = getSlot(record.getIdentity().getBucketId());
-      scheduleTask(slot, new DatabaseAsyncUpdateRecord(record, updateRecordCallback, errorCallback), true,
-          backPressurePercentage);
+      final DatabaseAsyncUpdateRecord task = new DatabaseAsyncUpdateRecord(record, updateRecordCallback, errorCallback);
+      final int pendingSlot = slotOfCallingWorkerHoldingPending(record.getIdentity(), null);
+      if (pendingSlot >= 0)
+        scheduleFromAnyThread(pendingSlot, task);
+      else
+        scheduleTask(getSlot(record.getIdentity().getBucketId()), task, true, backPressurePercentage);
 
     } else
       throw new IllegalArgumentException("Cannot updated a not persistent record");
@@ -2103,9 +2263,12 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
                            final ErrorCallback errorCallback) {
     if (record.getIdentity() != null) {
       // DELETE
-      final int slot = getSlot(record.getIdentity().getBucketId());
-      scheduleTask(slot, new DatabaseAsyncDeleteRecord(record, deleteRecordCallback, errorCallback), true,
-          backPressurePercentage);
+      final DatabaseAsyncDeleteRecord task = new DatabaseAsyncDeleteRecord(record, deleteRecordCallback, errorCallback);
+      final int pendingSlot = slotOfCallingWorkerHoldingPending(record.getIdentity(), null);
+      if (pendingSlot >= 0)
+        scheduleFromAnyThread(pendingSlot, task);
+      else
+        scheduleTask(getSlot(record.getIdentity().getBucketId()), task, true, backPressurePercentage);
 
     } else
       throw new IllegalArgumentException("Cannot delete a not persistent record");
@@ -2132,14 +2295,20 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     if (destinationVertexRID == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
+    final boolean bidirectional = requireEdgeType(edgeType).isBidirectional();
+
+    final int pendingSlot = slotOfCallingWorkerHoldingPending(sourceVertex.getIdentity(), destinationVertexRID);
+    if (pendingSlot >= 0) {
+      // AN ENDPOINT THE CALLING WORKER CREATED AND HAS NOT COMMITTED YET EXISTS ONLY IN ITS OPEN BATCH: THE WHOLE EDGE, BOTH SIDES, IS
+      // CREATED THERE, AS CreateEdgeByKeysAsyncTask DOES. ROUTED BY THE BUCKETS, IT RAN ON A WORKER THAT CANNOT SEE THE VERTEX (issue
+      // #15486), AND EVEN A SPLIT WOULD COMMIT THE OTHER SIDE ELSEWHERE, NAMING A VERTEX THIS BATCH MAY STILL ROLL BACK
+      scheduleFromAnyThread(pendingSlot,
+          new CreateEdgeAsyncTask(sourceVertex, destinationVertexRID, edgeType, properties, light, callback));
+      return;
+    }
+
     final int sourceSlot = getSlot(sourceVertex.getIdentity().getBucketId());
     final int destinationSlot = getSlot(destinationVertexRID.getBucketId());
-
-    // Validate the type kind before scheduling any task: a vertex or document type used as edge type
-    // must fail with a clean schema error, not an internal ClassCastException (issue #5194)
-    if (!(database.getSchema().getType(edgeType) instanceof EdgeType resolvedEdgeType))
-      throw new SchemaException("Type '" + edgeType + "' is not an edge type");
-    final boolean bidirectional = resolvedEdgeType.isBidirectional();
 
     if (sourceSlot == destinationSlot)
       // BOTH VERTICES HAVE THE SAME SLOT, CREATE THE EDGE USING IT
@@ -2217,6 +2386,19 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     if (destinationVertexKeyNames.length != destinationVertexKeyValues.length)
       throw new IllegalArgumentException("Destination vertex key and value arrays have different sizes");
 
+    if (createVertexIfNotExist) {
+      // WHAT IS WRONG WITH THE SCHEMA IS REFUSED HERE: FOUND BY THE WORKER, IT WOULD ROLL BACK ITS WHOLE OPEN BATCH
+      requireVertexKey(sourceVertexType, sourceVertexKeyNames);
+      requireVertexKey(destinationVertexType, destinationVertexKeyNames);
+      requireEdgeType(edgeType);
+
+      scheduleFromAnyThread(KEY_CREATOR_SLOT,
+          new CreateEdgeByKeysAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues, destinationVertexType,
+              destinationVertexKeyNames, destinationVertexKeyValues, edgeType, properties, lightWeight, callback,
+              captureCurrentUser()));
+      return;
+    }
+
     final Iterator<Identifiable> sourceResult = database.lookupByKey(sourceVertexType, sourceVertexKeyNames,
         sourceVertexKeyValues);
     final Iterator<Identifiable> destinationResult = database.lookupByKey(destinationVertexType,
@@ -2226,51 +2408,92 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     final RID sourceRID = sourceResult.hasNext() ? sourceResult.next().getIdentity() : null;
     final RID destinationRID = destinationResult.hasNext() ? destinationResult.next().getIdentity() : null;
 
-    if (sourceRID == null && destinationRID == null) {
+    if (sourceRID == null && destinationRID == null)
+      throw new RecordNotFoundException(
+          "Cannot find source and destination vertices with respectively key " + Arrays.toString(sourceVertexKeyNames) + "="
+              + Arrays.toString(sourceVertexKeyValues) + " and " + Arrays.toString(destinationVertexKeyNames) + "="
+              + Arrays.toString(destinationVertexKeyValues), null);
+    if (destinationRID == null)
+      throw new RecordNotFoundException(
+          "Cannot find destination vertex with key " + Arrays.toString(destinationVertexKeyNames) + "=" + Arrays.toString(
+              destinationVertexKeyValues), null);
+    if (sourceRID == null)
+      throw new RecordNotFoundException(
+          "Cannot find source vertex with key " + Arrays.toString(sourceVertexKeyNames) + "=" + Arrays.toString(
+              sourceVertexKeyValues), null);
 
-      if (!createVertexIfNotExist)
-        throw new RecordNotFoundException(
-            "Cannot find source and destination vertices with respectively key " + Arrays.toString(sourceVertexKeyNames) + "="
-                + Arrays.toString(sourceVertexKeyValues) + " and " + Arrays.toString(destinationVertexKeyNames) + "="
-                + Arrays.toString(destinationVertexKeyValues), null);
+    newEdge(sourceRID.asVertex(true), edgeType, destinationRID, lightWeight, callback, properties);
+  }
 
-      // SOURCE AND DESTINATION VERTICES BOTH DON'T EXIST: CREATE 2 VERTICES + EDGE IN THE SAME TASK PICKING THE BEST
-      // SLOT
-      scheduleTask(getRandomSlot(),
-          new CreateBothVerticesAndEdgeAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues,
-              destinationVertexType, destinationVertexKeyNames, destinationVertexKeyValues, edgeType, properties,
-              lightWeight,
-              callback), true, backPressurePercentage);
+  private EdgeType requireEdgeType(final String typeName) {
+    // A vertex or document type used as edge type must fail with a clean schema error, not an internal ClassCastException
+    // (issue #5194)
+    if (!(database.getSchema().getType(typeName) instanceof EdgeType edgeType))
+      throw new SchemaException("Type '" + typeName + "' is not an edge type");
+    return edgeType;
+  }
 
-    } else if (sourceRID != null && destinationRID == null) {
+  private void requireVertexKey(final String typeName, final String[] keyNames) {
+    final DocumentType type = database.getSchema().getType(typeName);
+    if (!(type instanceof VertexType))
+      throw new SchemaException("Type '" + typeName + "' is not a vertex type");
+    LocalDatabase.requireKeyIndex(type, keyNames);
+  }
 
-      if (!createVertexIfNotExist)
-        throw new RecordNotFoundException(
-            "Cannot find destination vertex with key " + Arrays.toString(destinationVertexKeyNames) + "=" + Arrays.toString(
-                destinationVertexKeyValues), null);
-
-      // ONLY SOURCE VERTEX EXISTS, CREATE DESTINATION VERTEX + EDGE IN SOURCE'S SLOT
-      scheduleTask(getSlot(sourceRID.getBucketId()),
-          new CreateDestinationVertexAndEdgeAsyncTask(sourceRID, destinationVertexType, destinationVertexKeyNames,
-              destinationVertexKeyValues, edgeType, properties, lightWeight, callback), true,
-          backPressurePercentage);
-
-    } else if (sourceRID == null && destinationRID != null) {
-
-      if (!createVertexIfNotExist)
-        throw new RecordNotFoundException(
-            "Cannot find source vertex with key " + Arrays.toString(sourceVertexKeyNames) + "=" + Arrays.toString(
-                sourceVertexKeyValues), null);
-
-      // ONLY DESTINATION VERTEX EXISTS
-      scheduleTask(getSlot(destinationRID.getBucketId()),
-          new CreateSourceVertexAndEdgeAsyncTask(sourceVertexType, sourceVertexKeyNames, sourceVertexKeyValues,
-              destinationRID,
-              edgeType, properties, lightWeight, callback), true, backPressurePercentage);
-
+  /**
+   * Schedules a task on the worker of {@code slot}, from any thread, that worker included: the one worker that creates vertices by
+   * key, or the worker that holds a record a task needs in its open batch. A callback running on that very worker cannot wait for
+   * room in its own queue, only it drains that queue: when it is full, the head moves to the list the run loop executes first, once
+   * the current task has unwound, and the task takes the freed slot at the tail. Parking the new task there instead would let it, and
+   * every task it goes on to schedule, run ahead of what is already queued, a waitCompletion() marker included.
+   */
+  private void scheduleFromAnyThread(final int slot, final DatabaseAsyncTask task) {
+    final AsyncThread[] threads = executorThreads;
+    if (threads != null && slot < threads.length && threads[slot] == Thread.currentThread()) {
+      final AsyncThread self = threads[slot];
+      while (!scheduleTask(slot, task, false, 0)) {
+        final DatabaseAsyncTask head = self.queue.poll();
+        if (head != null)
+          self.helpDeferredTasks.addLast(head);
+      }
     } else
-      // BOTH VERTICES EXIST
-      newEdge(sourceRID.asVertex(true), edgeType, destinationRID, lightWeight, callback, properties);
+      scheduleTask(slot, task, true, backPressurePercentage);
+  }
+
+  /**
+   * The slot of the calling thread when it is a worker of this executor whose open batch created {@code first} or {@code second}
+   * (either may be {@code null}) and has not committed it yet, otherwise -1 (issue #15486).
+   * <p>
+   * Such a record exists only in that worker's transaction until the batch commits, so a task that reads or writes it must run there,
+   * whatever worker the record's bucket is routed to: elsewhere the record is not found and the task fails, or is lost with the batch
+   * it fails. It is the shape of a callback that goes on with the records its task created ({@code newEdgeByKeys} creating the
+   * vertices on one worker for every bucket, since issue #14448). The calling worker is the only writer the record has before it
+   * commits, so keeping the task there takes the record away from no other worker; a committed record keeps its bucket's worker.
+   * <p>
+   * Only the calling thread's own batch is visible here: a record a worker has not committed yet, handed to ANOTHER thread, still
+   * cannot be used from there until it commits.
+   */
+  private int slotOfCallingWorkerHoldingPending(final RID first, final RID second) {
+    if (!(Thread.currentThread() instanceof final AsyncThread self) || self.getOwner() != this)
+      return -1;
+    if (!isPendingInCurrentTransaction(first) && !isPendingInCurrentTransaction(second))
+      return -1;
+
+    final AsyncThread[] threads = executorThreads;
+    if (threads != null)
+      for (int i = 0; i < threads.length; ++i)
+        if (threads[i] == self)
+          return i;
+    // A WORKER A SHRINKING setParallelLevel() RETIRED: IT TAKES NO NEW TASK, THE BUCKET'S WORKER IS ALL THERE IS
+    return -1;
+  }
+
+  /** Whether the calling thread's open transaction created {@code rid} and has not committed it yet. */
+  private boolean isPendingInCurrentTransaction(final RID rid) {
+    if (rid == null || rid.getPosition() < 0)
+      return false;
+    final TransactionContext tx = database.getTransactionIfExists();
+    return tx != null && tx.isActive() && tx.isCreatedInTransaction(rid);
   }
 
   @Override

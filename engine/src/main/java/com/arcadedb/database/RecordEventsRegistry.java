@@ -26,6 +26,8 @@ import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.schema.MaterializedViewChangeListener;
+import com.arcadedb.schema.trigger.TriggerListenerAdapter;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -51,6 +53,11 @@ public class RecordEventsRegistry implements RecordEvents {
   private final AtomicInteger                    databaseBeforeReadListeners;
   // Guarded by changeLock. Set when this registry's type left the schema: its listeners are no longer counted
   private       boolean                          detached;
+  /**
+   * The BEFORE UPDATE listeners that may write the record they are handed: every one but the engine's own, which only read it
+   * (see {@link #mayWriteTheRecord(BeforeRecordUpdateListener)}). Written under changeLock, read without it. Issue #14976.
+   */
+  private volatile int                           recordWritingBeforeUpdateListeners;
 
   /** The registry of a database: the root of the count its types' registries share. */
   public RecordEventsRegistry() {
@@ -94,11 +101,31 @@ public class RecordEventsRegistry implements RecordEvents {
     }
   }
 
+  /**
+   * Appends the listener, or, for the listener of a trigger, inserts it before the first trigger listener with a greater trigger
+   * name: the triggers of one event on one type fire in alphabetical order by name (issue #14382), whatever the order they were
+   * created or loaded from the schema in. The order is {@link String#compareTo(String)}: by Unicode code point, so case sensitive
+   * ("Z1" fires before "a1"), the same byte order PostgreSQL fires its triggers in. Any other listener (one an application
+   * registers through the API, the engine's own) keeps its registration order. Called under {@code changeLock}; linear in the
+   * listeners of the event, as the copy-on-write insert already is.
+   */
+  private static <L> void addInOrder(final List<L> listeners, final L listener) {
+    if (listener instanceof TriggerListenerAdapter trigger) {
+      final String name = trigger.getTrigger().getName();
+      for (int i = 0; i < listeners.size(); i++)
+        if (listeners.get(i) instanceof TriggerListenerAdapter other && other.getTrigger().getName().compareTo(name) > 0) {
+          listeners.add(i, listener);
+          return;
+        }
+    }
+    listeners.add(listener);
+  }
+
   @Override
   public RecordEventsRegistry registerListener(final BeforeRecordCreateListener listener) {
     synchronized (changeLock) {
       if (!beforeCreateListeners.contains(listener))
-        beforeCreateListeners.add(listener);
+        addInOrder(beforeCreateListeners, listener);
     }
     return this;
   }
@@ -110,7 +137,7 @@ public class RecordEventsRegistry implements RecordEvents {
         // COUNTED BEFORE IT IS VISIBLE: A READ THAT FINDS THE COUNT AT ZERO HAS NO LISTENER TO MISS
         if (!detached)
           databaseBeforeReadListeners.incrementAndGet();
-        beforeReadListeners.add(listener);
+        addInOrder(beforeReadListeners, listener);
       }
     }
     return this;
@@ -119,8 +146,12 @@ public class RecordEventsRegistry implements RecordEvents {
   @Override
   public RecordEventsRegistry registerListener(final BeforeRecordUpdateListener listener) {
     synchronized (changeLock) {
-      if (!beforeUpdateListeners.contains(listener))
-        beforeUpdateListeners.add(listener);
+      if (!beforeUpdateListeners.contains(listener)) {
+        // COUNTED BEFORE IT IS VISIBLE: AN UPDATE THAT FINDS THE COUNT AT ZERO HAS NO LISTENER'S WRITE TO VALIDATE
+        if (mayWriteTheRecord(listener))
+          ++recordWritingBeforeUpdateListeners;
+        addInOrder(beforeUpdateListeners, listener);
+      }
     }
     return this;
   }
@@ -129,7 +160,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final BeforeRecordDeleteListener listener) {
     synchronized (changeLock) {
       if (!beforeDeleteListeners.contains(listener))
-        beforeDeleteListeners.add(listener);
+        addInOrder(beforeDeleteListeners, listener);
     }
     return this;
   }
@@ -138,7 +169,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordCreateListener listener) {
     synchronized (changeLock) {
       if (!afterCreateListeners.contains(listener))
-        afterCreateListeners.add(listener);
+        addInOrder(afterCreateListeners, listener);
     }
     return this;
   }
@@ -147,7 +178,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordReadListener listener) {
     synchronized (changeLock) {
       if (!afterReadListeners.contains(listener))
-        afterReadListeners.add(listener);
+        addInOrder(afterReadListeners, listener);
     }
     return this;
   }
@@ -156,7 +187,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordUpdateListener listener) {
     synchronized (changeLock) {
       if (!afterUpdateListeners.contains(listener))
-        afterUpdateListeners.add(listener);
+        addInOrder(afterUpdateListeners, listener);
     }
     return this;
   }
@@ -165,7 +196,7 @@ public class RecordEventsRegistry implements RecordEvents {
   public RecordEventsRegistry registerListener(final AfterRecordDeleteListener listener) {
     synchronized (changeLock) {
       if (!afterDeleteListeners.contains(listener))
-        afterDeleteListeners.add(listener);
+        addInOrder(afterDeleteListeners, listener);
     }
     return this;
   }
@@ -190,7 +221,8 @@ public class RecordEventsRegistry implements RecordEvents {
   @Override
   public RecordEventsRegistry unregisterListener(final BeforeRecordUpdateListener listener) {
     synchronized (changeLock) {
-      beforeUpdateListeners.remove(listener);
+      if (beforeUpdateListeners.remove(listener) && mayWriteTheRecord(listener))
+        --recordWritingBeforeUpdateListeners;
     }
     return this;
   }
@@ -283,6 +315,24 @@ public class RecordEventsRegistry implements RecordEvents {
   /** See {@link #hasBeforeReadListeners()}. */
   public boolean hasBeforeUpdateListeners() {
     return !beforeUpdateListeners.isEmpty();
+  }
+
+  /**
+   * Whether a BEFORE UPDATE listener that may write the record is registered: what it wrote has to be validated before it is
+   * stored (issue #14976). False while the only listeners are the engine's own read-only ones, so the source types of a grouped
+   * materialized view do not validate every update twice. One volatile read.
+   */
+  public boolean hasRecordWritingBeforeUpdateListeners() {
+    return recordWritingBeforeUpdateListeners > 0;
+  }
+
+  /**
+   * False only for a listener of the engine known to leave the record it is handed as it is: the capture of a materialized view
+   * reads the state before the update and nothing else. Any other listener, a trigger or one registered through the API, is
+   * arbitrary code and counts as a writer.
+   */
+  private static boolean mayWriteTheRecord(final BeforeRecordUpdateListener listener) {
+    return !(listener instanceof MaterializedViewChangeListener);
   }
 
   /** See {@link #hasBeforeReadListeners()}. */
