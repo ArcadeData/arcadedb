@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
@@ -55,7 +56,7 @@ class RaftClusterManager {
    * Since issue #7561 this IS the whole cost of a failed change, which it was not before. Two things made the
    * observed cost ~150 s against a 90 s budget:
    * <ul>
-   *   <li>the shared {@link RaftClient} carries {@code RetryLimited(maxAttempts=60, sleepTime=1s)}, so a single
+   *   <li>the shared {@link RaftClient} retries up to 60 times, about one second apart, so a single
    *       {@code setConfiguration} call blocked for about a minute before throwing;</li>
    *   <li>the deadline was consulted only BETWEEN attempts, so an attempt that ended at t&#8776;89 s started
    *       another one that ran to t&#8776;150 s.</li>
@@ -535,6 +536,40 @@ class RaftClusterManager {
     return stepDownWithoutTarget(remaining);
   }
 
+  /**
+   * Waits until a peer is eligible to receive the leadership, at most {@code graceMs} (issue #15802). For the hand-off of a
+   * leader that is shutting down, which has one chance: just after its election no follower has acknowledged an append yet,
+   * so {@link StepDownTargets#selectStepDownTargets} answers an empty list that fills within a round trip.
+   * <p>
+   * It waits only while a follower has yet to answer this leader ({@link StepDownTargets#isAnyFollowerYetToAnswer}). When
+   * they all did and none is eligible (gone silent, lagging, stalled), it answers at once, so a leader whose followers left
+   * before it does not stop slower.
+   *
+   * @return true when a peer is eligible; false when none was within the grace, this node stopped being the leader, or the
+   *         thread was interrupted
+   */
+  boolean awaitStepDownTarget(final long graceMs) {
+    final RaftPeerId selfId = raftHAServer.getLocalPeerId();
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMs);
+    while (raftHAServer.isLeader()) {
+      // Read BEFORE the selection: a follower that answers between the two reads is then seen by the selection, or by the
+      // next round, never missed by both.
+      final boolean yetToAnswer = StepDownTargets.isAnyFollowerYetToAnswer(raftHAServer.getFollowerStates());
+      if (!StepDownTargets.selectStepDownTargets(raftHAServer.getLivePeers(), selfId, raftHAServer.getClusterMonitor(),
+          raftHAServer.handoffReachablePeers()).isEmpty())
+        return true;
+      if (!yetToAnswer || System.nanoTime() - deadline >= 0)
+        return false;
+      try {
+        Thread.sleep(LEADER_CONFIRM_POLL_MS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
+    return false;
+  }
+
   /** How many slices of the caller's budget one candidate of {@link #transferLeadership(long)} gets (issue #8556). */
   static final int  CANDIDATE_TRANSFER_BUDGET_SLICES = 4;
   /** The floor of one candidate's slice, so a short budget still leaves a transfer the time a healthy one needs. */
@@ -1006,7 +1041,7 @@ class RaftClusterManager {
    */
   private void setConfigurationWithRetry(final MembershipChange change, final String operationDesc, final String hint) {
     // A client of this operation's own, so one setConfiguration call is bounded by MEMBERSHIP_RETRY_POLICY -
-    // three attempts, so at worst three RPC timeouts - instead of by the shared client's RetryLimited(60, 1s),
+    // three attempts, so at worst three RPC timeouts - instead of by the shared client's sixty,
     // which is what made the deadline below unobservable for a whole minute at a time (issue #7561). Null on a
     // harness that never started a Raft server, and then the shared client is the only one there is.
     //

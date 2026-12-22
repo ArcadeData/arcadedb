@@ -321,6 +321,60 @@ class MultiTypeNodeIndexPlanTest extends TestHelper {
     assertThat(both.parts()).as("the bucket of the type is answered once").hasSize(1);
   }
 
+  /**
+   * The plan for any value is made once per execution (#15778): for the values of a row every seek of it can be keyed by, it is the
+   * plan {@link MultiTypeNodeIndexPlan#of} and {@link MultiTypeNodeIndexPlan#ofInList} make for that row, and a row whose values one
+   * of its seeks cannot be keyed by is planned on its own.
+   */
+  @Test
+  void thePlanForAnyValueIsThePlanOfEveryRowItsSeeksCanBeKeyedBy() {
+    createHierarchy();
+    database.transaction(() -> {
+      final VertexType numeric = database.getSchema().createVertexType("Numeric");
+      numeric.createProperty("id", Long.class);
+      numeric.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "id");
+      final VertexType mixed = database.getSchema().createVertexType("Mixed");
+      mixed.createProperty("id", String.class);
+      mixed.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "id");
+    });
+    final Schema schema = database.getSchema();
+
+    final MultiTypeNodeIndexPlan anyUuid = MultiTypeNodeIndexPlan.forAnyValues(schema, List.of(), false, List.of("uuid"));
+    assertThat(anyUuid).isNotNull();
+    assertEveryVertexBucketIsAnsweredOnce(anyUuid);
+    assertThat(anyUuid.seeksAreKeyableBy(pinned("uuid", "x"))).isTrue();
+    assertThat(sources(anyUuid)).isEqualTo(sources(MultiTypeNodeIndexPlan.of(schema, List.of(), false, pinned("uuid", "x"))));
+    assertThat(anyUuid.seeksAreKeyableBy(pinned("uuid", 1L))).as("a number against a string key").isFalse();
+
+    final MultiTypeNodeIndexPlan anyList = MultiTypeNodeIndexPlan.forAnyList(schema, List.of(), false, "uuid");
+    assertThat(anyList).isNotNull();
+    assertThat(anyList.seeksAreKeyableByList(keysOf("x", "y"))).isTrue();
+    assertThat(anyList.seeksAreKeyableByList(keysOf())).as("an empty list").isTrue();
+    assertThat(sources(anyList)).isEqualTo(sources(MultiTypeNodeIndexPlan.ofInList(schema, List.of(), false, "uuid", keysOf("x", "y"))));
+    assertThat(anyList.seeksAreKeyableByList(keysOf("x", 1L))).isFalse();
+
+    // the index of a type of another key type: a row keyed for one is not for the other, and is planned on its own
+    final MultiTypeNodeIndexPlan anyId = MultiTypeNodeIndexPlan.forAnyValues(schema, List.of("Numeric", "Mixed"), true, List.of("id"));
+    assertThat(anyId).isNotNull();
+    assertThat(anyId.seeksAreKeyableBy(pinned("id", 1L))).isFalse();
+    assertThat(anyId.seeksAreKeyableBy(pinned("id", "1"))).isFalse();
+    assertThat(MultiTypeNodeIndexPlan.forAnyValues(schema, List.of("Numeric"), false, List.of("id")).seeksAreKeyableBy(pinned("id", 1L)))
+        .isTrue();
+
+    // no index on the property, or not on every property of a key: no plan, which no row can change
+    assertThat(MultiTypeNodeIndexPlan.forAnyValues(schema, List.of(), false, List.of("other"))).isNull();
+    assertThat(MultiTypeNodeIndexPlan.forAnyList(schema, List.of(), false, "other")).isNull();
+    assertThat(MultiTypeNodeIndexPlan.forAnyValues(schema, List.of("Twice"), false, List.of("tag"))).isNull();
+  }
+
+  /** The sources of a plan, each as its index or the buckets it walks with the buckets it answers for. */
+  private static List<String> sources(final MultiTypeNodeIndexPlan plan) {
+    final List<String> sources = new ArrayList<>();
+    for (final MultiTypeNodeIndexPlan.Part part : plan.parts())
+      sources.add(part.isSeek() ? part.index().getName() + part.buckets() : part.typeName() + List.of(part.bucketNames()));
+    return sources;
+  }
+
   @Test
   void whatTheWalkComparesIsWhatTheIndexIsKeyedBy() {
     assertThat(MultiTypeNodeIndexPlan.isKeyableBy(Type.STRING, "x")).isTrue();
