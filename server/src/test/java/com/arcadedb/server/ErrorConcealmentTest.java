@@ -22,6 +22,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
 import org.junit.jupiter.api.Test;
@@ -107,5 +108,65 @@ class ErrorConcealmentTest {
     assertThat(ErrorConcealment.detailChain(ErrorConcealment.reasonOf(unclassified))).isEqualTo(
         "Error executing Cypher command: RETURN 1 -> boom");
     assertThat(ErrorConcealment.reasonOf(null)).isNull();
+  }
+
+  /**
+   * Issue #15765: the refusal of the statement a surface handed the engine, at compilation, is answered in every mode; what the engine
+   * did not mark as one is concealed in production whatever its class, as is the refusal of another statement.
+   */
+  @Test
+  void theRefusalOfTheStatementOfTheRequestIsNotConcealed() {
+    final String statement = "MATCH (n) RETURN m";
+    final CommandSemanticException refusal = new CommandSemanticException("UndefinedVariable: Variable 'm' not defined");
+    refusal.setCompiledStatement(statement);
+
+    assertThat(ErrorConcealment.isCompileRefusal(refusal, statement)).isTrue();
+    // under the wrapper an engine puts around a failure, and with the blanks a surface keeps around the text
+    assertThat(ErrorConcealment.isCompileRefusal(new CommandExecutionException("Error executing Cypher command: " + statement, refusal),
+        "\n  " + statement + " ")).isTrue();
+  }
+
+  @Test
+  void aFailureTheEngineDidNotMarkIsConcealedWhateverItsClass() {
+    final String statement = "RETURN point({x: 1, y: 2, crs: 'stored-secret', srid: 7203})";
+    // the same class as a refusal, raised while the statement runs
+    final CommandSemanticException runtime = new CommandSemanticException("point() 'crs' stored-secret and 'srid' 7203 do not match");
+
+    assertThat(ErrorConcealment.isCompileRefusal(runtime, statement)).isFalse();
+    assertThat(ErrorConcealment.isCompileRefusal(new SchemaException("Type 'Nope' not found"), statement)).isFalse();
+    assertThat(ErrorConcealment.isCompileRefusal(null, statement)).isFalse();
+  }
+
+  @Test
+  void theRefusalOfAnotherStatementIsConcealed() {
+    final CommandParsingException nested = new CommandParsingException("Syntax error at input 'MATCH (stored-secret'");
+    nested.setCompiledStatement("MATCH (stored-secret RETURN 1");
+
+    assertThat(ErrorConcealment.isCompileRefusal(nested, "CALL apoc.cypher.run(n.q, {})")).isFalse();
+    assertThat(ErrorConcealment.isCompileRefusal(nested, null)).isFalse();
+  }
+
+  /** A verdict that outranks the parse one, a conflict a driver retries say, keeps what rides in its chain concealed. */
+  @Test
+  void aRefusalUnderAHigherPriorityFailureStaysConcealed() {
+    final String statement = "MATCH (n) RETURN m";
+    final CommandSemanticException refusal = new CommandSemanticException("UndefinedVariable: Variable 'm' not defined");
+    refusal.setCompiledStatement(statement);
+
+    assertThat(ErrorConcealment.isCompileRefusal(new ConcurrentModificationException("page 7 changed", refusal), statement)).isFalse();
+  }
+
+  /** The text is worded from the innermost parsing failure: a marked wrapper over one the engine did not mark is no refusal. */
+  @Test
+  void aMarkedRefusalWrappingAnUnmarkedParsingFailureIsConcealed() {
+    final String statement = "MATCH (n) RETURN m";
+    final CommandSemanticException innerRuntime = new CommandSemanticException("point() 'crs' stored-secret do not match");
+    final CommandParsingException outer = new CommandParsingException("Error on parsing: " + statement, innerRuntime);
+    outer.setCompiledStatement(statement);
+
+    assertThat(ErrorConcealment.isCompileRefusal(outer, statement)).isFalse();
+
+    innerRuntime.setCompiledStatement(statement);
+    assertThat(ErrorConcealment.isCompileRefusal(outer, statement)).isTrue();
   }
 }

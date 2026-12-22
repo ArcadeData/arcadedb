@@ -137,6 +137,44 @@ body {
   color: var(--text-info);
 }
 
+/* A query the server cannot parse: the panel under the editor and the failing token in the editor */
+.query-error {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--text-danger);
+  border-left-width: 4px;
+  border-radius: 6px;
+}
+
+.query-error-icon {
+  color: var(--text-danger);
+  margin-top: 3px;
+}
+
+.query-error-title {
+  font-weight: 600;
+  color: var(--text-danger);
+}
+
+.query-error-message {
+  font-family: monospace;
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.query-error-mark {
+  text-decoration: underline wavy var(--text-danger);
+  text-underline-offset: 3px;
+}
+
+.CodeMirror .query-error-line {
+  background: rgba(220, 53, 69, 0.1);
+}
+
 .studio-text-success,
 a.studio-text-success,
 a.studio-text-success:visited {
@@ -629,6 +667,35 @@ div.dt-search {
   border-right: none;
 }
 
+/* On a narrow screen the type/history panel floats over the work area instead of sitting beside it. Side by side it
+   leaves the result pane 11 px at 360 px wide (issue #15364). Collapsing it (the icon column toggles it) hides it. */
+@media (max-width: 768px) {
+  #queryLayout {
+    position: relative;
+  }
+
+  #querySidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 45px;
+    z-index: 20;
+    width: min(210px, calc(100% - 45px));
+    min-width: 0;
+    box-shadow: 4px 0 8px var(--shadow-dropdown);
+  }
+
+  #querySidebar.collapsed {
+    box-shadow: none;
+  }
+
+  /* The element carries its padding inline, hence !important. */
+  #queryWorkArea {
+    padding-left: 6px !important;
+    padding-right: 6px !important;
+  }
+}
+
 .sidebar-header {
   position: sticky;
   top: 0;
@@ -915,6 +982,20 @@ body.col-resizing * {
 #tab-table .table.col-resized thead th {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* "Truncate columns": a long value is cut with an ellipsis by the width of its cell, not by character count, so widening a
+   column shows more of the text. Until the user resizes a column the cell is capped at about 30 characters; a resized
+   (fixed layout) table is governed by the column width alone. */
+#tab-table .table.truncate-cells tbody td {
+  max-width: 30ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#tab-table .table.truncate-cells.col-resized tbody td {
+  max-width: none;
 }
 
 #tab-table .table tbody tr:hover {
@@ -1513,6 +1594,27 @@ body.col-resizing * {
 .docs-sidebar-info {
   width: 280px;
   min-width: 240px;
+}
+
+/* On a narrow screen the endpoint list and its detail do not fit side by side (the 360 px list alone fills the tab):
+   stack them, so both stay reachable. */
+@media (max-width: 768px) {
+  .docs-panel:has(.docs-sidebar-api) {
+    flex-direction: column;
+  }
+
+  .docs-sidebar-api {
+    width: 100%;
+    min-width: 0;
+    height: 45%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-main);
+  }
+
+  .api-detail-container {
+    height: auto;
+    min-height: 0;
+  }
 }
 
 .docs-sidebar-header {
@@ -2953,6 +3055,18 @@ body.col-resizing * {
 
 .record-editor-overlay.open {
   right: 0;
+}
+
+/* The editor is as wide as the screen at most, so its left side is not cut off on a phone. */
+@media (max-width: 768px) {
+  .record-editor-overlay {
+    width: min(400px, 100vw);
+    right: -105vw;
+  }
+
+  .record-editor-overlay.open {
+    right: 0;
+  }
 }
 
 .record-editor-close {

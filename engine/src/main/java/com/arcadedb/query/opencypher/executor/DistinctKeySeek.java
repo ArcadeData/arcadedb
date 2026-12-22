@@ -20,13 +20,18 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.RidHashSet;
@@ -39,12 +44,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 /**
  * Streams the records of a list of single-column index keys, opening the next key's cursor only when the current one is
  * drained and returning each RID once. The RIDs remembered are charged to the heap budget all queries share, as in
  * {@code NodeIndexSeek}. Shared by the IN-list seek of {@code MatchNodeStep} and the seeded start of a pattern comprehension
- * (issue #13622), so both read an index the same way.
+ * (issue #13622), so both read an index the same way. A DOUBLE or FLOAT key of a DECIMAL index is read as the range of the keys around
+ * it, which holds every decimal it is equal to: the caller evaluates its predicate on each record (#15794).
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -77,7 +84,10 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
    * Every record the keys select, each once. Up to {@link ConsistentKeyLookup#MAX_ENTRIES} entries are read whole against
    * one committed state; past that the keys are sought one at a time as the caller pulls, so a LIMIT stops the seek early,
    * as in {@code NodeIndexSeek}. Null when a concurrent DDL dropped or rebuilt the index before the first cursor opened,
-   * for the scan to answer; once records have been returned, such a failure surfaces as it does on the optimizer path.
+   * for the scan to answer; once records have been returned, such a failure surfaces as it does on the optimizer path. Null too for
+   * a DOUBLE or FLOAT key of a DECIMAL index with no key order (a hash index), which cannot read the keys around it (#15794).
+   * A list holding such a key on an ordered index is not read against one committed state: each key is sought as the caller pulls, as
+   * {@code NodeIndexSeek} reads a widened seek.
    *
    * @param keys at least one key
    */
@@ -89,8 +99,12 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     try {
       // through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error
       // otherwise (issue #14062)
-      final IndexCursor consistent = ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, keys);
-      first = consistent != null ? consistent : index.getForQuery(keys.getFirst());
+      final boolean aroundDecimals = holdsLossyDecimal(index, keys);
+      if (aroundDecimals && !index.supportsOrderedIterations())
+        return null;
+      final IndexCursor consistent =
+          aroundDecimals ? null : ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), index, keys);
+      first = consistent != null ? consistent : openKey(index, keys.getFirst());
       nextKey = consistent != null ? keys.size() : 1;
       if (!index.isUnchangedSince(subIndexes)) {
         first.close();
@@ -104,6 +118,25 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
       throw e;
     }
     return new DistinctKeySeek(context, operation, index, keys, first, nextKey, true);
+  }
+
+  private static boolean holdsLossyDecimal(final TypeIndex index, final List<Object[]> keys) {
+    final Type[] keyTypes = index.getKeyTypes();
+    if (keyTypes == null || keyTypes.length == 0 || keyTypes[0] != Type.DECIMAL)
+      return false;
+    for (int i = 0; i < keys.size(); i++)
+      if (FloatingKeyBound.hasLossyDecimal(keyTypes, keys.get(i)))
+        return true;
+    return false;
+  }
+
+  /** The entries of one key, or of the keys around it when it is a DOUBLE or a FLOAT sought in a DECIMAL index. */
+  private static IndexCursor openKey(final TypeIndex index, final Object[] key) {
+    final Type[] keyTypes = index.getKeyTypes();
+    return FloatingKeyBound.hasLossyDecimal(keyTypes, key) ?
+        index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
+            FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
+        index.getForQuery(key);
   }
 
   /**
@@ -127,16 +160,56 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
     return keys;
   }
 
+  /**
+   * The distinct keys of the list of {@code in} on one row, as {@link #keysOf} makes them, or null when the list cannot be resolved
+   * there, holds an element that is not a plain scalar, or is a list the statement computes that the WHERE filter answers more
+   * cheaply than a seek of each of its items (issue #13966). Shared by the IN-list seeks of {@code MatchNodeStep} and the optimizer's
+   * {@code MultiTypeIndexNestedLoopJoin} (#15778), so that both read one list alike.
+   *
+   * @param keyTypes the key types of the index sought, null when it is not known yet
+   * @param scanned  the number of records the scan that answers in place of the seek reads, asked only for a computed list
+   */
+  public static List<Object[]> keysOfList(final InExpression in, final Result currentInputResult, final Type[] keyTypes,
+      final LongSupplier scanned, final ExpressionEvaluator evaluator, final CommandContext context) {
+    final List<Expression> list = in.getList();
+    final List<Object> elements = new ArrayList<>();
+    try {
+      if (list.size() == 1) {
+        final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
+        if (listValue instanceof Collection<?> collection) {
+          if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
+              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
+              keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
+            return null;
+          elements.addAll(collection);
+        }
+        else if (MultiValue.isSequenceArray(listValue))
+          elements.addAll(MultiValue.getMultiValueAsList(listValue));
+        else
+          return null;
+      } else
+        for (final Expression element : list)
+          elements.add(evaluator.evaluate(element, currentInputResult, context));
+    } catch (final Exception e) {
+      // An element only an input row can answer (a leading MATCH has none): the scan and the WHERE filter answer it
+      return null;
+    }
+
+    return keysOf(elements, keyTypes);
+  }
+
   @Override
   public boolean hasNext() {
     while (next == null && cursor != null) {
       guard.check();
       if (cursor.hasNext()) {
         final Identifiable identifiable = cursor.next();
-        if (seen == null) {
-          if (identifiable != null)
-            next = identifiable;
-        } else if (seen.add(identifiable.getIdentity())) {
+        // a range answers null at its tail when the keys left are all deleted
+        if (identifiable == null)
+          continue;
+        if (seen == null)
+          next = identifiable;
+        else if (seen.add(identifiable.getIdentity())) {
           seenHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
           next = identifiable;
         }
@@ -144,7 +217,7 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
         cursor.close();
         // a key read after the first answers with no fallback to a scan, so a stale index surfaces as the StaleIndexException of the
         // guarded reader rather than as keys that match nothing (issue #14062)
-        cursor = nextKey < keys.size() ? index.getForQuery(keys.get(nextKey++)) : null;
+        cursor = nextKey < keys.size() ? openKey(index, keys.get(nextKey++)) : null;
         if (cursor == null)
           releaseSeen();
       }
