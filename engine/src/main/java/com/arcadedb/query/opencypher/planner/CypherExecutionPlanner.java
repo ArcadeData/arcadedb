@@ -234,7 +234,8 @@ public class CypherExecutionPlanner {
    * or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
    * bounded by a range or a STARTS WITH the input row gives on a property an ordered index covers
    * ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
-   * A segment of a statement that writes in a body stays on the steps too ({@link LegacyRoute#WRITES_IN_A_BODY}).
+   * A segment of a statement that writes in a body stays on the steps too ({@link LegacyRoute#WRITES_IN_A_BODY}), and so does one a
+   * DELETE behind a WITH may take nodes or relationships from while it is read ({@link LegacyRoute#DELETE_BEHIND_A_WITH}).
    * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
@@ -251,6 +252,8 @@ public class CypherExecutionPlanner {
       }
     if (!statement.isReadOnly() && writesInABody(segment))
       return LegacyRoute.WRITES_IN_A_BODY;
+    if (!statement.isReadOnly() && deletesBehindAWith(segment))
+      return LegacyRoute.DELETE_BEHIND_A_WITH;
 
     final LegacyRoute patternRoute = patternRoute(segment.matches());
     if (patternRoute != null)
@@ -276,7 +279,8 @@ public class CypherExecutionPlanner {
 
   /**
    * Whether the statement writes in a body the rows of the segment reach: a FOREACH or a CALL { } after it, or a function that may run
-   * a body of its own, in any clause. A write procedure is not one: it reads all its input rows before its first write.
+   * a body of its own, in any clause. A write procedure is not one: it reads all its input rows before its first write. A body behind
+   * a WITH that reads every row first is counted too, which costs its statement the plan and never an answer.
    */
   private boolean writesInABody(final MatchSegment segment) {
     if (statement.hasUnconfirmedFunctionCall())
@@ -287,6 +291,51 @@ public class CypherExecutionPlanner {
       if (clause.getType() == ClauseEntry.ClauseType.FOREACH || (clause.getType() == ClauseEntry.ClauseType.SUBQUERY
           && !clause.<SubqueryClause>getTypedClause().getInnerStatement().isReadOnly()))
         return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether a DELETE after the segment may remove, for one row, what the segment reads for a later one, with nothing that keeps the two
+   * apart. A DELETE waits for the rows, or reads them first, by the MATCH clauses since the last WITH ({@code EagerBarriers}), so one
+   * with none of them there streams behind the reads of the clauses before that WITH, and so does the DELETE of a relationship an
+   * earlier run bound, which no delete is delayed for.
+   * <p>
+   * Not so when the rows do not meet a node or a relationship twice (one MATCH clause that starts the statement, with one directed
+   * relationship at most), when a WITH that aggregates or sorts reads every row before the DELETE, and for a DETACH DELETE of a row
+   * whose relationships were walked, which reads the rows first.
+   */
+  private boolean deletesBehindAWith(final MatchSegment segment) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    boolean walked = MatchClause.hasRelationshipPatterns(segment.matches());
+    boolean readsAgain = segment.firstClause() > 0 || segment.matches().size() > 1
+        || MatchClause.countRelationshipPatterns(segment.matches()) > 1 || MatchClause.hasUndirectedRelationships(segment.matches())
+        || MatchClause.hasVariableLengthRelationships(segment.matches()) || MatchClause.hasDisconnectedPathPatterns(segment.matches());
+    boolean matchedSinceWith = true;
+    boolean relationshipsBehindWith = false;
+    for (int i = segment.lastClause() + 1; i < clauses.size(); i++) {
+      final ClauseEntry clause = clauses.get(i);
+      switch (clause.getType()) {
+      case WITH -> {
+        final WithClause with = clause.getTypedClause();
+        if (with.hasAggregations() || with.getOrderByClause() != null)
+          return false;
+        matchedSinceWith = false;
+        relationshipsBehindWith |= walked;
+      }
+      case MATCH -> {
+        walked |= MatchClause.hasRelationshipPatterns(List.of(clause.<MatchClause>getTypedClause()));
+        matchedSinceWith = true;
+        readsAgain = true;
+      }
+      case DELETE -> {
+        final boolean detach = clause.<DeleteClause>getTypedClause().isDetach();
+        if (readsAgain && (matchedSinceWith ? relationshipsBehindWith && !detach : !(detach && walked)))
+          return true;
+      }
+      default -> {
+      }
+      }
     }
     return false;
   }

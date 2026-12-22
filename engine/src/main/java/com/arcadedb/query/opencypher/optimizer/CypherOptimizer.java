@@ -184,17 +184,20 @@ public class CypherOptimizer {
    * not applied: another clause reads the rows of the segment.
    */
   private final MatchSegment segment;
+  /** Whether a hop may be served by a Graph Analytical View: not in a segment of a statement that writes, see {@link #forSegment}. */
+  private final boolean      readsViews;
   /** The conjuncts of the WHERE of the segment its input rows are filtered with before the walk, null when there is none. */
   private       Set<BooleanExpression> decidedOnInput;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
       final Map<String, Object> parameters) {
-    this(database, statement, parameters, null);
+    this(database, statement, parameters, null, true);
   }
 
   private CypherOptimizer(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
-      final MatchSegment segment) {
+      final MatchSegment segment, final boolean readsViews) {
+    this.readsViews = readsViews;
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
@@ -217,12 +220,15 @@ public class CypherOptimizer {
    * The optimizer of one run of consecutive MATCH clauses of {@code statement} (#15769). A segment that is the whole statement
    * (the statement's every MATCH clause, from its first clause) is planned exactly as {@link #CypherOptimizer(DatabaseInternal,
    * CypherStatement, Map)} plans the statement.
+   * <p>
+   * In a statement that writes (#15799) every hop of the segment walks the edge records: a node read from an analytical view keeps the
+   * values the view holds, whatever the statement writes to it.
    */
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters) {
     final List<MatchClause> matches = statement.getMatchClauses();
     final boolean whole = segment.firstClause() == 0 && matches != null && segment.matches().size() == matches.size();
-    return new CypherOptimizer(database, statement, parameters, whole ? null : segment);
+    return new CypherOptimizer(database, statement, parameters, whole ? null : segment, statement.isReadOnly());
   }
 
   /**
@@ -1224,8 +1230,9 @@ public class CypherOptimizer {
     return conditions;
   }
 
-  private boolean isSegmentOfAWrite() {
-    return segment != null && !statement.isReadOnly();
+  /** The view that serves a hop over the edge types given, null when there is none or the plan is not to read one. */
+  private GraphTraversalProvider viewOf(final String... edgeTypes) {
+    return readsViews ? GraphTraversalProviderRegistry.findProvider(database, edgeTypes) : null;
   }
 
   /**
@@ -1241,15 +1248,11 @@ public class CypherOptimizer {
    * concrete slice at a time and labels each relationship with the type of its slice, so a hop on {@code E} and a hop on
    * {@code F EXTENDS E} give one {@code F} edge the same label (issue #10213, which lifted the leaf-only rule of #8394).
    *
-   * <p>
-   * None in a segment of a statement that writes (#15799): a node read from a view keeps the values the view holds, whatever the
-   * statement writes to it, so such a segment reads it only where the steps do, on a hop with no relationship to track.
-   *
    * @return the view for every relationship that binds a label; the others must not be walked through a view
    */
   private Map<LogicalRelationship, GraphTraversalProvider> computeGavTrackedRelationships(
       final List<LogicalRelationship> relationships, final Set<LogicalRelationship> needsEdgeTracking) {
-    if (needsEdgeTracking.isEmpty() || isSegmentOfAWrite())
+    if (needsEdgeTracking.isEmpty())
       return Collections.emptyMap();
 
     final Map<Integer, List<LogicalRelationship>> byClause = new HashMap<>();
@@ -1267,7 +1270,7 @@ public class CypherOptimizer {
           break;
         }
         final String[] edgeTypes = rel.getTypes().toArray(new String[0]);
-        final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+        final GraphTraversalProvider provider = viewOf(edgeTypes);
         if (provider == null) {
           eligible = false;
           break;
@@ -1913,7 +1916,7 @@ public class CypherOptimizer {
       // readLater() counts every name as read once a clause writes: a segment of such a statement asks what the steps ask (#15799).
       final boolean edgeIsMaterialized = rel.getVariable() != null && !rel.getVariable().isEmpty()
           && (needsEdgeTracking.contains(rel)
-              || (segment != null && !isSegmentOfAWrite() && segment.readLater().contains(rel.getVariable()))
+              || (segment != null && statement.isReadOnly() && segment.readLater().contains(rel.getVariable()))
               || CypherVariableUsage.isEdgeVariableReferenced(statement, rel.getVariable()));
 
       final boolean anonymousTracked = (rel.getVariable() == null || rel.getVariable().isEmpty()) && needsEdgeTracking.contains(rel);
@@ -2110,8 +2113,7 @@ public class CypherOptimizer {
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)
     if (distinctEndpoints && GAVVarLengthExpand.isAnswerableByView(relationship.getPattern())) {
-      final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database,
-          relationship.getTypes().toArray(new String[0]));
+      final GraphTraversalProvider provider = viewOf(relationship.getTypes().toArray(new String[0]));
       if (provider != null) {
         final double gavCost = CostModel.saturatingAdd(input.getEstimatedCost(), expansionCost * 0.1);
         final GAVVarLengthExpand expand = new GAVVarLengthExpand(input, provider, variables, traversal, gavCost,
@@ -2179,8 +2181,7 @@ public class CypherOptimizer {
     // Check for GAV provider: use CSR-backed expand when edge variable is not captured. A hop that may collide with
     // another one of its clause is walked through a view only when the whole clause binds labels (#8394).
     if (edgeVariable == null && (allowGav || trackedGavView != null)) {
-      final GraphTraversalProvider provider = trackedGavView != null ? trackedGavView :
-          GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+      final GraphTraversalProvider provider = trackedGavView != null ? trackedGavView : viewOf(edgeTypes);
       if (provider != null) {
         // GAV expand: ~10x cheaper (array access vs linked list traversal)
         final double gavCost =
@@ -2269,7 +2270,7 @@ public class CypherOptimizer {
     }
     if (edgeVariable == null && !needsEdgeTracking
         && (sameClausePrecedingRelVars == null || sameClausePrecedingRelVars.isEmpty())) {
-      final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+      final GraphTraversalProvider provider = viewOf(edgeTypes);
       if (provider != null) {
         // GAV expand-into: binary search on CSR arrays, no edge loading
         final double gavCost = input.getEstimatedCost() + inputCardinality * 0.1;

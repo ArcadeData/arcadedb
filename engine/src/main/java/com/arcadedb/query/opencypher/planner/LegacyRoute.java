@@ -76,6 +76,12 @@ public enum LegacyRoute {
    * read after it, a pull batch at a time, depend on what it wrote for the rows before.
    */
   WRITES_IN_A_BODY,
+  /**
+   * A run of MATCH clauses whose nodes or relationships a DELETE behind a later WITH may remove before every row of the run is read
+   * (#15799): nothing keeps such a DELETE from the reads of the rows after it. The steps then lose rows, as many as their pull batches
+   * make them (#15817), which is not an answer for another plan to reproduce: the run moves once that is fixed.
+   */
+  DELETE_BEHIND_A_WITH,
   /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**

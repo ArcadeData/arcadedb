@@ -130,16 +130,31 @@ public final class BothPaths {
    */
   public static Outcome compareWritesBySegments(final Consumer<Database> fixture, final String query,
       final Map<String, Object> parameters) {
-    return compareWrites(fixture, query, parameters,
+    return compareWritesBySegments(fixture, fixture, query, parameters);
+  }
+
+  /**
+   * {@link #compareWritesBySegments(Consumer, String, Map)} with a fixture for each path. Both build the same graph, and may differ in
+   * what serves its reads: an index, an analytical view.
+   */
+  public static Outcome compareWritesBySegments(final Consumer<Database> optimizerFixture, final Consumer<Database> stepsFixture,
+      final String query, final Map<String, Object> parameters) {
+    return compareWrites(optimizerFixture, stepsFixture, query, parameters,
         database -> new WritingSegmentsPlanner(database, new Cypher25AntlrParser().parse(query), parameters, query));
   }
 
   /** {@link #compareWrites(Consumer, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
   static Outcome compareWrites(final Consumer<Database> fixture, final String query, final Map<String, Object> parameters,
       final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner) {
+    return compareWrites(fixture, fixture, query, parameters, optimizerPlanner);
+  }
+
+  private static Outcome compareWrites(final Consumer<Database> optimizerFixture, final Consumer<Database> stepsFixture,
+      final String query, final Map<String, Object> parameters,
+      final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner) {
     final boolean outermost = !COMPARING.get();
     COMPARING.set(true);
-    try (final OwnDatabase optimizer = new OwnDatabase(fixture); final OwnDatabase legacy = new OwnDatabase(fixture)) {
+    try (final OwnDatabase optimizer = new OwnDatabase(optimizerFixture); final OwnDatabase legacy = new OwnDatabase(stepsFixture)) {
       return runWrites(optimizer, legacy, query, parameters, optimizerPlanner);
     } finally {
       if (outermost)
