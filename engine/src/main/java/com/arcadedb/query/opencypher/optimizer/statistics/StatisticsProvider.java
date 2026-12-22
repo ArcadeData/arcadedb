@@ -20,9 +20,11 @@ package com.arcadedb.query.opencypher.optimizer.statistics;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
@@ -30,19 +32,27 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.BiPredicate;
 
 /**
  * Collects and provides runtime statistics for query optimization.
@@ -58,6 +68,8 @@ public class StatisticsProvider {
   // Prefix sampling can overestimate badly if the sampled prefix happens to land entirely inside one
   // heavily-parallel pair's edges; cap the blast radius the same way calculateAverageDegree does.
   private static final double MAX_MEAN_EDGES_PER_CONNECTED_PAIR     = 1000.0;
+  // Entries read at each end of an index to learn how many rows a key holds
+  private static final int    KEY_SAMPLE_LIMIT                      = 256;
 
   private final DatabaseInternal database;
   private final Map<String, TypeStatistics> typeStatsCache;
@@ -69,6 +81,8 @@ public class StatisticsProvider {
   // Database-scoped, shared across every StatisticsProvider (i.e. every CypherOptimizer/query) on this
   // database, so a hot edge type is not resampled on every plan (#5834).
   private final GraphStatisticsCache graphStatisticsCache;
+  // An estimate was made over the vertex types the current user may read, see isEstimatedForItsUser()
+  private       boolean              estimatedForItsUser;
 
   public StatisticsProvider(final DatabaseInternal database) {
     this.database = database;
@@ -154,7 +168,9 @@ public class StatisticsProvider {
             // a range over the leading column of a composite index whose other columns can leave a record without an entry
             // (one indexed BY ITEM, or null in an index that skips nulls) misses it: such an index answers its whole key only,
             // as a hash index does (issue #11576)
-            index.supportsOrderedIterations() && index.prefixReachesEveryRecord(1)
+            index.supportsOrderedIterations() && index.prefixReachesEveryRecord(1),
+            // its whole iteration is n.p IS NOT NULL (issue #12285)
+            SelectExecutionPlanner.isNotNullIndexProperty(index, type) != null
         ));
       } catch (final IndexException e) {
         // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
@@ -166,6 +182,32 @@ public class StatisticsProvider {
       textIndexStatsCache.put(typeName, textIndexStatsList);
     else
       textIndexStatsCache.remove(typeName);
+  }
+
+  /**
+   * Whether a {@code BY ITEM} index over a LIST property of the type holds its items under a key that finds every record Cypher
+   * equality finds: the list is declared of STRING or of a whole-number type, whose key is the value itself. A seek of an item
+   * may find more records than the predicate keeps (the WHERE still runs on each), never fewer. Any other list is left to the scan:
+   * <ul>
+   *   <li>an untyped list, or one of LIST, MAP or EMBEDDED, can hold a nested list or map, which is keyed by its text, and Cypher
+   *   equality does not follow it ({@code {k: 1.0}} equals {@code {k: 1}}, the keys {@code {k=1.0}} and {@code {k=1}} differ);</li>
+   *   <li>BOOLEAN, LINK, BINARY and the arrays are keyed by their text;</li>
+   *   <li>FLOAT, DOUBLE and DECIMAL are keyed by their encoding, where Cypher equality compares values ({@code 0.0 = -0.0}, and
+   *   {@code 1.0} equals {@code 1.00});</li>
+   *   <li>a temporal item is keyed at the precision of its type, which a value of another precision has to be narrowed to.</li>
+   * </ul>
+   *
+   * @param typeName     the label the index is read through
+   * @param propertyName the LIST property
+   */
+  public boolean isByItemKeyExact(final String typeName, final String propertyName) {
+    final DocumentType type = database != null ? database.getSchema().getTypeOrNull(typeName) : null;
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null || property.getType() != Type.LIST || property.getOfType() == null)
+      return false;
+    final Type itemType = Type.getTypeByName(property.getOfType());
+    return itemType == Type.STRING || itemType == Type.BYTE || itemType == Type.SHORT || itemType == Type.INTEGER
+        || itemType == Type.LONG;
   }
 
   /**
@@ -235,6 +277,115 @@ public class StatisticsProvider {
   }
 
   /**
+   * The rows one value of the first {@code boundColumns} columns of an index is expected to find (issues #13267, #13272): one for
+   * a unique index bound by its whole key, otherwise the longest run of equal keys in the first and in the last
+   * {@value #KEY_SAMPLE_LIMIT} entries of the index, so that a column of one value ({@code group_id}) reads as its type and a
+   * column of distinct values ({@code uuid}) as one row. The longest run, not the mean, so that a skewed key is not hidden.
+   * <p>
+   * An index that cannot be walked in key order (hash), or that cannot be read, keeps the heuristic of a tenth of the type per
+   * bound column.
+   *
+   * @param indexName    the index sought
+   * @param boundColumns the leading key columns the seek binds
+   * @param typeCount    the records of the type sought, the upper bound of the answer
+   *
+   * @return the estimated rows, at least 1
+   */
+  public long estimateRowsPerKey(final String indexName, final int boundColumns, final long typeCount) {
+    long rows = -1L;
+    if (database != null && indexName != null)
+      try {
+        rows = rowsPerKey(indexName, boundColumns);
+      } catch (final IndexException | SecurityException e) {
+        // dropped or rebuilt by a concurrent DDL, or not readable by this user: the heuristic below
+      }
+    if (rows < 0)
+      rows = (long) (typeCount * Math.max(0.001, Math.pow(CostModel.SELECTIVITY_EQUALITY, boundColumns)));
+    return Math.max(1L, Math.min(rows, typeCount));
+  }
+
+  private long rowsPerKey(final String indexName, final int boundColumns) {
+    final Schema schema = database.getSchema();
+    if (!schema.existsIndex(indexName) || !(schema.getIndexByName(indexName) instanceof TypeIndex index)
+        || !index.isReadyForQueries())
+      return -1L;
+    if (index.isUnique() && boundColumns >= index.getPropertyNames().size())
+      return 1L;
+    if (!index.supportsOrderedIterations())
+      return -1L;
+
+    final long recordCount = database.countType(index.getTypeName(), true);
+    // the type and the properties too: an index dropped and created again under its name may be on others
+    final String cacheKey = indexName + '@' + index.getTypeName() + index.getPropertyNames() + '/' + boundColumns;
+    if (graphStatisticsCache != null) {
+      final long cached = graphStatisticsCache.getRowsPerKey(cacheKey, recordCount);
+      if (cached >= 0)
+        return cached;
+    }
+
+    // A REPEATABLE_READ transaction keeps what it reads: the pages of a sample taken to plan a statement are not part of its
+    // snapshot, so they are released, and those its statements pinned before are kept
+    final TransactionContext tx = database.getTransactionIfExists();
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    final long rows;
+    try {
+      rows = sampleRowsPerKey(index, boundColumns, recordCount);
+    } finally {
+      if (tx != null) {
+        tx.releasePinsSince(mark);
+        tx.endPinRecording(mark);
+      }
+    }
+    // a sample that read the uncommitted entries of this transaction is not for the others, which may never see them
+    if (graphStatisticsCache != null && (tx == null || !tx.isActive() || tx.hasChangedNothing()))
+      graphStatisticsCache.putRowsPerKey(cacheKey, rows, recordCount);
+    return rows;
+  }
+
+  private static long sampleRowsPerKey(final TypeIndex index, final int columns, final long recordCount) {
+    final KeySample head = sampleKeys(index.iterator(true), columns);
+    if (head.read < KEY_SAMPLE_LIMIT)
+      // the whole index was read
+      return head.longestRun;
+
+    final KeySample tail = sampleKeys(index.iterator(false), columns);
+    final long longest = Math.max(head.longestRun, tail.longestRun);
+    if (longest < KEY_SAMPLE_LIMIT)
+      return longest;
+    // A key filled a sample, so its size is unknown: every record when it is the key at both ends of the index, otherwise no
+    // less than the heuristic for an unsampled key
+    if (head.longestRun == head.read && tail.longestRun == tail.read && Arrays.deepEquals(head.lastKey, tail.lastKey))
+      return recordCount;
+    return Math.max(longest, (long) (recordCount * CostModel.SELECTIVITY_EQUALITY));
+  }
+
+  private static KeySample sampleKeys(final IndexCursor cursor, final int columns) {
+    int read = 0;
+    int run = 0;
+    int longestRun = 0;
+    Object[] lastKey = null;
+    try {
+      while (read < KEY_SAMPLE_LIMIT && cursor.hasNext()) {
+        // null at the tail of a walk whose remaining keys are all deleted
+        if (cursor.next() == null)
+          continue;
+        final Object[] keys = cursor.getKeys();
+        final Object[] key = Arrays.copyOf(keys, Math.min(columns, keys.length));
+        run = lastKey != null && Arrays.deepEquals(lastKey, key) ? run + 1 : 1;
+        longestRun = Math.max(longestRun, run);
+        lastKey = key;
+        ++read;
+      }
+    } finally {
+      cursor.close();
+    }
+    return new KeySample(read, longestRun, lastKey);
+  }
+
+  private record KeySample(int read, int longestRun, Object[] lastKey) {
+  }
+
+  /**
    * Returns the cardinality (row count) for a specific type.
    *
    * @param typeName the type name
@@ -269,6 +420,122 @@ public class StatisticsProvider {
     for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), labels, disjunction))
       total += database.countType(type.getName(), false);
     return total;
+  }
+
+  /**
+   * The number of vertices a scan of a node pattern with no label visits, over the types the current user may read. A type the user
+   * may not read, in whole or in part, is left out: the statement does not name it, so its planning must not be refused for it.
+   */
+  public long getReadableVertexCardinality() {
+    if (database == null)
+      return 0L;
+    estimatedForItsUser = true;
+    long total = 0;
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof VertexType && SecurityHelper.isReadable(database, type))
+        try {
+          total += database.countType(type.getName(), false);
+        } catch (final SecurityException e) {
+          // readable in part only: one of its buckets refuses the count
+        }
+    return total;
+  }
+
+  /**
+   * Whether an estimate was made over the vertex types the current user may read, so that a user who may read others can be given
+   * another plan for the same statement.
+   */
+  public boolean isEstimatedForItsUser() {
+    return estimatedForItsUser;
+  }
+
+  /**
+   * What the indexes answer of a lookup over every vertex type.
+   *
+   * @param indexes      the indexes sought
+   * @param rowsPerValue the vertices one value is expected to find in them
+   * @param walked       the vertices of the types no index covers, read one by one
+   */
+  public record MultiTypeCover(int indexes, double rowsPerValue, long walked) {
+  }
+
+  /**
+   * How much of the graph a node pattern with no label can look up by key (#15730), or null when no index answers it for any type.
+   * An index declared on a super type covers the vertices of the types under it. An estimate for the choice of the plan only: which
+   * index answers which bucket is decided when the query runs.
+   * <p>
+   * A type the user may not read that no index covers counts as walked, by one vertex, as its size is not theirs to know. A plan
+   * chosen by this estimate is shared only by the users who may read every vertex type, see {@link #isEstimatedForItsUser()}.
+   *
+   * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
+   */
+  public MultiTypeCover coverOfEveryVertexType(final BiPredicate<List<String>, Type[]> answers) {
+    return coverOfVertexTypes(List.of(), false, answers);
+  }
+
+  /**
+   * {@link #coverOfEveryVertexType} over the vertex types a node pattern's labels select (#15778): every type for no label, the types
+   * of any of the labels for a disjunction ({@code A|B}).
+   *
+   * @param labels      the labels written on the pattern
+   * @param disjunction whether the labels were written as alternatives
+   */
+  public MultiTypeCover coverOfVertexTypes(final List<String> labels, final boolean disjunction,
+      final BiPredicate<List<String>, Type[]> answers) {
+    if (database == null)
+      return null;
+    estimatedForItsUser = true;
+    final Set<TypeIndex> sought = Collections.newSetFromMap(new IdentityHashMap<>());
+    double rowsPerValue = 0;
+    long walked = 0L;
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      if (!(type instanceof VertexType) || !Labels.matches(type, labels, disjunction))
+        continue;
+      long count = -1;
+      if (SecurityHelper.isReadable(database, type))
+        try {
+          count = database.countType(type.getName(), false);
+        } catch (final SecurityException e) {
+          // readable in part only: one of its buckets refuses the count
+        }
+      final TypeIndex index = indexAnswering(type, answers);
+      if (index == null)
+        walked += count < 0 ? 1 : count;
+      else if (count >= 0) {
+        final boolean first = sought.add(index);
+        // an index inherited by several types holds the entries of all of them, so it is counted once
+        if (first)
+          rowsPerValue += index.isUnique() ? 1 :
+              estimateRowsPerKey(index.getName(), index.getPropertyNames().size(), indexedRecords(index, count));
+      }
+    }
+    return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
+  }
+
+  /** The records of the type an index is declared on, or {@code readable} when this user may not count them all. */
+  private long indexedRecords(final TypeIndex index, final long readable) {
+    try {
+      return database.countType(index.getTypeName(), true);
+    } catch (final SecurityException e) {
+      return readable;
+    }
+  }
+
+  private static TypeIndex indexAnswering(final DocumentType type, final BiPredicate<List<String>, Type[]> answers) {
+    TypeIndex best = null;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      try {
+        if (!index.isReadyForQueries())
+          continue;
+        final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+        final Type[] keyTypes = index.getKeyTypes();
+        if (properties != null && !properties.isEmpty() && keyTypes != null && keyTypes.length >= properties.size()
+            && answers.test(properties, keyTypes) && (best == null || index.isUnique() && !best.isUnique()))
+          best = index;
+      } catch (final IndexException e) {
+        // dropped or rebuilt since it was listed: not a candidate
+      }
+    return best;
   }
 
   /**
@@ -330,9 +597,20 @@ public class StatisticsProvider {
       final String relationshipType,
       final String sourceVertexLabel,
       final String targetVertexLabel) {
+    return getAverageDegree(relationshipType, sourceVertexLabel == null ? List.of() : List.of(sourceVertexLabel),
+        targetVertexLabel == null ? List.of() : List.of(targetVertexLabel));
+  }
 
+  /**
+   * As {@link #getAverageDegree(String, String, String)}, for ends that may carry label alternatives ({@code (b:B|C)}): the vertices
+   * of every alternative are counted, each once, so the estimate does not depend on the order they are written in (#15731).
+   *
+   * @param sourceLabels the alternatives of the source, empty for a node with no label
+   * @param targetLabels the alternatives of the target, empty for a node with no label
+   */
+  public double getAverageDegree(final String relationshipType, final List<String> sourceLabels, final List<String> targetLabels) {
     // Check the per-query cache first
-    final String cacheKey = relationshipType + ":" + sourceVertexLabel + ":" + targetVertexLabel;
+    final String cacheKey = relationshipType + ":" + labelsKey(sourceLabels) + ":" + labelsKey(targetLabels);
     if (averageDegreeCache.containsKey(cacheKey)) {
       return averageDegreeCache.get(cacheKey);
     }
@@ -340,24 +618,45 @@ public class StatisticsProvider {
     final Schema schema = database.getSchema();
     final boolean isEdgeType = schema.getTypeOrNull(relationshipType) instanceof EdgeType;
 
+    // With no labelled end to count, the degree is taken over the vertices the user may read. The statistics cache is shared by every
+    // user, so it holds only the one of those who may read them all
+    final boolean overReadableVertices = isEdgeType && recordCount(sourceLabels) == 0 && recordCount(targetLabels) == 0;
+    if (overReadableVertices)
+      estimatedForItsUser = true;
+
     final double avgDegree;
-    if (isEdgeType && graphStatisticsCache != null) {
+    if (isEdgeType && graphStatisticsCache != null
+        && (!overReadableVertices || SecurityHelper.canReadEveryVertexType(database))) {
       final long currentEdgeCount = database.countType(relationshipType, true);
-      final long currentSourceCount = currentVertexTypeCount(sourceVertexLabel);
-      final long currentTargetCount = currentVertexTypeCount(targetVertexLabel);
+      final long currentSourceCount = currentVertexTypeCount(sourceLabels);
+      final long currentTargetCount = currentVertexTypeCount(targetLabels);
       final Double cached = graphStatisticsCache.getAverageDegree(cacheKey, currentEdgeCount, currentSourceCount, currentTargetCount);
       if (cached != null) {
         avgDegree = cached;
       } else {
-        avgDegree = calculateAverageDegree(relationshipType, sourceVertexLabel, targetVertexLabel);
+        avgDegree = calculateAverageDegree(relationshipType, sourceLabels, targetLabels);
         graphStatisticsCache.putAverageDegree(cacheKey, avgDegree, currentEdgeCount, currentSourceCount, currentTargetCount);
       }
     } else {
-      avgDegree = calculateAverageDegree(relationshipType, sourceVertexLabel, targetVertexLabel);
+      avgDegree = calculateAverageDegree(relationshipType, sourceLabels, targetLabels);
     }
 
     averageDegreeCache.put(cacheKey, avgDegree);
     return avgDegree;
+  }
+
+  /** The vertices of a node with these labels, as {@link #collectStatistics} counted them for a single one. 0 for none. */
+  private long recordCount(final List<String> labels) {
+    if (labels.size() > 1)
+      return getMatchingVertexCardinality(labels, true);
+    return labels.isEmpty() ? 0L : getCardinality(labels.getFirst());
+  }
+
+  /** The labels in the cache key of a degree: the same for the same alternatives in another order. */
+  private static String labelsKey(final List<String> labels) {
+    if (labels.size() > 1)
+      return String.join("|", new TreeSet<>(labels));
+    return labels.isEmpty() ? "null" : labels.getFirst();
   }
 
   /**
@@ -365,8 +664,8 @@ public class StatisticsProvider {
    */
   private double calculateAverageDegree(
       final String relationshipType,
-      final String sourceVertexLabel,
-      final String targetVertexLabel) {
+      final List<String> sourceLabels,
+      final List<String> targetLabels) {
 
     final Schema schema = database.getSchema();
 
@@ -380,33 +679,14 @@ public class StatisticsProvider {
     }
 
     // Get vertex counts
-    long sourceVertexCount = 0;
-    long targetVertexCount = 0;
-
-    if (sourceVertexLabel != null) {
-      final TypeStatistics sourceStats = getTypeStatistics(sourceVertexLabel);
-      if (sourceStats != null) {
-        sourceVertexCount = sourceStats.getRecordCount();
-      }
-    }
-
-    if (targetVertexLabel != null) {
-      final TypeStatistics targetStats = getTypeStatistics(targetVertexLabel);
-      if (targetStats != null) {
-        targetVertexCount = targetStats.getRecordCount();
-      }
-    }
+    final long sourceVertexCount = recordCount(sourceLabels);
+    final long targetVertexCount = recordCount(targetLabels);
 
     // If no vertex labels provided, estimate using all vertices
     if (sourceVertexCount == 0 && targetVertexCount == 0) {
-      // Collect all vertex type counts. A sum over EVERY vertex type, so each one is counted on its own buckets: a polymorphic
-      // count here would charge the vertices of a subtype once more for each of its ancestors
-      long totalVertexCount = 0;
-      for (final DocumentType type : schema.getTypes()) {
-        if (type instanceof VertexType) {
-          totalVertexCount += database.countType(type.getName(), false);
-        }
-      }
+      // Every vertex type is counted on its own buckets: a polymorphic count here would charge the vertices of a subtype once more
+      // for each of its ancestors. The statement names none of them, so a type the user may not read must not refuse its planning
+      final long totalVertexCount = getReadableVertexCardinality();
 
       if (totalVertexCount == 0) {
         return 10.0; // Fallback: no vertices
@@ -481,9 +761,12 @@ public class StatisticsProvider {
    * populated {@link #typeStatsCache} for this query, since the shared cache must detect a vertex-count
    * change regardless of what this particular query happened to collect.
    */
-  private long currentVertexTypeCount(final String vertexLabel) {
-    if (vertexLabel == null)
+  private long currentVertexTypeCount(final List<String> labels) {
+    if (labels.isEmpty())
       return 0;
+    if (labels.size() > 1)
+      return getMatchingVertexCardinality(labels, true);
+    final String vertexLabel = labels.getFirst();
     final Schema schema = database.getSchema();
     if (!(schema.getTypeOrNull(vertexLabel) instanceof VertexType))
       return 0;

@@ -86,6 +86,11 @@ public final class SortedIndexBuildRecoveryMarker {
         baselineFileIds.put(file.getFileId());
         baselineFileIdSet.add(file.getFileId());
       }
+    // Not registered any more and still on disk: the drop of a queued file may not be published when this build is interrupted, and
+    // the next open then finds the file registered again (issue #14339)
+    for (final Integer fileId : database.getFileManager().getPendingDropFileIds())
+      if (baselineFileIdSet.add(fileId))
+        baselineFileIds.put(fileId);
 
     final JSONObject marker = new JSONObject();
     marker.put("version", 1);
@@ -224,7 +229,7 @@ public final class SortedIndexBuildRecoveryMarker {
     try {
       if (Files.size(schemaPath) == 0L)
         return null;
-      final JSONObject root = new JSONObject(Files.readString(schemaPath, StandardCharsets.UTF_8));
+      final JSONObject root = LocalSchema.parseSchemaJSON(Files.readString(schemaPath, StandardCharsets.UTF_8));
       final JSONObject types = root.getJSONObject("types", null);
       final JSONObject type = types != null ? types.getJSONObject(typeName, null) : null;
       final JSONObject indexes = type != null ? type.getJSONObject("indexes", null) : null;

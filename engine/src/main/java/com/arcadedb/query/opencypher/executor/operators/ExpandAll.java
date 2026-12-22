@@ -26,6 +26,7 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -60,7 +61,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
   private final String targetVariable;
   private final Direction direction;
   private final String[] edgeTypes;
-  private String targetLabel;
+  private TargetLabels targetLabels;
   // Same-MATCH-clause relationship variable names that were bound before this hop.
   // Cypher relationship uniqueness applies only within a single MATCH clause, so this
   // scoping prevents blocking valid cross-clause edge reuse.
@@ -103,12 +104,12 @@ public class ExpandAll extends AbstractPhysicalOperator {
     return sameClausePrecedingRelVars;
   }
 
-  public void setTargetLabel(final String targetLabel) {
-    this.targetLabel = targetLabel;
+  public void setTargetLabels(final TargetLabels targetLabels) {
+    this.targetLabels = targetLabels;
   }
 
-  public String getTargetLabel() {
-    return targetLabel;
+  public TargetLabels getTargetLabels() {
+    return targetLabels;
   }
 
   @Override
@@ -233,7 +234,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
               continue;
             }
 
-            if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(targetVertex))
               continue;
 
             // An undirected hop yields each relationship once. A self-loop is stored in both the
@@ -286,7 +287,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
               continue;
             }
 
-            if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(targetVertex))
               continue;
 
             final ResultInternal result = ResultInternal.copyBindings(currentInputResult, 2);
@@ -355,8 +356,8 @@ public class ExpandAll extends AbstractPhysicalOperator {
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : direction == Direction.IN ? "<" : "");
     sb.append("(").append(targetVariable);
-    if (targetLabel != null)
-      sb.append(":").append(targetLabel);
+    if (targetLabels != null)
+      sb.append(":").append(targetLabels);
     sb.append(")");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);

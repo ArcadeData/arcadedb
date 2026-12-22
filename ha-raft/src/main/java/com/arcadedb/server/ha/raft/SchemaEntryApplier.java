@@ -23,7 +23,9 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.engine.timeseries.TimeSeriesBucket;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedInstallLock;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.SchemaException;
@@ -48,6 +50,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -131,7 +134,8 @@ final class SchemaEntryApplier {
     // incarnation never gets here (issue #11919: the state machine skips it), so a file id the copy holds under another name
     // is the file of THIS incarnation, renamed by a later entry of the stretch being replayed (issue #9762): refusing the id
     // sent the database to the quarantine at every restart that came after a type rename, on every node of a cluster restarted
-    // together, and with no healthy copy left to resync from.
+    // together, and with no healthy copy left to resync from. Without a boundary the copy's own record of the names its files
+    // carried before says the same (issue #14585).
     final boolean appliedBefore = sm.appliedIndexes.appliedByPreviousSession(decoded.databaseName(), entryIndex)
         && (sm.appliedIndexes.createdIndex(decoded.databaseName()) != null
         || !createsAFileTheCopyHoldsUnderAnotherName(db, decoded.filesToAdd()));
@@ -224,7 +228,7 @@ final class SchemaEntryApplier {
       // Before anything that reads the schema this entry publishes: it names the renamed files by their new names
       // (issue #9762)
       if (!appliedBefore) {
-        renameFiles(db, decoded.filesToRename());
+        renameFiles(db, decoded.filesToRename(), filesCreatedByTheChange);
 
         if (decoded.filesToAdd() != null)
           sm.createNewFiles(db, decoded.filesToAdd());
@@ -246,7 +250,7 @@ final class SchemaEntryApplier {
         if (decoded.schemaDelta() != null)
           applySchemaDelta(db, decoded);
         else if (!sealedOnlyEntry && decoded.schemaJson() != null && !decoded.schemaJson().isEmpty())
-          db.getSchema().getEmbedded().update(new JSONObject(decoded.schemaJson()));
+          db.getSchema().getEmbedded().update(LocalSchema.parseSchemaJSON(decoded.schemaJson()));
       }
 
       // File ids this entry wrote pages into. The incremental refresh below re-runs the load hooks of the
@@ -515,7 +519,9 @@ final class SchemaEntryApplier {
         "Applying a %d-char schema delta to database '%s' (leader base version %d, local version %d)",
         delta.deltaJson().length(), db.getName(), delta.baseVersion(), schema.getVersion());
 
-    final JSONObject merged = SchemaDelta.apply(schema.toJSON(), new JSONObject(delta.deltaJson()));
+    // A changed value sits one level deeper in the delta than in the document (under "put" or "merge"), so it is read with one more
+    final JSONObject merged = SchemaDelta.apply(schema.toJSON(),
+        new JSONObject(delta.deltaJson(), LocalSchema.SCHEMA_JSON_NESTING_LIMIT + 1));
 
     // The MERGED document is what this entry publishes, so it - not the empty schemaJson slot - is what the
     // #4083 cross-reference has to look at. Only reached at DETAILED.
@@ -538,7 +544,7 @@ final class SchemaEntryApplier {
       return;
 
     try {
-      final JSONObject root = new JSONObject(schemaJson);
+      final JSONObject root = LocalSchema.parseSchemaJSON(schemaJson);
       if (!root.has("types"))
         return;
       final JSONObject types = root.getJSONObject("types");
@@ -572,7 +578,8 @@ final class SchemaEntryApplier {
   }
 
   /**
-   * Whether {@code filesToAdd} names a file id the copy holds under another name (issue #11946). A replayed entry at or below the
+   * Whether {@code filesToAdd} names a file id the copy holds under another name, which it never carried under that one (issue
+   * #11946). A replayed entry at or below the
    * position the previous session reached is then not one that session applied to this copy: it is an entry of a previous
    * incarnation of the database, dropped and created again since, and its pages name by file id files the current copy uses for
    * others. Skipping its file creation and applying its pages would write them into those files whenever their versions line up,
@@ -580,14 +587,15 @@ final class SchemaEntryApplier {
    * to the quarantine and the resync, before any of its pages or its document is applied.
    * <p>
    * Asked only for a copy with no creation boundary on record (issue #14578): with one, the state machine has already skipped the
-   * entries of an earlier incarnation, and a file id held under another name is this incarnation's own file, renamed since.
+   * entries of an earlier incarnation, and a file id held under another name is this incarnation's own file, renamed since. A
+   * copy with none answers from the names its files carried before a rename, which its schema keeps (issue #14585).
    */
   private static boolean createsAFileTheCopyHoldsUnderAnotherName(final DatabaseInternal db, final Map<Integer, String> filesToAdd) {
     if (filesToAdd == null)
       return false;
     for (final Map.Entry<Integer, String> file : filesToAdd.entrySet())
       if (db.getFileManager().existsFile(file.getKey()) && !db.getFileManager().getFile(file.getKey()).getFileName()
-          .equals(file.getValue()))
+          .equals(file.getValue()) && !db.getSchema().getEmbedded().isFormerFileName(file.getKey(), file.getValue()))
         return true;
     return false;
   }
@@ -601,9 +609,18 @@ final class SchemaEntryApplier {
    * file id this node does not have, or one that is not a paginated component, is not a replay of anything: this node's
    * file-id space has diverged from the leader's, and the throw sends the database to a resync rather than load a schema
    * naming files it does not have (the same reasoning as {@link ArcadeStateMachine#createNewFiles}).
+   * <p>
+   * The exception is a file among {@code createdByTheChange} that no component is built on yet (issue #14585): an earlier
+   * entry of the same change delivered it, and nothing loads the schema before the entry that publishes the change. Its file
+   * moves on its own, and that load registers it.
    */
   // @VisibleForTesting
   static void renameFiles(final DatabaseInternal db, final Map<Integer, String> filesToRename) throws IOException {
+    renameFiles(db, filesToRename, Collections.emptySet());
+  }
+
+  private static void renameFiles(final DatabaseInternal db, final Map<Integer, String> filesToRename,
+      final Set<Integer> createdByTheChange) throws IOException {
     if (filesToRename == null || filesToRename.isEmpty())
       return;
 
@@ -619,12 +636,20 @@ final class SchemaEntryApplier {
         continue;
 
       final Component component = db.getSchema().getEmbedded().getFileByIdIfExists(fileId);
-      if (!(component instanceof PaginatedComponent paginated))
+      if (component instanceof PaginatedComponent paginated) {
+        // It moves the sealed file of its shard too, to a name this node can still list as dropped, or hold queued as a deposed leader
+        // (issue #14339): the leftover there goes, whatever the state of its drop
+        if (paginated instanceof TimeSeriesBucket)
+          db.getSchema().getEmbedded()
+              .releaseDroppedSealedFileForARename(Path.of(db.getDatabasePath(), newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
+        paginated.rename(newComponentName);
+      } else if (component == null && createdByTheChange.contains(fileId) && file instanceof PaginatedComponentFile delivered)
+        PaginatedComponent.moveComponentFile(db, delivered, delivered.getComponentName(), newComponentName);
+      else
         throw new SchemaException("File id " + fileId + " of database '" + db.getName() + "' ('" + file.getComponentName()
             + "') is not a paginated component locally, but a committed schema change renames it to '" + newComponentName
             + "' - this node's file-id space has diverged from the leader's");
 
-      paginated.rename(newComponentName);
       HALog.log(ArcadeStateMachine.class, HALog.DETAILED, "Renamed file %d of database '%s' to component '%s'", fileId,
           db.getName(), newComponentName);
     }
@@ -673,6 +698,7 @@ final class SchemaEntryApplier {
         addUnrepaired(unrepaired, blob.typeName(), blob.shardIndex(), "not a TIMESERIES type");
         continue;
       }
+      releaseSealedFileName(db, tsType, blob.shardIndex());
       if (tsType.getEngine() == null) {
         // The type is registered with no engine (issue #6356), which used to end here: the blob was logged away,
         // and since a Raft entry is applied once and never re-shipped, that made every one of them a permanent
@@ -693,6 +719,16 @@ final class SchemaEntryApplier {
 
     if (!unrepaired.isEmpty())
       throw sealedStoreNotInstalled(db, unrepaired, "blob");
+  }
+
+  /**
+   * Before an install replaces the sealed file of a shard: a path this node still lists as the one of a file it dropped would be deleted
+   * by the next open (issue #14339). A leftover there is not deleted, the install replaces it.
+   */
+  private static void releaseSealedFileName(final DatabaseInternal db, final LocalTimeSeriesType tsType, final int shardIndex)
+      throws IOException {
+    db.getSchema().getEmbedded().releaseDroppedSealedFile(
+        Path.of(db.getDatabasePath(), TimeSeriesSealedStore.sealedFileNameFor(tsType.getName(), shardIndex)), false);
   }
 
   /**
@@ -840,6 +876,7 @@ final class SchemaEntryApplier {
             chunk.typeName(), chunk.shardIndex(), decodedDbName(db), assembledCrc, chunk.fileCrc()));
       }
 
+      releaseSealedFileName(db, tsType, chunk.shardIndex());
       if (tsType.getEngine() == null) {
         // Same repair as a whole-file blob performs (issue #6839): the slices ARE the authoritative copy of the
         // file whose failure to open left this type without an engine, so they go down first and initEngine()
@@ -1069,7 +1106,7 @@ final class SchemaEntryApplier {
     if (schemaJson == null || !(schemaJson.contains(ContinuousAggregateImpl.INVALIDATED_FROM_KEY)
         || schemaJson.contains(ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY)))
       return false;
-    final JSONObject aggregates = new JSONObject(schemaJson).getJSONObject("continuousAggregates", null);
+    final JSONObject aggregates = LocalSchema.parseSchemaJSON(schemaJson).getJSONObject("continuousAggregates", null);
     // the key elsewhere in the document (a property or type named after it) is no record: the entry stays a compaction's
     if (aggregates == null)
       return false;

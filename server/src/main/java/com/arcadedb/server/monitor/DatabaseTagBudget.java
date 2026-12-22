@@ -52,9 +52,10 @@ public final class DatabaseTagBudget {
     if (admitted.contains(database))
       return true;
 
-    // Full for good (nothing is released), so a name that did not fit costs no lock on its later queries either
+    // Full for good (nothing is released), so a name that did not fit costs no lock on its later queries either. Looked up again:
+    // another thread may have admitted this very name, as the last one, since the lookup above
     if (admitted.size() >= maxNames)
-      return false;
+      return admitted.contains(database);
 
     // Rare (a new name), and the check and the add are one step so concurrent first uses cannot admit more than the budget
     synchronized (admitted) {

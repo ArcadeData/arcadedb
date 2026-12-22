@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
@@ -30,11 +31,13 @@ import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.PathTemplateMatch;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -48,6 +51,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * keyed by the tag tuple so the request hot path allocates no new {@code Meter.Id}/builder for a seen tuple.
  */
 class AbstractServerHttpHandlerMetricsTest {
+
+  /** The names are kept for the life of the JVM: another test of the fork that filled the budget would put every name under "other". */
+  @BeforeEach
+  void forgetTheNamesOfOtherTests() {
+    AbstractServerHttpHandler.resetDatabaseBudget();
+  }
 
   @Test
   void pathTemplateCollapsesUnmatchedUriToBoundedConstant() {
@@ -125,6 +134,67 @@ class AbstractServerHttpHandlerMetricsTest {
   }
 
   /**
+   * Issue #15083: the timers of a dropped database leave the cache and the registries; the values of the tag that name no
+   * database ("none", "unknown", "other") are not a dropped database, and nobody else's timers are touched.
+   */
+  @Test
+  void aDroppedDatabaseTakesItsHttpTimersWithIt() {
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "dropped15083");
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "500", "dropped15083");
+      final Timer kept = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "kept15083");
+      final String[] reservedValues = { "none", "unknown", "other" };
+      final Timer[] reserved = new Timer[reservedValues.length];
+      for (int i = 0; i < reservedValues.length; i++)
+        reserved[i] = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", reservedValues[i]);
+      assertThat(httpTimersOf("dropped15083")).hasSize(2);
+
+      DroppedDatabaseMetrics.remove("dropped15083");
+      for (final String value : reservedValues)
+        DroppedDatabaseMetrics.remove(value);
+
+      assertThat(httpTimersOf("dropped15083")).as("the series of the dropped database are out of the registry").isEmpty();
+      assertThat(AbstractServerHttpHandler.httpRequestTimerCacheSize()).as("and out of the cache").isEqualTo(4);
+      assertThat(httpTimersOf("kept15083")).containsExactly(kept);
+      for (int i = 0; i < reservedValues.length; i++)
+        assertThat(httpTimersOf(reservedValues[i])).as("db=%s", reservedValues[i]).containsExactly(reserved[i]);
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").meters())
+          .forEach(Metrics.globalRegistry::remove);
+    }
+  }
+
+  /**
+   * Issue #15083: a request is tagged with its database right before its timer is resolved, so one that was tagged a moment
+   * before the drop resolves the timer a moment after. It registered a series under the dropped name again, which nothing
+   * removed until the name was dropped once more. It is counted as a request tagged after the drop is: under "unknown".
+   */
+  @Test
+  void aRequestTimedAfterTheDropDoesNotRegisterTheSeriesAgain() {
+    AbstractServerHttpHandler.invalidateTimerCache();
+    try {
+      AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "lateHttp15083");
+      DroppedDatabaseMetrics.remove("lateHttp15083");
+
+      final Timer late = AbstractServerHttpHandler.httpRequestTimer("POST", "/drop15083/{database}", "200", "lateHttp15083");
+
+      assertThat(late.getId().getTag("db")).as("the late request is counted, as one of no known database").isEqualTo("unknown");
+      assertThat(httpTimersOf("lateHttp15083")).isEmpty();
+      assertThat(AbstractServerHttpHandler.httpRequestTimerCacheSize()).isEqualTo(1);
+    } finally {
+      AbstractServerHttpHandler.invalidateTimerCache();
+      new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").meters())
+          .forEach(Metrics.globalRegistry::remove);
+    }
+  }
+
+  private static Collection<Timer> httpTimersOf(final String database) {
+    return Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", "/drop15083/{database}").tag("db", database).timers();
+  }
+
+  /**
    * The registry filter DENIES a meter whose db would be one name too many, and a denied meter records nothing: the handler has to
    * collapse the names past the budget onto "other" before it gets there, or every request on the 1,002nd database and on every one
    * after it is left out of the series, the "other" one included (issue #15077).
@@ -132,7 +202,8 @@ class AbstractServerHttpHandlerMetricsTest {
    * The series the handler chose are replayed on a registry of this test's own carrying the same filter the server installs, rather
    * than read back from {@code Metrics.globalRegistry}: once any server has started in this fork the global registry carries the
    * filter too, with the names earlier tests used already counted and no way to forget them, so what it denies depends on the test
-   * order.
+   * order. For the same reason all the names but the last ones are admitted without asking the handler for their timer: a thousand
+   * names registered on the global registry leave no room there for the databases of the tests that run next in this fork.
    */
   @Test
   void requestsOnDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
@@ -146,9 +217,16 @@ class AbstractServerHttpHandlerMetricsTest {
       final int extra = 50;
       final int databases = AbstractServerHttpHandler.MAX_DB_TAG_VALUES + extra;
       for (int i = 0; i < databases; i++) {
-        final Meter.Id id = AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "db" + i).getId();
-        assertThat(id.getTag("db")).isEqualTo(i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES ? "db" + i : "other");
-        Timer.builder(id.getName()).tags(id.getTags()).register(registry).record(1_000L, TimeUnit.NANOSECONDS);
+        final String name = "db" + i;
+        final String tag;
+        if (i > 0 && i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES - 1) {
+          assertThat(AbstractServerHttpHandler.DATABASE_BUDGET.admit(name)).isTrue();
+          tag = name;
+        } else {
+          tag = AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", name).getId().getTag("db");
+          assertThat(tag).isEqualTo(i < AbstractServerHttpHandler.MAX_DB_TAG_VALUES ? name : "other");
+        }
+        Timer.builder("arcadedb.http.requests").tag("path", path).tag("db", tag).register(registry).record(1_000L, TimeUnit.NANOSECONDS);
       }
 
       long recorded = 0;
