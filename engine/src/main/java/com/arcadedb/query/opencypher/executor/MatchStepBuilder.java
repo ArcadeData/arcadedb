@@ -1637,7 +1637,7 @@ final class MatchStepBuilder {
     try {
       final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
       return keys != null ? keys.size() : -1L;
-    } catch (final CommandExecutionException e) {
+    } catch (final CommandExecutionException | IllegalArgumentException e) {
       // a text read as a RID that no id can encode: the plan keeps the written order, and only a seek of it would fail
       return -1L;
     }
