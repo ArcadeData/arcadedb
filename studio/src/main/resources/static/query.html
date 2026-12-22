@@ -317,6 +317,17 @@
                       <div class="d-flex my-2 my-lg-0">
                         <input id="inputGraphSearch" class="form-control me-sm-2" type="search" placeholder="Search" aria-label="Search" autocomplete="off" />
                         <button class="btn btn-secondary" data-on-click="searchInGraph" href="#"><i class="fa fa-search"></i></button>
+                        <button
+                          id="graphFilterBtn"
+                          type="button"
+                          class="btn btn-secondary ms-1 text-nowrap"
+                          data-on-click="toggleGraphFilterPanel"
+                          aria-controls="graphFilterPanel"
+                          aria-expanded="false"
+                          title="Hide or show vertex types, edge types and elements by property without leaving the graph"
+                        >
+                          <i class="fa fa-filter"></i> Filters <span id="graphFilterBadge" class="badge text-bg-light d-none">0</span>
+                        </button>
                       </div>
                       <ul class="navbar-nav me-auto">
                         <li class="nav-item"></li>
@@ -464,7 +475,36 @@
               </div>
 
               <div class="row" style="overflow-x: hidden">
-                <div class="col-12" id="graphMainPanel">
+                <div class="col-12 position-relative" id="graphMainPanel">
+                  <div id="graphFilterPanel" class="graph-filter-panel d-none" role="dialog" aria-label="Graph filters">
+                    <div class="d-flex align-items-center mb-1">
+                      <strong class="me-auto">Filters</strong>
+                      <button id="graphFilterShowAll" type="button" class="btn btn-sm btn-outline-secondary me-2" data-on-click="graphFilterShowAll">Show all</button>
+                      <button type="button" class="btn-close" aria-label="Close filters" data-on-click="toggleGraphFilterPanel"></button>
+                    </div>
+                    <div id="graphFilterSummary" class="small text-muted mb-2">Nothing hidden</div>
+                    <div class="graph-filter-title">Vertex types</div>
+                    <div id="graphFilterVertexTypes"></div>
+                    <div class="graph-filter-title">Edge types</div>
+                    <div id="graphFilterEdgeTypes"></div>
+                    <div class="graph-filter-title">Property conditions</div>
+                    <div id="graphFilterConditions"></div>
+                    <div class="graph-filter-form">
+                      <select id="graphFilterCondType" class="form-select form-select-sm" aria-label="Condition type" data-on-change="graphFilterConditionTypeChanged"></select>
+                      <select id="graphFilterCondProp" class="form-select form-select-sm" aria-label="Condition property" data-on-change="graphFilterConditionPropertyChanged"></select>
+                      <select id="graphFilterCondOp" class="form-select form-select-sm" aria-label="Condition operator">
+                        <option value="contains">contains</option>
+                        <option value="=">=</option>
+                        <option value="!=">!=</option>
+                        <option value="&gt;">&gt;</option>
+                        <option value="&gt;=">&gt;=</option>
+                        <option value="&lt;">&lt;</option>
+                        <option value="&lt;=">&lt;=</option>
+                      </select>
+                      <input id="graphFilterCondValue" type="text" class="form-control form-control-sm" placeholder="Value" aria-label="Condition value" autocomplete="off" data-on-enter="graphFilterAddCondition" />
+                      <button id="graphFilterAddCondition" type="button" class="btn btn-sm btn-secondary" data-on-click="graphFilterAddCondition">Add</button>
+                    </div>
+                  </div>
                   <div id="graph" style="height: 800px; width: 100%"></div>
                 </div>
               </div>
