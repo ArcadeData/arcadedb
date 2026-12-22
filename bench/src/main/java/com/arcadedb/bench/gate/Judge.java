@@ -19,18 +19,29 @@
 package com.arcadedb.bench.gate;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 
 /**
  * Judges the newest point of each trigger of each line against its baseline. A point of a case during which the host was not quiet
  * ({@link Point#hostNotQuiet()}) is not a measurement: it is never judged, never a baseline and never followed.
+ * <p>
+ * A release and a status line are compared with the run before them. A nightly metric is noisier than one run can tell, so its baseline is
+ * the median of up to {@link #BASELINE_RUNS} runs, and it is worse only when its last two runs are both worse than the runs before them.
  */
 final class Judge {
 
-  static final String[] TRIGGERS = { "nightly", "release" };
+  private static final String NIGHTLY = "nightly";
+
+  static final String[] TRIGGERS = { NIGHTLY, "release" };
+
+  /** How many runs the baseline of a nightly metric is the median of, when there are as many. */
+  static final int BASELINE_RUNS = 7;
 
   private Judge() {
   }
@@ -45,6 +56,10 @@ final class Judge {
         final Point newest = newest(points, trigger);
         if (newest == null)
           continue;
+        if (NIGHTLY.equals(trigger) && !statusLine) {
+          out.add(judgeNightlyMetric(key, points, newest));
+          continue;
+        }
         final Point baseline = baselineOf(points, newest, statusLine);
         if (baseline == null || (!statusLine && !newest.valid()))
           out.add(new Verdict(key, trigger, Verdict.Kind.NOT_JUDGED, newest, baseline, 0, 0));
@@ -56,6 +71,84 @@ final class Judge {
       }
     }
     return out;
+  }
+
+  /**
+   * The verdict of a nightly metric: worse when the newest run and the one before it are both worse than the median of the runs before the
+   * two, else better or the same against the median of the runs before the newest. A worse run not confirmed yet is the same.
+   */
+  private static Verdict judgeNightlyMetric(final LineKey key, final List<Point> points, final Point newest) {
+    final List<Point> earlier = newest.valid() ? earlierRuns(points, newest) : List.of();
+    if (earlier.isEmpty())
+      return new Verdict(key, NIGHTLY, Verdict.Kind.NOT_JUDGED, newest, baselineOf(points, newest, false), 0, 0);
+    final double minBand = Rule.minBand(key);
+    if (earlier.size() > 1) {
+      final List<Point> before = earlier.subList(1, earlier.size());
+      final Point baseline = medianOf(before);
+      if (Rule.compare(baseline, newest, minBand) == Verdict.Kind.WORSE
+          && Rule.compare(baseline, earlier.getFirst(), minBand) == Verdict.Kind.WORSE)
+        return new Verdict(key, NIGHTLY, Verdict.Kind.WORSE, newest, baseline, Rule.change(baseline, newest),
+            Rule.band(baseline, newest, minBand), before.size());
+    }
+    final List<Point> window = earlier.subList(0, Math.min(BASELINE_RUNS, earlier.size()));
+    final Point baseline = medianOf(window);
+    final Verdict.Kind kind = Rule.compare(baseline, newest, minBand) == Verdict.Kind.BETTER ? Verdict.Kind.BETTER : Verdict.Kind.SAME;
+    return new Verdict(key, NIGHTLY, kind, newest, baseline, Rule.change(baseline, newest), Rule.band(baseline, newest, minBand), window.size());
+  }
+
+  /**
+   * The valid runs of the trigger before {@code newest}, newest first, one point per ref (its last measurement): the one that may confirm
+   * the newest and the {@link #BASELINE_RUNS} before it.
+   */
+  private static List<Point> earlierRuns(final List<Point> points, final Point newest) {
+    final List<Point> runs = new ArrayList<>(BASELINE_RUNS + 1);
+    final Set<String> refs = new HashSet<>();
+    refs.add(newest.ref());
+    for (int i = points.lastIndexOf(newest) - 1; i >= 0 && runs.size() <= BASELINE_RUNS; i--) {
+      final Point p = points.get(i);
+      if (p.trigger().equals(newest.trigger()) && p.valid() && refs.add(p.ref()))
+        runs.add(p);
+    }
+    return runs;
+  }
+
+  /** The baseline of the runs (newest first): the newest of them, with the median of their medians and of their spreads. */
+  private static Point medianOf(final List<Point> runs) {
+    final double[] medians = new double[runs.size()];
+    final double[] spreads = new double[runs.size()];
+    for (int i = 0; i < medians.length; i++) {
+      final Point p = runs.get(i);
+      medians[i] = p.median();
+      spreads[i] = Rule.spread(p.median(), p.values());
+    }
+    final double median = median(medians);
+    final Point last = runs.getFirst();
+    return new Point(last.trigger(), last.ref(), last.commit(), last.tag(), last.t(), last.runAt(), last.runId(), last.benchCommit(),
+        last.status(), median, Point.valuesOfSpread(median, median(spreads)), last.unit(), last.better());
+  }
+
+  private static double median(final double[] values) {
+    Arrays.sort(values);
+    final int middle = values.length / 2;
+    return values.length % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+  }
+
+  /**
+   * The points without the runs of the trigger before the run {@code ref}: a maintainer accepted the level of that run, so the runs before
+   * it are no baseline any more. The points as they are when they hold no such run.
+   */
+  static List<Point> since(final List<Point> points, final String trigger, final String ref) {
+    int from = -1;
+    for (int i = 0; i < points.size() && from < 0; i++)
+      if (trigger.equals(points.get(i).trigger()) && points.get(i).ref().equals(ref))
+        from = i;
+    if (from < 0)
+      return points;
+    final List<Point> kept = new ArrayList<>(points.size());
+    for (int i = 0; i < points.size(); i++)
+      if (i >= from || !trigger.equals(points.get(i).trigger()))
+        kept.add(points.get(i));
+    return kept;
   }
 
   /** The last point of the trigger measured on a quiet host, or null. */

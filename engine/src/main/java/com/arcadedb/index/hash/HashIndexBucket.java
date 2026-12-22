@@ -430,10 +430,11 @@ public class HashIndexBucket extends PaginatedComponent {
           return result;
 
         // Under REPEATABLE_READ the transaction keeps the pages it read: the retry must read them again, not the same stale
-        // copies (its own changes stay, unpinFiles only drops the immutable pages)
+        // copies (its own changes stay, unpinIndexFiles only drops the immutable pages, and of this index only: the pages of the
+        // buckets hold what earlier statements read, #14558)
         final TransactionContext tx = database.getTransactionIfExists();
         if (tx != null)
-          tx.unpinFiles(List.of(fileId));
+          tx.unpinIndexFiles(List.of(fileId));
 
         if (attempt >= MAX_RID_LIST_LOOKUP_RETRIES)
           throw new IndexException("The RID list of a key of hash index '" + getName() + "' (fileId=" + fileId

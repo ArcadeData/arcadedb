@@ -61,14 +61,11 @@ class ReadOnlyEmbeddedIT {
 
   @Test
   void nothingIsWrittenOnAWritableMount() {
-    // the vector graph manifest has its own test below
-    assertNothingWritten(".vecgraphfp");
-  }
-
-  @Test
-  @Disabled("https://github.com/ArcadeData/arcadedb/issues/15517")
-  void vectorSearchWritesNothing() {
-    assertNothingWritten(null);
+    final String volume = ProbeContainers.newFixtureVolume("/data/db");
+    final List<String> before = hashes(volume);
+    assertPassed(ProbeContainers.run(volume, AccessMode.rw, "check", "/data/db"));
+    assertThat(before).isNotEmpty();
+    assertThat(hashes(volume)).isEqualTo(before);
   }
 
   @Test
@@ -96,7 +93,6 @@ class ReadOnlyEmbeddedIT {
   }
 
   @Test
-  @Disabled("https://github.com/ArcadeData/arcadedb/issues/15518")
   void readableByAnotherUser() {
     assertPassed(ProbeContainers.runAsUser("2000", fixture, "check", "/data/db"));
   }
@@ -111,15 +107,8 @@ class ReadOnlyEmbeddedIT {
   void fixtureHasNoPersistedVectorGraph() {
     // the first vector search on read-only storage is the path under test: a graph built by the fixture would skip it
     final String emptyFile = "HASH e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ";
-    assertThat(hashes(fixture, null).stream().filter(line -> line.endsWith(".vecgraph"))).isNotEmpty()
+    assertThat(hashes(fixture).stream().filter(line -> line.endsWith(".vecgraph"))).isNotEmpty()
         .allMatch(line -> line.startsWith(emptyFile));
-  }
-
-  @Test
-  void onlyTheFiledDefectsAreTolerated() {
-    assertThat(ProbeContainers.isKnownDefect("Could not write the vector graph manifest '/d/a.vecgraphfp': Read-only file system"))
-        .isTrue();
-    assertThat(ProbeContainers.isKnownDefect("Cannot create /data/db/a.vecgraphfp: Read-only file system")).isFalse();
   }
 
   private static void assertMountedReadOnly(final ProbeContainers.Result result, final String mountPoint) {
@@ -127,25 +116,14 @@ class ReadOnlyEmbeddedIT {
         .as(result.log()).isNotEmpty().allMatch(line -> line.matches(".* ro[, ].*"));
   }
 
-  private static void assertNothingWritten(final String ignoredSuffix) {
-    final String volume = ProbeContainers.newFixtureVolume("/data/db");
-    final List<String> before = hashes(volume, ignoredSuffix);
-    assertPassed(ProbeContainers.run(volume, AccessMode.rw, "check", "/data/db"));
-    assertThat(before).isNotEmpty();
-    assertThat(hashes(volume, ignoredSuffix)).isEqualTo(before);
-  }
-
-  private static List<String> hashes(final String volume, final String ignoredSuffix) {
+  private static List<String> hashes(final String volume) {
     final ProbeContainers.Result result = ProbeContainers.run(volume, AccessMode.ro, "hash", "/data/db");
     assertPassed(result);
-    return result.log().lines().filter(line -> line.startsWith("HASH "))
-        .filter(line -> ignoredSuffix == null || !line.endsWith(ignoredSuffix)).toList();
+    return result.log().lines().filter(line -> line.startsWith("HASH ")).toList();
   }
 
   static void assertPassed(final ProbeContainers.Result result) {
     assertThat(result.exitCode()).as(result.log()).isZero();
-    assertThat(result.log()).doesNotContain("FAIL ", "ReadOnlyFileSystemException");
-    assertThat(result.log().lines().filter(line -> line.contains("Read-only file system") && !ProbeContainers.isKnownDefect(line)))
-        .as(result.log()).isEmpty();
+    assertThat(result.log()).doesNotContain("FAIL ", "ReadOnlyFileSystemException", "Read-only file system");
   }
 }

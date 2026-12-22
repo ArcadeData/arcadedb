@@ -32,6 +32,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -86,6 +87,11 @@ public final class SortedIndexBuildRecoveryMarker {
         baselineFileIds.put(file.getFileId());
         baselineFileIdSet.add(file.getFileId());
       }
+    // Not registered any more and still on disk: the drop of a queued file may not be published when this build is interrupted, and
+    // the next open then finds the file registered again (issue #14339)
+    for (final Integer fileId : database.getFileManager().getPendingDropFileIds())
+      if (baselineFileIdSet.add(fileId))
+        baselineFileIds.put(fileId);
 
     final JSONObject marker = new JSONObject();
     marker.put("version", 1);
@@ -119,6 +125,37 @@ public final class SortedIndexBuildRecoveryMarker {
       if (file != null && !baselineFileIds.contains(file.getFileId()))
         return false;
     return true;
+  }
+
+  /**
+   * Records that the build is published, before its workspace is removed: a manifest a failed cleanup leaves behind is then one of
+   * clean-up only. The index can be dropped and other component files created before the next open, so the schema no longer tells
+   * whether this build was published, and the "files not in the baseline" rule of an unpublished build would remove files that are
+   * not this build's (issue #14339). Written to a side file and moved over the manifest, so a crash leaves the old manifest or the
+   * new one, never a torn one. When the manifest cannot be rewritten it is removed: its workspace is then left behind, which costs
+   * disk space and nothing else.
+   */
+  void markPublished() {
+    final Path rewritten = markerPath.resolveSibling(markerPath.getFileName() + ".published");
+    try {
+      final JSONObject marker = new JSONObject(new String(Files.readAllBytes(markerPath), StandardCharsets.UTF_8));
+      marker.put("published", true);
+      Files.writeString(rewritten, marker.toString(), StandardCharsets.UTF_8, StandardOpenOption.CREATE,
+          StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+      forceFile(rewritten);
+      Files.move(rewritten, markerPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      forceDirectory(markerPath.getParent());
+    } catch (final IOException | JSONException | UnsupportedOperationException error) {
+      try {
+        Files.deleteIfExists(rewritten);
+        if (Files.deleteIfExists(markerPath))
+          forceDirectory(markerPath.getParent());
+      } catch (final IOException suppressed) {
+        error.addSuppressed(suppressed);
+      }
+      throw new IndexException("Cannot mark the sorted index build cleanup manifest " + markerPath + " as published: the spill workspace "
+          + spillWorkspace + " is left behind", error);
+    }
   }
 
   void clear() {
@@ -176,7 +213,11 @@ public final class SortedIndexBuildRecoveryMarker {
     final String typeName = marker.getString("typeName");
     final List<String> propertyNames = marker.getJSONArray("propertyNames").toListOfStrings();
     final boolean inPlace = marker.getBoolean("inPlace", false);
-    final boolean published = inPlace || isPublished(databasePath, typeName, propertyNames);
+    // A manifest marked published belongs to a build whose cleanup failed after the index was published: the index may have been
+    // dropped since, and files created that are not in the baseline, so the schema is not asked (issue #14339). A manifest without the
+    // field (every one written before it existed) is read as before
+    final boolean markedPublished = marker.getBoolean("published", false);
+    final boolean published = inPlace || markedPublished || isPublished(databasePath, typeName, propertyNames);
 
     int removedFiles = 0;
     if (!published) {
@@ -203,7 +244,8 @@ public final class SortedIndexBuildRecoveryMarker {
 
     LogManager.instance().log(database, Level.WARNING,
         "Recovered interrupted sorted index build for %s%s (published=%s removedFiles=%d%s)", null, typeName,
-        propertyNames, published, removedFiles, inPlace ? " inPlaceRebuild=true" : "");
+        propertyNames, published, removedFiles,
+        inPlace ? " inPlaceRebuild=true" : markedPublished ? " cleanupOnly=true" : "");
   }
 
   private static boolean isPublished(final Path databasePath, final String typeName, final List<String> propertyNames) {

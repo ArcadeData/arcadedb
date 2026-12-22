@@ -55,6 +55,8 @@ import static org.awaitility.Awaitility.await;
  */
 class GremlinLoopTerminationServerTest extends AbstractGremlinServerIT {
   private static final String ENDLESS = "g.inject(1).repeat(__.identity()).times(2000000000).count()";
+  /** The step every pass of the loop goes through, see {@link #awaitLoopBodyRunning()}. */
+  private static final String LOOP_GUARD_STEP = "com.arcadedb.gremlin.ArcadeLoopGuardStep";
 
   @AfterEach
   @Override
@@ -77,7 +79,7 @@ class GremlinLoopTerminationServerTest extends AbstractGremlinServerIT {
       });
 
       final RunningQuery entry = awaitRunning("gremlin");
-      Thread.sleep(300);
+      awaitLoopBodyRunning();
       entry.terminate("root");
       assertThatThrownBy(() -> running.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("terminated");
       assertThat(entry.awaitEnd(30_000)).isTrue();
@@ -101,7 +103,7 @@ class GremlinLoopTerminationServerTest extends AbstractGremlinServerIT {
     });
 
     final RunningQuery entry = awaitRunning("http");
-    Thread.sleep(300);
+    awaitLoopBodyRunning();
     entry.terminate("root");
     final JSONObject answer = running.get(60, TimeUnit.SECONDS);
     assertThat(answer.getString("error")).contains("terminated");
@@ -136,6 +138,22 @@ class GremlinLoopTerminationServerTest extends AbstractGremlinServerIT {
       return false;
     });
     return found[0];
+  }
+
+  /**
+   * Waits until a thread of this JVM, which hosts the server, runs the body of the {@code repeat()} loop: its stack holds the guard
+   * step that ends the body (issue #15378). The registration of the statement happens before the traversal is even compiled, so a
+   * terminate sent then is seen by the first check of the traversal, and the test passed without the loop having run once. A
+   * fixed sleep after the registration only made that less likely on a fast machine.
+   */
+  private static void awaitLoopBodyRunning() {
+    await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(10)).until(() -> {
+      for (final StackTraceElement[] stack : Thread.getAllStackTraces().values())
+        for (final StackTraceElement frame : stack)
+          if (LOOP_GUARD_STEP.equals(frame.getClassName()))
+            return true;
+      return false;
+    });
   }
 
   private JSONObject post(final String command, final int minStatus, final int maxStatus) throws Exception {

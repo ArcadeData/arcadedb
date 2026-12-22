@@ -18,12 +18,12 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.FileUtils;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.disk.SimpleMappedReader;
-import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 
@@ -257,10 +257,10 @@ public class LSMVectorIndexPQFile {
 
       // Write using JVector's native serialization with IndexWriter
       try (SimpleFileIndexWriter writer = new SimpleFileIndexWriter(temporary)) {
-        // Write ProductQuantization codebook first
-        pq.write(writer, OnDiskGraphIndex.CURRENT_VERSION);
-        // Write encoded vectors
-        vectors.write(writer, OnDiskGraphIndex.CURRENT_VERSION);
+        // Write ProductQuantization codebook first, then the encoded vectors, in the format the graph file is written in:
+        // pinned, never the library's current one (issue #15575)
+        pq.write(writer, LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION);
+        vectors.write(writer, LSMVectorIndexGraphFile.JVECTOR_FORMAT_VERSION);
         // Before the identity, which stays the last 16 bytes of the file
         if (stats != null) {
           writer.writeLong(CODEBOOK_STATS_MAGIC);
@@ -435,6 +435,16 @@ public class LSMVectorIndexPQFile {
       LogManager.instance().log(this, Level.WARNING, "Error deleting PQ file: %s", e.getMessage());
       return false;
     }
+  }
+
+  /**
+   * Deletes the PQ file of an index that is being dropped: in a schema change only once the schema without the index is on disk (issue
+   * #14339). The temporaries hold nothing an open reads, and go at once.
+   */
+  void drop(final FileManager fileManager) throws IOException {
+    deleteLeftoverTemporaries();
+    clearPQCache();
+    fileManager.deleteSideFile(pqFilePath);
   }
 
   private void deleteLeftoverTemporaries() {

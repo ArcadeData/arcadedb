@@ -44,9 +44,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class SearchCacheFairShareTest extends TestHelper {
   private static final int DIMENSIONS = 32;
-  /** The floor of the first cache, and the smallest cache worth publishing past the share an index is owed (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+  /** The floor of the first cache, and the smallest cache worth publishing past the share an index is owed (VectorSearchCaches.MIN_SEARCH_CACHE_SIZE). */
   private static final int FLOOR      = 8_192;
-  /** The smallest plan of an index (LSMVectorIndex.MIN_SEARCH_CACHE_SLOTS). */
+  /** The smallest plan of an index (VectorSearchCaches.MIN_SEARCH_CACHE_SLOTS). */
   private static final int SLOTS      = 1_024;
 
   /**
@@ -63,7 +63,7 @@ class SearchCacheFairShareTest extends TestHelper {
     assertThat(index.countEntries()).as("precondition: the index holds 1,500 live vectors, 4 times as many ids").isEqualTo(1_500);
 
     final long available = availableFor(100L * FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
-    final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+    final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
     assertThat(cache).isNotNull();
     assertThat(cache.capacity()).as("6,000 ids, rounded up to a power of two").isEqualTo(8_192);
   }
@@ -81,7 +81,7 @@ class SearchCacheFairShareTest extends TestHelper {
 
     long planned = 0L;
     for (final LSMVectorIndex index : indexes) {
-      final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+      final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
       assertThat(cache).as("a cache for %s", index.getName()).isNotNull();
       assertThat(cache.capacity()).as("the plan of %s covers its live vectors", index.getName()).isGreaterThanOrEqualTo(1_100);
       planned += cache.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS);
@@ -101,12 +101,12 @@ class SearchCacheFairShareTest extends TestHelper {
     insert("Large", 9_000);
     final long available = availableFor(10_000L * FlatVectorCache.bytesPerVector(DIMENSIONS));
 
-    final FlatVectorCache largeCache = large.getSearchVectorCache(() -> available);
+    final FlatVectorCache largeCache = large.searchCaches().getSearchVectorCache(() -> available);
     assertThat(largeCache).isNotNull();
     assertThat(largeCache.capacity()).as("9,000 vectors want 16,384 entries: cut to what leaves the small index its 1,024")
         .isLessThanOrEqualTo(10_000 - SLOTS);
 
-    final FlatVectorCache smallCache = small.getSearchVectorCache(() -> available);
+    final FlatVectorCache smallCache = small.searchCaches().getSearchVectorCache(() -> available);
     assertThat(smallCache).as("sized after the large one").isNotNull();
     assertThat(smallCache.capacity()).isEqualTo(SLOTS);
     assertThat(largeCache.capacity() + smallCache.capacity()).isLessThanOrEqualTo(10_000);
@@ -129,7 +129,7 @@ class SearchCacheFairShareTest extends TestHelper {
 
     long planned = 0L;
     for (final LSMVectorIndex index : indexes) {
-      final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+      final FlatVectorCache cache = index.searchCaches().getSearchVectorCache(() -> available);
       assertThat(cache).as("a cache for %s", index.getName()).isNotNull();
       assertThat(cache.capacity()).as("the share of %s covers its 2,100 vectors", index.getName()).isGreaterThanOrEqualTo(2_100);
       planned += cache.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS);
@@ -158,12 +158,12 @@ class SearchCacheFairShareTest extends TestHelper {
     final long budget = 9_000L * bytesPerEntry;
     final long available = availableFor(budget);
 
-    final FlatVectorCache hotCache = hot.getSearchVectorCache(() -> available);
+    final FlatVectorCache hotCache = hot.searchCaches().getSearchVectorCache(() -> available);
     assertThat(hotCache).isNotNull();
     assertThat(idle.areLocationsMaterializedForTest()).as("the search of the hot index did not load the idle one").isFalse();
     assertThat(hotCache.capacity()).as("the cache of the hot index covers its 5,000 vector ids").isGreaterThanOrEqualTo(5_000);
 
-    final FlatVectorCache idleCache = idle.getSearchVectorCache(() -> available);
+    final FlatVectorCache idleCache = idle.searchCaches().getSearchVectorCache(() -> available);
     assertThat(idleCache).as("the idle index is cached when it is searched").isNotNull();
     assertThat((hotCache.capacity() + idleCache.capacity()) * bytesPerEntry).as("the plans of the two are no more than the budget")
         .isLessThanOrEqualTo(budget);
@@ -181,7 +181,7 @@ class SearchCacheFairShareTest extends TestHelper {
     final long budget = 9_000L * FlatVectorCache.bytesPerVector(DIMENSIONS);
     final long available = availableFor(budget);
 
-    final FlatVectorCache cache = hot.getSearchVectorCache(() -> available);
+    final FlatVectorCache cache = hot.searchCaches().getSearchVectorCache(() -> available);
     assertThat(cache).isNotNull();
     assertThat(cache.capacity()).as("the cache of the index that holds vectors covers its 5,000 ids").isGreaterThanOrEqualTo(5_000);
   }
@@ -198,16 +198,16 @@ class SearchCacheFairShareTest extends TestHelper {
     final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
     final long plenty = availableFor(9_000L * bytesPerEntry);
 
-    final FlatVectorCache first = indexes[0].getSearchVectorCache(() -> plenty);
-    final FlatVectorCache second = indexes[1].getSearchVectorCache(() -> plenty);
+    final FlatVectorCache first = indexes[0].searchCaches().getSearchVectorCache(() -> plenty);
+    final FlatVectorCache second = indexes[1].searchCaches().getSearchVectorCache(() -> plenty);
     assertThat(first).isNotNull();
     assertThat(second).isNotNull();
     final long fell = availableFor((first.capacity() + second.capacity() + 2_200L) * bytesPerEntry);
 
-    final FlatVectorCache third = indexes[2].getSearchVectorCache(() -> fell);
+    final FlatVectorCache third = indexes[2].searchCaches().getSearchVectorCache(() -> fell);
     assertThat(third).as("what is left, past the smallest plan of the last index, is a cache").isNotNull();
     assertThat(third.capacity()).as("not more than what leaves the last index its smallest plan").isBetween(SLOTS, 2_200 - SLOTS);
-    final FlatVectorCache fourth = indexes[3].getSearchVectorCache(() -> fell);
+    final FlatVectorCache fourth = indexes[3].searchCaches().getSearchVectorCache(() -> fell);
     assertThat(fourth).as("the last index has at least its smallest plan").isNotNull();
     assertThat(fourth.capacity()).isGreaterThanOrEqualTo(SLOTS);
   }
@@ -228,7 +228,7 @@ class SearchCacheFairShareTest extends TestHelper {
     final long available = availableFor(5_500_000L);
     final long budget = available / 100 * percent;
 
-    final long entries = narrow.affordableSearchCacheEntries(percent, narrowBytes, available, false);
+    final long entries = narrow.searchCaches().affordableSearchCacheEntries(percent, narrowBytes, available, false);
     assertThat(entries).as("a cache, and not what leaves the wide index less than its 1,024 entries").isGreaterThan(SLOTS)
         .isLessThanOrEqualTo((budget - SLOTS * wideBytes) / narrowBytes);
   }
@@ -250,7 +250,7 @@ class SearchCacheFairShareTest extends TestHelper {
     final long available = availableFor(5_500_000L);
     final long budget = available / 100 * percent;
 
-    final long entries = narrow.affordableSearchCacheEntries(percent, narrowBytes, available, false);
+    final long entries = narrow.searchCaches().affordableSearchCacheEntries(percent, narrowBytes, available, false);
     assertThat(entries).as("a cache, and not what leaves the BINARY index less than the smallest plan of its vectors and its codes")
         .isGreaterThan(SLOTS).isLessThanOrEqualTo((budget - owed) * 100 / (100 + percent) / narrowBytes);
   }
@@ -276,14 +276,14 @@ class SearchCacheFairShareTest extends TestHelper {
     final long narrowBytes = FlatVectorCache.bytesPerVector(64);
     final long available = availableFor(5_500_000L);
 
-    final FlatVectorCache first = narrow.getSearchVectorCache(() -> available);
+    final FlatVectorCache first = narrow.searchCaches().getSearchVectorCache(() -> available);
     assertThat(first).isNotNull();
     assertThat(first.capacity()).as("precondition: the narrow cache took what the budget leaves past the wide index's smallest plan")
         .isGreaterThan(SLOTS);
     // The reading once the cache has filled and a collection counted it
     final long fell = available - first.capacity() * narrowBytes;
 
-    final FlatVectorCache second = wide.getSearchVectorCache(() -> fell);
+    final FlatVectorCache second = wide.searchCaches().getSearchVectorCache(() -> fell);
     assertThat(second).as("the wide index is cached after the narrow one's cache lowered the reading").isNotNull();
     assertThat(second.capacity()).isGreaterThanOrEqualTo(SLOTS);
   }
@@ -295,10 +295,10 @@ class SearchCacheFairShareTest extends TestHelper {
     insert("Doc", 4 * 2_100);
     final long available = availableFor(12_000L * FlatVectorCache.bytesPerVector(DIMENSIONS));
 
-    final FlatVectorCache first = indexes[0].getSearchVectorCache(() -> available);
+    final FlatVectorCache first = indexes[0].searchCaches().getSearchVectorCache(() -> available);
     assertThat(first).isNotNull();
     for (int i = 0; i < 5; i++)
-      assertThat(indexes[0].getSearchVectorCache(() -> available)).isSameAs(first);
+      assertThat(indexes[0].searchCaches().getSearchVectorCache(() -> available)).isSameAs(first);
   }
 
   /**
@@ -311,14 +311,14 @@ class SearchCacheFairShareTest extends TestHelper {
     insert("Doc", 4 * 2_100);
     // A budget over the floor of the first cache (8,192 entries), shared by four indexes that each plan on 4,096: 2,050 apiece
     final long available = availableFor(8_200L * FlatVectorCache.bytesPerVector(DIMENSIONS));
-    final FlatVectorCache cut = indexes[0].getSearchVectorCache(() -> available);
+    final FlatVectorCache cut = indexes[0].searchCaches().getSearchVectorCache(() -> available);
     assertThat(cut).isNotNull();
     assertThat(cut.capacity()).as("precondition: the share is under the 2,100 ids of the index").isLessThan(2_100);
 
     final AtomicInteger readings = new AtomicInteger();
     final int searches = 1_000;
     for (int i = 0; i < searches; i++)
-      assertThat(indexes[0].getSearchVectorCache(() -> {
+      assertThat(indexes[0].searchCaches().getSearchVectorCache(() -> {
         readings.incrementAndGet();
         return available;
       })).as("the cache it was cut to is the one it keeps").isSameAs(cut);
@@ -330,13 +330,13 @@ class SearchCacheFairShareTest extends TestHelper {
 
   @Test
   void theLevelOfTheBudgetIsTheWaterFilling() {
-    assertThat(LSMVectorIndex.fairShareBytes(new long[] { 100, 200, 300 }, 3, 1_000)).as("everything fits").isEqualTo(Long.MAX_VALUE);
-    assertThat(LSMVectorIndex.fairShareBytes(new long[] { 100, 1_000, 1_000 }, 3, 1_000)).as("the small one keeps its 100")
+    assertThat(VectorSearchCaches.fairShareBytes(new long[] { 100, 200, 300 }, 3, 1_000)).as("everything fits").isEqualTo(Long.MAX_VALUE);
+    assertThat(VectorSearchCaches.fairShareBytes(new long[] { 100, 1_000, 1_000 }, 3, 1_000)).as("the small one keeps its 100")
         .isEqualTo(450);
-    assertThat(LSMVectorIndex.fairShareBytes(new long[] { 500, 500, 500, 500 }, 4, 1_000)).isEqualTo(250);
-    assertThat(LSMVectorIndex.fairShareBytes(new long[] { Long.MAX_VALUE, 100, Long.MAX_VALUE }, 3, 1_000))
+    assertThat(VectorSearchCaches.fairShareBytes(new long[] { 500, 500, 500, 500 }, 4, 1_000)).isEqualTo(250);
+    assertThat(VectorSearchCaches.fairShareBytes(new long[] { Long.MAX_VALUE, 100, Long.MAX_VALUE }, 3, 1_000))
         .as("a cache of an index not loaded wants the whole budget").isEqualTo(450);
-    assertThat(LSMVectorIndex.fairShareBytes(new long[] { 5, 5 }, 2, 0)).as("no budget").isZero();
+    assertThat(VectorSearchCaches.fairShareBytes(new long[] { 5, 5 }, 2, 0)).as("no budget").isZero();
   }
 
   private LSMVectorIndex[] createBucketIndexes(final String typeName, final int buckets) {

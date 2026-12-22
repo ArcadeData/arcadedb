@@ -78,6 +78,9 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) CREATE (:Q {v: (p)-->()})",//
           "MATCH (p:P) MERGE (:Q {v: (p)-->()})",//
           "MATCH (p:P) MATCH (q:P {n: (p)-->()}) RETURN q.n AS n",//
+          // the entry of a read pattern that repeats a key is a predicate of its own, parsed apart from the map (issue #14038)
+          "MATCH (p:P) MATCH (q:P {n: 'a', n: (p)-->()}) RETURN q.n AS n",//
+          "MATCH (p:P) MATCH (p)-[r:K {w: 1, w: (p)-->()}]->(q) RETURN q.n AS n",//
           "MATCH (p:P) INSERT (:Q {v: (p)-->()})",//
           "MATCH (p:P) SET p = {v: (p)-->()}",//
           "MATCH (p:P) SET p += {v: (p)-->()}",//
@@ -88,6 +91,28 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) REMOVE ((p)-->()).v",//
           "MATCH (p:P) SET ((p)-->()).v.w = 1",//
           "MATCH (p:P) REMOVE ((p)-->()).v.w",//
+          // a target that is neither a variable nor a parenthesis
+          "MATCH (p:P) SET head([(p)-->()]).v = 1",//
+          "MATCH (p:P) SET head([(p)-->()])['v'] = 1",//
+          "MATCH (p:P) REMOVE head([(p)-->()]).v",//
+          "MATCH (p:P) REMOVE head([(p)-->()])['v']",//
+          // a chained target (two or more accessors) reads its base through another path (issue #13048)
+          "MATCH (p:P) SET head([(p)-->()]).a.v = 1",//
+          "MATCH (p:P) SET head([(p)-->()]).a.b.v = 1",//
+          "MATCH (p:P) SET ((p)-->()).a.v = 1",//
+          "MATCH (p:P) REMOVE head([(p)-->()]).a.v",//
+          "MATCH (p:P) REMOVE head([(p)-->()]).a.b.v",//
+          "MATCH (p:P) REMOVE ((p)-->()).a.v",//
+          // the dynamic labels and relationship types of a pattern
+          "MATCH (p:P) MATCH (n:$(toString((p)-->()))) RETURN n.n AS n",//
+          "MATCH (p:P) MATCH (n:P|$(toString((p)-->()))) RETURN n.n AS n",//
+          "MATCH (p:P) MATCH (n:!$(toString((p)-->()))) RETURN n.n AS n",//
+          "MATCH (p:P) CREATE (:$(toString((p)-->())))",//
+          "MATCH (p:P) MERGE (:$(toString((p)-->())))",//
+          "MATCH (p:P)-[r:$(toString((p)-->()))]->(q) RETURN p.n AS n",//
+          "MATCH (p:P)-[r:!$(toString((p)-->()))]->(q) RETURN p.n AS n",//
+          // the query vector of a SEARCH is refused before the index is looked up
+          "MATCH (p:P) SEARCH p IN (VECTOR INDEX noSuchIndex FOR toString((p)-->()) LIMIT 3) RETURN p.n AS n",//
           "MATCH (p:P) CALL (p) { SET p.v = 1 } IN TRANSACTIONS OF toInteger((p)-->()) ROWS"))
         softly.assertThatThrownBy(() -> rows(statement)).as(statement).isInstanceOf(CommandParsingException.class)
             .hasMessageContaining("contexts that evaluate to a boolean");
@@ -106,6 +131,32 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
         softly.assertThatThrownBy(() -> rows(statement)).as(statement).isInstanceOf(CommandParsingException.class)
             .hasMessageContaining("inside the function size()").hasMessageContaining("COUNT {}");
     });
+  }
+
+  /** The condition of a conditional query is a boolean position: a pattern used as a value in it is refused as in a WHERE. */
+  @Test
+  void conditionOfAConditionalQueryIsChecked() {
+    assertRefused("WHEN size(()-->()) > 0 THEN RETURN 1 AS n ELSE RETURN 2 AS n", "COUNT {}");
+    assertRefused("WHEN toString(()-->()) = 'true' THEN RETURN 1 AS n ELSE RETURN 2 AS n",
+        "contexts that evaluate to a boolean");
+  }
+
+  /**
+   * The value of a session parameter has no row, but an anonymous pattern needs none to be evaluated: it is refused when the
+   * statement is parsed, before a session is asked for.
+   */
+  @Test
+  void valueOfASessionParameterIsChecked() {
+    assertRefused("SESSION SET $x = size(()-->())", "COUNT {}");
+    assertRefused("SESSION SET $x = [()-->()]", "contexts that evaluate to a boolean");
+    assertRefused("SESSION SET $x = ()-->()", "contexts that evaluate to a boolean");
+  }
+
+  /** So are the transaction ids of the two administration statements that take an expression. */
+  @Test
+  void transactionIdsOfShowAndTerminateAreChecked() {
+    assertRefused("SHOW TRANSACTIONS toString(()-->())", "contexts that evaluate to a boolean");
+    assertRefused("TERMINATE TRANSACTIONS toString(()-->())", "contexts that evaluate to a boolean");
   }
 
   /** A pattern expression in a boolean position of the clause expression keeps answering. */

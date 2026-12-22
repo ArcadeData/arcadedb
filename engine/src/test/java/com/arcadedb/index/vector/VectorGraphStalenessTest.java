@@ -1491,8 +1491,9 @@ class VectorGraphStalenessTest {
 
             // The duplicate check. This session's own write is already in the delta buffer AND inside the gap past
             // the persisted prefix, so a reuse that queued the gap wholesale would buffer it twice - and count it
-            // twice in mutationsSinceRebuild.
-            assertThat(index.getStats().get("deltaVectorsCount"))
+            // twice in mutationsSinceRebuild. Less the nodes the persisted build left unreachable, which the reuse
+            // re-queues on purpose (issue #7190), as the concurrent variant of this test below already counts them.
+            assertThat(PendingDeltaVectors.of(index))
                 .as("every vector missing from the persisted prefix must be buffered exactly once: the %d written by "
                     + "the crashed session plus the 1 written by this one, with no duplicate of this session's own "
                     + "write", GAP_VECTORS)

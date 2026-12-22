@@ -35,6 +35,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.AggregationType;
@@ -753,6 +754,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             throw new CommandSemanticException("The command began a transaction (BEGIN or START TRANSACTION) inside transaction "
                 + txCtx.txId + " and did not end it: what it wrote in it was rolled back. End the block with COMMIT in the same "
                 + "command, or leave the BEGIN out: the statements of a client transaction already run in it");
+          // After the levels above it are gone, so what is asked is the client's own level: a COMMIT that ended a level the same
+          // command began left the client's transaction open, and nothing is begun for a statement about to be answered as failed
+          continueInClientTransaction(txCtx);
           return result;
         } catch (final Throwable t) {
           failure = t;
@@ -791,6 +795,36 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       });
     } catch (final RejectedExecutionException ree) {
       throw unknownTransactionStatus(txCtx.txId).asRuntimeException();
+    }
+  }
+
+  /**
+   * Begins a new transaction on the thread of the client transaction when the statement that just ran ended it there (issue
+   * #14671): a COMMIT or ROLLBACK statement. The client transaction goes on in the new one, at the same isolation level, as an
+   * HTTP session does. Without it every later statement committed on its own, and RollbackTransaction undid nothing. Called on
+   * the transaction's thread once the levels above the client's are gone ({@link #endLevelsAboveClientTransaction}).
+   */
+  private void continueInClientTransaction(final TransactionContext txCtx) {
+    // The engine's transaction, fully qualified as everywhere in this file: the short name is this service's own class
+    final com.arcadedb.database.TransactionContext engineTx = txCtx.engineTransaction;
+    if (engineTx == null || txCtx.db.isTransactionActive())
+      return;
+    final DatabaseInternal database = (DatabaseInternal) txCtx.db;
+    try {
+      database.begin(engineTx.getIsolationLevel());
+      // The end of the last transaction reset the flag BeginTransaction set: the client still ends this one with its own
+      // Commit/Rollback, and an HA replica runs its writes in it (issue #10040)
+      database.getTransaction().setClientManaged(true);
+      // LocalDatabase.begin() reuses the inactive transaction object, so the commit counter of #8134 is the same one
+      txCtx.engineTransaction = database.getTransactionIfExists();
+    } catch (final Exception e) {
+      // The statement that just ran did what it was asked, and a COMMIT is durable: THIS call is answered as done, not as
+      // failed. The client transaction cannot go on in a transaction, so it is flagged failed: every LATER statement of it is
+      // refused (requireTransactionNotFailed) rather than run in a transaction of its own that nothing ends, its commit
+      // answers committed=false and its rollback ends it. An HTTP session does the same (issue #9006)
+      LogManager.instance().log(this, Level.WARNING, "Transaction %s could not start a new transaction after a statement ended it",
+          e, txCtx.txId);
+      txCtx.failed = true;
     }
   }
 
@@ -1137,7 +1171,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // everything else erased the exception type on the wire; the client's handleGrpcException/
       // GrpcClientErrorMapper already rebuilds the exact type from the status + trailers (issue #6192).
       if (!responded)
-        resp.onError(mapError(cause, "ExecuteCommand"));
+        resp.onError(mapError(cause, "ExecuteCommand", req.getCommand()));
     }
   }
 
@@ -2048,7 +2082,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (Exception e) {
       GrpcErrorMapper.logFailure(this, "Error executing query", e);
       if (!responded)
-        responseObserver.onError(mapError(e, "Query execution failed"));
+        responseObserver.onError(mapError(e, "Query execution failed", request.getQuery()));
     }
   }
 
@@ -2075,7 +2109,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       } else {
         GrpcErrorMapper.logFailure(this, "Error executing query", cause);
         if (!txResponded)
-          responseObserver.onError(mapError(cause, "Query execution failed"));
+          responseObserver.onError(mapError(cause, "Query execution failed", request.getQuery()));
       }
     }
   }
@@ -2830,7 +2864,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // GrpcErrorMapper both classifies the failure (a SQL syntax error, a missing type, etc. - issue
         // #7123) and passes an already-mapped StatusRuntimeException through unchanged (e.g.
         // RESOURCE_EXHAUSTED from the MATERIALIZE_ALL cap) instead of masking it as INTERNAL.
-        sendFinalError(responseObserver, mapError(e, "Stream query failed"), "Stream query");
+        sendFinalError(responseObserver, mapError(e, "Stream query failed", request.getQuery()), "Stream query");
     } finally {
       // Stream endpoints mix engine iteration and row serialization throughout; expose the
       // total cost as engineNanos so the Server Profiler still captures query-level metrics.
@@ -2917,7 +2951,26 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
         // The row, not the record behind it: a SELECT *, !name row must not stream the excluded column back and a
         // SELECT *, x AS y row must keep its alias, exactly as ExecuteQuery answers them (issue #11942)
-        batch.addRecords(convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget));
+        GrpcRecord converted;
+        try {
+          converted = convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget);
+        } catch (final StatusRuntimeException e) {
+          // The rows of the batch so far leave no room for this one in a message: the batch is sent as it is and the row opens the next,
+          // so a stream of large rows answers in batches smaller than batch_size instead of failing. A row that does not fit a message
+          // on its own fails again below, with the same refusal. Only the size is a reason to cut: a value nested too deeply is refused
+          // in any batch, so it fails here, before a batch is sent ahead of an error that was certain
+          if (inBatch == 0 || !encodingBudget.exhausted())
+            throw e;
+          safeOnNext(scso, cancelled, batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(false).build());
+          if (cancelled.get())
+            return;
+          batch = QueryResult.newBuilder().addAllColumnNames(columns);
+          inBatch = 0;
+          // counted from where a batch holds its records, as every other batch of the stream is (issue #14141)
+          encodingBudget = newRecordEncodingBudget();
+          converted = convertResultToGrpcRecord(r, db, projectionConfig, encodingBudget);
+        }
+        batch.addRecords(converted);
 
         inBatch++;
         running++;
@@ -3878,27 +3931,32 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "GraphBatchLoad");
-    // Ends a terminated load: the batch is dropped like after any other failure - what it flushed stays committed, and
-    // the trailers say how much - and the entry goes. Idempotent: whatever runs it next finds no batch left, and the
-    // synchronized observer drops a second terminal call. Never under a
-    // running chunk (the termination listener runs it only between two), so it reads the stream's state safely
+    // Ends a terminated load: the batch is dropped like after any other failure - what it flushed stays committed and is
+    // finished into whole edges by abandon() (issue #13163), the trailers say how much - and the entry goes. Idempotent:
+    // whatever runs it next finds no batch left, and the synchronized observer drops a second terminal call. Runs on a
+    // thread of the call's own (a chunk, the half-close, the close, cancel or error callback), never under a running
+    // chunk's binding, so the commits of abandon() are not refused as part of the terminated statement
     final Runnable endTerminated = () -> {
       errorSent[0] = true;
       final GraphBatch abandoned = batchRef.getAndSet(null);
       try {
-        if (abandoned != null)
-          abandoned.abandon();
-        out.onError(graphBatchLoadError(entry.terminated(
-                "what it flushed before the termination stays committed (see the result trailer), the rest was dropped"),
-            partialCommitTrailer(abandoned, counts, tempIdMap, startedAt), ha(), conceal));
+        abandonAsStreamUser(abandoned, dbRef.get(), principal[0], streamUser[0]);
+        out.onError(terminatedLoadError(entry, abandoned, counts, tempIdMap, startedAt, conceal));
       } finally {
         entry.close();
       }
     };
 
+    // A load terminated between two chunks only had its call closed by the terminating thread (see entry.open below): the
+    // batch is dropped by whichever callback of the call comes next, and the close handler is only one of them. The status
+    // of a call the client has already half-closed may never reach it, and then the transport reports a cancellation
+    // and no close; a batch left behind there would keep the database's single-batch slot and its relaxed settings until
+    // the restart (the #5666 class of leak)
     call.setOnCancelHandler(() -> {
       cancelled.set(true);
       out.markTerminated();
+      if (entry.isTerminated())
+        endTerminated.run();
     });
     setOnCloseHandler(call, () -> {
       if (entry.isTerminated())
@@ -3921,6 +3979,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Bound for the chunk: the commits of the flushes it triggers obey a termination, and the termination listener
         // leaves a running chunk alone
         final StreamingLoadEntry.Bound bound = entry.enter();
+        Exception failure = null;
         PrincipalScope principalScope = null;
         try {
           // Terminated between the check above and the lock: the finally below ends the load
@@ -3987,8 +4046,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             streamUser[0] = GrpcCallUser.of(arcadeServer, principal[0]);
 
             // Once the database has authenticated the caller: the entry names who runs the load, and where
+            // Between two chunks the termination only closes the call: abandon() writes what the batch flushed (issue
+            // #13163), which must not block the terminating thread, nor run inside a transaction it may hold, nor as the
+            // user that asked for the termination. The close handler drops the batch on the call's thread as soon as the
+            // transport reports the call closed, and the entry stays listed until then. The trailer is the same either way:
+            // abandon() writes no edge of its own
             entry.open(db.getName(), principal[0], null, () -> "GraphBatchLoad",
-                () -> entry.runIfIdle(endTerminated));
+                () -> entry.runIfIdle(() -> {
+                  errorSent[0] = true;
+                  out.onError(terminatedLoadError(entry, batchRef.get(), counts, tempIdMap, startedAt, conceal));
+                }));
             // getDatabase() set this thread up: only the rights are brought up to date, so a user changed since the call
             // started is refused before anything is written
             if (streamUser[0] != null)
@@ -4040,23 +4107,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           }
         } catch (final Exception e) {
           errorSent[0] = true;
-          // Null batchRef so onCompleted skips processing; skip closeQuietly to avoid blocking the
-          // gRPC thread via async.waitCompletion() (buffered edges have no open transaction). The batch
-          // still has to hand its slot back, or one failed load would stop the database batching for good.
-          final GraphBatch abandoned = batchRef.getAndSet(null);
-          if (abandoned != null)
-            abandoned.abandon();
-          // What the batch already flushed is committed and stays committed: report it on the trailers so the
-          // caller can reconcile instead of re-sending a load that is partly in the database already. The
-          // abandoned batch is still the one holding the flushed-edge count, and abandon() drops what was
-          // buffered without touching what it had already committed.
-          final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
-          out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
-          return;
+          // Handled below, once the chunk's binding is closed
+          failure = e;
         } finally {
           if (principalScope != null)
             principalScope.close();
           bound.close();
+          if (failure != null) {
+            // Null batchRef so onCompleted skips processing. The batch is abandoned rather than closed, so the edges
+            // still buffered are dropped and not written by a load that failed; abandon() still finishes the edges
+            // an earlier flush committed (issue #13163), and hands the slot back, or one failed load would stop the
+            // database batching for good. After the binding is closed: on a terminated load the commits of that
+            // finishing pass would otherwise be refused as part of the terminated statement. And as the user of the stream,
+            // bound again here: the pass asks that user for the grants on what it writes, and the scope of the chunk is
+            // closed above.
+            final GraphBatch abandoned = batchRef.getAndSet(null);
+            abandonAsStreamUser(abandoned, dbRef.get(), principal[0], streamUser[0]);
+            // What the batch already flushed is committed and stays committed: report it on the trailers so the
+            // caller can reconcile instead of re-sending a load that is partly in the database already. The
+            // abandoned batch is still the one holding the flushed-edge count, and abandon() writes no edge of its own.
+            final Metadata trailers = partialCommitTrailer(abandoned, counts, tempIdMap, startedAt);
+            out.onError(graphBatchLoadError(failure, trailers, ha(), conceal));
+          }
           // Requested while the chunk ran: the load ends here. endTerminated sets errorSent, so no chunk is asked for below
           if (entry.isTerminated())
             endTerminated.run();
@@ -4080,6 +4152,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       @Override
       public void onCompleted() {
         if (errorSent[0]) {
+          // Terminated between two chunks: the terminating thread closed the call and left the batch to the call's own
+          // thread, and this half-close may be the last callback that reaches it (no close is reported for a status the
+          // transport could not deliver). After a failed chunk there is no batch left and this drops nothing
+          if (entry.isTerminated())
+            endTerminated.run();
           entry.close();
           return;
         }
@@ -4968,6 +5045,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         .build();
   }
 
+  /** What the client of a terminated {@code graphBatchLoad} is told, with the partial-commit counters of {@code batch} on the trailers. */
+  private StatusException terminatedLoadError(final StreamingLoadEntry entry, final GraphBatch batch, final long[] counts,
+      final Map<String, RID> tempIdMap, final long startedAt, final boolean conceal) {
+    return graphBatchLoadError(entry.terminated(
+            "what it flushed before the termination stays committed (see the result trailer), the rest was dropped"),
+        partialCommitTrailer(batch, counts, tempIdMap, startedAt), ha(), conceal);
+  }
+
   /**
    * Builds the trailers that carry a failed load's partial-commit counters. The whole point of them is that a
    * caller can reconcile instead of re-sending, so they have to count what is durable and nothing more.
@@ -5030,6 +5115,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private StatusRuntimeException mapError(final Throwable t, final String contextPrefix) {
     return GrpcErrorMapper.toStatusRuntimeException(t, contextPrefix, ha(), concealErrors());
+  }
+
+  /**
+   * {@link #mapError(Throwable, String)} for the failure of {@code statement}, the text the RPC handed the engine: the refusal of
+   * that statement at compilation is answered in full in every mode (issue #15765).
+   */
+  private StatusRuntimeException mapError(final Throwable t, final String contextPrefix, final String statement) {
+    return GrpcErrorMapper.toStatusRuntimeException(t, contextPrefix, ha(), statement, concealErrors());
   }
 
   /**
@@ -5177,7 +5270,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /**
    * Closes the batch of a stream that ended, as the user of that stream: closing writes the edges the batch still buffers, on
    * whichever thread runs the end of the call. A stream whose user can no longer be resolved drops them instead, which gives the
-   * batch slot of the database back without writing anything.
+   * batch slot of the database back and writes no edge (see {@link #abandonAsStreamUser}).
    */
   private void closeQuietly(final GraphBatch batch, final Database db, final String principal, final GrpcCallUser user) {
     if (batch == null)
@@ -5189,7 +5282,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING,
           "graphBatchLoad: the edges still buffered by an ended stream were dropped: its user is not valid any more");
-      batch.abandon();
+      abandonAsNoUser(batch, db);
       return;
     }
     try {
@@ -5197,6 +5290,48 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (final Exception e) {
       // The call is over, so there is nobody to answer: what could not be written is dropped
       LogManager.instance().log(this, Level.FINE, "graphBatchLoad: error on closing the batch of an ended stream", e);
+    } finally {
+      scope.close();
+    }
+  }
+
+  /**
+   * Drops the batch of a load that failed or was terminated, as the user of its stream. {@link GraphBatch#abandon()} writes no
+   * edge of its own, but it finishes the edges the load already committed (issue #13163): the incoming side of their
+   * destination vertices and the head pointers of both ends, for which the engine asks the user bound to the thread. Every
+   * caller runs on a callback of the call (a chunk, the half-close, the close, cancel or error callback) after the scope of
+   * that callback is closed, or on one that never opened any, so the user is bound here.
+   * <p>
+   * A stream whose user is not valid any more is finished with no user bound ({@link #abandonAsNoUser}).
+   */
+  private void abandonAsStreamUser(final GraphBatch batch, final Database db, final String principal, final GrpcCallUser user) {
+    if (batch == null)
+      return;
+
+    final PrincipalScope scope;
+    try {
+      scope = bindStreamUser(db, principal, user);
+    } catch (final RuntimeException e) {
+      abandonAsNoUser(batch, db);
+      return;
+    }
+    try {
+      batch.abandon();
+    } finally {
+      scope.close();
+    }
+  }
+
+  /**
+   * {@link GraphBatch#abandon()} for a stream whose user was dropped, or given other credentials, since its first chunk. No
+   * user is bound for it, rather than whichever one the pooled thread was left with: nothing the stream still buffers is
+   * written, and what is left to write are the two ends of edges that are committed already, each of which the stream's user
+   * was asked for when the edge was buffered. Left unwritten, those edges are in the database and reachable from no vertex.
+   */
+  private void abandonAsNoUser(final GraphBatch batch, final Database db) {
+    final PrincipalScope scope = bindCallback(db, () -> null);
+    try {
+      batch.abandon();
     } finally {
       scope.close();
     }
@@ -5750,6 +5885,67 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   /**
+   * Issue #14734: a dry run inside a client transaction applies the rows of one call (one chunk of a stream) as one statement of
+   * that transaction and takes the statement back to its savepoint afterwards, so what the client wrote before stays and nothing
+   * of the dry run does. A key repeated in two chunks of a stream is therefore not seen, as it is not across the batches of a dry
+   * run outside a client transaction (see {@code InsertContext.dryRunRowApplied}).
+   * <p>
+   * The early unique check is armed for the statement only: a key a committed record holds is refused by the row that writes it,
+   * as a key taken by an earlier row is, where the real load is refused it by the client's commit. The transaction is the
+   * client's, so the check is put back as the client had it.
+   * <p>
+   * A transaction that gives no savepoint cannot take the rows back, so none is applied and the summary says why.
+   * <p>
+   * When the statement cannot be taken back exactly (it outgrew {@code arcadedb.txStatementSavepointMaxEntries}) the client
+   * transaction is refused its commit, as for any statement that fails that way: the rows of a dry run are never committed. The
+   * summary then says so, with an error of the transaction (row index -1).
+   */
+  private Counts dryRunInClientTransaction(final InsertContext ctx, final Iterator<GrpcRecord> it, final Counts c) {
+    final com.arcadedb.database.TransactionContext tx = ((DatabaseInternal) ctx.db).getTransaction();
+    final long writesBefore = tx.getCompletedRecordWrites();
+    final boolean rollbackOnlyBefore = tx.getRollbackOnlyReason() != null;
+    final boolean earlyUniqueCheckBefore = tx.isEarlyUniqueCheckArmed();
+    // Counted by the transaction even when it answers no savepoint, so it is always paired with endStatement()
+    final StatementSavepoint savepoint = tx.beginStatement();
+    try {
+      if (savepoint == null) {
+        // Answered in the summary and not as a failure of the call, which would end the client's transaction (issue #11961)
+        c.err(-1, "CONTRACT_VIOLATION", "validate_only cannot run in this client transaction: it gives no statement savepoint to "
+            + "take the rows back to (the transaction is not begun, or arcadedb.txStatementSavepointMaxEntries is 0). No row was "
+            + "applied", "");
+        return c;
+      }
+      tx.armEarlyUniqueCheck();
+      return insertRowsTagged(ctx, it, c);
+    } finally {
+      try {
+        if (savepoint != null)
+          tx.statementFailed(savepoint, writesBefore, DRY_RUN_ROLLBACK);
+      } finally {
+        tx.endStatement(savepoint);
+        if (!earlyUniqueCheckBefore)
+          tx.disarmEarlyUniqueCheck();
+      }
+      if (!rollbackOnlyBefore && tx.getRollbackOnlyReason() != null)
+        c.addError(InsertError.newBuilder().setRowIndex(-1).setCode("TRANSACTION_ROLLBACK_ONLY").setField("").setMessage(
+            "The rows of validate_only could not be taken back from the client transaction, which can only be rolled back now: "
+                + tx.getRollbackOnlyReason()).build());
+    }
+  }
+
+  /**
+   * What the statement of a dry run "failed" with: it is taken back whatever became of its rows. One instance for every call, so
+   * it carries no stack trace and takes no suppressed exception: nothing a call leaves on it reaches another.
+   */
+  private static final class DryRunRollback extends RuntimeException {
+    private DryRunRollback() {
+      super("validate_only rolls its rows back", null, false, false);
+    }
+  }
+
+  private static final DryRunRollback DRY_RUN_ROLLBACK = new DryRunRollback();
+
+  /**
    * The values of the key columns of a row as the columns STORE them, which is what a key lookup has to compare. The insert applies the
    * declared type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
    * microseconds. A key looked up as the row sent it, an {@link java.time.Instant} with nanoseconds, equals no stored value, so an
@@ -5804,17 +6000,39 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      */
     static final int MAX_REPORTED_ERROR_BYTES = 1024 * 1024;
 
-    /** The serialized size of the row errors in {@link #errors}; the transaction-level ones are not charged. */
+    /**
+     * The most transaction-level errors (row index -1) listed. A stream or a session that goes on can record one per chunk,
+     * for as many chunks as the client sends, so they have a bound of their own, apart from the row errors.
+     */
+    static final int MAX_REPORTED_CALL_ERRORS = 100;
+
+    /** The most bytes the listed transaction-level errors take together, besides the latest one of a full list. */
+    static final int MAX_REPORTED_CALL_ERROR_BYTES = 256 * 1024;
+
+    /** The serialized size of the row errors in {@link #errors}. */
     private int rowErrorBytes;
 
     /**
+     * How many of {@link #errors} are transaction-level, and the serialized size of those listed as they came. The list of
+     * them is full once {@link #latestCallError} is set: from then on that one entry is replaced by each new error.
+     */
+    private int callErrors;
+    private int callErrorBytes;
+
+    /** Where the latest transaction-level error sits in {@link #errors} once the list of them is full, otherwise -1. */
+    private int latestCallError = -1;
+
+    /** Whether an entry that stays in {@link #errors} already names the leader to send the load to. */
+    private boolean redirectKept;
+
+    /**
      * Lists {@code error}, its message cut to what an error description takes anywhere else on this transport
-     * ({@link GrpcErrorMapper#boundDescription}). A row error is listed while both bounds hold; a transaction-level one (row
-     * index -1) always, it explains the rows the others cannot and a call has about one of them.
+     * ({@link GrpcErrorMapper#boundDescription}). A row error is listed while both row bounds hold. A transaction-level one
+     * (row index -1) is bounded apart, see {@link #addCallError}.
      */
     void addError(final InsertError error) {
       final boolean rowError = error.getRowIndex() >= 0;
-      if (rowError && (errors.size() >= MAX_REPORTED_ERRORS || rowErrorBytes >= MAX_REPORTED_ERROR_BYTES))
+      if (rowError && (errors.size() - callErrors >= MAX_REPORTED_ERRORS || rowErrorBytes >= MAX_REPORTED_ERROR_BYTES))
         return;
 
       final String message = error.getMessage();
@@ -5829,8 +6047,36 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           return;
         }
         rowErrorBytes += size;
+        errors.add(listed);
+      } else
+        addCallError(listed);
+    }
+
+    /**
+     * The first transaction-level errors are listed as they come. Past their count or their bytes one more entry is kept, for
+     * the latest of them: the error that ended a load (a failed commit, a rollback) is recorded last and is always listed.
+     * One error naming the leader stays listed too, as a client that reads only the summary has no other way to learn it.
+     */
+    private void addCallError(final InsertError error) {
+      if (latestCallError >= 0) {
+        if (redirectKept || errors.get(latestCallError).getLeaderAddress().isEmpty())
+          errors.remove(latestCallError);
+        else {
+          // The only one naming the leader: it stays where it is, and the latest takes an entry after it
+          redirectKept = true;
+          callErrors++;
+        }
+        latestCallError = errors.size();
+      } else {
+        final int size = error.getSerializedSize();
+        if (callErrors < MAX_REPORTED_CALL_ERRORS - 1 && size <= MAX_REPORTED_CALL_ERROR_BYTES - callErrorBytes) {
+          callErrorBytes += size;
+          redirectKept |= !error.getLeaderAddress().isEmpty();
+        } else
+          latestCallError = errors.size();
+        callErrors++;
       }
-      errors.add(listed);
+      errors.add(error);
     }
 
     void add(Counts o) {
@@ -5896,6 +6142,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (tagHere)
       ProtocolContext.set(GRPC_PROTOCOL);
     try {
+      if (ctx.externalTransaction && ctx.opts.getValidateOnly())
+        return dryRunInClientTransaction(ctx, it, c);
       return insertRowsTagged(ctx, it, c);
     } finally {
       if (tagHere)
@@ -5954,6 +6202,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final long insertedBefore = c.inserted;
       final long updatedBefore = c.updated;
       try {
+        if (ctx.opts.getValidateOnly())
+          ctx.requireDryRunTransaction();
+
         final ConflictMode mode = ctx.opts.getConflictMode();
 
         // An upsert or ignore matches by key, and a null key matches nothing: inserting the row would write a keyless record
@@ -5965,8 +6216,6 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (missingKey != null)
           c.err(c.received - 1, "MISSING_KEY", "Key column '" + missingKey + "' is null or absent: " + mode
               + " matches records by key_columns and a null key matches none, so the row is refused", missingKey);
-        else if (ctx.opts.getValidateOnly())
-          continue;
         else if (isVertex) {
           if (mode == ConflictMode.CONFLICT_UPDATE && c.upserted(tryUpsertByRecord(ctx, r, false))) {
             // matched: counted as updated, or as ignored when a listener vetoed the update
@@ -6065,6 +6314,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         throw e;
       } catch (Exception e) {
         c.err(insertError(c.received - 1, "DB_ERROR", e));
+      }
+      if (ctx.opts.getValidateOnly()) {
+        // Issue #14734: the row was applied to find out whether the load would refuse it, and is rolled back: nothing is written
+        c.inserted = insertedBefore;
+        c.updated = updatedBefore;
+        ctx.dryRunRowApplied(serverBatchSize(ctx));
+        continue;
       }
       if (ctx.ownsTransaction) {
         final long written = c.inserted - insertedBefore + c.updated - updatedBefore;
@@ -6213,11 +6469,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return dbgDec("fromGrpcValue", v, out, null);
       }
 
-      case EMBEDDED_VALUE: {
-        var out = new LinkedHashMap<String, Object>();
-        v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
-        return dbgDec("fromGrpcValue", v, out, null);
-      }
+      case EMBEDDED_VALUE:
+        // Issue #14733: decoded by GrpcTypeConverter, the one place that carries the type as the "@type" entry. This arm was a
+        // copy of that one and both dropped the type: a second copy is how the next change reaches one route and not the other
+        return dbgDec("fromGrpcValue", v, GrpcTypeConverter.fromGrpcValue(v), null);
 
       case KIND_NOT_SET:
         return dbgDec("fromGrpcValue", v, null, null);
@@ -6635,9 +6890,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String sessionId = UUID.randomUUID().toString();
     long received = 0;
 
-    // Issue #12130: whether this context begins, and so holds, a transaction of its own. Not under NONE (the caller manages
-    // it, the rows are stored as they come), not for validate_only (nothing is stored) and not inside a client transaction
-    // (the client owns it): in each of those a failure has no transaction of the stream's to lose
+    // Issue #12130: whether this context begins, and so holds, a transaction of its own to commit. Not under NONE (the caller
+    // manages it, the rows are stored as they come), not for validate_only (its transaction is always rolled back, issue #14734)
+    // and not inside a client transaction (the client owns it): in each of those a failure has no transaction of the stream's to
+    // lose
     final boolean ownsTransaction;
 
     // Issue #12130: the rows of the PER_BATCH batch open so far, carried across chunks, and the rows inserted and updated
@@ -6729,7 +6985,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final TransactionMode mode = opts.getTransactionMode();
       this.ownsTransaction = !opts.getValidateOnly() && (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_BATCH
           || mode == TransactionMode.PER_REQUEST || mode == TransactionMode.PER_ROW);
-      if (ownsTransaction)
+      // Issue #14734: a dry run applies its rows in a transaction of its own as well, which is always rolled back
+      if (opts.getValidateOnly())
+        beginDryRunTransaction();
+      else if (ownsTransaction)
         db.begin();
 
       // Issue #4806: if anything after db.begin() throws, the caller never receives this context (it is
@@ -6869,10 +7128,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return; // external transaction owns commit/rollback
 
       if (opts.getValidateOnly()) {
-        if (end) {
-          db.rollback();
-          tx = null;
-        }
+        // Issue #14734: what the dry run applied is never committed
+        if (end)
+          abortTransaction();
         return;
       }
       switch (opts.getTransactionMode()) {
@@ -6909,16 +7167,66 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      * later chunk and the final {@code COMMIT} fail with "Transaction not begun"; any other failure leaves it open with
      * rows the stream has just reported as failed, which a later commit would persist. A context that holds no transaction
      * of its own begins none: a client transaction is neither rolled back nor replaced, it is the client's, and under
-     * {@code NONE} or {@code validate_only} a transaction begun here would be one nothing commits. Must run on the thread
-     * the transaction is bound to.
+     * {@code NONE} a transaction begun here would be one nothing commits. The dry run of {@code validate_only} starts over in
+     * a new one (issue #14734). Must run on the thread the transaction is bound to.
      */
     void restartTransaction() {
       forgetOpenRows();
+      if (externalTransaction)
+        return;
+      if (opts.getValidateOnly()) {
+        abortTransaction();
+        beginDryRunTransaction();
+        captureTransaction();
+        return;
+      }
       if (!ownsTransaction)
         return;
       abortTransaction();
       db.begin();
       captureTransaction();
+    }
+
+    /**
+     * Issue #14734: begins the transaction a dry run applies its rows in. A unique index refuses a key held by a stored record
+     * when the transaction commits, which this one never does, so it is asked to refuse it at the write, where a key taken by an
+     * earlier row of the dry run is refused.
+     */
+    private void beginDryRunTransaction() {
+      db.begin();
+      ((DatabaseInternal) db).getTransaction().armEarlyUniqueCheck();
+    }
+
+    /**
+     * Issue #14734: a row of a dry run is only ever applied inside the transaction that is rolled back. The server's databases
+     * begin a transaction of their own for a write made outside one, and commit it: a row applied after its transaction was lost
+     * would be stored. The dry run's own transaction is begun again; a client transaction that ended is the client's, and the row
+     * is refused.
+     */
+    void requireDryRunTransaction() {
+      if (db.isTransactionActive())
+        return;
+      if (externalTransaction)
+        throw new IllegalStateException("validate_only: the client transaction is no longer active, the row was not applied");
+      restartTransaction();
+    }
+
+    /**
+     * Issue #14734: a row of a dry run was applied. A load that commits as it goes ({@code PER_BATCH}, {@code PER_ROW},
+     * {@code NONE}) holds no more than a batch of rows in memory, and neither does its dry run: every {@code batchSize} rows what
+     * was applied is rolled back and the dry run goes on in a new transaction. The price is that a key repeated further apart
+     * than that is not reported, where the real load refuses it. {@code PER_STREAM} and {@code PER_REQUEST} hold the whole load
+     * in one transaction, and so does their dry run. Inside a client transaction the rows of a call are one statement, taken
+     * back when the call ends.
+     */
+    void dryRunRowApplied(final int batchSize) {
+      if (externalTransaction)
+        return;
+      final TransactionMode mode = opts.getTransactionMode();
+      if (mode == TransactionMode.PER_STREAM || mode == TransactionMode.PER_REQUEST)
+        return;
+      if (++inBatch >= batchSize)
+        restartTransaction();
     }
 
     /**
@@ -7818,6 +8126,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
           case STRING_VALUE -> GrpcTypeConverter.parseBoundedDecimal(v.getStringValue());
           case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
+          // Issue #14735: the Float itself, which MutableDocument.set() converts as it does the same value from a bulk row
+          case FLOAT_VALUE -> fromGrpcValue(v);
           case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
           case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());
           default -> throw cannotConvert(propName, t, v);

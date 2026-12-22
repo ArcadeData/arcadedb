@@ -28,6 +28,7 @@ import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValueOutOfRangeException;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -577,7 +578,15 @@ public enum Type {
   public static boolean isReadAsIndexKey(final Object original, final Object converted, final Class<?> targetClass) {
     if (original == null || targetClass == null || !isScalarKeyClass(targetClass))
       return true;
-    return targetClass.isInstance(converted);
+    if (!targetClass.isInstance(converted))
+      return false;
+    // A boolean is no number, a number no boolean and an empty text no number, which the conversion reads as 1 / 0, true and 0: the
+    // comparison operators answer no row for them on whichever side they stand (issue #14487), and so does the lookup
+    if (Number.class.isAssignableFrom(targetClass))
+      return !(original instanceof Boolean) && !(original instanceof String text && text.isEmpty());
+    if (targetClass == Boolean.class)
+      return !(original instanceof Number);
+    return true;
   }
 
   /**
@@ -955,8 +964,47 @@ public enum Type {
       text.append(mapText(map));
     else if (canonicalNumbers && (element instanceof Double || element instanceof Float || element instanceof BigDecimal))
       text.append(canonicalNumberKey(element));
+    else if (element instanceof Document document && hasRecordText(document))
+      recordText(text, document);
     else
       text.append(element);
+  }
+
+  /** Whether {@link #recordText} spells this document: a saved record, or an embedded document. */
+  private static boolean hasRecordText(final Document document) {
+    return document.getIdentity() != null || document instanceof EmbeddedDocument;
+  }
+
+  /**
+   * The text of a record as the STRING key of an index (issue #13414), the same whether a mutable or an immutable document holds
+   * it, which their {@code toString()} are not: an insert keys the mutable document it writes, while an update, a delete, a
+   * rebuild and CHECK DATABASE key the document read back from the stored record, so the two spellings left entries that no
+   * removal found and that the check reported as stale.
+   * <ul>
+   *   <li>a saved record is a link, named by its identity ({@code #3:0}), which is what the stored record holds for it;</li>
+   *   <li>an embedded document is its content, spelled as the mutable one always spelled it, so the entries an insert wrote
+   *   before keep their key: {@code @Emb[x=0,tags=[a, b]]}, the properties in the order the record stores them. An array is its
+   *   content, nested lists, maps and records are written by the same rules.</li>
+   * </ul>
+   */
+  private static StringBuilder recordText(final StringBuilder text, final Document document) {
+    final RID identity = document.getIdentity();
+    if (identity != null)
+      return text.append(identity);
+
+    final String typeName = document.getTypeName();
+    if (typeName != null)
+      text.append('@').append(typeName);
+    text.append('[');
+    boolean first = true;
+    for (final Map.Entry<String, Object> entry : document.propertiesAsMap().entrySet()) {
+      if (!first)
+        text.append(',');
+      first = false;
+      text.append(entry.getKey()).append('=');
+      appendElement(text, entry.getValue(), false);
+    }
+    return text.append(']');
   }
 
   /**
@@ -1028,6 +1076,10 @@ public enum Type {
         // A zoned datetime keeps the text form Cypher gave it before it had a native type (issue #8572)
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
+        // A record is one text whichever class holds it: the mutable document an insert keys and the one read back from the stored
+        // record that an update, a delete and CHECK DATABASE key spell it differently with toString() (issue #13414)
+        if (value instanceof Document document && hasRecordText(document))
+          return recordText(new StringBuilder(), document).toString();
         return value.toString();
       }
       else if (value instanceof Binary binary && targetClass.isAssignableFrom(byte[].class))
@@ -1796,6 +1848,16 @@ public enum Type {
 
   private static boolean isInfinite(final Number value) {
     return value instanceof Double d && d.isInfinite() || value instanceof Float f && f.isInfinite();
+  }
+
+  /**
+   * The BOOLEAN reading of a number, the one {@code convert(..., Boolean.class)} applies: 0 is false and every other
+   * number true, compared by the number's own type (never {@code intValue()}, which keeps the low 32 bits of a LONG and
+   * truncates the fraction of a DOUBLE), NaN is false. Every other reader of a number as a boolean shares it, so the same
+   * number answers alike whichever way it is asked (issue #15241).
+   */
+  public static boolean isNonZero(final Number number) {
+    return !isZero(number, null);
   }
 
   private static boolean isZero(final Number number, final Property property) {
@@ -2988,6 +3050,13 @@ public enum Type {
         entries.put(entry.getKey(), normalizeForKey(entry.getValue()));
       return entries;
     }
+    // A lightweight edge, as a record or as the row that holds one, keys as the relationship it is: two parallel lightweight edges
+    // of one type over the same ordered pair share their RID but are two relationships, as SELECT DISTINCT and openCypher tell them
+    // apart (issues #10008, #12132, #14858). Any other record keeps itself as its key
+    if (value instanceof Identifiable identifiable)
+      return identifiable.getIdentity() instanceof LightEdgeRID light ? light.distinctKey() : value;
+    if (value instanceof Result result && result.isElement() && result.getElement().get().getIdentity() instanceof LightEdgeRID light)
+      return light.distinctKey();
     if (value.getClass().isArray()) {
       if (value instanceof Object[] objects) {
         final List<Object> items = new ArrayList<>(objects.length);

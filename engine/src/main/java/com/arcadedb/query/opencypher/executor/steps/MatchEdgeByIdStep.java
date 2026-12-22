@@ -31,7 +31,6 @@ import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
-import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
@@ -141,10 +140,9 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
             if (!(record instanceof Edge edge))
               continue;
 
-            final ResultInternal result = MatchEdgeByIndexStep.bindEdge(edge, direction, sourceVariable, relationshipVariable,
-                targetVariable, selfLoopOnly, relationshipProperties, sourceFilter, targetFilter, context);
-            if (result != null)
-              buffer.add(result);
+            // One row for a directed hop; one per order of the endpoints for an undirected one, a self-loop once (issue #15225)
+            MatchEdgeByIndexStep.bindEdgeRows(edge, direction, sourceVariable, relationshipVariable, targetVariable, selfLoopOnly,
+                relationshipProperties, sourceFilter, targetFilter, context, buffer);
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -200,6 +198,8 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
     final String types = edgeTypes.isEmpty() ? "" : ":" + String.join("|", edgeTypes);
     if (direction == Direction.IN)
       builder.append("<-[").append(arrowRel).append(types).append("]-");
+    else if (direction == Direction.BOTH)
+      builder.append("-[").append(arrowRel).append(types).append("]-");
     else
       builder.append("-[").append(arrowRel).append(types).append("]->");
     builder.append("(").append(targetVariable).append(MatchEdgeByIndexStep.labelsOf(targetFilter)).append(")");

@@ -39,7 +39,6 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -152,8 +151,10 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private long                        keyRereads;
   private long                        rereadEntries;
   private long                        unsettledEntries;
-  // The buckets the records of a point lookup were read from, so a restart releases their pinned pages whatever the bucket filter
-  private final Set<Integer>          readBucketIds  = new HashSet<>();
+  // The entries a point lookup lost: their record is not there (or no longer holds the key), so the page it was looked for in is
+  // released under REPEATABLE_READ before the lookup is read again. Only these pages: the others hold what earlier statements of the
+  // transaction read (#14558). Allocated by the first loss
+  private RidHashSet                  staleRids;
   private Strategy                    strategy;
   private PhysicalOrderRidFetcher     fetcher;
   private FetchFromTypeWithFilterStep scanStep;
@@ -612,6 +613,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     servedOverflow = false;
     keyLostEntries = false;
     pendingLosses = 0;
+    if (staleRids != null)
+      staleRids.clear();
     rereadsOfKey = 0;
   }
 
@@ -642,7 +645,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       // Under REPEATABLE_READ the page the record was looked for in may be one this transaction pinned before the record existed
     } else if (row != null && holdsKey(indexStep, row, streamKey))
       return served(row, rid);
-    loseEntry(rid);
+    loseEntry(database, rid);
     return null;
   }
 
@@ -670,12 +673,31 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     return row.getElement().map(record -> indexStep.isStillInRange(record, entryKey)).orElse(true);
   }
 
-  private void loseEntry(final RID rid) {
+  private void loseEntry(final DatabaseInternal database, final RID rid) {
     keyLostEntries = true;
     ++lostEntries;
     ++pendingLosses;
-    // its bucket is released under REPEATABLE_READ before the key is read again
-    readBucketIds.add(rid.getBucketId());
+    // Its page is released under REPEATABLE_READ before the key is read again, which is never once the key is too large to track
+    // (see startReread): up to the bound the served records are, then no more are remembered and the key is flagged the same way
+    if (!servedOverflow) {
+      markStale(database, rid);
+      if (staleRids != null && staleRids.size() >= trackedRidsPerKey)
+        servedOverflow = true;
+    }
+  }
+
+  /** Records of the lost entries of the key whose page a REPEATABLE_READ transaction releases when the key is read again. Surfaced for tests. */
+  int getTrackedStaleRids() {
+    return staleRids == null ? 0 : staleRids.size();
+  }
+
+  /** Notes the record whose page a REPEATABLE_READ transaction releases before the lookup is read again. Nothing at any other level. */
+  private void markStale(final DatabaseInternal database, final RID rid) {
+    if (!isRepeatableRead(database))
+      return;
+    if (staleRids == null)
+      staleRids = new RidHashSet(16);
+    staleRids.add(rid);
   }
 
   /**
@@ -702,6 +724,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
             indexStep.indexName, streamKey, rereadsOfKey, servedOfKey.size());
       unsettledEntries += pendingLosses;
       pendingLosses = 0;
+      if (staleRids != null)
+        staleRids.clear();
       return false;
     }
     pendingLosses = 0;
@@ -712,7 +736,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     final PageManager pageManager = database.getPageManager();
     guard.check();
     awaitPublicationBeforeReread(pageManager, guard);
-    unpinRepeatableReadPages(database, indexStep);
+    unpinStale(database, indexStep);
     rereadSequence = pageManager.getPublicationSequence();
 
     final List<RID> fresh = indexStep.lookupKeyAgain(streamKey, guard);
@@ -765,7 +789,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       } else if (row != null && holdsKey(indexStep, row, streamKey))
         return served(row, rid);
       else
-        loseEntry(rid);
+        loseEntry(database, rid);
     }
     return null;
   }
@@ -1025,6 +1049,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       final WorkGuard guard) {
     final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
     final PageManager pageManager = database.getPageManager();
+    final TransactionContext tx = database.getTransactionIfExists();
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       boolean unpinnedForDangling = false;
@@ -1034,35 +1059,88 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         // a commit or a replicated apply is publishing: wait for it to end instead of spending an attempt inside its window
         pageManager.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
         pointLookupDangling = false;
+        clearStale();
         // under REPEATABLE_READ the first entry without a record is read again before it is judged dangling
         warnDangling = unpinnedForDangling || !isRepeatableRead(database);
-        final ArrayDeque<Result> rows = readAndLoad(context, indexStep, nRecords, guard);
-        if (rows == null)
-          return null;
-        final long baseline = indexStep.entriesSequence();
-        if ((baseline & 1) == 0 && pageManager.getPublicationSequence() == baseline) {
-          // an entry without a record, in a REPEATABLE_READ transaction, may be a bucket page this transaction pinned before the
-          // record was created: the pins are released and the lookup read once more on the committed state, as the streaming path
-          // (pointLookupRow) and ConsistentKeyLookup do (#13159)
-          if (!pointLookupDangling || unpinnedForDangling || !isRepeatableRead(database))
-            return rows;
-          unpinnedForDangling = true;
+        // What a commit that overlaps the attempt can tear is the pages the attempt pinned: the pages the transaction pinned before
+        // it are the snapshot of its earlier statements, and a second read of one record must keep answering what the first did (#14558)
+        final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+        try {
+          final ArrayDeque<Result> rows = readAndLoad(context, indexStep, nRecords, guard);
+          if (rows == null)
+            return null;
+          final long baseline = indexStep.entriesSequence();
+          final boolean stale;
+          if ((baseline & 1) == 0 && pageManager.getPublicationSequence() == baseline) {
+            // an entry without a record, in a REPEATABLE_READ transaction, may be a bucket page this transaction pinned before the
+            // record was created: that page is released and the lookup read once more on the committed state, as the streaming path
+            // (pointLookupRow) and ConsistentKeyLookup do (#13159)
+            if (!pointLookupDangling || unpinnedForDangling || !isRepeatableRead(database))
+              return rows;
+            unpinnedForDangling = true;
+            stale = true;
+          } else
+            stale = false;
+          // the attempt is discarded either way: the pages it pinned are not the state the next one reads against, or a record read
+          // before the stale page was refreshed would be served with one that was read after it
+          if (tx != null)
+            tx.releasePinsSince(mark);
+          if (stale)
+            unpinStale(database, indexStep);
+          restartLookup(indexStep);
+        } finally {
+          if (tx != null)
+            tx.endPinRecording(mark);
         }
-        restartLookup(database, indexStep);
       }
       LogManager.instance().log(this, Level.FINE,
           "Point lookup on index '%s' overlapped a commit %d times, reading it with the publications held off", null,
           indexStep.indexName, MAX_RECONCILE_ATTEMPTS);
       // and not once they are held off: every commit would wait for a statement that is going to fail anyway
       guard.check();
-      return ConsistentKeyLookup.readAgainstOneCommit(database, () -> {
-        restartLookup(database, indexStep);
-        warnDangling = true;
-        return readAndLoad(context, indexStep, nRecords, guard);
-      }, "Point lookup on index '" + indexStep.indexName + "'");
+      return readHeldOffAgainstOneCommit(context, database, tx, indexStep, nRecords, guard, unpinnedForDangling);
     } finally {
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
+    }
+  }
+
+  /** The last attempt of {@link #loadPointLookup}: with the publications held off, so the state read is one commit's. */
+  private ArrayDeque<Result> readHeldOffAgainstOneCommit(final CommandContext context, final DatabaseInternal database,
+      final TransactionContext tx, final FetchFromIndexStep indexStep, final int nRecords, final WorkGuard guard,
+      final boolean alreadyUnpinned) {
+    final boolean[] unpinned = { alreadyUnpinned };
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      return ConsistentKeyLookup.readAgainstOneCommit(database, () -> {
+        // the read may run twice (under the hold, then under the lock): the pages of a run that was refused must not serve the next
+        if (tx != null)
+          tx.releasePinsSince(mark);
+        restartLookup(indexStep);
+        pointLookupDangling = false;
+        clearStale();
+        warnDangling = unpinned[0] || !isRepeatableRead(database);
+        ArrayDeque<Result> rows = readAndLoad(context, indexStep, nRecords, guard);
+        if (rows != null && pointLookupDangling && !unpinned[0] && isRepeatableRead(database)) {
+          // a record created after this transaction pinned the page that should hold it (#13159)
+          unpinned[0] = true;
+          if (tx != null)
+            tx.releasePinsSince(mark);
+          unpinStale(database, indexStep);
+          restartLookup(indexStep);
+          warnDangling = true;
+          rows = readAndLoad(context, indexStep, nRecords, guard);
+        }
+        return rows;
+      }, "Point lookup on index '" + indexStep.indexName + "'");
+    } catch (final RuntimeException e) {
+      // a read refused as torn (a replicated apply kept publishing) leaves no page it pinned behind for the transaction to go on with
+      if (tx != null)
+        tx.releasePinsSince(mark);
+      throw e;
+    } finally {
+      if (tx != null)
+        tx.endPinRecording(mark);
     }
   }
 
@@ -1088,8 +1166,6 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       final Object value = entry.getProperty("rid");
       if (!passesFilters(value))
         continue;
-      if (value instanceof RID rid)
-        readBucketIds.add(rid.getBucketId());
       // a record load each, I/O: checked on every one, or a termination waits for the whole chunk (#9893)
       guard.check();
       final Result row = toResult(value, context, false);
@@ -1097,6 +1173,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         rows.add(row);
       else if (value instanceof RID rid) {
         pointLookupDangling = true;
+        markStale((DatabaseInternal) context.getDatabase(), rid);
         if (warnDangling)
           LogManager.instance()
               .log(GetValueFromIndexEntryStep.class, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
@@ -1105,28 +1182,35 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     return rows;
   }
 
-  /** Starts the lookup over after a commit overlapped it, releasing what REPEATABLE_READ pinned of the torn state. */
-  private void restartLookup(final DatabaseInternal database, final FetchFromIndexStep indexStep) {
+  /** Starts the lookup over, the pages it must read again having been released by the caller. */
+  private void restartLookup(final FetchFromIndexStep indexStep) {
     indexStep.reset();
     prevResult = null;
     prevExhausted = false;
     pendingEntries.clear();
-    unpinRepeatableReadPages(database, indexStep);
   }
 
   /**
-   * Under REPEATABLE_READ the pages this transaction pinned while a commit overlapped the lookup may be the very two states
-   * that disagree. Only called once an overlap was detected, so a lookup that no commit touched keeps its snapshot; the
-   * pinned pages of the files involved are read again from the committed state, which is the one the lookup is repeated on.
+   * Under REPEATABLE_READ an entry whose record is not there may name a page this transaction pinned before the record was created
+   * (#13159), or an index page pinned before the record was deleted and created again (#9369). The page that lacked each lost record
+   * is released, and so are the pages of the index, so the lookup is read again on the committed state. The pages of the bucket that
+   * hold the other records, and every other page the transaction pinned, stay: what an earlier statement read there is the snapshot a
+   * later read must repeat, and a lookup that releases it makes a second read of one record answer another value and a
+   * read-modify-write that read the old one commit over the newer (#14558).
    */
-  private void unpinRepeatableReadPages(final DatabaseInternal database, final FetchFromIndexStep indexStep) {
-    if (!isRepeatableRead(database))
-      return;
-    final List<Integer> files = new ArrayList<>(indexStep.indexFileIds());
-    if (filterBucketIds != null)
-      files.addAll(filterBucketIds);
-    files.addAll(readBucketIds);
-    database.getTransaction().unpinFiles(files);
+  private void unpinStale(final DatabaseInternal database, final FetchFromIndexStep indexStep) {
+    final RidHashSet stale = staleRids;
+    if (stale != null && !stale.isEmpty() && isRepeatableRead(database)) {
+      final TransactionContext tx = database.getTransaction();
+      stale.forEach(tx::unpinPageOf);
+      tx.unpinIndexFiles(indexStep.indexFileIds());
+    }
+    clearStale();
+  }
+
+  private void clearStale() {
+    if (staleRids != null)
+      staleRids.clear();
   }
 
   /**
@@ -1144,33 +1228,63 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       final WorkGuard guard) {
     final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
     final PageManager pageManager = database.getPageManager();
+    final TransactionContext tx = database.getTransactionIfExists();
     for (int attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt++) {
       guard.check();
       // a commit or a replicated apply is publishing: wait for it to end (#11755)
       final long before = pageManager.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
       if ((before & 1) != 0)
         continue;
-      final List<Result> found = loadEntryAgain(database, indexStep, key, missing, context, guard);
-      if (pageManager.getPublicationSequence() == before)
-        return found;
+      // the pages the attempt pinned are the ones a commit that overlaps it can tear; earlier statements' pages are not its to release
+      final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+      try {
+        final List<Result> found = loadEntryAgain(database, indexStep, key, missing, context, guard);
+        if (pageManager.getPublicationSequence() == before)
+          return found;
+        if (tx != null)
+          tx.releasePinsSince(mark);
+      } finally {
+        if (tx != null)
+          tx.endPinRecording(mark);
+      }
     }
     guard.check();
-    return ConsistentKeyLookup.readAgainstOneCommit(database,
-        () -> loadEntryAgain(database, indexStep, key, missing, context, guard),
-        "Index entry " + missing + " of index '" + indexStep.indexName + "'");
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      return ConsistentKeyLookup.readAgainstOneCommit(database, () -> {
+        // the read may run twice (under the hold, then under the lock): the pages of a run that was refused must not serve the next
+        if (tx != null)
+          tx.releasePinsSince(mark);
+        return loadEntryAgain(database, indexStep, key, missing, context, guard);
+      }, "Index entry " + missing + " of index '" + indexStep.indexName + "'");
+    } catch (final RuntimeException e) {
+      // a read refused as torn (a replicated apply kept publishing) leaves no page it pinned behind for the transaction to go on with
+      if (tx != null)
+        tx.releasePinsSince(mark);
+      throw e;
+    } finally {
+      if (tx != null)
+        tx.endPinRecording(mark);
+    }
   }
 
   private List<Result> loadEntryAgain(final DatabaseInternal database, final FetchFromIndexStep indexStep, final Object key,
       final RID missing, final CommandContext context, final WorkGuard guard) {
-    // The streaming path does not note the buckets it reads (a set insert per row): the entry that needs reconciling names one
-    readBucketIds.add(missing.getBucketId());
-    unpinRepeatableReadPages(database, indexStep);
+    // The record of the entry is not there: the page it was looked for in is released with the index (see unpinStale)
+    markStale(database, missing);
+    unpinStale(database, indexStep);
     final List<Result> found = new ArrayList<>(1);
     final List<RID> fresh = indexStep.isIndexUnique() ? indexStep.lookupKeyAgain(key, guard) : null;
     for (final RID rid : fresh != null ? fresh : List.of(missing)) {
       if (!passesFilters(rid))
         continue;
-      final Result row = toResult(rid, context, false);
+      Result row = toResult(rid, context, false);
+      if (row == null && fresh != null && !rid.equals(missing) && isRepeatableRead(database)) {
+        // The key now names another record than the one that was missing, created after this transaction pinned the page it is on
+        // (#13159): that page is read again as the page of the missing one was, and no other
+        database.getTransaction().unpinPageOf(rid.getBucketId(), rid.getPosition());
+        row = toResult(rid, context, false);
+      }
       if (row != null)
         found.add(row);
     }
@@ -1226,7 +1340,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     unsettledEntries = 0;
     servedOverflow = false;
     pendingLosses = 0;
-    readBucketIds.clear();
+    clearStale();
     strategy = null;
     matchedEntries = 0;
     parallelDecided = false;
