@@ -31,6 +31,7 @@ import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
@@ -94,6 +95,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private boolean        built;
   // Whether that build ran inside the caller's transaction, so its entries are still queued on it (issue #10438)
   private boolean        builtInCallerTransaction;
+  // The definition a truncate kept that this build creates the index of (issue #14339), or null
+  private PendingIndexRebuild pendingDefinition;
 
   protected TypeIndexBuilder(final DatabaseInternal database, final String typeName, final String[] propertyNames) {
     super(database, TypeIndex.class);
@@ -224,6 +227,18 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     this.buildSpillDirectory = copyFrom.buildSpillDirectory;
     this.buildMergeFanIn = copyFrom.buildMergeFanIn;
     this.buildParallelism = copyFrom.buildParallelism;
+    this.pendingDefinition = copyFrom.pendingDefinition;
+  }
+
+  /**
+   * The build creates the index of {@code definition}, kept by a truncate (issue #14339): under the schema write lock, before anything
+   * is built, the definition must still be held and its type still the one it was taken from, or the build is refused with a retryable
+   * {@link ConcurrentModificationException}. A DROP INDEX that discarded the definition, or a DROP TYPE and a creation of a type of
+   * the same name, ran since it was read, and the index is no longer anybody's to publish.
+   */
+  TypeIndexBuilder withPendingDefinition(final PendingIndexRebuild definition) {
+    this.pendingDefinition = definition;
+    return this;
   }
 
   /**
@@ -649,6 +664,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         }
         // Asked before the drop of a replaced index, which it excepts: a refusal here costs the caller nothing to put back
         try {
+          if (pendingDefinition != null)
+            checkPendingDefinitionIsCurrent(schema, type);
+          else
+            // a definition another thread is creating the index of is not replaced under it (issue #14339)
+            schema.checkNoClaimedDefinitionReplacedBy(type, metadata.propertyNames, indexType);
           checkUnderSchemaLock(type, current);
         } catch (final RuntimeException refusal) {
           // a refusal, not a failed build: thrown as it is once the build's try is left, as the one over a concurrent index
@@ -765,9 +785,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       if (recoveryMarker[0] != null) {
         final long cleanupStarted = System.nanoTime();
         // The index is published, and the save that published it removed the definition a truncate kept for it (issue #14339): a
-        // cleanup that fails from here must not reach the arms below, which drop the index. The manifest left names a published index,
-        // so the next open removes the spill workspace and the manifest and keeps the index files
+        // cleanup that fails from here must not reach the arms below, which drop the index. The manifest is marked published first, so
+        // one a failed cleanup leaves behind removes only the spill workspace and itself at the next open: the index may be dropped and
+        // other files created by then, and the schema no longer tells this build was published
         try {
+          recoveryMarker[0].markPublished();
           FailPoints.hit(FailPoints.INDEX_SORTED_BUILD_AFTER_PUBLISH);
           recoveryMarker[0].clear();
         } catch (final RuntimeException e) {
@@ -868,6 +890,16 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    */
   protected void checkUnderSchemaLock(final LocalDocumentType type, final TypeIndex replacing) {
     // nothing to refuse for a key index
+  }
+
+  /** See {@link #withPendingDefinition}: asked under the schema write lock, which a DROP INDEX and a DROP TYPE take too. */
+  private void checkPendingDefinitionIsCurrent(final LocalSchema schema, final LocalDocumentType type) {
+    final PendingIndexRebuild latest = schema.getPendingIndexRebuild(pendingDefinition.name());
+    if (latest == null || !latest.typeName().equals(metadata.typeName) || schema.getTypeOrNull(metadata.typeName) != type
+        || !latest.isOfType(type))
+      throw new ConcurrentModificationException(
+          "The index '" + pendingDefinition.name() + "' of type '" + metadata.typeName + "' is not created: its definition was discarded, "
+              + "or its type dropped, while the build started");
   }
 
   /**

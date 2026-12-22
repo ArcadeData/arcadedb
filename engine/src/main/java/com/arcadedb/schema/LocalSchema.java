@@ -2432,8 +2432,40 @@ public class LocalSchema implements Schema {
     final Thread running = runningTruncates.get(indexName);
     if (running != null && running != Thread.currentThread() && running.isAlive())
       throw new ConcurrentModificationException(
-          "The index '" + indexName + "' is dropped and created again by a TRUNCATE TYPE, or created again from its definition, in "
-              + "another thread: try again once it ends");
+          "The index '" + indexName + "' is created again from its definition by a TRUNCATE TYPE, a REBUILD INDEX or the rebuild of "
+              + "the indexes a truncate left running in another thread: try again once it ends");
+  }
+
+  /**
+   * Refuses, with a retryable {@link ConcurrentModificationException}, a CREATE INDEX of {@code indexType}'s family on
+   * {@code propertyNames} of {@code type} while a truncate or a REBUILD INDEX running in another thread holds a definition the index
+   * would replace (issue #14339). The new index would consume the definition when it is published, and the other thread then count it
+   * accounted for: a truncate holding a UNIQUE definition reported success with a NOT UNIQUE index in its place, and the writes admitted
+   * meanwhile without the constraint. The holder's own build is not refused. Asked by the build under the schema write lock.
+   */
+  void checkNoClaimedDefinitionReplacedBy(final LocalDocumentType type, final List<String> propertyNames,
+      final Schema.INDEX_TYPE indexType) {
+    if (runningTruncates.isEmpty())
+      return;
+    final Thread current = Thread.currentThread();
+    for (final PendingIndexRebuild definition : getPendingIndexRebuilds()) {
+      if (!definition.typeName().equals(type.getName()) || !definition.propertyNames().equals(propertyNames)
+          || !sameIndexFamily(definition.indexType(), indexType))
+        continue;
+      final Thread holder = runningTruncates.get(definition.name());
+      if (holder != null && holder != current && holder.isAlive())
+        throw new ConcurrentModificationException(
+            "Cannot create the index on type '" + type.getName() + "', properties " + propertyNames + ": it would replace the index '"
+                + definition.name() + "', which a TRUNCATE TYPE, a REBUILD INDEX or the rebuild of the indexes a truncate left, running "
+                + "in another thread, creates again from its definition. Try again once it ends");
+    }
+  }
+
+  /** Whether an index of {@code a} and one of {@code b} on the same properties are of one family: COLUMNAR, FULL_TEXT, or a key index. */
+  private static boolean sameIndexFamily(final Schema.INDEX_TYPE a, final Schema.INDEX_TYPE b) {
+    if (a == Schema.INDEX_TYPE.COLUMNAR || b == Schema.INDEX_TYPE.COLUMNAR)
+      return a == b;
+    return (a == Schema.INDEX_TYPE.FULL_TEXT) == (b == Schema.INDEX_TYPE.FULL_TEXT);
   }
 
   /**
@@ -2495,8 +2527,10 @@ public class LocalSchema implements Schema {
       return null;
 
     // A TYPE OF THE NAME THAT IS NOT THE ONE THE DEFINITION WAS TAKEN FROM (DROPPED AND CREATED AGAIN BY A VERSION THAT KEEPS THE
-    // DEFINITIONS WITHOUT READING THEM): ITS INDEX, A UNIQUE CONSTRAINT MAYBE, IS NOT THE NEW TYPE'S
-    if (existsType(latest.typeName()) && !latest.isOfType(getType(latest.typeName()))) {
+    // DEFINITIONS WITHOUT READING THEM): ITS INDEX, A UNIQUE CONSTRAINT MAYBE, IS NOT THE NEW TYPE'S. ONE LOOKUP, WHICH A CONCURRENT
+    // DROP TYPE CANNOT MAKE THROW: A TYPE GONE IS THE CASE OF NO TYPE, AND THE OTHER DEFINITIONS ARE TRIED ALL THE SAME
+    final LocalDocumentType currentType = getTypeOrNull(latest.typeName());
+    if (currentType != null && !latest.isOfType(currentType)) {
       LogManager.instance().log(this, Level.WARNING,
           "The index '%s' that a truncate dropped is not created again and its definition is discarded: the type '%s' is not the one it "
               + "was taken from, which was dropped, and a type of the same name created since", null, latest.name(), latest.typeName());
@@ -2524,7 +2558,11 @@ public class LocalSchema implements Schema {
 
     try {
       FailPoints.hit(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD);
-      latest.create(this, buildSettings);
+      // THE BUILD CHECKS, UNDER THE SCHEMA WRITE LOCK, THAT THE DEFINITION IS STILL HELD AND ITS TYPE STILL THE ONE IT WAS TAKEN FROM
+      latest.create(this, builder -> {
+        builder.withPendingDefinition(latest);
+        buildSettings.accept(builder);
+      });
       return null;
     } catch (final RuntimeException e) {
       // CREATED BY ANOTHER CALLER BETWEEN THE READ ABOVE AND THE BUILD: NOTHING FAILED, THE INDEX IS THERE
@@ -2563,8 +2601,8 @@ public class LocalSchema implements Schema {
         for (final String name : claimed)
           runningTruncates.remove(name, current);
         throw new ConcurrentModificationException(
-            "The index '" + indexName + "' is dropped and created again by a TRUNCATE TYPE, or created again from its definition, in "
-                + "another thread: try again once it ends");
+            "The index '" + indexName + "' is created again from its definition by a TRUNCATE TYPE, a REBUILD INDEX or the rebuild of "
+                + "the indexes a truncate left running in another thread: try again once it ends");
       }
       if (claim == Claim.TAKEN)
         claimed.add(indexName);
@@ -2636,6 +2674,16 @@ public class LocalSchema implements Schema {
       return false;
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    // CLAIMED FOR THE BUILD, AS A TRUNCATE CLAIMS IT: A DROP INDEX MEANWHILE WOULD DISCARD THE DEFINITION AND THE BUILD PUBLISH THE INDEX
+    // ANYWAY, AND A CREATE INDEX OF ANOTHER THREAD WOULD CONSUME IT. BOTH ARE REFUSED WHILE THE CLAIM IS HELD, AND A TRUNCATE HOLDING IT
+    // REFUSES THIS STATEMENT (issue #14339). TAKEN OUTSIDE ANY LOCK
+    try (final TruncateClaim claim = truncateRunning(List.of(indexName))) {
+      return rebuildClaimedPendingIndex(indexName, definition, buildSettings);
+    }
+  }
+
+  private boolean rebuildClaimedPendingIndex(final String indexName, final PendingIndexRebuild definition,
+      final Consumer<TypeIndexBuilder> buildSettings) {
     if (definition.failure() != null)
       recordChange(() -> changePendingIndexRebuilds(pending -> {
         final PendingIndexRebuild latest = pending.get(indexName);
@@ -2648,9 +2696,15 @@ public class LocalSchema implements Schema {
     final RuntimeException failure = rebuildPendingIndexes(candidate -> candidate.name().equals(indexName), buildSettings);
     if (failure != null)
       throw failure;
-    if (lookupIndex(indexName) == null && getPendingIndexRebuild(indexName) != null)
-      throw new SchemaException("The index '" + indexName + "' was not created: the TRUNCATE TYPE running on type '"
-          + definition.typeName() + "', or the creation of the index already running, creates it when it ends");
+    if (lookupIndex(indexName) == null && replacingIndex(definition) == null) {
+      if (getPendingIndexRebuild(indexName) != null)
+        throw new SchemaException("The index '" + indexName + "' was not created: the TRUNCATE TYPE running on type '"
+            + definition.typeName() + "', or the creation of the index already running, creates it when it ends");
+      // the definition is gone and no index took its place: discarded, its type not the one it was taken from
+      throw new SchemaException("The index '" + indexName + "' was not created and its definition is discarded: the type '"
+          + definition.typeName() + "' is not the one it was taken from (it was dropped and a type of the same name created since). "
+          + "Create the index again with CREATE INDEX if the new type needs it");
+    }
     return true;
   }
 
@@ -2756,7 +2810,7 @@ public class LocalSchema implements Schema {
     changePendingIndexRebuilds(pending -> pending.removeReplacedBy(definition -> {
       if (!definition.typeName().equals(index.getTypeName()) || !definition.propertyNames().equals(index.getPropertyNames()))
         return false;
-      final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
+      final LocalDocumentType type = getTypeOrNull(definition.typeName());
       return type != null && type.getIndexByProperties(definition.propertyNames(), definition.indexType()) == index;
     }));
   }
@@ -2773,7 +2827,7 @@ public class LocalSchema implements Schema {
 
   /** The index of the family of {@code definition} its type holds on its properties, the one a create would be refused for, or null. */
   private TypeIndex replacingIndex(final PendingIndexRebuild definition) {
-    final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
+    final LocalDocumentType type = getTypeOrNull(definition.typeName());
     return type != null ? type.getIndexByProperties(definition.propertyNames(), definition.indexType()) : null;
   }
 
