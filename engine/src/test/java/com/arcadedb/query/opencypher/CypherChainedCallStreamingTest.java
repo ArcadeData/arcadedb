@@ -52,6 +52,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CypherChainedCallStreamingTest extends TestHelper {
   private static final String PROBE         = "probe15421.made";
   private static final String LAZY_PROBE    = "probe15499.lazy";
+  private static final String HEAP_GAUGE    = "probe15499.gauge";
   private static final int    ROWS_PER_CALL = 3;
 
   /** Answers, in {@link #ROWS_PER_CALL} rows, how many {@code Made} nodes it found, and counts the streams it has open. */
@@ -110,6 +111,22 @@ class CypherChainedCallStreamingTest extends TestHelper {
     }
   }
 
+  /** Answers no row, and notes the heap reserved by all the queries every time it is called. */
+  private static final class HeapGauge extends MadeProbe {
+    private final List<Long> reserved = new ArrayList<>();
+
+    @Override
+    public String getName() {
+      return HEAP_GAUGE;
+    }
+
+    @Override
+    public Stream<Result> execute(final Object[] args, final Result input, final CommandContext context) {
+      reserved.add(QueryHeapBudget.getReservedBytes());
+      return Stream.empty();
+    }
+  }
+
   private static final String SET_BEHIND_A_CALL =
       "MATCH (n:Node) CALL probe15421.made() YIELD made SET n.seen = true RETURN count(*) AS c";
 
@@ -127,6 +144,7 @@ class CypherChainedCallStreamingTest extends TestHelper {
   void unregisterProbe() {
     CypherProcedureRegistry.unregister(PROBE);
     CypherProcedureRegistry.unregister(LAZY_PROBE);
+    CypherProcedureRegistry.unregister(HEAP_GAUGE);
   }
 
   @Test
@@ -278,6 +296,23 @@ class CypherChainedCallStreamingTest extends TestHelper {
     try (final ResultSet rs = database.query("opencypher", "MATCH (n:Node) WHERE n.seen RETURN count(*) AS c")) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1000L);
     }
+  }
+
+  @Test
+  void theHeapOfTheRowsHeldAheadOfAWriteIsGivenBackAsTheyAreRead() {
+    final HeapGauge gauge = new HeapGauge();
+    CypherProcedureRegistry.registerOrReplace(gauge);
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+
+    // The second call holds nothing, as it answers no row: what it sees reserved is what the first one still holds
+    database.command("opencypher",
+        "UNWIND range(1, 2000) AS i CALL probe15421.made() YIELD made CALL probe15499.gauge() YIELD made AS other CREATE (:Made)").close();
+
+    assertThat(gauge.reserved).hasSize(2000 * ROWS_PER_CALL);
+    final long whenTheFirstRowIsRead = gauge.reserved.getFirst();
+    assertThat(whenTheFirstRowIsRead).isGreaterThan(100_000L);
+    assertThat(gauge.reserved.get(gauge.reserved.size() / 2)).isLessThan(whenTheFirstRowIsRead * 3 / 4);
+    assertThat(gauge.reserved.getLast()).isLessThan(whenTheFirstRowIsRead / 4);
   }
 
   @Test

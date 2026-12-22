@@ -78,6 +78,13 @@ public class CallStep extends AbstractExecutionStep {
   /** What an invocation held ahead of a write takes beside its rows: the pair, the list of the rows with its array, its iterator. */
   private static final int HELD_INVOCATION_BYTES = 160;
 
+  /** The heap of the invocations read is given back once it reaches this many bytes, not one invocation at a time. */
+  private static final int GIVE_BACK_BYTES = 16 * 1024;
+
+  /** An invocation held ahead of a write: its input row with its rows, and the bytes charged for them. */
+  private record HeldInvocation(Map.Entry<Result, Iterator<?>> pair, long chargedBytes) {
+  }
+
   /** The namespace of an explicit call to a built-in SQL function, {@code CALL sql.abs(-1)}. */
   private static final String SQL_NAMESPACE = "sql";
 
@@ -433,10 +440,11 @@ public class CallStep extends AbstractExecutionStep {
    * #15499). The rows of the last invocation are read as they are handed on, as those of a call that streams are: they are not
    * held behind another's, and the only call of a statement can answer any number of them.
    *
-   * @return the (input row, rows) pairs, each let go of once it is read
+   * @return the (input row, rows) pairs, each let go of once it is read, with the heap charged for it: a later step that holds the
+   * rows charges them itself
    */
   private Iterator<Map.Entry<Result, Iterator<?>>> holdRowsOfEveryInputRow(final CommandContext context, final ResultSet prevResults) {
-    final ArrayDeque<Map.Entry<Result, Iterator<?>>> held = new ArrayDeque<>();
+    final ArrayDeque<HeldInvocation> held = new ArrayDeque<>();
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     if (heldRowsLimit == null)
       heldRowsLimit = OperationHeapLimit.of(context, "procedure call rows ahead of a write");
@@ -452,14 +460,16 @@ public class CallStep extends AbstractExecutionStep {
           continue;
         final Iterator<?> rows = pair.getValue();
         if (rows instanceof CountedRows || !prevResults.hasNext()) {
-          held.add(pair);
+          held.add(new HeldInvocation(pair, 0L));
           continue;
         }
+
+        final long chargedBefore = heldRowsLimit.getChargedBytes();
 
         if (rows == PASS_INPUT_ROW) {
           heldRowsLimit.check(++rowsHeld);
           inputRowsLimit.chargeElement(pair.getKey(), HELD_INVOCATION_BYTES);
-          held.add(pair);
+          held.add(new HeldInvocation(pair, heldRowsLimit.getChargedBytes() - chargedBefore));
           continue;
         }
 
@@ -482,7 +492,7 @@ public class CallStep extends AbstractExecutionStep {
         }
         heldRowsLimit.check(rowsHeld);
         inputRowsLimit.chargeElement(pair.getKey(), HELD_INVOCATION_BYTES);
-        held.add(Map.entry(pair.getKey(), read.iterator()));
+        held.add(new HeldInvocation(Map.entry(pair.getKey(), read.iterator()), heldRowsLimit.getChargedBytes() - chargedBefore));
       }
     } catch (final RuntimeException e) {
       held.clear();
@@ -494,6 +504,10 @@ public class CallStep extends AbstractExecutionStep {
     }
 
     return new Iterator<>() {
+      // The invocation being read, and those read before it whose heap was not given back yet
+      private long bytesInUse = 0;
+      private long bytesRead  = 0;
+
       @Override
       public boolean hasNext() {
         return !held.isEmpty();
@@ -501,7 +515,15 @@ public class CallStep extends AbstractExecutionStep {
 
       @Override
       public Map.Entry<Result, Iterator<?>> next() {
-        return held.remove();
+        // Asked for once the rows of the invocation before were all read
+        final HeldInvocation next = held.remove();
+        bytesRead += bytesInUse;
+        bytesInUse = next.chargedBytes();
+        if (bytesRead >= GIVE_BACK_BYTES) {
+          heldRowsLimit.release(bytesRead);
+          bytesRead = 0;
+        }
+        return next.pair();
       }
     };
   }
