@@ -179,6 +179,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("gremlin/LightweightEdges#exist", GRAPH_INTERNAL),
       Map.entry("gremlin/LightweightEdges#lightweightTypeNames", GRAPH_INTERNAL),
       // IMPORT / EXPORT / CLIENTS
+      Map.entry("gremlin/integration/importer/format/GraphSONImporterFormat#typeNames",
+          "an import: collects the names of the types the target had before it, to tell an embedded document of a known type from a "
+              + "plain map (issue #14830): describes no type to the caller"),
       Map.entry("integration/exporter/format/JsonlExporterFormat#exportDatabase", IMPORT_EXPORT),
       Map.entry("integration/importer/format/AbstractImporterFormat#countRecordsOfKind", IMPORT_EXPORT),
       Map.entry("integration/importer/format/CSVImporterFormat#findVertexByKey", IMPORT_EXPORT),
