@@ -18,14 +18,23 @@
  */
 package com.arcadedb.query.opencypher.paths;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.InternalResultSet;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -177,19 +186,91 @@ class BothPathsTest extends TestHelper {
   /** The two C have the same content, and so do the relationships: only the node each one starts from tells the graphs apart. */
   @Test
   void aRelationshipOnAnotherNodeOfTheSameContentIsAMismatch() {
-    final Consumer<Database> fixture = database -> {
-      pairs(database);
-      database.transaction(() -> {
-        database.newVertex("C").save();
-        database.newVertex("C").save();
-      });
-    };
-    final Outcome outcome = compareWrites(fixture, "MATCH (c:C) MATCH (b:B {id: 1}) CREATE (c)-[:S]->(b)", database -> {
+    final Outcome outcome = compareWrites(BothPathsTest::pairsAndTwins, "MATCH (c:C) MATCH (b:B {id: 1}) CREATE (c)-[:S]->(b)", database -> {
       final String first = database.iterateType("C", false).next().getIdentity().toString();
       return "MATCH (c:C) WHERE id(c) = '" + first + "' MATCH (b:B {id: 1}) CREATE (c)-[:S]->(b), (c)-[:S]->(b)";
     });
     assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.MISMATCH);
     assertThat(outcome.detail()).contains("graphs differ");
+  }
+
+  /** Each of the two C has one relationship in and one out in both graphs: to itself in one, to the other C in the other one. */
+  @Test
+  void aLoopIsNotARelationshipToAnotherNodeOfTheSameContent() {
+    final String crossed = "MATCH (c:C), (d:C) WHERE id(c) <> id(d) CREATE (c)-[:S]->(d)";
+    final Outcome loops = compareWrites(BothPathsTest::pairsAndTwins, "MATCH (c:C) CREATE (c)-[:S]->(c)", database -> crossed);
+    assertThat(loops.verdict()).as(loops.detail()).isEqualTo(Verdict.MISMATCH);
+    assertThat(loops.detail()).contains("graphs differ");
+    final Outcome same = compareWrites(BothPathsTest::pairsAndTwins, crossed, database -> crossed);
+    assertThat(same.verdict()).as(same.detail()).isEqualTo(Verdict.AGREE);
+  }
+
+  @Test
+  void tooManyLinkedNodesOfTheSameContentAreRefused() {
+    database.transaction(() -> {
+      database.newVertex("A").save();
+      database.newVertex("A").save();
+    });
+    database.command("opencypher", "MATCH (c:A), (d:A) WHERE c.id IS NULL AND d.id IS NULL AND id(c) <> id(d) CREATE (c)-[:R]->(d)").close();
+    final GraphSnapshot graph = GraphSnapshot.of(database);
+    assertThat(new GraphSnapshot.Comparison(graph, graph).sameGraph()).isTrue();
+    assertThatThrownBy(() -> new GraphSnapshot.Comparison(graph, graph, 0).sameGraph()).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("give the nodes an id");
+  }
+
+  /** Nothing tells which of the two C a row holds, so two paths that return another one cannot be told apart either. */
+  @Test
+  void aRowWithOneOfTwoNodesOfTheSameContentIsRefused() {
+    assertThatThrownBy(() -> compareWrites(BothPathsTest::pairsAndTwins, "MATCH (c:C) MATCH (a:A {id: 1}) SET a.x = 1 RETURN c",
+        database -> "MATCH (c:C) MATCH (a:A {id: 1}) SET a.x = 1 RETURN c")).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("give the nodes and relationships an id");
+  }
+
+  /** The relationship is still there and still names its two ends, but a MATCH from one of them no longer finds it. */
+  @Test
+  void aRelationshipANodeNoLongerListsIsAMismatch() {
+    for (final Vertex.DIRECTION direction : new Vertex.DIRECTION[] { Vertex.DIRECTION.OUT, Vertex.DIRECTION.IN }) {
+      final Outcome outcome = compareWrites(BothPathsTest::pairs, "MATCH (a:A) SET a.x = 1", database -> {
+        final String type = direction == Vertex.DIRECTION.OUT ? "A" : "B";
+        final VertexInternal node = (VertexInternal) database.iterateType(type, false).next().asVertex().modify();
+        if (direction == Vertex.DIRECTION.OUT)
+          node.setOutEdgesHeadChunk(null);
+        else
+          node.setInEdgesHeadChunk(null);
+        ((MutableVertex) node).save();
+        return "MATCH (a:A) SET a.x = 1";
+      });
+      assertThat(outcome.verdict()).as("%s: %s", direction, outcome.detail()).isEqualTo(Verdict.MISMATCH);
+      assertThat(outcome.detail()).contains("graphs differ");
+    }
+  }
+
+  /** The graph is the same, and the row holds the right node, but as it was before the statement. */
+  @Test
+  void aRowWithANodeAsItWasBeforeTheWriteIsAMismatch() {
+    final String query = "MATCH (a:A {id: 1}) SET a.x = 1 RETURN a";
+    final CypherStatement statement = new Cypher25AntlrParser().parse(query);
+    final Outcome outcome = BothPaths.compareWrites(BothPathsTest::pairs, query, Map.of(),
+        database -> new CypherExecutionPlanner(database, statement, Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(), query) {
+          @Override
+          public CypherExecutionPlan createExecutionPlan(final ContextConfiguration configuration) {
+            return new CypherExecutionPlan(database, statement, Map.of(), configuration,
+                super.createExecutionPlan(configuration).getPhysicalPlan(), OpenCypherQueryEngine.getExpressionEvaluator()) {
+              @Override
+              public ResultSet execute(final CommandContext outerContext) {
+                final Vertex before = database.iterateType("A", false).next().asVertex();
+                assertThat(before.getInteger("id")).isEqualTo(1);
+                super.execute(outerContext).close();
+                assertThat(before.has("x")).isFalse();
+                final InternalResultSet rows = new InternalResultSet();
+                rows.add(new ResultInternal(Map.of("a", before)));
+                return rows;
+              }
+            };
+          }
+        });
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.MISMATCH);
+    assertThat(outcome.detail()).doesNotContain("graphs differ");
   }
 
   /** The record IDs of the nodes a path creates follow the order it creates them in: neither the graph nor the rows depend on it. */
@@ -247,6 +328,15 @@ class BothPathsTest extends TestHelper {
     database.transaction(() -> {
       for (int i = 1; i <= 3; i++)
         database.newVertex("A").set("id", i).save().newEdge("R", database.newVertex("B").set("id", i).save()).save();
+    });
+  }
+
+  /** {@link #pairs}, and two nodes C without properties. */
+  private static void pairsAndTwins(final Database database) {
+    pairs(database);
+    database.transaction(() -> {
+      database.newVertex("C").save();
+      database.newVertex("C").save();
     });
   }
 

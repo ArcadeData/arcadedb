@@ -112,9 +112,11 @@ public final class BothPaths {
   /**
    * {@link #compare(DatabaseInternal, String, Map)} for a statement that writes: each path runs on a database of its own, built by
    * the fixture, in a transaction of its own that is committed at the end. The rows are compared as for a read, a record in them by
-   * its place in the graph and not by its record ID, then the graphs the two paths left ({@link GraphSnapshot}).
+   * its place in the graph and the type and properties the row shows, not by its record ID, then the graphs the two paths left
+   * ({@link GraphSnapshot}).
    * <p>
-   * The fixture has to build the same graph each time, and commit it.
+   * The fixture has to build the same graph each time, and commit it. The plan runs without the existence checks the engine defers to
+   * the end of a statement, so a node created without a mandatory property fails at once.
    */
   public static Outcome compareWrites(final Consumer<Database> fixture, final String query, final Map<String, Object> parameters) {
     final Map<String, Object> params = parameters != null ? parameters : Map.of();
@@ -404,7 +406,9 @@ public final class BothPaths {
         final CypherExecutionPlan plan = planner.apply(database).createExecutionPlan(database.getConfiguration());
         if (!compared.test(plan))
           return false;
-        final List<Map<String, Object>> answered = rows(plan, null);
+        final List<Map<String, Object>> answered = new ArrayList<>();
+        for (final Map<String, Object> row : rows(plan, null))
+          answered.add(RowComparison.asRead(row));
         database.commit();
         rows = answered;
       } catch (final RuntimeException e) {

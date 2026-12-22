@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 
 import java.lang.reflect.Array;
@@ -130,14 +131,14 @@ final class RowComparison {
       return normalize(document.toMap(false), listsOrdered, identity);
     if (value instanceof Identifiable identifiable)
       return identity.apply(identifiable);
+    if (value instanceof ReturnedRecord returned)
+      return List.of(identity.apply(returned.rid()), returned.content());
+    if (value instanceof ReturnedPath path)
+      return new ReturnedPath((List<?>) normalize(path.elements(), true, identity));
     if (value instanceof TraversalPath path) {
-      final List<Object> elements = new ArrayList<>();
-      elements.add("path");
-      for (final Object vertex : path.getVertices())
-        elements.add(normalize(vertex, true, identity));
-      for (final Object edge : path.getEdges())
-        elements.add(normalize(edge, true, identity));
-      return elements;
+      final List<Object> elements = new ArrayList<>(path.getVertices());
+      elements.addAll(path.getEdges());
+      return new ReturnedPath((List<?>) normalize(elements, true, identity));
     }
     if (value instanceof Map<?, ?> map) {
       final Map<Object, Object> normalized = new HashMap<>();
@@ -169,6 +170,24 @@ final class RowComparison {
     if (value instanceof Float f)
       return f.doubleValue();
     return value;
+  }
+
+  /**
+   * A row as it is read, to be compared later: a record in it, also in a list, a map or a path, becomes a {@link ReturnedRecord}, so
+   * that a later write to the record does not change the row.
+   */
+  @SuppressWarnings("unchecked")
+  static Map<String, Object> asRead(final Map<String, Object> row) {
+    return (Map<String, Object>) normalize(row, true,
+        record -> new ReturnedRecord(record.getIdentity(), GraphSnapshot.content(record)));
+  }
+
+  /** A record of a row, with the type and properties the row shows. */
+  private record ReturnedRecord(RID rid, Object content) {
+  }
+
+  /** The nodes, then the relationships of a path of a row, whose order counts in every statement. */
+  private record ReturnedPath(List<?> elements) {
   }
 
   /** A list compared without its order: each element with the number of times it occurs. */

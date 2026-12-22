@@ -19,8 +19,10 @@
 package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.Labels;
@@ -29,42 +31,66 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
  * Every node and relationship of a database at one moment, to compare the graphs two databases hold after a statement that writes
  * (#15799). Two snapshots of one database are equal when nothing changed in between, record IDs included. Two databases are compared
- * with {@link Comparison}, by content.
+ * with {@link Comparison}, by content. A
+ * number compares by value, whatever the numeric type it is stored as.
  *
  * @param nodes the labels and properties of each node, by record ID
  */
 record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships) {
 
-  /** A relationship: its record ID, its type and properties, and the record IDs of its two ends. */
+  /**
+   * A relationship as its record has it, or as one of its two nodes lists it: a traversal reads the lists and a scan the records, so a
+   * snapshot holds all three. Its record ID, its type and properties, and the record IDs of its two ends.
+   */
   record Relationship(String rid, Object content, String from, String to) {
   }
 
   static GraphSnapshot of(final Database database) {
     final Map<String, Object> nodes = new HashMap<>();
-    final List<Relationship> relationships = new ArrayList<>();
+    final List<Relationship> records = new ArrayList<>();
+    final List<Relationship> listed = new ArrayList<>();
     for (final DocumentType type : database.getSchema().getTypes()) {
       if (!(type instanceof VertexType) && !(type instanceof EdgeType))
         continue;
-      for (final Iterator<Record> records = database.iterateType(type.getName(), false); records.hasNext(); ) {
-        final Record record = records.next();
-        if (record instanceof Vertex vertex)
-          nodes.put(rid(vertex), List.of(Labels.getLabels(vertex), properties(vertex.propertiesAsMap())));
-        else if (record instanceof Edge edge)
-          relationships.add(new Relationship(rid(edge), List.of(edge.getTypeName(), properties(edge.propertiesAsMap())),
-              rid(edge.getOut()), rid(edge.getIn())));
+      for (final Iterator<Record> iterator = database.iterateType(type.getName(), false); iterator.hasNext(); ) {
+        final Record record = iterator.next();
+        if (record instanceof Vertex vertex) {
+          nodes.put(rid(vertex), content(vertex));
+          for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
+            listed.add(new Relationship(rid(edge), List.of("listed as outgoing", content(edge)), rid(vertex), rid(edge.getIn())));
+          for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.IN))
+            listed.add(new Relationship(rid(edge), List.of("listed as incoming", content(edge)), rid(edge.getOut()), rid(vertex)));
+        } else if (record instanceof Edge edge)
+          records.add(new Relationship(rid(edge), content(edge), rid(edge.getOut()), rid(edge.getIn())));
       }
     }
-    return new GraphSnapshot(nodes, relationships);
+    records.addAll(listed);
+    return new GraphSnapshot(nodes, records);
+  }
+
+  /** The labels and properties of a node, the type and properties of another record, as the record given shows them. */
+  static Object content(final Identifiable record) {
+    if (!(record instanceof Document document))
+      return "a record ID";
+    try {
+      return List.of(document instanceof Vertex vertex ? Labels.getLabels(vertex) : document.getTypeName(),
+          properties(document.propertiesAsMap()));
+    } catch (final RecordNotFoundException e) {
+      return "deleted before it was read";
+    }
   }
 
   private static Object properties(final Map<String, Object> properties) {
@@ -77,59 +103,129 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
 
   /**
    * The nodes of two graphs told apart by content: their labels and properties, then the relationships they hold and the nodes at the
-   * other end of them, as far as that goes on telling nodes apart (colour refinement). So two nodes with the same properties are
-   * still two nodes when their relationships differ. What it cannot tell apart are graphs whose nodes all have the same content and
-   * the same number of relationships, such as two rings of three nodes and one of six: a fixture gives its nodes an id.
+   * other end of them, as far as that goes on telling nodes apart (colour refinement). Nodes that are still tied then are paired one
+   * by one, until a pairing makes the two graphs the same or none does. A graph with too many of them to try is refused, and so is a
+   * row that holds one of them: a fixture gives its nodes an id.
    */
   static final class Comparison {
-    private final GraphSnapshot        legacy;
-    private final GraphSnapshot        optimized;
-    /** The number of each node, the same for nodes that cannot be told apart, in either graph. */
-    private       Map<String, Integer> legacyNodes;
-    private       Map<String, Integer> optimizedNodes;
+    /** How many pairs of tied nodes are tried before the graphs are refused. */
+    private static final int MAX_PAIRS = 1_000;
+    /** The number of a node paired by hand: refining gives the pair a number of its own. */
+    private static final int PAIRED    = -2;
 
-    Comparison(final GraphSnapshot legacy, final GraphSnapshot optimized) {
-      this.legacy = legacy;
-      this.optimized = optimized;
+    private final GraphSnapshot legacy;
+    private final GraphSnapshot optimized;
+    private final Numbers       numbers;
+    private       int           pairsLeft;
 
-      final Map<Object, Integer> contents = new HashMap<>();
-      legacyNodes = number(legacy.nodes, contents);
-      optimizedNodes = number(optimized.nodes, contents);
-      int told = 0;
-      for (int now = contents.size(); now > told; ) {
-        told = now;
-        final Map<Object, Integer> surroundings = new HashMap<>();
-        legacyNodes = number(surroundings(legacy, legacyNodes), surroundings);
-        optimizedNodes = number(surroundings(optimized, optimizedNodes), surroundings);
-        now = surroundings.size();
+    /** The number of each node of the two graphs, the same for nodes that cannot be told apart, in either graph. */
+    private record Numbers(Map<String, Integer> legacy, Map<String, Integer> optimized) {
+      private int count() {
+        final Set<Integer> distinct = new HashSet<>(legacy.values());
+        distinct.addAll(optimized.values());
+        return distinct.size();
       }
     }
 
+    Comparison(final GraphSnapshot legacy, final GraphSnapshot optimized) {
+      this(legacy, optimized, MAX_PAIRS);
+    }
+
+    Comparison(final GraphSnapshot legacy, final GraphSnapshot optimized, final int maxPairs) {
+      this.legacy = legacy;
+      this.optimized = optimized;
+      this.pairsLeft = maxPairs;
+      final Map<Object, Integer> contents = new HashMap<>();
+      numbers = refine(new Numbers(number(legacy.nodes, contents), number(optimized.nodes, contents)));
+    }
+
+    /**
+     * Whether the two graphs are the same.
+     *
+     * @throws IllegalArgumentException when they hold too many tied nodes to tell
+     */
     boolean sameGraph() {
-      return RowComparison.sameMultiset(new ArrayList<>(legacyNodes.values()), new ArrayList<>(optimizedNodes.values()))
-          && RowComparison.sameMultiset(relationships(legacy, legacyNodes), relationships(optimized, optimizedNodes));
+      return sameGraph(numbers);
+    }
+
+    private boolean sameGraph(final Numbers numbers) {
+      if (!RowComparison.sameMultiset(new ArrayList<>(numbers.legacy.values()), new ArrayList<>(numbers.optimized.values()))
+          || !RowComparison.sameMultiset(relationships(legacy, numbers.legacy), relationships(optimized, numbers.optimized)))
+        return false;
+      final String tied = tiedToATiedNode(numbers.legacy);
+      if (tied == null)
+        return true;
+      final Integer number = numbers.legacy.get(tied);
+      for (final Map.Entry<String, Integer> candidate : numbers.optimized.entrySet())
+        if (candidate.getValue().equals(number)) {
+          if (pairsLeft-- <= 0)
+            throw new IllegalArgumentException(
+                "too many nodes of the same content are linked to each other to compare the graphs: give the nodes an id");
+          final Map<String, Integer> pairedLegacy = new HashMap<>(numbers.legacy);
+          final Map<String, Integer> pairedOptimized = new HashMap<>(numbers.optimized);
+          pairedLegacy.put(tied, PAIRED);
+          pairedOptimized.put(candidate.getKey(), PAIRED);
+          if (sameGraph(refine(new Numbers(pairedLegacy, pairedOptimized))))
+            return true;
+        }
+      return false;
+    }
+
+    /**
+     * A node of the legacy graph that shares its number and has a relationship with a node that shares its own, null without one.
+     * Without one, tied nodes hold the same relationships to the same nodes, so that any way to pair them gives the same graph.
+     */
+    private String tiedToATiedNode(final Map<String, Integer> numbers) {
+      final Map<Integer, Integer> sharing = new HashMap<>();
+      for (final Integer number : numbers.values())
+        sharing.merge(number, 1, Integer::sum);
+      for (final Relationship relationship : legacy.relationships)
+        if (sharing.getOrDefault(numberOf(relationship.from, numbers), 0) > 1
+            && sharing.getOrDefault(numberOf(relationship.to, numbers), 0) > 1)
+          return relationship.from;
+      return null;
+    }
+
+    private Numbers refine(final Numbers start) {
+      Numbers numbers = start;
+      for (int told = 0; numbers.count() > told; ) {
+        told = numbers.count();
+        final Map<Object, Integer> surroundings = new HashMap<>();
+        numbers = new Numbers(number(surroundings(legacy, numbers.legacy), surroundings),
+            number(surroundings(optimized, numbers.optimized), surroundings));
+      }
+      return numbers;
     }
 
     /**
      * What stands for a record in the legacy graph, equal to what {@link #inOptimized} answers for the same record of the other one:
      * the number of a node, the content of a relationship and the numbers of its ends. Null for a record the graph does not hold.
+     *
+     * @throws IllegalArgumentException when the graph holds another node, or another relationship, that is equal to the record
      */
     Object inLegacy(final Identifiable record) {
-      return in(legacy, legacyNodes, rid(record));
+      return in(legacy, numbers.legacy, rid(record));
     }
 
     Object inOptimized(final Identifiable record) {
-      return in(optimized, optimizedNodes, rid(record));
+      return in(optimized, numbers.optimized, rid(record));
     }
 
     private static Object in(final GraphSnapshot graph, final Map<String, Integer> numbers, final String rid) {
       final Integer node = numbers.get(rid);
       if (node != null)
-        return List.of("node", node);
+        return single(node, new ArrayList<>(numbers.values()));
       for (final Relationship relationship : graph.relationships)
         if (relationship.rid.equals(rid))
-          return withEnds(relationship, numbers);
+          return single(withEnds(relationship, numbers), relationships(graph, numbers));
       return null;
+    }
+
+    private static Object single(final Object place, final List<Object> places) {
+      if (Collections.frequency(places, place) > 1)
+        throw new IllegalArgumentException(
+            "a row holds one of several records the graph does not tell apart: give the nodes and relationships an id");
+      return place;
     }
 
     /** What each graph holds and the other does not. */

@@ -188,6 +188,17 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
 
   // What the statement writes
 
+  /** The node of the row is the one the statement wrote, not a copy read before. */
+  @Test
+  void aSetThatReturnsTheNode() {
+    assertPin("""
+        UNWIND [1, 3, 1] AS k
+        MATCH (n:T {id: k}) SET n.x = k RETURN n""",
+        rows("T{id=1, name=t1, v=10, x=1}", "T{id=3, name=t3, v=30, x=3}", "T{id=1, name=t1, v=10, x=1}"),
+        "-T{id=1, name=t1, v=10}", "+T{id=1, name=t1, v=10, x=1}",
+        "-T{id=3, name=t3, v=30}", "+T{id=3, name=t3, v=30, x=3}");
+  }
+
   @Test
   void aSetOfAMap() {
     assertPin("""
@@ -499,7 +510,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     return List.of(rows);
   }
 
-  /** Runs a statement and returns its rows, each one as its values joined by a dash, in the order of its columns. */
+  /** Runs a statement and returns its rows, each one as its values joined by a dash, in the order of its columns, a node as its line. */
   private List<String> run(final String query) {
     final List<String> rows = new ArrayList<>();
     try (final ResultSet rs = database.command("opencypher", query)) {
@@ -507,7 +518,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         final Result row = rs.next();
         final List<String> values = new ArrayList<>();
         for (final String column : row.getPropertyNames())
-          values.add(String.valueOf(row.<Object>getProperty(column)));
+          values.add(row.getProperty(column) instanceof Vertex vertex ? line(vertex) : String.valueOf(row.<Object>getProperty(column)));
         rows.add(String.join("-", values));
       }
     }
@@ -533,13 +544,17 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
       for (final Iterator<Record> records = database.iterateType(type.getName(), false); records.hasNext(); ) {
         final Record record = records.next();
         if (record instanceof Vertex vertex)
-          lines.add(String.join(":", Labels.getLabels(vertex)) + new TreeMap<>(vertex.propertiesAsMap()));
+          lines.add(line(vertex));
         else if (record instanceof Edge edge)
           lines.add(edge.getOutVertex().getString("name") + "-" + edge.getTypeName() + new TreeMap<>(edge.propertiesAsMap()) + "->"
               + edge.getInVertex().getString("name"));
       }
     });
     return lines;
+  }
+
+  private static String line(final Vertex vertex) {
+    return String.join(":", Labels.getLabels(vertex)) + new TreeMap<>(vertex.propertiesAsMap());
   }
 
   private static void fixture(final Database database) {
