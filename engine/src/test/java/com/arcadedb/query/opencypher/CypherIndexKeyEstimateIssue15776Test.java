@@ -213,19 +213,30 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
   }
 
-  /** A text spelling a RID no id can hold is no reason to fail the planning of a statement. */
+  /** A text spelling a RID no id can hold equals no number: neither the planning nor the execution of a statement fails (#15795). */
   @Test
-  void aRidTextNoIdCanEncodeDoesNotFailThePlanning() {
+  void aRidTextNoIdCanEncodeMatchesNothing() {
     database.command("sql", "CREATE VERTEX TYPE N");
     database.command("sql", "CREATE PROPERTY N.num LONG");
     database.command("sql", "CREATE INDEX ON N (num) NOTUNIQUE");
+    database.transaction(() -> {
+      final MutableVertex episode = database.newVertex("Episodic").set("uuid", "epN").save();
+      for (long i = 0; i < 5; i++)
+        episode.newEdge("MENTIONS", database.newVertex("N").set("num", i).save());
+    });
 
     for (final String rid : new String[] { "#99999999:0", "#2147483648:0" }) {
       final String query = "MATCH (e:Episodic)-[:MENTIONS]->(n:N) WHERE n.num IN ['" + rid + "'] RETURN n.num AS num";
 
-      assertThat(explain(STEPS + query, Map.of())).contains("MATCH NODE (e:Episodic)");
-      // nor that of the optimizer
+      // a list of one key, which the node step seeks as any other
+      assertThat(explain(STEPS + query, Map.of())).contains("MATCH NODE (n:N)");
       assertThat(explain("WITH 1 AS one " + query, Map.of())).contains("OPTIMIZED MATCH").contains("NodeIndexSeek(n:N)");
+
+      final String mixed = query.replace("']", "', 3]");
+      for (final String prefix : new String[] { "", STEPS, "WITH 1 AS one " }) {
+        assertThat(column(prefix + query, Map.of(), "num")).as(prefix + query).isEmpty();
+        assertThat(column(prefix + mixed, Map.of(), "num")).as(prefix + mixed).containsExactly(3L);
+      }
     }
   }
 

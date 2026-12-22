@@ -527,7 +527,7 @@ final class DisconnectedPatternJoinPlanner {
           readsLeft = true;
         else
           key = constants.get(property);
-        if (key == null || !IndexNestedLoopJoin.isSeekableKeyType(keyTypes[i]))
+        if (key == null || !IndexNestedLoopJoin.canSeek(keyTypes[i], index.getType()))
           break;
         keys.add(key);
       }

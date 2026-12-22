@@ -134,6 +134,14 @@ class ScanReadAheadBudgetTest {
     assertThat(ScanReadAheadBudget.getLimitBytes()).isEqualTo(Long.MAX_VALUE);
   }
 
+  // Regression: #15315
+  @Test
+  void theDefaultPoolFollowsTheHeap() {
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.reset();
+    final long heapMB = Runtime.getRuntime().maxMemory() / 1024 / 1024;
+    assertThat(GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.getValueAsLong()).isEqualTo(Math.max(16L, Math.min(200L, heapMB / 8)));
+  }
+
   @Test
   void aReservationNobodyReleasedGoesBackWhenItsOwnerIsCollected() {
     final long baseline = ScanReadAheadBudget.getReservedBytes();
