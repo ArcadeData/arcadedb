@@ -20,6 +20,8 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.junit.jupiter.api.AfterEach;
@@ -75,6 +77,32 @@ class ArcadeStateMachineApplyRetryTest {
         throw new ConcurrentModificationException("page version race - please retry");
     }));
     assertThat(calls.get()).isEqualTo(3);
+  }
+
+  /** Issue #15621: a database closed to be reopened is resolved again by the next attempt, so its entry must not quarantine it. */
+  @Test
+  void retriesADatabaseClosedToBeReopened() {
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    final AtomicInteger calls = new AtomicInteger();
+    assertThatNoException().isThrownBy(() -> sm.applyWithRetry(2L, "db", () -> {
+      if (calls.incrementAndGet() < 3)
+        throw new DatabaseIsReopeningException("db");
+    }));
+    assertThat(calls.get()).isEqualTo(3);
+    assertThat(sm.isDatabaseDiverged("db")).isFalse();
+  }
+
+  /** The permanent close keeps its disposition: nothing is about to reopen that instance. */
+  @Test
+  void doesNotRetryADatabaseClosedForGood() {
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    final AtomicInteger calls = new AtomicInteger();
+    assertThatThrownBy(() -> sm.applyWithRetry(2L, "db", () -> {
+      calls.incrementAndGet();
+      throw new DatabaseIsClosedException("db");
+    })).isInstanceOf(ReplicationException.class);
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(sm.isDatabaseDiverged("db")).isTrue();
   }
 
   @Test

@@ -410,32 +410,39 @@ class SqlIndexSelectionTest extends TestHelper {
 
   // Regression: #12281
   /**
-   * A MATCH after an UNWIND is matched by {@code MatchNodeStep}, which seeks per row from the same equality predicates the optimizer
-   * does: the negated inequality has to be one of them there too, or the same statement scans the label once per row.
+   * A MATCH after an UNWIND seeks per row from the same equality predicates as a MATCH of a parameter: the negated inequality has to
+   * be one of them there too, or the same statement scans the label once per row. The optimizer plans it as an index nested loop
+   * join (#15778); behind a CALL subquery it stays on {@code MatchNodeStep}, which must read it the same way.
    */
   @Test
   @SuppressWarnings("unchecked")
   void openCypherSeeksPerRowOnANegatedInequalityOfAnUnwoundValue() {
     createReversedComparisonData();
     final Map<String, Object> params = Map.of("ks", List.of(5, 1999, 2000, 7));
-    final String equality = "UNWIND $ks AS k MATCH (n:V) WHERE n.id = k RETURN n.id AS id";
-    assertThat(profile(equality, params)).as("the per-row lookup reads the index:%n%s", profile(equality, params)).contains("V[id]");
-    // the condition, whether the lookup is a seek, the rows it answers
-    final Object[][] cases = {
-        { "NOT (n.id <> k)", true, List.of(5, 1999, 7) },
-        { "NOT (n.id <> k) AND n.id > 2", true, List.of(5, 1999, 7) },
-        { "NOT (n.id <> k) AND n.id > 6", true, List.of(1999, 7) },
-        // not true of every row: an OR holds where its other side does
-        { "NOT (n.id <> k) OR n.id = 3", false, List.of(5, 3, 1999, 3, 3, 7, 3) } };
-    for (final Object[] testCase : cases) {
-      final String where = (String) testCase[0];
-      final String cypher = "UNWIND $ks AS k MATCH (n:V) WHERE " + where + " RETURN n.id AS id";
-      assertThat(openCypherIds(cypher, params)).as(where).containsExactlyInAnyOrderElementsOf((List<Integer>) testCase[2]);
-      final String profile = profile(cypher, params);
-      if ((boolean) testCase[1])
-        assertThat(profile).as("%s:%n%s", where, profile).contains("V[id]");
-      else
-        assertThat(profile).as("%s:%n%s", where, profile).doesNotContain("V[id]");
+    // the prefix, and what its plan shows: the optimizer, or the steps a CALL subquery in front keeps
+    final String[][] routes = { { "", "OPTIMIZED MATCH" }, { "CALL { RETURN 1 AS one } ", "MATCH NODE" } };
+    for (final String[] route : routes) {
+      final String equality = route[0] + "UNWIND $ks AS k MATCH (n:V) WHERE n.id = k RETURN n.id AS id";
+      final String equalityProfile = profile(equality, params);
+      assertThat(equalityProfile).as("the per-row lookup reads the index:%n%s", equalityProfile).contains(route[1]).contains("V[id]");
+      // the condition, whether the lookup is a seek, the rows it answers
+      final Object[][] cases = {
+          { "NOT (n.id <> k)", true, List.of(5, 1999, 7) },
+          { "NOT (n.id <> k) AND n.id > 2", true, List.of(5, 1999, 7) },
+          { "NOT (n.id <> k) AND n.id > 6", true, List.of(1999, 7) },
+          // not true of every row: an OR holds where its other side does
+          { "NOT (n.id <> k) OR n.id = 3", false, List.of(5, 3, 1999, 3, 3, 7, 3) } };
+      for (final Object[] testCase : cases) {
+        final String where = (String) testCase[0];
+        final String cypher = route[0] + "UNWIND $ks AS k MATCH (n:V) WHERE " + where + " RETURN n.id AS id";
+        assertThat(openCypherIds(cypher, params)).as(where).containsExactlyInAnyOrderElementsOf((List<Integer>) testCase[2]);
+        final String profile = profile(cypher, params);
+        assertThat(profile).as("%s:%n%s", where, profile).contains(route[1]);
+        if ((boolean) testCase[1])
+          assertThat(profile).as("%s:%n%s", where, profile).contains("V[id]");
+        else
+          assertThat(profile).as("%s:%n%s", where, profile).doesNotContain("V[id]");
+      }
     }
   }
 

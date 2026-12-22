@@ -723,10 +723,13 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * The bounded {@code exception} class name is emitted in EVERY mode, exactly as
    * {@code AbstractServerHttpHandler.buildErrorBody} emits it: it is what tells a client WHICH failure this was,
    * and it carries no free-form text.
+   * <p>
+   * WHICH failure is {@link #reportedFailure}'s to say, so the event names the one the JSON error body names for the
+   * same failure (issue #15761).
    */
-  private JSONObject errorEvent(final RuntimeException e) {
+  JSONObject errorEvent(final RuntimeException e) {
     final JSONObject event = new JSONObject().put("status", "error");
-    final Throwable reported = e.getCause() != null ? e.getCause() : e;
+    final Throwable reported = reportedFailure(e);
     event.put("exception", reported.getClass().getName());
     final boolean conceal = isProductionMode();
     if (conceal)
@@ -740,19 +743,40 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       LogManager.instance().log(this, getInternalErrorLogLevel(),
           "Error on a control-plane operation, concealed from the client in production mode", e);
 
-    event.put("message", conceal ? ArcadeDBServer.CONCEALED_ERROR_MESSAGE : failureMessage(e));
+    event.put("message", conceal ? ArcadeDBServer.CONCEALED_ERROR_MESSAGE : failureMessage(e, reported));
     return event;
   }
 
   /**
-   * The message an SSE {@code error} frame carries outside production mode. The control plane wraps a failure
-   * raised inside the restore or import machinery in a {@link CommandExecutionException}, so the cause is the one
-   * that names what actually went wrong - the same message the pre-#7308 handler read straight off
-   * the {@code InvocationTargetException}.
+   * The throwable an SSE {@code error} frame names for a failure of a streamed restore or import.
+   * <p>
+   * It is the one {@link #classifyError} reports for the same failure answered with a status code, whenever a mapping
+   * recognises the failure. The frame used to name the CAUSE of whatever was raised, which is wrong when the raised
+   * exception is the one that carries the meaning: a restore the majority committed, whose last member did not confirm
+   * in time, is a {@code TransactionCommittedRemotelyException} subtype caused by a {@code TimeoutException}. The
+   * buffered request was answered 409 "committed cluster-wide - do not retry" and the streamed one read as a timeout,
+   * with nothing else to go by in production mode, where the message is concealed (issue #15761).
+   * <p>
+   * A failure no mapping recognises - the generic 500 - keeps naming its cause. The control plane wraps what the
+   * restore or import machinery raised in a {@link CommandExecutionException} that says only "Error restoring
+   * database", so the cause is the one that names what actually went wrong - the same failure the pre-#7308 handler
+   * read straight off the {@code InvocationTargetException}. The status is the test because it is what
+   * {@code classifyError} itself looks through a wrapper for.
    */
-  private static String failureMessage(final RuntimeException e) {
-    final Throwable cause = e.getCause();
-    return cause != null && cause.getMessage() != null ? cause.getMessage() : e.getMessage();
+  private Throwable reportedFailure(final RuntimeException e) {
+    final ErrorClassification classification = classifyError(e);
+    if (classification.status() != 500 && classification.reported() != null)
+      return classification.reported();
+    return e.getCause() != null ? e.getCause() : e;
+  }
+
+  /**
+   * The message an SSE {@code error} frame carries outside production mode: the one of the failure the frame names
+   * ({@link #reportedFailure}), so the two fields describe the same failure, or the raised exception's own when that
+   * one has none.
+   */
+  private static String failureMessage(final RuntimeException e, final Throwable reported) {
+    return reported.getMessage() != null ? reported.getMessage() : e.getMessage();
   }
 
   /**

@@ -56,6 +56,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
@@ -1084,16 +1085,33 @@ public class LocalDocumentType implements DocumentType {
    */
   private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
     PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database);
+    FailPoints.hit(FailPoints.TYPE_RENAME_BEFORE_FRAME);
 
     schema.recordFileChanges(() -> {
+      // AGAIN UNDER THE WRITE LOCK, BEFORE A FILE MOVES: A TRUNCATE MAY HAVE CLAIMED AND DROPPED SINCE THE CHECK BEFORE THE FRAME (#14339)
+      schema.checkNoTruncateRunningOn(this, newName);
       final FileManager fileManager = database.getFileManager();
       final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(fileManager);
+      publishDropsInTheWayOfRename(oldName, newName, componentNamesBefore.values());
       // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
       schema.bucketMembershipChanged();
       renameFiles(newName);
       publishRename(fileManager, oldName, newName, componentNamesBefore);
       return null;
     });
+  }
+
+  /**
+   * Publishes the drop of a type of the new name made earlier in the same schema change, before a file takes the name of one of its
+   * files (issue #14339): the schema on disk still describes the dropped type, and a crash would open it on the files of this one, or
+   * find two files for one component and not open at all. {@link LocalTimeSeriesType} does it for the files of its engine.
+   */
+  private void publishDropsInTheWayOfRename(final String oldName, final String newName, final Collection<String> componentNames) {
+    for (final String componentName : componentNames) {
+      final String target = LocalSchema.rebaseComponentName(componentName, oldName, newName, schema.getEncoding());
+      if (target != null)
+        schema.publishDropsInTheWayOf(target);
+    }
   }
 
   /**

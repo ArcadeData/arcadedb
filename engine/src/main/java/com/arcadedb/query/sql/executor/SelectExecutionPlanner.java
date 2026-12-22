@@ -1344,9 +1344,30 @@ public class SelectExecutionPlanner {
       info.flattenedWhereClause = moveFlattenedEqualitiesLeft(info.flattenedWhereClause);
     }
 
+    refuseStarWithAggregation(info, context);
     splitProjectionsForGroupBy(info, context);
     addOrderByProjections(info, context);
     addUnwindProjections(info, context);
+  }
+
+  /**
+   * A {@code *} stands for the fields of one record, while a GROUP BY or an aggregate in the projection collapses records into one row:
+   * there is no single record left to expand. The split carried the {@code *} forward as a column named "*" holding null, and the unsplit
+   * GROUP BY failed with a NullPointerException (#14850). An aggregate only in ORDER BY does not collapse the rows (#8973).
+   */
+  private static void refuseStarWithAggregation(final QueryPlanningInfo info, final CommandContext context) {
+    if (info.projection == null || info.projection.getItems() == null)
+      return;
+
+    boolean hasStar = false;
+    boolean aggregates = info.groupBy != null;
+    for (final ProjectionItem item : info.projection.getItems()) {
+      hasStar |= item.isAll();
+      aggregates |= item.isAggregate(context);
+    }
+    if (hasStar && aggregates)
+      throw new CommandSemanticException(
+          "'*' cannot be projected with GROUP BY or an aggregate function: project the GROUP BY keys and the aggregates");
   }
 
   private static void rewriteIndexChainsAsSubqueries(QueryPlanningInfo info, CommandContext context) {
@@ -2248,12 +2269,17 @@ public class SelectExecutionPlanner {
       final AndBlock ridRangeConditions = extractRidRanges(info.flattenedWhereClause, context);
       if (ridRangeConditions != null && !ridRangeConditions.isEmpty()) {
         info.ridRangeConditions = ridRangeConditions;
+        final int bucketsBeforeRange = filterBuckets.size();
         if (filterBuckets instanceof BucketIdSet byId)
           // by id, as the set holds them (issue #12758)
           filterBuckets = byId.filter(bucketId -> bucketMatchesRidRange(bucketId, ridRangeConditions, context));
         else
           filterBuckets = filterBuckets.stream()
               .filter(x -> clusterMatchesRidRange(x, ridRangeConditions, context.getDatabase(), context)).collect(Collectors.toSet());
+        // Buckets dropped by the value a parameter has in this execution: kept for the next one, the plan would miss the
+        // buckets its own bound names. A plan that dropped none reads every bucket, so it stays good for any value
+        if (filterBuckets.size() < bucketsBeforeRange && !isRidRangeFixed(ridRangeConditions))
+          planDependsOnInputParameters = true;
       }
       handleTypeAsTarget(info.fetchExecutionPlan, filterBuckets, info, context);
     } else if (target.getBucket() != null) {
@@ -2382,6 +2408,14 @@ public class SelectExecutionPlanner {
       }
     }
     return result;
+  }
+
+  /** Whether every bound is written in the statement, so that it has the same value in all its executions. */
+  private static boolean isRidRangeFixed(final AndBlock ridRangeConditions) {
+    for (final BooleanExpression condition : ridRangeConditions.getSubBlocks())
+      if (!((BinaryCondition) condition).getRight().isLiteral())
+        return false;
+    return true;
   }
 
   private boolean isRidRange(final BooleanExpression booleanExpression, final CommandContext context) {
@@ -6024,7 +6058,7 @@ public class SelectExecutionPlanner {
    * read as a reference. Erring here is one-directional by construction: a real {@code $name} always survives the
    * scan, so the answer can only ever be too generous, and too generous costs an optimisation rather than a row.
    * <p>
-   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE reads a variable, which is what
+   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE or projection reads a variable, which is what
    * decides whether the walk depends on the depth a record is reached at (issue #15109). The same one-directional error holds
    * there: too generous costs a re-walk, never a row.
    */
@@ -8665,6 +8699,10 @@ public class SelectExecutionPlanner {
     if (orderByRidAsc != null)
       info.orderApplied = true;
 
+    // The WHERE stays as the filter after the fetch: its @rid bounds only tell the fetch which pages to skip (issue #14290)
+    final List<BooleanExpression> ridBounds = info.flattenedWhereClause != null && info.flattenedWhereClause.size() == 1 ?
+        RidPageRange.boundsOf(info.flattenedWhereClause.getFirst()) : null;
+
     if (buckets.size() == 1) {
       final Bucket parserBucket = buckets.getFirst();
 
@@ -8686,6 +8724,7 @@ public class SelectExecutionPlanner {
         step.setOrder(FetchFromClusterExecutionStep.ORDER_ASC);
       else if (Boolean.FALSE.equals(orderByRidAsc))
         step.setOrder(FetchFromClusterExecutionStep.ORDER_DESC);
+      step.setRidBounds(ridBounds);
       plan.chain(step);
     } else {
       final int[] bucketIds = new int[buckets.size()];
@@ -8708,6 +8747,7 @@ public class SelectExecutionPlanner {
         bucketIds[i] = bucketId;
       }
       final FetchFromClustersExecutionStep step = new FetchFromClustersExecutionStep(bucketIds, context, orderByRidAsc);
+      step.setRidBounds(ridBounds);
       plan.chain(step);
     }
   }
