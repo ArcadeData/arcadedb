@@ -56,6 +56,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
@@ -1084,8 +1085,11 @@ public class LocalDocumentType implements DocumentType {
    */
   private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
     PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database);
+    FailPoints.hit(FailPoints.TYPE_RENAME_BEFORE_FRAME);
 
     schema.recordFileChanges(() -> {
+      // AGAIN UNDER THE WRITE LOCK, BEFORE A FILE MOVES: A TRUNCATE MAY HAVE CLAIMED AND DROPPED SINCE THE CHECK BEFORE THE FRAME (#14339)
+      schema.checkNoTruncateRunningOn(this, newName);
       final FileManager fileManager = database.getFileManager();
       final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(fileManager);
       publishDropsInTheWayOfRename(oldName, newName, componentNamesBefore.values());
