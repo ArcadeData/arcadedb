@@ -534,7 +534,7 @@ final class DisconnectedPatternJoinPlanner {
 
     final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
     final long typeRows = Math.max(1, statisticsProvider.getCardinality(label));
-    final long rowsPerSeek = bestUnique ? 1 : Math.max(1, (long) (typeRows * Math.pow(CostModel.SELECTIVITY_EQUALITY, bestKeys.length)));
+    final long rowsPerSeek = bestUnique ? 1 : statisticsProvider.estimateRowsPerKey(bestIndex.getIndexName(), bestKeys.length, typeRows);
     final double seeks = CostModel.saturatingMultiply(leftRows,
         CostModel.INDEX_SEEK_COST + rowsPerSeek * CostModel.INDEX_LOOKUP_COST_PER_ROW);
     return new JoinChoice(left, right, Strategy.INDEX_NESTED_LOOP, CostModel.saturatingAdd(left.operator.getEstimatedCost(), seeks),

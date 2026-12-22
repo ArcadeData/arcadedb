@@ -1080,7 +1080,7 @@ public class BoltNetworkExecutor extends Thread {
         // ProcedureNotFound as outside READ mode and as Neo4j answers it, by the failure handling below (issue #13564). Only
         // on this way out, and from the cached parse: a statement whose names all resolve is refused as before
         OpenCypherQueryEngine.checkCalledNamesResolve(
-            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database);
+            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database, query);
         stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
@@ -1177,7 +1177,7 @@ public class BoltNetworkExecutor extends Thread {
       closeFailedRun(stream, admission);
       final String parseMsg = failureText(e, "Query parsing error");
       // Through the category, as the system-query catch does (issue #10553)
-      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), clientMessage(parseMsg, e), e);
+      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), clientMessage(parseMsg, e, query), e);
       state = State.FAILED;
     } catch (final Exception e) {
       closeFailedRun(stream, admission);
@@ -1191,7 +1191,7 @@ public class BoltNetworkExecutor extends Thread {
       // so log them at FINE to avoid flooding WARNING with normal, recoverable flow; genuine errors stay WARNING.
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT query error", e);
       final String errorMsg = failureText(e, "Database error");
-      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
+      sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg, e, query), e);
       state = State.FAILED;
     } catch (final StackOverflowError e) {
       // A statement whose evaluation needs more stack than the thread has is a failed statement like any other: released first,
@@ -2658,7 +2658,16 @@ public class BoltNetworkExecutor extends Thread {
    * refused credential, a database name) does not go through here.
    */
   private String clientMessage(final String message, final Throwable cause) {
-    return ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(server), this, "BOLT", message, cause);
+    return clientMessage(message, cause, null);
+  }
+
+  /**
+   * {@link #clientMessage(String, Throwable)} for the failure of {@code statement}, the text a RUN handed the engine: the refusal of
+   * that statement at compilation (a syntax error, an unknown function or procedure, an undefined variable) is answered in full in
+   * every mode (issue #15765). It names the client's own text, which is what it needs to fix it.
+   */
+  private String clientMessage(final String message, final Throwable cause, final String statement) {
+    return ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(server, cause, statement), this, "BOLT", message, cause);
   }
 
   /** {@link #withLeaderRedirect(String, Throwable, HAServerPlugin)} against this server's cluster view. */
@@ -2692,6 +2701,11 @@ public class BoltNetworkExecutor extends Thread {
   /** {@link #clientMessage} for a failure the handler has already logged with its stack trace: nothing is logged twice. */
   private String loggedClientMessage(final String message) {
     return ErrorConcealment.loggedClientMessage(ErrorConcealment.isConcealing(server), message);
+  }
+
+  /** {@link #loggedClientMessage(String)} for the failure of {@code statement}: see {@link #clientMessage(String, Throwable, String)}. */
+  private String loggedClientMessage(final String message, final Throwable cause, final String statement) {
+    return ErrorConcealment.loggedClientMessage(ErrorConcealment.isConcealing(server, cause, statement), message);
   }
 
   /**

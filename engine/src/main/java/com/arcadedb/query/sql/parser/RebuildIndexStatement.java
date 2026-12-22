@@ -561,9 +561,12 @@ public class RebuildIndexStatement extends DDLStatement {
             // Preserve the logical index's own name (issue #5791, follow-up to #4732/#4139): without this the
             // builder falls back to the auto-derived "typeName[properties]" form, so a REBUILD silently renames
             // any explicitly-named index and every SEARCH_INDEX / name-based lookup against the old name breaks.
+            //
+            // A replay of the type's own index: an index a super type declares on the same properties (the type was linked to it after
+            // its index was created) must not refuse it once the own index is dropped, or the type loses it (issue #15279)
             created[0] = database.getSchema().buildTypeIndex(typeName, propertyNames.toArray(new String[propertyNames.size()]))
-                .withType(type).withUnique(unique).withPageSize(pageSize).withCallback(buildCallback).withBatchSize(batchSize)
-                .withMaxAttempts(maxAttempts).withNullStrategy(strategy)
+                .withType(type).withReplayOfOwnIndex(true).withUnique(unique).withPageSize(pageSize).withCallback(buildCallback)
+                .withBatchSize(batchSize).withMaxAttempts(maxAttempts).withNullStrategy(strategy)
                 .withMetadata(rebuildMetadata)
                 .withIndexName(idx.getName())
                 .create();

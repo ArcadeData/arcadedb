@@ -148,7 +148,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static final Set<Integer> STATEMENT_ERROR_CODES           = Set.of(ErrorCode.BadValue.getValue(), ErrorCode.FailedToParse.getValue(),
       TYPE_MISMATCH, PATH_NOT_VIABLE, IMMUTABLE_FIELD, DOCUMENT_VALIDATION_FAILURE, NOT_IMPLEMENTED, ErrorCode.DuplicateKey.getValue(),
       MALFORMED_LOGICAL_OPERATOR, CONFLICTING_UPDATE_OPERATORS, MongoUpdatePaths.EMPTY_FIELD_NAME, MongoUpdatePaths.DOLLAR_PREFIXED_FIELD_NAME,
-      ErrorCode.NotSingleValueField.getValue());
+      ErrorCode.NotSingleValueField.getValue(), ErrorCode.CannotIndexParallelArrays.getValue());
 
   // THE INSTANCE THE SERVER SERVES UNDER THIS NAME: REPLACED BY bind() WHEN A RESTORE, A CLOSE + OPEN OR A DROP + CREATE SWAPS IT
   protected volatile Database                        database;
@@ -749,11 +749,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * The pipeline of an aggregate command with its regular expressions bounded by {@code arcadedb.command.regexTimeout}, one budget
-   * for the whole command (#9164).
+   * The pipeline of an aggregate command as the library runs it: its regular expressions bounded by {@code arcadedb.command.regexTimeout},
+   * one budget for the whole command (#9164), its array literals made into expressions the library evaluates (#15556), and its
+   * {@code $map}, {@code $filter} and {@code $reduce} reading the elements they iterate as values (#15635). The literals go first:
+   * each one becomes a {@code $map}, which the last step rewrites as any other.
    */
   private List<Document> boundedPipeline(final Object pipeline) {
-    return MongoFilter.boundPipeline(Aggregation.parse(Aggregation.parse(pipeline)), MongoFilter.RegexBudget.ofAggregation(database));
+    return MongoArrayIteration.safe(MongoArrayLiterals.evaluated(
+        MongoFilter.boundPipeline(Aggregation.parse(Aggregation.parse(pipeline)), MongoFilter.RegexBudget.ofAggregation(database))));
   }
 
   private static boolean startsWithChangeStream(final Object pipeline) {
@@ -990,20 +993,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final String[] propertyNames = key.keySet().toArray(new String[0]);
 
     if (Utils.isTrue(index.get("unique"))) {
-      // a unique index is built on the derived key of its fields (issue #12073): an index on the fields themselves converts every
-      // value to one key type, so 1 and "1" would be one key. The documents already stored get their keys first, under the
-      // collection's exclusive lock so no write of the plugin goes in between
-      final String property = MongoKeys.propertyOf(propertyNames);
+      // a unique index is built on the derived keys of its fields (issue #12073): an index on the fields themselves converts every
+      // value to one key type, so 1 and "1" would be one key, and takes an array as one value. The documents already stored get
+      // their keys first, under the collection's exclusive lock so no write of the plugin goes in between
       // before the exclusive lock is asked for: building an index is a schema change, as it is for the other indexes
       ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
       final Lock lock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).writeLock();
       lock.lock();
       try {
         // the unique index of the _id is the one every collection has, built on its own key
-        if (MongoKeys.ID_KEY.equals(property))
+        if (propertyNames.length == 1 && "_id".equals(propertyNames[0]))
           MongoDBCollectionWrapper.ensureIdIndex(database, collectionName);
         else
-          MongoDBCollectionWrapper.ensureUniqueKeyIndex(database, collectionName, property, propertyNames);
+          MongoDBCollectionWrapper.ensureUniqueKeyIndex(database, collectionName, propertyNames);
       } finally {
         lock.unlock();
       }
@@ -1960,7 +1962,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     // in turn: only identities are held on the heap, not every matching document. An update of one record selects again, a few times,
     // when its candidate stopped matching since the selection while another record still matches. A candidate that still matched
     // but whose update a listener vetoed is not retried: selecting again would find it again and ask the listener again
-    final List<String[]> unique = MongoKeys.uniquePaths(database.getSchema().getType(collectionName));
+    final List<MongoKeys.UniqueKey> unique = MongoKeys.uniquePaths(database.getSchema().getType(collectionName));
     UpdateCount count = UpdateCount.NONE;
     for (int attempt = 0; attempt < (multi ? 1 : SINGLE_RECORD_ATTEMPTS); attempt++) {
       final List<RID> rids = filter.select(database, collectionName, multi ? 0 : 1);
@@ -1971,7 +1973,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return count;
   }
 
-  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u, final List<String[]> unique) {
+  private UpdateCount updateRecords(final List<RID> rids, final MongoFilter filter, final Document u, final List<MongoKeys.UniqueKey> unique) {
     final boolean replacement = isReplacement(u);
     // the top-level properties the operators touch: only their values can change
     final String[] touched = replacement ? null : touchedProperties(u);

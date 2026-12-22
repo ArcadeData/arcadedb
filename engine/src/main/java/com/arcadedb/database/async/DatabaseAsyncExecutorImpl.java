@@ -830,7 +830,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     void commitBatch(final boolean currentUseWAL, final WALFile.FlushType currentSync,
         final boolean beginFreshTransaction) {
       final ContextConfiguration configuration = database.getConfiguration();
-      final int maxRetries = configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+      // The retries after the first run, so a negative value is no retry: the commit is always attempted once. Bounded by the raw
+      // value, the loop ran zero times for a negative one and abandoned every batch without trying to commit it (#15574)
+      final int maxRetries = Math.max(0, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES));
       final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
       Throwable lastFailure = null;
 
@@ -1382,20 +1384,30 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    *
    * @param database the database the index belongs to, whichever wrapper it is served through
    * @param index    the index that crossed its compaction threshold
+   *
+   * @return what {@link #compact(IndexInternal)} returns, {@code true} when the database is closing: nothing to ask again then
    */
-  public static void compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
+  public static boolean compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
     // The embedded instance, as Profiler does: scheduling background work of the engine is not a client request, so the
     // client gates of the wrappers do not apply to it
     if (database.getEmbedded() instanceof final LocalDatabase local) {
       final DatabaseAsyncExecutorImpl executor = local.getAsyncUnlessClosing();
       if (executor != null)
-        executor.compact(index);
+        return executor.compact(index);
     }
+    return true;
   }
 
-  public void compact(final IndexInternal index) {
+  /**
+   * @return {@code false} when the compaction of the index is not going to run and asking again later can change that: the queue of
+   * the worker is full, the executor is shut down, or the index refused (a backup suspends the flush, or a compaction is scheduled but
+   * not running yet). {@code true} when it is queued now, or when one is already running, which is the compaction asked for
+   */
+  public boolean compact(final IndexInternal index) {
     if (!index.scheduleCompaction())
-      return;
+      // Decided from the index, not from the suspension read again: a backup that resumes after the refusal would answer that a
+      // compaction runs when none does. A compaction that ends in between answers false, which only costs a repeat
+      return index.isCompacting();
 
     // scheduleCompaction() has reserved the index (AVAILABLE -> COMPACTION_SCHEDULED) and only the compaction
     // itself gives that back. So when nothing is going to run it, hand it back here: a full worker queue answers
@@ -1433,6 +1445,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
         index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
             IndexInternal.INDEX_STATUS.AVAILABLE);
     }
+    return scheduled;
   }
 
   /**

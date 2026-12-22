@@ -703,21 +703,26 @@ class CypherIndexSeekPlanningTest {
     /**
      * Regression for the review of this fix: a composite-index seek that only pins the leading column (a prefix
      * range, not a single-entry lookup) must not be costed as if the whole key had been resolved. The row estimate
-     * for the prefix-only seek (id alone, {@code selectivity=0.1}) must be strictly higher than for the same
-     * predicate with both columns bound (id + tag, {@code selectivity=0.001}) - both queries visit the same two
-     * types (Echo6397, Foxtrot6397; 40 total rows), so the difference isolates the selectivity the planner picked.
+     * for the prefix-only seek (id alone, the entries an id holds in the index, issue #15776) must be higher than for
+     * the same predicate with both columns bound (id + tag).
      * This is a cost-estimate concern only: {@link #compositeIndexOnEveryRootResolvesTheFullKeyNotJustAPrefix}
      * already covers that both shapes still return the right rows.
      */
     @Test
     void aPrefixOnlyCompositeSeekIsCostedLessSelectivelyThanAFullyResolvedOne() {
+      database.transaction(() -> {
+        for (int i = 0; i < 5; i++) {
+          database.newVertex("Echo6397").set("id", "e5").set("tag", "other" + i).save();
+          database.newVertex("Foxtrot6397").set("id", "e5").set("tag", "other" + i).save();
+        }
+      });
       final String fullKeyPlan = profilePlan("MATCH (n:Echo6397|Foxtrot6397 {id: 'e5', tag: 't5'}) RETURN n.id AS k");
       final String prefixOnlyPlan = profilePlan("MATCH (n:Echo6397|Foxtrot6397 {id: 'e5'}) RETURN n.id AS k");
 
       assertThat(prefixOnlyPlan).as("plan\n%s", prefixOnlyPlan).contains("NodeByLabelDisjunctionIndexSeek");
 
       assertThat(rowsEstimate(fullKeyPlan)).as("full-key plan\n%s", fullKeyPlan).isEqualTo(2L);
-      assertThat(rowsEstimate(prefixOnlyPlan)).as("prefix-only plan\n%s", prefixOnlyPlan).isEqualTo(4L);
+      assertThat(rowsEstimate(prefixOnlyPlan)).as("prefix-only plan\n%s", prefixOnlyPlan).isEqualTo(12L);
     }
 
     /** Extracts the outermost {@code rows=N} the NodeByLabelDisjunctionIndexSeek line reports. */
