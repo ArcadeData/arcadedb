@@ -34,6 +34,7 @@ import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
@@ -99,20 +100,22 @@ public final class MultiTypeNodeIndexPlan {
    * @param wholeIndex    true when the seek answers for every bucket the index covers, so its cursor needs no filter (a seek)
    * @param typeName      the type walked, when the walk is the one of every bucket of a type, null otherwise (a walk)
    * @param bucketNames   the buckets walked (a walk)
+   * @param keyTypes      the types of the key of the index, in its order (a seek)
    */
-  record Part(TypeIndex index, String[] propertyNames, BitSet buckets, boolean wholeIndex, String typeName, String[] bucketNames) {
+  record Part(TypeIndex index, String[] propertyNames, BitSet buckets, boolean wholeIndex, String typeName, String[] bucketNames,
+              Type[] keyTypes) {
     boolean isSeek() {
       return index != null;
     }
 
     /** The walk of one bucket. */
     static Part walkOf(final String bucketName) {
-      return new Part(null, null, null, false, null, new String[] { bucketName });
+      return new Part(null, null, null, false, null, new String[] { bucketName }, null);
     }
   }
 
   /** An index that can answer the pattern, and what it covers. */
-  private record Cover(TypeIndex index, String[] propertyNames, int[] bucketIds) {
+  private record Cover(TypeIndex index, String[] propertyNames, int[] bucketIds, Type[] keyTypes) {
   }
 
   List<Part> parts() {
@@ -130,7 +133,54 @@ public final class MultiTypeNodeIndexPlan {
    */
   public static MultiTypeNodeIndexPlan of(final Schema schema, final List<String> labels, final boolean disjunction,
       final Map<String, Object> pinned) {
-    return plan(schema, labels, disjunction, (index, unkeyable) -> coverOf(index, pinned, unkeyable));
+    return plan(schema, labels, disjunction, (index, unkeyable) -> coverOf(index, pinned.keySet(), pinned, unkeyable));
+  }
+
+  /**
+   * The plan of the pattern for whatever values its properties are pinned to: every index that answers those properties, whether a
+   * value can be keyed by it or not. A caller that pins the same properties row after row (a join reading each row's values) makes it
+   * once per execution and asks {@link #seeksAreKeyableBy} for each row: when the answer is yes, this is the plan {@link #of} makes
+   * for that row (#15778).
+   *
+   * @return null when no index answers the properties, which no value can change
+   */
+  public static MultiTypeNodeIndexPlan forAnyValues(final Schema schema, final List<String> labels, final boolean disjunction,
+      final Collection<String> pinnedProperties) {
+    return plan(schema, labels, disjunction, (index, unkeyable) -> coverOf(index, pinnedProperties, null, unkeyable));
+  }
+
+  /** {@link #forAnyValues} for a pattern pinned to a list of values of one property, whose rows are asked {@link #seeksAreKeyableByList}. */
+  public static MultiTypeNodeIndexPlan forAnyList(final Schema schema, final List<String> labels, final boolean disjunction,
+      final String property) {
+    return plan(schema, labels, disjunction, (index, unkeyable) -> coverOfInList(index, property, null, null, unkeyable));
+  }
+
+  /**
+   * Whether every seek of the plan can be keyed by the pinned values. The plan {@link #of} makes for them drops exactly the indexes
+   * that cannot, and an index that answers no bucket of its own here is dropped by the plan anyway, so when every seek can be keyed
+   * the two plans are one.
+   */
+  public boolean seeksAreKeyableBy(final Map<String, Object> pinned) {
+    for (int p = 0; p < parts.size(); p++) {
+      final Part part = parts.get(p);
+      if (part.isSeek())
+        for (int i = 0; i < part.propertyNames().length; i++)
+          if (!isKeyableBy(part.keyTypes()[i], pinned.get(part.propertyNames()[i])))
+            return false;
+    }
+    return true;
+  }
+
+  /** {@link #seeksAreKeyableBy} for the keys of a list: every key can be keyed by every seek. */
+  public boolean seeksAreKeyableByList(final List<Object[]> keys) {
+    for (int p = 0; p < parts.size(); p++) {
+      final Part part = parts.get(p);
+      if (part.isSeek())
+        for (int k = 0; k < keys.size(); k++)
+          if (!isKeyableBy(part.keyTypes()[0], keys.get(k)[0]))
+            return false;
+    }
+    return true;
   }
 
   /**
@@ -202,7 +252,8 @@ public final class MultiTypeNodeIndexPlan {
       if (mine.isEmpty())
         continue; // every bucket this index covers is answered by an index chosen before it
       answered.or(mine);
-      parts.add(new Part(cover.index(), cover.propertyNames(), mine, mine.cardinality() == cover.bucketIds().length, null, null));
+      parts.add(new Part(cover.index(), cover.propertyNames(), mine, mine.cardinality() == cover.bucketIds().length, null, null,
+          cover.keyTypes()));
     }
 
     if (parts.isEmpty())
@@ -221,7 +272,7 @@ public final class MultiTypeNodeIndexPlan {
       if (uncovered.isEmpty())
         continue;
       if (uncovered.size() == buckets.size())
-        parts.add(new Part(null, null, null, false, type.getName(), uncovered.toArray(new String[0])));
+        parts.add(new Part(null, null, null, false, type.getName(), uncovered.toArray(new String[0]), null));
       else
         for (final String bucketName : uncovered)
           parts.add(Part.walkOf(bucketName));
@@ -264,7 +315,8 @@ public final class MultiTypeNodeIndexPlan {
    * property of its key is pinned, and each value can be keyed by it. {@code unkeyable[0]} is set when the index is one that
    * would answer if a value could be keyed by it.
    */
-  private static Cover coverOf(final TypeIndex index, final Map<String, Object> pinned, final boolean[] unkeyable) {
+  private static Cover coverOf(final TypeIndex index, final Collection<String> pinnedProperties, final Map<String, Object> pinned,
+      final boolean[] unkeyable) {
     try {
       if (!index.isReadyForQueries())
         return null; // an index a concurrent DDL is rebuilding answers nothing yet
@@ -278,15 +330,16 @@ public final class MultiTypeNodeIndexPlan {
       for (int i = 0; i < names.length; i++) {
         names[i] = properties.get(i);
         // a prefix of the key does not answer an equality on the whole key
-        if (!pinned.containsKey(names[i]))
+        if (!pinnedProperties.contains(names[i]))
           return null;
       }
-      for (int i = 0; i < names.length; i++)
+      // null values: the plan for any value, where whether a value can be keyed is asked row by row
+      for (int i = 0; pinned != null && i < names.length; i++)
         if (!isKeyableBy(keyTypes[i], pinned.get(names[i]))) {
           unkeyable[0] = true;
           return null;
         }
-      return coverOfBuckets(index, names);
+      return coverOfBuckets(index, names, keyTypes);
     } catch (final IndexException e) {
       return null; // dropped or rebuilt since it was listed: not a candidate, the walk answers for its buckets
     }
@@ -310,22 +363,23 @@ public final class MultiTypeNodeIndexPlan {
       final Type[] keyTypes = index.getKeyTypes();
       if (keyTypes == null || keyTypes.length < 1)
         return null; // an index that does not say what its key holds cannot be asked with a value
-      if (!allKeyableBy(keyTypes[0], keys, keyableByKeyType)) {
+      // null keys: the plan for any list, where whether its keys can be keyed is asked row by row
+      if (keys != null && !allKeyableBy(keyTypes[0], keys, keyableByKeyType)) {
         unkeyable[0] = true;
         return null;
       }
-      return coverOfBuckets(index, new String[] { property });
+      return coverOfBuckets(index, new String[] { property }, keyTypes);
     } catch (final IndexException e) {
       return null; // dropped or rebuilt since it was listed: not a candidate, the walk answers for its buckets
     }
   }
 
-  private static Cover coverOfBuckets(final TypeIndex index, final String[] propertyNames) {
+  private static Cover coverOfBuckets(final TypeIndex index, final String[] propertyNames, final Type[] keyTypes) {
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     final int[] bucketIds = new int[subIndexes.length];
     for (int i = 0; i < bucketIds.length; i++)
       bucketIds[i] = subIndexes[i].getAssociatedBucketId();
-    return new Cover(index, propertyNames, bucketIds);
+    return new Cover(index, propertyNames, bucketIds, keyTypes);
   }
 
   /** True when every key can be keyed by an index of this key type, which is asked once per key type and not once per index. */

@@ -43,7 +43,8 @@ public interface CypherPlanningObserver {
 
   /**
    * One run of MATCH clauses of a statement planned by its runs (#15769) was planned: {@code route} is why it stays on the steps,
-   * {@code decline} why the optimizer it was given to had no plan for it; both are null when the optimizer planned it.
+   * {@code decline} why the optimizer it was given to had no plan for it; both are null when the optimizer planned it. A run the
+   * optimizer throws on is not heard: a run given to the optimizer has no fallback, so what it throws is the answer to the statement.
    */
   default void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
       final LegacyRoute route, final OptimizerDecline decline) {

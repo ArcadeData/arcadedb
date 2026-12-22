@@ -96,16 +96,25 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH (a:A) WITH a MATCH (a) RETURN a",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("UNWIND [1, 1] AS x MATCH (a:A) WITH x, a MATCH (a)-[:R]->(b) RETURN x, b",
-            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE), segment(3, 3, 1, Set.of("a"), null))),//
+            List.of(segment(1, 1, 1, Set.of(), null), segment(3, 3, 1, Set.of("a"), null))),//
         // two parts of the pattern, each with a node of the input
         Arguments.of("MATCH (a:A), (c:C) WITH a, c MATCH (a)-[:R]->(b), (c)-[:S]->(d) RETURN b, d",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "c"), null))),//
-        // a part of the pattern with no node of the input
+        // a part of the pattern with no node of the input, joined onto the input rows (#15778)
         Arguments.of("UNWIND $rows AS r MATCH (n:A {id: r.id}) RETURN n",
-            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
-        Arguments.of("WITH 1 AS x MATCH (a:A) RETURN a, x", List.of(segment(1, 1, 1, Set.of(), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+            List.of(segment(1, 1, 1, Set.of(), null))),//
+        Arguments.of("WITH 1 AS x MATCH (a:A) RETURN a, x", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b), (c:C)-[:S]->(d) RETURN b, d",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.MATCH_WITHOUT_BOUND_NODE))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        // a range the input row bounds on a property an ordered index covers keeps the steps (#15778); a constant one does not
+        Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > x RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        Arguments.of("UNWIND ['a'] AS p MATCH (n:A) WHERE n.id STARTS WITH p RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
+        Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b:A) WHERE b.id > a.id RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a statement that writes
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) SET b.x = 1",
             List.of(segment(0, 0, 1, Set.of(), LegacyRoute.STATEMENT_WRITES), segment(2, 2, 1, Set.of("a"), LegacyRoute.STATEMENT_WRITES))),//

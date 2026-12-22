@@ -163,9 +163,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/opencypher/optimizer/CypherOptimizer#mayWalkAUnidirectionalEdge",
           "query planning: answers whether any edge type is unidirectional, to choose the node a pattern starts from; describes no "
               + "type to the caller (issue #15730)"),
-      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#coverOfEveryVertexType",
-          "query planning: weighs the indexes that answer a lookup over every vertex type, counting only the types the user may read "
-              + "(issue #15730)"),
+      Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#coverOfVertexTypes",
+          "query planning: weighs the indexes that answer a lookup over the vertex types a node pattern's labels select, counting "
+              + "only the types the user may read (issues #15730, #15778)"),
       Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#getReadableVertexCardinality",
           "query planning: sums the vertices of the types the user may read into a cost estimate (issue #15730)"),
       Map.entry("query/sql/executor/FetchFromLightweightEdgeTypeStep#init", PLANNER),

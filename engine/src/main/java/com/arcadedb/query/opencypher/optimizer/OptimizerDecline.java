@@ -24,5 +24,11 @@ package com.arcadedb.query.opencypher.optimizer;
  */
 public enum OptimizerDecline {
   /** A variable's labels, merged over its occurrences, are a set no operator represents (#6322). */
-  UNREPRESENTABLE_LABEL_SET
+  UNREPRESENTABLE_LABEL_SET,
+  /**
+   * A predicate on a part of the pattern that holds no node of the input rows may answer differently each time it is evaluated
+   * ({@code rand()}, the clock): the steps evaluate it once per candidate of each input row, where a join would buffer its right side
+   * once for every input row, or evaluate a key a second time above the join (#15778).
+   */
+  NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART
 }

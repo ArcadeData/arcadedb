@@ -2268,6 +2268,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   /** Serialises {@link #prepareForShutdown()}: a second caller waits for the hand-off the first one runs, then finds it done. */
   private final Object shutdownPreparationLock = new Object();
   private       boolean shutdownPrepared;
+  /**
+   * Whether the last shutdown hand-off had a follower to transfer to, so a failure of it cost (part of) the budget. Written by
+   * the hand-off thread, and at worst by one that was abandoned at its bound: that costs a skipped second attempt, no more.
+   */
+  private volatile boolean shutdownHandOffTried;
+
+  /**
+   * How long the shutdown hand-off waits for a follower to become eligible, when none is yet because this node has just
+   * been elected (issue #15802). Many round trips, and well under the election timeout the hand-off saves; at most half of
+   * a shorter budget.
+   */
+  static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
 
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
@@ -2287,8 +2299,9 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * Run again only when it has something left to do, so the outcome of the early hand-off is not overwritten by the one
    * {@code stop()} would run next, which finds this node a follower: when this node is the leader again (Raft stays up
    * until {@code stop()} closes it, so a follower can win an election while the plugins stop), and the earlier attempt
-   * did not already spend the budget without finding a follower to take the leadership (a second wait of the same
-   * length would double the shutdown for nothing). Never throws.
+   * did not already try the eligible followers in vain (a second round of the same length would double the shutdown for
+   * nothing). An attempt that found no eligible follower tried nobody and is run again (issue #15802): it is cheap, and
+   * one may be eligible by now. Never throws.
    */
   void prepareForShutdown() {
     shutdownRequested = true;
@@ -2298,7 +2311,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   private void handOffLeadershipOnShutdownUnlessDone() {
     synchronized (shutdownPreparationLock) {
-      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF || !isLeader()))
+      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF && shutdownHandOffTried || !isLeader()))
         return;
       shutdownPrepared = true;
       handOffLeadershipOnShutdown();
@@ -2312,16 +2325,18 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * <p>
    * The targeted path only ({@code transferLeadership(budget, false)}: the candidates of
    * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
-   * election timeout this exists to avoid (#8557). It moves the leadership and nothing else: the node stays a member of
-   * the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
-   * shutdown goes on as it would without it.
+   * election timeout this exists to avoid (#8557). A leader elected moments ago first waits, up to
+   * {@link #SHUTDOWN_HAND_OFF_TARGET_GRACE_MS} of the budget, for a follower to answer it (issue #15802). It moves the
+   * leadership and nothing else: the node stays a member of the configuration (#5275). When no follower is
+   * eligible or the budget runs out, it logs and returns, and the shutdown goes on as it would without it.
    */
   ShutdownHandOff handOffLeadershipOnShutdown() {
     final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
     final ShutdownHandOff outcome;
+    shutdownHandOffTried = false;
     if (!configuration.getValueAsBoolean(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN) || budgetMs <= 0)
       outcome = ShutdownHandOff.DISABLED;
-    else if (raftServer == null || raftClient == null || !isLeader())
+    else if (getClient() == null || !isLeader()) // isLeader() is false without a Raft server
       outcome = ShutdownHandOff.NOT_LEADER;
     else if (isSoleVoter())
       outcome = ShutdownHandOff.SOLE_VOTER;
@@ -2332,7 +2347,7 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       // The budget plus the settle waits the transfer may add after it (one in the targeted transfer, one in the
       // candidate loop), which is the bound the setting's description promises.
       final long boundMs = budgetMs + 2 * clusterManager.leaderConfirmGraceMs;
-      final Boolean handedOff = runHandOffWithinBound(() -> transferLeadership(budgetMs, false), boundMs);
+      final Boolean handedOff = runHandOffWithinBound(() -> handOffToEligibleFollower(budgetMs), boundMs);
       if (handedOff == null) {
         outcome = ShutdownHandOff.NOT_HANDED_OFF;
         LogManager.instance().log(this, Level.WARNING,
@@ -2345,12 +2360,26 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       } else {
         outcome = ShutdownHandOff.NOT_HANDED_OFF;
         LogManager.instance().log(this, Level.WARNING,
-            "Could not hand off the leadership before shutdown within %d ms (no caught-up, reachable follower took it): "
-                + "the followers elect a new leader after their election timeout", budgetMs);
+            "Could not hand off the leadership before shutdown, gave up after %d ms of a budget of %d ms (%s): "
+                + "the followers elect a new leader after their election timeout", System.currentTimeMillis() - start, budgetMs,
+            shutdownHandOffTried ? "no eligible follower took it" : "no follower was caught up and reachable");
       }
     }
     shutdownHandOff = outcome;
     return outcome;
+  }
+
+  /**
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for an eligible follower when this leader is too fresh to
+   * have one, then runs the targeted transfer with what is left of the budget.
+   */
+  private boolean handOffToEligibleFollower(final long budgetMs) {
+    final long start = System.nanoTime();
+    if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
+      // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
+      return !isLeader() && leadershipMovedAway();
+    shutdownHandOffTried = true;
+    return transferLeadership(budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), false);
   }
 
   /**

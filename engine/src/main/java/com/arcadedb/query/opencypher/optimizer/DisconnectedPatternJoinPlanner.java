@@ -25,16 +25,20 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
+import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EquiJoinKey;
 import com.arcadedb.query.opencypher.executor.operators.FilterOperator;
+import com.arcadedb.query.opencypher.executor.operators.IdNestedLoopJoin;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
 import com.arcadedb.query.opencypher.executor.operators.MultiTypeIndexNestedLoopJoin;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeIndexNestedLoopJoin.InListJoinKey;
 import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
@@ -44,6 +48,7 @@ import com.arcadedb.query.opencypher.executor.operators.RowBuffer;
 import com.arcadedb.query.opencypher.executor.operators.ValueHashJoin;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalNode;
+import com.arcadedb.query.opencypher.optimizer.plan.LogicalRelationship;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
@@ -55,7 +60,9 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +112,8 @@ final class DisconnectedPatternJoinPlanner {
   private final int                     compactAfterRows;
   private final List<BooleanExpression> crossConjuncts    = new ArrayList<>();
   private final List<BooleanExpression> residualConjuncts = new ArrayList<>();
+  /** The conjunct each key {@link #equiJoinKeys} made comes from, by identity: what a join of an entry node decides (#15778). */
+  private final Map<EquiJoinKey, BooleanExpression> keyConjuncts = new IdentityHashMap<>();
   private       Set<String>             allVariables;
   private       Unit                    driver;
 
@@ -134,10 +143,30 @@ final class DisconnectedPatternJoinPlanner {
 
   /** What joining a part onto the parts already joined would cost, and how. */
   private record JoinChoice(Unit left, Unit right, Strategy strategy, double cost, long cardinality, EquiJoinKey[] keys,
-                            IndexStatistics index, Map<String, EquiJoinKey> multiTypeKeys) {
+                            IndexStatistics index, Map<String, EquiJoinKey> multiTypeKeys, InListJoinKey inList, Expression id) {
+    JoinChoice(final Unit left, final Unit right, final Strategy strategy, final double cost, final long cardinality,
+        final EquiJoinKey[] keys, final IndexStatistics index, final Map<String, EquiJoinKey> multiTypeKeys) {
+      this(left, right, strategy, cost, cardinality, keys, index, multiTypeKeys, null, null);
+    }
   }
 
-  private enum Strategy {CARTESIAN_PRODUCT, HASH_JOIN, HASH_JOIN_BUILD_LEFT, INDEX_NESTED_LOOP, MULTI_TYPE_INDEX_NESTED_LOOP}
+  /** The elements an IN list the input row gives is guessed to hold, when it is not written element by element. */
+  private static final int ROW_LIST_SIZE_GUESS = 10;
+
+  private enum Strategy {
+    CARTESIAN_PRODUCT, HASH_JOIN, HASH_JOIN_BUILD_LEFT, INDEX_NESTED_LOOP, MULTI_TYPE_INDEX_NESTED_LOOP, ID_NESTED_LOOP
+  }
+
+  /**
+   * A part of the pattern of a segment joined onto the rows of the segment by one of its nodes (#15778).
+   *
+   * @param joined    the rows of the segment with the entry node bound
+   * @param entryNode the node of the part the join binds, which the rest of the part is expanded from
+   * @param decided   the conjuncts the join decides on every row it hands on: the entry node's own, pushed into its seek or scan,
+   *                  and the keys read from the left row, evaluated once per left row and tested on every row the join hands on
+   */
+  record EntryJoin(Unit joined, String entryNode, Set<BooleanExpression> decided) {
+  }
 
   DisconnectedPatternJoinPlanner(final DatabaseInternal database, final LogicalPlan logicalPlan,
       final StatisticsProvider statisticsProvider, final boolean recordsReloadable) {
@@ -208,6 +237,164 @@ final class DisconnectedPatternJoinPlanner {
           Math.max(1, input / 2));
     }
     return root;
+  }
+
+  /**
+   * Joins one part of the pattern of a segment onto the rows of the segment (#15778): {@code left} is what the input rows and the
+   * parts before bound, and stays the left side, so the rows keep the order of the input and a LIMIT after the segment stops its
+   * reading. The part is joined by one of its nodes, its entry node:
+   * <ul>
+   *   <li>sought per left row in an index whose key the left row gives, whenever one qualifies, whatever the input rows are estimated
+   *   at: the steps seek it per input row as well, and the estimate of the input rows is no count. Only a key the index holds more
+   *   entries of than another node of the part has vertices enters at that node instead, as the steps keep the written order then
+   *   (#15776);</li>
+   *   <li>otherwise by a {@link ValueHashJoin} built on the node, or a {@link CartesianProduct} when no conjunct relates the two
+   *   sides, the cheaper. Both execute the node's side again for each left row past the budget of their buffer instead of
+   *   failing, as the steps walk the pattern again for each input row.</li>
+   * </ul>
+   * The hash join is never built on the left side, which would read every input row before the first answer.
+   *
+   * @param left       the rows of the segment so far; its variables are every name they hold
+   * @param candidates the lone-node units of the nodes of the part, in pattern order
+   * @param conjuncts  the top-level conjuncts of the WHERE of the segment, inline property maps included, not decided yet
+   */
+  EntryJoin joinEntry(final Unit left, final List<Unit> candidates, final List<BooleanExpression> conjuncts) {
+    allVariables = new LinkedHashSet<>(left.variables);
+    for (final Unit candidate : candidates)
+      allVariables.addAll(candidate.variables);
+    // A conjunct that reads another node of the pattern is no key of a candidate, nor decided by it
+    allVariables.addAll(logicalPlan.getPatternNodes().keySet());
+    for (final LogicalRelationship relationship : logicalPlan.getRelationships()) {
+      if (relationship.getVariable() != null && !relationship.getVariable().isEmpty())
+        allVariables.add(relationship.getVariable());
+      if (relationship.getPathVariable() != null && !relationship.getPathVariable().isEmpty())
+        allVariables.add(relationship.getPathVariable());
+    }
+
+    crossConjuncts.clear();
+    residualConjuncts.clear();
+    keyConjuncts.clear();
+    for (final BooleanExpression conjunct : conjuncts) {
+      final Set<String> read = variablesRead(conjunct);
+      if (read.isEmpty())
+        continue;
+      boolean local = false;
+      for (final Unit candidate : candidates)
+        if (candidate.variables.containsAll(read)) {
+          candidate.localConjuncts.add(conjunct);
+          local = true;
+          break;
+        }
+      if (!local)
+        crossConjuncts.add(conjunct);
+    }
+
+    // A record id the left row names looks one record up, an index seek whose key the left row gives a few: either wins over a join
+    // that reads the node's side whole, whatever the estimates of the input rows say, as the steps make them per input row (#15778)
+    JoinChoice byId = null;
+    JoinChoice seek = null;
+    JoinChoice other = null;
+    for (final Unit candidate : candidates) {
+      applyLocalConjuncts(candidate);
+      final JoinChoice fetched = idNestedLoop(left, candidate);
+      if (fetched != null) {
+        byId = cheaper(byId, fetched);
+        continue;
+      }
+      if (byId != null)
+        continue;
+      final EquiJoinKey[] keys = equiJoinKeys(left, candidate);
+      JoinChoice sought = indexNestedLoop(left, candidate, keys);
+      if (sought == null)
+        sought = inListNestedLoop(left, candidate);
+      if (sought != null) {
+        seek = cheaper(seek, sought);
+        continue;
+      }
+      other = cheaper(other, entryJoinWithoutIndex(left, candidate, keys));
+    }
+
+    // A seek whose key the index holds more entries of than another node of the part has vertices is no reason to enter the part
+    // there: that node is read once and expanded instead, as the steps keep the written order then (#15776)
+    final JoinChoice best = byId != null ? byId : seek != null && !readsFewerThanTheSeek(other, seek, left) ? seek : other;
+    final Unit joined = join(best, null);
+    final Set<BooleanExpression> decided = Collections.newSetFromMap(new IdentityHashMap<>());
+    decided.addAll(best.right().localConjuncts);
+    // The join evaluates the keys read from the input row once per row and decides them, as the steps check every candidate against
+    // the value they resolved once for the row (#12179): the WHERE above does not evaluate them again
+    // Left rows estimated as one are the ones the clauses before can only give one of: the right side is streamed to that row
+    final boolean oneLeftRow = left.operator.getEstimatedCardinality() <= 1;
+    switch (joined.operator) {
+    case CartesianProduct product -> {
+      product.setReexecuteRightPastBudget(true);
+      product.setOneLeftRow(oneLeftRow);
+    }
+    case ValueHashJoin hashJoin -> {
+      hashJoin.setReexecuteRightPastBudget(true);
+      hashJoin.setOneLeftRow(oneLeftRow);
+      hashJoin.decideKeys(decidedComparisons(best.keys(), decided));
+    }
+    case IndexNestedLoopJoin indexSeek -> indexSeek.decideKeys(decidedComparisons(best.keys(), decided));
+    case MultiTypeIndexNestedLoopJoin multiTypeSeek -> {
+      final Map<String, ComparisonExpression> comparisons = new HashMap<>();
+      for (final Map.Entry<String, EquiJoinKey> key : best.multiTypeKeys().entrySet()) {
+        final BooleanExpression conjunct = keyConjuncts.get(key.getValue());
+        if (conjunct != null) {
+          comparisons.put(key.getKey(), equalityOf(conjunct));
+          decided.add(conjunct);
+        }
+      }
+      multiTypeSeek.decideKeys(comparisons);
+    }
+    default -> {
+    }
+    }
+    return new EntryJoin(joined, best.right().node.getVariable(), decided);
+  }
+
+  /**
+   * Whether entering the part at the node of {@code other}, read whole and expanded from, reads fewer vertices per left row than the
+   * seek would find: the seek's key holds more entries of the index than that node has vertices (#15776).
+   */
+  private static boolean readsFewerThanTheSeek(final JoinChoice other, final JoinChoice seek, final Unit left) {
+    if (other == null)
+      return false;
+    final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+    final long rowsPerSeek = seek.cardinality() / leftRows;
+    return Math.max(1, other.right().operator.getEstimatedCardinality()) < rowsPerSeek;
+  }
+
+  /** Per key, the comparison it was written as when it comes from a conjunct relating the two sides, null for a constant. */
+  private ComparisonExpression[] decidedComparisons(final EquiJoinKey[] keys, final Set<BooleanExpression> decided) {
+    final ComparisonExpression[] comparisons = new ComparisonExpression[keys.length];
+    for (int i = 0; i < keys.length; i++) {
+      final BooleanExpression conjunct = keyConjuncts.get(keys[i]);
+      if (conjunct != null) {
+        comparisons[i] = equalityOf(conjunct);
+        decided.add(conjunct);
+      }
+    }
+    return comparisons;
+  }
+
+  /** The product of the two sides, or the hash join built on the right one when conjuncts relate them: the cheaper. */
+  private JoinChoice entryJoinWithoutIndex(final Unit left, final Unit right, final EquiJoinKey[] keys) {
+    final double inputCost = CostModel.saturatingAdd(left.operator.getEstimatedCost(), right.operator.getEstimatedCost());
+    final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+    final long rightRows = Math.max(1, right.operator.getEstimatedCardinality());
+    final long productRows = CostModel.saturatingCardinalityProduct(leftRows, rightRows);
+    JoinChoice best = new JoinChoice(left, right, Strategy.CARTESIAN_PRODUCT,
+        CostModel.saturatingAdd(inputCost, CostModel.saturatingAdd(
+            CostModel.saturatingMultiply(productRows, CostModel.FILTER_COST_PER_ROW),
+            CostModel.saturatingMultiply(rightRows, JOIN_BUFFER_COST_PER_ROW))), productRows, null, null, null);
+    if (keys.length > 0) {
+      final JoinChoice hashJoin = new JoinChoice(left, right, Strategy.HASH_JOIN,
+          CostModel.saturatingAdd(inputCost, hashJoinCost(rightRows, leftRows)), Math.max(leftRows, rightRows), keys, null, null);
+      // Onto one left row neither join holds the right side: the hash join compares the key of each right row as it streams, where
+      // the product would merge every right row with the left one for the filter above to read the key
+      best = leftRows <= 1 ? hashJoin : cheaper(best, hashJoin);
+    }
+    return best;
   }
 
   /** The part the plan starts from: its anchor is the plan's anchor. */
@@ -299,7 +486,7 @@ final class DisconnectedPatternJoinPlanner {
    */
   private JoinChoice indexNestedLoop(final Unit left, final Unit right, final EquiJoinKey[] crossKeys) {
     final LogicalNode node = right.node;
-    if (node == null || node.getLabels().size() > 1 || node.isLabelDisjunction())
+    if (node == null || node.getLabels().size() > 1 && !node.isLabelDisjunction())
       return null;
     final String variable = node.getVariable();
     final String label = node.getFirstLabel();
@@ -317,7 +504,7 @@ final class DisconnectedPatternJoinPlanner {
         collectConstantEqualities(conjunct, variable, right.constantKeys);
     }
     final Map<String, EquiJoinKey> constants = right.constantKeys;
-    if (node.getLabels().isEmpty())
+    if (node.getLabels().isEmpty() || node.isLabelDisjunction())
       return multiTypeIndexNestedLoop(left, right, fromLeft, constants);
 
     IndexStatistics bestIndex = null;
@@ -340,7 +527,7 @@ final class DisconnectedPatternJoinPlanner {
           readsLeft = true;
         else
           key = constants.get(property);
-        if (key == null || !IndexNestedLoopJoin.isSeekableKeyType(keyTypes[i]))
+        if (key == null || !IndexNestedLoopJoin.canSeek(keyTypes[i], index.getType()))
           break;
         keys.add(key);
       }
@@ -362,7 +549,7 @@ final class DisconnectedPatternJoinPlanner {
 
     final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
     final long typeRows = Math.max(1, statisticsProvider.getCardinality(label));
-    final long rowsPerSeek = bestUnique ? 1 : Math.max(1, (long) (typeRows * Math.pow(CostModel.SELECTIVITY_EQUALITY, bestKeys.length)));
+    final long rowsPerSeek = bestUnique ? 1 : statisticsProvider.estimateRowsPerKey(bestIndex.getIndexName(), bestKeys.length, typeRows);
     final double seeks = CostModel.saturatingMultiply(leftRows,
         CostModel.INDEX_SEEK_COST + rowsPerSeek * CostModel.INDEX_LOOKUP_COST_PER_ROW);
     return new JoinChoice(left, right, Strategy.INDEX_NESTED_LOOP, CostModel.saturatingAdd(left.operator.getEstimatedCost(), seeks),
@@ -370,24 +557,27 @@ final class DisconnectedPatternJoinPlanner {
   }
 
   /**
-   * The same for a node with no label (#15730), sought in the indexes of every vertex type. Null when no index reads the left row,
-   * and when a type no index covers holds vertices: they would be walked once per left row.
+   * The same for a node with no label (#15730), sought in the indexes of every vertex type, or with a disjunction of labels
+   * ({@code A|B}, #15778), sought in the indexes of the types of any of them. Null when no index reads the left row, and when a type
+   * no index covers holds vertices: they would be walked once per left row.
    */
   private JoinChoice multiTypeIndexNestedLoop(final Unit left, final Unit right, final Map<String, EquiJoinKey> fromLeft,
       final Map<String, EquiJoinKey> constants) {
-    final StatisticsProvider.MultiTypeCover cover = statisticsProvider.coverOfEveryVertexType((properties, keyTypes) -> {
-      boolean readsLeft = false;
-      for (int i = 0; i < properties.size(); i++) {
-        final EquiJoinKey key = fromLeft.get(properties.get(i));
-        if (key != null)
-          readsLeft = true;
-        else if (!constants.containsKey(properties.get(i)))
-          return false;
-        if (!IndexNestedLoopJoin.isSeekableKeyType(keyTypes[i]) || key != null && isNoKeyOf(key.left(), keyTypes[i]))
-          return false;
-      }
-      return readsLeft;
-    });
+    final LogicalNode node = right.node;
+    final StatisticsProvider.MultiTypeCover cover = statisticsProvider.coverOfVertexTypes(node.getLabels(), node.isLabelDisjunction(),
+        (properties, keyTypes) -> {
+          boolean readsLeft = false;
+          for (int i = 0; i < properties.size(); i++) {
+            final EquiJoinKey key = fromLeft.get(properties.get(i));
+            if (key != null)
+              readsLeft = true;
+            else if (!constants.containsKey(properties.get(i)))
+              return false;
+            if (!IndexNestedLoopJoin.isSeekableKeyType(keyTypes[i]) || key != null && isNoKeyOf(key.left(), keyTypes[i]))
+              return false;
+          }
+          return readsLeft;
+        });
     if (cover == null || cover.walked() > 0)
       return null;
 
@@ -400,6 +590,80 @@ final class DisconnectedPatternJoinPlanner {
     return new JoinChoice(left, right, Strategy.MULTI_TYPE_INDEX_NESTED_LOOP,
         CostModel.saturatingAdd(left.operator.getEstimatedCost(), seeks),
         CostModel.saturatingCardinalityProduct(leftRows, rowsPerSeek), null, null, keys);
+  }
+
+  /**
+   * Joining a node by seeking, for every left row, the keys of an {@code n.p IN <list>} conjunct whose list the left row gives, in
+   * the indexes on {@code p} alone of the types its labels select, as the steps do (#12546, #15778). Null when no conjunct has that
+   * shape, and when a type no such index covers holds vertices: they would be walked once per left row. The conjunct is not decided
+   * by the join: the WHERE above evaluates it on every row, as the steps' filter does.
+   */
+  private JoinChoice inListNestedLoop(final Unit left, final Unit right) {
+    final LogicalNode node = right.node;
+    if (node == null || node.getLabels().size() > 1 && !node.isLabelDisjunction())
+      return null;
+    final String variable = node.getVariable();
+    for (final BooleanExpression conjunct : crossConjuncts) {
+      if (!(unwrap(conjunct) instanceof InExpression in) || !(in.getExpression() instanceof PropertyAccessExpression access)
+          || !variable.equals(access.getVariableName()) || !readsTheLeftRowOnly(in.getList(), left))
+        continue;
+      final String property = access.getPropertyName();
+      final StatisticsProvider.MultiTypeCover cover = statisticsProvider.coverOfVertexTypes(node.getLabels(), node.isLabelDisjunction(),
+          (properties, keyTypes) -> properties.size() == 1 && properties.getFirst().equals(property)
+              && IndexNestedLoopJoin.isSeekableKeyType(keyTypes[0]));
+      if (cover == null || cover.walked() > 0)
+        continue;
+      final int elements = in.getList().size() > 1 ? in.getList().size() : ROW_LIST_SIZE_GUESS;
+      final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+      final long rowsPerSeek = Math.max(1, (long) (cover.rowsPerValue() * elements));
+      final double seeks = CostModel.saturatingMultiply(leftRows,
+          cover.indexes() * elements * CostModel.INDEX_SEEK_COST + rowsPerSeek * CostModel.INDEX_LOOKUP_COST_PER_ROW);
+      return new JoinChoice(left, right, Strategy.MULTI_TYPE_INDEX_NESTED_LOOP, CostModel.saturatingAdd(left.operator.getEstimatedCost(), seeks),
+          CostModel.saturatingCardinalityProduct(leftRows, rowsPerSeek), null, null, Map.of(), new InListJoinKey(property, in), null);
+    }
+    return null;
+  }
+
+  /**
+   * Joining a node by the record id the left row names for it, {@code id(n) = row.rid} or {@code elementId(n) = rid}: one record per
+   * left row (#15778). Null when no conjunct has that shape. The conjunct is not decided by the join: the WHERE above compares the id
+   * with the value on every row, as the steps' filter does.
+   */
+  private JoinChoice idNestedLoop(final Unit left, final Unit right) {
+    final LogicalNode node = right.node;
+    if (node == null || node.getLabels().size() > 1 && !node.isLabelDisjunction())
+      return null;
+    final String variable = node.getVariable();
+    for (final BooleanExpression conjunct : crossConjuncts) {
+      final ComparisonExpression comparison = equalityOf(conjunct);
+      if (comparison == null)
+        continue;
+      final Expression id;
+      if (RowIdLookup.isIdOf(comparison.getLeft(), variable))
+        id = comparison.getRight();
+      else if (RowIdLookup.isIdOf(comparison.getRight(), variable))
+        id = comparison.getLeft();
+      else
+        continue;
+      if (!readsTheLeftRowOnly(List.of(id), left))
+        continue;
+      final long leftRows = Math.max(1, left.operator.getEstimatedCardinality());
+      return new JoinChoice(left, right, Strategy.ID_NESTED_LOOP, CostModel.saturatingAdd(left.operator.getEstimatedCost(),
+          CostModel.saturatingMultiply(leftRows, CostModel.INDEX_LOOKUP_COST_PER_ROW)), leftRows, null, null, null, null, id);
+    }
+    return null;
+  }
+
+  /** Whether the expressions read the left row, and nothing else the pattern binds. */
+  private boolean readsTheLeftRowOnly(final List<Expression> expressions, final Unit left) {
+    boolean readsLeft = false;
+    for (final Expression expression : expressions) {
+      final Set<String> read = variablesRead(expression);
+      if (!left.variables.containsAll(read))
+        return false;
+      readsLeft |= !read.isEmpty();
+    }
+    return readsLeft;
   }
 
   /**
@@ -424,7 +688,10 @@ final class DisconnectedPatternJoinPlanner {
           choice.index().getIndexName(), choice.index().getPropertyNames(), choice.keys(), right.localFilter, choice.cost(),
           choice.cardinality());
       case MULTI_TYPE_INDEX_NESTED_LOOP -> new MultiTypeIndexNestedLoopJoin(left.operator, right.node.getVariable(),
-          choice.multiTypeKeys(), right.localFilter, choice.cost(), choice.cardinality());
+          right.node.getLabels(), right.node.isLabelDisjunction(), choice.multiTypeKeys(), choice.inList(), right.localFilter,
+          choice.cost(), choice.cardinality());
+      case ID_NESTED_LOOP -> new IdNestedLoopJoin(left.operator, right.node.getVariable(), right.node.getLabels(),
+          right.node.isLabelDisjunction(), choice.id(), right.localFilter, choice.cost(), choice.cardinality());
       case HASH_JOIN, HASH_JOIN_BUILD_LEFT -> {
         final ValueHashJoin hashJoin = new ValueHashJoin(left.operator, right.operator, choice.keys(), choice.cost(),
             choice.cardinality(), pairFilter, choice.strategy() == Strategy.HASH_JOIN_BUILD_LEFT);
@@ -448,19 +715,62 @@ final class DisconnectedPatternJoinPlanner {
   private EquiJoinKey[] equiJoinKeys(final Unit left, final Unit right) {
     final List<EquiJoinKey> keys = new ArrayList<>();
     for (final BooleanExpression conjunct : crossConjuncts) {
-      if (!(unwrap(conjunct) instanceof ComparisonExpression comparison)
-          || comparison.getOperator() != ComparisonExpression.Operator.EQUALS)
+      final ComparisonExpression comparison = equalityOf(conjunct);
+      if (comparison == null)
         continue;
       final Set<String> first = variablesRead(comparison.getLeft());
       final Set<String> second = variablesRead(comparison.getRight());
       if (first.isEmpty() || second.isEmpty())
         continue;
+      final EquiJoinKey key;
       if (left.variables.containsAll(first) && right.variables.containsAll(second))
-        keys.add(EquiJoinKey.of(comparison.getLeft(), comparison.getRight()));
+        key = EquiJoinKey.of(comparison.getLeft(), comparison.getRight());
       else if (left.variables.containsAll(second) && right.variables.containsAll(first))
-        keys.add(EquiJoinKey.of(comparison.getRight(), comparison.getLeft()));
+        key = EquiJoinKey.of(comparison.getRight(), comparison.getLeft());
+      else
+        continue;
+      final EquiJoinKey read = key.withFloatReading(floatReading(key));
+      keys.add(read);
+      keyConjuncts.put(read, conjunct);
     }
     return keys.toArray(new EquiJoinKey[0]);
+  }
+
+  /**
+   * {@link EquiJoinKey.FloatReading#DECLARED} when a side of the key reads a property every type its node can be declares FLOAT, so
+   * that side holds FLOATs (and what it held before the declaration) and every number of the key is keyed by the float it narrows to;
+   * {@link EquiJoinKey.FloatReading#NONE} otherwise (#15778).
+   */
+  private EquiJoinKey.FloatReading floatReading(final EquiJoinKey key) {
+    return isDeclaredFloat(key.left()) || isDeclaredFloat(key.right()) ? EquiJoinKey.FloatReading.DECLARED :
+        EquiJoinKey.FloatReading.NONE;
+  }
+
+  /**
+   * Whether an expression reads a property of a pattern node that every type its labels can be declares FLOAT: the label's types and
+   * their subtypes, which can declare the property on their own. A read whose record the plan does not know is not.
+   */
+  private boolean isDeclaredFloat(final Expression expression) {
+    if (!(expression instanceof PropertyAccessExpression access))
+      return false;
+    final LogicalNode node = logicalPlan.getPatternNode(access.getVariableName());
+    if (node == null || node.getLabels().isEmpty())
+      return false;
+    final List<DocumentType> types = new ArrayList<>();
+    for (final String label : node.getLabels()) {
+      final DocumentType type = database.getSchema().getTypeOrNull(label);
+      if (type != null)
+        types.add(type);
+    }
+    if (types.isEmpty())
+      return false;
+    for (int i = 0; i < types.size(); i++) {
+      final Property property = types.get(i).getPolymorphicPropertyIfExists(access.getPropertyName());
+      if (property == null || property.getType() != Type.FLOAT)
+        return false;
+      types.addAll(types.get(i).getSubTypes());
+    }
+    return true;
   }
 
   /**
@@ -498,8 +808,8 @@ final class DisconnectedPatternJoinPlanner {
   /** The {@code variable.property = constant} conjuncts, keyed by property: the constant side is the key. */
   private static void collectConstantEqualities(final BooleanExpression conjunct, final String variable,
       final Map<String, EquiJoinKey> constants) {
-    if (!(unwrap(conjunct) instanceof ComparisonExpression comparison)
-        || comparison.getOperator() != ComparisonExpression.Operator.EQUALS)
+    final ComparisonExpression comparison = equalityOf(conjunct);
+    if (comparison == null)
       return;
     if (comparison.getLeft() instanceof PropertyAccessExpression access && variable.equals(access.getVariableName())
         && isConstant(comparison.getRight()))
@@ -566,6 +876,22 @@ final class DisconnectedPatternJoinPlanner {
       collectConjuncts(logical.getRight(), conjuncts);
     } else
       conjuncts.add(expression);
+  }
+
+  /**
+   * The equality a conjunct holds on: {@code a = b} itself, or {@code a = b} for {@code NOT (a <> b)}, which holds exactly where the
+   * equality does and is null where it is null (#12281), as the anchor and the steps read it; null for any other conjunct.
+   */
+  private static ComparisonExpression equalityOf(final BooleanExpression conjunct) {
+    final BooleanExpression unwrapped = unwrap(conjunct);
+    if (unwrapped instanceof ComparisonExpression comparison)
+      return comparison.getOperator() == ComparisonExpression.Operator.EQUALS ? comparison : null;
+    if (unwrapped instanceof LogicalExpression logical) {
+      final ComparisonExpression inequality = logical.getNegatedInequality();
+      if (inequality != null)
+        return new ComparisonExpression(inequality.getLeft(), ComparisonExpression.Operator.EQUALS, inequality.getRight());
+    }
+    return null;
   }
 
   private static BooleanExpression unwrap(BooleanExpression expression) {

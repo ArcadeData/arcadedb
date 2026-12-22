@@ -24,7 +24,6 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
-import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
@@ -42,19 +41,18 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Expression;
-import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
-import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -62,7 +60,6 @@ import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExecutionStepInternal;
-import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.PhysicalOrderRidFetcher;
 import com.arcadedb.query.sql.executor.QueryHelper;
 import com.arcadedb.query.sql.executor.Result;
@@ -78,7 +75,6 @@ import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -281,7 +277,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
     if (expr instanceof ComparisonExpression comp
         && comp.getOperator() == ComparisonExpression.Operator.EQUALS
-        && (isIdFunctionOn(comp.getLeft(), variable) || isIdFunctionOn(comp.getRight(), variable)))
+        && (RowIdLookup.isIdOf(comp.getLeft(), variable) || RowIdLookup.isIdOf(comp.getRight(), variable)))
       return null;
 
     if (expr instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
@@ -295,16 +291,6 @@ public class MatchNodeStep extends AbstractExecutionStep {
     }
 
     return expr;
-  }
-
-  private static boolean isIdFunctionOn(final Expression expr, final String variable) {
-    if (!(expr instanceof FunctionCallExpression func))
-      return false;
-    final String name = func.getFunctionName();
-    if (!("id".equalsIgnoreCase(name) || "elementid".equalsIgnoreCase(name)) || func.getArguments().size() != 1)
-      return false;
-    final Expression arg = func.getArguments().get(0);
-    return arg instanceof VariableExpression varExpr && variable.equals(varExpr.getVariableName());
   }
 
   /** The variable this step binds. */
@@ -846,28 +832,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (resolved == null && dynamicIdReadsOnlyTheRow)
         return Collections.emptyIterator();
       if (resolved != null) {
-        final String dynamicId;
-        if (resolved instanceof Identifiable identifiable)
-          dynamicId = identifiable.getIdentity().toString();
-        else if (resolved instanceof Number number)
-          dynamicId = IdFunction.decodeLongToRidString(number.longValue());
-        else
-          dynamicId = resolved.toString();
         // A scan of the type only meets records of the type, but a lookup by id reaches a record of ANY type: it answers for the node
-        // only when its type carries the labels of the pattern, as (n:Chunk) WHERE id(n) = <id of an Entity> matches nothing (the
-        // type is read from the bucket of the id, so a record of another type is not loaded; issue #13156)
-        final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
-        try {
-          final RID rid = context.getDatabase().newRID(dynamicId);
-          if (!Labels.matches(context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId()), idLabels,
-              pattern.isLabelDisjunction()))
-            return List.<Identifiable>of().iterator();
-          final Identifiable vertex = context.getDatabase().lookupByRID(rid, true);
-          return List.of(vertex).iterator();
-        } catch (final Exception e) {
-          // Invalid ID format or record not found - return empty iterator
-          return List.<Identifiable>of().iterator();
-        }
+        // only when its type carries the labels of the pattern (issue #13156)
+        final Identifiable vertex = RowIdLookup.vertexOf(resolved, resolveEffectiveLabels(currentInputResult), pattern.isLabelDisjunction(),
+            context.getDatabase());
+        return vertex == null ? List.<Identifiable>of().iterator() : List.of(vertex).iterator();
       }
     }
 
@@ -1559,8 +1528,16 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * times ({@link TypeIndex#prefixReachesEveryRecord}).
    */
   private TypeIndex rangeIndexOf(final DocumentType type, final String propertyName) {
+    return rangeIndexOf(polymorphicIndexesOf(type), propertyName);
+  }
+
+  /**
+   * {@link #rangeIndexOf(DocumentType, String)} among {@code indexes}, the indexes of a type ready for queries, its supertypes'
+   * included. Shared with the planner, which keeps on these steps a range that only the input row can bound (#15778).
+   */
+  public static TypeIndex rangeIndexOf(final List<TypeIndex> indexes, final String propertyName) {
     TypeIndex composite = null;
-    for (final TypeIndex index : polymorphicIndexesOf(type)) {
+    for (final TypeIndex index : indexes) {
       final List<String> indexProperties = index.getPropertyNamesIfExactKeyLookup();
       if (indexProperties == null || indexProperties.isEmpty() || !indexProperties.getFirst().equals(propertyName))
         continue;
@@ -1943,31 +1920,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
    */
   private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult, final Type[] keyTypes,
       final LongSupplier scanned) {
-    final List<Expression> list = in.getList();
-    final List<Object> elements = new ArrayList<>();
-    try {
-      if (list.size() == 1) {
-        final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
-        if (listValue instanceof Collection<?> collection) {
-          if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
-              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
-              keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
-            return null;
-          elements.addAll(collection);
-        }
-        else if (MultiValue.isSequenceArray(listValue))
-          elements.addAll(MultiValue.getMultiValueAsList(listValue));
-        else
-          return null;
-      } else
-        for (final Expression element : list)
-          elements.add(evaluator.evaluate(element, currentInputResult, context));
-    } catch (final Exception e) {
-      // An element only an input row can answer (a leading MATCH has none): the scan and the WHERE filter answer it
-      return null;
-    }
-
-    return DistinctKeySeek.keysOf(elements, keyTypes);
+    return DistinctKeySeek.keysOfList(in, currentInputResult, keyTypes, scanned, evaluator, context);
   }
 
   /**
@@ -1984,9 +1937,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
         return null;
 
       // Check for pattern: id(variable) = <expression> or elementId(variable) = <expression>
-      if (isIdFunctionOnVariable(comp.getLeft()))
+      if (RowIdLookup.isIdOf(comp.getLeft(), variable))
         return comp.getRight();
-      if (isIdFunctionOnVariable(comp.getRight()))
+      if (RowIdLookup.isIdOf(comp.getRight(), variable))
         return comp.getLeft();
     } else if (expr instanceof LogicalExpression) {
       final LogicalExpression logical = (LogicalExpression) expr;
@@ -1998,21 +1951,6 @@ public class MatchNodeStep extends AbstractExecutionStep {
       }
     }
     return null;
-  }
-
-  /**
-   * Checks if an expression is a call to id() or elementId() on this step's variable.
-   */
-  private boolean isIdFunctionOnVariable(final Expression expr) {
-    if (expr instanceof FunctionCallExpression) {
-      final FunctionCallExpression func = (FunctionCallExpression) expr;
-      final String name = func.getFunctionName();
-      if (("id".equalsIgnoreCase(name) || "elementid".equalsIgnoreCase(name)) && func.getArguments().size() == 1) {
-        final Expression arg = func.getArguments().get(0);
-        return arg instanceof VariableExpression && variable.equals(((VariableExpression) arg).getVariableName());
-      }
-    }
-    return false;
   }
 
   /**

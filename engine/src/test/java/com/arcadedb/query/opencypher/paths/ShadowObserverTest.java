@@ -85,9 +85,8 @@ class ShadowObserverTest extends TestHelper {
       query("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) RETURN b.id");
       query("MATCH (a:A) WITH a.id AS id MATCH (b:B) RETURN id, b.id");
     }
-    // the first run of the second statement is planned, the run after it, which starts from no node of the row, is not
-    assertThat(shadow.count("SEGMENT:OPTIMIZER")).isEqualTo(3);
-    assertThat(shadow.count("SEGMENT_ROUTE:MATCH_WITHOUT_BOUND_NODE")).isEqualTo(1);
+    // every run is planned: the run after the first of the second statement starts from no node of the row, and is joined onto it
+    assertThat(shadow.count("SEGMENT:OPTIMIZER")).isEqualTo(4);
     assertThat(shadow.count("OPTIMIZER_BY_SEGMENTS")).isEqualTo(2);
     assertThat(shadow.count("ROUTE:MATCH_AFTER_NON_MATCH")).isZero();
     // planned once each, as cached plans: compared once each

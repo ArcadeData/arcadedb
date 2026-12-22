@@ -20,9 +20,11 @@ package com.arcadedb.query.opencypher.optimizer.statistics;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
+import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
@@ -38,6 +40,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -65,6 +68,8 @@ public class StatisticsProvider {
   // Prefix sampling can overestimate badly if the sampled prefix happens to land entirely inside one
   // heavily-parallel pair's edges; cap the blast radius the same way calculateAverageDegree does.
   private static final double MAX_MEAN_EDGES_PER_CONNECTED_PAIR     = 1000.0;
+  // Entries read at each end of an index to learn how many rows a key holds
+  private static final int    KEY_SAMPLE_LIMIT                      = 256;
 
   private final DatabaseInternal database;
   private final Map<String, TypeStatistics> typeStatsCache;
@@ -272,6 +277,115 @@ public class StatisticsProvider {
   }
 
   /**
+   * The rows one value of the first {@code boundColumns} columns of an index is expected to find (issues #13267, #13272): one for
+   * a unique index bound by its whole key, otherwise the longest run of equal keys in the first and in the last
+   * {@value #KEY_SAMPLE_LIMIT} entries of the index, so that a column of one value ({@code group_id}) reads as its type and a
+   * column of distinct values ({@code uuid}) as one row. The longest run, not the mean, so that a skewed key is not hidden.
+   * <p>
+   * An index that cannot be walked in key order (hash), or that cannot be read, keeps the heuristic of a tenth of the type per
+   * bound column.
+   *
+   * @param indexName    the index sought
+   * @param boundColumns the leading key columns the seek binds
+   * @param typeCount    the records of the type sought, the upper bound of the answer
+   *
+   * @return the estimated rows, at least 1
+   */
+  public long estimateRowsPerKey(final String indexName, final int boundColumns, final long typeCount) {
+    long rows = -1L;
+    if (database != null && indexName != null)
+      try {
+        rows = rowsPerKey(indexName, boundColumns);
+      } catch (final IndexException | SecurityException e) {
+        // dropped or rebuilt by a concurrent DDL, or not readable by this user: the heuristic below
+      }
+    if (rows < 0)
+      rows = (long) (typeCount * Math.max(0.001, Math.pow(CostModel.SELECTIVITY_EQUALITY, boundColumns)));
+    return Math.max(1L, Math.min(rows, typeCount));
+  }
+
+  private long rowsPerKey(final String indexName, final int boundColumns) {
+    final Schema schema = database.getSchema();
+    if (!schema.existsIndex(indexName) || !(schema.getIndexByName(indexName) instanceof TypeIndex index)
+        || !index.isReadyForQueries())
+      return -1L;
+    if (index.isUnique() && boundColumns >= index.getPropertyNames().size())
+      return 1L;
+    if (!index.supportsOrderedIterations())
+      return -1L;
+
+    final long recordCount = database.countType(index.getTypeName(), true);
+    // the type and the properties too: an index dropped and created again under its name may be on others
+    final String cacheKey = indexName + '@' + index.getTypeName() + index.getPropertyNames() + '/' + boundColumns;
+    if (graphStatisticsCache != null) {
+      final long cached = graphStatisticsCache.getRowsPerKey(cacheKey, recordCount);
+      if (cached >= 0)
+        return cached;
+    }
+
+    // A REPEATABLE_READ transaction keeps what it reads: the pages of a sample taken to plan a statement are not part of its
+    // snapshot, so they are released, and those its statements pinned before are kept
+    final TransactionContext tx = database.getTransactionIfExists();
+    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    final long rows;
+    try {
+      rows = sampleRowsPerKey(index, boundColumns, recordCount);
+    } finally {
+      if (tx != null) {
+        tx.releasePinsSince(mark);
+        tx.endPinRecording(mark);
+      }
+    }
+    // a sample that read the uncommitted entries of this transaction is not for the others, which may never see them
+    if (graphStatisticsCache != null && (tx == null || !tx.isActive() || tx.hasChangedNothing()))
+      graphStatisticsCache.putRowsPerKey(cacheKey, rows, recordCount);
+    return rows;
+  }
+
+  private static long sampleRowsPerKey(final TypeIndex index, final int columns, final long recordCount) {
+    final KeySample head = sampleKeys(index.iterator(true), columns);
+    if (head.read < KEY_SAMPLE_LIMIT)
+      // the whole index was read
+      return head.longestRun;
+
+    final KeySample tail = sampleKeys(index.iterator(false), columns);
+    final long longest = Math.max(head.longestRun, tail.longestRun);
+    if (longest < KEY_SAMPLE_LIMIT)
+      return longest;
+    // A key filled a sample, so its size is unknown: every record when it is the key at both ends of the index, otherwise no
+    // less than the heuristic for an unsampled key
+    if (head.longestRun == head.read && tail.longestRun == tail.read && Arrays.deepEquals(head.lastKey, tail.lastKey))
+      return recordCount;
+    return Math.max(longest, (long) (recordCount * CostModel.SELECTIVITY_EQUALITY));
+  }
+
+  private static KeySample sampleKeys(final IndexCursor cursor, final int columns) {
+    int read = 0;
+    int run = 0;
+    int longestRun = 0;
+    Object[] lastKey = null;
+    try {
+      while (read < KEY_SAMPLE_LIMIT && cursor.hasNext()) {
+        // null at the tail of a walk whose remaining keys are all deleted
+        if (cursor.next() == null)
+          continue;
+        final Object[] keys = cursor.getKeys();
+        final Object[] key = Arrays.copyOf(keys, Math.min(columns, keys.length));
+        run = lastKey != null && Arrays.deepEquals(lastKey, key) ? run + 1 : 1;
+        longestRun = Math.max(longestRun, run);
+        lastKey = key;
+        ++read;
+      }
+    } finally {
+      cursor.close();
+    }
+    return new KeySample(read, longestRun, lastKey);
+  }
+
+  private record KeySample(int read, int longestRun, Object[] lastKey) {
+  }
+
+  /**
    * Returns the cardinality (row count) for a specific type.
    *
    * @param typeName the type name
@@ -356,6 +470,18 @@ public class StatisticsProvider {
    * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
    */
   public MultiTypeCover coverOfEveryVertexType(final BiPredicate<List<String>, Type[]> answers) {
+    return coverOfVertexTypes(List.of(), false, answers);
+  }
+
+  /**
+   * {@link #coverOfEveryVertexType} over the vertex types a node pattern's labels select (#15778): every type for no label, the types
+   * of any of the labels for a disjunction ({@code A|B}).
+   *
+   * @param labels      the labels written on the pattern
+   * @param disjunction whether the labels were written as alternatives
+   */
+  public MultiTypeCover coverOfVertexTypes(final List<String> labels, final boolean disjunction,
+      final BiPredicate<List<String>, Type[]> answers) {
     if (database == null)
       return null;
     estimatedForItsUser = true;
@@ -363,7 +489,7 @@ public class StatisticsProvider {
     double rowsPerValue = 0;
     long walked = 0L;
     for (final DocumentType type : database.getSchema().getTypes()) {
-      if (!(type instanceof VertexType))
+      if (!(type instanceof VertexType) || !Labels.matches(type, labels, disjunction))
         continue;
       long count = -1;
       if (SecurityHelper.isReadable(database, type))
@@ -377,13 +503,22 @@ public class StatisticsProvider {
         walked += count < 0 ? 1 : count;
       else if (count >= 0) {
         final boolean first = sought.add(index);
-        if (!index.isUnique())
-          rowsPerValue += count * CostModel.SELECTIVITY_EQUALITY;
-        else if (first)
-          rowsPerValue += 1;
+        // an index inherited by several types holds the entries of all of them, so it is counted once
+        if (first)
+          rowsPerValue += index.isUnique() ? 1 :
+              estimateRowsPerKey(index.getName(), index.getPropertyNames().size(), indexedRecords(index, count));
       }
     }
     return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
+  }
+
+  /** The records of the type an index is declared on, or {@code readable} when this user may not count them all. */
+  private long indexedRecords(final TypeIndex index, final long readable) {
+    try {
+      return database.countType(index.getTypeName(), true);
+    } catch (final SecurityException e) {
+      return readable;
+    }
   }
 
   private static TypeIndex indexAnswering(final DocumentType type, final BiPredicate<List<String>, Type[]> answers) {

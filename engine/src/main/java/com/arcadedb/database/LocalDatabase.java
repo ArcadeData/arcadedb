@@ -2719,7 +2719,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       try {
         if (record instanceof Edge edge) {
-          graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
+          if (!graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection))
+            // THE EDGE RECORD WAS NOT THERE TO REMOVE (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN EDGE A TRANSACTION
+            // THAT COMMITTED SINCE DELETED. The same not-found a vertex or a document answers, and the one this transaction's own second
+            // delete answers above (issue #12253), raised before the delete is counted or reported to the listeners. Normally refused
+            // before any write by storedImageForCleanup: this is the backstop that keeps the counter right whatever reaches here
+            throw new RecordNotFoundException("Record " + record.getIdentity() + " not found", record.getIdentity());
         } else if (record instanceof Vertex) {
           try {
             graphEngine.deleteVertex((VertexInternal) record, forceBrokenChainDelete);
@@ -2871,6 +2876,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean readSlot;
     try {
       final MutablePage page = bucket.pinRecordForDelete(rid);
+      // AN EDGE THAT IS NO LONGER THERE IS REFUSED HERE, BEFORE ITS INDEX ENTRIES, ITS EXTERNAL VALUES AND THE ENTRIES OF ITS
+      // ENDPOINTS ARE CLEANED UP FROM THE IMAGE THE HANDLE CARRIES (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN
+      // EDGE A TRANSACTION THAT COMMITTED SINCE DELETED. A CALLER THAT CATCHES THE NOT-FOUND AND COMMITS KEEPS NONE OF THOSE WRITES,
+      // AND THE EXTERNAL RECORDS THE STALE IMAGE NAMES MAY ALREADY HOLD THE VALUES OF ANOTHER RECORD
+      if (page != null && document instanceof Edge && bucket.holdsNoRecordAt(rid, page))
+        throw asConcurrentDeleteIfReadHere(document, new RecordNotFoundException("Record " + rid + " not found", rid));
       readSlot = page != null && (readImage == null || bucket.hasRecordChangedSinceRead(rid, page, readImage));
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on delete the record " + rid, e);

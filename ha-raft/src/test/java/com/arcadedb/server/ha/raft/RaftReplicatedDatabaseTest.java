@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -37,6 +38,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -85,6 +87,25 @@ class RaftReplicatedDatabaseTest {
   void everyDatabaseThatSavesTheConfigurationDeclaresTheKeyedSave() throws NoSuchMethodException {
     for (final Class<?> database : List.of(LocalDatabase.class, ServerDatabase.class, RaftReplicatedDatabase.class))
       assertThat(database.getDeclaredMethod("saveConfiguration", String.class).getDeclaringClass()).isEqualTo(database);
+  }
+
+  /** The leader could not tell that a function or a trigger sent the script, so a replica does not hand it over. */
+  @Test
+  void aScriptOfUserCodeIsNotForwarded() {
+    final QueryEngine script = mock(QueryEngine.class);
+    when(script.analysisEvaluatesQuery()).thenReturn(true);
+    when(script.getLanguage()).thenReturn("js");
+    final QueryEngine sql = mock(QueryEngine.class);
+
+    RaftReplicatedDatabase.refuseScriptOfUserCode(script);
+
+    final int outer = UserCodeNesting.enter(null, "JavaScript trigger", "test");
+    try {
+      RaftReplicatedDatabase.refuseScriptOfUserCode(sql);
+      assertThatThrownBy(() -> RaftReplicatedDatabase.refuseScriptOfUserCode(script)).isInstanceOf(SecurityException.class);
+    } finally {
+      UserCodeNesting.exit(outer);
+    }
   }
 
   /** Issue #15589: engine code reads the manager through the interface, whatever wrapper it holds. */
