@@ -467,12 +467,10 @@ function updateServerSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayServerSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }
@@ -744,7 +742,7 @@ function terminateRunningQuery(id) {
       })
       .done(function (data) {
         const outcome = describeTerminateOutcome(data.result ? data.result.status : null);
-        globalNotify("Terminate Query", escapeHtml(outcome.text), outcome.type);
+        globalNotify("Terminate Query", outcome.text, outcome.type);
         loadRunningQueries();
       })
       .fail(function (jqXHR) {

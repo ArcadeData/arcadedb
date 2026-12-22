@@ -28,9 +28,11 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.Pair;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -90,6 +92,8 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
         add();
     });
     compact();
+    // Captured by RID before the deletes and the renumbering below, the only identity both compactions agree on
+    final Set<RID> unreachableRids = unreachableRidsOf(index);
     database.transaction(() -> {
       for (int i = 0; i < deletes; i++)
         database.lookupByRID(rids.get(i), true).delete();
@@ -100,23 +104,55 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
     final AtomicLong countInHook = new AtomicLong(-1);
     final AtomicLong residentInHook = new AtomicLong(-1);
     final AtomicLong ledgerInHook = new AtomicLong(-1);
+    // The first compaction's build can leave a node unreachable and re-queue it on purpose (issue #7190): an entry of the
+    // buffer that is none of the recent writes, with its payload. Counted apart, so the assertions below stay exact
+    final Set<RID> recentRids = new HashSet<>(rids.subList(base, base + recent));
+    final AtomicLong recentInHook = new AtomicLong(-1);
+    final AtomicLong recentResidentInHook = new AtomicLong(-1);
+    final AtomicLong orphansInHook = new AtomicLong(-1);
+    final AtomicLong orphansResidentInHook = new AtomicLong(-1);
+    final AtomicLong unreachableInHook = new AtomicLong(-1);
+    final List<RID> strayOrphansInHook = new ArrayList<>();
     index.setAfterBuildPoolTakenForTest(() -> {
       if (nextIdInHook.get() >= 0)
         return;
       final Map<String, Long> stats = index.getStats();
       countInHook.set(stats.get("deltaVectorsCount"));
       residentInHook.set(stats.get("deltaResidentVectors"));
+      unreachableInHook.set(stats.get("unreachableGraphNodes"));
       ledgerInHook.set(ledgerBytes());
       nextIdInHook.set(index.residentLocationsForTest().getNextId());
+      long fromRecent = 0, fromRecentResident = 0, orphans = 0, orphansResident = 0;
+      for (final LSMVectorIndex.DeltaVectorEntry entry : index.deltaBuffer().deltaEntries())
+        if (recentRids.contains(entry.rid)) {
+          fromRecent++;
+          if (entry.vector != null)
+            fromRecentResident++;
+        } else {
+          orphans++;
+          if (!unreachableRids.contains(entry.rid))
+            strayOrphansInHook.add(entry.rid);
+          if (entry.vector != null)
+            orphansResident++;
+        }
+      recentInHook.set(fromRecent);
+      recentResidentInHook.set(fromRecentResident);
+      orphansInHook.set(orphans);
+      orphansResidentInHook.set(orphansResident);
     });
     compact();
     index.setAfterBuildPoolTakenForTest(null);
 
     final long bytesPerVector = VectorHeapBudget.bytesPerCachedVector(DIMENSIONS);
     assertThat(nextIdInHook.get()).as("precondition: the compaction renumbered the ids").isEqualTo(base - deletes + recent);
-    assertThat(countInHook.get()).isEqualTo(recent);
-    assertThat(residentInHook.get()).as("the renumbered entries keep their payloads").isEqualTo(recent);
-    assertThat(ledgerInHook.get()).isEqualTo(recent * bytesPerVector);
+    assertThat(strayOrphansInHook).as("the only other entries are nodes the first compaction's build left unreachable")
+        .isEmpty();
+    assertThat(orphansInHook.get()).isLessThanOrEqualTo(unreachableInHook.get()).isLessThanOrEqualTo(unreachableRids.size());
+    assertThat(recentInHook.get()).as("every recent write is buffered once").isEqualTo(recent);
+    assertThat(countInHook.get()).isEqualTo(recent + orphansInHook.get());
+    assertThat(recentResidentInHook.get()).as("the renumbered entries keep their payloads").isEqualTo(recent);
+    assertThat(residentInHook.get()).isEqualTo(recent + orphansResidentInHook.get());
+    assertThat(ledgerInHook.get()).isEqualTo(residentInHook.get() * bytesPerVector);
     for (int i = base; i < base + recent; i++) {
       final List<Pair<RID, Float>> hits = index.findNeighborsFromVector(vectors.get(i), 1);
       assertThat(hits).as("record %d is still found", i).isNotEmpty();
@@ -150,6 +186,21 @@ class VectorDeltaBufferLifecycleTest extends TestHelper {
     });
     insert(records);
     return (LSMVectorIndex) ((TypeIndex) database.getSchema().getIndexByName("V[emb]")).getIndexesOnBuckets()[0];
+  }
+
+  private static Set<RID> unreachableRidsOf(final LSMVectorIndex index) {
+    final int[] unreachableOrdinals = index.graphUnreachableOrdinalsForTest();
+    final Set<RID> result = new HashSet<>();
+    if (unreachableOrdinals == null)
+      return result;
+    final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
+    final VectorLocationIndex locations = index.residentLocationsForTest();
+    for (final int ordinal : unreachableOrdinals) {
+      final RID rid = locations.getRid(ordinalToVectorId[ordinal]);
+      if (rid != null)
+        result.add(rid);
+    }
+    return result;
   }
 
   private void insert(final int count) {

@@ -22,6 +22,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
+import org.antlr.v4.runtime.Token;
 
 import java.util.Locale;
 
@@ -90,7 +91,17 @@ public class SQLErrorListener extends BaseErrorListener {
       }
     }
 
-    throw new CommandSQLParsingException(errorMessage.toString());
+    final CommandSQLParsingException exception = new CommandSQLParsingException(errorMessage.toString());
+    exception.setPosition(sqlText, line, charPositionInLine, lengthOf(offendingSymbol));
+    throw exception;
+  }
+
+  /**
+   * The code points of the token the parser stopped at: 0 for the end of the input, 1 when ANTLR names no token (a
+   * lexer error).
+   */
+  private static int lengthOf(final Object offendingSymbol) {
+    return offendingSymbol instanceof final Token token ? Math.max(0, token.getStopIndex() - token.getStartIndex() + 1) : 1;
   }
 
   /**

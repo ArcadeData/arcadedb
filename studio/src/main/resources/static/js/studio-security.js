@@ -462,7 +462,7 @@ function appendDatabaseRow(dbName, selectedGroup) {
 function addUserDatabaseRow() {
   var dbName = $("#userNewDatabase").val();
   if (!dbName) return;
-  if ($("#userDatabasesTable tbody tr[data-db='" + dbName + "']").length > 0) return;
+  if (filterByAttribute($("#userDatabasesTable tbody tr"), "data-db", dbName).length > 0) return;
   appendDatabaseRow(dbName, "admin");
   $("#userNewDatabase").val("");
 }
@@ -675,13 +675,16 @@ function loadTypesForTokenDatabase() {
       var records = data.result || [];
       for (var i = 0; i < records.length; i++)
         select.append('<option value="' + escapeHtml(records[i].name) + '">' + escapeHtml(records[i].name) + "</option>");
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
     });
 }
 
 function addTokenTypeRow() {
   var typeName = $("#tokenNewType").val();
   if (!typeName) return;
-  if ($("#tokenPermissionsTable tbody tr[data-type='" + typeName + "']").length > 0) return;
+  if (filterByAttribute($("#tokenPermissionsTable tbody tr"), "data-type", typeName).length > 0) return;
 
   var row =
     '<tr data-type="' + escapeHtml(typeName) + '">' +
@@ -861,7 +864,7 @@ function loadGroups() {
           filterSelect.append('<option value="' + escapeHtml(dbNames[i]) + '">' + escapeHtml(dbNames[i]) + '</option>');
       }
 
-      if (currentVal && filterSelect.find('option[value="' + currentVal + '"]').length > 0)
+      if (currentVal && hasOptionWithValue(filterSelect, currentVal))
         filterSelect.val(currentVal);
       else
         filterSelect.val("*");
@@ -1087,13 +1090,16 @@ function loadTypesForGroupDatabase() {
       var records = data.result || [];
       for (var i = 0; i < records.length; i++)
         select.append('<option value="' + escapeHtml(records[i].name) + '">' + escapeHtml(records[i].name) + '</option>');
+    })
+    .fail(function (jqXHR) {
+      globalNotifyError(jqXHR.responseText);
     });
 }
 
 function addGroupTypeRow() {
   var typeName = $("#groupNewType").val();
   if (!typeName) return;
-  if ($("#groupPermissionsTable tbody tr[data-type='" + typeName + "']").length > 0) return;
+  if (filterByAttribute($("#groupPermissionsTable tbody tr"), "data-type", typeName).length > 0) return;
   appendGroupTypeRow(typeName, ["readRecord"]);
   $("#groupNewType").val("");
 }
