@@ -98,9 +98,10 @@ public class OpenApiSpecGenerator {
       new PluginApiSpec());
 
   /**
-   * The contributors that assemble the served document, in registration order.
+   * The contributors that assemble the served document, in registration order. Public so the sweeps over the contributors, in the
+   * {@code openapi} package, range over this list rather than over a copy of it that can miss one.
    */
-  static List<OpenApiContributor> contributors() {
+  public static List<OpenApiContributor> contributors() {
     return CONTRIBUTORS;
   }
 

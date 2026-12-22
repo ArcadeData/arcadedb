@@ -3088,7 +3088,7 @@ public class LocalSchema implements Schema {
   public void createTrigger(final Trigger definition) {
     // A JAVASCRIPT or JAVA trigger is arbitrary host code that fires with the engine's own privileges: the JS
     // executor binds the real database object into a GraalVM context (HostAccess.ALL minus reflection), so the
-    // script can reach database.getSecurity().createUser(...) and mint a server-wide admin, and the JAVA executor
+    // script reaches the public API of the database as whoever fires the trigger, and the JAVA executor
     // loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
     // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host

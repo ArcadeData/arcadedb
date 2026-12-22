@@ -39,6 +39,7 @@ import com.arcadedb.database.RecordEvents;
 import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RefusedBeforePublishingException;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.ErrorCallback;
@@ -1967,6 +1968,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
+      // Before the analysis, which runs a script: refused after it, the script would have done its work already
+      if (!isInAClientBlock())
+        refuseScriptOfUserCode(queryEngine);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
       if (analyzed.inspectsTheLocalNode())
         // A diagnostic of this node's own files (CHECK DATABASE without FIX): forwarded, it would answer for the leader's
@@ -1977,8 +1981,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // see issue #4039), where the local page cache lags behind the asynchronous state
       // machine apply and produces inconsistent IDs across the cluster.
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed)) {
+          refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, null, args, analyzed.isDDL() || !analyzed.isIdempotent());
+        }
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
       }
@@ -1998,6 +2004,22 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
     return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
         "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
+  }
+
+  /** Whether the current transaction ends as one block of several statements, see {@link #runsInTheClientTransaction}. */
+  private boolean isInAClientBlock() {
+    final TransactionContext tx = proxied.getTransactionIfExists();
+    return tx != null && tx.isActive() && tx.isEndedAsOneBlock();
+  }
+
+  /**
+   * Refuses to forward a script (a polyglot command) that a function or a trigger issued on this replica. The leader would run it as
+   * a command the user sent, with nothing to tell it that user code did, so what user code may not do would be allowed there.
+   */
+  static void refuseScriptOfUserCode(final QueryEngine queryEngine) {
+    if (UserCodeNesting.current() > 0 && queryEngine.analysisEvaluatesQuery())
+      throw new SecurityException("A function or a trigger cannot run a '" + queryEngine.getLanguage()
+          + "' command on a replica server: run it on the leader");
   }
 
   /**
@@ -2037,8 +2059,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * be honoured either way: forwarded, its writes would escape the transaction; run here, its DDL could not.
    */
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
-    final TransactionContext tx = proxied.getTransactionIfExists();
-    if (tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
+    if (!isInAClientBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())
       // A script that writes nothing has nothing to keep in the transaction, and may hold an operation that belongs on the
@@ -2235,12 +2256,17 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
+      // Before the analysis, which runs a script: refused after it, the script would have done its work already
+      if (!isInAClientBlock())
+        refuseScriptOfUserCode(queryEngine);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
       if (analyzed.inspectsTheLocalNode())
         return runInspectionOfThisNode(language, query, configuration, args);
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed)) {
+          refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, args, null, analyzed.isDDL() || !analyzed.isIdempotent());
+        }
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
       }
@@ -6156,6 +6182,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * silently returning would hand out the "drop finished" guarantee on nothing but hope. Throwing surfaces a
    * clear failure instead of a directory that might still be there when the next operation starts.
    * <p>
+   * An entry the majority committed and not every peer confirmed ({@link MajorityCommittedAllFailedException}, the ALL
+   * quorum) is applied here like any other, so it is waited for too before the exception is rethrown (issue #15760): the
+   * restore that replaces the database goes on after it, and must not swap its files in ahead of the delete.
+   * <p>
    * The caller must hold this database's maintenance slot as an exclusive operation ({@code DROP}, or
    * {@code RESTORE} for the drop a restore performs): the local apply of the entry relies on it rather than
    * reserving the slot a second time (issue #8035, see {@link LocalDropVerbs}).
@@ -6183,6 +6213,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         committedLogIndex = RaftHAServer.requireTransactionBroker(raft).replicateDropDatabase(getName(),
             raft.restoreFenceTerm(getName()));
         raft.waitForAppliedIndex(getName(), committedLogIndex, true);
+      } catch (final MajorityCommittedAllFailedException e) {
+        if (e.getLogIndex() >= 0)
+          try {
+            raft.waitForAppliedIndex(getName(), e.getLogIndex(), true);
+          } catch (final RuntimeException notApplied) {
+            // Still committed, which is what the caller must be told
+            e.addSuppressed(notApplied);
+          }
+        throw e;
       } finally {
         localDropVerbs.release(getName(), registration);
       }

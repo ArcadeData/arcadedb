@@ -2721,8 +2721,11 @@ public class ServerControlPlane {
   /**
    * Creates {@code databaseName} and imports {@code url} into it in one step, returning the
    * importer's own final report. The database is created cluster-wide first, so in HA every replica
-   * has it before the import's transactions start replicating; a failure to create it on the
-   * replicas drops the local one again so the operator can retry cleanly.
+   * has it before the import's transactions start replicating; a definite failure to create it on the
+   * replicas drops the local one again so the operator can retry cleanly. One whose outcome is unknown
+   * keeps it, empty (see {@link #installInReplicas}), and one that is committed but not confirmed by every
+   * server does not stop the import: the database exists cluster-wide, and reporting the creation as
+   * committed would read as if the data had been imported.
    *
    * The import holds the per-database slot for its whole duration, so a restore cannot drop and replace
    * the directory it is loading into (issue #7384). It does <b>not</b> exclude a backup: an import is
@@ -2744,14 +2747,12 @@ public class ServerControlPlane {
     beginExclusive(databaseName, Operation.IMPORT);
     try {
       final ServerDatabase createdDb = server.createDatabase(databaseName, ComponentFile.MODE.READ_WRITE);
-      if (createdDb.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb) {
+      if (createdDb.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb)
         try {
-          haDb.createInReplicas();
-        } catch (final RuntimeException e) {
-          dropQuietly(createdDb, databaseName);
-          throw e;
+          installInReplicas(haDb, false, createdDb, databaseName);
+        } catch (final TransactionCommittedRemotelyException e) {
+          LogManager.instance().log(this, Level.INFO, "Database '%s' is created on the cluster: the import goes on", databaseName);
         }
-      }
 
       // A failed import deliberately leaves the created database in place, as both HTTP branches do:
       // dropping it would destroy whatever was imported before the failure, and the operator needs to
@@ -3071,24 +3072,68 @@ public class ServerControlPlane {
    * Drops the database a restore is about to replace. HA-aware in the same way the {@code drop
    * database} command is: on a replicated database the drop is submitted through Raft and applied on
    * every peer including this one, rather than performed locally behind the cluster's back.
+   * <p>
+   * A drop that is committed, but not confirmed by every server, does not stop the restore (issue #15760): the previous
+   * database is gone from the cluster, and giving up here would discard the restored copy too and leave neither. It goes on
+   * only once this server has applied the drop and its files are gone, since the drop would otherwise delete the files the
+   * swap is about to install.
    */
   private void dropDatabaseForRestore(final String databaseName) {
-    dropOpenedOrUnreadable(databaseName);
+    try {
+      dropOpenedOrUnreadable(databaseName);
+    } catch (final TransactionCommittedRemotelyException e) {
+      if (databaseNameIsTaken(databaseName, databaseDirectory(databaseName)))
+        throw e;
+      LogManager.instance().log(this, Level.WARNING,
+          "The drop of database '%s', which a restore replaces, is committed on the cluster, but not every server confirmed it. "
+              + "The restore goes on", e, databaseName);
+    }
   }
 
   /**
    * Post-restore HA hook. In HA mode, submits an install-database Raft entry with
-   * {@code forceSnapshot=true} so every replica pulls the restored files. On any failure, drops the
-   * just-restored local database so the operator can retry cleanly.
+   * {@code forceSnapshot=true} so every replica pulls the restored files. On a definite failure, drops the
+   * just-restored local database so the operator can retry cleanly: see {@link #installInReplicas}.
    */
   private void replicateRestoredDatabase(final ServerDatabase restored, final String databaseName) {
     if (!(restored.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb))
       return;
 
+    installInReplicas(haDb, true, restored, databaseName);
+  }
+
+  /**
+   * Submits the install-database entry of a database this server has just restored or created, and undoes the local copy only
+   * when the entry definitely did not commit (issue #15760).
+   * <p>
+   * An entry that is committed, or may still commit, makes the other servers fetch the database from this one, whose own files
+   * the apply takes as the authoritative ones: dropping them would leave the cluster with no copy at all, after a restore with
+   * {@code overwrite} not even the previous one. The price of keeping them is that a database whose entry never commits stays
+   * on this server alone, which is what the caller is told to check.
+   */
+  private void installInReplicas(final HAReplicatedDatabase haDb, final boolean forceSnapshot, final ServerDatabase database,
+      final String databaseName) {
     try {
-      haDb.createInReplicas(true);
+      haDb.createInReplicas(forceSnapshot);
+    } catch (final TransactionCommittedRemotelyException e) {
+      // Committed cluster-wide: the other servers install the database from this copy, so there is nothing to undo
+      LogManager.instance().log(this, Level.WARNING,
+          "The installation of database '%s' on the cluster is committed, but not every server confirmed it. The copy on this "
+              + "server is kept: check the database on every server", e, databaseName);
+      throw e;
+    } catch (final TransactionOutcomeUnknownException e) {
+      final String message = "The outcome of the installation of database '" + databaseName + "' on the cluster is unknown: it may "
+          + "still complete, or never. The copy on this server is kept" + (forceSnapshot ? "" : ", empty: nothing was imported")
+          + ". Check the database on every server before retrying: if it stays on this server only, drop it and repeat the command";
+      LogManager.instance().log(this, Level.WARNING, "%s", e, message);
+      // Suppressed rather than the cause: the streamed answer of these commands shows the message of the cause in place of this one
+      final TransactionOutcomeUnknownException unknown =
+          new TransactionOutcomeUnknownException(message + " (" + e.getMessage() + ")");
+      unknown.addSuppressed(e);
+      throw unknown;
     } catch (final RuntimeException e) {
-      dropQuietly(restored, databaseName);
+      // A definite failure: the entry did not and will not commit, so no other server will ask for this copy
+      dropQuietly(database, databaseName);
       throw e;
     }
   }
