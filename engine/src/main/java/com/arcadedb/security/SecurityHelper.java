@@ -28,6 +28,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.MaterializedViewSources;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -215,6 +216,25 @@ public final class SecurityHelper {
    */
   public static boolean isReadable(final Database database, final DocumentType type) {
     return canAccessType(currentUser(database), type, SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  /** Whether the user bound to {@code database}'s context may read every vertex type in full, each of its buckets asked. */
+  public static boolean canReadEveryVertexType(final DatabaseInternal database) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null)
+      return true;
+
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      if (!(type instanceof VertexType))
+        continue;
+      final List<Integer> bucketIds = type.getBucketIds(false);
+      if (bucketIds.isEmpty() && !user.requestAccessOnType(type.getName(), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+      for (int i = 0; i < bucketIds.size(); i++)
+        if (!user.requestAccessOnFile(bucketIds.get(i), SecurityDatabaseUser.ACCESS.READ_RECORD))
+          return false;
+    }
+    return true;
   }
 
   /**
