@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -44,6 +45,8 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
   // too, the same as DatabaseAsyncCommand. Null in embedded/internal use, where no user is bound and the gates
   // are a no-op.
   public final SecurityDatabaseUser requestUser;
+  // How deep inside functions and triggers the transaction was submitted, continued on the worker that runs it
+  private final int nesting = UserCodeNesting.current();
 
   public DatabaseAsyncTransaction(final Database.TransactionScope tx, final int retries, final OkCallback okCallback, final ErrorCallback errorCallback) {
     this(tx, retries, okCallback, errorCallback, null);
@@ -83,10 +86,12 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
     final SecurityDatabaseUser previousUser = dbContext != null ? dbContext.getCurrentUser() : null;
     if (dbContext != null)
       dbContext.setCurrentUser(requestUser);
+    final int previousNesting = UserCodeNesting.resume(nesting);
 
     try {
       executeTransaction(async, database);
     } finally {
+      UserCodeNesting.exit(previousNesting);
       if (dbContext != null)
         dbContext.setCurrentUser(previousUser);
     }

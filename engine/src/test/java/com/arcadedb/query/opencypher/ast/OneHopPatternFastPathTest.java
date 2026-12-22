@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
@@ -45,6 +46,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -252,8 +255,8 @@ class OneHopPatternFastPathTest {
     // Regression: #11891
     /**
      * Edge-list entries whose edge record is gone (ghosts), answered as the general path answers them. A variable-length hop,
-     * {@code [:K*1..1]} included, is a walk that skips a ghost where the fixed hop's count follows it, so it stays on the general
-     * path. An undirected self loop sits in both lists of its vertex: two self loops are read as K, L, K, L, so it is told apart
+     * {@code [:K*1..1]} included, is a walk that follows a ghost by default (#15725) and skips it with
+     * {@code arcadedb.graph.ghostEdgeProbe} on, where the fixed hop's count always follows it, so it stays on the general path. An undirected self loop sits in both lists of its vertex: two self loops are read as K, L, K, L, so it is told apart
      * by its identity before its presence is asked, or a ghost K hid the live L (or a ghost L doubled the live K).
      */
     @Test
@@ -285,8 +288,12 @@ class OneHopPatternFastPathTest {
 
       try {
         final String rows = "MATCH (p:G) WHERE p.g < 10 RETURN p.g AS id, %s AS v ORDER BY id";
-        assertThat(perVertex(rows.formatted("COUNT { (p)-[:K*1..1]->() }"))).containsExactly("1=1", "2=1", "3=1", "4=2");
-        assertThat(perVertex(rows.formatted("COUNT { (p)-[:K*1..1]-() }"))).containsExactly("1=1", "2=1", "3=1", "4=2");
+        for (final String hop : List.of("COUNT { (p)-[:K*1..1]->() }", "COUNT { (p)-[:K*1..1]-() }")) {
+          assertThat(perVertex(rows.formatted(hop))).as(hop).containsExactly("1=2", "2=2", "3=2", "4=2");
+          database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, true);
+          assertThat(perVertex(rows.formatted(hop))).as("%s, probing", hop).containsExactly("1=1", "2=1", "3=1", "4=2");
+          database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, false);
+        }
 
         final long before = OneHopPattern.rowsAnswered();
         assertThat(perVertex(rows.formatted("size([(p)-[:K]-() | 1])"))).containsExactly("1=1", "2=1", "3=1", "4=2");
@@ -496,6 +503,52 @@ class OneHopPatternFastPathTest {
         assertThat(outcome("MATCH (p:P {i: 3}) RETURN COUNT { " + pattern + " } AS v")).as(pattern).isEqualTo("refused");
     }
 
+    /**
+     * A MATCH starts from its labelled node whichever way it is written, and reads neither the unlabelled one nor its type: both
+     * spellings are answered alike for a user who may not read every vertex type (#15730). A returned property asks for its record.
+     */
+    @Test
+    void aMatchIsAnsweredFromItsLabelledNodeWhicheverWayItIsWritten() {
+      database.command("sql", "CREATE VERTEX TYPE S");
+      database.transaction(() -> database.command("opencypher",
+          "MATCH (q:Q), (p:P {i: 3}) CREATE (q)-[:K]->(p), (:S {i: 9})"));
+      database.close();
+      database = factory.open();
+
+      for (final Set<String> denied : List.of(Set.<String>of(), Set.of("S"), Set.of("Q"))) {
+        bindUserDenying(denied);
+        for (final String pattern : List.of("(a)-[:K]->(p:P)", "(p:P)<-[:K]-(a)"))
+          assertThat(outcome("MATCH " + pattern + " RETURN 1 AS v")).as(pattern + " denied " + denied).isEqualTo("[2=1, 3=1, 5=1]");
+        for (final String pattern : List.of("(a)-[:K]->(p:P)", "(p:P)<-[:K]-(a)"))
+          assertThat(outcome("MATCH " + pattern + " RETURN a.i AS v")).as(pattern + " denied " + denied)
+              .isEqualTo(denied.contains("Q") ? "refused" : "[2=1, 3=4, 5=5]");
+      }
+      bindUserDenying(Set.of("K"));
+      for (final String pattern : List.of("(a)-[r:K]->(p:P)", "(p:P)<-[r:K]-(a)"))
+        assertThat(outcome("MATCH " + pattern + " RETURN r.w AS v")).as(pattern).isEqualTo("refused");
+    }
+
+    /**
+     * What a predicate asks of the types it could start from is the same for every row, and is asked once per statement. The patterns
+     * do not name S: the plan of one that does asks for it too, whenever it is run.
+     */
+    @Test
+    void thePermissionsOfAPredicateAreAskedOncePerStatement() {
+      database.command("sql", "CREATE VERTEX TYPE S");
+      database.transaction(() -> database.command("opencypher", "UNWIND range(100, 399) AS i CREATE (:P {i: i})"));
+      for (final String predicate : List.of("()-[:K]->(p)", "()-->(p)")) {
+        final AtomicInteger asked = new AtomicInteger();
+        final int bucketOfS = database.getSchema().getType("S").getBucketIds(false).getFirst();
+        bindUser(Set.of(), fileId -> {
+          if (fileId == bucketOfS)
+            asked.incrementAndGet();
+        });
+        assertThat(outcome("MATCH (p:P) WHERE " + predicate + " RETURN 1 AS v")).as(predicate).startsWith("[").contains("2=1", "5=1");
+        // a handful more for the estimates of the plans: far from one for each of the 304 rows
+        assertThat(asked.get()).as("permissions asked for type S by " + predicate).isBetween(1, 20);
+      }
+    }
+
     private void assertSameOutcomes(final Set<String> deniedTypes) {
       final List<String[]> pairs = new ArrayList<>();
       // Either end may be the bound one, and the far end carries no label, one of the types, or a disjunction of them
@@ -557,6 +610,11 @@ class OneHopPatternFastPathTest {
     }
 
     private void bindUserDenying(final Set<String> deniedTypes) {
+      bindUser(deniedTypes, fileId -> {
+      });
+    }
+
+    private void bindUser(final Set<String> deniedTypes, final IntConsumer onFileAccess) {
       final Set<Integer> deniedBucketIds = new HashSet<>();
       for (final String typeName : deniedTypes)
         deniedBucketIds.addAll(database.getSchema().getType(typeName).getBucketIds(false));
@@ -574,12 +632,19 @@ class OneHopPatternFastPathTest {
 
         @Override
         public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+          onFileAccess.accept(fileId);
           return !deniedBucketIds.contains(fileId);
         }
 
         @Override
         public boolean requestAccessOnType(final String typeName, final ACCESS access) {
           return !deniedTypes.contains(typeName);
+        }
+
+        /** The grants of this user never change. */
+        @Override
+        public Object getAccessState() {
+          return this;
         }
 
         @Override
