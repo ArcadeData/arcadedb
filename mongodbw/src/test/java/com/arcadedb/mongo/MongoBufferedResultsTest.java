@@ -298,6 +298,39 @@ class MongoBufferedResultsTest {
         new Document("$sort", new Document("k", -1)), new Document("$limit", 3))))).as("a sort within the cap answers").containsExactly(50, 49, 48);
   }
 
+  /** A {@code $facet} holds every document that reaches it, for its branches to read (issue #15101): they are counted as a sort's are. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void anAggregationFacetIsRefusedPastTheElementCap() {
+    cap(CAP);
+    final Document count = new Document("$facet", new Document("n", List.of(new Document("$count", "n"))));
+    assertThatThrownBy(() -> aggregate(count)).hasRootCauseInstanceOf(HeapLimitExceededException.class);
+
+    final Document within = new Document("$match", new Document("k", new Document("$lte", 50)));
+    final Document answer = firstBatch(aggregate(within, new Document("$facet",
+        new Document("n", List.of(new Document("$count", "n"))).append("top",
+            List.of(new Document("$sort", new Document("k", -1)), new Document("$limit", 3)))))).getFirst();
+    assertThat(((Number) ((List<Document>) answer.get("n")).getFirst().get("n")).intValue()).as("a facet within the cap answers").isEqualTo(50);
+    assertThat(ksOf((List<Document>) answer.get("top"))).containsExactly(50, 49, 48);
+
+    // 50 documents reach the facet and the branch answers three of each: what a branch answers is held to the cap as well
+    final Document multiplied = new Document("$facet", new Document("f",
+        List.of(new Document("$addFields", new Document("i", List.of(1, 2, 3))), new Document("$unwind", "$i"))));
+    assertThatThrownBy(() -> aggregate(within, multiplied)).hasRootCauseInstanceOf(HeapLimitExceededException.class);
+  }
+
+  @Test
+  void anAggregationFacetHandsBackWhatItCharged() {
+    cap(-1L);
+    final long baseline = QueryHeapBudget.getReservedBytes();
+
+    final Document facet = new Document("$facet",
+        new Document("all", List.of(new Document("$sort", new Document("k", 1)))).append("n", List.of(new Document("$count", "n"))));
+    assertThat(firstBatch(aggregate(facet))).hasSize(1);
+
+    assertThat(QueryHeapBudget.getReservedBytes()).as("the budget is whole again once the answer is built").isLessThanOrEqualTo(baseline);
+  }
+
   @Test
   void anAggregationThatKeepsLittleRunsOverMoreThanTheElementCap() {
     cap(CAP);
@@ -310,6 +343,36 @@ class MongoBufferedResultsTest {
         aggregate(new Document("$group", new Document("_id", null).append("n", new Document("$sum", 1)))));
     assertThat(grouped).hasSize(1);
     assertThat(((Number) grouped.getFirst().get("n")).intValue()).isEqualTo(RECORDS);
+  }
+
+  /** The groups are held until the last document is read, so they are counted as they are made, whatever is left of them after. */
+  @Test
+  void anAggregationKeepingMoreGroupsThanTheElementCapIsRefused() {
+    cap(CAP);
+    final Document group = new Document("$group", new Document("_id", "$k"));
+    assertThatThrownBy(() -> aggregate(group, new Document("$count", "n"))).hasRootCauseInstanceOf(HeapLimitExceededException.class);
+    assertThatThrownBy(() -> aggregate(new Document("$sortByCount", "$k"), new Document("$limit", 1))).hasRootCauseInstanceOf(
+        HeapLimitExceededException.class);
+
+    assertThat(firstBatch(aggregate(new Document("$match", new Document("k", new Document("$lte", 50))), group))).as(
+        "the groups within the cap are answered").hasSize(50);
+  }
+
+  @Test
+  void theValuesAPushGathersAreCountedAndHandedBack() {
+    cap(-1L);
+    final Document group = new Document("$group",
+        new Document("_id", null).append("all", new Document("$push", new Document("$concat", List.of("$payload", "x")))));
+    final long baseline = QueryHeapBudget.getReservedBytes();
+    assertThat(firstBatch(aggregate(group))).hasSize(1);
+    assertThat(QueryHeapBudget.getReservedBytes()).as("the budget is whole again once the answer is built").isLessThanOrEqualTo(baseline);
+
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    try {
+      assertThatThrownBy(() -> aggregate(group, new Document("$count", "n"))).hasRootCauseInstanceOf(HeapLimitExceededException.class);
+    } finally {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+    }
   }
 
   @Test

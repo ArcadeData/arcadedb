@@ -33,11 +33,14 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeLinkedList;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -49,11 +52,14 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Level;
 
@@ -728,14 +734,24 @@ public final class LabelReplacements {
     final List<EdgeToMigrate> toMigrate = new ArrayList<>();
     // Outgoing first, so a self-loop is migrated exactly once: the incoming pass below skips it rather than
     // re-creating it as a second edge between the same pair.
-    for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT)) {
+    // #15729: the edges are read from pages already in the transaction, so a commit that changes one of them, or the lists, from
+    // here on refuses this one: what is re-created is what the delete below removes
+    final EdgeLinkedList outgoing = edgeListForRewrite((VertexInternal) vertex, Vertex.DIRECTION.OUT);
+    final EdgeLinkedList incoming = edgeListForRewrite((VertexInternal) vertex, Vertex.DIRECTION.IN);
+    for (final Iterator<Edge> it = edgesOf(outgoing); it.hasNext(); ) {
+      final Edge edge = it.next();
+      readListedEdge(database, edge, originalRid, Vertex.DIRECTION.OUT);
       final RID in = edge.getIn();
       toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), null, originalRid.equals(in) ? null : in, propertiesOf(edge)));
     }
     final boolean anyUnidirectional = database.getSchema().hasUnidirectionalEdgeTypes();
-    for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.IN)) {
+    for (final Iterator<Edge> it = edgesOf(incoming); it.hasNext(); ) {
+      final Edge edge = it.next();
       // A pointer a bulk load stored for a unidirectional type is migrated with the edges below, which answer for it
-      if (originalRid.equals(edge.getOut()) || (anyUnidirectional && isUnidirectional(database, edge)))
+      if (anyUnidirectional && isUnidirectional(database, edge))
+        continue;
+      readListedEdge(database, edge, originalRid, Vertex.DIRECTION.IN);
+      if (originalRid.equals(edge.getOut()))
         continue;
       toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
     }
@@ -754,8 +770,16 @@ public final class LabelReplacements {
     // The delete also deletes every edge collected above, on both of its endpoints. A step a listener or a trigger refuses fails
     // the statement (issue #14975): a refused delete would otherwise leave the original beside its copy, a refused create would
     // lose the vertex. The delete veto is checked before anything is touched; a create veto is rolled back with the statement
-    if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
-      throw RecordVetoedException.ofDelete(originalRid);
+    try {
+      if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
+        throw RecordVetoedException.ofDelete(originalRid);
+    } catch (final VertexNotFoundException e) {
+      // The content of the vertex was read before the commit that deleted it, and its page after: the conflict modify() reports above
+      if (!originalRid.equals(e.getRID()))
+        throw e;
+      throw new ConcurrentModificationException(
+          "Vertex " + originalRid + " was deleted by a concurrent transaction during its label write. Please retry the operation", e);
+    }
 
     // The records the statement created whose type has a READONLY property: a replacement of one is still being created by it (#14551)
     final CreatedReadonlyRecords createdRecords = CreatedReadonlyRecords.existing(owner);
@@ -783,6 +807,57 @@ public final class LabelReplacements {
           originalRid, originalTypeName, newTypeName, migratedEdges);
 
     return newVertex;
+  }
+
+  /**
+   * The edge list of the vertex {@link #replace} rewrites, with its pages in the transaction, or null when there is none. Every
+   * neighbour the list names is one the commit checks (issue #15729): the RID of an edge whose neighbour a concurrent label write
+   * moved can hold another edge by the time its record is read, which names other vertices, or none when the record is gone.
+   */
+  private static EdgeLinkedList edgeListForRewrite(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final EdgeLinkedList edges = database.getGraphEngine().getEdgeListForRewrite(vertex, direction);
+    if (edges == null)
+      return null;
+    final RID vertexRid = vertex.getIdentity();
+    final TransactionContext tx = database.getTransaction();
+    for (final Iterator<RID> it = edges.ridIterator(); it.hasNext(); ) {
+      final RID neighbour = it.next();
+      // A dangling entry can name a bucket that was dropped, which the commit could not lock
+      if (!vertexRid.equals(neighbour) && database.getSchema().getBucketByIdIfExists(neighbour.getBucketId()) != null)
+        tx.requireVertexNotDeletedSinceBegin(neighbour);
+    }
+    return edges;
+  }
+
+  private static Iterator<Edge> edgesOf(final EdgeLinkedList edges) {
+    return edges != null ? edges.edgeIteratorKnowingEndpoints() : Collections.emptyIterator();
+  }
+
+  /**
+   * Reads the record of an edge reached through the {@code direction} list of {@code vertexRid}, and refuses one that does not join
+   * the two vertices the entry of the list does (issue #15729). The RID of a relationship a concurrent label write re-created is
+   * free, and another relationship can have taken it after the list was read: re-created from that record, the relationship became a
+   * self loop. Refused as a conflict, like a list the delete cannot read; one that stays after a retry is a damaged list, and the
+   * delete would remove a relationship of other vertices through it.
+   */
+  private static void readListedEdge(final Database database, final Edge edge, final RID vertexRid, final Vertex.DIRECTION direction) {
+    // What the list says, as long as the record was not loaded: the iterator hands the endpoints over
+    final RID listedOut = edge.getOut();
+    final RID listedIn = edge.getIn();
+    RecordNotFoundException missing = null;
+    try {
+      ((DatabaseInternal) database).getGraphEngine().readEdgeForRewrite(edge);
+    } catch (final RecordNotFoundException e) {
+      missing = e;
+    }
+    if (missing != null || !vertexRid.equals(direction == Vertex.DIRECTION.OUT ? edge.getOut() : edge.getIn())
+        || !Objects.equals(listedOut, edge.getOut()) || !Objects.equals(listedIn, edge.getIn()))
+      throw new ConcurrentModificationException("The " + direction + " edge list of vertex " + vertexRid + " names edge "
+          + edge.getIdentity() + " (" + listedOut + " -> " + listedIn + "), whose record "
+          + (missing != null ? "is gone" : "joins " + edge.getOut() + " -> " + edge.getIn())
+          + ": a concurrent transaction changed it. Please retry the operation. If it persists the list is damaged: run `CHECK DATABASE RECORD "
+          + vertexRid + " FIX`", missing);
   }
 
   /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */

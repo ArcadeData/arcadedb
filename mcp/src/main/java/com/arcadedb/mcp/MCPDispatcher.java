@@ -444,14 +444,22 @@ public class MCPDispatcher {
     // what tells two agents apart, since an MCP endpoint typically serves all of them as one principal (issue #9962)
     final RunningQuery entry = server.getRunningQueries()
         .register(textMember(args, "database"), user.getName(), MCP_PROTOCOL, null, null, client);
-    final String text = "query".equals(toolName) ? textMember(args, "query") :
-        "execute_command".equals(toolName) ? textMember(args, "command") : null;
+    final String text = statementOf(toolName, args);
     if (text != null) {
       final String language = textMember(args, "language");
       entry.setStatement(language != null ? language : "cypher", text);
     } else
       entry.setStatement("mcp", () -> toolName + " " + formatArgs(toolName, args));
     return entry;
+  }
+
+  /**
+   * The statement a {@code query} or an {@code execute_command} call runs, as the caller wrote it, or null when the tool runs none
+   * (or the argument is not a string).
+   */
+  private static String statementOf(final String toolName, final JSONObject args) {
+    return "query".equals(toolName) ? textMember(args, "query") :
+        "execute_command".equals(toolName) ? textMember(args, "command") : null;
   }
 
   private MCPResponse toolsCall(final Object id, final JSONObject params, final ServerSecurityUser user,
@@ -531,7 +539,7 @@ public class MCPDispatcher {
           detailForLog(RunningQuery.maskCredentials(ErrorConcealment.describe(e))));
       return toolError(id, ErrorConcealment.describe(e));
     } catch (final Exception e) {
-      return toolError(id, failureMessage("tools/call '" + toolName + "'", e));
+      return toolError(id, failureMessage("tools/call '" + toolName + "'", e, statementOf(toolName, args)));
     } catch (final StackOverflowError e) {
       // A reply that cannot be written out: the call fails like any other, and the transport goes on serving
       LogManager.instance().log(this, Level.WARNING, "MCP[%s] tools/call '%s' -> error: %s", transport, toolName, NESTING_TOO_DEEP_MESSAGE);
@@ -619,11 +627,22 @@ public class MCPDispatcher {
    * transport does: it is an address the cluster put there, not engine detail.
    */
   String failureMessage(final String operation, final Exception e) {
+    return failureMessage(operation, e, null);
+  }
+
+  /**
+   * {@link #failureMessage(String, Exception)} for a call that ran {@code statement}: the refusal of that statement at compilation (it
+   * does not parse, or names a function or a variable nothing answers) is answered in full in every mode (issue #15765). It is built
+   * from the text the agent sent, which is what it needs to correct a generated query, and carries no stored data.
+   *
+   * @param statement the statement of the call exactly as the tool handed it to the engine; null when the tool runs none
+   */
+  String failureMessage(final String operation, final Exception e, final String statement) {
     // The type when there is no message, like every other surface (issue #10092): a text block whose text is JSON null is
     // rejected by a strict client and reads "null" to a lenient one, and the agent is told the tool failed and nothing about why
     final String detail = ErrorConcealment.describe(e);
     final String text;
-    if (ErrorConcealment.isConcealing(server))
+    if (ErrorConcealment.isConcealing(server, e, statement))
       text = clientMessage(operation + " -> " + detail, e);
     else {
       // The trace when the message cannot say where it came from: a failure with none, or a fault of the server's own
