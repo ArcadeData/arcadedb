@@ -5491,6 +5491,7 @@ body.col-resizing * {
 }
 
 /* Shortest path dialog */
+
 .graph-path-endpoints {
   display: flex;
   align-items: center;
@@ -5545,8 +5546,10 @@ body.col-resizing * {
 .graph-path-rid {
   font-family: monospace;
   font-size: 0.8rem;
+}
 
 /* Query tabs: a strip above the editor */
+
 .query-tab-bar {
   display: flex;
   align-items: flex-end;
@@ -5581,10 +5584,6 @@ body.col-resizing * {
 }
 
 .query-tab-name {
-}
-
-/* Shortest path: choosing an endpoint by name */
-.graph-path-endpoint {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -5657,6 +5656,7 @@ body.col-resizing * {
 }
 
 /* Each query tab keeps its own graph canvas inside #graph; the others stay hidden */
+
 .query-graph-canvas {
   width: 100%;
   height: 100%;
@@ -5664,6 +5664,15 @@ body.col-resizing * {
 
 .query-graph-canvas[hidden] {
   display: none;
+}
+
+/* Shortest path: choosing an endpoint by name */
+
+.graph-path-endpoint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .graph-path-find {
