@@ -51,6 +51,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -763,7 +764,17 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       long cleanupNanos = 0L;
       if (recoveryMarker[0] != null) {
         final long cleanupStarted = System.nanoTime();
-        recoveryMarker[0].clear();
+        // The index is published, and the save that published it removed the definition a truncate kept for it (issue #14339): a
+        // cleanup that fails from here must not reach the arms below, which drop the index. The manifest left names a published index,
+        // so the next open removes the spill workspace and the manifest and keeps the index files
+        try {
+          FailPoints.hit(FailPoints.INDEX_SORTED_BUILD_AFTER_PUBLISH);
+          recoveryMarker[0].clear();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.WARNING,
+              "The index on type '%s', properties %s, is created, but the workspace of its sorted build cannot be removed: the next open "
+                  + "removes it", e, metadata.typeName, metadata.propertyNames);
+        }
         cleanupNanos = System.nanoTime() - cleanupStarted;
       }
 

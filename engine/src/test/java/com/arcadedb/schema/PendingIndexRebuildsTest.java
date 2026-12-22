@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -25,6 +26,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
@@ -41,6 +43,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -441,7 +444,7 @@ class PendingIndexRebuildsTest extends TestHelper {
       assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName)
           .as("nothing dropped").containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
       assertThat(schema.getPendingIndexRebuilds()).isEmpty();
-      assertThat(database.countType("Doc", false)).as("nothing deleted").isEqualTo(1);
+      assertThat(scannedCount("Doc")).as("nothing deleted").isEqualTo(1);
 
       // what the refused one claimed is released: another thread claims it
       final Throwable[] claimed = new Throwable[1];
@@ -459,7 +462,7 @@ class PendingIndexRebuildsTest extends TestHelper {
 
     // once the first one ends, the truncate runs
     database.command("sql", "TRUNCATE TYPE Doc").close();
-    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(scannedCount("Doc")).isZero();
     assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
   }
@@ -665,7 +668,7 @@ class PendingIndexRebuildsTest extends TestHelper {
 
     assertThat(truncateFailure[0]).isNull();
     assertThat(schema.existsType("Renamed")).isFalse();
-    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(scannedCount("Doc")).isZero();
     assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
     assertThat(schema.getType("Doc").getIndexByProperties(List.of("k"), Schema.INDEX_TYPE.LSM_TREE).isUnique()).isTrue();
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
@@ -694,7 +697,7 @@ class PendingIndexRebuildsTest extends TestHelper {
     }
 
     assertThat(schema.existsType("Renamed")).isTrue();
-    assertThat(database.countType("Renamed", false)).as("nothing deleted").isEqualTo(1);
+    assertThat(scannedCount("Renamed")).as("nothing deleted").isEqualTo(1);
     assertThat(schema.getType("Renamed").getAllIndexes(false)).extracting(TypeIndex::getName)
         .containsExactlyInAnyOrder("Renamed[k]", "Renamed[v]");
     assertThat(schema.getPendingIndexRebuilds()).as("nothing recorded").isEmpty();
@@ -829,12 +832,270 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
     database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
     database.command("sql", "TRUNCATE TYPE Doc").close();
-    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(scannedCount("Doc")).isZero();
     assertThat(localSchema().getType("Doc").getAllIndexes(false)).hasSize(2);
     database.command("sql", "CREATE PROPERTY Doc.w STRING");
     database.command("sql", "CREATE INDEX ON Doc (w) NOTUNIQUE");
 
     assertThat(pendingOnDisk()).as("the unreadable entry stays").containsExactly("Gone[g]");
+  }
+
+  /**
+   * A DROP INDEX of a definition a truncate running in another thread holds is refused with a retryable conflict, by name and by DROP
+   * INDEX *: the truncate creates the index from it when it ends. Discarded meanwhile, the truncate ended with neither the index nor
+   * the definition. A definition no truncate holds is still discarded.
+   */
+  @Test
+  void aDropIndexIsRefusedWhileATruncateHoldsTheDefinition() throws Exception {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    try (final LocalSchema.TruncateClaim running = schema.truncateRunning(List.of("Doc[k]"))) {
+      final List<Throwable> refused = new CopyOnWriteArrayList<>();
+      final Thread other = new Thread(() -> {
+        for (final String statement : new String[] { "DROP INDEX `Doc[k]`", "DROP INDEX *" })
+          try {
+            database.command("sql", statement).close();
+          } catch (final Throwable e) {
+            refused.add(e);
+          }
+      });
+      other.start();
+      other.join();
+
+      assertThat(refused).as("both refused").hasSize(2)
+          .allSatisfy(e -> assertThat(causesOf(e)).anyMatch(ConcurrentModificationException.class::isInstance));
+      assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+
+      final Throwable[] unclaimed = new Throwable[1];
+      final Thread third = new Thread(() -> {
+        try {
+          database.command("sql", "DROP INDEX `Doc[v]`").close();
+        } catch (final Throwable e) {
+          unclaimed[0] = e;
+        }
+      });
+      third.start();
+      third.join();
+      assertThat(unclaimed[0]).isNull();
+      assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Doc[k]");
+    }
+
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Doc[k]");
+  }
+
+  /**
+   * A truncate whose definition is discarded while it runs (here by its own thread, the one a claim does not refuse) reports it, rather
+   * than ending as a success with neither the index nor the definition.
+   */
+  @Test
+  void aTruncateReportsADefinitionDiscardedWhileItRan() {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+
+    // once the first index is created again, the definition of the second is discarded
+    final String[] discarded = new String[1];
+    FailPoints.arm(FailPoints.TRUNCATE_AFTER_INDEX, point -> {
+      if (discarded[0] == null) {
+        discarded[0] = schema.getPendingIndexRebuilds().getFirst().name();
+        assertThat(schema.forgetPendingIndexRebuild(discarded[0])).isTrue();
+      }
+    });
+    try {
+      assertThatThrownBy(() -> database.command("sql", "TRUNCATE TYPE Doc").close())
+          .satisfies(e -> assertThat(messagesOf(e)).contains("'" + discarded[0] + "'").contains("discarded while the TRUNCATE TYPE ran"));
+    } finally {
+      FailPoints.disarmAll();
+    }
+
+    assertThat(scannedCount("Doc")).isZero();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).hasSize(1).doesNotContain(discarded[0]);
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * A definition whose type was dropped and created again under its name, by a version that keeps the definitions without reading them
+   * (a downgrade), is not attached to the new type at the next open: it names the buckets of the type it was taken from, and the new
+   * type has none of them. It is discarded with a WARNING.
+   */
+  @Test
+  void aDefinitionOfATypeDroppedAndCreatedAgainIsNotAttachedToTheNewOne() throws IOException {
+    docWithTwoIndexes();
+    final JSONObject indexes = new JSONObject();
+    for (final PendingIndexRebuild definition : definitionsOf("Doc"))
+      indexes.put(definition.name(), definition.toJSON());
+    // what the older version does: the type goes, a type of the same name comes, and the extension is kept as it is
+    database.command("sql", "DROP TYPE Doc");
+    database.command("sql", "CREATE DOCUMENT TYPE Doc");
+    database.command("sql", "CREATE PROPERTY Doc.k STRING");
+    database.command("sql", "CREATE PROPERTY Doc.v STRING");
+    writePendingOnDisk(new JSONObject().put("version", PendingIndexRebuilds.VERSION).put("indexes", indexes));
+
+    final List<String> logged = openCapturingTheLog();
+
+    assertThat(localSchema().getType("Doc").getAllIndexes(false)).as("nothing attached to the new type").isEmpty();
+    assertThat(localSchema().getPendingIndexRebuilds()).as("discarded").isEmpty();
+    assertThat(logged).anyMatch(line -> line.contains("Doc[k]") && line.contains("not the one it was taken from"));
+  }
+
+  /** The same type keeps its definitions through a rename: its buckets are the ones they name. */
+  @Test
+  void aRenamedTypeKeepsItsDefinitionsAcrossAReopen() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+    database.command("sql", "ALTER TYPE Doc NAME Renamed");
+
+    reopenDatabase();
+
+    assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
+    assertThat(localSchema().getType("Renamed").getAllIndexes(false)).extracting(TypeIndex::getName)
+        .containsExactlyInAnyOrder("Renamed[k]", "Renamed[v]");
+  }
+
+  /**
+   * A cleanup that fails after the index is published (the spill workspace of a sorted build) keeps the index: it is the one the
+   * definition was replaced by in the same save. It dropped the index, and the definition was gone with it.
+   */
+  @Test
+  void aCleanupFailureAfterTheIndexIsPublishedKeepsTheIndex() {
+    docWithTwoIndexes();
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_BUILD_SORTED_UNIQUE_MIN_RECORDS, 1);
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_BUILD_SORTED_NON_UNIQUE_MIN_RECORDS, 1);
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    final AtomicBoolean hit = new AtomicBoolean();
+    FailPoints.arm(FailPoints.INDEX_SORTED_BUILD_AFTER_PUBLISH, point -> {
+      hit.set(true);
+      throw new FailPoints.FailPointException(point);
+    });
+    try {
+      assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    } finally {
+      FailPoints.disarmAll();
+    }
+
+    assertThat(hit.get()).as("the build was a sorted one").isTrue();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Doc WHERE k = 'a'")) {
+      assertThat(rs.stream().count()).isEqualTo(1L);
+    }
+  }
+
+  /**
+   * A set whose {@code indexes} is no object is kept as it is, as one of an unknown version: every reader of the set (a DROP TYPE, a
+   * rename, an index creation) still runs, and an addition is refused. The read threw, and DROP TYPE failed after it had dropped the
+   * indexes and buckets of the type.
+   */
+  @Test
+  void aSetWhoseIndexesAreNoObjectIsKeptAsItIs() throws IOException {
+    final JSONObject valid = PendingIndexRebuild.of(docWithTwoIndexesAndGetK()).toJSON();
+    final JSONObject extension = new JSONObject().put("version", PendingIndexRebuilds.VERSION).put("indexes", "bad");
+
+    final PendingIndexRebuilds set = PendingIndexRebuilds.fromExtension(extension);
+    assertThat(set.list()).isEmpty();
+    assertThat(set.names()).isEmpty();
+    assertThat(set.remove("Doc[k]")).isFalse();
+    assertThat(set.removeType(List.of("Doc"))).isFalse();
+    assertThat(set.renameType("Doc", "Other")).isFalse();
+    assertThat(set.toExtension().toMap()).isEqualTo(extension.toMap());
+    assertThatThrownBy(() -> set.add(PendingIndexRebuild.fromJSON("Doc[k]", valid))).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("malformed");
+
+    writePendingOnDisk(extension);
+    database = factory.open();
+    database.command("sql", "CREATE PROPERTY Doc.w STRING");
+    database.command("sql", "CREATE INDEX ON Doc (w) NOTUNIQUE");
+    database.command("sql", "ALTER TYPE Doc NAME Renamed");
+    database.command("sql", "DROP TYPE Renamed");
+    assertThat(database.getSchema().existsType("Renamed")).isFalse();
+    assertThat(schemaOnDisk().getJSONObject("extensions").getJSONObject(LocalSchema.PENDING_INDEX_REBUILD).toMap())
+        .as("kept as it is").isEqualTo(extension.toMap());
+  }
+
+  /** An entry held as JSON null is one this version cannot read, and it is removed like the others. */
+  @Test
+  void aNullEntryIsRemoved() {
+    final PendingIndexRebuilds set = PendingIndexRebuilds.fromExtension(
+        new JSONObject("{\"version\":" + PendingIndexRebuilds.VERSION + ",\"indexes\":{\"Doc[k]\":null}}"));
+    assertThat(set.holds("Doc[k]")).isTrue();
+
+    assertThat(set.remove("Doc[k]")).as("reported as removed, so the change is stored").isTrue();
+    assertThat(set.holds("Doc[k]")).isFalse();
+    assertThat(set.toExtension()).isNull();
+  }
+
+  /**
+   * A rename where a definition with a derived name ({@code A[x]}) would take the manual name of another definition that moves with it
+   * ({@code B[x]}, on {@code y}): both are kept, whichever comes first. The derived one took the name while the manual one was out of
+   * the set, and the manual one then overwrote it.
+   */
+  @Test
+  void aRenameKeepsADerivedDefinitionWhoseNewNameIsTheManualNameOfAnotherThatMoves() {
+    database.command("sql", "CREATE DOCUMENT TYPE A");
+    database.command("sql", "CREATE PROPERTY A.x STRING");
+    database.command("sql", "CREATE PROPERTY A.y STRING");
+    database.command("sql", "CREATE INDEX ON A (x) NOTUNIQUE");
+    database.getSchema().buildTypeIndex("A", new String[] { "y" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+        .withIndexName("B[x]").create();
+    final JSONObject derived = PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("A[x]")).toJSON();
+    final JSONObject manual = PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("B[x]")).toJSON();
+
+    for (final boolean derivedFirst : new boolean[] { true, false }) {
+      final JSONObject indexes = new JSONObject();
+      if (derivedFirst)
+        indexes.put("A[x]", derived).put("B[x]", manual);
+      else
+        indexes.put("B[x]", manual).put("A[x]", derived);
+      final PendingIndexRebuilds set = PendingIndexRebuilds.fromExtension(
+          new JSONObject().put("version", PendingIndexRebuilds.VERSION).put("indexes", indexes));
+
+      assertThat(set.renameType("A", "B")).isTrue();
+
+      assertThat(set.names()).as("derived first: " + derivedFirst).containsExactlyInAnyOrder("A[x]", "B[x]");
+      assertThat(set.get("A[x]").propertyNames()).containsExactly("x");
+      assertThat(set.get("A[x]").typeName()).isEqualTo("B");
+      assertThat(set.get("B[x]").propertyNames()).containsExactly("y");
+      assertThat(set.get("B[x]").typeName()).isEqualTo("B");
+    }
+  }
+
+  /**
+   * The build of a definition takes the settings it is given ({@code REBUILD INDEX ... WITH maxAttempts}): a conflict met by the first
+   * attempt is cured by the next. They were dropped, and the build ran with the one attempt of the builder.
+   */
+  @Test
+  void theBuildOfADefinitionTakesTheSettingsItIsGiven() {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    final AtomicInteger indexed = new AtomicInteger();
+    assertThat(schema.rebuildPendingIndex("Doc[k]", builder -> builder.withMaxAttempts(3).withCallback((document, total) -> {
+      if (indexed.incrementAndGet() == 1)
+        throw new ConcurrentModificationException("a conflict the next attempt cures");
+    }))).isTrue();
+
+    assertThat(indexed.get()).as("indexed again by the second attempt").isEqualTo(2);
+    assertThat(schema.existsIndex("Doc[k]")).isTrue();
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Doc[v]");
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Doc WHERE k = 'a'")) {
+      assertThat(rs.stream().count()).isEqualTo(1L);
+    }
+  }
+
+  private long scannedCount(final String typeName) {
+    // a scan, not the cached counter of the buckets that countType() reads: the record state is what these assertions are about
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM `" + typeName + "` WHERE @type = ?", typeName)) {
+      return rs.next().<Number>getProperty("c").longValue();
+    }
   }
 
   private TypeIndex docWithTwoIndexesAndGetK() {

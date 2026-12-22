@@ -506,7 +506,7 @@ public class TruncateTypeStatement extends DDLStatement {
           callback -> db.scanType(typeName.getStringValue(), polymorphic, callback::test),
           // a batch is committed and the next one has not begun
           () -> FailPoints.hit(FailPoints.TRUNCATE_AFTER_BATCH),
-          deletionFailure -> rebuildIndexes(localSchema, indexNames, deletionFailure),
+          deletionFailure -> rebuildIndexes(localSchema, indexDefs, deletionFailure),
           "TYPE '" + typeName.getStringValue() + "'");
 
       // Report the failure rather than a partial truncate masquerading as success (issue #4817).
@@ -534,7 +534,8 @@ public class TruncateTypeStatement extends DDLStatement {
    *
    * @return the failure to carry on with: the one passed in, or the first rebuild failure when there was none.
    */
-  private RuntimeException rebuildIndexes(final LocalSchema schema, final Set<String> indexNames, RuntimeException deletionFailure) {
+  private RuntimeException rebuildIndexes(final LocalSchema schema, final List<PendingIndexRebuild> indexDefs,
+      RuntimeException deletionFailure) {
     // The deletion transaction is already closed, in whichever direction the outcome called for, by
     // TruncateRecordDeleter: committed when the deletes are good, so the build sees the empty buckets instead of
     // repopulating the index with records that are logically deleted but not yet flushed; rolled back when they are
@@ -545,9 +546,14 @@ public class TruncateTypeStatement extends DDLStatement {
     // Every definition is attempted, and one that cannot be recreated does not take the others with it. Each
     // creation opens and commits its own transaction, so abandoning the loop at the first failure would leave the
     // type missing indexes that had nothing wrong with them - the opposite of what rebuilding on failure at all is for.
-    for (final String indexName : indexNames) {
+    for (final PendingIndexRebuild indexDef : indexDefs) {
+      final String indexName = indexDef.name();
       try {
-        final RuntimeException e = schema.rebuildPendingIndexes(def -> def.name().equals(indexName));
+        RuntimeException e = schema.rebuildPendingIndexes(def -> def.name().equals(indexName));
+        // a definition discarded while this ran, with nothing in its place: reported, never a success without the index (issue #14339)
+        if (e == null && !schema.isPendingIndexRebuildAccountedFor(indexDef))
+          e = new SchemaException("The index '" + indexName + "' of type '" + indexDef.typeName() + "' was discarded while the TRUNCATE "
+              + "TYPE ran and is not created again: create it again with CREATE INDEX");
         if (e != null) {
           if (deletionFailure == null)
             deletionFailure = e;

@@ -236,6 +236,31 @@ class PendingIndexStatementsTest extends TestHelper {
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
   }
 
+  /**
+   * REBUILD INDEX of a definition counts the records the build indexed: those of the subtypes too, as an index of a type covers them.
+   * It counted the records of the declaring type alone, and answered 0 for a parent with no record of its own.
+   */
+  @Test
+  void rebuildIndexOfADefinitionCountsTheRecordsOfTheSubtypes() {
+    database.command("sql", "CREATE DOCUMENT TYPE Parent");
+    database.command("sql", "CREATE PROPERTY Parent.k STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Child EXTENDS Parent");
+    database.command("sql", "CREATE INDEX ON Parent (k) NOTUNIQUE");
+    database.transaction(() -> database.command("sql", "INSERT INTO Child SET k = 'a'"));
+    final LocalSchema schema = schema(database);
+    schema.dropIndexesKeepingDefinitions(List.of(PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Parent[k]"))));
+
+    final Result result;
+    try (final ResultSet rs = database.command("sql", "REBUILD INDEX `Parent[k]`")) {
+      result = rs.next();
+    }
+
+    assertThat(result.<Long>getProperty("totalIndexed")).isEqualTo(1L);
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Parent WHERE k = 'a'")) {
+      assertThat(rs.stream().count()).isEqualTo(1L);
+    }
+  }
+
   /** The truncate drops the indexes, then two records with the same key are written before the unique index is created again. */
   private void truncateWithDuplicatesWrittenMeanwhile() {
     final AtomicBoolean written = new AtomicBoolean();
