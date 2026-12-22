@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
-import com.arcadedb.database.RID;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.graph.IdFunction;
@@ -500,9 +499,11 @@ public class InExpression implements BooleanExpression {
     }
 
     // The = operator reads a RID-shaped string against a number as the id it denotes (Neo4j-compatible id()
-    // interop): the same coercion, not a second one.
-    if (value instanceof String string)
-      return RID.is(string) ? range.containsLong(IdFunction.encodeRidAsLong(new RID(string))) : Boolean.FALSE;
+    // interop): the same coercion, not a second one. A text no id encodes equals no number (issue #15795).
+    if (value instanceof String string) {
+      final Long id = IdFunction.encodeRidTextAsLong(string);
+      return id != null ? range.containsLong(id) : Boolean.FALSE;
+    }
 
     // Anything else is of a different type than a Long, and for = that is simply not equal.
     return Boolean.FALSE;

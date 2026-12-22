@@ -1246,6 +1246,19 @@ class ConsoleTest {
   }
 
   /**
+   * Issue <a href="https://github.com/ArcadeData/arcadedb/issues/15803">...</a>: a remote URL with no port goes to the default one. The
+   * host is one that never resolves (RFC 6761), so whatever listens on 2480 of this machine is not contacted.
+   */
+  @Test
+  void aRemoteUrlWithoutAPortUsesTheDefaultOne() throws Exception {
+    for (final String prefix : new String[] { "remote:", "remote://" }) {
+      assertThat(console.parse("connect " + prefix + "arcadedb.invalid/mydb root secret")).isTrue();
+      assertThat(console.getDatabase().getDatabasePath()).isEqualTo("http://arcadedb.invalid:2480/mydb");
+      assertThat(console.parse("close")).isTrue();
+    }
+  }
+
+  /**
    * Issue <a href="https://github.com/ArcadeData/arcadedb/issues/6827">...</a>: a script replayed with `load` lost its backslashes too.
    * The reader compensated for the parser by doubling every `\\` it read, which cancelled out only for an EVEN number of
    * them - a lone backslash was still swallowed - and did nothing about the level the parser consumed from the rest.

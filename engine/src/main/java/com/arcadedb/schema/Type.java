@@ -1850,6 +1850,16 @@ public enum Type {
     return value instanceof Double d && d.isInfinite() || value instanceof Float f && f.isInfinite();
   }
 
+  /**
+   * The BOOLEAN reading of a number, the one {@code convert(..., Boolean.class)} applies: 0 is false and every other
+   * number true, compared by the number's own type (never {@code intValue()}, which keeps the low 32 bits of a LONG and
+   * truncates the fraction of a DOUBLE), NaN is false. Every other reader of a number as a boolean shares it, so the same
+   * number answers alike whichever way it is asked (issue #15241).
+   */
+  public static boolean isNonZero(final Number number) {
+    return !isZero(number, null);
+  }
+
   private static boolean isZero(final Number number, final Property property) {
     if (isNaN(number)) {
       if (property == null)

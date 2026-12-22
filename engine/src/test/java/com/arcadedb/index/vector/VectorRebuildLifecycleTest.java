@@ -1657,6 +1657,10 @@ class VectorRebuildLifecycleTest {
     private static final int THRESHOLD  = 100;
     /** {@code inactivityRebuildIsWorthIt()}'s {@code Math.max(threshold / 10, 1)}. */
     private static final int FLOOR      = THRESHOLD / 10;
+    /** The default {@code rebuildGraphRatio}, pinned: {@link #configure} turns the scaling off. */
+    private static final float GRAPH_RATIO  = 0.2f;
+    /** The floor with the scaling on: a tenth of {@value #GRAPH_RATIO} of the {@value #LARGE_COUNT} vectors. */
+    private static final int   SCALED_FLOOR = 30;
     private static final int TIMEOUT_MS = 500;
 
     private static final Duration REBUILD_SETTLE_TIMEOUT =
@@ -1796,6 +1800,85 @@ class VectorRebuildLifecycleTest {
               .atMost(REBUILD_SETTLE_TIMEOUT)
               .pollInterval(Duration.ofMillis(100))
               .untilAsserted(() -> assertThat(index.getStats().get("asyncRebuildInProgress")).isZero());
+        } finally {
+          db.drop();
+        }
+      }
+    }
+
+    /**
+     * Issue #15649: the threshold behind the floor is scaled with the graph size for an unloaded graph too. Every other
+     * test of this class turns the scaling off, which is how the timer could size the graph right and still compare the
+     * pending mutations with a floor derived from the absolute threshold.
+     * <p>
+     * The positive control matters as much as the first half: the same timer must rebuild at the scaled floor.
+     */
+    @Test
+    void theFloorOfALargeUnloadedIndexIsScaledWithItsSize() throws Exception {
+      buildAndPersistFixture(LARGE_COUNT);
+
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        try {
+          configure(db);
+          db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO, GRAPH_RATIO);
+          final LSMVectorIndex index = vectorIndex(db);
+
+          insert(db, LARGE_COUNT, LARGE_COUNT + FLOOR);
+
+          assertThat(index.getStats().get("graphNodeCount"))
+              .as("precondition: the writes must not have loaded the graph")
+              .isZero();
+          assertThat(index.getStats().get("effectiveMutationsThreshold"))
+              .as("the threshold is a fraction of the live vectors, not the absolute %d", THRESHOLD)
+              .isEqualTo((long) ((LARGE_COUNT + FLOOR) * (double) GRAPH_RATIO));
+
+          final StallAwareStopwatch idle = StallAwareStopwatch.start();
+          while (idle.effectiveMs() < TIMEOUT_MS * 6L)
+            Thread.sleep(50);
+
+          assertThat(index.getStats().get("graphRebuildCount"))
+              .as("%d mutations reach the absolute floor but not the scaled one (%d)", FLOOR, SCALED_FLOOR)
+              .isZero();
+          assertThat(index.getStats().get("asyncRebuildInProgress")).isZero();
+          assertThat(index.getStats().get("mutationsSinceRebuild")).isEqualTo((long) FLOOR);
+
+          insert(db, LARGE_COUNT + FLOOR, LARGE_COUNT + SCALED_FLOOR);
+          Awaitility.await("the same timer rebuilds once the pending mutations reach the scaled floor")
+              .atMost(REBUILD_SETTLE_TIMEOUT)
+              .pollInterval(Duration.ofMillis(100))
+              .untilAsserted(() -> assertThat(index.getStats().get("graphRebuildCount")).isPositive());
+
+          Awaitility.await("the rebuild settles before the drop")
+              .atMost(REBUILD_SETTLE_TIMEOUT)
+              .pollInterval(Duration.ofMillis(100))
+              .untilAsserted(() -> assertThat(index.getStats().get("asyncRebuildInProgress")).isZero());
+        } finally {
+          db.drop();
+        }
+      }
+    }
+
+    /**
+     * The other null graph: none was ever built, so there is no graph size to scale with. The threshold stays absolute and the
+     * timer builds on any pending mutation, however many vectors are waiting (issue #15649).
+     */
+    @Test
+    void aFirstBuildKeepsTheAbsoluteThreshold() {
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.create();
+        try {
+          configure(db);
+          db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO, GRAPH_RATIO);
+          db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 0);
+          insert(db, 0, LARGE_COUNT);
+          final LSMVectorIndex index = vectorIndex(db);
+
+          assertThat(index.getStats().get("graphNodeCount")).as("precondition: no graph is resident").isZero();
+          assertThat(index.getStats().get("persistedGraphNodeCount")).as("precondition: nor persisted").isZero();
+
+          assertThat(index.getStats().get("effectiveMutationsThreshold")).isEqualTo((long) THRESHOLD);
+          assertThat(index.rebuildPolicy().inactivityRebuildIsWorthIt()).isTrue();
         } finally {
           db.drop();
         }
