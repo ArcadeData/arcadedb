@@ -51,10 +51,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class CypherChainedCallStreamingTest extends TestHelper {
   private static final String PROBE         = "probe15421.made";
+  private static final String LAZY_PROBE    = "probe15499.lazy";
+  private static final String HEAP_GAUGE    = "probe15499.gauge";
   private static final int    ROWS_PER_CALL = 3;
 
   /** Answers, in {@link #ROWS_PER_CALL} rows, how many {@code Made} nodes it found, and counts the streams it has open. */
-  private static final class MadeProbe implements CypherProcedure {
+  private static class MadeProbe implements CypherProcedure {
     private int invocations;
     private int open;
     private int mostOpen;
@@ -96,18 +98,53 @@ class CypherChainedCallStreamingTest extends TestHelper {
     }
   }
 
+  /** Answers one row, the number of {@code Made} nodes, which it counts only when the row is read. */
+  private static final class LazyMadeProbe extends MadeProbe {
+    @Override
+    public String getName() {
+      return LAZY_PROBE;
+    }
+
+    @Override
+    public Stream<Result> execute(final Object[] args, final Result input, final CommandContext context) {
+      return Stream.of(1).map(i -> new ResultInternal().setProperty("made", context.getDatabase().countType("Made", false)));
+    }
+  }
+
+  /** Answers no row, and notes the heap reserved by all the queries every time it is called. */
+  private static final class HeapGauge extends MadeProbe {
+    private final List<Long> reserved = new ArrayList<>();
+
+    @Override
+    public String getName() {
+      return HEAP_GAUGE;
+    }
+
+    @Override
+    public Stream<Result> execute(final Object[] args, final Result input, final CommandContext context) {
+      reserved.add(QueryHeapBudget.getReservedBytes());
+      return Stream.empty();
+    }
+  }
+
+  private static final String SET_BEHIND_A_CALL =
+      "MATCH (n:Node) CALL probe15421.made() YIELD made SET n.seen = true RETURN count(*) AS c";
+
   private MadeProbe probe;
 
   @BeforeEach
   void registerProbe() {
     probe = new MadeProbe();
     CypherProcedureRegistry.registerOrReplace(probe);
+    CypherProcedureRegistry.registerOrReplace(new LazyMadeProbe());
     database.getSchema().createVertexType("Made");
   }
 
   @AfterEach
   void unregisterProbe() {
     CypherProcedureRegistry.unregister(PROBE);
+    CypherProcedureRegistry.unregister(LAZY_PROBE);
+    CypherProcedureRegistry.unregister(HEAP_GAUGE);
   }
 
   @Test
@@ -203,6 +240,112 @@ class CypherChainedCallStreamingTest extends TestHelper {
     assertThat(probe.mostOpen).as("the invocations whose rows were held at once").isEqualTo(1);
     assertThat(probe.open).isZero();
     assertThat(database.countType("Made", true)).isZero();
+  }
+
+  // Issue #15499: with no barrier in front of the write the call runs for every row up front, and holds the rows itself
+
+  @Test
+  void theRowsAReadCallHoldsAheadOfAWriteWithNoBarrierAreUnderTheHeapBudget() {
+    database.command("opencypher", "UNWIND range(1, 20000) AS i CREATE (:Node {id: i})").close();
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+    assertThat(explain(SET_BEHIND_A_CALL)).doesNotContain("EAGER");
+
+    assertThatThrownBy(() -> database.command("opencypher", SET_BEHIND_A_CALL).close())
+        .isInstanceOf(HeapLimitExceededException.class).hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+
+    assertRefusedWithNothingLeftBehind();
+  }
+
+  @Test
+  void theRowsAReadCallHoldsAheadOfAWriteWithNoBarrierAreUnderTheElementCap() {
+    database.command("opencypher", "UNWIND range(1, 50) AS i CREATE (:Node {id: i})").close();
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
+
+    assertThatThrownBy(() -> database.command("opencypher", SET_BEHIND_A_CALL).close())
+        .isInstanceOf(HeapLimitExceededException.class)
+        .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
+
+    assertRefusedWithNothingLeftBehind();
+  }
+
+  @Test
+  void theRowsOfTheOnlyInvocationAreNotHeldAheadOfAnother() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 2L);
+    // The one input row: its rows are read as the procedure answers them, as those of a standalone call are
+    try (final ResultSet rs = database.command("opencypher",
+        "WITH 1 AS i CALL probe15421.made() YIELD made CREATE (:Made) RETURN count(*) AS c")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(ROWS_PER_CALL);
+    }
+    assertThat(probe.open).isZero();
+  }
+
+  @Test
+  void theHeapOfTheRowsHeldAheadOfAWriteIsGivenBack() {
+    database.command("opencypher", "UNWIND range(1, 1000) AS i CREATE (:Node {id: i})").close();
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+
+    try (final ResultSet rs = database.command("opencypher", SET_BEHIND_A_CALL)) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1000L * ROWS_PER_CALL);
+    }
+    assertThat(probe.invocations).isEqualTo(1000);
+    assertThat(probe.mostOpen).as("the streams open at once: the rows are held, not the streams").isEqualTo(1);
+    assertThat(probe.open).isZero();
+    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Node) WHERE n.seen RETURN count(*) AS c")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1000L);
+    }
+  }
+
+  @Test
+  void theHeapOfTheRowsHeldAheadOfAWriteIsGivenBackAsTheyAreRead() {
+    final HeapGauge gauge = new HeapGauge();
+    CypherProcedureRegistry.registerOrReplace(gauge);
+    QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+
+    // The second call holds nothing, as it answers no row: what it sees reserved is what the first one still holds
+    database.command("opencypher",
+        "UNWIND range(1, 2000) AS i CALL probe15421.made() YIELD made CALL probe15499.gauge() YIELD made AS other CREATE (:Made)").close();
+
+    assertThat(gauge.reserved).hasSize(2000 * ROWS_PER_CALL);
+    final long whenTheFirstRowIsRead = gauge.reserved.getFirst();
+    assertThat(whenTheFirstRowIsRead).isGreaterThan(100_000L);
+    assertThat(gauge.reserved.get(gauge.reserved.size() / 2)).isLessThan(whenTheFirstRowIsRead * 3 / 4);
+    assertThat(gauge.reserved.getLast()).isLessThan(whenTheFirstRowIsRead / 4);
+  }
+
+  @Test
+  void aLazyReadCallReadsForEveryRowBeforeALaterClauseWrites() {
+    final List<Long> read = new ArrayList<>();
+    try (final ResultSet rs = database.command("opencypher",
+        "UNWIND range(1, 1000) AS i CALL probe15499.lazy() YIELD made CREATE (:Made) RETURN made")) {
+      rs.forEachRemaining(row -> read.add(row.<Number>getProperty("made").longValue()));
+    }
+    // The rows of the last invocation are read as they are answered, the others before the first CREATE
+    assertThat(read).hasSize(1000);
+    assertThat(read.subList(0, 999)).containsOnly(0L);
+  }
+
+  @Test
+  void anOptionalReadCallAheadOfAWriteKeepsTheRowsThatFoundNothing() {
+    try (final ResultSet rs = database.command("opencypher", """
+        UNWIND range(1, 5) AS i OPTIONAL CALL probe15421.made() YIELD made WHERE i % 2 = 0 \
+        CREATE (:Node {id: i}) RETURN i, made""")) {
+      final List<Result> rows = rs.stream().toList();
+      assertThat(rows.stream().map(row -> row.<Number>getProperty("i").longValue())).containsExactly(1L, 2L, 2L, 2L, 3L, 4L, 4L, 4L,
+          5L);
+      assertThat(rows.getFirst().<Object>getProperty("made")).isNull();
+      assertThat(rows.get(1).<Number>getProperty("made").longValue()).isZero();
+    }
+  }
+
+  private void assertRefusedWithNothingLeftBehind() {
+    assertThat(QueryHeapBudget.getReservedBytes()).isZero();
+    assertThat(probe.open).isZero();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Node) WHERE n.seen RETURN count(*) AS c")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).as("the nodes the refused statement wrote").isZero();
+    }
   }
 
   private String explain(final String statement) {

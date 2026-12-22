@@ -31,8 +31,10 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.http.HttpServer;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.HeaderValues;
 import io.undertow.util.Headers;
 
 import java.io.IOException;
@@ -150,8 +152,7 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
     if (rawBytes == null)
       return null;
 
-    final var contentEncoding = e.getRequestHeaders().get(Headers.CONTENT_ENCODING);
-    if (contentEncoding != null && !contentEncoding.isEmpty() && "gzip".equalsIgnoreCase(contentEncoding.getFirst())) {
+    if (declaresGzip(e.getRequestHeaders().get(Headers.CONTENT_ENCODING))) {
       try {
         // Under the decoded-body budget, NOT under the wire cap alone (issue #8084). The wire cap bounds the bytes
         // that arrived; line protocol is repetitive text, so without this the cap is a compression-ratio
@@ -170,6 +171,45 @@ public class PostTimeSeriesWriteHandler extends DatabaseAbstractHandler {
     // Strictly: a body that is not valid text is refused, not stored with U+FFFD where the tag and field values were
     // (issue #14602). The gzip arm above decodes through the same helper.
     return decodeRequestBody(rawBytes);
+  }
+
+  /**
+   * Whether the body has to be gunzipped, from EVERY coding the request declared: all the {@code Content-Encoding}
+   * header lines, each split on its commas. {@code identity} and an empty element declare nothing; {@code x-gzip} is
+   * {@code gzip} (RFC 9110, section 8.4.1.3).
+   * <p>
+   * Anything else is refused rather than answered false, which is what this used to do by comparing the first header
+   * line with {@code gzip}: a {@code deflate}, {@code br} or {@code zstd} body, a {@code gzip, gzip} one and a
+   * second header line all reached the line-protocol parser still encoded. Most of them were reported as a body that
+   * is not valid text or as lines that cannot be parsed, and one that happened to read as line protocol was
+   * ingested, so in neither case was the caller told that the coding it had correctly declared is the one thing this
+   * route does not support (issue #11509). A coding applied twice is refused too: only one layer is ever removed.
+   *
+   * @throws UnsupportedContentEncodingException mapped to a 415, when a declared coding is not one this route decodes
+   */
+  private static boolean declaresGzip(final HeaderValues contentEncoding) {
+    if (contentEncoding == null)
+      return false;
+
+    boolean gzip = false;
+    for (final String line : contentEncoding) {
+      final int length = line.length();
+      int start = 0;
+      while (start <= length) {
+        int end = line.indexOf(',', start);
+        if (end < 0)
+          end = length;
+        final String coding = line.substring(start, end).trim();
+        start = end + 1;
+
+        if (coding.isEmpty() || "identity".equalsIgnoreCase(coding))
+          continue;
+        if (gzip || !("gzip".equalsIgnoreCase(coding) || "x-gzip".equalsIgnoreCase(coding)))
+          throw new UnsupportedContentEncodingException(String.join(", ", contentEncoding), "gzip");
+        gzip = true;
+      }
+    }
+    return gzip;
   }
 
   @Override
