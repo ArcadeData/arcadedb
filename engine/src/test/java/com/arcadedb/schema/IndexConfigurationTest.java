@@ -29,6 +29,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.sparsevector.SegmentFormat;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.junit.jupiter.api.Nested;
@@ -303,6 +304,10 @@ class IndexConfigurationTest {
       builder.withBuildSpillDirectory(Path.of("target"));
       builder.withBuildMergeFanIn(4);
       builder.withBuildParallelism(3);
+      // Package-private, set by the rebuild of a definition a truncate kept (issue #14339): it must survive the swap withType() does
+      builder.withPendingDefinition(PendingIndexRebuild.fromJSON("Issue14339[k]",
+          new JSONObject().put("typeName", "Issue14339").put("properties", new JSONArray().put("k")).put("type", "LSM_TREE")
+              .put("pageSize", 8192)));
       builder.withReplayOfOwnIndex(true);
       // Not a with*() setter: typeIndexName is written straight onto the metadata by addIndexInternal, and is one of the
       // two definition fields only the geospatial builder used to carry over.

@@ -571,6 +571,51 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(typesInTheSchemaFile()).doesNotContain("Doomed");
   }
 
+  /**
+   * A failure right after a frame claimed its ownership (an OutOfMemoryError, a StackOverflowError) ends the frame as a failure inside its
+   * callback does: it used to leave the frame owned by a thread no longer in it, so a schema change of another thread waited for it
+   * forever, and every later change of the same thread took itself for a nested one that never saves.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aFailureRightAfterAFrameClaimedItsOwnershipStillEndsTheFrame(final boolean locks) throws Exception {
+    if (!locks) {
+      GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+      reopenDatabase();
+    }
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    final AtomicBoolean fired = new AtomicBoolean();
+    FailPoints.arm(FailPoints.SCHEMA_FRAME_AFTER_CLAIM, point -> {
+      if (fired.compareAndSet(false, true))
+        throw new FailPoints.FailPointException(point);
+    });
+    assertThatThrownBy(() -> database.getSchema().createDocumentType("Failed")).hasStackTraceContaining(
+        FailPoints.SCHEMA_FRAME_AFTER_CLAIM);
+    FailPoints.disarm(FailPoints.SCHEMA_FRAME_AFTER_CLAIM);
+
+    assertThat(schema.isChangeOpen()).as("the frame that failed is not open any more").isFalse();
+    assertThat(database.getSchema().existsType("Failed")).isFalse();
+
+    // A schema change of another thread does not wait for the frame that failed
+    assertThat(join(start(() -> {
+      database.getSchema().createDocumentType("OfAnotherThread");
+      database.getSchema().dropType("OfAnotherThread");
+      return true;
+    }))).isTrue();
+
+    // A change of this thread is an outermost frame again: it saves, and the files of its drop are deleted, none left queued
+    database.getSchema().createDocumentType("Later");
+    final List<File> laterFiles = new ArrayList<>();
+    for (final Bucket bucket : database.getSchema().getType("Later").getBuckets(false))
+      laterFiles.add(((LocalBucket) bucket).getOSFile());
+    assertThat(typesInTheSchemaFile()).contains("Later");
+    database.getSchema().dropType("Later");
+    assertThat(typesInTheSchemaFile()).doesNotContain("Later", "OfAnotherThread", "Failed");
+    assertThat(laterFiles).isNotEmpty().noneMatch(File::exists);
+    assertThat(((DatabaseInternal) database).getFileManager().hasPendingDrops()).as("no deferred drop left").isFalse();
+    assertThat(schema.isDirty()).isFalse();
+  }
+
   @Test
   void aVectorCompactionDuringASchemaChangeKeepsTheDataFileTheSchemaNames() throws Exception {
     database.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 1").close();
