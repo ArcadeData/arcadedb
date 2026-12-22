@@ -23,7 +23,10 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.java.JavaMethodFunctionLibraryDefinition;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
@@ -34,8 +37,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -864,6 +869,164 @@ public class TraverseStatementExecutionTest extends TestHelper {
     assertThat(script("LET $Q = SELECT FROM N WHERE name = 'A'; TRAVERSE out() FROM `$Q`;")).containsExactly("Q");
     assertThat(script("LET $Q = SELECT FROM N WHERE name = 'A'; TRAVERSE out() FROM $Q;")).containsExactly("A", "B");
     assertThat(names(database.query("sql", "TRAVERSE out() FROM `$Q`"))).containsExactly("Q");
+  }
+
+  // ---- #14763: a walk the depth does not bound expands every record once ----
+  // The depth-first strategy walked the whole subtree of a record again each time a shorter path reached it. Only a walk whose
+  // expansion depends on the depth needs that (see AbstractTraverseStep.depthSensitive): in any other one it visits again what it
+  // emitted already, which on a chain with shortcuts is quadratic.
+
+  private static final String EXPAND_FUNCTION = "traverseStatement_expand";
+
+  /** Runs {@code body} with a projection that counts the records it expands. */
+  private void withCountingExpansion(final Consumer<AtomicInteger> body) {
+    final AtomicInteger expansions = new AtomicInteger();
+    final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+    sql.getFunctionFactory().register(new SQLFunctionAbstract(EXPAND_FUNCTION) {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        expansions.incrementAndGet();
+        return currentRecord.asVertex().getVertices(Vertex.DIRECTION.OUT, "E");
+      }
+
+      @Override
+      public String getSyntax() {
+        return EXPAND_FUNCTION + "()";
+      }
+    });
+    try {
+      body.accept(expansions);
+    } finally {
+      sql.getFunctionFactory().unregister(EXPAND_FUNCTION);
+    }
+  }
+
+  /** r -> c0 -> c1 -> ... -> c(3k), then r -> a1 -> ... -> ak with the shortcuts a(i) -> c(3i). Returns the number of vertices. */
+  private int createChainWithShortcuts(final int k) {
+    database.getSchema().createVertexType("V");
+    database.getSchema().createEdgeType("E");
+    database.transaction(() -> {
+      final MutableVertex root = database.newVertex("V").set("name", "r").save();
+      final MutableVertex[] chain = new MutableVertex[3 * k + 1];
+      for (int i = 0; i < chain.length; i++) {
+        chain[i] = database.newVertex("V").set("name", "c" + i).save();
+        // THE EDGE TO THE CHAIN COMES FIRST, SO THE DEPTH-FIRST WALK GOES DOWN THE LONG CHAIN BEFORE IT MEETS THE SHORTCUTS
+        (i == 0 ? root : chain[i - 1]).newEdge("E", chain[i]);
+      }
+      MutableVertex previous = root;
+      for (int i = 1; i <= k; i++) {
+        final MutableVertex a = database.newVertex("V").set("name", "a" + i).save();
+        previous.newEdge("E", a);
+        a.newEdge("E", chain[3 * i]);
+        previous = a;
+      }
+    });
+    return 1 + 3 * k + 1 + k;
+  }
+
+  // Regression: #14763
+  @Test
+  void aWalkTheDepthDoesNotBoundExpandsEveryRecordOnceWhateverTheShortcuts() {
+    final int vertices = createChainWithShortcuts(50);
+    withCountingExpansion(expansions -> {
+      for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" })
+        for (final String bound : new String[] { "", " WHILE name <> 'none'", " WHILE name <> '$depth'" }) {
+          expansions.set(0);
+          final String sql = "TRAVERSE " + EXPAND_FUNCTION + "() FROM (SELECT FROM V WHERE name = 'r')" + bound + " STRATEGY " + strategy;
+          assertThat(names(database.query("sql", sql))).as(sql).hasSize(vertices).doesNotHaveDuplicates();
+          assertThat(expansions.get()).as("expansions of " + sql).isEqualTo(vertices);
+        }
+    });
+  }
+
+  /**
+   * The long way to X is walked first and reaches it at depth 4, the short one at depth 2. Whatever reads the depth and finds
+   * nothing below X at depth 4 must still get what it finds at depth 2: a MAXDEPTH, a WHILE and a projection, quoted or not.
+   */
+  // Regression: #14763
+  @Test
+  void aWalkThatReadsTheDepthAnywhereStillFollowsTheShorterPath() {
+    database.getSchema().createVertexType("V");
+    database.getSchema().createEdgeType("E");
+    database.getSchema().createEdgeType("Leaf");
+    database.transaction(() -> {
+      final Map<String, MutableVertex> vertices = new HashMap<>();
+      for (final String name : new String[] { "R", "b", "c", "d", "X", "a", "s0", "s1", "s2" })
+        vertices.put(name, database.newVertex("V").set("name", name).save());
+      for (final String edge : new String[] { "R b", "R a", "b c", "c d", "d X", "a X" }) {
+        final String[] ends = edge.split(" ");
+        vertices.get(ends[0]).newEdge("E", vertices.get(ends[1]));
+      }
+      for (final String leaf : new String[] { "s0", "s1", "s2" })
+        vertices.get("X").newEdge("Leaf", vertices.get(leaf));
+    });
+
+    final String from = " FROM (SELECT FROM V WHERE name = 'R')";
+    for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" }) {
+      for (final String bound : new String[] { " MAXDEPTH 4", " WHILE $depth <= 4", " WHILE `$depth` <= 4", " WHILE $path.size() <= 5" }) {
+        final String sql = "TRAVERSE out()" + from + bound + " STRATEGY " + strategy;
+        assertThat(names(database.query("sql", sql))).as(sql).containsExactlyInAnyOrder("R", "b", "c", "d", "X", "a", "s0", "s1", "s2");
+      }
+      // X HAS A LEAF OF INDEX 2, THE DEPTH OF THE SHORT PATH, AND NONE OF INDEX 4, THE DEPTH OF THE LONG ONE
+      for (final String index : new String[] { "$depth", "`$depth`" }) {
+        final String sql = "TRAVERSE out('E'), out('Leaf')[" + index + "]" + from + " STRATEGY " + strategy;
+        assertThat(names(database.query("sql", sql))).as(sql).hasSize(7).contains("R", "b", "c", "d", "X", "a").doesNotHaveDuplicates();
+      }
+    }
+  }
+
+  /**
+   * Not walking a record again changes the work and nothing else: the rows, their order, their {@code $depth} and their
+   * {@code $path} are those of the same walk under a MAXDEPTH no path reaches, which still follows every shorter path. Checked on
+   * random graphs with cycles and parallel lightweight edges, from one entry point and from every record, reachable from each other.
+   */
+  // Regression: #14763
+  @Test
+  void aWalkTheDepthDoesNotBoundGivesTheSameRowsAsOneUnderAnUnreachableMaxDepth() {
+    database.getSchema().createVertexType("V");
+    database.getSchema().createEdgeType("E");
+    database.getSchema().buildEdgeType().withName("Light").withBidirectional(true).create();
+
+    final Random random = new Random(14763);
+    for (int graph = 0; graph < 10; graph++) {
+      final int g = graph;
+      database.transaction(() -> {
+        final MutableVertex[] vertices = new MutableVertex[25];
+        for (int i = 0; i < vertices.length; i++)
+          vertices[i] = database.newVertex("V").set("name", "g" + g + "n" + i, "g", g, "n", i).save();
+        for (int i = 0; i < 50; i++)
+          vertices[random.nextInt(vertices.length)].newEdge("E", vertices[random.nextInt(vertices.length)]);
+        for (int i = 0; i < 10; i++) {
+          final MutableVertex from = vertices[random.nextInt(vertices.length)];
+          final MutableVertex to = vertices[random.nextInt(vertices.length)];
+          from.newLightEdge("Light", to);
+          from.newLightEdge("Light", to);
+        }
+      });
+
+      for (final String strategy : new String[] { "DEPTH_FIRST", "BREADTH_FIRST" })
+        for (final String projection : new String[] { "out('E')", "out()", "outE(), inV()", "both('E')" })
+          for (final String source : new String[] { "n = 0", "n < 5", "n >= 0" })
+            for (final String condition : new String[] { "", " WHILE n <> 7" }) {
+              final String walk = "TRAVERSE " + projection + " FROM (SELECT FROM V WHERE g = " + g + " AND " + source + ")";
+              final List<String> unbounded = walkOf(walk + condition + " STRATEGY " + strategy);
+              assertThat(unbounded).as(walk + condition + " " + strategy).isNotEmpty()
+                  .isEqualTo(walkOf(walk + " MAXDEPTH 1000000" + condition + " STRATEGY " + strategy));
+            }
+    }
+  }
+
+  /** Every row of {@code sql} in order, as its identity, depth and path. */
+  private List<String> walkOf(final String sql) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", sql)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        rows.add(row.getIdentity().get() + " " + row.getMetadata("$depth") + " " + new ArrayList<>((List<?>) row.getMetadata("$path")));
+      }
+    }
+    return rows;
   }
 
   private int letSize(final String subquery) {

@@ -1,0 +1,254 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.planner;
+
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.CallClause;
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
+import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LoadCSVClause;
+import com.arcadedb.query.opencypher.ast.MatchClause;
+import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.OrderByClause;
+import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.opencypher.ast.ReturnClause;
+import com.arcadedb.query.opencypher.ast.SubqueryClause;
+import com.arcadedb.query.opencypher.ast.UnwindClause;
+import com.arcadedb.query.opencypher.ast.WhereClause;
+import com.arcadedb.query.opencypher.ast.WithClause;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * A run of consecutive MATCH clauses of a statement, which the optimizer can plan on its own (#15769). The clauses before it hand
+ * it its input rows; the clauses after it read what it binds.
+ *
+ * @param firstClause the position of its first MATCH clause in {@link CypherStatement#getClausesInOrder()}
+ * @param lastClause  the position of its last MATCH clause there
+ * @param matches     its MATCH clauses, in order
+ * @param boundNodes  the node variables of its patterns the input row binds
+ * @param boundNames  every name the input row holds. Exact after MATCH, WITH, UNWIND and LOAD CSV clauses only:
+ *                    {@link CypherExecutionPlanner#segmentRoute} keeps a segment after any other clause on the steps
+ * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
+ *                    cannot be listed (a {@code RETURN *}, a procedure call, a write), every name the row holds counts as read
+ */
+public record MatchSegment(int firstClause, int lastClause, List<MatchClause> matches, Set<String> boundNodes,
+                           Set<String> boundNames, Set<String> readLater) {
+
+  /** The segments of {@code statement}, in the order of its clauses; empty when it has no MATCH clause. */
+  public static List<MatchSegment> of(final CypherStatement statement) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty()) {
+      final List<MatchClause> matches = statement.getMatchClauses();
+      if (matches == null || matches.isEmpty())
+        return List.of();
+      // Nothing tells what comes after the MATCH clauses: everything they bind counts as read
+      final Set<String> bound = Collections.unmodifiableSet(variablesOf(matches));
+      return List.of(new MatchSegment(0, matches.size() - 1, List.copyOf(matches), Set.of(), Set.of(), bound));
+    }
+
+    // What each clause reads, null when it cannot be listed
+    final int size = clauses.size();
+    final List<Set<String>> reads = new ArrayList<>(size);
+    for (final ClauseEntry clause : clauses)
+      reads.add(readsOf(clause, statement));
+
+    final List<MatchSegment> segments = new ArrayList<>();
+    Set<String> scope = new LinkedHashSet<>();
+    int i = 0;
+    while (i < size) {
+      final ClauseEntry clause = clauses.get(i);
+      if (clause.getType() != ClauseEntry.ClauseType.MATCH) {
+        scope = scopeAfter(clause, scope);
+        ++i;
+        continue;
+      }
+
+      final int first = i;
+      final List<MatchClause> matches = new ArrayList<>();
+      while (i < size && clauses.get(i).getType() == ClauseEntry.ClauseType.MATCH)
+        matches.add(clauses.get(i++).getTypedClause());
+      final int last = i - 1;
+
+      final Set<String> boundNodes = new LinkedHashSet<>();
+      for (final MatchClause match : matches)
+        if (match.hasPathPatterns())
+          for (final PathPattern path : match.getPathPatterns())
+            for (final NodePattern node : path.getNodes())
+              if (node.getVariable() != null && scope.contains(node.getVariable()))
+                boundNodes.add(node.getVariable());
+
+      final Set<String> boundNames = Collections.unmodifiableSet(new LinkedHashSet<>(scope));
+      scope.addAll(variablesOf(matches));
+      segments.add(new MatchSegment(first, last, List.copyOf(matches), Collections.unmodifiableSet(boundNodes), boundNames,
+          Collections.unmodifiableSet(readLater(reads, last + 1, scope))));
+    }
+    return segments;
+  }
+
+  /** The names of {@code held} that a clause from {@code from} on may read: all of them when one of the clauses cannot tell. */
+  private static Set<String> readLater(final List<Set<String>> reads, final int from, final Set<String> held) {
+    final Set<String> read = new LinkedHashSet<>();
+    for (int k = from; k < reads.size(); k++) {
+      final Set<String> clauseReads = reads.get(k);
+      if (clauseReads == null)
+        return new LinkedHashSet<>(held);
+      for (final String name : clauseReads)
+        if (held.contains(name))
+          read.add(name);
+    }
+    return read;
+  }
+
+  /** The names the row holds after {@code clause}. */
+  private static Set<String> scopeAfter(final ClauseEntry clause, final Set<String> scope) {
+    switch (clause.getType()) {
+    case UNWIND -> scope.add(clause.<UnwindClause>getTypedClause().getVariable());
+    case LOAD_CSV -> scope.add(clause.<LoadCSVClause>getTypedClause().getVariable());
+    case WITH -> {
+      final WithClause with = clause.getTypedClause();
+      boolean star = false;
+      final Set<String> projected = new LinkedHashSet<>();
+      for (final ReturnClause.ReturnItem item : with.getItems())
+        if (item.isStar())
+          star = true;
+        else
+          projected.add(item.getOutputName());
+      if (!star)
+        return projected;
+      scope.addAll(projected);
+    }
+    // Not exact, which segmentRoute knows: a segment after one of these stays on the steps
+    case CALL -> {
+      final CallClause call = clause.getTypedClause();
+      if (call.getYieldItems() != null)
+        for (final CallClause.YieldItem item : call.getYieldItems())
+          scope.add(item.getOutputName());
+    }
+    case SUBQUERY -> {
+      final CypherStatement inner = clause.<SubqueryClause>getTypedClause().getInnerStatement();
+      if (inner != null && inner.getReturnClause() != null)
+        for (final ReturnClause.ReturnItem item : inner.getReturnClause().getReturnItems())
+          if (!item.isStar())
+            scope.add(item.getOutputName());
+    }
+    default -> {
+    }
+    }
+    return scope;
+  }
+
+  /**
+   * The names {@code clause} may read, a superset of them, or null when they cannot be listed: a star, a procedure call, a write,
+   * or an expression {@link CypherReferencedVariables} does not model.
+   */
+  private static Set<String> readsOf(final ClauseEntry clause, final CypherStatement statement) {
+    final Set<String> names = new LinkedHashSet<>();
+    final boolean known = switch (clause.getType()) {
+      case MATCH -> {
+        final MatchClause match = clause.getTypedClause();
+        boolean complete = true;
+        if (match.hasPathPatterns())
+          for (final PathPattern path : match.getPathPatterns())
+            complete &= add(names, CypherReferencedVariables.of(path));
+        yield complete && addWhere(names, match.getWhereClause());
+      }
+      case UNWIND -> add(names, clause.<UnwindClause>getTypedClause().getListExpression());
+      case WITH -> {
+        final WithClause with = clause.getTypedClause();
+        boolean complete = true;
+        // a star forwards the row and reads nothing of it
+        for (final ReturnClause.ReturnItem item : with.getItems())
+          if (!item.isStar())
+            complete &= add(names, item.getExpression());
+        yield complete && addWhere(names, with.getWhereClause()) && addOrderBy(names, with.getOrderByClause())
+            && addOptional(names, with.getSkip()) && addOptional(names, with.getLimit());
+      }
+      case RETURN -> {
+        final ReturnClause returnClause = clause.getTypedClause();
+        if (returnClause == null || returnClause.hasStar())
+          yield false;
+        boolean complete = true;
+        for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
+          complete &= add(names, item.getExpression());
+        yield complete && addOrderBy(names, statement.getOrderByClause()) && addOptional(names, statement.getSkip())
+            && addOptional(names, statement.getLimit());
+      }
+      case FINISH -> true;
+      default -> false;
+    };
+    return known ? names : null;
+  }
+
+  private static boolean add(final Set<String> names, final CypherReferencedVariables read) {
+    if (!read.isComplete())
+      return false;
+    names.addAll(read.getNames());
+    return true;
+  }
+
+  private static boolean add(final Set<String> names, final Expression expression) {
+    return add(names, CypherReferencedVariables.of(expression));
+  }
+
+  private static boolean addOptional(final Set<String> names, final Expression expression) {
+    return expression == null || add(names, expression);
+  }
+
+  private static boolean addWhere(final Set<String> names, final WhereClause where) {
+    if (where == null || where.getConditionExpression() == null)
+      return true;
+    final BooleanExpression condition = where.getConditionExpression();
+    return add(names, CypherReferencedVariables.of(condition));
+  }
+
+  private static boolean addOrderBy(final Set<String> names, final OrderByClause orderBy) {
+    if (orderBy == null)
+      return true;
+    for (final OrderByClause.OrderByItem item : orderBy.getItems())
+      if (item.getExpressionAST() == null || !add(names, item.getExpressionAST()))
+        return false;
+    return true;
+  }
+
+  /** Every name the patterns of {@code matches} bind: their nodes, relationships and paths. */
+  static Set<String> variablesOf(final List<MatchClause> matches) {
+    final Set<String> variables = new LinkedHashSet<>();
+    for (final MatchClause match : matches)
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns()) {
+          if (path.hasPathVariable())
+            variables.add(path.getPathVariable());
+          for (final NodePattern node : path.getNodes())
+            if (node.getVariable() != null)
+              variables.add(node.getVariable());
+          for (final RelationshipPattern relationship : path.getRelationships())
+            if (relationship.getVariable() != null)
+              variables.add(relationship.getVariable());
+        }
+    return variables;
+  }
+}

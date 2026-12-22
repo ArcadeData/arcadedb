@@ -332,7 +332,7 @@ function tsExecutePromQLQuery() {
     var elapsed = new Date() - beginTime;
 
     if (data.status === "error") {
-      globalNotify("PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
+      globalNotify("PromQL Error", data.error || "Query failed", "danger");
       return;
     }
 
@@ -355,7 +355,7 @@ function tsExecutePromQLQuery() {
       var errData = JSON.parse(jqXHR.responseText);
       if (errData.error) errMsg = errData.error;
     } catch (e) {}
-    globalNotify("Error", escapeHtml(errMsg), "danger");
+    globalNotify("Error", errMsg, "danger");
   });
 }
 
@@ -693,7 +693,7 @@ function tsDropType() {
         }
       })
       .done(function () {
-        globalNotify("Success", "TimeSeries type '" + escapeHtml(typeName) + "' dropped", "success");
+        globalNotify("Success", "TimeSeries type '" + typeName + "' dropped", "success");
         tsLoadTypes();
         $("#tsFieldCheckboxes").empty().html('<span class="text-muted" style="font-size: 0.8rem;">Select a type first</span>');
         $("#tsTagFilters").empty();

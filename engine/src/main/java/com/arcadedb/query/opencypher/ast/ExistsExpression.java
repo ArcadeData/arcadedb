@@ -64,7 +64,7 @@ public class ExistsExpression implements Expression {
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
     // A one-hop body asks whether the bound vertex has such an edge, read off its edge list without planning (#11891)
-    // The body this replaces is not refused for a relationship type the user cannot read, so no permission is asked
+    // The types the body names were asked for when the statement was planned (ReadPatternTypes), so nothing is asked here
     final long found = oneHop.count(result, context, OneHopPattern.Question.EXISTS);
     if (found != OneHopPattern.NOT_ANSWERED)
       return found > 0;

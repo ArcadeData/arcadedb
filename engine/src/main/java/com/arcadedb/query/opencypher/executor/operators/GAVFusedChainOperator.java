@@ -607,7 +607,7 @@ public class GAVFusedChainOperator extends AbstractPhysicalOperator {
       final GAVExpandAll copy = new GAVExpandAll(chain, provider, hop.getSourceVariable(),
           hop.getTargetVariable(), hop.getDirection(), hop.getEdgeTypes(), hop.getEstimatedCost(),
           hop.getEstimatedCardinality());
-      copy.setTargetLabel(hop.getTargetLabel());
+      copy.setTargetLabels(hop.getTargetLabels());
       // Deferred target loading is left off on purpose: it only saves record loads on the fused path, and these rows
       // are the few sources the view does not map, whose targets are GAVVertex proxies loaded lazily anyway
       if (hop.getEdgeTrackingVar() != null)
