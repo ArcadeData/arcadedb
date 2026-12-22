@@ -59,6 +59,16 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
   }
 
   static GraphSnapshot of(final Database database) {
+    return of(database, Integer.MAX_VALUE);
+  }
+
+  /**
+   * {@link #of(Database)}, refused past {@code maxRecords} nodes, or as many relationships. Inside a transaction that holds changes, the
+   * graph as the transaction sees it.
+   *
+   * @throws NotComparableException when the graph is larger
+   */
+  static GraphSnapshot of(final Database database, final int maxRecords) {
     final Map<String, Object> nodes = new HashMap<>();
     final List<Relationship> records = new ArrayList<>();
     final List<Relationship> listed = new ArrayList<>();
@@ -70,15 +80,37 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
         if (record instanceof Vertex vertex) {
           nodes.put(rid(vertex), content(vertex));
           for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
-            listed.add(new Relationship(rid(edge), List.of("listed as outgoing", content(edge)), rid(vertex), rid(edge.getIn())));
+            listed.add(new Relationship(rid(edge), List.of("listed as outgoing", content(edge)), rid(vertex), end(edge, true)));
           for (final Edge edge : vertex.getEdges(Vertex.DIRECTION.IN))
-            listed.add(new Relationship(rid(edge), List.of("listed as incoming", content(edge)), rid(edge.getOut()), rid(vertex)));
+            listed.add(new Relationship(rid(edge), List.of("listed as incoming", content(edge)), end(edge, false), rid(vertex)));
         } else if (record instanceof Edge edge)
           records.add(new Relationship(rid(edge), content(edge), rid(edge.getOut()), rid(edge.getIn())));
+        if (nodes.size() > maxRecords || records.size() > maxRecords || listed.size() / 2 > maxRecords)
+          throw new NotComparableException(WriteSkip.GRAPH_TOO_LARGE, "more than " + maxRecords + " nodes or relationships");
       }
     }
     records.addAll(listed);
     return new GraphSnapshot(nodes, records);
+  }
+
+  /**
+   * This snapshot with the record ID added to the content of each record that {@code before} holds: two snapshots of one database then
+   * tell the records they both started from apart, whatever their content.
+   */
+  GraphSnapshot knowing(final GraphSnapshot before) {
+    final Map<String, Object> known = new HashMap<>();
+    for (final Map.Entry<String, Object> node : nodes.entrySet())
+      known.put(node.getKey(),
+          before.nodes.containsKey(node.getKey()) ? List.of(node.getKey(), node.getValue()) : node.getValue());
+    final Set<String> knownRelationships = new HashSet<>();
+    for (final Relationship relationship : before.relationships)
+      knownRelationships.add(relationship.rid);
+    final List<Relationship> all = new ArrayList<>(relationships.size());
+    for (final Relationship relationship : relationships)
+      all.add(knownRelationships.contains(relationship.rid) ?
+          new Relationship(relationship.rid, List.of(relationship.rid, relationship.content), relationship.from, relationship.to) :
+          relationship);
+    return new GraphSnapshot(known, all);
   }
 
   /** The labels and properties of a node, the type and properties of another record, as the record given shows them. */
@@ -90,6 +122,15 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
           properties(document.propertiesAsMap()));
     } catch (final RecordNotFoundException e) {
       return "deleted before it was read";
+    }
+  }
+
+  /** The node at an end of a relationship that a node lists, none where the record of the relationship is gone. */
+  private static String end(final Edge edge, final boolean in) {
+    try {
+      return rid(in ? edge.getIn() : edge.getOut());
+    } catch (final RecordNotFoundException e) {
+      return "none";
     }
   }
 
@@ -109,7 +150,7 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
    */
   static final class Comparison {
     /** How many pairs of tied nodes are tried before the graphs are refused. */
-    private static final int MAX_PAIRS = 1_000;
+    static final int MAX_PAIRS = 1_000;
     /** The number of a node paired by hand: refining gives the pair a number of its own. */
     private static final int PAIRED    = -2;
 
@@ -142,7 +183,7 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
     /**
      * Whether the two graphs are the same.
      *
-     * @throws IllegalArgumentException when they hold too many tied nodes to tell
+     * @throws NotComparableException when they hold too many tied nodes to tell
      */
     boolean sameGraph() {
       return sameGraph(numbers);
@@ -159,7 +200,7 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
       for (final Map.Entry<String, Integer> candidate : numbers.optimized.entrySet())
         if (candidate.getValue().equals(number)) {
           if (pairsLeft-- <= 0)
-            throw new IllegalArgumentException(
+            throw new NotComparableException(WriteSkip.TIED_NODES,
                 "too many nodes of the same content are linked to each other to compare the graphs: give the nodes an id");
           final Map<String, Integer> pairedLegacy = new HashMap<>(numbers.legacy);
           final Map<String, Integer> pairedOptimized = new HashMap<>(numbers.optimized);
@@ -201,7 +242,7 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
      * What stands for a record in the legacy graph, equal to what {@link #inOptimized} answers for the same record of the other one:
      * the number of a node, the content of a relationship and the numbers of its ends. Null for a record the graph does not hold.
      *
-     * @throws IllegalArgumentException when the graph holds another node, or another relationship, that is equal to the record
+     * @throws NotComparableException when the graph holds another node, or another relationship, that is equal to the record
      */
     Object inLegacy(final Identifiable record) {
       return in(legacy, numbers.legacy, rid(record));
@@ -223,7 +264,7 @@ record GraphSnapshot(Map<String, Object> nodes, List<Relationship> relationships
 
     private static Object single(final Object place, final List<Object> places) {
       if (Collections.frequency(places, place) > 1)
-        throw new IllegalArgumentException(
+        throw new NotComparableException(WriteSkip.ROW_HOLDS_ONE_OF_EQUAL_RECORDS,
             "a row holds one of several records the graph does not tell apart: give the nodes and relationships an id");
       return place;
     }

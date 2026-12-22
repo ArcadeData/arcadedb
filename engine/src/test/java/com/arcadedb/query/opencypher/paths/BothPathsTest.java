@@ -356,4 +356,34 @@ class BothPathsTest extends TestHelper {
           OpenCypherQueryEngine.getExpressionEvaluator(), text);
     });
   }
+
+  /** A snapshot taken in a transaction that holds changes shows them, and none of them once they are rolled back (#15799). */
+  @Test
+  void aSnapshotInsideATransactionShowsItsChanges() {
+    final GraphSnapshot before = GraphSnapshot.of(database);
+    database.begin();
+    database.command("opencypher", "MATCH (a:A {id: 1}) SET a.x = 'updated'");
+    database.command("opencypher", "MATCH (a:A {id: 2}) DETACH DELETE a");
+    database.command("opencypher", "MATCH (:A {id: 3})-[r:R]->() DELETE r");
+    database.command("opencypher", "MATCH (:A {id: 4})-[r:R]->() SET r.w = 'updated'");
+    database.command("opencypher", "MATCH (a:A {id: 5}), (b:B {id: 6}) CREATE (a)-[:R {w: 'new'}]->(b)");
+    database.command("opencypher", "CREATE (:A {id: 'new'})");
+    database.command("opencypher", "CREATE (a:A {id: 'gone'}) DELETE a");
+    final GraphSnapshot inside = GraphSnapshot.of(database);
+    database.commit();
+    final GraphSnapshot committed = GraphSnapshot.of(database);
+    assertThat(inside.nodes()).isEqualTo(committed.nodes());
+    assertThat(inside.relationships()).containsExactlyInAnyOrderElementsOf(committed.relationships());
+    assertThat(inside.nodes()).hasSize(before.nodes().size());
+    assertThat(inside.nodes().values().toString()).contains("updated", "new").doesNotContain("gone");
+    // 20 relationships, less two and one more: the record of each, and the two lists that name it
+    assertThat(inside.relationships()).hasSize(19 * 3);
+    assertThat(inside.relationships().stream().filter(r -> r.content().toString().contains("w=updated"))).hasSize(3);
+
+    database.begin();
+    database.command("opencypher", "MATCH (n) DETACH DELETE n");
+    assertThat(GraphSnapshot.of(database).nodes()).isEmpty();
+    database.rollback();
+    assertThat(GraphSnapshot.of(database)).isEqualTo(committed);
+  }
 }
