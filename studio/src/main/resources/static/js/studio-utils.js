@@ -223,6 +223,14 @@ function quoteSqlString(value) {
   return "'" + String(value).replace(/[\\']/g, "\\$&") + "'";
 }
 
+/**
+ * The value `object` holds under `key` as an own property, or undefined. Used for maps keyed by a type or property name, which is
+ * free-form: on a plain object `map["constructor"]` or `map["toString"]` answers a function that is not an entry.
+ */
+function ownProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+}
+
 function arrayRemove(array, predicate) {
   for (var i = 0; i < array.length; i++) {
     if (predicate(array[i])) {
