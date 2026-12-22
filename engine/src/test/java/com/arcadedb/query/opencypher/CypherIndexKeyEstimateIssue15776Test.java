@@ -176,6 +176,16 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     assertThat(explain(query, Map.of("ids", List.of(List.of("ent1"))))).doesNotContain("MATCH NODE (n:Entity)");
   }
 
+  /** The node step seeks no OR of equalities, so it is no reason to start from the target. */
+  @Test
+  void anOrOfKeysKeepsTheWrittenOrder() {
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
+        + "WHERE n.uuid = 'ent1' OR n.uuid = 'ent2' RETURN n.uuid AS uuid";
+
+    assertThat(explain(query, Map.of())).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
+  }
+
   @Test
   void aSampleOfUncommittedEntriesIsNotCached() {
     database.command("sql", "CREATE VERTEX TYPE U");

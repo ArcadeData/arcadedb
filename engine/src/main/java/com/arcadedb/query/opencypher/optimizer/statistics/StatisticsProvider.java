@@ -315,8 +315,8 @@ public class StatisticsProvider {
       return -1L;
 
     final long recordCount = database.countType(index.getTypeName(), true);
-    // the properties too: an index dropped and created again under its name may be on others
-    final String cacheKey = indexName + index.getPropertyNames() + '/' + boundColumns;
+    // the type and the properties too: an index dropped and created again under its name may be on others
+    final String cacheKey = indexName + '@' + index.getTypeName() + index.getPropertyNames() + '/' + boundColumns;
     if (graphStatisticsCache != null) {
       final long cached = graphStatisticsCache.getRowsPerKey(cacheKey, recordCount);
       if (cached >= 0)
