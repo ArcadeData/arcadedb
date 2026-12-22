@@ -262,7 +262,7 @@ function graphFilterAddCondition() {
     $("#graphFilterCondValue").val()
   );
   if (result.error != null) {
-    globalNotify("Filters", escapeHtml(result.error), "warning");
+    globalNotify("Filters", result.error, "warning");
     return;
   }
   globalGraphFilter.conditions.push(result.condition);

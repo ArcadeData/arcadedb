@@ -78,6 +78,7 @@ function graph(elements, cumulative) {
     globalGraphSettings: { cumulativeSelection: !!cumulative },
     globalEnableElementPanel: true,
     displaySelectedNode() {},
+    graphFilterIsHidden: () => false,
   };
   vm.runInNewContext(code, sandbox);
   return {

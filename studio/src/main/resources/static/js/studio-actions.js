@@ -72,7 +72,8 @@ var STUDIO_ARG_VALUE = { $: "value" };
 var STUDIO_ARG_CHECKED = { $: "checked" };
 
 var STUDIO_ACTIONS = new Set([
-  "addGroupTypeRow", "addMCPUser", "addPeerPrompt", "addPropertyToRecord", "addTokenTypeRow", "addUserDatabaseRow",
+  "addGroupTypeRow", "addMCPUser", "addPeerPrompt", "addPropertyToRecord", "addQueryToGraph", "addTokenTypeRow",
+  "addUserDatabaseRow",
   "aiActivate", "aiChartOpenInQuery", "aiCopyCode", "aiDeleteChat", "aiDeleteMessage", "aiExecuteAll",
   "aiExecuteCommand", "aiHandleInputKeydown", "aiLoadChat", "aiNewChat", "aiOpenInQuery", "aiSendMessage",
   "aiSetMode", "aiStopResponse", "aiToggleResults", "applyCumulativeSelection", "applyDefaultLabel",
