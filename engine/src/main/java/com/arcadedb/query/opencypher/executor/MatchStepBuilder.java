@@ -19,7 +19,6 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -1250,7 +1249,7 @@ final class MatchStepBuilder {
         return null;
       // The = of a WHERE equality reads a RID spelled as text as the id it encodes in a numeric column (issue #11933). The pattern's
       // own map compares through InlineProperties, which does not, so its value is sought as written: the id would find a vertex
-      // the map rejects, and a text no id encodes would refuse the count where the walk answers no row
+      // the map rejects
       final Object indexKey = TemporalUtil.toIndexKey(value);
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
@@ -1634,13 +1633,8 @@ final class MatchStepBuilder {
           return -1L;
       items = values;
     }
-    try {
-      final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
-      return keys != null ? keys.size() : -1L;
-    } catch (final CommandExecutionException | IllegalArgumentException e) {
-      // a text read as a RID that no id can encode: the plan keeps the written order, and only a seek of it would fail
-      return -1L;
-    }
+    final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
+    return keys != null ? keys.size() : -1L;
   }
 
   private static Object parameterValue(final ParameterExpression parameter, final CommandContext context) {
