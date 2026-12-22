@@ -19,11 +19,14 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
+import com.arcadedb.function.graph.IdFunction;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -227,12 +230,16 @@ class DecimalDoubleBoundTest extends TestHelper {
     for (int i = 0; i < rows; i++)
       expected.add(i);
 
-    final String all = "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
-    assertThat(cypherProfile(all)).as("the prefix of the composite index is sought").contains("prefix: m");
-    assertThat(cypherIds(all)).containsExactlyElementsOf(expected);
-    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id LIMIT 1")).hasSize(1);
-    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x AND n.j >= 590 RETURN n.id AS id ORDER BY id"))
-        .containsExactly(590, 591, 592, 593, 594, 595, 596, 597, 598, 599);
+    // the steps, which a CALL subquery in front keeps, and the optimizer (#15794) both seek the widened prefix
+    for (final String prefix : new String[] { "CALL { RETURN 1 AS one } ", "" }) {
+      final String all = prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
+      assertThat(cypherProfile(all)).as("the prefix of the composite index is sought")
+          .contains(prefix.isEmpty() ? "IndexNestedLoopJoin" : "prefix: m");
+      assertThat(cypherIds(all)).containsExactlyElementsOf(expected);
+      assertThat(cypherIds(prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id LIMIT 1")).hasSize(1);
+      assertThat(cypherIds(prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x AND n.j >= 590 RETURN n.id AS id ORDER BY id"))
+          .containsExactly(590, 591, 592, 593, 594, 595, 596, 597, 598, 599);
+    }
   }
 
   // Regression: #14700
@@ -313,6 +320,143 @@ class DecimalDoubleBoundTest extends TestHelper {
     });
   }
 
+  // Regression: #15794
+  @Test
+  void aDecimalKeyReadFromTheRowIsSoughtAndAnswersAsTheScanDoes() {
+    final String[] types = { "RN", "RI", "RU", "RL", "RT", "RH" };
+    for (final String type : types) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".j INTEGER");
+    }
+    database.command("sql", "CREATE INDEX ON RI (m) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON RU (m) UNIQUE");
+    database.command("sql", "CREATE INDEX ON RL (m, j) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON RT (j, m) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON RH (m) NOTUNIQUE_HASH");
+
+    final long idOfARid = IdFunction.encodeRidAsLong(new RID("#1:0"));
+    final List<BigDecimal> stored = new ArrayList<>(List.of(DECIMALS));
+    for (final String text : new String[] { "0", "1.00", "-0.3", "16777217", "33554450", "9007199254740992", "9007199254740993",
+        "0.300000000000000012345", "1e400", "-1e400", "1e-400", "4.9e-324", "1.7976931348623157e308", "3.4028235e38", "3.4028234e38" })
+      stored.add(new BigDecimal(text));
+    stored.add(BigDecimal.valueOf(idOfARid));
+    database.transaction(() -> {
+      for (final String type : types)
+        for (int i = 0; i < stored.size(); i++)
+          database.newVertex(type).set("id", i, "m", stored.get(i), "j", i % 2).save();
+    });
+
+    final List<Object> values = new ArrayList<>(List.of(0.3d, -0.3d, 0.1d, 0.1f, 0.3f, 0.5f, 0.5d, 0d, -0d, 0f, -0f, 1, 1L, (short) 1, (byte) 1, 1d,
+        1f, 2, 16777217, 16777216f, 33554448f, 9007199254740992L, 9007199254740993L, 9007199254740992d, new BigInteger("9007199254740993"),
+        new BigDecimal("0.3"), new BigDecimal("0.30"), new BigDecimal("0.30000000000000001"), new BigDecimal("1e400"), Double.MAX_VALUE,
+        Double.MIN_VALUE, Float.MAX_VALUE, Double.NaN, Float.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY,
+        idOfARid, (double) idOfARid));
+    values.addAll(List.of("0.3", "1", "1.0", " 1", "abc", "", "NaN", "Infinity", "#1:0", true, false, List.of(0.3d), Map.of("a", 1)));
+    values.add(null);
+
+    SoftAssertions.assertSoftly(softly -> {
+      for (final Object value : values) {
+        final Map<String, Object> row = new HashMap<>();
+        row.put("v", value);
+        final Object[] rows = { "rows", List.of(row) };
+        for (final String where : new String[] { "n.m = r.v", "r.v = n.m", "n.m = r.v AND n.j = 1", "n.m = r.v AND n.j = 0" }) {
+          final String query = "UNWIND $rows AS r MATCH (n:%s) WHERE " + where + " RETURN n.id AS id ORDER BY id";
+          final List<Integer> expected = cypherIds(query.formatted("RN"), rows);
+          for (int t = 1; t < types.length; t++)
+            softly.assertThat(cypherIds(query.formatted(types[t]), rows))
+                .as("%s %s, %s %s", types[t], where, value, value == null ? "" : value.getClass().getSimpleName()).isEqualTo(expected);
+        }
+      }
+      softly.assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:RI) WHERE n.m = x RETURN n.id AS id ORDER BY id")).containsExactly(0, 1, 6, 16);
+    });
+
+    // every value in one statement: a seek leaves nothing behind for the row after it
+    final Object[] all = { "values", values };
+    final String query = "UNWIND range(0, size($values) - 1) AS i WITH i, $values[i] AS x MATCH (n:%s) WHERE n.m = x RETURN i * 1000 + n.id AS id ORDER BY id";
+    final List<Integer> expected = cypherIds(query.formatted("RN"), all);
+    assertThat(expected).isNotEmpty();
+    for (int t = 1; t < types.length; t++)
+      assertThat(cypherIds(query.formatted(types[t]), all)).as(types[t]).isEqualTo(expected);
+
+    for (final String type : new String[] { "RI", "RU", "RL" })
+      assertThat(cypherProfile("UNWIND [0.3] AS x MATCH (n:" + type + ") WHERE n.m = x RETURN n.id AS id")).as(type)
+          .contains("IndexNestedLoopJoin");
+    assertThat(cypherProfile("UNWIND [0.3] AS x MATCH (n:RT) WHERE n.m = x AND n.j = 1 RETURN n.id AS id"))
+        .contains("IndexNestedLoopJoin").contains("j=1, m=x");
+    // the keys around a double are a range, which a hash index cannot walk: the label is read once, not once per row
+    assertThat(cypherProfile("UNWIND [0.3] AS x MATCH (n:RH) WHERE n.m = x RETURN n.id AS id")).doesNotContain("IndexNestedLoopJoin");
+  }
+
+  // Regression: #15794
+  @Test
+  void aSeekAroundADoubleSkipsTheRowsDeletedBeforeIt() {
+    final String query = "UNWIND [0.3, 0.5] AS x MATCH (n:I) WHERE n.m = x RETURN n.id AS id ORDER BY id";
+    assertThat(cypherProfile(query)).contains("IndexNestedLoopJoin");
+    assertThat(cypherIds(query)).containsExactly(1, 2, 4, 7);
+    database.transaction(() -> {
+      // the last keys of the range, then the whole range, in the transaction that reads
+      database.command("sql", "DELETE FROM I WHERE id IN [1, 9]");
+      assertThat(cypherIds(query)).containsExactly(2, 4, 7);
+      database.command("sql", "DELETE FROM I WHERE id IN [2, 7, 8]");
+      assertThat(cypherIds(query)).containsExactly(4);
+    });
+    assertThat(cypherIds(query)).containsExactly(4);
+  }
+
+  // Regression: #15794
+  @Test
+  void aListOfDoublesFindsTheDecimalsTheyEqual() {
+    database.command("sql", "CREATE VERTEX TYPE H");
+    database.command("sql", "CREATE PROPERTY H.m DECIMAL");
+    database.command("sql", "CREATE INDEX ON H (m) NOTUNIQUE_HASH");
+    database.transaction(() -> {
+      for (int i = 0; i < DECIMALS.length; i++)
+        database.newVertex("H").set("id", i + 1, "m", DECIMALS[i]).save();
+    });
+    for (final String type : new String[] { "N", "I", "H" })
+      for (final String match : new String[] { "OPTIONAL MATCH (n:%s) WHERE n.m IN [0.3, 0.5]", "UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
+          "CALL { RETURN 1 AS one } UNWIND [[0.3, 0.5]] AS l MATCH (n:%s) WHERE n.m IN l",
+          "CALL { RETURN 1 AS one } UNWIND [[0.3, 0.5, 0.30000000000000004]] AS l MATCH (n:%s) WHERE n.m IN l AND n.m <= 0.5 AND n.id <> 9" })
+        assertThat(cypherIds(match.formatted(type) + " RETURN n.id AS id ORDER BY id")).as(match.formatted(type)).containsExactly(1, 2, 4, 7);
+  }
+
+  // Regression: #15794
+  @Test
+  void aPatternComprehensionPinnedToADoubleFindsTheDecimalsItEquals() {
+    database.command("sql", "CREATE EDGE TYPE E");
+    for (final String type : new String[] { "N", "I" }) {
+      database.command("opencypher", "MATCH (n:" + type + ") CREATE (n)-[:E]->(n)").close();
+      assertThat(cypherIds("RETURN size([(n:" + type + ")-[:E]->() WHERE n.m = 0.3 | n.id]) AS id")).as(type).containsExactly(3);
+      assertThat(cypherIds("RETURN size([(n:" + type + " {m: 0.3})-[:E]->() | n.id]) AS id")).as(type + " inline").containsExactly(3);
+    }
+  }
+
+  // Regression: #15794
+  @Test
+  void aStatementThatMovesTheDecimalKeyItSeeksServesEachVertexOnce() {
+    database.command("sql", "CREATE VERTEX TYPE W");
+    database.command("sql", "CREATE PROPERTY W.m DECIMAL");
+    database.command("sql", "CREATE INDEX ON W (m) NOTUNIQUE");
+    database.command("sql", "CREATE VERTEX TYPE X");
+    // each under a key of its own, all equal to 0.3; more than an index lookup reads at once (ConsistentKeyLookup.MAX_ENTRIES)
+    final int rows = 600;
+    database.transaction(() -> {
+      database.newVertex("X").set("x", 0.3d).save();
+      for (int i = 0; i < rows; i++)
+        database.newVertex("W").set("m", new BigDecimal("0.3").subtract(BigDecimal.valueOf(i + 1, 24)), "c", 0).save();
+    });
+    // the new key is still equal to 0.3 and lies ahead of the seek
+    final String update = "MATCH (a:X), (n:W) WHERE n.m = a.x SET n.m = $next, n.c = n.c + 1";
+    final Map<String, Object> next = Map.of("next", new BigDecimal("0.30000000000000001"));
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + update, next)) {
+      assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).contains("IndexNestedLoopJoin");
+    }
+    database.command("opencypher", update, next).close();
+    assertThat(cypherIds("MATCH (n:W) WHERE n.c = 1 RETURN count(n) AS id")).containsExactly(rows);
+  }
+
   private String cypherProfile(final String query) {
     try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
       while (rs.hasNext())
@@ -328,7 +472,7 @@ class DecimalDoubleBoundTest extends TestHelper {
       params.put((String) parameters[i], parameters[i + 1]);
     try (final ResultSet rs = database.query("opencypher", query, params)) {
       while (rs.hasNext())
-        ids.add(rs.next().<Integer>getProperty("id"));
+        ids.add(rs.next().<Number>getProperty("id").intValue());
     }
     return ids;
   }
