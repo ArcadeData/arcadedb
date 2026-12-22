@@ -25,9 +25,11 @@ import com.arcadedb.serializer.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 
@@ -51,8 +53,13 @@ final class PendingIndexRebuilds {
   private final Map<String, Object>              unreadable        = new LinkedHashMap<>();
   /** Why each of {@link #unreadable} cannot be read, by name. */
   private final Map<String, String>              unreadableReasons = new LinkedHashMap<>();
-  /** The whole extension when its version is not {@link #VERSION}: nothing in it is read, and it is written back unchanged. */
+  /**
+   * The whole extension when its version is not {@link #VERSION}, or when its {@code indexes} is no object: nothing in it is read, and
+   * it is written back unchanged.
+   */
   private       JSONObject                       unknownVersion;
+  /** Whether {@link #unknownVersion} is held for an {@code indexes} that is no object rather than for its version. */
+  private       boolean                          malformed;
 
   private PendingIndexRebuilds() {
   }
@@ -62,9 +69,10 @@ final class PendingIndexRebuilds {
    * <p>
    * Nothing in it can make the read fail, as every truncate, index creation, rename and drop of a type reads it: an entry this
    * version cannot read (an index kind it does not know, a malformed definition) is kept as it is, so the next write puts it back
-   * unchanged, and a set of another version, or of a version that is no number, is not read at all and refuses every addition, so it is
-   * never rewritten in a format it does not know. Nothing is logged here: {@link LocalSchema} logs what {@link #unreadable()} and
-   * {@link #unknownVersion()} answer once per load of the schema, as the set is read again at every use.
+   * unchanged, and a set of another version, of a version that is no number, or whose {@code indexes} is no object, is not read at
+   * all and refuses every addition, so it is never rewritten in a format it does not know. Nothing is logged here: {@link LocalSchema}
+   * logs what {@link #unreadable()} and {@link #notReadReason()} answer once per load of the schema, as the set is read again at every
+   * use.
    */
   static PendingIndexRebuilds fromExtension(final JSONObject extension) {
     final PendingIndexRebuilds set = new PendingIndexRebuilds();
@@ -74,7 +82,13 @@ final class PendingIndexRebuilds {
       set.unknownVersion = extension.copy();
       return set;
     }
-    final JSONObject indexes = extension.getJSONObject(INDEXES, null);
+    final Object held = extension.get(INDEXES, null);
+    if (held != null && !(held instanceof JSONObject)) {
+      set.unknownVersion = extension.copy();
+      set.malformed = true;
+      return set;
+    }
+    final JSONObject indexes = (JSONObject) held;
     if (indexes != null)
       for (final String name : indexes.keySet()) {
         final Object entry = indexes.get(name);
@@ -126,8 +140,9 @@ final class PendingIndexRebuilds {
 
   void add(final PendingIndexRebuild definition) {
     if (unknownVersion != null)
-      throw new SchemaException("The definitions of the indexes a truncate dropped are of version '" + unknownVersion() + "', which this version (" + VERSION + ") cannot write: no index of the "
-          + "database can be dropped to be created again until the database is opened by the version that wrote them");
+      throw new SchemaException("The definitions of the indexes a truncate dropped are " + notReadReason() + ", which this version cannot "
+          + "write: no index of the database can be dropped to be created again until the database is opened by a version that reads them, "
+          + "or the extension '" + LocalSchema.PENDING_INDEX_REBUILD + "' is repaired");
     unreadable.remove(definition.name());
     unreadableReasons.remove(definition.name());
     byName.put(definition.name(), definition);
@@ -136,7 +151,12 @@ final class PendingIndexRebuilds {
   /** Removes what is held under {@code indexName}, a definition or an entry this version cannot read. */
   boolean remove(final String indexName) {
     unreadableReasons.remove(indexName);
-    return byName.remove(indexName) != null || unreadable.remove(indexName) != null;
+    // an unreadable entry can be a JSON null: its presence, not the value removed, says whether there was one
+    if (unreadable.containsKey(indexName)) {
+      unreadable.remove(indexName);
+      return true;
+    }
+    return byName.remove(indexName) != null;
   }
 
   /** Whether anything is held under {@code indexName}, a definition or an entry this version cannot read. */
@@ -159,6 +179,13 @@ final class PendingIndexRebuilds {
   /** The version of the set when this version does not read it, as written, or null. */
   String unknownVersion() {
     return unknownVersion != null ? String.valueOf(unknownVersion.get(VERSION_KEY, null)) : null;
+  }
+
+  /** Why this version does not read the set, as a phrase ("of version '2', ..."), or null when it reads it. */
+  String notReadReason() {
+    if (unknownVersion == null)
+      return null;
+    return malformed ? "malformed (their 'indexes' is no object)" : "of version '" + unknownVersion() + "', not " + VERSION;
   }
 
   /** Marks the definition of {@code indexName} as failed, if it is still held. */
@@ -200,16 +227,21 @@ final class PendingIndexRebuilds {
       return false;
 
     // every moving one leaves its key before any is put back, so a derived name is compared with the keys of the definitions that do
-    // not move, and with those of the moved ones already put back
-    for (final PendingIndexRebuild definition : moving)
+    // not move, with those of the moved ones already put back, and with the manual names of the moving ones, which they keep whichever
+    // is put back first
+    final Set<String> manualNames = new HashSet<>();
+    for (final PendingIndexRebuild definition : moving) {
       byName.remove(definition.name());
+      if (!definition.name().equals(LocalDocumentType.defaultIndexName(oldName, definition.propertyNames(), definition.indexType())))
+        manualNames.add(definition.name());
+    }
     for (final PendingIndexRebuild definition : moving) {
       final JSONObject moved = definition.withTypeName(newName).toJSON();
       final String derivedBefore = LocalDocumentType.defaultIndexName(oldName, definition.propertyNames(), definition.indexType());
       String name = definition.name();
       if (name.equals(derivedBefore)) {
         final String derivedAfter = LocalDocumentType.defaultIndexName(newName, definition.propertyNames(), definition.indexType());
-        if (byName.containsKey(derivedAfter) || unreadable.containsKey(derivedAfter)) {
+        if (byName.containsKey(derivedAfter) || unreadable.containsKey(derivedAfter) || manualNames.contains(derivedAfter)) {
           LogManager.instance().log(this, Level.WARNING,
               "The index '%s' that waits to be created again after a truncate keeps its name after the rename of type '%s' to '%s': "
                   + "the name the new type derives, '%s', is the one of another index that waits too", name, oldName, newName,

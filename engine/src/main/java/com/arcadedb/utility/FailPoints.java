@@ -98,6 +98,10 @@ public final class FailPoints {
   /** A type rename has passed the checks made before its frame and is about to open the frame that moves its files (issue #14339). */
   public static final String TYPE_RENAME_BEFORE_FRAME            = "type.renameBeforeFrame";
 
+  /**
+   * A sorted index build has published its index and is about to remove its spill workspace and cleanup manifest (issue #14339).
+   */
+  public static final String INDEX_SORTED_BUILD_AFTER_PUBLISH  = "index.sortedBuildAfterPublish";
   /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
   public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";
   /** The compaction has the lock, the swap has not started. */

@@ -18,11 +18,15 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * The definition of an index that was dropped to be created again, as data: what TRUNCATE TYPE keeps while the index is gone
@@ -30,14 +34,18 @@ import java.util.List;
  * the next open builds the index from it.
  * <p>
  * The JSON is the index's own {@link TypeIndex#toJSON()} (the definition the schema persists for it, so a setting that survives a
- * restart survives here) plus what that leaves out: the type, the user-supplied {@code TypeIndex} name and the page size. It is
- * read back with the {@code fromJSON} of the metadata class of the kind, the reader a schema load uses. The definition is held
- * only as that JSON: {@link #of} reads its own output back, so what a live definition creates and what one read from disk creates
- * cannot differ.
+ * restart survives here) plus what that leaves out: the type, the user-supplied {@code TypeIndex} name, the page size and the ids of
+ * the buckets it covered. It is read back with the {@code fromJSON} of the metadata class of the kind, the reader a schema load uses.
+ * The definition is held only as that JSON: {@link #of} reads its own output back, so what a live definition creates and what one
+ * read from disk creates cannot differ.
  * <p>
  * Immutable: {@link #withTypeName} and {@link #withFailure} answer another definition.
  */
 public final class PendingIndexRebuild {
+  /** The build settings of a creation nobody set up: those of the builder. */
+  public static final Consumer<TypeIndexBuilder> DEFAULT_BUILD_SETTINGS = builder -> {
+  };
+
   private static final String TYPE            = "type";
   private static final String TYPE_NAME       = "typeName";
   private static final String TYPE_INDEX_NAME = "typeIndexName";
@@ -50,8 +58,17 @@ public final class PendingIndexRebuild {
   /** The state of the dropped vector index's build, and the name of its file: per index, nothing a new index is created from. */
   private static final String BUILD_STATE     = "buildState";
   private static final String FILE_NAME       = "indexName";
-  /** The prefix of the corpus counters of a full-text index, which describe the records of the dropped index. */
-  private static final String FULL_TEXT_STATE = "ft_";
+  /**
+   * The corpus counters of a full-text index, which describe the records of the dropped index. Named one by one: the per-field settings
+   * of a property whose name starts with {@code ft_} ({@code ft_title_analyzer}, {@code ft_title_boost}) share their prefix.
+   */
+  private static final Set<String> FULL_TEXT_STATE = Set.of("ft_totalDocs", "ft_sumDocLength", "ft_countersValid", "ft_countersEpoch",
+      "ft_lengthSignature", "ft_rescanRequired");
+  /**
+   * The ids of the buckets the dropped index covered, the buckets of its type: what tells the type the definition was taken from from
+   * another one created under its name since. A bucket keeps its id through a rename of its type, and an id is never handed out again.
+   */
+  private static final String TYPE_BUCKET_IDS = "typeBucketIds";
 
   private final String                             name;
   private final JSONObject                         json;
@@ -63,6 +80,8 @@ public final class PendingIndexRebuild {
   private final LSMTreeIndexAbstract.NULL_STRATEGY nullStrategy;
   private final IndexMetadata                      metadata;
   private final String                             failure;
+  /** {@link #TYPE_BUCKET_IDS}, empty when the definition does not carry them. */
+  private final int[]                              typeBucketIds;
 
   private PendingIndexRebuild(final String name, final JSONObject json) {
     this.name = name;
@@ -75,6 +94,10 @@ public final class PendingIndexRebuild {
     this.nullStrategy = LSMTreeIndexAbstract.NULL_STRATEGY.valueOf(
         json.getString(NULL_STRATEGY, LSMTreeIndexAbstract.NULL_STRATEGY.ERROR.name()));
     this.failure = json.getString(FAILURE, null);
+    final JSONArray bucketIds = json.getJSONArray(TYPE_BUCKET_IDS, null);
+    this.typeBucketIds = new int[bucketIds != null ? bucketIds.length() : 0];
+    for (int i = 0; i < typeBucketIds.length; i++)
+      typeBucketIds[i] = bucketIds.getInt(i);
 
     // The JSON carries the typeName, so every metadata class reads the base settings too (collations, manual name), which the
     // bucket-level JSON a schema load reads does not let it do
@@ -115,6 +138,10 @@ public final class PendingIndexRebuild {
     final IndexMetadata metadata = index.getMetadataForNewFile();
     if (metadata != null && metadata.typeIndexName != null)
       json.put(TYPE_INDEX_NAME, metadata.typeIndexName);
+    final JSONArray bucketIds = new JSONArray();
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+      bucketIds.put(bucketIndex.getAssociatedBucketId());
+    json.put(TYPE_BUCKET_IDS, bucketIds);
     return new PendingIndexRebuild(index.getName(), json);
   }
 
@@ -126,9 +153,8 @@ public final class PendingIndexRebuild {
   private static void removeRuntimeState(final JSONObject json) {
     json.remove(BUILD_STATE);
     json.remove(FILE_NAME);
-    for (final String key : List.copyOf(json.keySet()))
-      if (key.startsWith(FULL_TEXT_STATE) && !key.equals(FullTextIndexMetadata.FIELD_ANALYZERS_APPLIED))
-        json.remove(key);
+    for (final String key : FULL_TEXT_STATE)
+      json.remove(key);
   }
 
   /**
@@ -164,6 +190,20 @@ public final class PendingIndexRebuild {
     return unique;
   }
 
+  /**
+   * Whether {@code type} is the type this definition was taken from, and not one created under its name since: it holds a bucket the
+   * dropped index covered. True for a definition that does not name its buckets.
+   */
+  public boolean isOfType(final DocumentType type) {
+    if (typeBucketIds.length == 0)
+      return true;
+    final List<Integer> bucketIds = type.getBucketIds(false);
+    for (final int bucketId : typeBucketIds)
+      if (bucketIds.contains(bucketId))
+        return true;
+    return false;
+  }
+
   /** Why the last attempt to create the index failed, or null when none did. */
   public String failure() {
     return failure;
@@ -194,6 +234,14 @@ public final class PendingIndexRebuild {
 
   /** Creates the index this definition describes. */
   public TypeIndex create(final Schema schema) {
+    return create(schema, DEFAULT_BUILD_SETTINGS);
+  }
+
+  /**
+   * Creates the index this definition describes, the build set up by {@code buildSettings} (its batch size, its attempts, its callback),
+   * once the definition has set the builder up: nothing of the definition is set through it.
+   */
+  public TypeIndex create(final Schema schema, final Consumer<TypeIndexBuilder> buildSettings) {
     final String[] properties = propertyNames.toArray(new String[0]);
 
     // withType() may swap the builder to a type-specific subclass (e.g. TypeLSMVectorIndexBuilder
@@ -213,6 +261,7 @@ public final class PendingIndexRebuild {
     // vector index's buildState and the full-text corpus counters, which describe records that are about to be gone)
     // off the rebuilt one, and resets associatedBucketId so the per-bucket builder sets it during create().
     builder.withMetadata(metadata.copy(typeName, properties, -1));
+    buildSettings.accept(builder);
 
     return builder.create();
   }

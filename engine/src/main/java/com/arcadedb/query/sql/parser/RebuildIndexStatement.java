@@ -115,13 +115,18 @@ public class RebuildIndexStatement extends DDLStatement {
     if (!all && !statsOnly && !database.getSchema().existsIndex(name.getValue())) {
       final LocalSchema localSchema = database.getSchema().getEmbedded();
       final PendingIndexRebuild pending = localSchema.getPendingIndexRebuild(name.getValue());
-      if (pending != null && localSchema.rebuildPendingIndex(name.getValue())) {
+      // the settings of the statement, and the records the build indexed: those of the subtypes too, which an index of a type covers
+      final int pendingBatchSize = batchSize;
+      final int pendingMaxAttempts = maxAttempts;
+      final AtomicLong pendingIndexed = new AtomicLong();
+      if (pending != null && localSchema.rebuildPendingIndex(name.getValue(), builder -> builder.withBatchSize(pendingBatchSize)
+          .withMaxAttempts(pendingMaxAttempts).withCallback((document, totalIndexed) -> pendingIndexed.incrementAndGet()))) {
         // the index created, found by its family on its properties: its name is not the definition's when another index took it
         final TypeIndex created = localSchema.existsType(pending.typeName()) ?
             localSchema.getType(pending.typeName()).getIndexByProperties(pending.propertyNames(), pending.indexType()) :
             null;
         result.setProperty("indexes", List.of(created != null ? created.getName() : name.getValue()));
-        result.setProperty("totalIndexed", database.countType(pending.typeName(), false));
+        result.setProperty("totalIndexed", pendingIndexed.get());
         final InternalResultSet rs = new InternalResultSet();
         rs.add(result);
         return rs;

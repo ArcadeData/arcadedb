@@ -133,6 +133,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.logging.Level;
@@ -2408,19 +2409,38 @@ public class LocalSchema implements Schema {
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final boolean[] removed = new boolean[1];
-    recordChange(() -> changePendingIndexRebuilds(pending -> removed[0] = pending.remove(indexName)));
+    recordChange(() -> changePendingIndexRebuilds(pending -> {
+      // in the frame: a truncate claims before the frame that records its definitions, so a claim made before this frame is seen here
+      checkNotHeldByARunningTruncate(indexName);
+      return removed[0] = pending.remove(indexName);
+    }));
     return removed[0];
+  }
+
+  /**
+   * Refuses, with a retryable {@link ConcurrentModificationException}, to discard the definition of {@code indexName} while a truncate
+   * running in another thread holds it (issue #14339): the truncate creates the index from it when it ends, and with the definition
+   * gone it would end with neither. A build of the definition by {@link #rebuildPendingIndexes} in another thread (the open, the leader
+   * of a cluster, a REBUILD INDEX) holds it the same way, and is refused the same way.
+   */
+  private void checkNotHeldByARunningTruncate(final String indexName) {
+    final Thread running = runningTruncates.get(indexName);
+    if (running != null && running != Thread.currentThread() && running.isAlive())
+      throw new ConcurrentModificationException(
+          "The index '" + indexName + "' is dropped and created again by a TRUNCATE TYPE, or created again from its definition, in "
+              + "another thread: try again once it ends");
   }
 
   /**
    * Creates the indexes of the definitions {@code which} accepts (issue #14339). Each creation removes its definition in its own save.
    * Skipped: a definition marked as failed, and one another thread holds: a truncate running on it ({@link #truncateRunning}), or
-   * another call of this method building it. Every one is tried, whatever the ones before did.
+   * another call of this method building it. Discarded, with a WARNING: one whose type is not the type it was taken from
+   * ({@link PendingIndexRebuild#isOfType}). Every one is tried, whatever the ones before did.
    * <p>
    * This thread holds each definition, in the map a truncate claims its indexes in, from before it is read again until its build
-   * ended: a truncate of the type that comes meanwhile is refused before it drops anything. Checked only before the build, a truncate
-   * could claim and drop in between, and the build then made the index live under its deletes (#4352) and removed the definition the
-   * truncate had just recorded.
+   * ended: a truncate of the type that comes meanwhile is refused before it drops anything, and so is a DROP INDEX of the definition.
+   * Checked only before the build, a truncate could claim and drop in between, and the build then made the index live under its
+   * deletes (#4352) and removed the definition the truncate had just recorded.
    * <p>
    * A failure is marked on its definition, with a SEVERE line, and the definition is not tried again by a later call, unless it is one
    * that a retry can cure: a {@link NeedRetryException} (a leader refusal extends it), a {@link DatabaseIsReadOnlyException}, or any
@@ -2429,6 +2449,15 @@ public class LocalSchema implements Schema {
    * @return the first failure, or null when every definition tried was created
    */
   public RuntimeException rebuildPendingIndexes(final Predicate<PendingIndexRebuild> which) {
+    return rebuildPendingIndexes(which, PendingIndexRebuild.DEFAULT_BUILD_SETTINGS);
+  }
+
+  /**
+   * As {@link #rebuildPendingIndexes(Predicate)}, each build set up by {@code buildSettings} ({@code REBUILD INDEX ... WITH batchSize,
+   * maxAttempts}, and the callback that counts what it indexed).
+   */
+  public RuntimeException rebuildPendingIndexes(final Predicate<PendingIndexRebuild> which,
+      final Consumer<TypeIndexBuilder> buildSettings) {
     final Thread current = Thread.currentThread();
     // AN INDEX BUILD WAITS FOR THE ASYNC WORKERS, WHICH NEED THE WRITE LOCK A FRAME OF THIS THREAD HOLDS: IT WOULD NEVER END
     if (frameOwner == current)
@@ -2442,7 +2471,7 @@ public class LocalSchema implements Schema {
       if (claim == Claim.HELD_BY_ANOTHER)
         continue;
       try {
-        final RuntimeException failure = buildHeldDefinition(definition);
+        final RuntimeException failure = buildHeldDefinition(definition, buildSettings);
         if (failure != null && first == null)
           first = failure;
       } finally {
@@ -2454,11 +2483,21 @@ public class LocalSchema implements Schema {
   }
 
   /** Builds the index of {@code definition}, which this thread holds. The failure, or null when it was created or was not needed. */
-  private RuntimeException buildHeldDefinition(final PendingIndexRebuild definition) {
+  private RuntimeException buildHeldDefinition(final PendingIndexRebuild definition, final Consumer<TypeIndexBuilder> buildSettings) {
     // READ AGAIN: ANOTHER CALLER (THE OPEN, A REBUILD INDEX, A CREATE INDEX) MAY HAVE CREATED IT SINCE THE LIST WAS READ, OR MARKED IT
     final PendingIndexRebuild latest = getPendingIndexRebuild(definition.name());
     if (latest == null || latest.failure() != null)
       return null;
+
+    // A TYPE OF THE NAME THAT IS NOT THE ONE THE DEFINITION WAS TAKEN FROM (DROPPED AND CREATED AGAIN BY A VERSION THAT KEEPS THE
+    // DEFINITIONS WITHOUT READING THEM): ITS INDEX, A UNIQUE CONSTRAINT MAYBE, IS NOT THE NEW TYPE'S
+    if (existsType(latest.typeName()) && !latest.isOfType(getType(latest.typeName()))) {
+      LogManager.instance().log(this, Level.WARNING,
+          "The index '%s' that a truncate dropped is not created again and its definition is discarded: the type '%s' is not the one it "
+              + "was taken from, which was dropped, and a type of the same name created since", null, latest.name(), latest.typeName());
+      recordChange(() -> changePendingIndexRebuilds(pending -> pending.remove(latest.name())));
+      return null;
+    }
 
     // AN INDEX OF THE FAMILY IS ON THE PROPERTIES ALREADY (CREATED BEFORE THE DEFINITION WAS RECORDED, OR BY A NODE THAT DOES NOT
     // KNOW THE DEFINITIONS): IT REPLACES THE DEFINITION AS A CREATE INDEX DOES, AND THE BUILD WOULD ONLY BE REFUSED AS A DUPLICATE
@@ -2480,7 +2519,7 @@ public class LocalSchema implements Schema {
 
     try {
       FailPoints.hit(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD);
-      latest.create(this);
+      latest.create(this, buildSettings);
       return null;
     } catch (final RuntimeException e) {
       // CREATED BY ANOTHER CALLER BETWEEN THE READ ABOVE AND THE BUILD: NOTHING FAILED, THE INDEX IS THERE
@@ -2582,6 +2621,11 @@ public class LocalSchema implements Schema {
    * a failed one included, and what fails is thrown, the definition marked failed again. Answers false when no definition has the name.
    */
   public boolean rebuildPendingIndex(final String indexName) {
+    return rebuildPendingIndex(indexName, PendingIndexRebuild.DEFAULT_BUILD_SETTINGS);
+  }
+
+  /** As {@link #rebuildPendingIndex(String)}, the build set up by {@code buildSettings}. */
+  public boolean rebuildPendingIndex(final String indexName, final Consumer<TypeIndexBuilder> buildSettings) {
     final PendingIndexRebuild definition = getPendingIndexRebuild(indexName);
     if (definition == null)
       return false;
@@ -2596,7 +2640,7 @@ public class LocalSchema implements Schema {
         return true;
       }));
 
-    final RuntimeException failure = rebuildPendingIndexes(candidate -> candidate.name().equals(indexName));
+    final RuntimeException failure = rebuildPendingIndexes(candidate -> candidate.name().equals(indexName), buildSettings);
     if (failure != null)
       throw failure;
     if (lookupIndex(indexName) == null && getPendingIndexRebuild(indexName) != null)
@@ -2618,6 +2662,9 @@ public class LocalSchema implements Schema {
     }
 
     recordFileChanges(() -> {
+      // before anything is dropped: the definitions a running truncate holds are not this statement's to discard
+      for (final String name : readPendingIndexRebuilds().names())
+        checkNotHeldByARunningTruncate(name);
       dropIndexes(indexNames);
       // the entries this version cannot read included
       changePendingIndexRebuilds(pending -> {
@@ -2707,6 +2754,16 @@ public class LocalSchema implements Schema {
     }));
   }
 
+  /**
+   * Whether the index {@code definition} describes is accounted for (issue #14339): the definition is still held, or the index is there,
+   * under its name or replaced by one of its family on its properties, or its type is gone. False when the definition was discarded and
+   * nothing took its place, which a truncate that held it reports.
+   */
+  public boolean isPendingIndexRebuildAccountedFor(final PendingIndexRebuild definition) {
+    return getPendingIndexRebuild(definition.name()) != null || lookupIndex(definition.name()) != null || !existsType(definition.typeName())
+        || replacingIndex(definition) != null;
+  }
+
   /** The index of the family of {@code definition} its type holds on its properties, the one a create would be refused for, or null. */
   private TypeIndex replacingIndex(final PendingIndexRebuild definition) {
     final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
@@ -2757,12 +2814,11 @@ public class LocalSchema implements Schema {
   /** The definitions held now, a working copy. What this version cannot read in them is logged once per load of the schema. */
   private synchronized PendingIndexRebuilds readPendingIndexRebuilds() {
     final PendingIndexRebuilds pending = PendingIndexRebuilds.fromExtension(extensions.get(PENDING_INDEX_REBUILD));
-    if (pending.unknownVersion() != null) {
+    if (pending.notReadReason() != null) {
       if (reportedPendingIndexRebuildProblems.add(""))
         LogManager.instance().log(this, Level.WARNING,
-            "The definitions of the indexes a truncate dropped in database '%s' are of version '%s', which this version (%d) does not "
-                + "read: they are kept as they are and not created again", null, database.getName(), pending.unknownVersion(),
-            PendingIndexRebuilds.VERSION);
+            "The definitions of the indexes a truncate dropped in database '%s' are %s, which this version does not read: they are kept "
+                + "as they are and not created again", null, database.getName(), pending.notReadReason());
     } else
       for (final Map.Entry<String, String> unreadable : pending.unreadable().entrySet())
         if (reportedPendingIndexRebuildProblems.add(unreadable.getKey()))

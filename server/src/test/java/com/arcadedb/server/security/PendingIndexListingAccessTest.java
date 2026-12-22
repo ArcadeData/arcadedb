@@ -20,7 +20,9 @@ package com.arcadedb.server.security;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.remote.RemoteDatabase;
 import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -65,6 +67,43 @@ class PendingIndexListingAccessTest extends BaseGraphServerTest {
       security.dropUser(USER);
       security.getDatabaseGroupsConfiguration(getDatabaseName()).remove("pendingIndexReaders");
       security.saveGroups();
+    }
+  }
+
+  /**
+   * The row of a definition is no index to a client that reads the listing as the list of the indexes there are: a remote
+   * {@code existsIndex} answers false for it, as the embedded one does, and the index lookups of a remote type do not answer it. The
+   * row is marked {@code pendingRebuild}, which tells it from an index that is there and not valid.
+   */
+  @Test
+  void aPendingDefinitionIsNoIndexToARemoteClient() {
+    final DatabaseInternal database = (DatabaseInternal) getServerDatabase(0, getDatabaseName());
+    database.command("sql", "CREATE DOCUMENT TYPE Waiting");
+    database.command("sql", "CREATE PROPERTY Waiting.k STRING");
+    database.command("sql", "CREATE PROPERTY Waiting.v STRING");
+    database.command("sql", "CREATE INDEX ON Waiting (k) UNIQUE");
+    database.command("sql", "CREATE INDEX ON Waiting (v) NOTUNIQUE");
+    database.getSchema().getEmbedded()
+        .dropIndexesKeepingDefinitions(List.of(PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Waiting[k]"))));
+    assertThat(database.getSchema().existsIndex("Waiting[k]")).isFalse();
+
+    try (final RemoteDatabase remote = new RemoteDatabase("127.0.0.1", getServerHttpPort(0), getDatabaseName(), "root",
+        DEFAULT_PASSWORD_FOR_TESTS)) {
+      assertThat(remote.getSchema().existsIndex("Waiting[k]")).as("a definition is no index").isFalse();
+      assertThat(remote.getSchema().existsIndex("Waiting[v]")).as("an index is").isTrue();
+      assertThat(remote.getSchema().getType("Waiting").getIndexByProperties("k")).isNull();
+      assertThat(remote.getSchema().getType("Waiting").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Waiting[v]");
+
+      try (final ResultSet rs = remote.query("sql", "SELECT FROM schema:indexes WHERE name = ?", "Waiting[k]")) {
+        final Result row = rs.next();
+        assertThat(row.<Boolean>getProperty("valid")).isFalse();
+        assertThat(row.<Boolean>getProperty("pendingRebuild")).as("listed, and told from an index").isTrue();
+      }
+      // the filter the readiness checks of the benchmark workloads ask with
+      for (final String name : new String[] { "Waiting[k]", "Waiting[v]" })
+        try (final ResultSet rs = remote.query("sql", "SELECT FROM schema:indexes WHERE name = ? AND pendingRebuild IS NULL", name)) {
+          assertThat(rs.hasNext()).as(name).isEqualTo(name.equals("Waiting[v]"));
+        }
     }
   }
 

@@ -129,7 +129,8 @@ public class FetchFromSchemaIndexesStep extends AbstractFetchFromSchemaListStep 
     }
 
     // The indexes a truncate dropped and did not create again (issue #14339), a failed one with its cause: listed as not valid, so
-    // they are found without reading the log, and hidden as the others from a user who cannot read their type
+    // they are found without reading the log, and hidden as the others from a user who cannot read their type. Marked pendingRebuild:
+    // a client that reads a row as an index that is there (RemoteSchema.existsIndex) tells them apart by it
     for (final PendingIndexRebuild pending : schema.getEmbedded().getPendingIndexRebuilds()) {
       if (schema.existsIndex(pending.name()) || !schema.existsType(pending.typeName()))
         continue;
@@ -145,6 +146,7 @@ public class FetchFromSchemaIndexesStep extends AbstractFetchFromSchemaListStep 
       r.setProperty("automatic", true);
       r.setProperty("compacting", false);
       r.setProperty("valid", false);
+      r.setProperty("pendingRebuild", true);
       r.setProperty("upgradeWarning", pending.failure() != null ?
           "Not created again after a TRUNCATE TYPE: " + pending.failure()
               + ". Run REBUILD INDEX once the cause is removed, DROP INDEX to discard it, or CREATE INDEX of the same kind on the same "

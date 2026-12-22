@@ -106,7 +106,16 @@ class PendingIndexRebuildTest extends TestHelper {
               + " \"title_boost\": 3.0, \"body_boost\": 0.5, \"similarity\": \"BM25\", \"bm25_k1\": 1.5, \"bm25_b\": 0.5,"//
               + " \"allowLeadingWildcard\": true, \"defaultOperator\": \"AND\", \"fuzzyMaxExpansions\": 10}");
         }),//
-        new Case("GEOSPATIAL non-default precision", Schema.INDEX_TYPE.GEOSPATIAL, db -> {
+        // the per-field keys of a property named ft_* start as the corpus counters do, and are settings all the same
+        new Case("FULL_TEXT per-field settings of properties named ft_*", Schema.INDEX_TYPE.FULL_TEXT, db -> {
+          db.command("sql", "CREATE DOCUMENT TYPE Doc");
+          db.command("sql", "CREATE PROPERTY Doc.ft_title STRING");
+          db.command("sql", "CREATE PROPERTY Doc.ft_body STRING");
+          db.command("sql", "CREATE INDEX ON Doc (ft_title, ft_body) FULL_TEXT METADATA {"//
+              + "\"analyzer\": \"" + ENGLISH_ANALYZER + "\", \"ft_title_analyzer\": \"" + KEYWORD_ANALYZER + "\","//
+              + " \"ft_title_boost\": 3.0, \"ft_body_boost\": 0.5}");
+        }),//
+        new Case("GEOSPATIAL non-default precision",Schema.INDEX_TYPE.GEOSPATIAL, db -> {
           db.command("sql", "CREATE DOCUMENT TYPE Doc");
           db.command("sql", "CREATE PROPERTY Doc.coords STRING");
           db.command("sql", "CREATE INDEX ON Doc (coords) GEOSPATIAL METADATA {\"precision\": 7, \"tokenization\": \"FULL\"}");
