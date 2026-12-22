@@ -214,6 +214,15 @@ function hasOptionWithValue(select, value) {
   return filterByAttribute(select.find("option"), "value", value).length > 0;
 }
 
+/**
+ * Wraps a value in single quotes so it can be embedded in a SQL command as a string literal. A backslash is the escape
+ * character inside the literal, so both the backslash and the quote are escaped with one (`\d+` becomes `'\\d+'`, `it's`
+ * becomes `'it\'s'`); a quote doubled the way ANSI SQL does it is not read as an escaped quote by this parser.
+ */
+function quoteSqlString(value) {
+  return "'" + String(value).replace(/[\\']/g, "\\$&") + "'";
+}
+
 function arrayRemove(array, predicate) {
   for (var i = 0; i < array.length; i++) {
     if (predicate(array[i])) {
