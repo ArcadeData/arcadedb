@@ -38,8 +38,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * the caller abandoned half way - when the garbage collector finds it (the same {@link Cleaner} approach as the query heap budget).
  * <p>
  * The rows the producers of a parallel type scan queue for its consumer are read ahead too, and are charged here until the consumer
- * takes them (issue #15491): a producer waits for room before it loads a batch, except the producer of the unit the consumer waits on,
- * which may always queue one batch, so a full pool slows a scan down and never wedges it.
+ * takes them (issue #15491), each one with the whole page image it keeps in the heap (issue #15315): a producer waits for room before
+ * it loads a batch, except the producer of the unit the consumer waits on, which may always queue one batch, so a full pool slows a
+ * scan down and never wedges it.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
