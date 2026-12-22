@@ -224,6 +224,8 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
     try {
       return new SQLAntlrParser(database).parseScript(script);
     } catch (final CommandSQLParsingException e) {
+      // The refusal of the text the caller sent, which a surface that conceals the engine's text may answer in full (issue #15765)
+      e.setCompiledStatement(script);
       throw e.setCommand(script);
     }
   }
