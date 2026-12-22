@@ -613,6 +613,22 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         "file15799");
   }
 
+  /** The same where the other side costs more to read than the input: the join has read a row of the input when it finds it empty. */
+  @Test
+  void anErrorOfTheInputRowsIsRaisedWhenNothingMatchesInALargeType() {
+    final Consumer<Database> large = db -> {
+      fixture(db);
+      db.getSchema().createVertexType("L");
+      db.transaction(() -> {
+        for (int i = 0; i < 1000; i++)
+          db.newVertex("L").set("id", i).save();
+      });
+    };
+    for (final String read : new String[] { "MATCH (m:L {id: -1})", "MATCH (m:L {id: -k})", "MATCH (m:L) WHERE m.id = -k", "MATCH (m:L) WHERE m.id < 0" })
+      for (final String write : new String[] { "SET m.x = 1", "WITH count(*) AS c CREATE (:U {id: 100 + c})" })
+        assertVerdict(Verdict.BOTH_FAILED, large, "UNWIND [1, 1, 0] AS d WITH 1 / d AS k " + read + " " + write);
+  }
+
   /** A run that ends early lets the runs before it reach the end of their input too. */
   @Test
   void anErrorOfTheInputRowsIsRaisedThroughSeveralRuns() {

@@ -47,7 +47,7 @@ class OptimizedSegmentStepInputTest {
 
   @Test
   void aStatementThatWritesReadsTheInputToItsEnd() {
-    for (final PhysicalOperator empty : new PhysicalOperator[] { product(0), new NoRowsOperator("WHERE false", List.of()) }) {
+    for (final PhysicalOperator empty : new PhysicalOperator[] { product(0), inputFirstProduct(), new NoRowsOperator("WHERE false", List.of()) }) {
       input.read = 0;
       input.closed = 0;
       final ResultSet rows = step(empty, true).syncPull(context, 100);
@@ -102,6 +102,16 @@ class OptimizedSegmentStepInputTest {
     final Result row = new ResultInternal().setProperty("m", 1);
     return new CartesianProduct(new InputRows(1, new String[0], new TargetLabels[0], 100), new RowsOperator(Collections.nCopies(rows, row)),
         1, 1);
+  }
+
+  /** The input rows crossed with a side that is empty and costs more: the product asks the input for a row first, then closes it. */
+  private static PhysicalOperator inputFirstProduct() {
+    return new CartesianProduct(new InputRows(1, new String[0], new TargetLabels[0], 100), new RowsOperator(List.of()) {
+      @Override
+      public double getEstimatedCost() {
+        return 1000;
+      }
+    }, 1, 1);
   }
 
   private static final class CountedInput extends AbstractExecutionStep {
