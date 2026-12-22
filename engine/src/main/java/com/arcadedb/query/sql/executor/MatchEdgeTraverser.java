@@ -40,6 +40,12 @@ public class MatchEdgeTraverser {
   protected final Result        sourceRecord;
   protected       EdgeTraversal edge;
   protected final MatchPathItem item;
+  /**
+   * Whether the rows of a {@code while:}/{@code maxDepth:} walk carry their {@code $matchPath}, the vertices crossed to reach
+   * them. Building it costs the length of the path for every row, so a walk down a chain of n vertices allocates n squared
+   * slots: it is built only when someone reads it, the {@code pathAlias:} of the item (issue #14294).
+   */
+  private final boolean        collectsPath;
 
   Iterator<ResultInternal> downstream;
 
@@ -47,11 +53,26 @@ public class MatchEdgeTraverser {
     this.sourceRecord = lastUpstreamRecord;
     this.edge = edge;
     this.item = edge.edge.item;
+    this.collectsPath = declaresPathAlias(item);
   }
 
   public MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item) {
+    this(lastUpstreamRecord, item, true);
+  }
+
+  /**
+   * The walk of one sub-item of a multi-hop item, whose rows are read by {@link MatchMultiEdgeTraverser}: {@code collectsPath}
+   * says whether their {@code $matchPath} reaches the {@code pathAlias:} of the multi-hop item, which only its last sub-item can
+   * do.
+   */
+  MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item, final boolean collectsPath) {
     this.sourceRecord = lastUpstreamRecord;
     this.item = item;
+    this.collectsPath = collectsPath;
+  }
+
+  static boolean declaresPathAlias(final MatchPathItem item) {
+    return item != null && item.getFilter() != null && item.getFilter().getPathAlias() != null;
   }
 
   public boolean hasNext(final CommandContext context) {
@@ -475,7 +496,8 @@ public class MatchEdgeTraverser {
             && matchesRid(context, targetRid, vertex)) {
           path = new ResultInternal(vertex.getRecord());
           path.setMetadata("$depth", depth);
-          path.setMetadata("$matchPath", pathTo(vertex));
+          if (collectsPath)
+            path.setMetadata("$matchPath", pathTo(vertex));
           if (scoring != null)
             MatchBindMatchedStep.keepScore(path, context, scoring);
         }

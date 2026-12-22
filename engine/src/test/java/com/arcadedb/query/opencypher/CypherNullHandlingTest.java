@@ -615,6 +615,19 @@ class CypherNullHandlingTest {
       assertThat(single("RETURN round(3.14159, 2) AS r")).isEqualTo(3.14d);
     }
 
+    // Regression: #15010
+    @Test
+    void roundPropagatesAnExplicitNullPrecisionForANonFiniteValue() {
+      // A NaN or an infinite value returned itself before the explicit null precision was looked at
+      assertThat(single("RETURN round(0.0 / 0.0, null) AS r")).isNull();
+      assertThat(single("RETURN round(1.0 / 0.0, null) AS r")).isNull();
+      assertThat(single("RETURN round(-1.0 / 0.0, null, 'UP') AS r")).isNull();
+      assertThat(single("RETURN round(1.5, null) AS r")).isNull();
+      // With a precision, or alone, a non-finite value is still answered as itself
+      assertThat((Double) single("RETURN round(0.0 / 0.0, 2) AS r")).isNaN();
+      assertThat(single("RETURN round(1.0 / 0.0) AS r")).isEqualTo(Double.POSITIVE_INFINITY);
+    }
+
     // Regression: #5629
     @Test
     void vectorDistancePropagatesAnExplicitNullMetric() {

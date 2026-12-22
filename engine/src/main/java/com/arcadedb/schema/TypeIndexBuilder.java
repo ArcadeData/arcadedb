@@ -93,6 +93,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private boolean        built;
   // Whether that build ran inside the caller's transaction, so its entries are still queued on it (issue #10438)
   private boolean        builtInCallerTransaction;
+  // Whether the request puts back an index the type itself declared and that was just dropped, see withReplayOfOwnIndex()
+  private boolean        replayOfOwnIndex;
 
   protected TypeIndexBuilder(final DatabaseInternal database, final String typeName, final String[] propertyNames) {
     super(database, TypeIndex.class);
@@ -223,6 +225,23 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     this.buildSpillDirectory = copyFrom.buildSpillDirectory;
     this.buildMergeFanIn = copyFrom.buildMergeFanIn;
     this.buildParallelism = copyFrom.buildParallelism;
+    this.replayOfOwnIndex = copyFrom.replayOfOwnIndex;
+  }
+
+  /**
+   * Marks the request as the re-creation of an index the type itself declared and that was just dropped: the drop-and-create path of
+   * {@code REBUILD INDEX}, the restore of the index when that rebuild fails, and the restore of an index a failed
+   * {@link #withReplaceIfIncompatible} replacement took away. The request is then decided over the type's OWN index only, and an index
+   * a super type declares on the same properties neither answers nor refuses it.
+   * <p>
+   * The type can hold both: its index was created before the type was linked to the super type, which is accepted, while creating it
+   * afterwards is refused. Asked of the hierarchy, the re-creation found the index of the super type and was refused too, after the
+   * drop: the type lost its index, and the UNIQUE constraint it carried (issue #15279). The replay puts back the state the type was in
+   * before the drop. Not for a new index, which keeps the refusal.
+   */
+  public TypeIndexBuilder withReplayOfOwnIndex(final boolean replayOfOwnIndex) {
+    this.replayOfOwnIndex = replayOfOwnIndex;
+    return this;
   }
 
   /**
@@ -857,11 +876,12 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   /**
    * The index of the requested family (COLUMNAR, or a key index) already on the requested properties: the type's own first (no
    * hierarchy walk), then an inherited one. Either way it is used to answer the request, never to make room for it. An index of
-   * the other family on the same properties is not in the way: the two coexist.
+   * the other family on the same properties is not in the way: the two coexist. The replay of an own index that was dropped asks the
+   * type only (see {@link #withReplayOfOwnIndex}).
    */
   private TypeIndex findIndexOnProperties(final LocalDocumentType type) {
     final TypeIndex own = type.getIndexByProperties(metadata.propertyNames, indexType);
-    return own != null ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
+    return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
   }
 
   /**
@@ -918,9 +938,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // The other production caller that sets a name on a TYPE index is {@code RebuildIndexStatement}, which carries
     // the logical index's own name across the rebuild (issue #5791). It never meets this check: it drops the index
     // first, inside the same {@code executeLockingFiles} closure, so the lookup in create() finds nothing on those
-    // properties by the time create() runs. The one shape that still reaches here - a type whose OWN index was just
-    // dropped while a parent type indexes the same properties - was already refused before this check existed, by
-    // the unguarded branch below; only the message it is refused with changes.
+    // properties by the time create() runs. The one shape that used to reach here - a type whose OWN index was just
+    // dropped while a parent type indexes the same properties - is a replay of the own index (withReplayOfOwnIndex()),
+    // which does not look at the parent's index any more (issue #15279).
     if (satisfied && indexName != null && !indexName.isEmpty() && !indexName.equals(existingTypeIndex.getName()))
       throw conflictWithExistingIndexName(existingTypeIndex, indexName, metadata.typeName, metadata.propertyNames);
 
@@ -1021,6 +1041,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     try {
       final TypeIndexBuilder restore = database.getSchema().getEmbedded()
           .buildTypeIndex(replaced.typeName(), replaced.propertyNames()).withType(replaced.indexType());
+      // the type's own index, which an index of a super type on the same properties must not refuse (issue #15279)
+      restore.withReplayOfOwnIndex(true);
       restore.withUnique(replaced.unique());
       restore.withNullStrategy(replaced.nullStrategy());
       restore.withPageSize(replaced.pageSize());
