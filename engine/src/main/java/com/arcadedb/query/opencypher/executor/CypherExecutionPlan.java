@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.planner.GatelessPlan;
 import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.ContextConfiguration;
@@ -2047,7 +2048,8 @@ public class CypherExecutionPlan {
     if (edgeTypeNames == null || edgeTypeNames.isEmpty())
       return false;
     if (DatabaseLinks.hasLinks(database))
-      return true;
+      // ONE A LINKED DATABASE STORES IS KNOWN HERE BY THE VERTEX IT ENDS IN
+      return !LinkedPatterns.areStoredElsewhere(database.getSchema(), edgeTypeNames);
     for (final String typeName : edgeTypeNames)
       if (database.getSchema().existsType(typeName)
           && database.getSchema().getType(typeName) instanceof EdgeType et

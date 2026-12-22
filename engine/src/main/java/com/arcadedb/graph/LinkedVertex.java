@@ -26,15 +26,21 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.LinkedBinary;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.MultiIterator;
+import com.arcadedb.utility.Pair;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Function;
@@ -76,12 +82,57 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
   @Override
   public IterableGraph<Edge> getEdges(final DIRECTION direction, final String... edgeTypes) {
     final String[] types = typesOfTheTarget(direction, edgeTypes);
-    return iterable(direction, edgeTypes, Edge.class, () -> getEdges(edgesOfOrigin(direction, types)));
+    return iterable(direction, edgeTypes, Edge.class, () -> withPending(getEdges(edgesOfOrigin(direction, types)), direction, edgeTypes));
   }
 
   /** The edges {@code walk} reads from this vertex in the linked database, as seen from the source one. */
   Iterator<Edge> getEdges(final Function<Vertex, Iterator<Edge>> walk) {
     return new LinkedIterator<>(source, (DatabaseInternal) database, () -> walk.apply(origin), edge -> LinkedEdge.of(source, (DatabaseInternal) database, this::linked, edge));
+  }
+
+  /**
+   * {@code edges}, read from this vertex in {@code direction}, with the ones the open transaction of the source database added to it and without
+   * the ones it deleted: the commit writes them in the linked database.
+   */
+  Iterator<Edge> withPending(final Iterator<Edge> edges, final DIRECTION direction, final String... edgeTypes) {
+    final Pair<Collection<LinkedCommit.Change>, Collection<RID>> pending = direction == DIRECTION.OUT ? null : LinkedCommit.pendingOf(source, rid);
+    if (pending == null)
+      return edges;
+    final List<Edge> added = new ArrayList<>();
+    for (final LinkedCommit.Change change : pending.getFirst()) {
+      final Edge edge = (Edge) source.lookupByRID(change.edge(), true);
+      if (isOfTypes(edge, edgeTypes))
+        added.add(edge);
+    }
+    final Collection<RID> removed = pending.getSecond();
+    final MultiIterator<Edge> result = new MultiIterator<>();
+    if (removed.isEmpty())
+      result.addIterator(edges);
+    else {
+      // ENTRY BY ENTRY: ONE WHOSE RID WAS GIVEN TO A NEWER EDGE STILL RESOLVES
+      final List<Edge> kept = new ArrayList<>();
+      while (edges.hasNext()) {
+        final Edge edge = edges.next();
+        if (!removed.contains(edge.getIdentity()))
+          kept.add(edge);
+      }
+      result.addIterator(kept.iterator());
+    }
+    result.addIterator(added.iterator());
+    return result;
+  }
+
+  private static boolean isOfTypes(final Edge edge, final String[] edgeTypes) {
+    if (edgeTypes == null || edgeTypes.length == 0)
+      return true;
+    for (final String edgeType : edgeTypes)
+      if (edgeType != null && edge.getType().instanceOf(edgeType))
+        return true;
+    return false;
+  }
+
+  private boolean hasPending(final DIRECTION direction) {
+    return direction != DIRECTION.OUT && LinkedCommit.pendingOf(source, rid) != null;
   }
 
   @Override
@@ -122,6 +173,14 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
   @Override
   public Iterable<RID> getConnectedVertexRIDs(final DIRECTION direction, final String... edgeTypes) {
     final String[] types = typesOfTheTarget(direction, edgeTypes);
+    if (hasPending(direction)) {
+      final List<RID> neighbours = new ArrayList<>();
+      if (direction == DIRECTION.BOTH)
+        getConnectedVertexRIDs(DIRECTION.OUT, edgeTypes).forEach(neighbours::add);
+      for (final Edge edge : getEdges(DIRECTION.IN, edgeTypes))
+        neighbours.add(edge.getOut());
+      return neighbours;
+    }
     if (types == null)
       return Collections.emptyList();
     return () -> new LinkedIterator<>(source, (DatabaseInternal) database, () -> origin.getConnectedVertexRIDs(direction, types).iterator(), this::linked);
@@ -130,6 +189,12 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
   @Override
   public long countEdges(final DIRECTION direction, final String... edgeTypes) {
     final String[] types = typesOfTheTarget(direction, edgeTypes);
+    if (hasPending(direction)) {
+      long count = direction == DIRECTION.BOTH ? countEdges(DIRECTION.OUT, edgeTypes) : 0L;
+      for (final Iterator<Edge> edges = getEdges(DIRECTION.IN, edgeTypes).iterator(); edges.hasNext(); edges.next())
+        ++count;
+      return count;
+    }
     return types == null ? 0L : read(() -> origin.countEdges(direction, types));
   }
 
@@ -165,7 +230,8 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
   String[] typesOfTheTarget(final DIRECTION direction, final String... edgeTypes) {
     if (direction == null)
       throw new IllegalArgumentException("Direction is null");
-    return typesOf(database, edgeTypes);
+    // ITS INCOMING LISTS CAN HOLD EDGES OF THE TYPES OF ANOTHER DATABASE
+    return direction != DIRECTION.OUT && edgeTypes != null && DatabaseLinks.hasLinks(database) ? edgeTypes : typesOf(database, edgeTypes);
   }
 
   /** The names among {@code edgeTypes} that are edge types of {@code database}. Null when there is none, empty when no type was asked for. */
@@ -229,6 +295,7 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     private final DatabaseInternal target;
     private final Iterator<F>      iterator;
     private final Function<F, T>   converter;
+    private       T                next;
 
     private LinkedIterator(final DatabaseInternal source, final DatabaseInternal target, final Supplier<Iterator<F>> iterator,
         final Function<F, T> converter) {
@@ -240,12 +307,24 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
 
     @Override
     public boolean hasNext() {
-      return DatabaseLinks.readAsCaller(source, target, iterator::hasNext);
+      while (next == null && DatabaseLinks.readAsCaller(source, target, iterator::hasNext)) {
+        final F entry = DatabaseLinks.readAsCaller(source, target, iterator::next);
+        try {
+          next = converter.apply(entry);
+        } catch (final RecordNotFoundException e) {
+          // AN EDGE THE TRANSACTION OF THE SOURCE DATABASE DELETED: ITS COMMIT TAKES THE ENTRY OUT OF THE LIST
+        }
+      }
+      return next != null;
     }
 
     @Override
     public T next() {
-      return converter.apply(DatabaseLinks.readAsCaller(source, target, iterator::next));
+      if (!hasNext())
+        throw new NoSuchElementException();
+      final T result = next;
+      next = null;
+      return result;
     }
   }
 

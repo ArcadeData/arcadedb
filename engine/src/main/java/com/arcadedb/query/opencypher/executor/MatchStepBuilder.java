@@ -19,8 +19,10 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.LinkedPatterns;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
@@ -199,6 +201,8 @@ final class MatchStepBuilder {
     List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
+    if (DatabaseLinks.hasLinks(database))
+      pathPatterns = splitWhereBothEndsAreLinked(pathPatterns, boundVariables);
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
 
@@ -211,13 +215,19 @@ final class MatchStepBuilder {
     for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
       // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
-      if (startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
+      // Issue #15819: and one that starts from a node only a linked database has, when it ends on one of this database
+      final boolean reversedChain = startsInLinkedDatabase(pathPatterns.get(patternIndex), boundVariables, matchVariables);
+      if (reversedChain || startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
           || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
           pathPatternsCopied = true;
         }
-        pathPatterns.set(patternIndex, PatternGraph.reversed(pathPatterns.get(patternIndex)));
+        final PathPattern written = pathPatterns.get(patternIndex);
+        final PathPattern backwards = PatternGraph.reversed(written);
+        pathPatterns.set(patternIndex, written.hasPathVariable() ?
+            new PathPattern(backwards.getNodes(), backwards.getRelationships(), written.getPathVariable()) :
+            backwards);
       }
       final PathPattern pathPattern = pathPatterns.get(patternIndex);
 
@@ -482,6 +492,20 @@ final class MatchStepBuilder {
           sourceVar = targetNode.getVariable() != null ? targetNode.getVariable() : ("  tgt" + nextAnonymousId());
         }
 
+        // Issue #15819: a hop whose first node only a linked database has starts from the other one, which this database has
+        if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null && pathPattern.getRelationshipCount() == 1
+            && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)
+            && LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
+            && isRowIndependentRelationship(pathPattern.getRelationship(0)) && isRowIndependentPattern(pathPattern.getLastNode())) {
+          final NodePattern targetNode = pathPattern.getLastNode();
+          final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() : ("  tgt" + nextAnonymousId());
+          if (!targetVar.equals(sourceVar) && !boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
+            reversed = true;
+            sourceNode = targetNode;
+            sourceVar = targetVar;
+          }
+        }
+
         if (!sourceAlreadyBound) {
           matchVariables.add(sourceVar);
         }
@@ -657,7 +681,7 @@ final class MatchStepBuilder {
             // a pure implementation-strategy change, not a semantic one (#6097).
             final ExpandPathStep expandPath = new ExpandPathStep(effectiveSourceVar, pathVariable, relVar, effectiveTargetVar,
                 relPattern, false, effectiveTargetNode, pathPattern.getEffectivePathMode(), uniquenessScope,
-                clauseRelVariables, directionOverride, reversed, context);
+                clauseRelVariables, directionOverride, reversed || reversedChain, context);
             // Nothing downstream can tell two paths between the same pair apart: report each end vertex once (#10062)
             if (VariableLengthDistinctEndpoints.applies(statement, pathPattern, relPattern,
                 pathPattern.getFirstNode().getVariable(), pathPattern.getLastNode().getVariable(), pathVariable))
@@ -684,7 +708,7 @@ final class MatchStepBuilder {
             // relationship-uniqueness scope is published once the clause is complete.
             nextStep = new MatchRelationshipStep(effectiveSourceVar, relVar, effectiveTargetVar, relPattern,
                 pathVariable, effectiveTargetNode, targetIdentityVars, uniquenessScope, clauseRelVariables,
-                directionOverride, reversed, context);
+                directionOverride, reversed || reversedChain, context);
           }
 
           // Update source for next hop in multi-hop patterns
@@ -1395,6 +1419,49 @@ final class MatchStepBuilder {
       return false;
     final String variable = relationship.getVariable();
     return variable != null && !variable.isEmpty() && boundVariables.contains(variable);
+  }
+
+  /**
+   * A pattern with both ends in a linked database (issue #15819) becomes the two that go from a node of this one to each end: the node is
+   * bound by the first. A pattern with a path variable or a mode is left as it is, because the path is one.
+   */
+  private List<PathPattern> splitWhereBothEndsAreLinked(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    List<PathPattern> result = null;
+    for (int i = 0; i < pathPatterns.size(); i++) {
+      final PathPattern pattern = pathPatterns.get(i);
+      final int middle = pattern instanceof ShortestPathPattern || pattern.hasPathVariable() || pattern.getPathMode() != null
+          || boundVariables.contains(pattern.getFirstNode().getVariable()) || boundVariables.contains(pattern.getLastNode().getVariable())
+          || pattern.getRelationships().stream().anyMatch(QuantifiedPathPattern.class::isInstance) ?
+          -1 :
+          LinkedPatterns.middleToStartFrom(database.getSchema(), pattern);
+      if (middle > 0) {
+        if (result == null)
+          result = new ArrayList<>(pathPatterns.subList(0, i));
+        final List<NodePattern> nodes = new ArrayList<>(pattern.getNodes());
+        final String variable = nodes.get(middle).getVariable();
+        if (variable == null || variable.isEmpty())
+          nodes.set(middle, nodes.get(middle).withVariable("  mid" + nextAnonymousId()));
+        final List<RelationshipPattern> relationships = pattern.getRelationships();
+        result.add(PatternGraph.reversed(new PathPattern(nodes.subList(0, middle + 1), relationships.subList(0, middle))));
+        result.add(new PathPattern(nodes.subList(middle, nodes.size()), relationships.subList(middle, relationships.size())));
+      } else if (result != null)
+        result.add(pattern);
+    }
+    return result != null ? result : pathPatterns;
+  }
+
+  /** Whether a chain of two hops or more starts from a node only a linked database has (issue #15819), and can be walked back to front. */
+  private boolean startsInLinkedDatabase(final PathPattern pathPattern, final Set<String> boundVariables, final Set<String> matchVariables) {
+    if (pathPattern.getRelationshipCount() < 2 || !LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
+        || pathPattern instanceof ShortestPathPattern || pathPattern.getPathMode() != null)
+      return false;
+    for (final RelationshipPattern relationship : pathPattern.getRelationships())
+      if (relationship instanceof QuantifiedPathPattern)
+        return false;
+    final NodePattern first = pathPattern.getFirstNode();
+    final String firstVar = first.getVariable();
+    return (firstVar == null || !boundVariables.contains(firstVar) && !matchVariables.contains(firstVar)) && !first.hasWhereExpression()
+        && first.getPropertiesParameterName() == null && reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables);
   }
 
   /**

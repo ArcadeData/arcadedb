@@ -75,6 +75,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("scannedBuckets", CAPTURED);
     CLASSIFICATION.put("newRecords", MARKED);
     CLASSIFICATION.put("afterCommitCallbacks", MARKED);
+    // Issue #15819: what the commit owes to the linked databases, in the order the statements asked for it
+    CLASSIFICATION.put("linkedChanges", MARKED);
     // the match-or-create relationships of issue #11482: arrays grown in place, put back by their counts
     CLASSIFICATION.put("mergedEdgeChecked", MARKED);
     CLASSIFICATION.put("mergedEdgeMarked", MARKED);

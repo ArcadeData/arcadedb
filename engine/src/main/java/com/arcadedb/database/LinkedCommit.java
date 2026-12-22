@@ -1,0 +1,651 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TransactionException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeLinkedList;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.Pair;
+
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+
+/**
+ * The commit of a transaction that changes edges between two databases (issue #15819). An edge of a bidirectional type is a record in the
+ * database of its source vertex and a pointer in the incoming list of its destination, which can be in a linked database. The transaction
+ * keeps the changes the linked databases need ({@link Change}) and its commit applies them there, in a transaction per database.
+ * <p>
+ * The commit runs the first phase on every database, in the order of their paths, so a conflict or a refusal in any of them rolls all of them
+ * back. Then it runs the second phase, on the database of the transaction first: from there on the commit is done. A process that ends
+ * before the other databases are written leaves a <i>note</i> behind, an ordinary record of the type {@link #PENDING_TYPE} the
+ * transaction wrote in its own database with the edges it touched. When both databases are open again, {@link #settle} reads the notes and
+ * makes the pointers agree with the edges. It compares states and repeats nothing, so a note that outlived a complete commit is harmless:
+ * the notes of complete commits are deleted by the commits that follow.
+ */
+public final class LinkedCommit {
+  public static final String PENDING_TYPE = "DatabaseLinkPending";
+
+  private static final String DATABASE = "database";
+  private static final String TIME     = "time";
+  private static final String CHANGES  = "changes";
+
+  /** How many notes of complete commits a commit deletes. */
+  private static final int  MAX_NOTES_DELETED = 100;
+  private static final long RETRY_SETTLE_MS   = 10_000L;
+  private static final int  SETTLE_ATTEMPTS   = 10;
+
+  /** Held in read by a commit over two databases, and in write to settle what an interrupted one left: a commit under way looks like one. */
+  private static final ReentrantReadWriteLock COMMITS = new ReentrantReadWriteLock();
+
+  private LinkedCommit() {
+  }
+
+  enum Operation {
+    /** The linked vertex gets a pointer to a new edge of this database */
+    ADD,
+    /** The linked vertex loses its pointer to a deleted edge of this database */
+    REMOVE,
+    /** A vertex of this database was deleted: the linked edge that ended in it goes too */
+    DELETE_EDGE
+  }
+
+  /**
+   * A change the transaction owes to a linked database.
+   *
+   * @param edge   the edge, as this database sees it
+   * @param vertex the destination of the edge, as this database sees it
+   * @param source the source of the edge, only for {@link Operation#ADD}
+   */
+  public record Change(Operation operation, RID edge, RID vertex, RID source) {
+    int link() {
+      return RID.linkOf((operation == Operation.DELETE_EDGE ? edge : vertex).getBucketId());
+    }
+  }
+
+  /** What a database knows of its linked ones while it is open. */
+  static final class State {
+    // BY PATH, WITH THE INSTANCE: THE SAME DATABASE OPENED AGAIN HAS TO BE SETTLED AGAIN
+    private final Map<String, Settled>       settled = new ConcurrentHashMap<>();
+    // THE NOTES OF COMPLETE COMMITS, FOR THE NEXT ONES TO DELETE
+    private final ConcurrentLinkedQueue<RID> done    = new ConcurrentLinkedQueue<>();
+
+    private boolean isSettled(final DatabaseInternal other) {
+      final Settled known = settled.get(other.getDatabasePath());
+      return known != null && known.database.refersTo(other.getEmbedded()) && (known.until == Long.MAX_VALUE
+          || System.currentTimeMillis() < known.until);
+    }
+
+    private void settled(final DatabaseInternal other, final long until) {
+      settled.put(other.getDatabasePath(), new Settled(new WeakReference<>(other.getEmbedded()), until));
+    }
+  }
+
+  private record Settled(WeakReference<DatabaseInternal> database, long until) {
+  }
+
+  private static State stateOf(final DatabaseInternal database) {
+    return ((LocalDatabase) database.getEmbedded()).getLinkedCommitState();
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // WHAT A TRANSACTION OWES
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  /** Refuses an edge of a bidirectional type whose linked destination cannot hold a pointer to it. To ask before anything is stored. */
+  public static void checkDestination(final DatabaseInternal source, final RID vertex) {
+    final DatabaseInternal target = DatabaseLinks.target(source, RID.linkOf(vertex.getBucketId()));
+    if (DatabaseLinks.linkTo(target, source.getName()) == 0)
+      throw DatabaseLinks.noLinkBack(source, target);
+    checkAccess(source, target, RID.localBucketOf(vertex.getBucketId()), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+  }
+
+  public static void edgeCreated(final DatabaseInternal database, final RID edge, final RID vertex, final RID source) {
+    checkDestination(database, vertex);
+    register(database, new Change(Operation.ADD, edge, vertex, source));
+  }
+
+  public static void edgeDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
+    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges())
+      return;
+    checkDestination(database, vertex);
+    register(database, new Change(Operation.REMOVE, edge, vertex, null));
+  }
+
+  /** {@code vertex} is being deleted, and {@code edge}, stored in a linked database, ends in it. */
+  public static void destinationDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
+    final DatabaseInternal target = DatabaseLinks.target(database, RID.linkOf(edge.getBucketId()));
+    checkAccess(database, target, RID.localBucketOf(edge.getBucketId()), SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+    register(database, new Change(Operation.DELETE_EDGE, edge, vertex, null));
+  }
+
+  private static void checkAccess(final DatabaseInternal source, final DatabaseInternal target, final int bucketId,
+      final SecurityDatabaseUser.ACCESS access) {
+    DatabaseLinks.readAsCaller(source, target, () -> {
+      ((LocalDatabase) target.getEmbedded()).checkPermissionsOnFile(bucketId, access);
+      return null;
+    });
+  }
+
+  private static void register(final DatabaseInternal database, final Change change) {
+    if (!(database.getTransactionIfExists() instanceof TransactionContext tx) || !tx.isActive())
+      throw new TransactionException("An edge into a linked database can be changed only in a transaction");
+    if (!database.getSchema().existsType(PENDING_TYPE))
+      // DROPPED BY HAND
+      createPendingType(database);
+    tx.addLinkedChange(change);
+  }
+
+  static void createPendingType(final Database database) {
+    if (!database.getSchema().existsType(PENDING_TYPE))
+      asEngine((DatabaseInternal) database, () -> {
+        database.getSchema().buildDocumentType().withName(PENDING_TYPE).withIgnoreIfExists(true).create();
+        return null;
+      });
+  }
+
+  /**
+   * What the transaction of {@code database} changed in the incoming edges of the linked {@code vertex} and did not commit yet: the edges
+   * added to it, and the ones removed from it. Null when there is nothing.
+   */
+  public static Pair<Collection<Change>, Collection<RID>> pendingOf(final DatabaseInternal database, final RID vertex) {
+    if (!(database.getTransactionIfExists() instanceof TransactionContext tx) || tx.getLinkedChanges() == null)
+      return null;
+    Map<RID, Change> added = null;
+    Map<RID, RID> removed = null;
+    for (final Change change : tx.getLinkedChanges())
+      if (change.vertex().equals(vertex)) {
+        if (added == null) {
+          added = new LinkedHashMap<>();
+          removed = new LinkedHashMap<>();
+        }
+        if (change.operation() == Operation.ADD)
+          added.put(change.edge(), change);
+        else if (added.remove(change.edge()) == null)
+          removed.put(change.edge(), change.edge());
+      }
+    return added == null ? null : new Pair<>(added.values(), removed.values());
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // COMMIT
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  /**
+   * Runs {@code commit} with the read lock of every database the transaction writes to, taken in the same order by everyone: taken one by one
+   * as the commit goes, they would let two commits and two schema changes wait for each other.
+   */
+  static void underLocks(final DatabaseInternal database, final TransactionContext tx, final Runnable commit) {
+    // SETTLES WHAT AN EARLIER COMMIT LEFT, WHICH CANNOT BE DONE UNDER THE LOCK BELOW
+    final List<DatabaseInternal> databases = new ArrayList<>(changesPerDatabase(database, tx).keySet());
+    databases.add(database);
+    underReadLocks(databases, () -> {
+      COMMITS.readLock().lock();
+      try {
+        commit.run();
+      } finally {
+        COMMITS.readLock().unlock();
+      }
+      return null;
+    });
+  }
+
+  private static <T> T underReadLocks(final List<DatabaseInternal> databases, final Callable<T> callable) {
+    databases.sort(Comparator.comparing(DatabaseInternal::getDatabasePath));
+    return underReadLocks(databases, 0, callable);
+  }
+
+  private static <T> T underReadLocks(final List<DatabaseInternal> databases, final int next, final Callable<T> callable) {
+    return databases.get(next)
+        .executeInReadLock(next == databases.size() - 1 ? callable : () -> underReadLocks(databases, next + 1, callable));
+  }
+
+  private static Map<DatabaseInternal, List<Change>> changesPerDatabase(final DatabaseInternal database, final TransactionContext tx) {
+    final Map<DatabaseInternal, List<Change>> result = new LinkedHashMap<>();
+    for (final Change change : tx.getLinkedChanges())
+      result.computeIfAbsent(DatabaseLinks.target(database, change.link()), k -> new ArrayList<>()).add(change);
+    return result;
+  }
+
+  /** Commits {@code tx}, of {@code database}, and what it owes to the linked databases. */
+  static Binary commit(final DatabaseInternal database, final TransactionContext tx) {
+    final int size = tx.getLinkedChanges().size();
+    final Map<DatabaseInternal, List<Change>> changes = changesPerDatabase(database, tx);
+    final State state = stateOf(database);
+    final List<RID> deletedNotes = new ArrayList<>();
+    final List<RID> notes = new ArrayList<>(changes.size());
+    final Map<DatabaseInternal, TransactionContext> others = new LinkedHashMap<>();
+    final Map<DatabaseInternal, TransactionContext.TransactionPhase1> prepared = new LinkedHashMap<>();
+    boolean committed = false;
+    try {
+      asEngine(database, () -> {
+        for (final Map.Entry<DatabaseInternal, List<Change>> entry : changes.entrySet())
+          notes.add(writeNote(database, entry.getKey(), entry.getValue()));
+        for (RID note; deletedNotes.size() < MAX_NOTES_DELETED && (note = state.done.poll()) != null; ) {
+          deletedNotes.add(note);
+          deleteNote(database, note);
+        }
+        return null;
+      });
+
+      for (final Map.Entry<DatabaseInternal, List<Change>> entry : changes.entrySet())
+        others.put(entry.getKey(), apply(database, entry.getKey(), entry.getValue()));
+
+      final List<DatabaseInternal> all = new ArrayList<>(others.keySet());
+      all.add(database);
+      all.sort(Comparator.comparing(DatabaseInternal::getDatabasePath));
+      tx.setLinkedChangesCoordinated(true);
+      for (final DatabaseInternal participant : all)
+        prepared.put(participant, participant == database ?
+            tx.commit1stPhase(true) :
+            asEngine(participant, () -> others.get(participant).commit1stPhase(true)));
+
+      if (tx.getLinkedChanges() == null || tx.getLinkedChanges().size() != size)
+        throw new TransactionException("An edge into a linked database was changed while the transaction was being committed");
+
+      // THE COMMIT POINT: AFTER IT THE NOTE IS THERE, AND WHAT IS MISSING IN THE OTHER DATABASES CAN BE COMPLETED
+      final TransactionContext.TransactionPhase1 own = prepared.get(database);
+      try {
+        tx.commit2ndPhaseAsConfigured(own);
+        committed = true;
+      } finally {
+        if (!committed)
+          // IT CAN HAVE REACHED THE WAL, AND THEN THE NEXT OPEN REPLAYS IT: WHATEVER THE NOTE SAYS THEN IS SETTLED THEN
+          unsettle(database, changes.keySet());
+      }
+
+      boolean complete = true;
+      for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
+        complete &= commitOther(database, other.getKey(), other.getValue(), prepared.get(other.getKey()));
+      if (complete)
+        state.done.addAll(notes);
+      return own.result;
+
+    } finally {
+      if (!committed) {
+        state.done.addAll(deletedNotes);
+        for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
+          end(other.getKey(), other.getValue(), true);
+        if (tx.isActive())
+          tx.rollback();
+      }
+    }
+  }
+
+  private static boolean commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
+      final TransactionContext.TransactionPhase1 prepared) {
+    try {
+      asEngine(other, () -> {
+        tx.commit2ndPhaseAsConfigured(prepared);
+        return null;
+      });
+      ((LocalDatabase) other.getEmbedded()).incrementStatsWriteTx();
+      return true;
+    } catch (final RuntimeException e) {
+      // THE TRANSACTION IS COMMITTED: AN ERROR WOULD MAKE THE CALLER RUN IT AGAIN
+      unsettle(database, List.of(other));
+      LogManager.instance().log(LinkedCommit.class, Level.SEVERE,
+          "The transaction is committed in database '%s', but its changes to the edges of the linked database '%s' failed: they are completed when "
+              + "the link is used again", e, database.getName(), other.getName());
+      return false;
+    } finally {
+      end(other, tx, false);
+    }
+  }
+
+  /** Applies the changes in a transaction of its own on {@code target}, and leaves it open. */
+  private static TransactionContext apply(final DatabaseInternal database, final DatabaseInternal target, final List<Change> changes) {
+    return asEngine(target, () -> {
+      final TransactionContext tx = begin(target);
+      boolean applied = false;
+      try {
+        final int linkBack = DatabaseLinks.linkTo(target, database.getName());
+        if (linkBack == 0)
+          throw DatabaseLinks.noLinkBack(database, target);
+        for (final Change change : changes)
+          switch (change.operation()) {
+          case ADD -> {
+            if (!addPointer(target, local(target, change.vertex()), linked(target, linkBack, change.edge()), linked(target, linkBack, change.source())))
+              // IT WAS THERE WHEN THE EDGE WAS CREATED: A RETRY GETS THE NOT-FOUND
+              throw new ConcurrentModificationException("Vertex " + change.vertex() + ", the destination of the new edge " + change.edge()
+                  + ", was deleted from the linked database '" + target.getName() + "' by another transaction");
+          }
+          case REMOVE -> removePointer(target, local(target, change.vertex()), linked(target, linkBack, change.edge()));
+          case DELETE_EDGE -> deleteEdge(target, local(target, change.edge()), linked(target, linkBack, change.vertex()));
+          }
+        applied = true;
+        return tx;
+      } finally {
+        if (!applied)
+          end(target, tx, true);
+      }
+    });
+  }
+
+  private static TransactionContext begin(final DatabaseInternal database) {
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    final TransactionContext tx = (TransactionContext) database.getTransactionIfExists();
+    tx.setApplyingLinkedChanges(true);
+    return tx;
+  }
+
+  private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback) {
+    try {
+      if (rollback && tx.isActive())
+        tx.rollback();
+    } finally {
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      if (context != null && context.getLastTransaction() == tx)
+        context.popIfNotLastTransaction();
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // THE TWO SIDES OF AN EDGE
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  private static RID local(final DatabaseInternal database, final RID rid) {
+    return new DatabaseRID(database, RID.localBucketOf(rid.getBucketId()), rid.getPosition());
+  }
+
+  private static RID linked(final DatabaseInternal database, final int link, final RID rid) {
+    return new DatabaseRID(database, RID.linkedBucketId(link, RID.localBucketOf(rid.getBucketId())), rid.getPosition());
+  }
+
+  private static Vertex vertexOrNull(final DatabaseInternal database, final RID rid) {
+    try {
+      return database.existsRecord(rid) && database.lookupByRID(rid, true) instanceof Vertex vertex ? vertex : null;
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
+  }
+
+  private static boolean addPointer(final DatabaseInternal database, final RID vertexRID, final RID edge, final RID source) {
+    final Vertex vertex = vertexOrNull(database, vertexRID);
+    if (vertex == null)
+      return false;
+    database.getGraphEngine().connectIncomingEdge(vertex, source, edge);
+    return true;
+  }
+
+  private static void removePointer(final DatabaseInternal database, final RID vertexRID, final RID edge) {
+    final Vertex vertex = vertexOrNull(database, vertexRID);
+    if (vertex != null)
+      database.getGraphEngine().disconnectIncomingEdge(vertex, edge);
+  }
+
+  private static EdgeLinkedList incomingOf(final DatabaseInternal database, final RID vertexRID) {
+    final Vertex vertex = vertexOrNull(database, vertexRID);
+    return vertex == null ? null : database.getGraphEngine().getEdgeHeadChunk((VertexInternal) vertex.getRecord(), Vertex.DIRECTION.IN);
+  }
+
+  /** The edge {@code rid} when it still ends in {@code destination}: its RID can be the one of a newer edge. */
+  private static Edge edgeInto(final DatabaseInternal database, final RID rid, final RID destination) {
+    try {
+      return database.existsRecord(rid) && database.lookupByRID(rid, true) instanceof Edge edge && destination.equals(edge.getIn()) ? edge : null;
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
+  }
+
+  private static void deleteEdge(final DatabaseInternal database, final RID rid, final RID destination) {
+    final Edge edge = edgeInto(database, rid, destination);
+    if (edge != null)
+      edge.delete();
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // NOTES
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  /** The bucket ids of a note are the ones each database gives to its own records, so it does not depend on the link numbers. */
+  private static RID writeNote(final DatabaseInternal database, final DatabaseInternal target, final List<Change> changes) {
+    final StringBuilder text = new StringBuilder(changes.size() * 24);
+    for (final Change change : changes) {
+      if (!text.isEmpty())
+        text.append(' ');
+      text.append(change.operation() == Operation.DELETE_EDGE ? '<' : '>');
+      append(text, change.edge()).append('>');
+      append(text, change.vertex()).append('>');
+      if (change.source() != null)
+        append(text, change.source());
+    }
+    return database.newDocument(PENDING_TYPE).set(DATABASE, target.getName()).set(TIME, System.currentTimeMillis()).set(CHANGES, text.toString())
+        .save().getIdentity();
+  }
+
+  private static StringBuilder append(final StringBuilder text, final RID rid) {
+    return text.append(RID.localBucketOf(rid.getBucketId())).append(':').append(rid.getPosition());
+  }
+
+  private static RID parse(final String text) {
+    final int separator = text.indexOf(':');
+    return new RID(Integer.parseInt(text.substring(0, separator)), Long.parseLong(text.substring(separator + 1)));
+  }
+
+  private static void deleteNote(final DatabaseInternal database, final RID note) {
+    try {
+      if (database.existsRecord(note) && database.lookupByRID(note, true) instanceof Document document && PENDING_TYPE.equals(document.getTypeName()))
+        document.delete();
+    } catch (final RecordNotFoundException e) {
+      // DELETED BY HAND
+    }
+  }
+
+  /** An edge a note names. {@code holder} stores the edge, {@code other} the vertex it ends in. */
+  private record NotedEdge(DatabaseInternal holder, DatabaseInternal other, RID edge, RID vertex) {
+  }
+
+  /** @param fromHolder whether the note is of the database that stores the edge: it created or deleted the edge, the other the vertex */
+  private record Noted(long time, boolean fromHolder, NotedEdge edge) {
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // SETTLING
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  private static void unsettle(final DatabaseInternal database, final Collection<DatabaseInternal> others) {
+    for (final DatabaseInternal other : others) {
+      stateOf(database).settled.remove(other.getDatabasePath());
+      stateOf(other).settled.remove(database.getDatabasePath());
+    }
+  }
+
+  /**
+   * Completes the commits over the two databases that a crash, or a failure, interrupted. Done once for a pair of open databases: later calls
+   * cost a lookup in a map.
+   */
+  static void settle(final DatabaseInternal database, final DatabaseInternal other) {
+    final State state = stateOf(database);
+    if (state.isSettled(other))
+      return;
+    if (COMMITS.getReadHoldCount() > 0 || COMMITS.isWriteLockedByCurrentThread())
+      return;
+
+    underReadLocks(new ArrayList<>(List.of(database, other)), () -> {
+      COMMITS.writeLock().lock();
+      try {
+        if (!state.isSettled(other)) {
+          long until = Long.MAX_VALUE;
+          try {
+            settleNotes(database, other);
+          } catch (final RuntimeException e) {
+            // THE RECORDS CAN BE READ ALL THE SAME
+            until = System.currentTimeMillis() + RETRY_SETTLE_MS;
+            LogManager.instance().log(LinkedCommit.class, Level.WARNING,
+                "Cannot complete the interrupted commits over the linked databases '%s' and '%s': some edges between them can be missing from one side",
+                e, database.getName(), other.getName());
+          }
+          state.settled(other, until);
+          stateOf(other).settled(database, until);
+        }
+      } finally {
+        COMMITS.writeLock().unlock();
+      }
+      return null;
+    });
+  }
+
+  private static void settleNotes(final DatabaseInternal database, final DatabaseInternal other) {
+    final List<RID> notesHere = new ArrayList<>();
+    final List<RID> notesThere = new ArrayList<>();
+    final List<Noted> noted = new ArrayList<>();
+    readNotes(database, other, notesHere, noted);
+    readNotes(other, database, notesThere, noted);
+    if (notesHere.isEmpty() && notesThere.isEmpty())
+      return;
+    if (database.getMode() != ComponentFile.MODE.READ_WRITE || other.getMode() != ComponentFile.MODE.READ_WRITE)
+      return;
+
+    // THE NEWEST NOTE OF AN EDGE SAYS WHICH OF THE TWO SIDES IS RIGHT
+    noted.sort(Comparator.comparingLong(Noted::time));
+    final Map<NotedEdge, Boolean> edges = new LinkedHashMap<>();
+    for (final Noted note : noted)
+      edges.put(note.edge(), note.fromHolder());
+    for (final Map.Entry<NotedEdge, Boolean> entry : edges.entrySet())
+      settleEdge(entry.getKey(), entry.getValue());
+
+    // LAST: INTERRUPTED HERE, THE NEXT TIME STARTS OVER
+    deleteNotes(database, notesHere);
+    deleteNotes(other, notesThere);
+    LogManager.instance().log(LinkedCommit.class, Level.FINE, "Checked %d edge(s) between the linked databases '%s' and '%s'", null, edges.size(),
+        database.getName(), other.getName());
+  }
+
+  private static void settleEdge(final NotedEdge noted, final boolean fromHolder) {
+    final int linkToOther = DatabaseLinks.linkTo(noted.holder(), noted.other().getName());
+    final int linkToHolder = DatabaseLinks.linkTo(noted.other(), noted.holder().getName());
+    if (linkToOther == 0 || linkToHolder == 0)
+      return;
+    final RID destination = linked(noted.holder(), linkToOther, noted.vertex());
+    final RID pointer = linked(noted.other(), linkToHolder, noted.edge());
+
+    final RID source = inTransaction(noted.holder(), () -> {
+      final Edge edge = edgeInto(noted.holder(), noted.edge(), destination);
+      return edge == null ? null : edge.getOut();
+    });
+    final Boolean present = inTransaction(noted.other(), () -> {
+      if (vertexOrNull(noted.other(), noted.vertex()) == null)
+        return null;
+      final EdgeLinkedList list = incomingOf(noted.other(), noted.vertex());
+      return list != null && list.containsEdge(pointer);
+    });
+
+    if (source == null) {
+      if (Boolean.TRUE.equals(present))
+        inTransaction(noted.other(), () -> {
+          removePointer(noted.other(), noted.vertex(), pointer);
+          return null;
+        });
+    } else if (!Boolean.TRUE.equals(present)) {
+      if (!fromHolder)
+        inTransaction(noted.holder(), () -> {
+          deleteEdge(noted.holder(), noted.edge(), destination);
+          return null;
+        });
+      else if (present != null)
+        inTransaction(noted.other(), () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source)));
+    }
+  }
+
+  private static void readNotes(final DatabaseInternal database, final DatabaseInternal other, final List<RID> notes, final List<Noted> noted) {
+    if (!database.getSchema().existsType(PENDING_TYPE))
+      return;
+    inTransaction(database, () -> {
+      for (final Iterator<Record> it = database.iterateType(PENDING_TYPE, true); it.hasNext(); ) {
+        final Document note = it.next().asDocument();
+        if (!other.getName().equals(note.getString(DATABASE)))
+          continue;
+        notes.add(note.getIdentity());
+        for (final String change : note.getString(CHANGES).split(" ")) {
+          final boolean fromHolder = change.charAt(0) == '>';
+          final String[] rids = change.substring(1).split(">");
+          noted.add(new Noted(note.getLong(TIME), fromHolder,
+              new NotedEdge(fromHolder ? database : other, fromHolder ? other : database, parse(rids[0]), parse(rids[1]))));
+        }
+      }
+      return null;
+    });
+  }
+
+  private static void deleteNotes(final DatabaseInternal database, final List<RID> notes) {
+    if (notes.isEmpty())
+      return;
+    inTransaction(database, () -> {
+      for (final RID note : notes)
+        deleteNote(database, note);
+      return null;
+    });
+    // A FREED RID IS GIVEN TO ANOTHER NOTE
+    stateOf(database).done.removeAll(notes);
+  }
+
+  /** Runs in a transaction of its own, with the rights of the engine, again after a conflict. */
+  private static <T> T inTransaction(final DatabaseInternal database, final Supplier<T> block) {
+    return asEngine(database, () -> {
+      for (int attempt = 1; ; ++attempt) {
+        final TransactionContext tx = begin(database);
+        try {
+          final T result = block.get();
+          database.commit();
+          return result;
+        } catch (final NeedRetryException e) {
+          if (attempt == SETTLE_ATTEMPTS)
+            throw e;
+        } finally {
+          if (tx.isActive())
+            end(database, tx, true);
+        }
+      }
+    });
+  }
+
+  /** Runs without the user the thread has on {@code database}, whose rights were checked when the change was asked for. */
+  private static <T> T asEngine(final DatabaseInternal database, final Supplier<T> block) {
+    DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (context == null)
+      context = DatabaseContext.INSTANCE.init(database);
+    final SecurityDatabaseUser user = context.getCurrentUser();
+    context.setCurrentUser(null);
+    try {
+      return block.get();
+    } finally {
+      context.setCurrentUser(user);
+    }
+  }
+}

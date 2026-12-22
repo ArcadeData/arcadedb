@@ -50,15 +50,18 @@ import java.util.function.Supplier;
  * Known limitations, listed for the users in concepts/database-links.adoc of arcadedb-docs. Keep the two in step:
  * <ul>
  * <li>a pattern starts from the vertices of the database the query runs on, so an edge no vertex of it leads to is not matched, an
- * undirected hop is matched from its source end only, and an edge the linked database stores towards this one is not seen from its end;
- * no error is raised for the rows left out;</li>
+ * undirected hop is matched from its local end only, and an edge of a unidirectional type the linked database stores towards this one is not
+ * seen from its end; no error is raised for the rows left out;</li>
  * <li>a link of a linked database to a third one is followed only when this database has a link to that one too;</li>
  * <li>graph algorithms refuse a vertex of a linked database;</li>
  * <li>a database with links uses neither its analytical views nor most of the count shortcuts;</li>
- * <li>the two databases share no transaction: a commit does not check that the target of an edge is still there.</li>
+ * <li>an edge of a bidirectional type is written in both databases by one commit ({@link LinkedCommit}), which needs a link in each
+ * direction. One of a unidirectional type writes nothing in the target, and the commit does not check that its target is still there;</li>
+ * <li>the two databases of a commit are published one after the other, so a reader can see the edge from one side only for a moment.</li>
  * </ul>
  * <p>
- * The target must be already open and placed next to the source database, and is read-only.
+ * The target must be already open and placed next to the source database. Its records are read-only, except for the incoming edges of its
+ * vertices.
  */
 public final class DatabaseLinks {
   private static final String EXTENSION = "databaseLinks";
@@ -74,7 +77,7 @@ public final class DatabaseLinks {
 
   /**
    * Adds a link to {@code source}. Nothing is written in the target: the number is private to the source, and following references the other
-   * way takes a link, and edges, in the target.
+   * way takes a link in the target.
    *
    * @return the link, with the number its RIDs carry
    */
@@ -114,6 +117,8 @@ public final class DatabaseLinks {
           + " link numbers: the number of a dropped link is not used again");
 
     links.put(name, new JSONObject().put("id", id).put("database", targetDatabaseName));
+    // THE COMMITS OVER THE TWO DATABASES WRITE IT
+    LinkedCommit.createPendingType(source);
     source.getSchema().setExtension(EXTENSION, new JSONObject().put(LAST_ID, id).put(LINKS, links));
     return new DatabaseLink(name, id, targetDatabaseName);
   }
@@ -326,7 +331,7 @@ public final class DatabaseLinks {
   }
 
   /** The number of the link of {@code database} to the database {@code name}, 0 when there is none. */
-  private static int linkTo(final Database database, final String name) {
+  static int linkTo(final Database database, final String name) {
     final JSONObject links = linksOf(database);
     if (links != null)
       for (final String existing : links.keySet())
@@ -379,7 +384,7 @@ public final class DatabaseLinks {
     return null;
   }
 
-  private static DatabaseInternal target(final DatabaseInternal source, final int link) {
+  static DatabaseInternal target(final DatabaseInternal source, final int link) {
     final String name = databaseName(source, link);
 
     // A DATABASE THAT GOT ITS LINKS ELSEWHERE, FOR EXAMPLE RESTORED INTO A CLUSTER
@@ -390,7 +395,53 @@ public final class DatabaseLinks {
     if (target == null)
       throw new DatabaseLinkException("Database '" + name + "' linked from '" + source.getName() + "' is not available");
 
+    LinkedCommit.settle(source, (DatabaseInternal) target);
     return (DatabaseInternal) target;
+  }
+
+  /**
+   * Completes the commits over {@code database} and the linked databases that are open already, when a crash interrupted them: the queries
+   * that read only one side of the edges would not notice. A linked database that is not open yet does the same when it is.
+   */
+  static void opened(final LocalDatabase database) {
+    if (!hasLinks(database) || database.isReplicated() || database.getSchema().getEmbedded().isReplicatedNode()
+        || database.getWriteRefusal() != null)
+      return;
+    for (final DatabaseLink link : list(database))
+      if (targetOrNull(database, link.database()) instanceof DatabaseInternal target)
+        LinkedCommit.settle(database, target);
+  }
+
+  static DatabaseLinkException noLinkBack(final Database source, final Database target) {
+    return new DatabaseLinkException("Database '" + target.getName() + "' has no link to '" + source.getName()
+        + "', so its vertices cannot hold the other end of an edge: create the link, or use an edge type that is UNIDIRECTIONAL");
+  }
+
+  /**
+   * Whether an entry of an incoming edge list, whose edge is in the bucket {@code bucketId} of a linked database, is an edge of one of
+   * {@code edgeTypes}, subtypes included, or of any type when it is null. One of a database the caller may not access is not.
+   */
+  public static boolean matchesLinkedEdge(final DatabaseInternal source, final int bucketId, final String[] edgeTypes) {
+    final int link = RID.linkOf(bucketId);
+    if (!exists(source, link))
+      // FAILS WHEN IT IS FOLLOWED, AS ANY OTHER REFERENCE OF A DROPPED LINK
+      return true;
+    final DatabaseInternal target = target(source, link);
+    if (!canCurrentUserAccess(source, target))
+      return false;
+    if (edgeTypes == null)
+      return true;
+    final DocumentType type = target.getSchema().getTypeByBucketId(RID.localBucketOf(bucketId));
+    if (type != null)
+      for (final String edgeType : edgeTypes)
+        if (edgeType != null && type.instanceOf(edgeType))
+          return true;
+    return false;
+  }
+
+  /** Whether the current user of {@code database}, that has links, can meet entries of a database that is hidden from it. */
+  public static boolean canHideEdges(final DatabaseInternal database) {
+    return hasLinks(database) && currentUser(database) != null;
   }
 
   /** The open database {@code name} next to {@code source}, or null. */

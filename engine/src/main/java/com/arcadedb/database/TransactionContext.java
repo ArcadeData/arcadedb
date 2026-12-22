@@ -618,6 +618,12 @@ public class TransactionContext implements Transaction {
   // per commit
   private volatile boolean                           commitPointReached          = false;
   private       Map<String, Object>                  attachments                 = null;
+  // #15819: what the commit has to write in the linked databases, see LinkedCommit
+  private       List<LinkedCommit.Change>            linkedChanges               = null;
+  // #15819: the commit that writes them drives the phases of this transaction
+  private       boolean                              linkedChangesCoordinated    = false;
+  // #15819: this transaction writes the changes another database's one asked for
+  private       boolean                              applyingLinkedChanges       = false;
   // #10040: the client opened this transaction and ends it with its own COMMIT/ROLLBACK, see setClientManaged()
   private       boolean                              clientManaged               = false;
   // #11588: a server opened this transaction around one request, as its auto-commit, see setImplicit()
@@ -736,6 +742,47 @@ public class TransactionContext implements Transaction {
       resetAndFireCallbacks();
 
     return phase1 != null ? phase1.result : null;
+  }
+
+  /** The second phase for the commit of several databases (issue #15819), with the durability configured now, as {@link #commit()} does. */
+  void commit2ndPhaseAsConfigured(final TransactionPhase1 changes) {
+    refreshConfiguredDurability();
+    commit2ndPhase(changes);
+  }
+
+  /** The changes the commit owes to the linked databases (issue #15819), null when there is none. */
+  List<LinkedCommit.Change> getLinkedChanges() {
+    return linkedChanges;
+  }
+
+  void addLinkedChange(final LinkedCommit.Change change) {
+    if (linkedChanges == null)
+      linkedChanges = new ArrayList<>();
+    linkedChanges.add(change);
+  }
+
+  int getLinkedChangesCount() {
+    return linkedChanges == null ? 0 : linkedChanges.size();
+  }
+
+  /** Forgets the changes a statement that is taken back registered. */
+  void truncateLinkedChanges(final int size) {
+    if (size == 0)
+      linkedChanges = null;
+    else if (linkedChanges != null && linkedChanges.size() > size)
+      linkedChanges.subList(size, linkedChanges.size()).clear();
+  }
+
+  void setLinkedChangesCoordinated(final boolean linkedChangesCoordinated) {
+    this.linkedChangesCoordinated = linkedChangesCoordinated;
+  }
+
+  boolean isApplyingLinkedChanges() {
+    return applyingLinkedChanges;
+  }
+
+  void setApplyingLinkedChanges(final boolean applyingLinkedChanges) {
+    this.applyingLinkedChanges = applyingLinkedChanges;
   }
 
   /**
@@ -5045,6 +5092,10 @@ public class TransactionContext implements Transaction {
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
 
+    if (linkedChanges != null && !linkedChangesCoordinated)
+      // #15819: COMMITTED BY A WAY THAT WOULD LEAVE THE OTHER SIDE OF THE EDGES UNWRITTEN
+      throw new TransactionException("The transaction changed edges into a linked database: it has to be committed through the database");
+
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has
     // not moved yet, so the caller's error handling rolls the transaction back.
@@ -6122,6 +6173,9 @@ public class TransactionContext implements Transaction {
       statement = null;
       ended.end();
     }
+    linkedChanges = null;
+    linkedChangesCoordinated = false;
+    applyingLinkedChanges = false;
     unidirectionalEdgeTargets = null;
     unidirectionalScanEpoch = -1L;
     scannedBuckets = null;

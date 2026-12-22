@@ -247,13 +247,14 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
     if (used == 0)
       return false;
 
-    final int bucketId = rid.getBucketId();
+    // AS IT IS STORED, SO NO ENTRY IS CONVERTED TO BE COMPARED
+    final long bucketId = RID.toStoredBucketId(rid.getBucketId());
     final long position = rid.getPosition();
 
     buffer.position(CONTENT_START_POSITION);
 
     while (buffer.position() < used) {
-      final int currEdgeBucketId = (int) buffer.getNumber();
+      final long currEdgeBucketId = buffer.getNumber();
       final long currEdgePosition = buffer.getNumber();
       if (currEdgeBucketId == bucketId && currEdgePosition == position)
         return true;
@@ -275,7 +276,7 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
     int recorded = 0;
     buffer.position(CONTENT_START_POSITION);
     while (buffer.position() < used) {
-      final int edgeBucketId = (int) buffer.getNumber();
+      final int edgeBucketId = RID.fromStoredBucketId(buffer.getNumber());
       final long edgePosition = buffer.getNumber();
       // SKIP VERTEX RID
       buffer.skipNumber();
@@ -301,7 +302,7 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
     buffer.position(CONTENT_START_POSITION);
 
     while (buffer.position() < used) {
-      final int currEdgeBucketId = (int) buffer.getNumber();
+      final int currEdgeBucketId = RID.fromStoredBucketId(buffer.getNumber());
       final long currEdgePositionInBucket = buffer.getNumber();
 
       final int currVertexBucketId = RID.fromStoredBucketId(buffer.getNumber());
@@ -334,7 +335,7 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
       buffer.position(CONTENT_START_POSITION);
       while (buffer.position() < used) {
         // The operands of + are evaluated left to right, which is the order the four numbers were written in
-        final String edge = "#" + buffer.getNumber() + ":" + buffer.getNumber();
+        final String edge = new RID(RID.fromStoredBucketId(buffer.getNumber()), buffer.getNumber()).toString();
         final String vertex = new RID(RID.fromStoredBucketId(buffer.getNumber()), buffer.getNumber()).toString();
         entries.put(new JSONObject().put("edge", edge).put("vertex", vertex));
       }
@@ -379,7 +380,8 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
     if (used <= CONTENT_START_POSITION)
       return 0;
 
-    final int bucketId = rid.getBucketId();
+    // AS IT IS STORED, SO NO ENTRY IS CONVERTED TO BE COMPARED
+    final long bucketId = RID.toStoredBucketId(rid.getBucketId());
     final long position = rid.getPosition();
 
     buffer.position(CONTENT_START_POSITION);
@@ -388,7 +390,7 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
     while (buffer.position() < used) {
       final int lastPos = buffer.position();
 
-      final int currEdgeBucketId = (int) buffer.getNumber();
+      final long currEdgeBucketId = buffer.getNumber();
       final long currEdgePosition = buffer.getNumber();
 
       buffer.getNumber();
@@ -607,7 +609,7 @@ public class MutableEdgeSegment extends BaseRecord implements EdgeSegment, Recor
       position += buffer.getNumberSizeAt(position);
       final long vertexPosition = buffer.getNumberAt(position);
       position += buffer.getNumberSizeAt(position);
-      visitor.visit((int) edgeBucketId, edgePosition, RID.fromStoredBucketId(vertexBucketId), vertexPosition);
+      visitor.visit(RID.fromStoredBucketId(edgeBucketId), edgePosition, RID.fromStoredBucketId(vertexBucketId), vertexPosition);
     }
   }
 

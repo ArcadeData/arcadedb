@@ -332,6 +332,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * reset, because an instance is single-use: it is opened once, by the factory that builds it, and a reopen is a new one.
    */
   private volatile boolean                                     closedForReopen           = false;
+  private final    LinkedCommit.State                          linkedCommitState         = new LinkedCommit.State();
   private            boolean                                   readYourWrites            = true;
   // Database-wide durability settings (issue #8352): null until set, so every thread follows the database's
   // configuration as it is at its commit (issue #15265). A thread's own setting (Transaction.setUseWAL() and siblings) wins.
@@ -1036,8 +1037,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     stats.txRollbacks.incrementAndGet();
   }
 
+  LinkedCommit.State getLinkedCommitState() {
+    return linkedCommitState;
+  }
+
   @Override
   public void commit() {
+    final TransactionContext tx = getTransactionIfExists();
+    if (tx != null && tx.getLinkedChanges() != null)
+      // EDGES BETWEEN THIS DATABASE AND A LINKED ONE (#15819): ONE COMMIT WRITES BOTH
+      LinkedCommit.underLocks(this, tx, this::commitTransaction);
+    else
+      commitTransaction();
+  }
+
+  private void commitTransaction() {
     executeInReadLock(() -> {
       checkTransactionToEnd();
 
@@ -1048,7 +1062,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = committing.commit();
+        final Binary result = committing.getLinkedChanges() != null ? LinkedCommit.commit(this, committing) : committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();

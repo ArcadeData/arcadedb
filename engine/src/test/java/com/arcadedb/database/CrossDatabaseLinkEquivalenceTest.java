@@ -22,6 +22,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +32,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -176,6 +178,68 @@ class CrossDatabaseLinkEquivalenceTest {
       "SELECT expand(dijkstra((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'weight'))",
       "SELECT expand(astar((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'weight'))", };
 
+  /** Queries for the database that holds the destination of the edges, when their type is bidirectional: the vertices of the other are not local. */
+  private static final String[] CYPHER_FROM_DESTINATION = {
+      "MATCH (p:Product)<-[:Contains]-(o:Order) RETURN o.name, p.name",
+      "MATCH (p:Product)<-[:Contains]-(o) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product) RETURN o.name, p.name",
+      "MATCH (o)-[r:Contains]->(p) RETURN o.name, p.name, type(r), r.weight",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(p:Product) RETURN p.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product {name: 'car'}) RETURN o.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product) WHERE o.name = 'o1' AND p.name = 'car' RETURN o.name, p.name",
+      "MATCH (p:Product)-[:Contains]-(o) RETURN o.name, p.name",
+      "MATCH (p:Product)<--(x) RETURN p.name, x.name",
+      "MATCH (p:Product)--(x) RETURN p.name, x.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product)-[:Has]->(q:Product) RETURN o.name, p.name, q.name",
+      "MATCH (q:Product)<-[:Has]-(p)<-[:Contains]-(o:Order) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Next]->(o2:Order)-[:Contains]->(p:Product) RETURN o.name, o2.name, p.name",
+      "MATCH (p:Product)<-[:Contains]-(o)-[:Contains]->(p2) RETURN o.name, p.name, p2.name",
+      "MATCH (p:Product)<-[:Contains]-(o)-[:Next]-(o2) RETURN o.name, p.name, o2.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product), (o)-[:Contains]->(p2:Product) RETURN o.name, p.name, p2.name",
+      "MATCH (p:Product)-[:Fits]->(q), (o:Order)-[:Contains]->(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains*1..2]->(p:Product) RETURN o.name, p.name",
+      "MATCH (p:Product)<-[*1..2]-(o:Order) RETURN o.name, p.name",
+      "MATCH path = (o:Order)-[:Contains]->(p:Product) RETURN length(path), [n IN nodes(path) | n.name]",
+      "MATCH path = (o:Order)-[:Contains]->()-[:Has]->(q:Product) RETURN [n IN nodes(path) | n.name]",
+      "MATCH path = (o:Order)-[:Next]->()-[:Contains]->(p:Product) RETURN nodes(path)[0].name, nodes(path)[1].name, nodes(path)[2].name",
+      "MATCH path = (o:Order)-[:Contains]->(p:Product)-[:Has*1..2]->(q:Product) RETURN nodes(path)[0].name, nodes(path)[1].name, nodes(path)[-1].name, length(path)",
+      "MATCH path = (o:Order)-[:Contains*1..1]->(p)-[:Has]->(q:Product) RETURN nodes(path)[0].name, nodes(path)[1].name, nodes(path)[2].name",
+      "MATCH (o:Order)-[:Contains]->(p:Product)-[h:Has*1..2]->(q:Product) RETURN o.name, startNode(h[0]).name, endNode(h[-1]).name",
+      "MATCH (o:Order)-[:Contains]->(p:Product)<-[:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (o)-[:Contains]->(p:Product)<-[:Contains]-(o2) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[:Contains]->(p:Product)<-[:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'car'}) OPTIONAL MATCH (o:Order)-[:Contains]->(p:Product)<-[:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[:Next]->()-[:Contains]->()<-[:Contains]-(o2:Order) RETURN o.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[a:Contains]->(p)<-[b:Contains]-(o2:Order) WHERE o.name < o2.name RETURN a.weight + b.weight, p.name",
+      "MATCH (p:Product) RETURN p.name, [path = (o)-[:Contains]->(p)-[:Has]->(q) | nodes(path)[0].name + nodes(path)[2].name]",
+      "MATCH (p:Product) RETURN p.name, [(o:Order)-[c:Contains]->(p) WHERE o.name = 'o1' | c.weight]",
+      "MATCH (q:Product {name: 'spoke'}) RETURN [path = (o:Order)-[:Contains]->()-[h:Has*]->(q) | nodes(path)[0].name + startNode(h[0]).name + endNode(h[-1]).name]",
+      "MATCH (q:Product {name: 'wheel'}) RETURN [(o:Order)-[:Contains]->(p:Product) | o.name + p.name]",
+      "MATCH (p:Product) OPTIONAL MATCH (o:Order)-[:Contains]->(p) RETURN p.name, o.name",
+      "MATCH (p:Product) WHERE (p)<-[:Contains]-() RETURN p.name",
+      "MATCH (p:Product) WHERE NOT (p)<-[:Contains]-() RETURN p.name",
+      "MATCH (p:Product) WHERE (:Order {name: 'o2'})-[:Contains]->(p) RETURN p.name",
+      "MATCH (p:Product) WHERE exists { (o:Order)-[:Contains]->(p) WHERE o.name = 'o2' } RETURN p.name",
+      "MATCH (p:Product) RETURN p.name, count { (p)<-[:Contains]-() }, count { (:Order)-[:Contains]->(p) }, size([(o)-[:Contains]->(p) | o.name])",
+      "MATCH (o:Order)-[:Contains]->(p:Product) RETURN count(*)",
+      "MATCH ()-[r:Contains]->() RETURN count(r)",
+      "MATCH (o:Order)-[:Contains]->(p:Product) RETURN o.name, count(p)",
+      "MATCH (p:Product)<-[r:Contains]-(o) RETURN startNode(r).name, endNode(r).name, labels(o)",
+      "MATCH (p:Product {name: 'bike'}), (q:Product {name: 'car'}), path = shortestPath((p)-[:Contains*]-(q)) RETURN length(path)",
+      "MATCH (p:Product) RETURN p.name, node.degree(p, '<Contains'), node.degree(p)", };
+
+  private static final String[] SQL_FROM_DESTINATION = {
+      "SELECT name, in('Contains').name AS a, inE('Contains').size() AS b FROM Product",
+      "SELECT name, both().size() AS a, bothE().size() AS b, in().size() AS c FROM Product",
+      "SELECT name, inE('Contains').outV().name AS a, inE('Contains').weight AS b FROM Product",
+      "SELECT name, in('Contains').out('Contains').name AS a FROM Product",
+      "SELECT name FROM (TRAVERSE in('Contains') FROM Product)",
+      "MATCH {type: Product, as: p}<-Contains-{as: o} RETURN o.name AS a, p.name AS b",
+      "MATCH {type: Product, as: p}<-Contains-{as: o}-Contains->{as: q} RETURN o.name AS a, p.name AS b, q.name AS c",
+      "MATCH {type: Product, as: p}<-Contains-{as: o, where: (name = 'o2')} RETURN o.name AS a, p.name AS b",
+      "MATCH {type: Product, as: p}, NOT {as: p}<-Contains-{} RETURN p.name AS a", };
+
   private Database one;
   private Database orders;
   private Database products;
@@ -228,7 +292,11 @@ class CrossDatabaseLinkEquivalenceTest {
     // No vertex of the source database leads to these edges
     assertThat(answer(orders, "opencypher", "MATCH (p:Product)-[:Has]->(q) RETURN p.name, q.name")).isEmpty();
     assertThat(answer(orders, "opencypher", "MATCH (a)-[:Has]->(b) RETURN a.name, b.name")).isEmpty();
-    assertThat(answer(orders, "opencypher", "MATCH (p:Product)-[:Contains]-(o) RETURN o.name, p.name")).isEmpty();
+    // An undirected hop starts from its local end when the other one has a type of the linked database only, and from the first otherwise
+    final String fromTheProduct = "MATCH (p:Product)-[:Contains]-(o) RETURN o.name, p.name";
+    assertThat(answer(orders, "opencypher", fromTheProduct)).isEqualTo(answer(one, "opencypher", fromTheProduct)).hasSize(3);
+    orders.getSchema().createVertexType("Product");
+    assertThat(answer(orders, "opencypher", fromTheProduct)).isEmpty();
     // An undirected hop is matched from its source end only, not from both
     final String undirected = "MATCH (a)-[:Contains]-(b) RETURN a.name, b.name";
     assertThat(answer(one, "opencypher", undirected)).hasSize(6);
@@ -261,7 +329,7 @@ class CrossDatabaseLinkEquivalenceTest {
     orders.command("sql", "CREATE EDGE TYPE Likes UNIDIRECTIONAL");
     orders.transaction(() -> orders.command("sql", "CREATE EDGE Likes FROM (SELECT FROM Order WHERE name = 'o2') TO " + linked));
     assertThat(answer(orders, "opencypher", "MATCH (o:Order)-[:Likes]->(p) RETURN o.name, p.name")).containsExactly("o2 | wheel | ");
-    // A bidirectional type would have to write the vertex of the other database
+    // A bidirectional type writes the incoming edges of the linked vertex, which takes a link in that direction too
     assertThatThrownBy(() -> orders.transaction(
         () -> orders.command("sql", "CREATE EDGE Next FROM (SELECT FROM Order WHERE name = 'o2') TO " + linked))).isInstanceOf(RuntimeException.class);
     assertThat(answer(orders, "opencypher", "MATCH (o:Order {name: 'o2'})-[:Next]->(p) RETURN p.name")).isEmpty();
@@ -301,6 +369,51 @@ class CrossDatabaseLinkEquivalenceTest {
       });
     assertSameAnswers("opencypher", CYPHER);
     assertSameAnswers("sql", SQL);
+  }
+
+  /** Edges of a bidirectional type are stored on both sides: either database answers as the graph kept in one does. */
+  @Test
+  void answersAreTheSameFromBothDatabasesWhenTheEdgesAreBidirectional() {
+    for (final Database database : new Database[] { one, orders })
+      database.transaction(() -> database.command("sql", "DELETE FROM Contains").close());
+    for (final Database database : new Database[] { one, orders }) {
+      database.getSchema().dropType("Contains");
+      database.getSchema().createEdgeType("Contains");
+    }
+    DatabaseLinks.create(products, "sales", "orders");
+    connect(one, name -> vertex(one, name));
+    connect(orders, name -> DatabaseLinks.newRID(orders, "catalog", vertex(products, name)));
+
+    assertSameAnswers("opencypher", CYPHER);
+    assertSameAnswers("sql", SQL);
+    assertSameAnswers(one, products, "opencypher", CYPHER_FROM_DESTINATION);
+    assertSameAnswers(one, products, "sql", SQL_FROM_DESTINATION);
+
+    // Documented limitation: a path with both ends in the other database cannot be walked from its middle
+    final String path = "MATCH path = (o:Order)-[:Contains]->(p:Product)<-[:Contains]-(o2:Order) RETURN length(path)";
+    assertThat(answer(one, "opencypher", path)).hasSize(2);
+    assertThat(answer(products, "opencypher", path)).isEmpty();
+  }
+
+  private static RID vertex(final Database database, final String name) {
+    final RID[] result = new RID[1];
+    database.transaction(() -> {
+      for (final String type : new String[] { "Order", "Product" })
+        if (result[0] == null && database.getSchema().existsType(type))
+          try (final ResultSet rs = database.query("sql", "SELECT FROM " + type + " WHERE name = ?", name)) {
+            if (rs.hasNext())
+              result[0] = rs.next().getIdentity().get();
+          }
+    });
+    return result[0];
+  }
+
+  private static void connect(final Database database, final Function<String, RID> products) {
+    for (final String[] edge : new String[][] { { "o1", "bike" }, { "o1", "car" }, { "o2", "car" } }) {
+      final RID source = vertex(database, edge[0]);
+      final RID destination = products.apply(edge[1]);
+      database.transaction(() -> database.lookupByRID(source, true).asVertex().modify().newEdge("Contains", destination, "weight", 1));
+    }
   }
 
   /** A view holds the vertices of its own database only, so it cannot answer for a database with links. */

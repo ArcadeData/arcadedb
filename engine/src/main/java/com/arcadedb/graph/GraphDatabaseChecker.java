@@ -1200,6 +1200,9 @@ public class GraphDatabaseChecker {
               report.corrupt(edgeRID);
               removeEntry = true;
               ++report.invalidLinks;
+            } else if (RID.linkOf(edgeRID.getBucketId()) > 0) {
+              // #15819: AN EDGE OF A LINKED DATABASE, WHICH MAY BE UNAVAILABLE: NOT CHECKED FROM HERE
+              continue;
             } else if (isStaleLightweightEntry(edgeRID)) {
               reportStaleLightweightEntry(report, edgeRID, vertexIdentity);
               removeEntry = true;
@@ -1445,6 +1448,9 @@ public class GraphDatabaseChecker {
               report.corrupt(edgeRID);
               removeEntry = true;
               ++report.invalidLinks;
+            } else if (RID.linkOf(edgeRID.getBucketId()) > 0) {
+              // #15819: AN EDGE OF A LINKED DATABASE, WHICH MAY BE UNAVAILABLE: NOT CHECKED FROM HERE
+              continue;
             } else if (isStaleLightweightEntry(edgeRID)) {
               reportStaleLightweightEntry(report, edgeRID, vertexIdentity);
               removeEntry = true;

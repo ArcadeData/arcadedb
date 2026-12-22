@@ -292,7 +292,7 @@ public final class EdgeListScanner {
       cursor += page.readNumberSize(cursor);
       final long vertexPosition = page.readNumber(cursor);
       cursor += page.readNumberSize(cursor);
-      visitor.visit((int) edgeBucketId, edgePosition, vertexBucketId, vertexPosition);
+      visitor.visit(RID.fromStoredBucketId(edgeBucketId), edgePosition, vertexBucketId, vertexPosition);
     }
 
     nextBucketId = page.readInt(offset + PREVIOUS_BUCKET_OFFSET);

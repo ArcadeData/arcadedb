@@ -171,9 +171,9 @@ public final class IncomingEdgeLookup {
     final MultiIterator<Edge> result = new MultiIterator<>();
     final String[] typesOfTheTarget = vertex.typesOfTheTarget(direction, edgeTypes);
     if (typesOfTheTarget != null)
-      result.addIterator(vertex.getEdges(
+      result.addIterator(vertex.withPending(vertex.getEdges(
           origin -> getEdges(involved(context, lookup.ofLinkedDatabase(origin.getDatabase()), origin.getDatabase(), direction, typesOfTheTarget),
-              origin, direction, typesOfTheTarget)));
+              origin, direction, typesOfTheTarget)), direction, edgeTypes));
     final Involved involved = involved(context, lookup, vertex.getDatabase(), direction, edgeTypes);
     if (involved != null)
       for (final Snapshot snapshot : involved.snapshots)

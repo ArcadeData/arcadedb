@@ -1,0 +1,660 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.FailPoints;
+import com.arcadedb.utility.FileUtils;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Edges of a bidirectional type between two databases (issue #15819): the edge is stored in the database of its source, the vertex of the
+ * other database holds a pointer to it, and one commit writes both.
+ */
+class CrossDatabaseTwoSidedEdgesTest {
+  private static final String ROOT = "target/databases/CrossDatabaseTwoSidedEdgesTest";
+
+  private Database orders;
+  private Database products;
+  private RID      order;
+  private RID      bike;
+
+  @BeforeEach
+  void setUp() {
+    FileUtils.deleteRecursively(new File(ROOT));
+    orders = new DatabaseFactory(ROOT + "/live/orders").create();
+    products = new DatabaseFactory(ROOT + "/live/products").create();
+    products.getSchema().createVertexType("Product");
+    products.getSchema().createEdgeType("Has");
+    orders.getSchema().createVertexType("Order");
+    orders.getSchema().createEdgeType("Contains");
+    DatabaseLinks.create(orders, "catalog", "products");
+    DatabaseLinks.create(products, "sales", "orders");
+    products.transaction(() -> bike = products.newVertex("Product").set("name", "bike").save().getIdentity());
+    orders.transaction(() -> order = orders.newVertex("Order").set("name", "order").save().getIdentity());
+  }
+
+  @AfterEach
+  void tearDown() {
+    FailPoints.disarmAll();
+    for (final Database db : new Database[] { orders, products })
+      if (db != null && db.isOpen()) {
+        while (db.isTransactionActive())
+          db.rollback();
+        db.drop();
+      }
+    FileUtils.deleteRecursively(new File(ROOT));
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // ONE COMMIT, TWO DATABASES
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  @Test
+  void theEdgeIsReadFromBothDatabases() {
+    final RID edge = connect("quantity", 3);
+    assertConnected(orders, products, edge);
+
+    products.transaction(() -> {
+      final Vertex p = bike.asVertex();
+      final Edge in = p.getEdges(Vertex.DIRECTION.IN).iterator().next();
+      assertThat(in.getTypeName()).isEqualTo("Contains");
+      assertThat(in.getInteger("quantity")).isEqualTo(3);
+      assertThat(in.getIn()).isEqualTo(bike);
+      assertThat(in.getOut()).isEqualTo(DatabaseLinks.newRID(products, "sales", order));
+      assertThat(in.getOutVertex().getString("name")).isEqualTo("order");
+      assertThat(p.getEdges(Vertex.DIRECTION.IN, "Contains")).hasSize(1);
+      assertThat(p.getEdges(Vertex.DIRECTION.IN, "Has")).isEmpty();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN, "Has", "Contains")).hasSize(1);
+      assertThat(p.getVertices(Vertex.DIRECTION.IN, "Contains")).hasSize(1);
+      assertThat(p.countEdges(Vertex.DIRECTION.IN, "Contains")).isEqualTo(1);
+      assertThat(p.countEdges(Vertex.DIRECTION.IN)).isEqualTo(1);
+      assertThat(p.countEdges(Vertex.DIRECTION.OUT, "Contains")).isZero();
+
+      // WHATEVER THE WAY IT IS WRITTEN, A PATTERN STARTS FROM THE END THIS DATABASE HAS
+      final List<String> wrong = new ArrayList<>();
+      for (final String pattern : new String[] { "(p:Product)<-[:Contains]-(o)", "(p:Product)<-[c:Contains]-(o)", "(o)-[c:Contains]->(p:Product)",
+          "(o:Order)-[c:Contains]->(p:Product)", "(p:Product)<-[c:Contains]-(o:Order)", "(o)-[c:Contains]->(p)", "(p)<-[:Contains]-(o)",
+          "(o:Order)-[:Contains]->(p)", "(p:Product)<--(o)", "(o)-->(p:Product)", "(p:Product)--(o)", "(o)--(p:Product)", "(p:Product)-[:Contains]-(o)",
+          "(o)-[:Contains]-(p:Product)", "(p:Product)<-[:Contains*1..2]-(o)", "(o)-[:Contains*1..2]->(p:Product)", "(p:Product)<-[*1..2]-(o)",
+          "(p:Product {name: 'bike'})<-[:Contains]-(o {name: 'order'})" })
+        for (final String query : new String[] { "MATCH " + pattern + " RETURN o.name AS v", "MATCH (p:Product) MATCH " + pattern + " RETURN o.name AS v",
+            "MATCH (p:Product) OPTIONAL MATCH " + pattern + " RETURN o.name AS v", "MATCH " + pattern + " WITH o, count(*) AS c RETURN o.name AS v",
+            "MATCH x = " + pattern + " RETURN o.name AS v",
+            "MATCH x = " + pattern + " RETURN [n IN nodes(x) WHERE n.name <> 'bike' | n.name][0] AS v" })
+          if (!List.of("order").equals(values(products, "cypher", query)))
+            wrong.add(query + " " + values(products, "cypher", query));
+      assertThat(wrong).as(String.join("\n", wrong)).isEmpty();
+      assertThat(values(products, "cypher", "MATCH x = (o)-[:Contains]->(p:Product) RETURN [n IN nodes(x) | n.name] AS v"))
+          .as("the path is in the written order").containsExactly(List.of("order", "bike"));
+      assertThat(values(products, "cypher", "MATCH x = (p:Product)<-[:Contains]-(o) RETURN [n IN nodes(x) | n.name] AS v"))
+          .containsExactly(List.of("bike", "order"));
+      assertThat(values(products, "cypher", "MATCH (p:Product)<-[c:Contains]-(o) RETURN c.quantity AS v")).containsExactly(3);
+      assertThat(values(products, "cypher", "MATCH (p:Product)<-[c:Contains]-() RETURN count(c) AS v")).containsExactly(1L);
+      assertThat(values(products, "sql", "SELECT in('Contains')[0].name AS v FROM Product")).containsExactly("order");
+      assertThat(values(products, "sql", "SELECT inE('Contains').size() AS v FROM Product")).containsExactly(1);
+    });
+
+    // THE ONE EDGE IS NOT GIVEN TWICE, AND IT IS THE LOCAL ONE
+    orders.transaction(() -> {
+      final Vertex p = linkedBike().asVertex();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN).toList()).extracting(Edge::getIdentity).containsExactly(edge);
+      assertThat(p.getVertices(Vertex.DIRECTION.IN).toList()).extracting(Vertex::getIdentity).containsExactly(order);
+      assertThat(p.countEdges(Vertex.DIRECTION.IN, "Contains")).isEqualTo(1);
+      assertThat(values(orders, "cypher", "MATCH (o:Order)-[:Contains]->(p)<-[c]-(x) RETURN x.name AS v")).isEmpty();
+      assertThat(values(orders, "cypher", "MATCH (o:Order)-[:Contains]->(p) MATCH (p)<-[c:Contains]-(x) RETURN x.name AS v")).containsExactly("order");
+      assertThat(values(orders, "cypher", "MATCH (o:Order)-[:Contains]->(p) MATCH (p)--(x) RETURN x.name AS v")).containsExactly("order");
+    });
+  }
+
+  @Test
+  void queriesCreateAndDeleteTheEdge() {
+    for (final String[] statements : new String[][] {
+        { "sql", "CREATE EDGE Contains FROM " + order + " TO " + linkedBike(), "sql", "DELETE FROM Contains" },
+        { "sql", "CREATE EDGE Contains FROM " + order + " TO " + linkedBike() + " SET quantity = 1", "cypher", "MATCH ()-[c:Contains]->() DELETE c" },
+        { "cypher", "MATCH (o:Order) MATCH (p) WHERE elementId(p) = '" + linkedBike() + "' CREATE (o)-[:Contains]->(p)", "cypher",
+            "MATCH (o:Order)-[c:Contains]->() DELETE c" } }) {
+      orders.transaction(() -> orders.command(statements[0], statements[1]).close());
+      assertThat(pointers(products)).as(statements[1]).hasSize(1);
+      orders.transaction(() -> orders.command(statements[2], statements[3]).close());
+      assertThat(pointers(products)).as(statements[3]).isEmpty();
+      assertThat(orders.countType("Contains", true)).as(statements[3]).isZero();
+    }
+  }
+
+  /** The async executor writes the two sides of an edge in two tasks, one per vertex: over a link it is one, and both are there at the end. */
+  @Test
+  void edgesCreatedAsynchronouslyAreOnBothSides() {
+    final AtomicInteger errors = new AtomicInteger();
+    orders.async().setParallelLevel(4);
+    orders.async().setCommitEvery(7);
+    orders.async().onError(e -> errors.incrementAndGet());
+    orders.transaction(() -> {
+      final Vertex source = orders.lookupByRID(order, true).asVertex();
+      for (int i = 0; i < 100; i++)
+        orders.async().newEdge(source, "Contains", linkedBike(), false, null);
+    });
+    orders.async().waitCompletion();
+    assertThat(errors.get()).isZero();
+    assertThat(orders.countType("Contains", true)).isEqualTo(100);
+    assertThat(pointers(products)).hasSize(100).doesNotHaveDuplicates();
+  }
+
+  /** One transaction that writes edges into two linked databases commits in the three of them, or in none. */
+  @Test
+  void oneCommitWritesTwoLinkedDatabases() {
+    final Database makers = new DatabaseFactory(ROOT + "/live/makers").create();
+    try {
+      makers.getSchema().createVertexType("Maker");
+      DatabaseLinks.create(orders, "makers", "makers");
+      DatabaseLinks.create(makers, "sales", "orders");
+      final RID[] maker = new RID[1];
+      makers.transaction(() -> maker[0] = makers.newVertex("Maker").set("name", "maker").save().getIdentity());
+      final RID linkedMaker = DatabaseLinks.newRID(orders, "makers", maker[0]);
+
+      // THE VERTEX OF THE THIRD DATABASE GOES WHILE THE TRANSACTION RUNS: THE COMMIT FAILS THERE, AND LEAVES NOTHING IN THE OTHER TWO
+      orders.begin();
+      orders.lookupByRID(order, true).asVertex().modify().newEdge("Contains", linkedBike());
+      orders.lookupByRID(order, true).asVertex().modify().newEdge("Contains", linkedMaker);
+      makers.transaction(() -> makers.lookupByRID(maker[0], true).delete());
+      assertThatThrownBy(() -> orders.commit()).isInstanceOf(ConcurrentModificationException.class);
+      assertThat(orders.countType("Contains", true)).isZero();
+      assertThat(pointers(products)).isEmpty();
+
+      makers.transaction(() -> maker[0] = makers.newVertex("Maker").set("name", "maker").save().getIdentity());
+      orders.transaction(() -> {
+        orders.lookupByRID(order, true).asVertex().modify().newEdge("Contains", linkedBike());
+        orders.lookupByRID(order, true).asVertex().modify().newEdge("Contains", DatabaseLinks.newRID(orders, "makers", maker[0]));
+      });
+      assertThat(pointers(products)).hasSize(1);
+      makers.transaction(() -> assertThat(values(makers, "cypher", "MATCH (m:Maker)<-[:Contains]-(o) RETURN o.name AS v")).containsExactly("order"));
+      orders.transaction(() -> assertThat(values(orders, "cypher", "MATCH (o:Order)-[:Contains]->(x) RETURN x.name AS v"))
+          .containsExactlyInAnyOrder("bike", "maker"));
+    } finally {
+      makers.drop();
+    }
+  }
+
+  @Test
+  void theTransactionReadsItsOwnPendingPointers() {
+    final RID first = connect();
+    orders.transaction(() -> {
+      final Vertex p = linkedBike().asVertex();
+      final MutableVertex other = orders.newVertex("Order").set("name", "other").save();
+      final RID second = other.newEdge("Contains", linkedBike()).getIdentity();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN).toList()).extracting(Edge::getIdentity).containsExactlyInAnyOrder(first, second);
+      assertThat(p.getVertices(Vertex.DIRECTION.IN, "Contains").toList()).extracting(Vertex::getIdentity)
+          .containsExactlyInAnyOrder(order, other.getIdentity());
+      assertThat(p.countEdges(Vertex.DIRECTION.IN)).isEqualTo(2);
+      assertThat(p.countEdges(Vertex.DIRECTION.OUT)).isZero();
+
+      first.asEdge().delete();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN).toList()).extracting(Edge::getIdentity).containsExactly(second);
+      second.asEdge().delete();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN).toList()).isEmpty();
+      assertThat(p.countEdges(Vertex.DIRECTION.BOTH)).isZero();
+    });
+    assertThat(pointers(products)).isEmpty();
+  }
+
+  @Test
+  void aRollbackWritesNothing() {
+    orders.begin();
+    order.asVertex().newEdge("Contains", linkedBike());
+    orders.rollback();
+    assertThat(pointers(products)).isEmpty();
+
+    final RID edge = connect();
+    orders.begin();
+    edge.asEdge().delete();
+    orders.rollback();
+    assertConnected(orders, products, edge);
+  }
+
+  @Test
+  void aFailedStatementTakesItsPointersBack() {
+    orders.getSchema().getType("Contains").createProperty("quantity", Integer.class).setMax("10");
+    orders.transaction(() -> {
+      orders.command("sql", "CREATE EDGE Contains FROM " + order + " TO " + linkedBike() + " SET quantity = 1").close();
+      assertThatThrownBy(() -> orders.command("sqlscript",
+          "CREATE EDGE Contains FROM " + order + " TO " + linkedBike() + " SET quantity = 2; "
+              + "CREATE EDGE Contains FROM " + order + " TO " + linkedBike() + " SET quantity = 99;").close())
+          .isInstanceOf(Exception.class);
+    });
+    assertThat(pointers(products)).hasSize((int) orders.countType("Contains", true));
+  }
+
+  @Test
+  void theCallersTransactionOnTheOtherDatabaseIsLeftAlone() {
+    products.begin();
+    products.newVertex("Product").set("name", "pending").save();
+    final RID edge = connect();
+    assertThat(products.isTransactionActive()).isTrue();
+    products.rollback();
+    assertThat(products.countType("Product", true)).isEqualTo(1);
+    assertConnected(orders, products, edge);
+  }
+
+  @Test
+  void aConflictInTheLinkedDatabaseRollsBothBack() throws Exception {
+    orders.begin();
+    order.asVertex().newEdge("Contains", linkedBike());
+    final Thread other = new Thread(() -> products.transaction(() -> bike.asVertex().delete()));
+    other.start();
+    other.join();
+    assertThatThrownBy(() -> orders.commit()).isInstanceOf(ConcurrentModificationException.class);
+    assertThat(orders.isTransactionActive()).isFalse();
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  @Test
+  void aConflictInTheSourceDatabaseRollsBothBack() throws Exception {
+    orders.begin();
+    final MutableVertex o = order.asVertex().modify();
+    o.set("name", "mine").save();
+    o.newEdge("Contains", linkedBike());
+    final Thread other = new Thread(() -> orders.transaction(() -> order.asVertex().modify().set("name", "theirs").save()));
+    other.start();
+    other.join();
+    assertThatThrownBy(() -> orders.commit()).isInstanceOf(ConcurrentModificationException.class);
+    assertThat(pointers(products)).isEmpty();
+    assertThat(products.isTransactionActive()).isFalse();
+  }
+
+  @Test
+  void concurrentWritersOnBothSidesLeaveTheTwoDatabasesInAgreement() throws Exception {
+    final int perThread = 40;
+    final List<Throwable> errors = new ArrayList<>();
+    final List<Thread> threads = new ArrayList<>();
+    final RID linkedOrder = DatabaseLinks.newRID(products, "sales", order);
+    for (int t = 0; t < 4; t++) {
+      final boolean fromOrders = t % 2 == 0;
+      final Thread thread = new Thread(() -> {
+        try {
+          for (int i = 0; i < perThread; i++) {
+            if (fromOrders)
+              orders.transaction(() -> order.asVertex().newEdge("Contains", linkedBike()), false, 200);
+            else
+              products.transaction(() -> bike.asVertex().newEdge("Has", linkedOrder), false, 200);
+          }
+        } catch (final Throwable e) {
+          synchronized (errors) {
+            errors.add(e);
+          }
+        }
+      });
+      threads.add(thread);
+      thread.start();
+    }
+    for (final Thread thread : threads)
+      thread.join();
+
+    assertThat(errors).isEmpty();
+    assertThat(pointers(products)).hasSize(2 * perThread).doesNotHaveDuplicates();
+    orders.transaction(() -> assertThat(order.asVertex().countEdges(Vertex.DIRECTION.IN, "Has")).isEqualTo(2 * perThread));
+    // A COMMIT DELETES THE NOTES OF THE ONES BEFORE IT
+    assertThat(pendingNotes(orders) + pendingNotes(products)).isLessThan(20);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // DELETES
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  @Test
+  void deletingTheSourceVertexRemovesThePointer() {
+    connect();
+    orders.transaction(() -> order.asVertex().delete());
+    assertThat(pointers(products)).isEmpty();
+    assertThat(orders.countType("Contains", true)).isZero();
+  }
+
+  @Test
+  void deletingTheLinkedVertexInItsDatabaseDeletesTheEdge() {
+    connect();
+    products.transaction(() -> bike.asVertex().delete());
+    assertThat(orders.countType("Contains", true)).isZero();
+    orders.transaction(() -> assertThat(order.asVertex().countEdges(Vertex.DIRECTION.OUT)).isZero());
+    assertThat(products.countType("Product", true)).isZero();
+  }
+
+  @Test
+  void deletingAVertexWithTheOtherDatabaseClosedIsRefused() {
+    connect();
+    orders.close();
+    assertThatThrownBy(() -> products.transaction(() -> bike.asVertex().delete())).isInstanceOf(DatabaseLinkException.class);
+    assertThat(products.countType("Product", true)).isEqualTo(1);
+    orders = new DatabaseFactory(ROOT + "/live/orders").open();
+    products.transaction(() -> bike.asVertex().delete());
+    assertThat(orders.countType("Contains", true)).isZero();
+  }
+
+  @Test
+  void movingTheSourceVertexMovesThePointer() {
+    orders.getSchema().createVertexType("Archived");
+    connect("quantity", 5);
+    orders.transaction(() -> order = order.asVertex().moveToType("Archived"));
+    products.transaction(() -> {
+      final Edge in = bike.asVertex().getEdges(Vertex.DIRECTION.IN).iterator().next();
+      assertThat(in.getOut()).isEqualTo(DatabaseLinks.newRID(products, "sales", order));
+      assertThat(in.getInteger("quantity")).isEqualTo(5);
+    });
+    assertThat(pointers(products)).hasSize(1);
+  }
+
+  @Test
+  void movingTheLinkedVertexIsRefusedBeforeAnythingIsWritten() {
+    final RID edge = connect();
+    products.getSchema().createVertexType("Retired");
+    products.begin();
+    assertThatThrownBy(() -> bike.asVertex().moveToType("Retired")).isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("linked database");
+    products.commit();
+    assertConnected(orders, products, edge);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // REFUSALS
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  @Test
+  void aLinkBackIsNeeded() {
+    DatabaseLinks.drop(products, "sales");
+    orders.begin();
+    assertThatThrownBy(() -> order.asVertex().newEdge("Contains", linkedBike())).isInstanceOf(DatabaseLinkException.class)
+        .hasMessageContaining("'products' has no link to 'orders'").hasMessageContaining("UNIDIRECTIONAL");
+    orders.commit();
+    assertThat(orders.countType("Contains", true)).as("nothing was stored before the refusal").isZero();
+  }
+
+  @Test
+  void withoutTheLinkBackAnEdgeIsReadAndNotDeleted() {
+    final RID edge = connect();
+    DatabaseLinks.drop(products, "sales");
+    orders.begin();
+    assertThat(values(orders, "cypher", "MATCH (o:Order)-[:Contains]->(p) RETURN p.name AS v")).containsExactly("bike");
+    assertThatThrownBy(() -> orders.lookupByRID(edge, true).delete()).isInstanceOf(DatabaseLinkException.class);
+    orders.rollback();
+    assertThat(orders.countType("Contains", true)).isEqualTo(1);
+  }
+
+  @Test
+  void lightweightTypesHaveToBeUnidirectional() {
+    orders.getSchema().buildEdgeType().withName("Likes").withLightweight(true).create();
+    orders.begin();
+    assertThatThrownBy(() -> order.asVertex().newEdge("Likes", linkedBike())).isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("LIGHTWEIGHT");
+    assertThat(order.asVertex().countEdges(Vertex.DIRECTION.OUT)).isZero();
+    orders.rollback();
+  }
+
+  @Test
+  void aMissingDestinationIsRefusedAtOnce() {
+    final RID missing = DatabaseLinks.newRID(orders, "catalog", new RID(bike.getBucketId(), 999_999));
+    orders.begin();
+    assertThatThrownBy(() -> order.asVertex().newEdge("Contains", missing)).isInstanceOf(RuntimeException.class);
+    orders.commit();
+    assertThat(orders.countType("Contains", true)).isZero();
+  }
+
+  @Test
+  void aUserWithoutTheOtherDatabaseDoesNotSeeItsEdges() {
+    connect();
+    products.transaction(() -> bike.asVertex().newEdge("Has", products.newVertex("Product").set("name", "wheel").save()));
+    final DatabaseContext.DatabaseContextTL onProducts = DatabaseContext.INSTANCE.getContext(products.getDatabasePath());
+    onProducts.setCurrentUser(new OwnDatabaseOnly());
+    try {
+      products.begin();
+      final Vertex p = bike.asVertex();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN).toList()).isEmpty();
+      assertThat(p.getVertices(Vertex.DIRECTION.IN).toList()).isEmpty();
+      assertThat(p.getEdges(Vertex.DIRECTION.IN, "Contains").toList()).isEmpty();
+      assertThat(p.countEdges(Vertex.DIRECTION.IN)).isZero();
+      assertThat(p.countEdges(Vertex.DIRECTION.BOTH)).isEqualTo(1);
+      products.rollback();
+    } finally {
+      onProducts.setCurrentUser(null);
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // CHECK, REOPEN, CRASH
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  @Test
+  void checkDatabaseKeepsTheEdges() {
+    final RID edge = connect();
+    for (final Database db : new Database[] { orders, products })
+      try (final ResultSet result = db.command("sql", "CHECK DATABASE FIX")) {
+        final Result row = result.next();
+        assertThat((Number) row.getProperty("totalErrors")).as(row.toJSON().toString()).isEqualTo(0L);
+        assertThat(((Number) row.getProperty("invalidLinks")).longValue()).isZero();
+      }
+    assertConnected(orders, products, edge);
+  }
+
+  @Test
+  void theNotesOfFinishedCommitsAreGoneOnceBothDatabasesAreOpenAgain() {
+    final RID edge = connect();
+    assertThat(pendingNotes(orders)).as("deleted by the next commit").isEqualTo(1);
+    orders.close();
+    products.close();
+    orders = new DatabaseFactory(ROOT + "/live/orders").open();
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertConnected(orders, products, edge);
+    assertThat(pendingNotes(orders)).isZero();
+    assertConnected(orders, products, edge);
+  }
+
+  /**
+   * A copy of the two directories is taken at a step of the commit, as a crash there leaves them, and opened. The points are reached
+   * once per database, the one the transaction runs in first.
+   */
+  @ParameterizedTest
+  @CsvSource({ //
+      "commit.beforeWal,1,false", "commit.afterWal,1,true", "commit.afterPublish,1,true", //
+      "commit.beforeWal,2,true", "commit.afterWal,2,true", "commit.afterPublish,2,true" })
+  void aCrashLeavesTheEdgeInBothDatabasesOrInNone(final String point, final int occurrence, final boolean committed) throws Exception {
+    registerPropertyNames();
+
+    // CREATE
+    crashAt(point, occurrence, () -> connect("quantity", 7));
+    try (final Reopened copy = new Reopened("orders")) {
+      assertThat(copy.orders.countType("Contains", true)).isEqualTo(committed ? 1 : 0);
+      assertThat(pointers(copy.products)).hasSize(committed ? 1 : 0);
+      assertThat(pendingNotes(copy.orders)).isZero();
+    }
+    try (final Reopened copy = new Reopened("products")) {
+      assertThat(pointers(copy.products)).as("whichever is opened first").hasSize(committed ? 1 : 0);
+    }
+
+    // DELETE OF THE EDGE
+    final RID edge = orders.iterateType("Contains", true).next().getIdentity();
+    crashAt(point, occurrence, () -> orders.transaction(() -> edge.asEdge().delete()));
+    try (final Reopened copy = new Reopened("orders")) {
+      assertThat(copy.orders.countType("Contains", true)).isEqualTo(committed ? 0 : 1);
+      assertThat(pointers(copy.products)).hasSize(committed ? 0 : 1);
+    }
+
+    // DELETE OF THE VERTEX, IN THE OTHER DATABASE
+    connect();
+    crashAt(point, occurrence, () -> products.transaction(() -> bike.asVertex().delete()));
+    try (final Reopened copy = new Reopened("orders")) {
+      assertThat(copy.products.countType("Product", true)).isEqualTo(committed ? 0 : 1);
+      assertThat(copy.orders.countType("Contains", true)).isEqualTo(committed ? 0 : 1);
+      assertThat(pendingNotes(copy.products)).isZero();
+    }
+  }
+
+  /** The source is committed when the write of the other database fails: the commit is done, and the next use of the link completes it. */
+  @Test
+  void aFailureAfterTheSourceIsCommittedIsRepairedAtTheNextUse() {
+    registerPropertyNames();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+    final RID edge = connect();
+    FailPoints.disarmAll();
+    assertThat(orders.countType("Contains", true)).isEqualTo(1);
+    orders.transaction(() -> linkedBike().asVertex());
+    assertConnected(orders, products, edge);
+    assertThat(pendingNotes(orders)).isZero();
+  }
+
+  @Test
+  void aFailureInTheSourceRollsTheOtherDatabaseBack() {
+    registerPropertyNames();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 1);
+    assertThatThrownBy(() -> {
+      orders.begin();
+      order.asVertex().newEdge("Contains", linkedBike());
+      orders.commit();
+    }).isInstanceOf(RuntimeException.class);
+    FailPoints.disarmAll();
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(pointers(products)).isEmpty();
+    connect();
+    assertThat(pointers(products)).as("the locks were released").hasSize(1);
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  private RID connect(final Object... properties) {
+    final RID[] edge = new RID[1];
+    orders.transaction(() -> edge[0] = order.asVertex().newEdge("Contains", linkedBike(), properties).getIdentity(), false, 1);
+    return edge[0];
+  }
+
+  /** The first use of a property name, the ones of the notes included, is a commit of its own, that would reach the fail points too. */
+  private void registerPropertyNames() {
+    final RID first = connect("quantity", 1);
+    orders.transaction(() -> first.asEdge().delete());
+    products.transaction(() -> products.deleteRecord(products.newDocument(LinkedCommit.PENDING_TYPE).set("database", "", "time", 0L, "changes", "").save()));
+  }
+
+  private RID linkedBike() {
+    return DatabaseLinks.newRID(orders, "catalog", bike);
+  }
+
+  /** The edges the stored incoming list of the bike names, read without any lookup. */
+  private List<RID> pointers(final Database database) {
+    final List<RID> result = new ArrayList<>();
+    database.transaction(() -> {
+      final Vertex p = new DatabaseRID((DatabaseInternal) database, bike.getBucketId(), bike.getPosition()).asVertex();
+      final var list = ((DatabaseInternal) database).getGraphEngine()
+          .getEdgeHeadChunk((VertexInternal) p, Vertex.DIRECTION.IN);
+      if (list != null)
+        list.entryIterator().forEachRemaining(entry -> result.add(entry.getFirst()));
+    });
+    return result;
+  }
+
+  private void assertConnected(final Database orders, final Database products, final RID edge) {
+    assertThat(pointers(products)).containsExactly(DatabaseLinks.newRID(products, "sales", edge));
+    orders.transaction(() -> assertThat(orders.lookupByRID(edge, true).asEdge().getIn()).isEqualTo(linkedBike()));
+  }
+
+  private static long pendingNotes(final Database database) {
+    return database.countType(LinkedCommit.PENDING_TYPE, true);
+  }
+
+  private static List<Object> values(final Database database, final String language, final String query) {
+    final List<Object> result = new ArrayList<>();
+    try (final ResultSet rs = database.query(language, query)) {
+      while (rs.hasNext())
+        result.add(rs.next().getProperty("v"));
+    }
+    return result;
+  }
+
+  private static void failAt(final String point, final int occurrence) {
+    final AtomicInteger reached = new AtomicInteger();
+    FailPoints.arm(point, name -> {
+      if (reached.incrementAndGet() == occurrence)
+        FailPoints.THROW.run(name);
+    });
+  }
+
+  private void crashAt(final String point, final int occurrence, final Runnable commit) {
+    FileUtils.deleteRecursively(new File(ROOT + "/crash"));
+    final AtomicInteger reached = new AtomicInteger();
+    FailPoints.arm(point, name -> {
+      if (reached.incrementAndGet() == occurrence)
+        try {
+          FileUtils.copyDirectory(new File(ROOT + "/live"), new File(ROOT + "/crash"));
+        } catch (final IOException e) {
+          throw new IllegalStateException(e);
+        }
+    });
+    commit.run();
+    FailPoints.disarmAll();
+    assertThat(new File(ROOT + "/crash")).as("the point was reached").exists();
+  }
+
+  /** The databases as the crash left them. */
+  private static final class Reopened implements AutoCloseable {
+    private final Database orders;
+    private final Database products;
+
+    private Reopened(final String first) throws IOException {
+      FileUtils.deleteRecursively(new File(ROOT + "/copy"));
+      FileUtils.copyDirectory(new File(ROOT + "/crash"), new File(ROOT + "/copy"));
+      if (first.equals("orders")) {
+        orders = new DatabaseFactory(ROOT + "/copy/orders").open();
+        products = new DatabaseFactory(ROOT + "/copy/products").open();
+      } else {
+        products = new DatabaseFactory(ROOT + "/copy/products").open();
+        orders = new DatabaseFactory(ROOT + "/copy/orders").open();
+      }
+    }
+
+    @Override
+    public void close() {
+      orders.close();
+      products.close();
+    }
+  }
+
+  /** May do everything in its own database, and is not known to the other one. */
+  private static class OwnDatabaseOnly extends CrossDatabaseLinkTest.StubUser {
+    @Override
+    public SecurityDatabaseUser onDatabase(final Database database) {
+      return null;
+    }
+  }
+}

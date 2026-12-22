@@ -347,7 +347,10 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
               if (hasPathVar) {
                 final Object existingPath = lastResult.getProperty(pathVariable);
                 if (existingPath instanceof TraversalPath)
-                  result.setProperty(pathVariable, new TraversalPath((TraversalPath) existingPath, path));
+                  // A chain walked back to front grows at its start (issue #15819)
+                  result.setProperty(pathVariable, reverseResultPath ?
+                      new TraversalPath(path, (TraversalPath) existingPath) :
+                      new TraversalPath((TraversalPath) existingPath, path));
                 else
                   result.setProperty(pathVariable, path);
               }

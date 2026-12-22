@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -100,6 +101,84 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     }
   }
 
+  /**
+   * An edge of a bidirectional type writes in both databases: the caller needs the grant to update the linked vertex, and deleting a vertex
+   * needs the one to delete the linked edges that end in it.
+   */
+  @Test
+  void theTwoSidesOfAnEdgeAskForTheCallerGrants() throws Exception {
+    final Database source = getServerDatabase(0, getDatabaseName());
+    final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final ServerSecurity security = getServer(0).getSecurity();
+    try {
+      target.getSchema().createVertexType("Bike");
+      target.getSchema().createEdgeType("SoldBy");
+      source.getSchema().createVertexType("LinkedOrder");
+      source.getSchema().createVertexType("LinkedShop");
+      source.getSchema().createEdgeType("Holds");
+      DatabaseLinks.create(source, "catalog", TARGET);
+      DatabaseLinks.create(target, "orders", getDatabaseName());
+
+      final RID[] records = new RID[2];
+      target.transaction(() -> records[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
+      source.transaction(() -> {
+        source.newVertex("LinkedOrder").set("name", "order").save();
+        records[1] = source.newVertex("LinkedShop").set("name", "shop").save().getIdentity();
+      });
+      target.transaction(() -> target.lookupByRID(records[0], true).asVertex().modify()
+          .newEdge("SoldBy", DatabaseLinks.newRID(target, "orders", records[1])));
+
+      final String create = "CREATE EDGE Holds FROM (SELECT FROM LinkedOrder) TO " + DatabaseLinks.newRID(source, "catalog", records[0]);
+      final String delete = "DELETE FROM LinkedShop";
+      final String holders = "SELECT count(*) AS c FROM Holds";
+      final String shops = "SELECT count(*) AS c FROM LinkedShop";
+
+      saveTargetGroup(security, "readRecord");
+      createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")).put(TARGET, new JSONArray().put(GROUP)));
+      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
+
+      for (final String user : new String[] { "linkboth", "linksource" }) {
+        assertThat(query(user, PASSWORD, create)).as(user).startsWith("403");
+        assertThat(query(user, PASSWORD, delete)).as(user).startsWith("403");
+      }
+      // NOTHING OF THE REFUSED STATEMENTS IS LEFT ON EITHER SIDE
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, holders)).contains("\"c\":0");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, shops)).contains("\"c\":1");
+      target.transaction(() -> {
+        assertThat(target.lookupByRID(records[0], true).asVertex().countEdges(Vertex.DIRECTION.IN)).isZero();
+        assertThat(target.countType("SoldBy", true)).isEqualTo(1);
+      });
+
+      // EACH GRANT OPENS ITS OWN STATEMENT ONLY
+      saveTargetGroup(security, "readRecord", "updateRecord");
+      assertThat(query("linkboth", PASSWORD, create)).startsWith("200");
+      assertThat(query("linkboth", PASSWORD, delete)).startsWith("403");
+      saveTargetGroup(security, "readRecord", "deleteRecord");
+      assertThat(query("linkboth", PASSWORD, create)).startsWith("403");
+      assertThat(query("linkboth", PASSWORD, delete)).startsWith("200");
+      target.transaction(() -> {
+        assertThat(target.lookupByRID(records[0], true).asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1);
+        assertThat(target.countType("SoldBy", true)).isZero();
+      });
+    } finally {
+      for (final String user : new String[] { "linkboth", "linksource" })
+        if (security.existsUser(user))
+          security.dropUser(user);
+      if (target.isOpen())
+        ((ServerDatabase) target).getEmbedded().drop();
+      getServer(0).removeDatabase(TARGET);
+    }
+  }
+
+  private static void saveTargetGroup(final ServerSecurity security, final String... access) {
+    final JSONArray grants = new JSONArray();
+    for (final String grant : access)
+      grants.put(grant);
+    security.saveGroup(TARGET, GROUP,
+        new JSONObject().put("access", new JSONArray()).put("types", new JSONObject().put("*", new JSONObject().put("access", grants))));
+    security.refreshAllDatabasePermissions();
+  }
+
   /** Creating a link asks for the schema grant, does not tell which databases exist, and a link to one the caller may not access is not listed. */
   @Test
   void linksAreManagedWithTheCallerGrants() throws Exception {
@@ -157,6 +236,7 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     connection.setRequestProperty("Authorization",
         "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8)));
     connection.setRequestProperty("Content-Type", "application/json");
+    connection.setRequestProperty("X-ArcadeDB-Linked-RIDs", "true");
     connection.setDoOutput(true);
     connection.getOutputStream()
         .write(new JSONObject().put("language", "sql").put("command", sql).toString().getBytes(StandardCharsets.UTF_8));

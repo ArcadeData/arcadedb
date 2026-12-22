@@ -625,7 +625,10 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
               // Check if there's an existing path from a previous hop to extend
               final Object existingPath = lastResult.getProperty(pathVariable);
               final TraversalPath path;
-              if (existingPath instanceof TraversalPath)
+              if (existingPath instanceof TraversalPath && reversePathOrder)
+                // A chain walked back to front: this hop goes in front of what the later ones of the pattern built (issue #15819)
+                path = new TraversalPath(new TraversalPath(new TraversalPath(patternLeftEnd), edge, patternRightEnd), (TraversalPath) existingPath);
+              else if (existingPath instanceof TraversalPath)
                 // Extend existing path (multi-hop pattern)
                 path = new TraversalPath((TraversalPath) existingPath, edge, patternRightEnd);
               else {

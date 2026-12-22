@@ -58,7 +58,7 @@ import java.util.Objects;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class PatternGraph {
+public final class PatternGraph {
   private final List<NodePattern>     nodes;
   private final int[]                 edgeFrom;
   private final int[]                 edgeTo;
@@ -271,7 +271,7 @@ final class PatternGraph {
   }
 
   /** The chain read from its last node: nodes in reverse order, every relationship read from its other end. */
-  static PathPattern reversed(final PathPattern chain) {
+  public static PathPattern reversed(final PathPattern chain) {
     final List<NodePattern> chainNodes = new ArrayList<>(chain.getNodes());
     Collections.reverse(chainNodes);
     final List<RelationshipPattern> chainRelationships = new ArrayList<>(chain.getRelationshipCount());

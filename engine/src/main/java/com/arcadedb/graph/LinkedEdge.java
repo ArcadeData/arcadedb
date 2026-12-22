@@ -53,6 +53,9 @@ public class LinkedEdge extends ImmutableDocument implements Edge {
 
   /** {@code edge}, read from an edge list of the linked database, as seen from the source one. */
   static Edge of(final DatabaseInternal source, final DatabaseInternal target, final UnaryOperator<RID> linked, final Edge edge) {
+    if (RID.linkOf(edge.getIdentity().getBucketId()) > 0)
+      // STORED IN A THIRD DATABASE, OR IN THE SOURCE ONE, AND KNOWN TO THE TARGET BY THE VERTEX IT ENDS IN: READ WHERE IT IS
+      return (Edge) source.lookupByRID(linked.apply(edge.getIdentity()), true);
     return edge instanceof LightEdge ?
         new LinkedLightEdge(source, target, linked, edge) :
         new LinkedEdge(source, target, linked, edge);

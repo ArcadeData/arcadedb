@@ -157,13 +157,22 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
     return false;
   }
 
+  /**
+   * #15819: an unavailable or refused linked database is not a corrupted edge, and a record deleted there is expected.
+   *
+   * @return true when the entry names a record of a linked database that is not there any more, false when it is not about one
+   */
+  protected static boolean isOfLinkedDatabase(final Exception e, final RID edge, final RID nextVertex) {
+    if ((nextVertex == null || RID.linkOf(nextVertex.getBucketId()) == 0) && (edge == null || RID.linkOf(edge.getBucketId()) == 0))
+      return false;
+    if (e instanceof RecordNotFoundException)
+      return true;
+    throw e instanceof RuntimeException runtime ? runtime : new DatabaseOperationException("Error on following " + nextVertex, e);
+  }
+
   protected void handleCorruption(final Exception e, final RID edge, final RID nextVertex) {
-    if (nextVertex != null && RID.linkOf(nextVertex.getBucketId()) > 0) {
-      // #15819: AN UNAVAILABLE OR REFUSED LINKED DATABASE IS NOT A CORRUPTED EDGE, AND A RECORD DELETED THERE IS EXPECTED
-      if (e instanceof RecordNotFoundException)
-        return;
-      throw e instanceof RuntimeException runtime ? runtime : new DatabaseOperationException("Error on following " + nextVertex, e);
-    }
+    if (isOfLinkedDatabase(e, edge, nextVertex))
+      return;
     if (fullStackTracePrinted < 10) {
       ++fullStackTracePrinted;
       LogManager.instance().log(this, Level.WARNING, "Error on loading edge %s. Skip it.", e, edge);
