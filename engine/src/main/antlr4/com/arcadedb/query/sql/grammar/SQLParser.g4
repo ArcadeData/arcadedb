@@ -1731,7 +1731,7 @@ json
 // ============================================================================
 
 /**
- * Record ID: #bucket:position or {rid: expression}
+ * Record ID: #bucket:position, #link:bucket:position for a record of a linked database, or {rid: expression}
  * Supports negative cluster IDs: #-1:-1
  * <p>
  * The two numbers of a RID are tokens of the rule itself, not a rule each: a list of thousands of RIDs is the FROM target of a
@@ -1740,6 +1740,7 @@ json
 rid
     : LBRACE (RID_ATTR | RID_STRING) COLON expression RBRACE
     | HASH? bucketSign=MINUS? bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
+    | HASH link=INTEGER_LITERAL COLON bucket=INTEGER_LITERAL COLON position=INTEGER_LITERAL
     ;
 
 /**

@@ -1433,6 +1433,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (rid == null)
       throw new IllegalArgumentException("Record is null");
 
+    if (rid.getBucketId() > RID.MAX_LINK_BUCKET)
+      // A RECORD OF A LINKED DATABASE (#15819): AN UNAVAILABLE OR REFUSED DATABASE IS AN ERROR, NOT A MISSING RECORD
+      try {
+        return DatabaseLinks.lookup(wrappedDatabaseInstance, rid) != null;
+      } catch (final RecordNotFoundException e) {
+        return false;
+      }
+
     return (boolean) executeInReadLock((Callable<Object>) () -> {
       checkDatabaseIsOpen();
 
@@ -1471,6 +1479,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     if (rid == null)
       throw new IllegalArgumentException("Record id is null");
+
+    // A RECORD OF A LINKED DATABASE (#15819): RESOLVED OUTSIDE THIS DATABASE'S LOCK, AS IT TAKES THE TARGET'S ONE
+    if (rid.getBucketId() > RID.MAX_LINK_BUCKET)
+      return DatabaseLinks.lookup(wrappedDatabaseInstance, rid);
 
     return (Record) executeInReadLock((Callable<Object>) () -> {
       // CHECK IN TX CACHE FIRST. THE THREAD'S CONTEXT IS RESOLVED ONCE FOR THE OPEN CHECK AND THE TRANSACTION: A GRAPH WALK READS
@@ -2610,6 +2622,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     markModified();
     if (record.getIdentity() == null)
       throw new IllegalArgumentException("Cannot delete a non persistent record");
+    if (record.getIdentity().getBucketId() > RID.MAX_LINK_BUCKET)
+      throw DatabaseLinks.readOnly("Deleting", record.getIdentity());
 
     // THE STORAGE OF AN EDGE LIST IS REMOVED BY THE GRAPH ENGINE, WITH THE VERTEX OR THE EDGE LIST THAT OWNS IT. Named by a caller it is refused: the
     // grants of its bucket are those of the vertex type, which say nothing of the edge types the list holds. A bucket no type keeps any more

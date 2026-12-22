@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.optimizer;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.Vertex;
@@ -1412,6 +1413,9 @@ public class CypherOptimizer {
    */
   private boolean hasUnidirectionalEdge(final List<LogicalRelationship> relationships) {
     final var schema = database.getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      // A hop can end in a linked database, which holds no trace of it, and go on there over a type this schema does not have
+      return true;
     for (final LogicalRelationship rel : relationships) {
       // An untyped hop may select a unidirectional edge, so reverse traversal cannot be proven safe.
       if (rel.getTypes().isEmpty())
@@ -1449,6 +1453,7 @@ public class CypherOptimizer {
   private boolean anchorReachesAllNodes(final String anchorVar,
       final List<LogicalRelationship> relationships, final Set<String> componentVariables) {
     final var schema = database.getSchema();
+    final boolean linked = DatabaseLinks.hasLinks(schema);
     final Set<String> visited = new HashSet<>();
     final ArrayDeque<String> queue = new ArrayDeque<>();
     visited.add(anchorVar);
@@ -1462,7 +1467,7 @@ public class CypherOptimizer {
         final Direction direction = rel.getDirection();
 
         // Without a declared type, the matched edge set may include a unidirectional type.
-        boolean bidirectional = !rel.getTypes().isEmpty();
+        boolean bidirectional = !rel.getTypes().isEmpty() && !linked;
         for (final String edgeTypeName : rel.getTypes())
           if (schema.getTypeOrNull(edgeTypeName) instanceof EdgeType et && !et.isBidirectional()) {
             bidirectional = false;

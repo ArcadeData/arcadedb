@@ -1829,6 +1829,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
+    // The reason goes in the label: 'detail' is concealed in production mode, and the client has to be told what to do (issue #15819)
+    final LinkedRecordsNotSupportedException linkedRecords = firstOf(e, cause, LinkedRecordsNotSupportedException.class);
+    if (linkedRecords != null)
+      return new ErrorClassification(400, linkedRecords.getMessage(), linkedRecords, null, ErrorLogKind.USER);
+
     // Bad client input (malformed parameter, unparseable marker, ...).
     final IllegalArgumentException badArgument = firstOf(e, cause, IllegalArgumentException.class);
     if (badArgument != null) {

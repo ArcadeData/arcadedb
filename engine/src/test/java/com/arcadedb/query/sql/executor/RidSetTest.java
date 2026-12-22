@@ -276,4 +276,39 @@ class RidSetTest extends TestHelper {
     assertThat(set.contains(19, 2L << 30)).isFalse();
     assertThat(set.contains(500, 0)).isFalse();
   }
+
+  @Test
+  void ridsOfLinkedDatabasesDoNotSizeTheDirectoryByTheirBucketId() {
+    final RidSet set = new RidSet();
+    final int first = RID.linkedBucketId(1, 3);
+    final int last = RID.linkedBucketId(RID.MAX_LINK, RID.MAX_LINK_BUCKET);
+
+    assertThat(set.add(3, 7)).isTrue();
+    assertThat(set.add(first, 7)).isTrue();
+    assertThat(set.add(last, 7)).isTrue();
+    assertThat(set.add(first, 7)).isFalse();
+
+    assertThat(set.size()).isEqualTo(3);
+    assertThat(set.contains(first, 7)).isTrue();
+    assertThat(set.contains(RID.linkedBucketId(2, 3), 7)).isFalse();
+    assertThat(set.content.length).isLessThan(1000);
+
+    final List<RID> iterated = new ArrayList<>();
+    for (final RID rid : set)
+      iterated.add(rid);
+    assertThat(iterated).containsExactlyInAnyOrder(new RID(3, 7), new RID(first, 7), new RID(last, 7));
+
+    // the highest link and bucket still allocate only what they hold
+    assertThat(set.getAllocatedBytes()).isLessThan(100L * 1024 * 1024);
+
+    assertThat(set.remove(first, 7)).isTrue();
+    assertThat(set.remove(first, 7)).isFalse();
+    assertThat(set.contains(first, 7)).isFalse();
+    assertThat(set.contains(3, 7)).isTrue();
+    assertThat(set.size()).isEqualTo(2);
+
+    set.clear();
+    assertThat(set.contains(last, 7)).isFalse();
+    assertThat(set.iterator().hasNext()).isFalse();
+  }
 }

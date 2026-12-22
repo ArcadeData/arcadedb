@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
@@ -149,6 +150,8 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context,
       final Set<String> boundVariables) {
+    if (DatabaseLinks.hasLinks(database))
+      return null;
     // 1. First OPTIONAL MATCH must have exactly one path pattern (single hop)
     if (!firstMatch.hasPathPatterns() || firstMatch.getPathPatterns().size() != 1)
       return null;
@@ -447,6 +450,8 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context,
       final Set<String> boundVariables) {
+    if (DatabaseLinks.hasLinks(database))
+      return null;
 
     // 1. Must be OPTIONAL MATCH with exactly one path pattern
     if (!matchClause.hasPathPatterns() || matchClause.getPathPatterns().size() != 1)
@@ -664,6 +669,8 @@ final class AggregationShortcutPlanner {
    */
   boolean tryFuseAggregationIntoChain(final List<ReturnClause.ReturnItem> items,
       final AbstractExecutionStep currentStep) {
+    if (DatabaseLinks.hasLinks(database))
+      return false;
     if (physicalPlan == null || !(physicalPlan.getRootOperator() instanceof GAVFusedChainOperator chain)
         || !CypherExecutionPlan.isOptimizedMatchStep(currentStep))
       return false;
@@ -718,6 +725,8 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryCountDistinctEndpoints(final List<ReturnClause.ReturnItem> items,
       final AbstractExecutionStep currentStep, final CommandContext context) {
+    if (DatabaseLinks.hasLinks(database))
+      return null;
     if (physicalPlan == null || !CypherExecutionPlan.isOptimizedMatchStep(currentStep) || items.size() != 1
         || statement.getWhereClause() != null || statement.getClausesInOrder() == null
         || statement.getClausesInOrder().size() != 2)
@@ -775,6 +784,8 @@ final class AggregationShortcutPlanner {
    */
   AbstractExecutionStep tryCountDistinctEndpointsOfSteps(final List<ClauseEntry> clausesInOrder,
       final List<ReturnClause.ReturnItem> items, final AbstractExecutionStep currentStep, final CommandContext context) {
+    if (DatabaseLinks.hasLinks(database))
+      return null;
     if (items.size() != 1 || clausesInOrder == null || clausesInOrder.size() != 2
         || clausesInOrder.getFirst().getType() != ClauseEntry.ClauseType.MATCH
         || clausesInOrder.get(1).getType() != ClauseEntry.ClauseType.RETURN
@@ -843,6 +854,8 @@ final class AggregationShortcutPlanner {
    * @return the step producing the pattern's rows, or null to keep the optimizer's plan
    */
   AbstractExecutionStep tryGAVOneHopScan(final CommandContext context) {
+    if (DatabaseLinks.hasLinks(database))
+      return null;
     if (physicalPlan == null || statement.getWhereClause() != null || statement.getClausesInOrder() == null)
       return null;
 
@@ -1016,6 +1029,8 @@ final class AggregationShortcutPlanner {
       final AbstractExecutionStep currentStep,
       final CommandContext context) {
 
+    if (DatabaseLinks.hasLinks(database))
+      return null;
     if (returnClause == null || !returnClause.hasAggregations() || !returnClause.hasNonAggregations())
       return null;
     if (returnClause.isDistinct())

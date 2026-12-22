@@ -28,6 +28,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -1586,7 +1587,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
 
     for (final Vertex.DIRECTION dir : expandDirections(direction)) {
       final boolean incomingSideMissing = dir == Vertex.DIRECTION.IN
-          && IncomingEdgeLookup.isIncomingSideMissing(from.getDatabase().getSchema(), dir, typesArray);
+          && (from instanceof LinkedVertex || IncomingEdgeLookup.isIncomingSideMissing(from.getDatabase().getSchema(), dir, typesArray));
 
       final Iterator<Edge> connecting;
       if (from instanceof VertexInternal internal)

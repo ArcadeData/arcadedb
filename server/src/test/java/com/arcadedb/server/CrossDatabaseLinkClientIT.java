@@ -1,0 +1,171 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.RID;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.remote.RemoteDatabase;
+import com.arcadedb.serializer.json.JSONObject;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * A client that predates database links reads {@code #1:12:0} as {@code #1:12}, another record: the server refuses to send a linked RID to
+ * a client that did not declare that it reads them (issue #15819).
+ */
+class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
+  private static final String TARGET = "linkclienttarget";
+  private static final String HEADER = "X-ArcadeDB-Linked-RIDs";
+
+  private Database source;
+  private Database target;
+  private RID      bike;
+  private RID      linked;
+
+  @BeforeEach
+  void linkDatabases() {
+    source = getServerDatabase(0, getDatabaseName());
+    target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    target.getSchema().createVertexType("Bike");
+    target.getSchema().createEdgeType("Has");
+    target.transaction(() -> {
+      final MutableVertex b = target.newVertex("Bike").set("name", "bike").save();
+      b.newEdge("Has", target.newVertex("Bike").set("name", "wheel").save(), "since", 2020);
+      bike = b.getIdentity();
+    });
+    source.getSchema().createVertexType("Order");
+    source.getSchema().createVertexType("Audit");
+    source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
+    DatabaseLinks.create(source, "catalog", TARGET);
+    linked = DatabaseLinks.newRID(source, "catalog", bike);
+    source.transaction(() -> source.newVertex("Order").set("note", "local").save().newEdge("Contains", linked));
+  }
+
+  @AfterEach
+  void dropTarget() {
+    if (target != null && target.isOpen())
+      ((ServerDatabase) target).getEmbedded().drop();
+    getServer(0).removeDatabase(TARGET);
+  }
+
+  @Test
+  void linkedRidsAreRefusedToAClientThatDidNotDeclareThem() throws Exception {
+    for (final String sql : new String[] { "SELECT FROM Contains", "SELECT @in AS i FROM Contains", "SELECT expand(out('Contains')) FROM Order" }) {
+      final HttpResponse<String> refused = command(sql, false, null);
+      assertThat(refused.statusCode()).as(sql).isEqualTo(400);
+      assertThat(refused.body()).contains(HEADER).doesNotContain(linked.toString());
+
+      final HttpResponse<String> accepted = command(sql, true, null);
+      assertThat(accepted.statusCode()).as(sql).isEqualTo(200);
+      assertThat(accepted.body()).contains(linked.toString());
+    }
+  }
+
+  @Test
+  void answersWithoutLinkedRidsAreSentToEveryone() throws Exception {
+    assertThat(command("SELECT FROM Order", false, null).body()).contains("local");
+    // following a link is fine as long as no linked RID is in the answer
+    final HttpResponse<String> response = command("SELECT out('Contains').name AS names FROM Order", false, null);
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.body()).contains("bike");
+  }
+
+  @Test
+  void aDatabaseWithoutLinksNeverRefuses() throws Exception {
+    final HttpRequest request = request(TARGET, "SELECT '#1:2:3' AS text", null).build();
+    final HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.body()).contains("#1:2:3");
+  }
+
+  @Test
+  void aRefusedCommandWritesNothing() throws Exception {
+    final String sql = "INSERT INTO Audit SET item = " + linked;
+    assertThat(command(sql, false, null).statusCode()).isEqualTo(400);
+    assertThat(source.countType("Audit", false)).isZero();
+    assertThat(command(sql, true, null).statusCode()).isEqualTo(200);
+    assertThat(source.countType("Audit", false)).isEqualTo(1);
+  }
+
+  @Test
+  void aStreamedAnswerIsRefusedInBand() throws Exception {
+    final String refused = command("SELECT FROM Contains", false, "application/x-ndjson").body();
+    assertThat(refused).contains("\"error\"").contains(HEADER).doesNotContain(linked.toString()).doesNotContain("\"stats\"");
+    assertThat(command("SELECT FROM Contains", true, "application/x-ndjson").body()).contains(linked.toString()).contains("\"stats\"");
+  }
+
+  @Test
+  void theJavaClientDeclaresThemAndFollowsTheLink() {
+    try (final RemoteDatabase remote = new RemoteDatabase("127.0.0.1", getServerHttpPort(), getDatabaseName(), "root",
+        DEFAULT_PASSWORD_FOR_TESTS)) {
+      final Edge edge = remote.query("sql", "SELECT FROM Contains").next().getEdge().get();
+      assertThat(edge.getIn()).isEqualTo(linked);
+
+      final Vertex product = edge.getIn().asVertex();
+      assertThat(product.getIdentity()).isEqualTo(linked);
+      assertThat(product.getString("name")).isEqualTo("bike");
+      assertThat(product.getTypeName()).isEqualTo("Bike");
+      final Vertex part = remote.query("sql", "SELECT expand(out('Has')) FROM " + linked).next().getVertex().get();
+      assertThat(part.getString("name")).isEqualTo("wheel");
+      assertThat(RID.linkOf(part.getIdentity().getBucketId())).isEqualTo(1);
+
+      final Edge has = product.getEdges(Vertex.DIRECTION.OUT, "Has").iterator().next();
+      assertThat(has.getInteger("since")).isEqualTo(2020);
+      assertThat(has.getOut()).isEqualTo(linked);
+      assertThat(has.getInVertex().getString("name")).isEqualTo("wheel");
+      assertThat(product.getVertices(Vertex.DIRECTION.OUT).iterator().next().getIdentity()).isEqualTo(part.getIdentity());
+      assertThat(part.getVertices(Vertex.DIRECTION.IN, "Has").iterator().next().getIdentity()).isEqualTo(linked);
+      assertThat(product.countEdges(Vertex.DIRECTION.OUT)).isEqualTo(1);
+      assertThat(product.isConnectedTo(part)).isTrue();
+    }
+  }
+
+  private HttpResponse<String> command(final String sql, final boolean declares, final String accept) throws Exception {
+    final HttpRequest.Builder request = request(getDatabaseName(), sql, accept);
+    if (declares)
+      request.header(HEADER, "true");
+    return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+  }
+
+  private HttpRequest.Builder request(final String database, final String sql, final String accept) {
+    final HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(getServerHttpUrl(0, "/api/v1/command/" + database)))
+        .header("Authorization", "Basic " + Base64.getEncoder()
+            .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", "sql").put("command", sql).toString()));
+    if (accept != null)
+      request.header("Accept", accept);
+    return request;
+  }
+}

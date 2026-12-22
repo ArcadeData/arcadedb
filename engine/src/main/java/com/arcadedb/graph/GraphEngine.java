@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
@@ -230,7 +231,8 @@ public class GraphEngine {
     if (type instanceof EdgeType edgeType && !edgeType.isBidirectional()) {
       final TransactionContext tx = database.getTransactionIfExists();
       // THE TARGET HOLDS NO TRACE OF THE EDGE, SO THE COMMIT HAS TO CHECK IT STILL EXISTS (ISSUE #8986)
-      if (tx != null)
+      // A TARGET IN A LINKED DATABASE IS NOT CHECKED AT COMMIT: THE TWO DATABASES SHARE NO TRANSACTION (#15819)
+      if (tx != null && RID.linkOf(target.getBucketId()) == 0)
         tx.addUnidirectionalEdgeTarget(target);
       // ONLY WHILE A QUERY OF THE TRANSACTION HOLDS A SCAN: A BULK LOAD THAT NEVER READS THE INCOMING SIDE KEEPS NOTHING
       final UnidirectionalEdgeChanges changes = tx != null ? tx.getUnidirectionalEdgeChangesIfAny() : null;
@@ -472,6 +474,12 @@ public class GraphEngine {
   private void checkUnidirectionalDestinationExists(final TransactionContext tx, final RID toVertexRID) {
     if (toVertexRID == null)
       throw new IllegalArgumentException("Target vertex is not persistent. Call save() on vertex first");
+    if (RID.linkOf(toVertexRID.getBucketId()) > 0) {
+      // #15819: THROWS WHEN THE RECORD DOES NOT EXIST IN THE LINKED DATABASE
+      if (!(database.lookupByRID(toVertexRID, true) instanceof Vertex))
+        throw new IllegalArgumentException("Record " + toVertexRID + " is not a vertex");
+      return;
+    }
     // A destination this transaction deleted was refused before this, by checkEndpointsNotDeletedInTransaction: a cached copy is a
     // live record
     if (tx != null && tx.getRecordFromCache(toVertexRID) != null)
@@ -825,6 +833,8 @@ public class GraphEngine {
    */
   private static VertexInternal asVertexInternal(final Identifiable identifiable) {
     final Vertex vertex = identifiable.asVertex();
+    if (vertex instanceof LinkedVertex)
+      throw DatabaseLinks.readOnly("Writing the edges of", vertex.getIdentity());
     return vertex instanceof VertexInternal vertexInternal ? vertexInternal : (VertexInternal) vertex.getRecord();
   }
 
@@ -1979,6 +1989,9 @@ public class GraphEngine {
       // the case that raises nothing at all: a handle already MATERIALISED earlier in this transaction answers its
       // head pointer from the buffer it holds, without going back to the bucket, so a delete committed since would
       // have this method hand back a vertex that is gone and the caller write chunks of a dead list.
+      if (RID.linkOf(endpointRID.getBucketId()) > 0)
+        // A VERTEX OF A LINKED DATABASE (ISSUE #15819) NEVER HOLDS THE OTHER END OF AN EDGE OF THIS ONE
+        return null;
       if (!edge.getDatabase().existsRecord(endpointRID))
         return null;
       final Vertex endpoint = direction == Vertex.DIRECTION.OUT ? edge.getOutVertex() : edge.getInVertex();

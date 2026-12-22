@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -299,7 +300,7 @@ public final class OneHopPattern {
       }
       if (self != null && self.equals(neighbor) && (++selfSeen & 1) == 0)
         continue;
-      if (Labels.matches(schema.getTypeByBucketId(neighbor.getBucketId()), side.farLabels, side.farDisjunction)) {
+      if (Labels.matches(DatabaseLinks.typeOf(vertex.getDatabase(), neighbor), side.farLabels, side.farDisjunction)) {
         ++count;
         if (any)
           break;
@@ -337,7 +338,7 @@ public final class OneHopPattern {
       final RID edgeRid = edge.getIdentity();
       if (edgeRid.getPosition() >= 0 && !schema.getBucketById(edgeRid.getBucketId()).existsRecord(edgeRid))
         continue;
-      if (side.farLabels.isEmpty() || Labels.matches(schema.getTypeByBucketId(far.getBucketId()), side.farLabels,
+      if (side.farLabels.isEmpty() || Labels.matches(DatabaseLinks.typeOf(database, far), side.farLabels,
           side.farDisjunction)) {
         ++count;
         if (any)

@@ -52,6 +52,10 @@ public class RidSet implements Set<RID> {
    */
   long[][][] content = new long[INITIAL_DIRECTORY][][];
 
+  // RIDs of linked databases, one set per link (indexed by link number): their bucket id carries the link in the high bits, so it
+  // cannot index the directory above. Null until the first one is added.
+  RidSet[] linked;
+
   long size = 0;
 
   // What the pages and their directories take (issue #8591)
@@ -90,6 +94,10 @@ public class RidSet implements Set<RID> {
   public boolean contains(final int bucket, final long position) {
     if (size == 0L)
       return false;
+    if (bucket > RID.MAX_LINK_BUCKET) {
+      final RidSet set = linkedSet(bucket);
+      return set != null && set.contains(RID.localBucketOf(bucket), position);
+    }
     final long[] words = pageOf(bucket, position);
     // a long shift takes the low 6 bits of the position
     return words != null && (words[wordOf(position)] & (1L << position)) != 0L;
@@ -136,6 +144,8 @@ public class RidSet implements Set<RID> {
   public boolean add(final int bucket, final long position) {
     if (bucket < 0 || position < 0)
       throw new IllegalArgumentException("negative RID");
+    if (bucket > RID.MAX_LINK_BUCKET)
+      return addLinked(bucket, position);
 
     long[] words = pageOf(bucket, position);
     if (words == null)
@@ -149,6 +159,29 @@ public class RidSet implements Set<RID> {
     words[word] = original | mask;
     size++;
     return true;
+  }
+
+  private RidSet linkedSet(final int bucket) {
+    final int link = RID.linkOf(bucket);
+    return linked != null && link < linked.length ? linked[link] : null;
+  }
+
+  private boolean addLinked(final int bucket, final long position) {
+    final int link = RID.linkOf(bucket);
+    if (linked == null)
+      linked = new RidSet[link + 1];
+    else if (link >= linked.length)
+      linked = Arrays.copyOf(linked, link + 1);
+    if (linked[link] == null)
+      linked[link] = new RidSet();
+
+    final RidSet set = linked[link];
+    final long before = set.allocatedBytes;
+    final boolean added = set.add(RID.localBucketOf(bucket), position);
+    allocatedBytes += set.allocatedBytes - before;
+    if (added)
+      size++;
+    return added;
   }
 
   private long[] createPage(final int bucket, final long page) {
@@ -187,6 +220,13 @@ public class RidSet implements Set<RID> {
   public boolean remove(final int bucket, final long position) {
     if (bucket < 0 || position < 0)
       throw new IllegalArgumentException("negative RID");
+    if (bucket > RID.MAX_LINK_BUCKET) {
+      final RidSet set = linkedSet(bucket);
+      if (set == null || !set.remove(RID.localBucketOf(bucket), position))
+        return false;
+      size--;
+      return true;
+    }
 
     final long[] words = pageOf(bucket, position);
     if (words == null)
@@ -237,6 +277,7 @@ public class RidSet implements Set<RID> {
   @Override
   public void clear() {
     content = new long[INITIAL_DIRECTORY][][];
+    linked = null;
     size = 0;
     allocatedBytes = 0L;
   }

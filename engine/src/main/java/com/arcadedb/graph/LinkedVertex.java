@@ -1,0 +1,304 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.graph;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.DatabaseRID;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.LinkedBinary;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.serializer.json.JSONObject;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/**
+ * A vertex of a linked database (issue #15819). It is bound to that database, so its properties and edge lists are read there, while its
+ * identity and the ones of its edges and neighbours are the ones seen from the source database. Read-only.
+ * <p>
+ * It is deliberately not a {@link VertexInternal}: the graph engine of the source database would look its edge lists up among its own
+ * records, and answer with the wrong edges or none. Code that wants the edge lists of a {@link VertexInternal} falls back to the vertex API
+ * for this one, as it does for the vertices of an analytical view.
+ */
+public class LinkedVertex extends ImmutableDocument implements Vertex {
+  private final DatabaseInternal source;
+  /** The vertex as the linked database reads it */
+  private final Vertex           origin;
+
+  public LinkedVertex(final DatabaseInternal source, final DatabaseInternal target, final RID rid, final Vertex origin,
+      final LinkedBinary content) {
+    super(target, origin.getType(), new DatabaseRID(source, rid.getBucketId(), rid.getPosition()), content);
+    this.source = source;
+    this.origin = origin;
+    ImmutableVertex.checkEdgePointersPrefix(content, rid);
+    this.propertiesStartingPosition = ImmutableVertex.PROPERTIES_OFFSET;
+  }
+
+  @Override
+  public byte getRecordType() {
+    return Vertex.RECORD_TYPE;
+  }
+
+  @Override
+  public IterableGraph<Edge> getEdges() {
+    return getEdges(DIRECTION.BOTH);
+  }
+
+  @Override
+  public IterableGraph<Edge> getEdges(final DIRECTION direction, final String... edgeTypes) {
+    final String[] types = typesOfTheTarget(direction, edgeTypes);
+    return iterable(direction, edgeTypes, Edge.class, () -> getEdges(edgesOfOrigin(direction, types)));
+  }
+
+  /** The edges {@code walk} reads from this vertex in the linked database, as seen from the source one. */
+  Iterator<Edge> getEdges(final Function<Vertex, Iterator<Edge>> walk) {
+    return new LinkedIterator<>(() -> walk.apply(origin), edge -> LinkedEdge.of(source, (DatabaseInternal) database, this::linked, edge));
+  }
+
+  @Override
+  public IterableGraph<Vertex> getVertices() {
+    return getVertices(DIRECTION.BOTH);
+  }
+
+  @Override
+  public IterableGraph<Vertex> getVertices(final DIRECTION direction, final String... edgeTypes) {
+    return iterable(direction, edgeTypes, Vertex.class, () -> {
+      final Iterator<RID> neighbours = getConnectedVertexRIDs(direction, edgeTypes).iterator();
+      return new Iterator<>() {
+        private Vertex next;
+
+        @Override
+        public boolean hasNext() {
+          while (next == null && neighbours.hasNext())
+            try {
+              next = (Vertex) source.lookupByRID(neighbours.next(), true);
+            } catch (final RecordNotFoundException e) {
+              // SKIP, AS A LOCAL TRAVERSAL DOES
+            }
+          return next != null;
+        }
+
+        @Override
+        public Vertex next() {
+          if (!hasNext())
+            throw new NoSuchElementException();
+          final Vertex vertex = next;
+          next = null;
+          return vertex;
+        }
+      };
+    });
+  }
+
+  @Override
+  public Iterable<RID> getConnectedVertexRIDs(final DIRECTION direction, final String... edgeTypes) {
+    final String[] types = typesOfTheTarget(direction, edgeTypes);
+    if (types == null)
+      return Collections.emptyList();
+    return () -> new LinkedIterator<>(() -> origin.getConnectedVertexRIDs(direction, types).iterator(), this::linked);
+  }
+
+  @Override
+  public long countEdges(final DIRECTION direction, final String... edgeTypes) {
+    final String[] types = typesOfTheTarget(direction, edgeTypes);
+    return types == null ? 0L : read(() -> origin.countEdges(direction, types));
+  }
+
+  @Override
+  public boolean isConnectedTo(final Identifiable toVertex) {
+    return isConnectedTo(toVertex, DIRECTION.BOTH);
+  }
+
+  @Override
+  public boolean isConnectedTo(final Identifiable toVertex, final DIRECTION direction) {
+    return isConnectedTo(toVertex, direction, null);
+  }
+
+  @Override
+  public boolean isConnectedTo(final Identifiable toVertex, final DIRECTION direction, final String edgeType) {
+    final RID other = toVertex.getIdentity();
+    for (final RID neighbour : getConnectedVertexRIDs(direction, edgeType == null ? new String[0] : new String[] { edgeType }))
+      if (neighbour.equals(other))
+        return true;
+    return false;
+  }
+
+  /** The database the record is seen from: its RIDs, and the ones it gives, are of that one. */
+  @Override
+  public Database getDatabase() {
+    return source;
+  }
+
+  /**
+   * The names among {@code edgeTypes} the linked database has: a pattern may name types of either database. Null when it has none of them,
+   * so no edge can match.
+   */
+  String[] typesOfTheTarget(final DIRECTION direction, final String... edgeTypes) {
+    if (direction == null)
+      throw new IllegalArgumentException("Direction is null");
+    if (edgeTypes == null || edgeTypes.length == 0)
+      return new String[0];
+    int found = 0;
+    final String[] types = new String[edgeTypes.length];
+    for (final String edgeType : edgeTypes)
+      if (edgeType != null && database.getSchema().getTypeOrNull(edgeType) instanceof EdgeType)
+        types[found++] = edgeType;
+    return found == 0 ? null : found == types.length ? types : Arrays.copyOf(types, found);
+  }
+
+  private static Function<Vertex, Iterator<Edge>> edgesOfOrigin(final DIRECTION direction, final String[] types) {
+    return vertex -> types == null ? Collections.emptyIterator() : vertex.getEdges(direction, types).iterator();
+  }
+
+  private <T> IterableGraph<T> iterable(final DIRECTION direction, final String[] edgeTypes, final Class<? extends Document> entryType,
+      final Supplier<Iterator<T>> iterator) {
+    return new IterableGraph<>() {
+      @Override
+      public Iterator<T> iterator() {
+        return iterator.get();
+      }
+
+      @Override
+      public int size() {
+        return (int) countEdges(direction, edgeTypes);
+      }
+
+      @Override
+      public Class<? extends Document> getEntryType() {
+        return entryType;
+      }
+    };
+  }
+
+  private RID linked(final RID rid) {
+    return ((LinkedBinary) buffer).rid(rid.getBucketId(), rid.getPosition());
+  }
+
+  private <T> T read(final Supplier<T> read) {
+    return DatabaseLinks.readAsCaller(source, (DatabaseInternal) database, read);
+  }
+
+  /** Steps an iterator of the linked database as the caller, one entry at a time: a super-node is not copied, nor read past a LIMIT. */
+  private final class LinkedIterator<F, T> implements Iterator<T> {
+    private final Iterator<F>    iterator;
+    private final Function<F, T> converter;
+
+    private LinkedIterator(final Supplier<Iterator<F>> iterator, final Function<F, T> converter) {
+      this.iterator = read(iterator);
+      this.converter = converter;
+    }
+
+    @Override
+    public boolean hasNext() {
+      return read(iterator::hasNext);
+    }
+
+    @Override
+    public T next() {
+      return converter.apply(read(iterator::next));
+    }
+  }
+
+  @Override
+  public Vertex asVertex() {
+    return this;
+  }
+
+  @Override
+  public Vertex asVertex(final boolean loadContent) {
+    return this;
+  }
+
+  @Override
+  public Map<String, Object> toMap(final boolean includeMetadata) {
+    final Map<String, Object> map = super.toMap(includeMetadata);
+    if (includeMetadata)
+      map.put(Property.CAT_PROPERTY, "v");
+    return map;
+  }
+
+  @Override
+  public JSONObject toJSON(final boolean includeMetadata) {
+    final JSONObject json = super.toJSON(includeMetadata);
+    if (includeMetadata)
+      json.put(Property.CAT_PROPERTY, "v");
+    return json;
+  }
+
+  @Override
+  public void reload() {
+    // THE CONTENT WAS LOADED WHEN THE LINK WAS FOLLOWED
+  }
+
+  @Override
+  public MutableVertex modify() {
+    throw DatabaseLinks.readOnly("Modifying", rid);
+  }
+
+  @Override
+  public void delete() {
+    throw DatabaseLinks.readOnly("Deleting", rid);
+  }
+
+  @Override
+  public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final Object... properties) {
+    throw DatabaseLinks.readOnly("Creating an edge from", rid);
+  }
+
+  @Override
+  @Deprecated
+  public MutableEdge newEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional,
+      final Object... properties) {
+    throw DatabaseLinks.readOnly("Creating an edge from", rid);
+  }
+
+  @Override
+  @Deprecated
+  public ImmutableLightEdge newLightEdge(final String edgeType, final Identifiable toVertex) {
+    throw DatabaseLinks.readOnly("Creating an edge from", rid);
+  }
+
+  @Override
+  @Deprecated
+  public ImmutableLightEdge newLightEdge(final String edgeType, final Identifiable toVertex, final boolean bidirectional) {
+    throw DatabaseLinks.readOnly("Creating an edge from", rid);
+  }
+
+  @Override
+  public RID moveToType(final String targetType) {
+    throw DatabaseLinks.readOnly("Moving", rid);
+  }
+
+  @Override
+  public RID moveToBucket(final String targetBucket) {
+    throw DatabaseLinks.readOnly("Moving", rid);
+  }
+}

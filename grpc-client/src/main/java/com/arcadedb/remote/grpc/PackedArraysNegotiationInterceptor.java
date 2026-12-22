@@ -18,6 +18,7 @@
  */
 package com.arcadedb.remote.grpc;
 
+import com.arcadedb.server.grpc.GrpcLinkedRIDs;
 import com.arcadedb.server.grpc.GrpcPackedArrays;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
@@ -87,6 +88,8 @@ class PackedArraysNegotiationInterceptor implements ClientInterceptor {
   private static Metadata consent() {
     final Metadata consent = new Metadata();
     consent.put(GrpcPackedArrays.HEADER, "true");
+    // This client reads the RIDs of linked databases too (issue #15819)
+    consent.put(GrpcLinkedRIDs.HEADER, "true");
     return consent;
   }
 }

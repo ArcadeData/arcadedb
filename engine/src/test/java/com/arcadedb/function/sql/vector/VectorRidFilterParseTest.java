@@ -139,7 +139,7 @@ class VectorRidFilterParseTest extends TestHelper {
 
   @Test
   void aStringIsRefusesIsAParsingErrorNamingTheToken() {
-    for (final String token : new String[] { "docA", "#1", "#", "#1:", "#a:b", "#1:2:3", "#1::2", " #1:2", "#1:2 ", "1:2", "", "#:",
+    for (final String token : new String[] { "docA", "#1", "#", "#1:", "#a:b", "#1:2:3:4", "#1::2", " #1:2", "#1:2 ", "1:2", "", "#:",
         "#1:2\n", "##1:2" })
       assertThatThrownBy(() -> parse(Arrays.asList("#7:7", token)))
           .as(token)

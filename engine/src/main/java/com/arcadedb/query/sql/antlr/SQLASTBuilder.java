@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.antlr;
 
+import com.arcadedb.database.RID;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.DownsamplingTier;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -4861,6 +4862,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     } else if (ctx.bucket != null && ctx.position != null) {
       // Legacy format: #bucket:position or bucket:position (supports negative numbers)
       rid.bucket = ridPart(ctx.bucketSign, ctx.bucket);
+      if (ctx.link != null)
+        // #link:bucket:position, A RECORD OF A LINKED DATABASE (ISSUE #15819)
+        rid.bucket.setValue(RID.linkedBucketId(ridPart(null, ctx.link).getValue().intValue(), rid.bucket.getValue().intValue()));
       rid.position = ridPart(ctx.positionSign, ctx.position);
       rid.legacy = true;
     }

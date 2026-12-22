@@ -27,7 +27,7 @@ import com.arcadedb.exception.SerializationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
-import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.nio.BufferUnderflowException;
@@ -97,7 +97,7 @@ public class ImmutableEdge extends ImmutableDocument implements Edge {
   static RID readVertexPointer(final DatabaseInternal database, final Binary content, final RID rid) {
     final RID pointer;
     try {
-      pointer = (RID) database.getSerializer().deserializeValue(database, content, BinaryTypes.TYPE_COMPRESSED_RID, null);
+      pointer = BinarySerializer.readGraphPointer(database, content);
     } catch (final BufferUnderflowException | IndexOutOfBoundsException e) {
       throw truncatedVertexPointers(content, rid, e);
     }

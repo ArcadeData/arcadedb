@@ -1,0 +1,35 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.exception;
+
+/**
+ * The answer holds a RID of a linked database, and the client did not declare that it reads them: an older client takes
+ * {@code #link:bucket:position} for {@code #link:bucket}, which is another record, so nothing is sent.
+ */
+public class LinkedRecordsNotSupportedException extends IllegalArgumentException {
+  public LinkedRecordsNotSupportedException(final String message) {
+    super(message);
+  }
+
+  /** @param header the header a client declares its support with, on the protocol of the call */
+  public static LinkedRecordsNotSupportedException undeclared(final String header) {
+    return new LinkedRecordsNotSupportedException("The result holds records of a linked database, and this client did not declare that it can read their RIDs "
+        + "(#link:bucket:position). Upgrade the client, or send the header '" + header + ": true' if it treats RIDs as plain text");
+  }
+}

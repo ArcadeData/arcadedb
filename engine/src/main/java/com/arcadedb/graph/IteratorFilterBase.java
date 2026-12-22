@@ -18,6 +18,8 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -156,6 +158,12 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
   }
 
   protected void handleCorruption(final Exception e, final RID edge, final RID nextVertex) {
+    if (nextVertex != null && RID.linkOf(nextVertex.getBucketId()) > 0) {
+      // #15819: AN UNAVAILABLE OR REFUSED LINKED DATABASE IS NOT A CORRUPTED EDGE, AND A RECORD DELETED THERE IS EXPECTED
+      if (e instanceof RecordNotFoundException)
+        return;
+      throw e instanceof RuntimeException runtime ? runtime : new DatabaseOperationException("Error on following " + nextVertex, e);
+    }
     if (fullStackTracePrinted < 10) {
       ++fullStackTracePrinted;
       LogManager.instance().log(this, Level.WARNING, "Error on loading edge %s. Skip it.", e, edge);

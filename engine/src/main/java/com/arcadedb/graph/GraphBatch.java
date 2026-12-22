@@ -842,6 +842,10 @@ public class GraphBatch implements AutoCloseable {
       throw new IllegalArgumentException("Source vertex RID is null");
     if (destVertexRID == null)
       throw new IllegalArgumentException("Destination vertex RID is null");
+    // The batch packs a vertex in 24 + 40 bits, and writes the edge lists of both endpoints (#15819)
+    if (sourceVertexRID.getBucketId() > RID.MAX_LINK_BUCKET || destVertexRID.getBucketId() > RID.MAX_LINK_BUCKET)
+      throw new IllegalArgumentException("A graph batch cannot create an edge from " + sourceVertexRID + " to " + destVertexRID
+          + ": a vertex of a linked database is not supported");
     if ((endpointHints & ~(SOURCE_HAS_NO_OUT_EDGES | DESTINATION_HAS_NO_IN_EDGES)) != 0)
       throw new IllegalArgumentException("Unknown endpoint hints " + endpointHints);
 

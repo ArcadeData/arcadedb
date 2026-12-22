@@ -77,6 +77,29 @@ class IdFunctionEncodingTest {
     assertThat(IdFunction.decodeLongToRidString(encoded)).isEqualTo(rid.toString());
   }
 
+  // Issue #15819: the record of a linked database takes a negative id, so the ids of the local ones do not change
+  @Test
+  void linkedRidRoundTripsAsANegativeNumber() {
+    for (final int bits : new int[] { 1, 16, 23, 31 }) {
+      GlobalConfiguration.OPENCYPHER_ID_BUCKET_BITS.setValue(bits);
+      final int maxBucket = (int) Math.min((1L << bits) - 1, RID.MAX_LINK_BUCKET);
+      for (final int link : new int[] { 1, 2, 127, 128, 255 })
+        for (final int bucket : new int[] { 0, 1, maxBucket })
+          for (final long position : new long[] { 0, 1, (1L << (55 - bits)) - 1 }) {
+            final RID rid = new RID(RID.linkedBucketId(link, bucket), position);
+            final long encoded = IdFunction.encodeRidAsLong(rid);
+            assertThat(encoded).isNegative();
+            assertThat(IdFunction.decodeLongToRidString(encoded)).isEqualTo(rid.toString());
+          }
+    }
+  }
+
+  @Test
+  void linkedRidThatDoesNotFitIsRefused() {
+    assertThatThrownBy(() -> IdFunction.encodeRidAsLong(new RID(RID.linkedBucketId(1, 65536), 0))).hasMessageContaining("bucketId");
+    assertThatThrownBy(() -> IdFunction.encodeRidAsLong(new RID(RID.linkedBucketId(1, 1), 1L << 39))).hasMessageContaining("position");
+  }
+
   @Test
   void throwsWhenBucketExceedsReservedBits() {
     // default 16 bits -> max bucket 65535

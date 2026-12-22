@@ -44,7 +44,7 @@ import java.util.Map;
  */
 public class ImmutableVertex extends ImmutableDocument implements VertexInternal {
   // Record type (1 byte) + out-edge RID (int+long) + in-edge RID (int+long): the properties start right after
-  private static final int PROPERTIES_OFFSET =
+  static final int PROPERTIES_OFFSET =
       Binary.BYTE_SERIALIZED_SIZE + 2 * (Binary.INT_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE);
 
   private RID     outEdges;

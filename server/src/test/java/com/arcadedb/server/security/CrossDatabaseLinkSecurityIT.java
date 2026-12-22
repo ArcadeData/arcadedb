@@ -1,0 +1,128 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.security;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.RID;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.BaseGraphServerTest;
+import com.arcadedb.server.ServerDatabase;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * A traversal through a database link reads the target database with the grants the caller holds there (issue #15819).
+ */
+class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
+  private static final String TARGET   = "linktarget";
+  private static final String GROUP    = "linkReader";
+  private static final String PASSWORD = "linkpassword1";
+
+  @Test
+  void theTargetIsReadWithTheCallerGrantsThere() throws Exception {
+    final Database source = getServerDatabase(0, getDatabaseName());
+    final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final ServerSecurity security = getServer(0).getSecurity();
+    try {
+      target.getSchema().createVertexType("Bike");
+      target.getSchema().createVertexType("SecretBike");
+      final RID[] records = new RID[2];
+      target.transaction(() -> {
+        records[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity();
+        records[1] = target.newVertex("SecretBike").set("name", "prototype").save().getIdentity();
+      });
+
+      source.getSchema().createVertexType("PublicOrder");
+      source.getSchema().createVertexType("SecretOrder");
+      source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
+      DatabaseLinks.create(source, "catalog", TARGET);
+      source.transaction(() -> {
+        final MutableVertex open = source.newVertex("PublicOrder").save();
+        open.newEdge("Contains", DatabaseLinks.newRID(source, "catalog", records[0]));
+        final MutableVertex secret = source.newVertex("SecretOrder").save();
+        secret.newEdge("Contains", DatabaseLinks.newRID(source, "catalog", records[1]));
+      });
+
+      security.saveGroup(TARGET, GROUP, new JSONObject().put("access", new JSONArray()).put("types", new JSONObject()
+          .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))
+          .put("SecretBike", new JSONObject().put("access", new JSONArray()))));
+
+      createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin"))
+          .put(TARGET, new JSONArray().put(GROUP)));
+      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
+
+      final String allowed = "SELECT out('Contains').name AS names FROM PublicOrder";
+      final String restricted = "SELECT out('Contains').name AS names FROM SecretOrder";
+
+      assertThat(query("linkboth", PASSWORD, allowed)).startsWith("200").contains("bike");
+      assertThat(query("linkboth", PASSWORD, restricted)).startsWith("403").doesNotContain("prototype");
+
+      // NO ACCESS TO THE TARGET AT ALL: REFUSED WITHOUT TELLING WHAT IS IN IT
+      assertThat(query("linksource", PASSWORD, allowed)).startsWith("403").contains(TARGET).doesNotContain("Bike");
+
+      // THE LAST CALLER LEAVES NOTHING ON THE TARGET FOR THE NEXT ONE
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, restricted)).startsWith("200").contains("prototype");
+      assertThat(query("linkboth", PASSWORD, restricted)).startsWith("403");
+    } finally {
+      for (final String user : new String[] { "linkboth", "linksource" })
+        if (security.existsUser(user))
+          security.dropUser(user);
+      if (target.isOpen())
+        ((ServerDatabase) target).getEmbedded().drop();
+      getServer(0).removeDatabase(TARGET);
+    }
+  }
+
+  private void createUser(final String name, final JSONObject databases) {
+    final ServerSecurity security = getServer(0).getSecurity();
+    if (security.existsUser(name))
+      security.dropUser(name);
+    security.createUser(new JSONObject().put("name", name).put("password", security.encodePassword(PASSWORD)).put("databases", databases));
+  }
+
+  private String query(final String user, final String password, final String sql) throws IOException {
+    final HttpURLConnection connection = (HttpURLConnection) URI.create(
+        getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+    connection.setRequestMethod("POST");
+    connection.setRequestProperty("Authorization",
+        "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8)));
+    connection.setRequestProperty("Content-Type", "application/json");
+    connection.setDoOutput(true);
+    connection.getOutputStream()
+        .write(new JSONObject().put("language", "sql").put("command", sql).toString().getBytes(StandardCharsets.UTF_8));
+    try {
+      final int status = connection.getResponseCode();
+      final var stream = status < 400 ? connection.getInputStream() : connection.getErrorStream();
+      return status + " " + (stream == null ? "" : new String(stream.readAllBytes(), StandardCharsets.UTF_8));
+    } finally {
+      connection.disconnect();
+    }
+  }
+}

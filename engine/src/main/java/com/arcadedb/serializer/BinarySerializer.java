@@ -32,6 +32,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.EmbeddedModifier;
 import com.arcadedb.database.EmbeddedModifierProperty;
+import com.arcadedb.database.LinkedBinary;
 import com.arcadedb.database.ExternalValueRecord;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
@@ -41,6 +42,7 @@ import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConfigurationException;
 import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
@@ -371,8 +373,8 @@ public class BinarySerializer {
     }
 
     // WRITE OUT AND IN EDGES POINTER FIRST, THEN SERIALIZE THE VERTEX PROPERTIES (AS A DOCUMENT)
-    serializeValue(database, header, BinaryTypes.TYPE_COMPRESSED_RID, out);
-    serializeValue(database, header, BinaryTypes.TYPE_COMPRESSED_RID, in);
+    writeGraphPointer(header, out);
+    writeGraphPointer(header, in);
 
     if (serializeProperties)
       return serializeProperties(database, edge, header, context.getTemporaryBuffer2(), readOnly);
@@ -402,7 +404,7 @@ public class BinarySerializer {
         final String name = dictionary.getNameById(nameId);
         result.add(name);
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW)
       throw e;
     } catch (Exception e) {
@@ -519,7 +521,7 @@ public class BinarySerializer {
           if (isExternalType(type)) {
             final int extBucketId = (int) buffer.getNumber();
             final long extPosition = buffer.getNumber();
-            propertyValue = readExternalValue((DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
+            propertyValue = readExternalValueOf(buffer, (DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
                 isExternalCompressedType(type));
           } else {
             propertyValue = convertStoredString(database, conversionType, propertyName,
@@ -527,7 +529,7 @@ public class BinarySerializer {
           }
 
           values.put(propertyName, propertyValue);
-        } catch (final DatabaseIsClosedException e) {
+        } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
           throw e;
         } catch (Exception e) {
           Interruptions.rethrowIfInterruption(e);
@@ -546,7 +548,7 @@ public class BinarySerializer {
           // ALL REQUESTED PROPERTIES ALREADY FOUND
           break;
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -581,7 +583,7 @@ public class BinarySerializer {
           return true;
         buffer.getUnsignedNumber(); // contentPosition
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -646,7 +648,7 @@ public class BinarySerializer {
         buffer.position(headerEndOffset + contentPosition);
         return readPropertyValue(database, buffer, owner, fieldName);
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -690,7 +692,7 @@ public class BinarySerializer {
         }
       }
       return true;
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -708,7 +710,7 @@ public class BinarySerializer {
     try {
       buffer.position(position);
       return readPropertyValue(database, buffer, owner, fieldName);
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | DatabaseLinkException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -730,7 +732,7 @@ public class BinarySerializer {
     if (isExternalType(type)) {
       final int extBucketId = (int) buffer.getNumber();
       final long extPosition = buffer.getNumber();
-      return readExternalValue((DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
+      return readExternalValueOf(buffer, (DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
           isExternalCompressedType(type));
     }
 
@@ -801,6 +803,21 @@ public class BinarySerializer {
       throw new ValidationException(
           "Cannot store a link to record " + rid + ": the record is being created and has no position yet. A record cannot hold "
               + "a link to itself before it is saved: save it first, then set the link with an update");
+  }
+
+  /**
+   * Writes a pointer of the graph structure (an entry of an edge list, the {@code @out}/{@code @in} of an edge record): a compressed RID
+   * whose bucket may belong to a linked database, written in the short form of {@link RID#toStoredBucketId(int)}. Only these pointers
+   * use that form: the negative bucket ids of the generic compressed RID mean something else to the indexes (their deleted entries).
+   */
+  public static void writeGraphPointer(final Binary content, final RID rid) {
+    content.putNumber(RID.toStoredBucketId(rid.getBucketId()));
+    content.putNumber(rid.getPosition());
+  }
+
+  /** Reads what {@link #writeGraphPointer} wrote. */
+  public static RID readGraphPointer(final Database database, final Binary content) {
+    return storedRID(database, content, RID.fromStoredBucketId(content.getNumber()), content.getNumber());
   }
 
   public void serializeValue(final Database database, final Binary serialized, final byte type, Object value) {
@@ -1265,7 +1282,7 @@ public class BinarySerializer {
     final Binary content = applyEncryption && dataEncryption != null &&
         type != BinaryTypes.TYPE_NULL &&
         type != BinaryTypes.TYPE_COMPRESSED_RID &&
-        type != BinaryTypes.TYPE_RID ? new Binary(dataEncryption.decrypt(deserialized.getBytes())) : deserialized;
+        type != BinaryTypes.TYPE_RID ? decrypted(deserialized) : deserialized;
 
     final Object value;
     switch (type) {
@@ -1349,10 +1366,10 @@ public class BinarySerializer {
       value = new BigDecimal(new BigInteger(unscaledValue), scale);
       break;
     case BinaryTypes.TYPE_COMPRESSED_RID:
-      value = RID.create(database, (int) deserialized.getNumber(), deserialized.getNumber());
+      value = storedRID(database, deserialized, (int) deserialized.getNumber(), deserialized.getNumber());
       break;
     case BinaryTypes.TYPE_RID:
-      value = RID.create(database, deserialized.getInt(), deserialized.getLong());
+      value = storedRID(database, deserialized, deserialized.getInt(), deserialized.getLong());
       break;
     case BinaryTypes.TYPE_UUID:
       value = new UUID(content.getNumber(), content.getNumber());
@@ -1867,6 +1884,23 @@ public class BinarySerializer {
     return externalBucket;
   }
 
+  /** A RID stored in a record: one of a record read through a database link is translated to what the source database sees. */
+  private static RID storedRID(final Database database, final Binary content, final int bucketId, final long position) {
+    return content instanceof LinkedBinary linked ? linked.rid(bucketId, position) : RID.create(database, bucketId, position);
+  }
+
+  private Binary decrypted(final Binary encrypted) {
+    final Binary content = new Binary(dataEncryption.decrypt(encrypted.getBytes()));
+    return encrypted instanceof LinkedBinary linked ? linked.wrap(content) : content;
+  }
+
+  /** An EXTERNAL value of the record in {@code record}, translated as the values kept inline when the record is a linked one. */
+  private Object readExternalValueOf(final Binary record, final DatabaseInternal database, final int externalBucketId,
+      final long position, final EmbeddedModifier embeddedModifier, final boolean compressed) {
+    return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed,
+        record instanceof LinkedBinary linked ? linked : null);
+  }
+
   public Object readExternalValue(final DatabaseInternal database, final int externalBucketId, final long position,
       final EmbeddedModifier embeddedModifier) {
     return readExternalValue(database, externalBucketId, position, embeddedModifier, false);
@@ -1880,9 +1914,15 @@ public class BinarySerializer {
    */
   public Object readExternalValue(final DatabaseInternal database, final int externalBucketId, final long position,
       final EmbeddedModifier embeddedModifier, final boolean compressed) {
+    return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed, null);
+  }
+
+  private Object readExternalValue(final DatabaseInternal database, final int externalBucketId, final long position,
+      final EmbeddedModifier embeddedModifier, final boolean compressed, final LinkedBinary linked) {
     final LocalBucket externalBucket = resolveExternalBucket(database, externalBucketId, "read");
     final RID rid = RID.create(database, externalBucketId, position);
-    final Binary buffer = externalBucket.getRecord(rid).copyOfContent();
+    final Binary stored = externalBucket.getRecord(rid).copyOfContent();
+    final Binary buffer = linked != null ? linked.wrap(stored) : stored;
     buffer.position(Binary.BYTE_SERIALIZED_SIZE); // SKIP RECORD TYPE BYTE
     final byte valueType = buffer.getByte();
     if (!compressed)
@@ -1893,7 +1933,8 @@ public class BinarySerializer {
     // ignored, leaving the format extensible to a future footer/checksum without a migration.
     final byte[] compressedBytes = buffer.getBytes();
     final byte[] decompressed = CompressionFactory.getLZ4().decompress(compressedBytes, uncompressedSize);
-    return deserializeValue(database, new Binary(decompressed), valueType, embeddedModifier);
+    final Binary value = new Binary(decompressed);
+    return deserializeValue(database, linked != null ? linked.wrap(value) : value, valueType, embeddedModifier);
   }
 
   /**

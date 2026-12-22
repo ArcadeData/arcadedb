@@ -24,6 +24,7 @@ import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -48,7 +49,7 @@ public class RemoteImmutableDocument extends ImmutableDocument {
   private final   Set<String>         propertyNames;
 
   public RemoteImmutableDocument(final RemoteDatabase remoteDatabase, final Map<String, Object> attributes) {
-    super(null, remoteDatabase.getSchema().getType((String) attributes.get(Property.TYPE_PROPERTY)), null, null);
+    super(null, typeOf(remoteDatabase, attributes), null, null);
     this.remoteDatabase = remoteDatabase;
 
     // LinkedHashMap, not HashMap: Document.getPropertyNames() promises the order the properties were set in, and
@@ -127,6 +128,28 @@ public class RemoteImmutableDocument extends ImmutableDocument {
       this.rid = remoteDatabase.newRID((String) ridValue);
     else
       this.rid = null;
+  }
+
+  /**
+   * The type of the record. One of a linked database (issue #15819) is not looked up in the schema of this database, which does not have
+   * it or has another type of the same name: its type has the name only, so its values are converted by the {@code @props} hints alone.
+   */
+  private static DocumentType typeOf(final RemoteDatabase remoteDatabase, final Map<String, Object> attributes) {
+    final String typeName = (String) attributes.get(TYPE_PROPERTY);
+    if (!isLinked(attributes.get(RID_PROPERTY)))
+      return remoteDatabase.getSchema().getType(typeName);
+
+    final ResultInternal record = new ResultInternal(
+        Map.of("name", typeName, "buckets", List.of(), "parentTypes", List.of(), "properties", List.of(), "indexes", List.of()));
+    return "v".equals(attributes.get(CAT_PROPERTY)) ?
+        new RemoteVertexType(remoteDatabase, record) :
+        new RemoteDocumentType(remoteDatabase, record);
+  }
+
+  /** Whether the {@code @rid} of a record, a RID or its text, belongs to a linked database. */
+  public static boolean isLinked(final Object rid) {
+    final RID identity = rid instanceof RID r ? r : rid instanceof String text && RID.is(text) ? new RID(text) : null;
+    return identity != null && RID.linkOf(identity.getBucketId()) > 0;
   }
 
   @Override

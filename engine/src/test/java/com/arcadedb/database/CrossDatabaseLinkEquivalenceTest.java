@@ -1,0 +1,396 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.utility.FileUtils;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * A graph split over two linked databases (issue #15819) answers a pattern that starts in the source database as the same graph kept in one
+ * database does, whatever operator the planner picks.
+ * <p>
+ * o1 -Contains-> bike, car; o2 -Contains-> car; o1 -Next-> o2 | bike -Has-> wheel; car -Has-> wheel; wheel -Has-> spoke; bike -Fits-> car
+ */
+class CrossDatabaseLinkEquivalenceTest {
+  private static final String   ROOT   = "target/databases/CrossDatabaseLinkEquivalenceTest";
+  private static final String[] CYPHER = {
+      "MATCH (o:Order)-[:Contains]->(p) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product {name: 'car'}) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product) WHERE p.name = 'car' RETURN o.name",
+      "MATCH (p:Product)<-[:Contains]-(o:Order) RETURN o.name, p.name",
+      "MATCH (p)<-[:Contains]-(o) RETURN o.name, p.name",
+      "MATCH (o)-[:Contains]->(p) RETURN o.name, p.name",
+      "MATCH (o)-[r:Contains]->(p) RETURN o.name, p.name, type(r)",
+      "MATCH (o:Order)-->(p) RETURN o.name, p.name",
+      "MATCH (o:Order)--(p) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product)-[:Has]->(q:Product) RETURN o.name, p.name, q.name",
+      "MATCH (q:Product)<-[:Has]-(p:Product)<-[:Contains]-(o:Order) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q)-[:Has]->(s) RETURN o.name, s.name",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(p)-[:Has]->(q {name: 'wheel'}) RETURN p.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q)<-[:Has]-(p2) RETURN o.name, p.name, p2.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Fits]->(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)<-[:Fits]-(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Fits]-(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)--(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)<--(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)<-[:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (o:Order)-[:Contains]->(p), (o2:Order)-[:Contains]->(p) RETURN o.name, p.name, o2.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Fits]->(q), (o)-[:Contains]->(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Next]->(o2)-[:Contains]->(p) RETURN o.name, o2.name, p.name",
+      "MATCH (o:Order)-[*1..3]->(q) RETURN o.name, q.name",
+      "MATCH (o:Order)-[*0..2]->(q:Product) RETURN o.name, q.name",
+      "MATCH (o:Order)-[*1..2]-(q) RETURN o.name, q.name",
+      "MATCH (o:Order)-[:Contains|Has*1..3]->(q) RETURN DISTINCT o.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has*1..3]->(q) RETURN DISTINCT q.name",
+      "MATCH path = (o:Order)-[:Contains]->()-[:Has*]->(q) RETURN length(path), [n IN nodes(path) | n.name], q.name",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN o.name, count(p)",
+      "MATCH (o:Order)-[:Contains]->(p:Product) RETURN count(*)",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN count(DISTINCT p)",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q) RETURN count(*)",
+      "MATCH (o:Order)-[:Contains]->(p:Product)-[:Has]->(q:Product) RETURN count(*)",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q)-[:Has]->(s) RETURN count(*)",
+      "MATCH (o:Order)-[r:Contains]->() RETURN count(r)",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN p.name, count(o)",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q) RETURN q.name, count(*)",
+      "MATCH (o:Order)-[:Contains]->(p) OPTIONAL MATCH (p)-[:Fits]->(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order) OPTIONAL MATCH (o)-[:Contains]->(p:Product {name: 'bike'}) RETURN o.name, p.name",
+      "MATCH (o:Order) OPTIONAL MATCH (o)-[:Contains]->(p)-[:Has]->(q) RETURN o.name, collect(q.name)",
+      "MATCH (o:Order) WHERE (o)-[:Contains]->(:Product {name: 'bike'}) RETURN o.name",
+      "MATCH (o:Order) WHERE NOT (o)-[:Contains]->(:Product {name: 'bike'}) RETURN o.name",
+      "MATCH (o:Order) WHERE (o)-[:Contains]->(:Product) RETURN o.name",
+      "MATCH (o:Order) WHERE NOT (o)-[:Contains]->(:Order) RETURN o.name",
+      "MATCH (o:Order)-[:Contains]->(p) WHERE (p)-[:Fits]->() RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p) WHERE (p)<-[:Fits]-() RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p) WHERE NOT (p)-[:Fits]->() RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p) WHERE (p)-[:Has]->(:Product) RETURN o.name, p.name",
+      "MATCH (o:Order), (o2:Order)-[:Contains]->(p) WHERE (o)-[:Contains]->(p) RETURN o.name, o2.name, p.name",
+      "MATCH (o:Order), (o2:Order)-[:Contains]->(p) WHERE (p)<-[:Contains]-(o) RETURN o.name, o2.name, p.name",
+      "MATCH (o:Order), (o2:Order)-[:Contains]->(p) WHERE (o)--(p) RETURN o.name, o2.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q) WHERE (p)-[:Has]->(q) AND NOT (q)-[:Has]->(p) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p), (o)-[:Contains]->(q) WHERE (p)-[:Fits]->(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p), (o)-[:Contains]->(q) WHERE (p)<-[:Fits]-(q) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order) RETURN o.name, count { (o)-[:Contains]->(:Product) }, count { (o)-[:Contains]->()-[:Has]->() }",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN o.name, p.name, count { (p)<-[:Contains]-() }, count { (p)--() }, count { (p)-[:Has]->() }",
+      "MATCH (o:Order) WHERE exists { (o)-[:Contains]->(p:Product)-[:Has]->(q:Product) WHERE q.name = 'wheel' } RETURN o.name",
+      "MATCH (o:Order) RETURN o.name, size([(o)-[:Contains]->(p:Product) | p.name])",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN o.name, p.name, size([(p)-[:Has]->(q) | q.name])",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q)-[:Has]->(s), path = shortestPath((o)-[*]->(s)) RETURN o.name, length(path)",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q)-[:Has]->(s), path = shortestPath((p)-[:Has*]->(s)) RETURN p.name, length(path)",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q), path = allShortestPaths((o)-[*..4]-(q)) RETURN o.name, q.name, length(path)",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q), path = shortestPath((q)<-[*]-(o)) RETURN o.name, length(path)",
+      "MATCH (o:Order)-[:Contains]->(p) WITH p MATCH (p)-[r]->(q) RETURN p.name, type(r), q.name",
+      "MATCH (o:Order)-[:Contains]->(p) WITH DISTINCT p MATCH (p)<-[r]-(q) RETURN p.name, type(r), q.name",
+      "MATCH (o:Order)-[:Contains]->(p) MATCH (p)<-[:Contains]-(x) RETURN o.name, p.name, x.name",
+      "MATCH (o:Order)-[:Contains]->(p) MATCH (p)-[r:Has]->(q) WITH r MATCH (a)-[r]->(b) RETURN a.name, b.name",
+      "MATCH (o:Order)-[:Contains]->(p) CALL { WITH p MATCH (p)-[:Has]->(q) RETURN q } RETURN p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[r:Has]->(q) RETURN startNode(r).name, endNode(r).name, labels(q), type(r)",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN DISTINCT labels(p), p.name ORDER BY p.name",
+      "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q) RETURN DISTINCT q.name",
+      "MATCH (o:Order)-[:Contains]->{1,1}(p)-[:Has]->{1,2}(q) RETURN o.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p:Order|Product) RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p) WHERE p:Product RETURN o.name, p.name",
+      "MATCH (o:Order)-[:Contains]->(p) CALL path.expand(p, 'Has>', '', 1, 2) YIELD path RETURN p.name, length(path)",
+      "MATCH (o:Order) CALL path.expand(o, '', '', 1, 3) YIELD path RETURN o.name, length(path)",
+      "MATCH (o:Order) CALL path.subgraphNodes(o, {maxLevel: 3}) YIELD node RETURN o.name, node.name",
+      "MATCH (o:Order)-[:Contains]->(p) CALL path.subgraphNodes(p, {relationshipFilter: 'Has>', maxLevel: 3}) YIELD node RETURN p.name, node.name",
+      "MATCH (o:Order)-[:Contains]->(p) CALL path.spanningTree(p, {relationshipFilter: 'Has>', maxLevel: 3}) YIELD path RETURN p.name, length(path)",
+      "MATCH (o:Order)-[:Contains]->(p) CALL neighbors.tohop(p, 'Has>', 2) YIELD node RETURN p.name, node.name",
+      "MATCH (o:Order)-[:Contains]->(p) RETURN p.name, node.degree(p, 'Has>'), node.degree(p)", };
+
+  private static final String[] ALGORITHMS = {
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.dijkstra(o, s, '', 'weight') YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.dijkstra(b, s, 'Has', 'weight') YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.allSimplePaths(o, s, '', 5) YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.allSimplePaths(b, s, 'Has', 5) YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.bfs(o, '', 'OUT', 4) YIELD node RETURN node.name AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.bfs(b, 'Has', 'OUT', 4) YIELD node RETURN node.name AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.dfs(o, '', 'OUT', 4) YIELD node RETURN node.name AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.bellmanford(o, s, '', 'weight') YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.astar(o, s, '', 'weight') YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.kshortestpaths(o, s, 2, '', 'weight') YIELD path RETURN length(path) AS v",
+      "MATCH (o:Order {name: 'o1'})-[:Contains]->(b {name: 'bike'})-[:Has]->(w)-[:Has]->(s) CALL algo.randomWalk(o, 1) YIELD path RETURN length(path) AS v",
+      "CALL algo.pagerank() YIELD node, score RETURN node.name AS v, score",
+      "CALL algo.wcc() YIELD node, componentId RETURN count(DISTINCT componentId) AS v",
+      "CALL algo.betweenness() YIELD node, score RETURN node.name AS v, score",
+      "CALL algo.closeness() YIELD node, score RETURN node.name AS v, score",
+      "CALL algo.triangleCount() YIELD node, triangles RETURN node.name AS v, triangles",
+      "CALL algo.mst('', 'weight') YIELD source, target RETURN source.name AS v, target.name AS w",
+      "CALL algo.longestPath() YIELD node, distance RETURN node.name AS v, distance", };
+
+  private static final String[] SQL = {
+      "SELECT name, out('Contains').name AS a FROM Order",
+      "SELECT name, out('Contains').out('Has').name AS a FROM Order",
+      "SELECT name, out('Contains').in('Has').size() AS a FROM Order",
+      "SELECT name, out('Contains').both('Has').name AS a FROM Order",
+      "SELECT name, out().size() AS a, both().size() AS b, outE().size() AS c FROM Order",
+      "SELECT name, out('Contains').outE('Has').inV().name AS a FROM Order",
+      "SELECT name FROM (TRAVERSE out() FROM Order)",
+      "SELECT name FROM (TRAVERSE out('Contains'), out('Has') FROM Order MAXDEPTH 2)",
+      "SELECT name FROM (TRAVERSE out() FROM Order STRATEGY BREADTH_FIRST)",
+      "MATCH {type: Order, as: o}-Contains->{as: p} RETURN o.name AS a, p.name AS b",
+      "MATCH {type: Order, as: o}-Contains->{as: p}-Has->{as: q} RETURN o.name AS a, p.name AS b, q.name AS c",
+      "MATCH {type: Order, as: o}-Contains->{as: p, where: (name = 'car')} RETURN o.name AS a, p.name AS b",
+      "MATCH {type: Order, as: o}-Contains->{as: p}<-Contains-{as: x} RETURN o.name AS a, p.name AS b, x.name AS c",
+      "MATCH {type: Order, as: o}-Contains->{as: p}<-Fits-{as: x} RETURN o.name AS a, p.name AS b, x.name AS c",
+      "MATCH {type: Order, as: o}.out('Contains'){as: p}.out('Has'){as: q, while: ($depth < 3)} RETURN o.name AS a, q.name AS b",
+      "MATCH {type: Order, as: o}.outE('Contains').inV(){as: p}.outE('Has'){as: e}.inV(){as: q} RETURN o.name AS a, q.name AS c",
+      "MATCH {type: Order, as: o}-Contains->{as: p}, NOT {as: p}-Fits->{} RETURN o.name AS a, p.name AS b",
+      "MATCH {type: Order, as: o}-Contains->{as: p}, {as: p}-Fits->{as: q}, {as: o}-Contains->{as: q} RETURN o.name AS a, p.name AS b, q.name AS c",
+      "MATCH {type: Order, as: o}-Contains->{as: p}-Has->{as: q, optional: true} RETURN o.name AS a, q.name AS b",
+      "MATCH {type: Order, as: o}-Contains->{as: p} RETURN count(*) AS a",
+      "SELECT expand(shortestPath((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1)))",
+      "SELECT expand(shortestPath((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'OUT'))",
+      "SELECT expand(shortestPath((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'OUT', ['Contains', 'Has']))",
+      "SELECT expand(shortestPath((SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), (SELECT expand(out('Contains')) FROM Order WHERE name = 'o1' LIMIT 1), 'IN'))",
+      "SELECT expand(dijkstra((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'weight'))",
+      "SELECT expand(astar((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'weight'))", };
+
+  private Database one;
+  private Database orders;
+  private Database products;
+
+  @BeforeEach
+  void setUp() {
+    FileUtils.deleteRecursively(new File(ROOT));
+    one = new DatabaseFactory(ROOT + "/one").create();
+    orders = new DatabaseFactory(ROOT + "/orders").create();
+    products = new DatabaseFactory(ROOT + "/products").create();
+    ordersSchema(one);
+    productsSchema(one);
+    ordersSchema(orders);
+    productsSchema(products);
+    DatabaseLinks.create(orders, "catalog", "products");
+
+    one.transaction(() -> {
+      final RID[] p = products(one);
+      orders(one, p[0], p[1]);
+    });
+    final RID[][] p = new RID[1][];
+    products.transaction(() -> p[0] = products(products));
+    orders.transaction(() -> orders(orders, DatabaseLinks.newRID(orders, "catalog", p[0][0]), DatabaseLinks.newRID(orders, "catalog", p[0][1])));
+  }
+
+  @AfterEach
+  void tearDown() {
+    for (final Database database : new Database[] { one, orders, products })
+      if (database != null && database.isOpen())
+        database.drop();
+    FileUtils.deleteRecursively(new File(ROOT));
+  }
+
+  @Test
+  void cypherAnswersAsOverOneDatabase() {
+    assertSameAnswers("opencypher", CYPHER);
+  }
+
+  @Test
+  void sqlAnswersAsOverOneDatabase() {
+    assertSameAnswers("sql", SQL);
+  }
+
+  /**
+   * The documented limitations of the patterns (concepts/database-links.adoc in arcadedb-docs): a pattern starts from the vertices of the
+   * database the query runs on. A query that stops failing here is a limitation overcome: move it to {@link #CYPHER} and update the page.
+   */
+  @Test
+  void patternsStartInTheDatabaseOfTheQuery() {
+    // No vertex of the source database leads to these edges
+    assertThat(answer(orders, "opencypher", "MATCH (p:Product)-[:Has]->(q) RETURN p.name, q.name")).isEmpty();
+    assertThat(answer(orders, "opencypher", "MATCH (a)-[:Has]->(b) RETURN a.name, b.name")).isEmpty();
+    assertThat(answer(orders, "opencypher", "MATCH (p:Product)-[:Contains]-(o) RETURN o.name, p.name")).isEmpty();
+    // An undirected hop is matched from its source end only, not from both
+    final String undirected = "MATCH (a)-[:Contains]-(b) RETURN a.name, b.name";
+    assertThat(answer(one, "opencypher", undirected)).hasSize(6);
+    assertThat(answer(orders, "opencypher", undirected)).containsExactly("o1 | bike | ", "o1 | car | ", "o2 | car | ");
+    // From the linked vertex itself the edges of both databases are found
+    assertThat(answer(orders, "opencypher", "MATCH (o:Order {name: 'o1'})-[:Contains]->(p) WITH p MATCH (p)-[:Contains]-(o) RETURN p.name, o.name"))
+        .containsExactly("bike | o1 | ", "car | o1 | ", "car | o2 | ");
+  }
+
+  /** An edge the linked database stores towards this one is found from the linked vertex, never from the local one. */
+  @Test
+  void anEdgeStoredInTheLinkedDatabaseIsNotSeenFromTheLocalVertex() {
+    products.getSchema().buildEdgeType().withName("SoldBy").withBidirectional(false).create();
+    DatabaseLinks.create(products, "back", "orders");
+    final RID[] o1 = new RID[1];
+    orders.transaction(() -> o1[0] = orders.query("sql", "SELECT FROM Order WHERE name = 'o1'").next().getIdentity().get());
+    products.transaction(() -> products.query("sql", "SELECT FROM Product WHERE name = 'bike'").next().getVertex().get().modify()
+        .newEdge("SoldBy", DatabaseLinks.newRID(products, "back", o1[0])));
+
+    assertThat(answer(orders, "opencypher", "MATCH (o:Order)-[:Contains]->(p)-[:SoldBy]->(x) RETURN p.name, x.name")).containsExactly("bike | o1 | ");
+    assertThat(answer(orders, "opencypher", "MATCH (o:Order)<-[:SoldBy]-(p) RETURN p.name")).isEmpty();
+  }
+
+  /** The SQL of the documentation page. */
+  @Test
+  void edgesAcrossTheLinkAreCreatedWithSql() {
+    final RID[] wheel = new RID[1];
+    products.transaction(() -> wheel[0] = products.query("sql", "SELECT FROM Product WHERE name = 'wheel'").next().getIdentity().get());
+    final RID linked = DatabaseLinks.newRID(orders, "catalog", wheel[0]);
+    orders.command("sql", "CREATE EDGE TYPE Likes UNIDIRECTIONAL");
+    orders.transaction(() -> orders.command("sql", "CREATE EDGE Likes FROM (SELECT FROM Order WHERE name = 'o2') TO " + linked));
+    assertThat(answer(orders, "opencypher", "MATCH (o:Order)-[:Likes]->(p) RETURN o.name, p.name")).containsExactly("o2 | wheel | ");
+    // A bidirectional type would have to write the vertex of the other database
+    assertThatThrownBy(() -> orders.transaction(
+        () -> orders.command("sql", "CREATE EDGE Next FROM (SELECT FROM Order WHERE name = 'o2') TO " + linked))).isInstanceOf(RuntimeException.class);
+    assertThat(answer(orders, "opencypher", "MATCH (o:Order {name: 'o2'})-[:Next]->(p) RETURN p.name")).isEmpty();
+  }
+
+  /** An algorithm numbers the vertices of one database: over the edges into another it answers as over one graph, or it is refused. */
+  @Test
+  void algorithmsNeverIgnoreTheLinkedVertices() {
+    final List<String> wrong = new ArrayList<>();
+    for (final String query : ALGORITHMS) {
+      final List<String> expected = answer(one, "opencypher", query);
+      final List<String> actual = answer(orders, "opencypher", query);
+      if (expected.isEmpty() || expected.getFirst().startsWith("ERROR"))
+        wrong.add("proves nothing: " + query + " " + expected);
+      else if (!expected.equals(actual) && !actual.toString().contains("Graph algorithms work on the vertices of one database"))
+        wrong.add(query + "\n    one database: " + expected + "\n    linked:       " + actual);
+    }
+    assertThat(wrong).as(String.join("\n", wrong)).isEmpty();
+
+    final String bellmanFord = "SELECT expand(bellmanFord((SELECT FROM Order WHERE name = 'o1'), (SELECT expand(out('Contains').out('Has').out('Has')) FROM Order WHERE name = 'o1' LIMIT 1), 'weight'))";
+    assertThat(answer(one, "sql", bellmanFord)).hasSize(4);
+    assertThat(answer(orders, "sql", bellmanFord).toString()).contains("Graph algorithms work on the vertices of one database");
+  }
+
+  /** The target has types of its own under the names the source has too: neither schema may stand for the other. */
+  @Test
+  void answersAreTheSameWhenBothDatabasesHaveTheTypes() {
+    productsSchema(orders);
+    assertSameAnswers("opencypher", CYPHER);
+    assertSameAnswers("sql", SQL);
+    // Vertices of the source under the names of the target's type change the statistics the planner orders the hops by
+    for (final Database database : new Database[] { one, orders })
+      database.transaction(() -> {
+        final Vertex a = database.newVertex("Product").set("name", "localA").save();
+        final Vertex b = database.newVertex("Product").set("name", "localB").save();
+        a.newEdge("Has", b, "weight", 1);
+      });
+    assertSameAnswers("opencypher", CYPHER);
+    assertSameAnswers("sql", SQL);
+  }
+
+  /** A view holds the vertices of its own database only, so it cannot answer for a database with links. */
+  @Test
+  void anAnalyticalViewDoesNotDropTheLinkedVertices() {
+    final GraphAnalyticalView view = GraphAnalyticalView.builder(orders).withName("all").build();
+    try {
+      assertSameAnswers("opencypher", CYPHER);
+      assertSameAnswers("sql", SQL);
+    } finally {
+      view.drop();
+    }
+  }
+
+  private void assertSameAnswers(final String language, final String[] queries) {
+    final List<String> different = new ArrayList<>();
+    for (final String query : queries) {
+      final List<String> expected = answer(one, language, query);
+      final List<String> actual = answer(orders, language, query);
+      if (expected.isEmpty() || expected.getFirst().startsWith("ERROR"))
+        different.add("proves nothing: " + query + " " + expected);
+      else if (!expected.equals(actual))
+        different.add(query + "\n    one database: " + expected + "\n    linked:       " + actual);
+    }
+    assertThat(different).as(String.join("\n", different)).isEmpty();
+  }
+
+  private static List<String> answer(final Database database, final String language, final String query) {
+    final List<String> rows = new ArrayList<>();
+    try {
+      database.transaction(() -> {
+        rows.clear();
+        for (final Result row : database.query(language, query).stream().toList()) {
+          final StringBuilder text = new StringBuilder();
+          if (row.isElement())
+            text.append(row.<Object>getProperty("name")).append(" | ").append(row.<Object>getProperty("weight"));
+          else for (final String name : row.getPropertyNames())
+            text.append(text(row.getProperty(name))).append(" | ");
+          rows.add(text.toString());
+        }
+      });
+    } catch (final Exception e) {
+      return List.of("ERROR " + e);
+    }
+    rows.sort(null);
+    return rows;
+  }
+
+  /** The order of a list of neighbours is the one of the edge lists, which the two layouts fill alike but for the incoming side. */
+  private static String text(final Object value) {
+    if (value instanceof Collection<?> values) {
+      final List<String> sorted = new ArrayList<>();
+      for (final Object v : values)
+        sorted.add(text(v));
+      sorted.sort(null);
+      return sorted.toString();
+    }
+    return String.valueOf(value);
+  }
+
+  private static void ordersSchema(final Database database) {
+    database.getSchema().createVertexType("Order");
+    database.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
+    database.getSchema().createEdgeType("Next");
+  }
+
+  private static void productsSchema(final Database database) {
+    database.getSchema().createVertexType("Product");
+    database.getSchema().createEdgeType("Has");
+    database.getSchema().buildEdgeType().withName("Fits").withBidirectional(false).create();
+  }
+
+  private static RID[] products(final Database database) {
+    final MutableVertex bike = database.newVertex("Product").set("name", "bike").save();
+    final MutableVertex car = database.newVertex("Product").set("name", "car").save();
+    final MutableVertex wheel = database.newVertex("Product").set("name", "wheel").save();
+    final MutableVertex spoke = database.newVertex("Product").set("name", "spoke").save();
+    bike.newEdge("Has", wheel, "weight", 1);
+    car.newEdge("Has", wheel, "weight", 1);
+    wheel.newEdge("Has", spoke, "weight", 1);
+    bike.newEdge("Fits", car, "weight", 1);
+    return new RID[] { bike.getIdentity(), car.getIdentity() };
+  }
+
+  private static void orders(final Database database, final RID bike, final RID car) {
+    final MutableVertex o1 = database.newVertex("Order").set("name", "o1").save();
+    final MutableVertex o2 = database.newVertex("Order").set("name", "o2").save();
+    o1.newEdge("Contains", bike, "weight", 1);
+    o1.newEdge("Contains", car, "weight", 1);
+    o2.newEdge("Contains", car, "weight", 1);
+    o1.newEdge("Next", o2, "weight", 1);
+  }
+}

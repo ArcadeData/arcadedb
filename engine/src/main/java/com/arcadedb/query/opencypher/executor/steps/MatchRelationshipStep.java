@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -194,6 +195,8 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
     if (!pattern.hasTypes())
       return true; // No type filter means all edges match
     final var schema = context.getDatabase().getSchema();
+    if (DatabaseLinks.hasLinks(schema))
+      return true; // The type may be one of a linked database
     for (final String type : pattern.getTypes())
       if (schema.existsType(type))
         return true;

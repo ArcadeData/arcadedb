@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.graph.IdFunction;
@@ -798,7 +800,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         while (next == null && position < rids.size()) {
           guard.check();
           final RID rid = rids.get(position++);
-          final DocumentType type = context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
           if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
             continue;
           try {
@@ -849,6 +851,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
         final String dynamicId;
         if (resolved instanceof Identifiable identifiable)
           dynamicId = identifiable.getIdentity().toString();
+        else if (resolved instanceof Number number && !IdFunction.isRecordId(context.getDatabase(), number.longValue()))
+          return Collections.emptyIterator();
         else if (resolved instanceof Number number)
           dynamicId = IdFunction.decodeLongToRidString(number.longValue());
         else
@@ -859,11 +863,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
         final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
         try {
           final RID rid = context.getDatabase().newRID(dynamicId);
-          if (!Labels.matches(context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId()), idLabels,
-              pattern.isLabelDisjunction()))
+          final DocumentType type = DatabaseLinks.typeOf(context.getDatabase(), rid);
+          if (type == null || !Labels.matches(type, idLabels, pattern.isLabelDisjunction()))
             return List.<Identifiable>of().iterator();
           final Identifiable vertex = context.getDatabase().lookupByRID(rid, true);
           return List.of(vertex).iterator();
+        } catch (final DatabaseLinkException e) {
+          // the linked database cannot be read: whether the node exists is not known
+          throw e;
         } catch (final Exception e) {
           // Invalid ID format or record not found - return empty iterator
           return List.<Identifiable>of().iterator();

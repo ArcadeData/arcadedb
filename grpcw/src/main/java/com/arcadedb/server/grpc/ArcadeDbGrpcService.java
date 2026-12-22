@@ -728,6 +728,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // The call's consent to packed array results, read from the gRPC Context the transaction's thread lacks: a statement that
     // runs there encodes its rows there (issue #11714)
     final boolean packedArrays = GrpcPackedArraysInterceptor.requested();
+    final boolean linkedRIDs = GrpcLinkedRIDsInterceptor.supported();
     try {
       return txCtx.executor.submit(() -> {
         requireTransactionStillActive(txCtx);
@@ -747,7 +748,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         try {
           // The owner as it stands now, for every statement: the thread was bound once, when the transaction began
           bindOwnerToCurrentThread(txCtx);
-          final T result = GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          final T result = GrpcPackedArraysInterceptor.callWith(packedArrays,
+              () -> GrpcLinkedRIDsInterceptor.callWith(linkedRIDs, task));
           // The client's transaction stays the only level on this thread (issue #14670). Before the result is handed out: a
           // statement whose own writes were just rolled back is a failed statement, and ends the transaction as one
           if (endLevelsAboveClientTransaction(txCtx))
@@ -6631,7 +6633,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
           var json = (hasEmptyCollection ? SAFE : FAST).serializeDocument(doc);
 
-          byte[] jsonBytes = json.toString().getBytes(StandardCharsets.UTF_8);
+          byte[] jsonBytes = GrpcLinkedRIDsInterceptor.checked(json.toString()).getBytes(StandardCharsets.UTF_8);
 
           // Soft limit handling: against what is LEFT of the request's budget, as the MAP encoding counts it. Each record checked
           // against the whole budget let a list of them, each under the limit, add up to many times it (issue #11048)
@@ -6795,7 +6797,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /** The link a record is sent as, refused when it would sit deeper in the message than a client reads (issue #14141). */
   private static GrpcValue linkTo(final Identifiable record, final GrpcEncodingBudget budget) {
     return budget.placed(
-        GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(record.getIdentity().toString()).build()).setLogicalType("rid")
+        GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(GrpcLinkedRIDsInterceptor.text(record.getIdentity())).build()).setLogicalType("rid")
             .build());
   }
 
@@ -7829,7 +7831,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       Document dbRecord = result.toElement();
 
       if (dbRecord.getIdentity() != null && !isExcluded(excluded, Property.RID_PROPERTY)) {
-        builder.setRid(dbRecord.getIdentity().toString());
+        builder.setRid(GrpcLinkedRIDsInterceptor.text(dbRecord.getIdentity()));
       }
 
       if (dbRecord.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY)) {
@@ -7932,7 +7934,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // its one caller is LookupByRid, whose response holds the record itself
     final GrpcEncodingBudget budget = newRecordEncodingBudget();
-    GrpcRecord.Builder builder = GrpcRecord.newBuilder().setRid(dbRecord.getIdentity().toString());
+    GrpcRecord.Builder builder = GrpcRecord.newBuilder().setRid(GrpcLinkedRIDsInterceptor.text(dbRecord.getIdentity()));
 
     if (dbRecord instanceof Document doc) {
 
@@ -7940,7 +7942,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         builder.setType(doc.getTypeName());
 
       if (doc.getIdentity() != null)
-        builder.setRid(doc.getIdentity().toString());
+        builder.setRid(GrpcLinkedRIDsInterceptor.text(doc.getIdentity()));
 
       // set all properties
       final boolean debug = LogManager.instance().isLoggable(this, Level.FINE);
@@ -8416,7 +8418,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   private static GrpcValue ridValue(final RID rid) {
-    return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+    return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(GrpcLinkedRIDsInterceptor.text(rid)).build()).setLogicalType("rid")
         .build();
   }
 

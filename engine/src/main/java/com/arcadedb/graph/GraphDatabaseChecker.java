@@ -1066,10 +1066,11 @@ public class GraphDatabaseChecker {
    * <p>
    * Asked of the bucket, as {@link GhostEdgeReporter#edgeRecordExists} does, and not of {@code Database.existsRecord}: the vertex
    * is never handed out, so the probe must not need a READ_RECORD grant that the check itself does not need, and a grant
-   * refusal must not read as a damaged list. A bucket that no longer exists answers "gone".
+   * refusal must not read as a damaged list. A bucket that no longer exists answers "gone". A vertex of a linked database (issue #15819)
+   * is not checked from here: that database may be unavailable, and a fix must not delete the edges into it for that.
    */
   private boolean isLightEdgeEndpointMissing(final RID edgeRID, final RID endpoint) {
-    if (edgeRID.getPosition() >= 0)
+    if (edgeRID.getPosition() >= 0 || RID.linkOf(endpoint.getBucketId()) > 0)
       return false;
     final Bucket bucket = database.getSchema().getBucketByIdIfExists(endpoint.getBucketId());
     if (bucket == null)
@@ -1487,7 +1488,7 @@ public class GraphDatabaseChecker {
                   report.corrupt(edgeRID);
                   removeEntry = true;
                   ++report.invalidLinks;
-                } else {
+                } else if (RID.linkOf(edge.getIn().getBucketId()) == 0) {
                   // #5777: the twin of the checkIncomingEdges arm, now the same code rather than a copy of it.
                   outVertex = loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report, missingReferences,
                       missingReferenceErrors);
@@ -1921,8 +1922,10 @@ public class GraphDatabaseChecker {
             // #5777: BOTH endpoints go through the same arm, so the two sides cannot report the same finding
             // differently again. This one used to flag the missing IN vertex corrupted where the OUT arm below
             // flagged only the edge - see loadEndpointVertex for which of the two was right and why.
-            final VertexInternal inVertex = loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report,
-                missingReferences, missingReferenceErrors);
+            // A vertex of a linked database (issue #15819) is not checked from here: that database may be unavailable, and a fix must
+            // not delete the edges into it for that
+            final VertexInternal inVertex = RID.linkOf(edge.getIn().getBucketId()) > 0 ? null :
+                loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report, missingReferences, missingReferenceErrors);
 
             if (inVertex != null)
               try {

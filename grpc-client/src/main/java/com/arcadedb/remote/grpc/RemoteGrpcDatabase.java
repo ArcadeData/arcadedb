@@ -2354,7 +2354,8 @@ public class RemoteGrpcDatabase extends RemoteDatabase {
     // trusting the wire for the category must not remove that safety net. Checked once, up front, so the
     // @cat-absent fallback below can reuse the confirmed type instead of resolving it a second time.
     final String typeName = grpcRecord.getType();
-    if (typeName.isEmpty() || !getSchema().existsType(typeName))
+    // Not asked for a record of a linked database (issue #15819): its type is not in the schema of this one
+    if (typeName.isEmpty() || (!RemoteImmutableDocument.isLinked(grpcRecord.getRid()) && !getSchema().existsType(typeName)))
       return null;
 
     final GrpcValue catFromGrpcRecord = grpcRecord.getPropertiesMap().get("@cat");

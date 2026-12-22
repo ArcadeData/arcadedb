@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.procedures;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -59,6 +60,9 @@ public final class ProcedureSchemaTypes {
       if (name == null || name.isEmpty())
         continue;
       final DocumentType type = schema.getTypeOrNull(name);
+      if (type == null && DatabaseLinks.hasLinks(schema))
+        // It may be a type of a linked database (issue #15819)
+        continue;
       // a type the caller may not read is answered as one that does not exist, or the difference tells it exists (#11197)
       if (type == null || !SecurityHelper.isReadable(database, type))
         throw new SchemaException(

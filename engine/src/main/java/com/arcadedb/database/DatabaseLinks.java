@@ -1,0 +1,272 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.database;
+
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.LinkedEdge;
+import com.arcadedb.graph.LinkedVertex;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONObject;
+
+import java.io.File;
+import java.util.function.Supplier;
+
+/**
+ * Links from a database to other databases, so a graph edge or a link property can point to a record stored in one of them (issue #15819). A link is a
+ * number, kept in the schema of the source database, that travels in the high bits of the bucket id of a RID: see {@link RID#linkOf(int)}.
+ * The link stores the physical position of the target record: rebuilding the target database (export and reimport, drop and recreate)
+ * invalidates every link that points into it, and this is not detected.
+ * <p>
+ * A caller with a bound security user reads the target with the grants the same principal holds there, and is refused when it cannot be
+ * mapped to it.
+ * <p>
+ * Known limitations, listed for the users in concepts/database-links.adoc of arcadedb-docs. Keep the two in step:
+ * <ul>
+ * <li>a pattern starts from the vertices of the database the query runs on, so an edge no vertex of it leads to is not matched, an
+ * undirected hop is matched from its source end only, and an edge the linked database stores towards this one is not seen from its end;
+ * no error is raised for the rows left out;</li>
+ * <li>a link is not followed into a third database, and graph algorithms refuse a vertex of a linked one;</li>
+ * <li>a database with links uses neither its analytical views nor most of the count shortcuts;</li>
+ * <li>the two databases share no transaction: a commit does not check that the target of an edge is still there.</li>
+ * </ul>
+ * <p>
+ * Proof of concept: the target must be already open and placed next to the source database, and is read-only.
+ */
+public final class DatabaseLinks {
+  private static final String EXTENSION = "databaseLinks";
+
+  private DatabaseLinks() {
+  }
+
+  public static synchronized void create(final Database source, final String name, final String targetDatabaseName) {
+    if (targetDatabaseName.contains("/") || targetDatabaseName.contains("\\") || targetDatabaseName.contains(".."))
+      throw new IllegalArgumentException("Invalid database name '" + targetDatabaseName + "'");
+
+    final JSONObject current = source.getSchema().getExtension(EXTENSION);
+    final JSONObject links = current != null ? current.copy() : new JSONObject();
+    if (links.has(name))
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK, "Database link '" + name + "' already exists");
+
+    int id = 1;
+    for (final String existing : links.keySet())
+      id = Math.max(id, links.getJSONObject(existing).getInt("id") + 1);
+    if (id > RID.MAX_LINK)
+      throw new IllegalStateException("A database cannot have more than " + RID.MAX_LINK + " links");
+
+    links.put(name, new JSONObject().put("id", id).put("database", targetDatabaseName));
+    source.getSchema().setExtension(EXTENSION, links);
+  }
+
+  public static boolean hasLinks(final Database database) {
+    return hasLinks(database.getSchema());
+  }
+
+  /**
+   * Whether the database of {@code schema} has links. A query over it can then reach vertices and edges of types the schema does not have,
+   * so the schema alone does not prove that a pattern matches nothing, nor that its edges are found from both ends.
+   */
+  public static boolean hasLinks(final Schema schema) {
+    return schema.getExtension(EXTENSION) != null;
+  }
+
+  /** Whether {@code database} has the link number {@code link}. */
+  public static boolean exists(final Database database, final int link) {
+    return link > 0 && databaseNameOrNull(database, link) != null;
+  }
+
+  /**
+   * The type of the record {@code rid} names, read from its bucket without loading it: a type of the linked database for a linked RID. Null
+   * when no type has the bucket, or the link does not exist.
+   */
+  public static DocumentType typeOf(final Database source, final RID rid) {
+    final int link = RID.linkOf(rid.getBucketId());
+    if (link == 0)
+      return source.getSchema().getTypeByBucketId(rid.getBucketId());
+    return exists(source, link) ? target((DatabaseInternal) source, link).getSchema().getTypeByBucketId(RID.localBucketOf(rid.getBucketId())) : null;
+  }
+
+  /**
+   * Whether a JSON text holds a RID of a linked database: a whole string of the form {@code #link:bucket:position}. A client that
+   * predates database links reads one as {@code #link:bucket}, the RID of another record, without any error.
+   */
+  public static boolean containsLinkedRID(final String json) {
+    for (int start = json.indexOf("\"#"); start > -1; start = json.indexOf("\"#", start + 2)) {
+      int pos = start + 2;
+      int numbers = 0;
+      while (true) {
+        if (numbers == 2 && json.startsWith("-", pos))
+          // A LIGHTWEIGHT EDGE HAS NO POSITION: #link:bucket:-1
+          ++pos;
+        final int from = pos;
+        while (pos < json.length() && json.charAt(pos) >= '0' && json.charAt(pos) <= '9')
+          ++pos;
+        if (pos == from || pos == json.length())
+          break;
+        ++numbers;
+        if (json.charAt(pos) != ':') {
+          if (numbers == 3 && json.charAt(pos) == '"')
+            return true;
+          break;
+        }
+        ++pos;
+      }
+    }
+    return false;
+  }
+
+  /** The RID, seen from {@code source}, of a record of the database behind the link. */
+  public static RID newRID(final Database source, final String name, final RID targetRID) {
+    final JSONObject links = source.getSchema().getExtension(EXTENSION);
+    if (links == null || !links.has(name))
+      throw new SchemaException("Database link '" + name + "' does not exist");
+    return new DatabaseRID((DatabaseInternal) source,
+        RID.linkedBucketId(links.getJSONObject(name).getInt("id"), targetRID.getBucketId()), targetRID.getPosition());
+  }
+
+  /**
+   * A RID stored in a record of {@code target}, reached through the link number {@code link}, as seen from {@code source}. A record of the
+   * target gets the link number, one the target links back into the source is local again, and one of any other database is refused.
+   */
+  static RID fromTarget(final DatabaseInternal source, final DatabaseInternal target, final int link, final int bucketId,
+      final long position) {
+    final int targetLink = bucketId < 0 ? 0 : RID.linkOf(bucketId);
+    final int localBucketId;
+    if (bucketId < 0)
+      localBucketId = bucketId;
+    else if (targetLink == 0)
+      localBucketId = RID.linkedBucketId(link, bucketId);
+    else {
+      final String database = databaseName(target, targetLink);
+      if (!source.getName().equals(database))
+        throw new DatabaseLinkException(
+            "Database '" + target.getName() + "', linked from '" + source.getName() + "', links to the database '" + database
+                + "': a link cannot be followed into a third database");
+      localBucketId = RID.localBucketOf(bucketId);
+    }
+    return new DatabaseRID(source, localBucketId, position);
+  }
+
+  /** Loads a record through a link. */
+  public static Record lookup(final DatabaseInternal source, final RID rid) {
+    final DatabaseInternal target = target(source, RID.linkOf(rid.getBucketId()));
+    final Record record;
+    try {
+      record = readAsCaller(source, target,
+          () -> target.lookupByRID(new RID(RID.localBucketOf(rid.getBucketId()), rid.getPosition()), true));
+    } catch (final RecordNotFoundException e) {
+      throw new RecordNotFoundException("Record " + rid + " not found", rid, e);
+    }
+    final int link = RID.linkOf(rid.getBucketId());
+    if (record instanceof Edge edge)
+      return new LinkedEdge(source, target, r -> fromTarget(source, target, link, r.getBucketId(), r.getPosition()), edge);
+
+    final LinkedBinary content = contentOf(source, target, rid, record);
+    return record instanceof Vertex vertex ?
+        new LinkedVertex(source, target, rid, vertex, content) :
+        new LinkedDocument(source, target, rid, content);
+  }
+
+  /** The content of {@code record}, a record of {@code target} seen from {@code source} as {@code rid}, read as the caller. */
+  public static LinkedBinary contentOf(final DatabaseInternal source, final DatabaseInternal target, final RID rid, final Record record) {
+    final Binary stored = readAsCaller(source, target, () -> {
+      // A RECORD THE CALLER CHANGED IN ITS OPEN TRANSACTION ON THE TARGET HAS NO BUFFER, OR THE ONE BEFORE THE CHANGE
+      if (record instanceof MutableDocument)
+        return target.getSerializer().serializeForRead(target, record);
+      if (record instanceof ImmutableDocument document)
+        document.checkForLazyLoading();
+      return ((BaseRecord) record).getBuffer();
+    });
+    if (stored == null)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+    return LinkedBinary.of(stored, source, target, RID.linkOf(rid.getBucketId()));
+  }
+
+  /** The error of a graph algorithm that meets a vertex of a linked database: it numbers the vertices of one database only. */
+  public static DatabaseLinkException notInAlgorithms(final RID rid) {
+    return new DatabaseLinkException("Graph algorithms work on the vertices of one database, and " + rid
+        + " is in a linked one: restrict the relationship types to the ones between vertices of this database");
+  }
+
+  /** The error of a write on a record of a linked database. */
+  public static UnsupportedOperationException readOnly(final String operation, final RID rid) {
+    return new UnsupportedOperationException(operation + " " + rid + " is not supported through a database link");
+  }
+
+  private static String databaseName(final DatabaseInternal database, final int link) {
+    final String name = databaseNameOrNull(database, link);
+    if (name == null)
+      throw new DatabaseLinkException("Database link " + link + " does not exist in database '" + database.getName() + "'");
+    return name;
+  }
+
+  private static String databaseNameOrNull(final Database database, final int link) {
+    final JSONObject links = database.getSchema().getExtension(EXTENSION);
+    if (links != null)
+      for (final String existing : links.keySet())
+        if (links.getJSONObject(existing).getInt("id") == link)
+          return links.getJSONObject(existing).getString("database");
+    return null;
+  }
+
+  private static DatabaseInternal target(final DatabaseInternal source, final int link) {
+    final String name = databaseName(source, link);
+
+    final Database target = DatabaseFactory.getActiveDatabaseInstance(
+        new File(source.getDatabasePath()).getParent() + File.separator + name);
+    if (target == null || !target.isOpen())
+      throw new DatabaseLinkException("Database '" + name + "' linked from '" + source.getName() + "' is not available");
+
+    return (DatabaseInternal) target;
+  }
+
+  /**
+   * Reads from the target database with the grants the user bound on the source holds there. The user the thread had on the target is
+   * put back when the read ends. With no user bound on the source (embedded use) the target is left as it is.
+   */
+  public static <T> T readAsCaller(final DatabaseInternal source, final DatabaseInternal target, final Supplier<T> read) {
+    // init() ROLLS BACK THE TRANSACTIONS OF AN EXISTING CONTEXT: ONLY CREATE A MISSING ONE
+    DatabaseContext.DatabaseContextTL targetContext = DatabaseContext.INSTANCE.getContextIfExists(target.getDatabasePath());
+    if (targetContext == null)
+      targetContext = DatabaseContext.INSTANCE.init(target);
+
+    final DatabaseContext.DatabaseContextTL sourceContext = DatabaseContext.INSTANCE.getContextIfExists(source.getDatabasePath());
+    final SecurityDatabaseUser user = sourceContext != null ? sourceContext.getCurrentUser() : null;
+    if (user == null)
+      return read.get();
+
+    final SecurityDatabaseUser targetUser = user.onDatabase(target);
+    if (targetUser == null)
+      throw new SecurityException("User '" + user.getName() + "' is not allowed to access database '" + target.getName() + "'");
+
+    final SecurityDatabaseUser previous = targetContext.getCurrentUser();
+    targetContext.setCurrentUser(targetUser);
+    try {
+      return read.get();
+    } finally {
+      targetContext.setCurrentUser(previous);
+    }
+  }
+}

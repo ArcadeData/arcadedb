@@ -20,6 +20,7 @@ package com.arcadedb.graph;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.olap.NodeIdMapping;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -329,6 +330,8 @@ final class AdjacencyListBuilder implements EdgeListScanner.EntryVisitor {
     if (skipUnidirectional && unidirectionalEdge)
       return;
 
+    if (vertexBucketId > RID.MAX_LINK_BUCKET)
+      throw DatabaseLinks.notInAlgorithms(new RID(vertexBucketId, vertexPosition));
     final int target = targets.getGlobalId(vertexBucketId, vertexPosition);
     if (target < 0)
       return;
