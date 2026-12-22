@@ -269,8 +269,9 @@ class CypherLoadCsvRegressionTest {
     // Regression: #11771
     @Test
     void aMatchAfterLoadCsvIsPlannedInOrder() {
+      // The rows of the LOAD CSV are the input of the MATCH, which looks each node up by the value of its row (#15778)
       assertThat(explain("LOAD CSV WITH HEADERS FROM '" + ids + "' AS row MATCH (b:P) WHERE b.id = toInteger(row.id) RETURN b.id"))
-          .doesNotContain("Cost-Based");
+          .contains("Cost-Based Query Optimizer for runs of MATCH clauses").contains("InputRows");
     }
 
     // Regression: #11771

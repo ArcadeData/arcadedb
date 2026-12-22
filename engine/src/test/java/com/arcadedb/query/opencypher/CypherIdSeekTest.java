@@ -124,9 +124,9 @@ class CypherIdSeekTest {
     final String query = "MATCH (a) WHERE elementId(a) IN $ids RETURN a.i AS i";
     final Map<String, Object> params = Map.of("ids", List.of(nodeIds.get(4), otherId, "#9999:0"));
 
-    assertThat(plan(query, params)).contains("MATCH NODE (a) [id: " + nodeIds.get(4) + ", " + otherId + ", #9999:0]");
+    assertThat(plan(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]");
     assertThat(ints(query, params)).containsExactlyInAnyOrder(4, -1);
-    assertThat(profile(query, params)).contains("MATCH NODE (a) [id: ").contains("2 rows");
+    assertThat(profile(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]").contains("2 rows");
   }
 
   @Test
@@ -135,8 +135,7 @@ class CypherIdSeekTest {
     final Map<String, Object> params = Map.of("id", nodeIds.get(12));
 
     final String plan = plan(query, params);
-    assertThat(plan).contains("MATCH NODE (b) [id: " + nodeIds.get(12) + "]");
-    assertThat(plan.indexOf("MATCH NODE (b)")).isLessThan(plan.indexOf("MATCH RELATIONSHIP"));
+    assertThat(plan).contains("NodeByIdSeek(b) [ids=IN [$id]").contains("ExpandAll(b)").doesNotContain("AllNodesScan");
     assertThat(ints(query, params)).containsExactly(11);
     assertSameAnswer(query, "MATCH (a)-[:R]->(b) WHERE (elementId(b) = $id) = true RETURN a.i AS i", params);
   }
@@ -148,7 +147,7 @@ class CypherIdSeekTest {
 
     assertThat(plan(query, params)).contains("MATCH EDGE BY ID (a)-[r:R]->(b)").doesNotContain("MATCH RELATIONSHIP");
     assertThat(rows(query, params)).containsExactlyInAnyOrder("4-4-5", "11-11-12");
-    assertThat(profile(query, params)).contains("MATCH EDGE BY ID").contains("3 rows");
+    assertThat(profile(query, params)).contains("EdgeIdSeek MATCH EDGE BY ID").contains("2 rows");
   }
 
   @Test
@@ -218,16 +217,16 @@ class CypherIdSeekTest {
 
   @Test
   void aNodeStepLookedUpByIdStillChecksItsSingleLabel() {
-    // after a WITH the step-by-step plan fetches the ids: a vertex of another label is not an N, static or dynamic
+    // after a CALL the step-by-step plan fetches the ids: a vertex of another label is not an N, static or dynamic
     final Map<String, Object> params = Map.of("ids", List.of(nodeIds.get(3), otherId, nodeIds.get(5)), "label", "N");
 
-    final String query = "WITH 1 AS seed MATCH (a:N) WHERE elementId(a) IN $ids RETURN a.i AS i";
+    final String query = "CALL { RETURN 1 AS seed } MATCH (a:N) WHERE elementId(a) IN $ids RETURN a.i AS i";
     assertThat(plan(query, params)).contains("MATCH NODE (a:N) [id: ");
     assertThat(ints(query, params)).containsExactlyInAnyOrder(3, 5);
     assertThat(ints("MATCH (a:N) WHERE elementId(a) IN $ids WITH a MATCH (b:N) WHERE elementId(b) = $other RETURN b.i AS i",
         Map.of("ids", List.of(nodeIds.get(3)), "other", otherId))).isEmpty();
-    assertSameAnswer("WITH 1 AS seed MATCH (a:$($label)) WHERE elementId(a) IN $ids RETURN a.i AS i",
-        "WITH 1 AS seed MATCH (a:$($label)) WHERE (elementId(a) IN $ids) = true RETURN a.i AS i", params);
+    assertSameAnswer("CALL { RETURN 1 AS seed } MATCH (a:$($label)) WHERE elementId(a) IN $ids RETURN a.i AS i",
+        "CALL { RETURN 1 AS seed } MATCH (a:$($label)) WHERE (elementId(a) IN $ids) = true RETURN a.i AS i", params);
   }
 
   @Test
@@ -245,7 +244,7 @@ class CypherIdSeekTest {
   void theIdsAreLookedUpAsTheRowsArePulled() {
     final Map<String, Object> params = Map.of("ids", nodeIds);
     final String query = "MATCH (a) WHERE elementId(a) IN $ids RETURN a.i AS i LIMIT 2";
-    assertThat(plan(query, params)).contains("MATCH NODE (a) [id: ");
+    assertThat(plan(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]");
 
     final long before = (long) database.getStats().get("readRecord");
     assertThat(ints(query, params)).hasSize(2);

@@ -371,13 +371,12 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     if (opts.containsKey(PARAM_VERTEX_AXIS_NAMES))
       astar.paramVertexAxisNames = stringArray(opts.get(PARAM_VERTEX_AXIS_NAMES));
 
-    if (opts.containsKey(PARAM_DIRECTION)) {
-      final Object raw = opts.get(PARAM_DIRECTION);
-      if (raw instanceof Vertex.DIRECTION direction)
-        astar.paramDirection = direction;
-      else
-        astar.paramDirection = Vertex.DIRECTION.valueOf(raw.toString().toUpperCase(Locale.ENGLISH));
-    }
+    // A null option is no option, as it is for every other one (FunctionOptions answers the default for it)
+    final Object rawDirection = opts.get(PARAM_DIRECTION);
+    if (rawDirection instanceof Vertex.DIRECTION direction)
+      astar.paramDirection = direction;
+    else if (rawDirection != null)
+      astar.paramDirection = Vertex.DIRECTION.valueOf(rawDirection.toString().toUpperCase(Locale.ENGLISH));
 
     astar.paramParallel = opts.getBoolean(PARAM_PARALLEL, astar.paramParallel);
     astar.paramMaxDepth = opts.getNonNegativeLong(PARAM_MAX_DEPTH, astar.paramMaxDepth);
@@ -385,19 +384,18 @@ public class SQLFunctionAstar extends SQLFunctionHeuristicPathFinderAbstract {
     astar.paramTieBreaker = opts.getBoolean(PARAM_TIE_BREAKER, astar.paramTieBreaker);
     astar.paramDFactor = opts.getDouble(PARAM_D_FACTOR, astar.paramDFactor);
 
-    if (opts.containsKey(PARAM_HEURISTIC_FORMULA)) {
-      final Object raw = opts.get(PARAM_HEURISTIC_FORMULA);
-      if (raw instanceof SQLHeuristicFormula formula)
-        astar.paramHeuristicFormula = formula;
-      else
-        astar.paramHeuristicFormula = SQLHeuristicFormula.valueOf(raw.toString().toUpperCase(Locale.ENGLISH));
-    }
+    final Object rawFormula = opts.get(PARAM_HEURISTIC_FORMULA);
+    final boolean formulaGiven = rawFormula != null;
+    if (rawFormula instanceof SQLHeuristicFormula formula)
+      astar.paramHeuristicFormula = formula;
+    else if (formulaGiven)
+      astar.paramHeuristicFormula = SQLHeuristicFormula.valueOf(rawFormula.toString().toUpperCase(Locale.ENGLISH));
 
     // The option the syntax advertises is now applied instead of being read into a field nothing consulted (issue
     // #6414). Supplying it selects CUSTOM, so a caller does not have to write the formula name twice; naming a
     // different formula alongside it is a contradiction rather than a precedence question, and says so.
     if (opts.containsKey(PARAM_CUSTOM_HEURISTIC_FORMULA)) {
-      if (opts.containsKey(PARAM_HEURISTIC_FORMULA) && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
+      if (formulaGiven && astar.paramHeuristicFormula != SQLHeuristicFormula.CUSTOM)
         throw new CommandSQLParsingException(
             "Options '" + PARAM_HEURISTIC_FORMULA + "' (" + astar.paramHeuristicFormula + ") and '"
                 + PARAM_CUSTOM_HEURISTIC_FORMULA + "' conflict for function '" + NAME

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server;
 
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.log.LogManager;
@@ -38,6 +39,12 @@ import java.util.logging.Level;
  * unknown action, a refused credential): it is bounded, carries no stored data, and is what the client needs to fix
  * the request. Only the engine's free text goes through here.
  * <p>
+ * One part of the engine's text is the same kind of text and is answered in every mode: the refusal of the statement the
+ * client sent at COMPILATION (it does not parse, or names a function, a procedure or a variable nothing answers), see
+ * {@link #isCompileRefusal} (issue #15765). It is built from the client's own text and the names of the server's functions,
+ * and it is what an application, or the model that wrote the query, needs to correct it. What fails while a statement runs
+ * is still concealed, whatever the class of the exception.
+ * <p>
  * Concealing and logging are ONE decision: the placeholder tells the operator to check the server log, so a caller
  * that concealed without writing that entry would destroy the detail rather than move it. A failure the classifier
  * cannot attribute to the client is a server fault and is logged at {@code SEVERE} with its stack trace; anything else
@@ -53,6 +60,41 @@ public final class ErrorConcealment {
   /** Whether {@code server} conceals engine text: false with no server, as a surface running outside one is not in production. */
   public static boolean isConcealing(final ArcadeDBServer server) {
     return server != null && server.isProductionMode();
+  }
+
+  /**
+   * Whether {@code server} conceals the text of {@code error}, the failure of the statement {@code statement}: in production mode
+   * ({@link #isConcealing(ArcadeDBServer)}), unless it is the refusal of that statement at compilation
+   * ({@link #isCompileRefusal}, issue #15765).
+   */
+  public static boolean isConcealing(final ArcadeDBServer server, final Throwable error, final String statement) {
+    return isConcealing(server) && !isCompileRefusal(error, statement);
+  }
+
+  /**
+   * Whether {@code error} is the engine's refusal of {@code statement} at COMPILATION - it did not parse, or failed the checks made
+   * before it runs: an undefined variable, a function or a procedure nothing answers - which every server mode answers in full
+   * (issue #15765). What it says is built from the text the client sent and the names of the server's own functions and
+   * procedures, never from stored data: the kind of message the rule of #8749 keeps ("text the server words about the request,
+   * which is what the caller needs to fix it").
+   * <p>
+   * Decided by what the engine recorded ({@link ArcadeDBException#setCompiledStatement}) and not by the failure's class, because
+   * the classes that carry these refusals are raised while a statement runs too ({@code point()} refusing a value it read), and
+   * what they say then quotes stored data. And it is the failure that decides the category of the chain
+   * ({@link ErrorCategory#classifiedCause}) that has to be the refusal, so a conflict or a timeout that rides along does not
+   * reveal what is wrapped around it. {@code statement} is the text the surface handed the engine: a statement the engine
+   * compiled from a value it read (a procedure that runs a statement from a string) names another text, and stays concealed.
+   *
+   * @param statement the statement of the request, exactly as it was given to the engine; null when the surface has none
+   */
+  public static boolean isCompileRefusal(final Throwable error, final String statement) {
+    if (error == null || statement == null || !(ErrorCategory.classifiedCause(error) instanceof ArcadeDBException refusal)
+        || !refusal.isCompiledFrom(statement))
+      return false;
+    // The answer is worded from the innermost parsing failure of the chain (reasonOf): it must be this refusal or another one of the
+    // same statement, never a failure the refusal wraps that the engine did not mark
+    final CommandParsingException innermost = innermostParsingFailure(error);
+    return innermost == null || innermost == refusal || innermost.isCompiledFrom(statement);
   }
 
   /**

@@ -2407,7 +2407,7 @@ public class TimeSeriesShard implements AutoCloseable {
     schema.removeFile(fileId);
 
     // Drop the sealed store file from disk
-    sealedStore.drop();
+    sealedStore.drop(database.getFileManager());
   }
 
   // --- Private helpers ---
