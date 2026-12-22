@@ -806,6 +806,8 @@ function queryTabCapture(tab) {
 function queryTabRestore(tab) {
   queryTabs.restoring = true;
   try {
+    // A syntax error under the editor and its mark belong to the text of the tab that was left
+    queryErrorClear();
     editor.swapDoc(tab.doc);
     // The language change must not mistake a switch between two tabs for the user changing the editor's purpose
     vecWasSearching = vecModeForLanguage(tab.language) != null;
