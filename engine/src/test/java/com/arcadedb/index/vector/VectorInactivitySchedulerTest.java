@@ -73,9 +73,9 @@ class VectorInactivitySchedulerTest extends TestHelper {
       // From here on the window is over for every task that fires, so the next one to fire asks for a permit
       Thread.sleep(WINDOW_MS * 2L);
       Awaitility.await("armed").atMost(SETTLE).until(index::isInactivityRebuildArmed);
-      final Object asking = index.armedInactivityTaskForTest();
+      final Object asking = index.rebuildScheduler().armedInactivityTaskForTest();
       Awaitility.await("it found no permit and armed another").atMost(SETTLE).until(() -> {
-        final Object armed = index.armedInactivityTaskForTest();
+        final Object armed = index.rebuildScheduler().armedInactivityTaskForTest();
         return armed != null && armed != asking;
       });
 
@@ -114,7 +114,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
   void aSmallBuildDoesNotRunOnTheScheduler() {
     final LSMVectorIndex index = createIndex("Doc", WINDOW_MS);
     final AtomicReference<String> builder = new AtomicReference<>();
-    index.setBeforeInactivityBuildForTest(() -> builder.set(Thread.currentThread().getName()));
+    index.rebuildScheduler().setBeforeInactivityBuildForTest(() -> builder.set(Thread.currentThread().getName()));
     write("Doc", 50);
 
     awaitRebuilt(index);
@@ -128,8 +128,8 @@ class VectorInactivitySchedulerTest extends TestHelper {
     final LSMVectorIndex second = createIndex("Second", WINDOW_MS);
     final CountDownLatch building = new CountDownLatch(2);
     final CountDownLatch release = new CountDownLatch(1);
-    first.setBeforeInactivityBuildForTest(() -> hold(building, release));
-    second.setBeforeInactivityBuildForTest(() -> hold(building, release));
+    first.rebuildScheduler().setBeforeInactivityBuildForTest(() -> hold(building, release));
+    second.rebuildScheduler().setBeforeInactivityBuildForTest(() -> hold(building, release));
 
     withOneMorePermit(() -> {
       try {
@@ -155,7 +155,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
     final CountDownLatch building = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
     final AtomicInteger builds = new AtomicInteger();
-    index.setBeforeInactivityBuildForTest(() -> {
+    index.rebuildScheduler().setBeforeInactivityBuildForTest(() -> {
       builds.incrementAndGet();
       hold(building, release);
     });
@@ -165,7 +165,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
         write("Doc", 50);
         assertThat(building.await(2, TimeUnit.MINUTES)).as("the build started").isTrue();
         write("Doc", 1);
-        Awaitility.await("the late window ends").atMost(SETTLE).until(index::inactivityWindowEndedDuringBuildForTest);
+        Awaitility.await("the late window ends").atMost(SETTLE).until(index.rebuildScheduler()::inactivityWindowEndedDuringBuildForTest);
 
         assertThat(builds.get()).as("one build at a time").isEqualTo(1);
         Awaitility.await("the late write is still waiting").atMost(SETTLE).until(index::isInactivityRebuildArmed);
@@ -192,7 +192,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, lateWindowMs);
       write("Doc", 1);
       Awaitility.await("the late window ends").atMost(SETTLE).pollInterval(Duration.ofMillis(10))
-          .until(index::inactivityWindowEndedDuringBuildForTest);
+          .until(index.rebuildScheduler()::inactivityWindowEndedDuringBuildForTest);
       stopwatch = StallAwareStopwatch.start();
     } finally {
       release.countDown();
@@ -227,7 +227,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
     final LSMVectorIndex index = createIndex("Doc", WINDOW_MS);
     final int permits = LSMVectorIndex.rebuildSemaphoreForTesting().availablePermits();
     final CountDownLatch retired = new CountDownLatch(1);
-    index.setBeforeInactivityBuildForTest(() -> {
+    index.rebuildScheduler().setBeforeInactivityBuildForTest(() -> {
       end.accept(index);
       retired.countDown();
     });
@@ -245,7 +245,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
     final LSMVectorIndex index = createIndex("Doc", WINDOW_MS);
     final int permits = LSMVectorIndex.rebuildSemaphoreForTesting().availablePermits();
     final CountDownLatch failed = new CountDownLatch(1);
-    index.setBeforeInactivityBuildForTest(() -> {
+    index.rebuildScheduler().setBeforeInactivityBuildForTest(() -> {
       failed.countDown();
       throw new IllegalStateException("build failed on purpose");
     });
@@ -255,7 +255,7 @@ class VectorInactivitySchedulerTest extends TestHelper {
         () -> failed.getCount() == 0 && threads("VectorIndex-InactivityRebuild-" + index.getName()).isEmpty());
     assertThat(LSMVectorIndex.rebuildSemaphoreForTesting().availablePermits()).isEqualTo(permits);
 
-    index.setBeforeInactivityBuildForTest(null);
+    index.rebuildScheduler().setBeforeInactivityBuildForTest(null);
     write("Doc", 1);
     awaitRebuilt(index);
   }

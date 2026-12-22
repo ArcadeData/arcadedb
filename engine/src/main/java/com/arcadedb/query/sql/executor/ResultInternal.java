@@ -306,13 +306,7 @@ public class ResultInternal implements Result {
       if (rowContent != null && !rowContent.isEmpty()) {
         final int size = rowContent.size() + extraBindings;
         final ResultInternal copy = new ResultInternal(new LinkedHashMap<>(size + (size >> 1) + 1));
-        final Set<String> removed = row.tombstones;
-        for (final Map.Entry<String, Object> entry : rowContent.entrySet()) {
-          if (removed != null && removed.contains(entry.getKey()))
-            // A removed binding is not a property of the row: getPropertyNames() leaves it out, and so does the copy
-            continue;
-          copy.setProperty(entry.getKey(), toPropertyValue(entry.getValue()));
-        }
+        addPlainBindings(row, copy);
         return copy;
       }
     }
@@ -321,6 +315,32 @@ public class ResultInternal implements Result {
     for (final String name : source.getPropertyNames())
       copy.setProperty(name, source.getProperty(name));
     return copy;
+  }
+
+  /**
+   * Sets on {@code target} every binding of {@code source}, as {@link #copyBindings(Result, int)} copies them: for a join that
+   * merges the rows of its two sides, which bind different names.
+   */
+  public static void addBindings(final Result source, final ResultInternal target) {
+    if (source.getClass() == ResultInternal.class) {
+      final ResultInternal row = (ResultInternal) source;
+      if (row.content != null && !row.content.isEmpty()) {
+        addPlainBindings(row, target);
+        return;
+      }
+    }
+    for (final String name : source.getPropertyNames())
+      target.setProperty(name, source.getProperty(name));
+  }
+
+  private static void addPlainBindings(final ResultInternal row, final ResultInternal target) {
+    final Set<String> removed = row.tombstones;
+    for (final Map.Entry<String, Object> entry : row.content.entrySet()) {
+      if (removed != null && removed.contains(entry.getKey()))
+        // A removed binding is not a property of the row: getPropertyNames() leaves it out, and so does the copy
+        continue;
+      target.setProperty(entry.getKey(), toPropertyValue(entry.getValue()));
+    }
   }
 
   public ResultInternal(final Map<String, Object> map) {

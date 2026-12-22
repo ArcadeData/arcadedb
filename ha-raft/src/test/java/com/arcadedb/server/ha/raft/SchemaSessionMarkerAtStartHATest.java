@@ -20,15 +20,27 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
+import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #14592 at the start of a real HA server: a node whose previous run left the marker of a schema session reads it when it
@@ -96,5 +108,86 @@ class SchemaSessionMarkerAtStartHATest extends BaseRaftHATest {
 
     assertThat(awaitCountOn(restarted, TYPE, 10)).isEqualTo(10);
     assertClusterConsistency();
+  }
+
+  /**
+   * Issue #14339: a leader that dies once the schema without the type is on its disk, and before the entry of the drop is in the log.
+   * The type is gone from its copy alone, and from none of the others: it comes back with it. What the dead process leaves is copied at
+   * that moment, as the test cannot kill the JVM of the cluster, and put back before the restart.
+   */
+  @Test
+  void aLeaderKilledAfterPublishingADropLocallyIsResynced() throws Exception {
+    final int killed = requireLeaderIndex();
+    final Database leader = getServerDatabase(killed, getDatabaseName());
+    leader.getSchema().createDocumentType("Doomed").createProperty("id", Type.INTEGER);
+    leader.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Doomed", "id");
+    leader.transaction(() -> {
+      for (int i = 0; i < 10; i++)
+        leader.newDocument("Doomed").set("id", i).save();
+    });
+    for (int i = 0; i < getServerCount(); i++)
+      waitForReplicationIsCompleted(i);
+
+    final Path databases = Path.of(getServer(killed).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
+    final Path atTheKill = Files.createTempDirectory("killed-leader");
+    try {
+      FailPoints.arm(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED, point -> {
+        FailPoints.disarm(point);
+        copyDirectory(databases, atTheKill);
+        throw new FailPoints.FailPointException(point);
+      });
+      assertThatThrownBy(() -> leader.getSchema().dropType("Doomed")).hasStackTraceContaining(FailPoints.SCHEMA_AFTER_DROP_PUBLISHED);
+      getServer(killed).stop();
+
+      final Path copy = atTheKill.resolve(getDatabaseName());
+      assertThat(Files.readString(copy.resolve(LocalSchema.SCHEMA_FILE_NAME))).doesNotContain("Doomed");
+      assertThat(copy.resolve(DroppedFilesManifest.FILE_NAME)).exists();
+      assertThat(atTheKill.resolve(".raft").resolve(AppliedIndexFile.SCHEMA_SESSION_MARKER_PREFIX + getDatabaseName())).exists();
+      FileUtils.deleteRecursively(databases.toFile());
+      copyDirectory(atTheKill, databases);
+
+      final Set<String> staged = ConcurrentHashMap.newKeySet();
+      SnapshotInstaller.snapshotStagedForTesting = staged::add;
+      restartServer(killed);
+
+      final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
+      while ((!staged.contains(getDatabaseName()) || isDatabaseQuarantined(killed, getDatabaseName())) && System.nanoTime() < deadline)
+        Thread.sleep(100);
+      assertThat(staged).as("the copy was re-installed from the cluster").contains(getDatabaseName());
+      assertThat(isDatabaseQuarantined(killed, getDatabaseName())).as("resynced from the cluster").isFalse();
+
+      for (int server = 0; server < getServerCount(); server++) {
+        assertThat(awaitCountOn(server, "Doomed", 10)).as("server %d", server).isEqualTo(10);
+        assertThat(getServerDatabase(server, getDatabaseName()).getSchema().getIndexByName("Doomed[id]").countEntries())
+            .as("server %d", server).isEqualTo(10);
+        assertThat(Path.of(getServerDatabase(server, getDatabaseName()).getDatabasePath(), DroppedFilesManifest.FILE_NAME))
+            .as("server %d", server).doesNotExist();
+      }
+      assertClusterConsistency();
+    } finally {
+      FailPoints.disarmAll();
+      SnapshotInstaller.snapshotStagedForTesting = null;
+      FileUtils.deleteRecursively(atTheKill.toFile());
+    }
+  }
+
+  /** A WAL file retired meanwhile is left out, as its pages are on disk. */
+  private static void copyDirectory(final Path from, final Path to) {
+    try (final Stream<Path> files = Files.walk(from)) {
+      for (final Path file : files.toList()) {
+        final Path target = to.resolve(from.relativize(file).toString());
+        if (Files.isDirectory(file))
+          Files.createDirectories(target);
+        else
+          try {
+            Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
+          } catch (final NoSuchFileException e) {
+            if (!file.toString().endsWith(".wal"))
+              throw e;
+          }
+      }
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 }

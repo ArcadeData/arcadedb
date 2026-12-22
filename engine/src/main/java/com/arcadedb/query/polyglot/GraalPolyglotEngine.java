@@ -27,6 +27,7 @@ import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.SecurityUser;
 import com.arcadedb.utility.DedicatedThreadPool;
 import org.graalvm.polyglot.Context;
@@ -125,6 +126,8 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(DatabaseContext.DatabaseContextTL.class)//
       .denyAccess(SecurityDatabaseUser.class)//
       .denyAccess(SecurityUser.class)//
+      // USERS BELONG TO THE SERVER, NOT TO THE DATABASE A SCRIPT WORKS WITH
+      .denyAccess(SecurityManager.class)//
       // QUERY ENGINES: A SCRIPT RUNS STATEMENTS THROUGH database.command()/query(), NEVER THROUGH AN ENGINE INSTANCE
       .denyAccess(QueryEngine.class)//
       .denyAccess(QueryEngine.QueryEngineFactory.class)//
@@ -159,7 +162,18 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(Flushable.class, false)//
       .denyAccess(Closeable.class, false)//
       .denyAccess(AutoCloseable.class, false)//
+      // A PROXY THAT STANDS FOR A JAVA OBJECT (THE RECORD OF A TRIGGER) REACHES A HOST METHOD AS THAT OBJECT, NEVER AS THE PROXY
+      .targetTypeMapping(Value.class, Object.class, GraalPolyglotEngine::isHostBackedProxy,
+          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST)//
       .build();
+
+  private static boolean isHostBackedProxy(final Value value) {
+    return value.isProxyObject() && value.asProxyObject() instanceof HostBackedProxy;
+  }
+
+  private static Object hostObjectOfProxy(final Value value) {
+    return ((HostBackedProxy) value.asProxyObject()).hostObject();
+  }
 
   private GraalPolyglotEngine(final Database database, final Engine engine, final String language, final OutputStream output,
       final List<String> allowedPackages, final List<String> restrictedPackages, final long maxExecutionTimeMs) {
