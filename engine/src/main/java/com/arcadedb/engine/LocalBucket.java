@@ -1703,6 +1703,33 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * Whether {@code page}, the page of {@code rid} that {@link #pinRecordForDelete} just pinned, holds no record in the slot of
+   * {@code rid}: the slot is past the record count of the page, free, or deleted (issue #13190). Lets a delete through a handle
+   * to a record that is gone be refused before it writes anything, instead of by the physical delete, after the index entries,
+   * the EXTERNAL values and the edge lists of the image the handle carries were already cleaned up.
+   * <p>
+   * A slot the transaction's own image of the page has no record in, while the committed page has one (#12644), is not
+   * reported: the record is there, and the delete of it is refused further on as the retryable conflict it is. A slot whose
+   * content cannot be read is not reported either: what to do with a corrupted record is the delete's decision.
+   * <p>
+   * Reads the slot table and the size marker of a page already in hand: no allocation, no read recorded. The answer refuses
+   * the operation, so no write of the transaction can rest on it.
+   */
+  public boolean holdsNoRecordAt(final RID rid, final BasePage page) {
+    try {
+      final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
+      if (positionInPage < page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET)) {
+        final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
+        if (recordPositionInPage != 0 && (recordPositionInPage >= page.getContentSize() || page.readNumber(recordPositionInPage) != 0))
+          return false;
+      }
+    } catch (final Exception e) {
+      return false;
+    }
+    return !isRecordHiddenByOwnPageImage(rid);
+  }
+
+  /**
    * The {@link #hasRecordChangedSinceRead} answer for a record whose body is not in its own slot (#8985): a multi-page
    * record's head chunk, or a placeholder pointer. The record is assembled the way a read does, from the page just
    * pinned and the rest of it as the transaction sees it, and compared with the image the update started from.
@@ -4310,6 +4337,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * How many times a read of a multi-page record walks its chain again after the first walk: {@code arcadedb.txRetries}, read as the
+   * retries after the first run, so a negative value is no retry and the chain is always walked once. Bounded by the raw value, the
+   * read loops ran zero times for a negative one: a read through the transaction failed with "Failed to load multi-page record" and
+   * a read of the committed pages with a conflict, on every record larger than a page (#15574).
+   */
+  private int chainReadRetries() {
+    return Math.max(0, database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+  }
+
+  /**
    * The committed content of the multi-page record whose head chunk sits at {@code headSlot} of {@code headPageId},
    * assembled from the committed pages only and validated against one commit ({@link #assembleFromNewestCommitted}).
    * A record no attempt could assemble whole is in motion or broken: it is not reported as missing, which a caller
@@ -4322,8 +4359,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   private Binary committedMultiPageRecord(final RID rid, final PageId headPageId, final int headSlot, final long headMarker,
                                           final OffPagePages offPages) throws IOException {
-    final Binary content = assembleCommitted(headPageId, headSlot, headMarker,
-            database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES), offPages);
+    final Binary content = assembleCommitted(headPageId, headSlot, headMarker, chainReadRetries(), offPages);
     if (content != null && content != GAVE_UP_IN_MOTION)
       return content;
 
@@ -6895,7 +6931,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private Binary loadMultiPageRecord(final RID originalRID, BasePage firstPage, int recordPositionInPage,
                                      long recordMarker, int recordHeaderSize, final boolean headPinnedByThisRead) throws IOException {
-    final int maxRetries = database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+    final int maxRetries = chainReadRetries();
     final PageId firstPageId = firstPage.pageId;
     final int firstChunkSlot = (int) (originalRID.getPosition() % maxRecordsInPage);
     final TransactionContext walkTransaction = database.getTransactionIfExists();

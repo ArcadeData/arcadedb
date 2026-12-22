@@ -162,15 +162,26 @@ public class PeriodicCommit implements CypherProcedure {
 
   /** The sum of the single numeric column of every row the statement answers. */
   private static long numericResult(final Database database, final String statement, final Map<String, Object> params) {
+    return consumeRows(database, statement, params, NAME, true);
+  }
+
+  /**
+   * Runs the statement and consumes its rows: answers the sum of the single numeric column of every row when {@code numeric}, and 0 after dropping them otherwise.
+   *
+   * @param procedure the name a refusal is reported under
+   */
+  static long consumeRows(final Database database, final String statement, final Map<String, Object> params, final String procedure, final boolean numeric) {
     long sum = 0;
     try (final ResultSet rs = database.command("opencypher", statement, params)) {
       while (rs.hasNext()) {
         final Result row = rs.next();
+        if (!numeric)
+          continue;
         final List<String> names = List.copyOf(row.getPropertyNames());
         if (names.size() != 1)
-          throw new CommandSemanticException(NAME + "(): the statement must answer a single column, got " + names);
+          throw new CommandSemanticException(procedure + "(): the statement must answer a single column, got " + names);
         if (!(row.getProperty(names.getFirst()) instanceof Number number))
-          throw new CommandSemanticException(NAME + "(): the statement must answer a number");
+          throw new CommandSemanticException(procedure + "(): the statement must answer a number");
         sum += number.longValue();
       }
     }

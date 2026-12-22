@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.query.sql.parser.FieldMatchPathItem;
 import com.arcadedb.query.sql.parser.MultiMatchPathItem;
 
@@ -258,8 +259,11 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     return true;
   }
 
+  /** Parallel lightweight edges of one type over the same ordered pair share their RID but are two edges (issue #14858). */
   private static Object keyOf(final Document vertex) {
     final RID rid = vertex.getIdentity();
+    if (rid instanceof LightEdgeRID light)
+      return light.distinctKey();
     return rid != null ? rid : vertex;
   }
 

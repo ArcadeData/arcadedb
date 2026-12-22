@@ -32,6 +32,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
@@ -296,8 +297,28 @@ public class AlterTypeStatement extends DDLStatement {
 
     // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
     // the statement held one property rather than a list (issue #7920).
-    for (final Item item : items)
+    // The CUSTOM items next to each other are set together, in one copy of the type's map and one schema frame: set one by one, each
+    // copied the values before it and saved the schema, under the write lock (#14831). A later item sees them all applied
+    Map<String, Object> customRun = null;
+    for (final Item item : items) {
+      if (item.property == null) {
+        if (customRun == null)
+          customRun = new LinkedHashMap<>();
+        final String key = item.customKey.getStringValue();
+        final Object value = item.customValue != null ? PropertyAttributeValues.evaluateConstant(item.customValue, context) : null;
+        // A key written twice takes its last value, as setting them one by one did
+        customRun.put(key, value);
+        result.setProperty("custom", key + "=" + value);
+        continue;
+      }
+      if (customRun != null) {
+        setCustomValues(type, customRun);
+        customRun = null;
+      }
       applyItem(context, type, item, result);
+    }
+    if (customRun != null)
+      setCustomValues(type, customRun);
 
     if (lightweightRequested != null || uniqueRequested != null) {
       // An edge type: refused above, before the items, when it is not one
@@ -499,6 +520,15 @@ public class AlterTypeStatement extends DDLStatement {
     return added.contains(name) || (!released.contains(name) && schema.existsBucket(name));
   }
 
+  /** Sets {@code values} on {@code type}, all in one step when the type can take them together (#14831). */
+  private static void setCustomValues(final DocumentType type, final Map<String, Object> values) {
+    if (type instanceof LocalDocumentType local)
+      local.setCustomValues(values);
+    else
+      for (final Map.Entry<String, Object> entry : values.entrySet())
+        type.setCustomValue(entry.getKey(), entry.getValue());
+  }
+
   /**
    * Applies one {@code alterTypeItem} to {@code type}, recording what it did on {@code result}.
    * <p>
@@ -510,17 +540,7 @@ public class AlterTypeStatement extends DDLStatement {
    */
   private void applyItem(final CommandContext context, final DocumentType type, final Item item,
       final ResultInternal result) {
-    if (item.property == null) {
-      // The CUSTOM arm: no named property, a key/value pair instead.
-      Object value = null;
-      if (item.customValue != null)
-        value = PropertyAttributeValues.evaluateConstant(item.customValue, context);
-
-      type.setCustomValue(item.customKey.getStringValue(), value);
-      result.setProperty("custom", item.customKey.getStringValue() + "=" + value);
-      return;
-    }
-
+    // The CUSTOM arm (no named property, a key/value pair instead) is set by the caller, with the CUSTOM items next to it
     switch (item.property.toLowerCase(Locale.ENGLISH)) {
     case "name":
       final String newTypeName = item.identifierValue.getStringValue();

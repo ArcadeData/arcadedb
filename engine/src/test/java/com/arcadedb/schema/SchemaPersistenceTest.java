@@ -817,14 +817,18 @@ class SchemaPersistenceTest {
     }
 
     /**
-     * The deferral belongs to the thread running the DDL. A transaction ending on another thread while the DDL is in
-     * flight is not the DDL's to write, and must not be left to it either.
+     * A save that another thread asks for while a DDL is in flight, here the one of a transaction end, could write a
+     * half-changed schema, which a crash would leave on disk (issue #14339). It writes nothing: the DDL owes it, and writes
+     * it before it ends, with its own save.
      */
     @Test
-    void aTransactionEndingOnAnotherThreadIsNotDeferredToThisThreadsDdl() throws Exception {
+    void theSaveOfATransactionEndingOnAnotherThreadIsWrittenByTheOpenDdl() throws Exception {
       final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
       final CountDownLatch insideTheDdl = new CountDownLatch(1);
       final CountDownLatch release = new CountDownLatch(1);
+      final Path schemaFile = schema.getConfigurationFile().toPath();
+      final long before = schema.getVersion();
+      final byte[] fileBefore = Files.readAllBytes(schemaFile);
 
       final Thread ddl = new Thread(() -> schema.recordFileChanges(() -> {
         insideTheDdl.countDown();
@@ -837,14 +841,16 @@ class SchemaPersistenceTest {
         // THE FRAME MARKED THE SCHEMA DIRTY ON ENTRY
         assertThat(schema.isDirty()).isTrue();
 
-        final long before = schema.getVersion();
         schema.saveConfigurationAtTransactionEnd();
-        assertThat(schema.getVersion()).as("written by this thread, not left to the other thread's DDL").isEqualTo(before + 1);
+        assertThat(schema.getVersion()).as("nothing written while the DDL is open").isEqualTo(before);
+        assertThat(Files.readAllBytes(schemaFile)).isEqualTo(fileBefore);
+        assertThat(schema.isDirty()).isTrue();
       } finally {
         release.countDown();
         ddl.join(TimeUnit.SECONDS.toMillis(30));
       }
       assertThat(ddl.isAlive()).isFalse();
+      assertThat(schema.getVersion()).as("one save in total").isEqualTo(before + 1);
       assertThat(schema.isDirty()).isFalse();
     }
 

@@ -33,6 +33,7 @@ import com.arcadedb.integration.importer.ImporterTransactions;
 import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
@@ -48,6 +49,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -110,6 +112,7 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
       // THE LINES THAT WERE READ NAME VERTICES THAT WERE NOT: THE READER REFUSES AN EDGE WHOSE SOURCE IT NEVER SAW
       final long droppedEdges = cutShort ? dropEdgesOfMissingVertices(lines) : 0;
 
+      plainMapsForMissingDocumentTypes(lines, database);
       completeIncomingEdges(lines);
 
       // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one
@@ -325,6 +328,144 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   }
 
   /**
+   * Drops the {@code @type} and {@code @cat} entries of every embedded document whose type the target database does not have,
+   * so it is imported as a plain map, as the GraphML import does (issue #14894).
+   * <p>
+   * The export writes an embedded document as the map {@code toMap(true)} answers (issue #13043), {@code @type} included, but
+   * GraphSON carries no schema. Set on a vertex or an edge, a map with an {@code @type} entry is turned into an embedded document
+   * of that type, so a type the target lacks failed the whole import with "Type with name '...' was not found". Only the maps the
+   * engine turns into a document are looked at: a property value, and the values of such a map (a nested document). A map in a
+   * list, or the value of a plain map, is stored as it is and left as it is. A type the target has is left alone, so the map still
+   * becomes an embedded document of it. Only the lines that change are written back.
+   */
+  static void plainMapsForMissingDocumentTypes(final List<String> lines, final DatabaseInternal database) {
+    final Predicate<String> typeExists = database.getSchema()::existsType;
+    for (int n = 0; n < lines.size(); n++) {
+      final String line = lines.get(n);
+      if (!mayHoldEmbeddedDocument(line))
+        continue;
+      final JSONObject element = new JSONObject(line);
+      if (plainMapsForMissingDocumentTypes(element, typeExists))
+        lines.set(n, element.toString());
+    }
+  }
+
+  /** {@link #plainMapsForMissingDocumentTypes(List, DatabaseInternal)} for one parsed line. Returns whether it changed. */
+  private static boolean plainMapsForMissingDocumentTypes(final JSONObject element, final Predicate<String> typeExists) {
+    boolean changed = plainPropertyValues(element.getJSONObject("properties", null), true, typeExists);
+    for (final String direction : new String[] { "outE", "inE" }) {
+      final JSONObject edges = element.getJSONObject(direction, null);
+      if (edges != null)
+        for (final String label : edges.keySet()) {
+          final JSONArray entries = edges.getJSONArray(label, null);
+          if (entries != null)
+            for (int i = 0; i < entries.length(); i++)
+              if (entries.get(i) instanceof JSONObject edge)
+                changed |= plainPropertyValues(edge.getJSONObject("properties", null), false, typeExists);
+        }
+    }
+    return changed;
+  }
+
+  /**
+   * Whether the text of {@code line} can hold a map with an {@code @type} entry. A typed map writes its {@code "@type"} key as a
+   * list item, followed by a comma; an untyped file has no {@code "@value"} wrappers at all.
+   */
+  private static boolean mayHoldEmbeddedDocument(final String line) {
+    return hasTypeKeyAsListItem(line) || (!line.contains("\"@value\"") && line.contains("\"@type\""));
+  }
+
+  /** The names and the aliases of the types the database has now. */
+  private static Set<String> typeNames(final DatabaseInternal database) {
+    final Set<String> names = new HashSet<>();
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      names.add(type.getName());
+      names.addAll(type.getAliases());
+    }
+    return names;
+  }
+
+  /**
+   * Whether {@code line} holds the text {@code "@type"} followed by a comma, whitespace allowed in between: the key of a typed
+   * {@code g:Map}, whose {@code @value} is the flat list of its keys and values. The {@code "@type"} key of a typed value wrapper
+   * is followed by a colon instead, so the lines with no typed map are skipped without being parsed, whoever wrote the file.
+   */
+  static boolean hasTypeKeyAsListItem(final String line) {
+    final int length = line.length();
+    for (int i = line.indexOf("\"@type\""); i > -1; i = line.indexOf("\"@type\"", i + 1)) {
+      int next = i + 7;
+      while (next < length && Character.isWhitespace(line.charAt(next)))
+        ++next;
+      if (next < length && line.charAt(next) == ',')
+        return true;
+    }
+    return false;
+  }
+
+  /** A vertex property is a list of {@code {id, value}} entries, an edge property is the value itself. */
+  private static boolean plainPropertyValues(final JSONObject properties, final boolean vertex, final Predicate<String> typeExists) {
+    if (properties == null)
+      return false;
+    boolean changed = false;
+    for (final String name : properties.keySet()) {
+      final Object value = properties.get(name);
+      if (vertex && value instanceof JSONArray entries) {
+        for (int i = 0; i < entries.length(); i++)
+          if (entries.get(i) instanceof JSONObject entry)
+            changed |= plainDocument(entry.has("value") ? entry.get("value") : entry, typeExists);
+      } else
+        changed |= plainDocument(value, typeExists);
+    }
+    return changed;
+  }
+
+  /**
+   * {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a typed {@code g:Map} or, in an
+   * untyped file, a JSON object. Its values sit there too when it has an {@code @type} entry.
+   */
+  private static boolean plainDocument(final Object value, final Predicate<String> typeExists) {
+    if (!(value instanceof JSONObject json))
+      return false;
+
+    if (!json.has("@value")) {
+      // UNTYPED: THE OBJECT IS THE MAP
+      if (!(json.opt("@type") instanceof String typeName))
+        return false;
+      boolean changed = false;
+      if (!typeExists.test(typeName)) {
+        json.remove("@type");
+        json.remove("@cat");
+        changed = true;
+      }
+      for (final String key : json.keySet())
+        changed |= plainDocument(json.get(key), typeExists);
+      return changed;
+    }
+
+    // TYPED: ONLY A g:Map, WHOSE "@value" IS THE FLAT LIST OF ITS KEYS AND VALUES
+    if (!"g:Map".equals(json.opt("@type")) || !(json.opt("@value") instanceof JSONArray pairs))
+      return false;
+    String typeName = null;
+    for (int i = 0; i + 1 < pairs.length(); i += 2)
+      if ("@type".equals(pairs.get(i)) && pairs.get(i + 1) instanceof String name)
+        typeName = name;
+    if (typeName == null)
+      return false;
+
+    boolean changed = false;
+    if (!typeExists.test(typeName))
+      for (int i = (pairs.length() & ~1) - 2; i >= 0; i -= 2)
+        if ("@type".equals(pairs.get(i)) || "@cat".equals(pairs.get(i))) {
+          pairs.remove(i + 1);
+          pairs.remove(i);
+          changed = true;
+        }
+    for (int i = 1; i < pairs.length(); i += 2)
+      changed |= plainDocument(pairs.get(i), typeExists);
+    return changed;
+  }
+
+  /**
    * Custom import method that handles GraphSON files with non-RID vertex IDs.
    * <p>
    * This method:
@@ -423,9 +564,14 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   private void createVertices(final String firstLine, final BufferedReader reader, final long limit,
       final DatabaseInternal database, final Map<Object, RID> idMapping, final List<EdgeData> pendingEdges,
       final ImporterContext context) {
+    // The types the target had before the import, which creates a type for every label it meets: an embedded document of a type
+    // the target lacks is a plain map on every line, not only on those read before a vertex type took the same name
+    final Set<String> typesBefore = typeNames(database);
     long read = 0;
     for (String line = firstLine; line != null; line = readNextLine(reader)) {
       final JSONObject vertexJson = new JSONObject(line);
+      if (mayHoldEmbeddedDocument(line))
+        plainMapsForMissingDocumentTypes(vertexJson, typesBefore::contains);
       final Object originalId = vertexJson.get("id");
       final String label = vertexJson.getString("label", "vertex");
 
