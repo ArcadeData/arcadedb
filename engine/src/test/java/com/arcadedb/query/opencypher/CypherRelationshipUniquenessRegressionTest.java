@@ -19,6 +19,8 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -27,6 +29,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1340,6 +1343,126 @@ class CypherRelationshipUniquenessRegressionTest {
         while (rs.hasNext()) {
           final Result row = rs.next();
           rows.add(row.getProperty("k") + "/" + row.getProperty("l"));
+        }
+      }
+      return rows;
+    }
+  }
+
+  /**
+   * Regression tests for GitHub issue #15768: two hops over the types K1 and K2 can walk one relationship when its type extends both,
+   * although neither type extends the other. The optimizer and the count push-downs took the two hops for disjoint and answered
+   * matches that walk the relationship twice.
+   */
+  @Nested
+  class RelationshipOfATypeThatExtendsTheTypesOfTwoHops extends TestHelper {
+    @Override
+    protected void beginTest() {
+      for (final String type : new String[] { "VERTEX TYPE N", "EDGE TYPE K1", "EDGE TYPE K2", "EDGE TYPE E", "EDGE TYPE R" })
+        database.command("sql", "CREATE " + type);
+    }
+
+    // Issue #15768
+    @Test
+    void twoHopsDoNotShareIt() {
+      createBoth();
+      createGraph();
+      assertGraphRows();
+    }
+
+    // Issue #15768
+    @Test
+    void twoHopsDoNotShareItThroughAView() {
+      createBoth();
+      createGraph();
+      final GraphAnalyticalView view = GraphAnalyticalView.builder(database).withName("commonSubtype").build();
+      try {
+        assertGraphRows();
+      } finally {
+        view.drop();
+      }
+    }
+
+    // Issue #15768
+    @Test
+    void theTypeCanExtendThemThroughOthers() {
+      database.command("sql", "CREATE EDGE TYPE S1 EXTENDS K1");
+      database.command("sql", "CREATE EDGE TYPE BOTH EXTENDS S1, K2");
+      createGraph();
+      assertGraphRows();
+    }
+
+    // Issue #15768
+    @Test
+    void aTypeCreatedAfterThePlanCounts() {
+      final String query = "MATCH (a:N)-[:K1]->(b:N)-[:K2]->(c:N) RETURN a.id, b.id, c.id";
+      final String count = "MATCH (a:N)-[:K1]->(b:N)-[:K2]->(c:N) RETURN count(*)";
+      database.transaction(() -> database.command("opencypher", "CREATE (:N {id: 2})-[:K1]->(:N {id: 1})-[:K2]->(:N {id: 3})").close());
+      for (int i = 0; i < 3; i++) {
+        assertThat(rows(query)).containsExactly("2-1-3");
+        assertThat(rows(count)).containsExactly("1");
+      }
+      createBoth();
+      database.transaction(() -> database.command("opencypher", "MATCH (n:N {id: 1}) CREATE (n)-[:BOTH]->(n)").close());
+      assertThat(rows(query)).containsExactlyInAnyOrder("1-1-3", "2-1-1", "2-1-3");
+      assertThat(rows(count)).containsExactly("3");
+    }
+
+    // Issue #15768
+    @Test
+    void theHopsOfACountWithANegatedPatternDoNotShareIt() {
+      final String end = "(a:N)-[:E]->(b:N)<-[:E]-(c:N)-[:R]->(d:N) WHERE NOT (a)-[:E]->(c) AND a <> c";
+      final String middle = "(a:N)<-[:E]-(b:N)<-[:R]-(c:N)-[:E]->(d:N) WHERE NOT (c)-[:E]->(a) AND a <> d";
+      database.command("sql", "CREATE EDGE TYPE ER EXTENDS E, R");
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (:N {id: 1})-[:E]->(b:N {id: 2})<-[:ER]-(:N {id: 3}), (b)-[:E]->(:N {id: 4})").close());
+      // 3-2 is the one relationship of 3: it would have to be the second hop and the third, or the middle hop and the last
+      assertRows(end);
+      assertRows(middle);
+      database.transaction(() -> database.command("opencypher", "MATCH (c:N {id: 3}) CREATE (c)-[:R]->(:N {id: 5})").close());
+      assertRows(end, "1-2-3-5");
+      assertRows(middle);
+    }
+
+    private void createBoth() {
+      database.command("sql", "CREATE EDGE TYPE BOTH EXTENDS K1, K2");
+    }
+
+    /** A loop on 1 of both types, 2-1 of the first type and 1-3 of the second, and 5-6 of both types apart from them. */
+    private void createGraph() {
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (one:N {id: 1})-[:BOTH]->(one), (:N {id: 2})-[:K1]->(one)-[:K2]->(:N {id: 3}),
+            (:N {id: 5})-[:BOTH]->(:N {id: 6})""").close());
+    }
+
+    private void assertGraphRows() {
+      assertRows("(a:N)-[:K1]->(b:N)-[:K2]->(c:N)", "1-1-3", "2-1-1", "2-1-3");
+      assertRows("(a:N)-[:K1|E]->(b:N)-[:K2|R]->(c:N)", "1-1-3", "2-1-1", "2-1-3");
+      assertRows("(a:N)-[:K2]->(b:N)-[:K1]->(c:N)");
+      // 5-6 would be walked there and back
+      assertRows("(a:N)-[:K1]->(b:N)<-[:K2]-(c:N)", "2-1-1");
+      assertRows("(a:N)-[:K1]->(b:N), (c:N)-[:K2]->(d:N) WHERE a.id = 5 AND c.id = 5");
+      assertRows("(a:N)-[:K1]->(b:N), (c:N)-[:K2]->(d:N) WHERE a.id = 5 AND c.id = 1", "5-6-1-1", "5-6-1-3");
+    }
+
+    /** The pattern has these matches, one string of node ids each, on both paths, and as many when they are only counted. */
+    private void assertRows(final String pattern, final String... expected) {
+      final String nodes = pattern.contains("(d:N)") ? "a.id, b.id, c.id, d.id" : "a.id, b.id, c.id";
+      assertThat(rows("MATCH " + pattern + " RETURN " + nodes)).as(pattern).containsExactlyInAnyOrder(expected);
+      assertThat(rows("MATCH " + pattern + " RETURN count(*)")).as("count of " + pattern).containsExactly("" + expected.length);
+      BothPaths.assertBothPathsAgree(database, "MATCH " + pattern + " RETURN " + nodes, Map.of());
+      BothPaths.assertBothPathsAgree(database, "MATCH " + pattern + " RETURN count(*)", Map.of());
+    }
+
+    private List<String> rows(final String query) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final List<String> values = new ArrayList<>();
+          for (final String name : row.getPropertyNames())
+            values.add(String.valueOf(row.<Object>getProperty(name)));
+          rows.add(String.join("-", values));
         }
       }
       return rows;

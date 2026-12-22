@@ -609,15 +609,15 @@ class CypherLabelMatchingRegressionTest {
      * The merged-label gate declines a plan in which a pattern node no relationship reaches has no label, and so does the planner
      * gate one step earlier. An unlabelled node a relationship reaches is admitted by both (issue #11904), and the optimizer
      * plans it when a labelled node offers the pattern an index to start from, reaching the unlabelled one by an expansion that
-     * accepts any vertex. Started from a scan of a whole label, a pattern with no labelled node, or one with a lone unlabelled
-     * node, it keeps the ordinary pipeline.
+     * accepts any vertex. A pattern with no labelled node starts from a scan of every vertex (issue #15730), any other from
+     * the index or the scan of a labelled one.
      */
     @Test
-    void anUnlabelledNodeIsPlannedByTheOptimizerOnlyFromAnIndex() {
-      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->(b) RETURN b.k")).contains("Traditional Execution");
-      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->() RETURN a.k")).contains("Traditional Execution");
-      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) RETURN b.k")).contains("Traditional Execution");
-      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b) RETURN b.k")).contains("Traditional Execution");
+    void anUnlabelledNodeIsPlannedByTheOptimizer() {
+      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->(b) RETURN b.k")).contains("NodeByLabelScan(a:Person)");
+      assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->() RETURN a.k")).contains("NodeByLabelScan(a:Person)");
+      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) RETURN b.k")).contains("NodeByLabelScan(b:Person)");
+      assertThat(explainOf("MATCH (a)-[:KNOWS]->(b) RETURN b.k")).contains("Cost-Based Query Optimizer").contains("AllNodesScan(a)");
       assertThat(explainOf("MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b.k")).contains("Cost-Based Query Optimizer");
 
       database.command("sql", "CREATE PROPERTY Person.k STRING");
@@ -626,7 +626,8 @@ class CypherLabelMatchingRegressionTest {
       assertThat(explainOf("MATCH (a)-[:KNOWS]->(b:Person) WHERE b.k < 'p3' RETURN a.k")).contains("Cost-Based Query Optimizer")
           .contains("NodeIndexRangeScan(b:Person)");
       assertThat(rowCountOf("MATCH (a)-[:KNOWS]->(b:Person) WHERE b.k < 'p3' RETURN a.k")).isEqualTo(2);
-      assertThat(explainOf("MATCH (a:Person {k: 'p1'})-[:KNOWS]->(b), (c) RETURN b.k")).contains("Traditional Execution");
+      assertThat(explainOf("MATCH (a:Person {k: 'p1'})-[:KNOWS]->(b), (c) RETURN b.k")).contains("Cost-Based Query Optimizer")
+          .contains("NodeIndexSeek(a:Person)").contains("AllNodesScan(c)");
     }
 
     // Regression: #6322

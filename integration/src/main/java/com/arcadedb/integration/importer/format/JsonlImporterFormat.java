@@ -58,7 +58,9 @@ import com.arcadedb.integration.misc.ValueTypeHints;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
@@ -468,6 +470,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                   // still the export's to restore - it is not something the builder can know.
                   if (property.has("custom")) {
                     final JSONObject custom = property.getJSONObject("custom");
+                    // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
+                    final Property existing = docType.getProperty(propertyName);
+                    final Map<String, Object> values = new LinkedHashMap<>();
                     for (final String key : custom.keySet()) {
                       if (docType instanceof LocalTimeSeriesType && "role".equalsIgnoreCase(key)) {
                         // Exported from a database written before issue #7567, where ALTER PROPERTY ... CUSTOM role
@@ -479,8 +484,13 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                                 + "from the type definition, not from property metadata", typeName, propertyName);
                         continue;
                       }
-                      docType.getProperty(propertyName).setCustomValue(key, custom.get(key));
+                      values.put(key, custom.get(key));
                     }
+                    if (existing instanceof LocalProperty local)
+                      local.setCustomValues(values, null);
+                    else
+                      for (final Map.Entry<String, Object> value : values.entrySet())
+                        existing.setCustomValue(value.getKey(), value.getValue());
                   }
                   if (docType instanceof LocalTimeSeriesType)
                     restoreTimeSeriesColumnConstraints(typeName, propertyName, docType.getProperty(propertyName), property);
@@ -618,8 +628,15 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
           if (type.has("custom")) {
             final JSONObject custom = type.getJSONObject("custom");
-            for (final String key : custom.keySet())
-              docType.setCustomValue(key, custom.get(key));
+            // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
+            if (docType instanceof LocalDocumentType local) {
+              final Map<String, Object> values = new LinkedHashMap<>();
+              for (final String key : custom.keySet())
+                values.put(key, custom.get(key));
+              local.setCustomValues(values);
+            } else
+              for (final String key : custom.keySet())
+                docType.setCustomValue(key, custom.get(key));
           }
         });
 

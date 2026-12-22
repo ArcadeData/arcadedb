@@ -229,8 +229,12 @@ public abstract class CreateTypeAbstractStatement extends DDLStatement {
         type.addSuperType(c);
 
       // Inside the same take-back: setting a value is a schema change of its own, and one that is refused leaves the type behind too
-      for (final Map.Entry<String, Object> entry : custom.entrySet())
-        type.setCustomValue(entry.getKey(), entry.getValue());
+      // All of them in one copy of the type's map: set one by one, each copies the values before it, under the write lock (#14831)
+      if (type instanceof LocalDocumentType local)
+        local.setCustomValues(custom);
+      else
+        for (final Map.Entry<String, Object> entry : custom.entrySet())
+          type.setCustomValue(entry.getKey(), entry.getValue());
     } catch (final RuntimeException e) {
       try {
         for (final Bucket bucket : new ArrayList<>(type.getBuckets(false)))

@@ -80,8 +80,13 @@ class Issue8749BoltProductionErrorConcealmentIT extends BaseBoltServerTest {
     assertThat(failure.message()).isEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
   }
 
+  /**
+   * A statement that does not parse is the refusal of the client's own text, which is answered in every mode since #15765 (see
+   * {@link Issue15765BoltProductionCompileErrorsIT}). It is the one engine message production keeps: what fails while a statement
+   * runs, a duplicated key above, stays concealed.
+   */
   @Test
-  void syntaxErrorKeepsItsCodeButNotItsTextInProductionMode() throws Exception {
+  void syntaxErrorKeepsItsCodeAndItsTextInProductionMode() throws Exception {
     final BoltWireConnection.Summary failure = withMode("production", () -> {
       try (final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName())) {
         bolt.run("MATCH (n:" + TYPE + " {k: '" + SECRET + "'}) RETURN n ORDER BY");
@@ -90,8 +95,8 @@ class Issue8749BoltProductionErrorConcealmentIT extends BaseBoltServerTest {
     });
 
     assertThat(failure.signature()).isEqualTo(BoltMessage.FAILURE);
-    assertThat(failure.code()).startsWith("Neo.ClientError.Statement.");
-    assertThat(failure.message()).isEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
+    assertThat(failure.code()).isEqualTo(BoltErrorCodes.SYNTAX_ERROR);
+    assertThat(failure.message()).startsWith("Syntax error at line 1:").isNotEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
   }
 
   /** Text Bolt words itself about the request is what the client needs to fix it, and stays in production. */
