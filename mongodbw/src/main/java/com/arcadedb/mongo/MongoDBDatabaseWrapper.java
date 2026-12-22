@@ -2273,6 +2273,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * path, so the order cannot change the result.
    */
   private void applyOperatorsToDocument(final MutableDocument record, final Document u) {
+    // Asked of the document as it is stored, before any operator: an update that sets an element past the end of an array fills the
+    // ones in between with nulls, and another path of the same update may go through one of those
+    for (final String op : new String[] { "$set", "$inc" })
+      if (u.get(op) instanceof Document operand)
+        for (final String path : operand.keySet())
+          requireNoStoredNull(record, path);
+
     for (final Map.Entry<String, Object> entry : u.entrySet()) {
       final String op = entry.getKey();
       final Document operand = (Document) entry.getValue();
@@ -2299,6 +2306,19 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
+   * Refuses a path that goes through a stored {@code null}, as MongoDB does: a null is a value, and a field cannot be created in it
+   * without destroying it, where the documents on the way that are missing are created.
+   */
+  private static void requireNoStoredNull(final MutableDocument record, final String path) {
+    for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1))
+      if (getPath(record, path.substring(0, dot)) == null) {
+        final int next = path.indexOf('.', dot + 1);
+        throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable",
+            "Cannot create field '" + path.substring(dot + 1, next < 0 ? path.length() : next) + "' in an element of type null");
+      }
+  }
+
+  /**
    * Sets a value on a possibly dotted path, creating the embedded documents on the way like MongoDB's {@code $set}. An embedded
    * map of the record is never modified in place: it is copied, so the record sees a changed property.
    */
@@ -2308,16 +2328,16 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       record.set(path, value);
     else {
       final String head = path.substring(0, dot);
-      record.set(head, setNested(record.get(head), record.has(head), path, dot + 1, value));
+      record.set(head, setNested(record.get(head), path, dot + 1, value));
     }
   }
 
   /**
    * Sets {@code value} at the fields of {@code path} from offset {@code from}: the path is read in place, never copied from field to
-   * field. {@code present} tells a {@code container} that is stored as {@code null} from one that is missing.
+   * field.
    */
   @SuppressWarnings("unchecked")
-  private static Object setNested(final Object container, final boolean present, final String path, final int from, final Object value) {
+  private static Object setNested(final Object container, final String path, final int from, final Object value) {
     final int dot = path.indexOf('.', from);
     final String head = dot < 0 ? path.substring(from) : path.substring(from, dot);
 
@@ -2329,14 +2349,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       final List<Object> copy = new ArrayList<>(list);
       while (copy.size() <= index)
         copy.add(null);
-      copy.set(index, dot < 0 ? value : setNested(copy.get(index), index < list.size(), path, dot + 1, value));
+      copy.set(index, dot < 0 ? value : setNested(copy.get(index), path, dot + 1, value));
       return copy;
     }
 
-    requireEmbedded(container, present, head);
+    requireEmbedded(container, head);
     final Map<Object, Object> copy = copyOfEmbedded(container);
     final Object key = keyNamed(copy, head);
-    copy.put(key, dot < 0 ? value : setNested(copy.get(key), copy.containsKey(key), path, dot + 1, value));
+    copy.put(key, dot < 0 ? value : setNested(copy.get(key), path, dot + 1, value));
     return copy;
   }
 
@@ -2440,20 +2460,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   }
 
   /**
-   * MongoDB refuses to create a field below a scalar, a null or an array (with a non-numeric key) instead of replacing it: doing so
-   * here would silently destroy the stored value. A value that is not there is created. The refusal names the kind of the stored
-   * value, never the value: the text reaches the client in production mode too, and the value is stored data.
-   *
-   * @param present whether {@code container} is stored: a stored {@code null} is a value a field cannot be created in, where a field
-   *                that is missing reads {@code null} as well and is created
+   * MongoDB refuses to create a field below a scalar or an array (with a non-numeric key) instead of replacing it: doing so
+   * here would silently destroy the stored value. The refusal names the kind of the stored value, never the value: the text reaches
+   * the client in production mode too, and the value is stored data.
    */
-  private static void requireEmbedded(final Object container, final boolean present, final String field) {
-    if (container == null) {
-      if (present)
-        throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable", "Cannot create field '" + field + "' in an element of type null");
-      return;
-    }
-    if (!isEmbedded(container)) {
+  private static void requireEmbedded(final Object container, final String field) {
+    if (container != null && !isEmbedded(container)) {
       final Object value = MongoBsonValues.isTagged(container) ? MongoBsonValues.toBson(container) : container;
       throw new MongoServerError(PATH_NOT_VIABLE, "PathNotViable",
           "Cannot create field '" + field + "' in an element of type " + (value instanceof List ? "array" : value.getClass().getSimpleName()));

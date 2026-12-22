@@ -100,6 +100,19 @@ class MongoUpdatePathThroughNullTest extends BaseMongoServerTest {
     assertThat(stored).containsEntry("t", null);
   }
 
+  /** The nulls that fill an array up to an element the same update sets are not stored values, whatever the order of the paths. */
+  @Test
+  void aPathThroughAnElementTheSameUpdateFilledIsNotRefused() {
+    collection.updateOne(new Document("_id", 1), Document.parse("{$set: {'arr.5': 1, 'arr.3.x': 2}, $inc: {'arr.2.y': 3}}"));
+
+    final List<?> arr = collection.find(new Document("_id", 1)).first().get("arr", List.class);
+    assertThat(arr).hasSize(6);
+    assertThat(((Document) arr.get(2)).get("y")).isEqualTo(3);
+    assertThat(((Document) arr.get(3)).get("x")).isEqualTo(2);
+    assertThat(arr.get(4)).isNull();
+    assertThat(arr.get(5)).isEqualTo(1);
+  }
+
   @Test
   void aNullIsStillReplacedWhenThePathEndsAtIt() {
     collection.updateOne(new Document("_id", 1), Document.parse("{$set: {t: {x: 1}, 'n.x': 5}}"));
