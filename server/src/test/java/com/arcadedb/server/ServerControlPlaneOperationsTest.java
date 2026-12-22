@@ -1048,10 +1048,16 @@ class ServerControlPlaneOperationsTest {
     }
 
     @Test
-    void importDatabaseKeepsTheDatabaseWhenTheInstallIsCommitted() {
+    void importDatabaseLoadsTheDataWhenTheCreationIsCommitted(@TempDir final Path directory) throws IOException {
+      final Path csv = Files.writeString(directory.resolve("people.csv"), "id,name\n1,Jay\n2,Joe\n");
       failInstallWith(new TransactionCommittedRemotelyException("committed by the majority"));
-      assertThatThrownBy(this::importDatabase).isSameAs(installFailure);
-      assertThat(server.existsDatabase(TARGET)).isTrue();
+
+      final JSONObject report = controlPlane.importDatabase(TARGET, "file://" + csv.toAbsolutePath(),
+          ServerControlPlane.ProgressListener.NOOP);
+
+      assertThat(report).isNotNull();
+      final Database imported = server.getDatabaseForOperator(TARGET);
+      assertThat(imported.getSchema().getTypes().stream().mapToLong(t -> imported.countType(t.getName(), false)).sum()).isEqualTo(2);
     }
 
     @Test
@@ -1069,7 +1075,7 @@ class ServerControlPlaneOperationsTest {
       controlPlane.restoreBackup(SOURCE, archive.getFileName().toString(), TARGET, true, ServerControlPlane.ProgressListener.NOOP);
     }
 
-    /** The import never starts: the install fails first, so the source does not have to be importable. */
+    /** Not a source the importer can read: an import that starts fails in the importer, one that does not in the install. */
     private void importDatabase() {
       controlPlane.importDatabase(TARGET, "file://" + archive.toAbsolutePath(), ServerControlPlane.ProgressListener.NOOP);
     }
@@ -1109,7 +1115,8 @@ class ServerControlPlaneOperationsTest {
     }
 
     private void assertOutcomeUnknown(final ThrowingCallable command) {
-      assertThatThrownBy(command).isInstanceOf(TransactionOutcomeUnknownException.class).hasCause(installFailure)
+      assertThatThrownBy(command).isInstanceOf(TransactionOutcomeUnknownException.class).hasNoCause()
+          .hasSuppressedException(installFailure)
           .hasMessageContaining("'" + TARGET + "'").hasMessageContaining("unknown").hasMessageContaining("is kept")
           .hasMessageContaining("before retrying");
     }
