@@ -19,6 +19,8 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -66,6 +68,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -212,7 +215,8 @@ final class MatchStepBuilder {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
       // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
       if (startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
-          || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables)) {
+          || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables,
+          context)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
           pathPatternsCopied = true;
@@ -1485,15 +1489,15 @@ final class MatchStepBuilder {
    * <p>
    * The last node must carry one label of a vertex type, and an equality on every column of an index of it (through its inline
    * map or the {@code WHERE} clause) whose values are literals, parameters or variables an earlier clause bound. The seek is
-   * estimated as the optimizer estimates it (one row of a unique index, a tenth of the label's vertices otherwise), and the
-   * chain is reversed only when that is fewer than the vertices of the first node's labels, which the written order starts
-   * from. Every hop is typed and of a bidirectional type, so the reversed walk reads a stored incoming list. Not for an
+   * estimated as the optimizer estimates it ({@link StatisticsProvider#estimateRowsPerKey}, once per item of an IN-list of a
+   * known size), and the chain is reversed only when the vertices found and their relationships of the last hop are fewer than
+   * the vertices of the first node's labels and the relationships of the first hop, which the written order reads. Every hop is typed and of a bidirectional type, so the reversed walk reads a stored incoming list. Not for an
    * OPTIONAL MATCH, a path variable or a path mode, which bind the pattern in the order written, nor for a first node that
    * carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE
    * predicate of its own), nor for a variable-length or quantified hop.
    */
   private boolean startsFromIndexedLastNode(final PathPattern pathPattern, final boolean isOptional, final WhereClause whereClause,
-      final Set<String> boundVariables, final Set<String> matchVariables) {
+      final Set<String> boundVariables, final Set<String> matchVariables, final CommandContext context) {
     if (isOptional || pathPattern instanceof ShortestPathPattern || pathPattern.hasPathVariable() || pathPattern.getPathMode() != null
         || pathPattern.getRelationshipCount() < 1)
       return false;
@@ -1535,38 +1539,81 @@ final class MatchStepBuilder {
       pinned.addAll(wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables)));
     if (pinned.isEmpty())
       return false;
-    // An IN-list seeks once per element, and the size of a parameter's or variable's list is not known when the plan is made: a key it pins
-    // is not the one row a seek of an equality reads, so it does not make the seek cheaper than the scan
-    final Set<String> listed = lastVar != null ? whereListedProperties(lastVar, where) : Set.of();
-    boolean unique = false;
-    boolean seekable = false;
+    // An IN-list seeks once per element: a list whose size only a row knows (a variable) does not tell what the seek reads
+    final Map<String, Long> listSizes = lastVar != null ? whereListSizes(lastVar, where, context) : Map.of();
+    final List<TypeIndex> seekable = new ArrayList<>(2);
     for (final TypeIndex index : lastType.getAllIndexes(true)) {
       final List<String> keys = index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
-      if (keys != null && pinned.containsAll(keys) && keys.stream().noneMatch(listed::contains)) {
-        seekable = true;
-        unique |= index.isUnique();
-      }
+      if (keys != null && pinned.containsAll(keys) && keys.stream().noneMatch(key -> listSizes.getOrDefault(key, 1L) < 0))
+        seekable.add(index);
     }
-    if (!seekable || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
+    if (seekable.isEmpty() || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
       return false;
 
     // An unlabelled first node is the case of issue #12149, which seeks only a key a UNIQUE index pins: a seek of any other key may
     // read more vertices than the written order's scan of the labels it narrows
     if (!first.hasLabels())
       return false;
-    final long seekRows;
-    final long scanRows;
+    // Each plan reads the vertices it starts from and their relationships of the first hop walked, at the average degree
     try {
-      seekRows = unique ? 1 : (long) (database.countType(lastLabel, true) * CostModel.SELECTIVITY_EQUALITY);
-      long scanned = 0;
+      final StatisticsProvider statistics = new StatisticsProvider(database);
+      final long lastCount = database.countType(lastLabel, true);
+      long seekRows = Long.MAX_VALUE;
+      for (final TypeIndex index : seekable) {
+        final List<String> keys = index.getPropertyNamesIfExactKeyLookup();
+        long values = 1;
+        for (final String key : keys)
+          values = CostModel.saturatingCardinalityProduct(values, listSizes.getOrDefault(key, 1L));
+        seekRows = Math.min(seekRows, CostModel.saturatingCardinalityProduct(values,
+            statistics.estimateRowsPerKey(index.getName(), keys.size(), lastCount)));
+      }
+      long scanRows = 0;
       for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), first.getLabels(), first.isLabelDisjunction()))
-        scanned += database.countType(type.getName(), false);
-      scanRows = scanned;
+        scanRows += database.countType(type.getName(), false);
+
+      final double walkBack = seekRows + seekRows * (double) countEdges(pathPattern.getRelationships().getLast()) / Math.max(1, lastCount);
+      // No more than every relationship of the type, which the written order reads from the labels it scans
+      final long forwardEdges = countEdges(pathPattern.getRelationships().getFirst());
+      return walkBack < (double) scanRows + forwardEdges;
     } catch (final SecurityException e) {
       // a type whose buckets the user may not count gives no estimate to compare, so the chain keeps the order it was written in
       return false;
     }
-    return seekRows < scanRows;
+  }
+
+  /** The relationships of the types of one hop, the subtypes' included. */
+  private long countEdges(final RelationshipPattern relationship) {
+    long edges = 0;
+    for (final String type : relationship.getTypes())
+      edges += database.countType(type, true);
+    return edges;
+  }
+
+  /**
+   * How many values each property of {@code variable} that an IN-list pins is sought with, -1 when only a row knows. A parameter
+   * holding a list counts as its items.
+   */
+  private static Map<String, Long> whereListSizes(final String variable, final BooleanExpression where, final CommandContext context) {
+    final Set<String> listed = whereListedProperties(variable, where);
+    if (listed.isEmpty())
+      return Map.of();
+    final Map<String, Object> rowIndependent = new LinkedHashMap<>();
+    EdgeIndexSeedPlanner.collectWherePredicates(variable, where, rowIndependent);
+    final Map<String, Long> sizes = new HashMap<>();
+    for (final String property : listed) {
+      long size = -1;
+      if (rowIndependent.get(property) instanceof InListValues list) {
+        size = 0;
+        for (final Expression value : list.getValues())
+          if (value instanceof ParameterExpression parameter && context.getInputParameters() != null
+              && context.getInputParameters().get(parameter.getParameterName()) instanceof Collection<?> items)
+            size += items.size();
+          else
+            ++size;
+      }
+      sizes.put(property, size);
+    }
+    return sizes;
   }
 
   /**
