@@ -147,6 +147,12 @@ function renderGraph() {
     style: { "border-width": 3, "border-style": "dashed", "border-color": "#555" },
   });
 
+  // THE VERTEX THE FINDER JUST CENTRED ON; BEFORE :selected SO SELECTION STILL WINS
+  styles.push({
+    selector: "node.finder-hit",
+    style: { "border-width": 6, "border-color": "#f0ad4e" },
+  });
+
   // ADD SELECTED STYLES TO GET PRIORITY OVER OTHER STYLES
   styles.push({
     selector: "node:selected",
@@ -322,13 +328,19 @@ function updateGraphAppendButton() {
  * the positions, pins and filters of the graph are kept. Rows of the result are merged only when something new was
  * drawn, and only the ones not already merged, so a repeated append does not grow the result set.
  *
+ * options.position ({x, y}) puts the added vertex exactly there and skips the layout, for a caller that has to know where
+ * it landed: an animated layout would still be moving it.
+ *
  * Returns a summary {addedVertices, addedEdges, skippedVertices, skippedEdges, orphanEdges, refusedVertices,
  * truncated, hadGraphElements, outcome}: skipped* count duplicates, orphanEdges the edges without an endpoint on the
  * canvas, refusedVertices the vertices refused at the limit, outcome the classifyAppendResult() of all that. Returns
  * null when there is no graph to append to.
  */
-function appendToGraph(newResult) {
+function appendToGraph(newResult, options) {
   if (globalCy == null || globalResultset == null || newResult == null) return null;
+
+  // a caller that has to know where the vertex landed (the vertex finder centres the canvas on it) places it itself
+  const position = options != null ? options.position : null;
 
   const vertices = newResult.vertices || [];
   const edges = newResult.edges || [];
@@ -395,7 +407,9 @@ function appendToGraph(newResult) {
         knownTypes.add(vertex.t);
         newType = true;
       }
-      addedNodes.push(globalCy.add([{ group: "nodes", data: createVertex(vertex), classes: graphTypeClass(vertex["t"]) }])[0]);
+      const definition = { group: "nodes", data: createVertex(vertex), classes: graphTypeClass(vertex["t"]) };
+      if (position != null) definition.position = { x: position.x, y: position.y };
+      addedNodes.push(globalCy.add([definition])[0]);
       ++summary.addedVertices;
     }
 
@@ -465,7 +479,7 @@ function appendToGraph(newResult) {
     // The type style rules first, then the layout, which reads the sizes the rules give
     if (newType) applyGraphTypeStyles();
     graphFilterRun();
-    if (addedNodes.length > 0) layoutAddedNodes(globalCy.collection(addedNodes));
+    if (addedNodes.length > 0 && position == null) layoutAddedNodes(globalCy.collection(addedNodes));
     setGraphStyles();
   }
 
