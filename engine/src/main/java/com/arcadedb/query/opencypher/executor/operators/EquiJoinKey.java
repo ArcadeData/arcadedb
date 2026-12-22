@@ -47,8 +47,8 @@ import java.util.Arrays;
  * @param right        the side that reads the right (build, inner) part
  * @param viaEvaluator whether the comparison evaluates its sides with the expression evaluator, which it does when
  *                     either side is a function call: the key has to see the values the comparison sees
- * @param floatReading whether a text of either side can meet a FLOAT through a FLOAT declaration, which reads it as the float
- *                     it rounds to rather than as its double, see {@link FloatReading}
+ * @param floatReading whether a side is known to hold FLOATs only, which keys every number by the float it narrows to, see
+ *                     {@link FloatReading}
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -66,22 +66,20 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   /**
    * What the planner knows of the FLOAT declarations a side of the key reads (#15778). A FLOAT declaration reads a text as the float
    * it rounds to ({@code '0.1000000001'} is the FLOAT 0.1), and only a declaration makes the Cypher {@code =} call a text equal to a
-   * number. A FLOAT met as a value is keyed by its value in every mode, and a double by the float it narrows to, see
-   * {@link #canonicalValue(Object, FloatReading)}.
+   * number. See {@link #canonicalValue(Object, FloatReading)} for the keys of each.
    */
   public enum FloatReading {
-    /** No side reads a property a type declares FLOAT: the text of an integer keeps its exact key. */
+    /**
+     * No side is known to hold FLOATs only. A FLOAT can still be met: one written before a declaration, which converts nothing, or
+     * in a property no type declares. Past 2^24 such a FLOAT is the value paired with every row, so the doubles of that range keep
+     * their exact keys.
+     */
     NONE,
     /**
      * One side reads a property every type its node can be declares FLOAT. That side holds FLOATs, and whatever it held before the
-     * declaration, which converts nothing: every number and number-shaped text of either side is keyed by the float it narrows to.
+     * declaration: every number and number-shaped text of either side is keyed by the float it narrows to.
      */
-    DECLARED,
-    /**
-     * A side may read a property declared FLOAT, and may read others: the text of an integer that its float reading does not read
-     * back ({@code '123456789'}, a number of 9 digits or more) is {@link #UNHASHABLE}, every other value keeps its key.
-     */
-    POSSIBLE
+    DECLARED
   }
 
   public static EquiJoinKey of(final Expression left, final Expression right) {
@@ -188,16 +186,18 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
    * The value two values the Cypher {@code =} calls equal share, or {@link #NO_MATCH} / {@link #UNHASHABLE}. Graph elements compare
    * by identity, minus zero equals zero. A FLOAT equals the integer of its decimal form and every double that narrows to it
    * ({@code Type.floatEqualsDouble}), whatever the declaration says, since a declaration added after the data converts nothing
-   * (#15778). So:
+   * (#15778). Under {@link FloatReading#NONE}:
    * <ul>
-   * <li>a FLOAT is keyed by its value ({@link #floatKey}), a double (or a decimal, or the text of one) by the float it narrows to: the
-   * key of every FLOAT it equals;</li>
-   * <li>an integer keeps its exact key, so 14155552671 and 14155552672 stay apart, except under {@link FloatReading#DECLARED}, where
-   * it is keyed by the float it narrows to too;</li>
-   * <li>a double with an integral value that its float narrowing does not read back equals an integer in one bucket and a FLOAT in
-   * another: it is {@link #UNHASHABLE}, as is a double on the midpoint of two floats, which a text or a decimal can round to either
-   * of them.</li>
+   * <li>below 2^24 a FLOAT is keyed by its value, and a double (or a decimal, or the text of one) by the float it narrows to: the key
+   * of every FLOAT it equals. An integer of that range is a float, so the key is its own value too;</li>
+   * <li>from 2^24 up a double keeps its exact key, as an integer does, so whole numbers held as doubles (timestamps, ids) are hashed
+   * like integers, and a FLOAT of that range, which equals doubles of several values and an integer of another, is
+   * {@link #UNHASHABLE};</li>
+   * <li>an integer, and the text of one, keeps its exact key: 14155552671 and 14155552672 stay apart.</li>
    * </ul>
+   * Under {@link FloatReading#DECLARED} every number and number-shaped text is keyed by the float it narrows to ({@link #floatKey}),
+   * integers included. In both, a double on the midpoint of two floats, which a text or a decimal can round to either of them, is
+   * {@link #UNHASHABLE}.
    */
   public static Object canonicalValue(final Object value, final FloatReading reading) {
     if (value == null)
@@ -223,8 +223,13 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   }
 
   private static Object numberKey(final Number number, final FloatReading reading) {
-    if (number instanceof Float f)
-      return f.isNaN() ? NO_MATCH : floatKey(f);
+    if (number instanceof Float f) {
+      if (f.isNaN())
+        return NO_MATCH;
+      if (reading == FloatReading.DECLARED || Math.abs(f) < EXACT_FLOAT_INTEGER)
+        return floatKey(f);
+      return UNHASHABLE;
+    }
     if (number instanceof Double d)
       return doubleKey(d, reading == FloatReading.DECLARED);
     if (number instanceof BigDecimal decimal) {
@@ -261,17 +266,15 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
       return NO_MATCH;
     if (d == 0.0)
       return 0.0;
-    final boolean integral = d == Math.rint(d);
-    // a float holds such an integer exactly, and its decimal form is that integer
-    if (integral && Math.abs(d) <= EXACT_FLOAT_INTEGER)
-      return d;
     final float f = (float) d;
-    // past the range of a float no FLOAT equals the double (an infinity keeps its key, the one of a FLOAT infinity)
-    if (Float.isInfinite(f))
+    // the float it narrows to, the key of every FLOAT it equals; an integer of the range is a float, whose key is its value
+    if (Math.abs(f) < EXACT_FLOAT_INTEGER)
+      return floatKey(f);
+    // from 2^24 up a FLOAT outside a declaration is paired with every row: the double keeps the exact key of the integer it equals.
+    // Past the range of a float no FLOAT equals it (an infinity keeps its key, the one of a FLOAT infinity)
+    if (!declared || Float.isInfinite(f))
       return d;
-    final double key = floatKey(f);
-    // an integral double equals the integer of its value, whose exact key is not the one of the FLOAT it narrows to
-    return integral && !declared && key != d ? UNHASHABLE : key;
+    return floatKey(f);
   }
 
   /**
@@ -319,10 +322,8 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
   }
 
   /**
-   * The key of the text of an integer ({@code [sign] digits} from {@code start} on): exact, as an integer is; under
-   * {@link FloatReading#DECLARED} the decimal form of the float a FLOAT declaration reads it as; under {@link FloatReading#POSSIBLE}
-   * exact when that float reads back as the same number, {@link #UNHASHABLE} otherwise, since a FLOAT declaration and an integer one
-   * read it into two buckets. Up to 18 digits are read as a long, without a parse.
+   * The key of the text of an integer ({@code [sign] digits} from {@code start} on): exact, as an integer is, and under
+   * {@link FloatReading#DECLARED} the float a FLOAT declaration reads it as. Up to 18 digits are read as a long, without a parse.
    */
   private static Object integerTextKey(final String text, final int start, final FloatReading reading) {
     final int length = text.length();
@@ -338,14 +339,11 @@ public record EquiJoinKey(Expression left, Expression right, boolean viaEvaluato
       f = value;
     } else {
       d = Double.parseDouble(text); // the shape was checked: this cannot throw
-      if (reading != FloatReading.NONE && isFloatMidpoint(d))
+      if (reading == FloatReading.DECLARED && isFloatMidpoint(d))
         return UNHASHABLE;
       f = (float) d;
     }
-    if (reading != FloatReading.POSSIBLE)
-      return integerKey(d, f, reading == FloatReading.DECLARED);
-    final Object exact = integerKey(d, f, false);
-    return Math.abs(d) <= EXACT_FLOAT_INTEGER || floatKey(f) == d ? exact : UNHASHABLE;
+    return integerKey(d, f, reading == FloatReading.DECLARED);
   }
 
   /** The key of the text of a double that is no integer's text: its double's key, or {@link #UNHASHABLE} on a float midpoint. */

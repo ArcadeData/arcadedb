@@ -184,11 +184,30 @@ class ValueHashJoinTest extends TestHelper {
     final EquiJoinKey key = EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk"));
     assertThat(pairs(leftRows, rightRows, key.withFloatReading(EquiJoinKey.FloatReading.DECLARED))).containsExactlyInAnyOrder("0-0",
         "1-0", "2-0", "3-0", "4-0", "5-1", "6-1", "7-0");
-    // without the declaration a double and the text of one still narrow to the FLOAT, the text of an integer keeps its exact key
-    assertThat(pairs(leftRows, rightRows, key)).containsExactlyInAnyOrder("0-0", "1-0", "2-0", "3-0", "4-0", "7-0");
-    // a side that may read a FLOAT declaration pairs the text of an integer its float reads apart with every row
-    assertThat(pairs(leftRows, rightRows, key.withFloatReading(EquiJoinKey.FloatReading.POSSIBLE))).containsExactlyInAnyOrder("0-0",
-        "1-0", "2-0", "3-0", "4-0", "5-0", "5-1", "5-2", "6-0", "6-1", "6-2", "7-0", "10-0", "10-1", "10-2");
+    // without the declaration a double and the text of one below 2^24 still narrow to the FLOAT, the text of an integer keeps its
+    // exact key, and the FLOAT past 2^24 is paired with every probe row
+    assertThat(pairs(leftRows, rightRows, key)).containsExactlyInAnyOrder("0-0", "1-0", "2-0", "3-0", "4-0", "7-0", "0-1", "1-1", "2-1",
+        "3-1", "4-1", "5-1", "6-1", "7-1", "8-1", "9-1", "10-1");
+  }
+
+  /**
+   * Whole-number doubles past 2^24 (timestamps, ids held as doubles) are hashed by their exact value, as integers are: each probe row
+   * meets its own bucket, not every row of the build side (#15778). A FLOAT in that range is the side paired with every row.
+   */
+  @Test
+  void largeWholeNumberDoublesAreHashedByTheirValue() {
+    final List<Map<String, Object>> leftRows = new ArrayList<>();
+    final List<Map<String, Object>> rightRows = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      leftRows.add(row("l", i, "lk", 1.7e12 + i));
+      rightRows.add(row("r", i, "rk", 1.7e12 + i));
+    }
+    // the integer of a value meets it in its bucket, a FLOAT it narrows to is paired with every probe row
+    rightRows.add(row("r", 10, "rk", 1_700_000_000_002L));
+    rightRows.add(row("r", 11, "rk", 1.7e12f));
+    final EquiJoinKey key = EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk"));
+    assertThat(pairs(leftRows, rightRows, key)).containsExactlyInAnyOrder("0-0", "1-1", "2-2", "3-3", "4-4", "2-10", "0-11", "1-11",
+        "2-11", "3-11", "4-11");
   }
 
   // The pairs of a join on one key that decides nothing: every pair it hands out is one it formed

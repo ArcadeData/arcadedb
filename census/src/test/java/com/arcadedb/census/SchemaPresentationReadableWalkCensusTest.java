@@ -138,9 +138,6 @@ class SchemaPresentationReadableWalkCensusTest {
           "query planning: answers whether a record can be of two types, to choose the relationships a plan tells apart; describes no "
               + "type to the caller (issue #15731)"),
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
-      Map.entry("query/opencypher/optimizer/DisconnectedPatternJoinPlanner#anyFloatDeclaration",
-          "query planning: answers whether a property may be declared FLOAT, to choose how a hash join keys its texts; the rows are "
-              + "the same either way, and no type is described to the caller (issue #15778)"),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkScanOfTheFirstNodeReadable", PATTERN_CHECK),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkTypesReadable", PATTERN_CHECK),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkUntypedRelationshipsReadable", PATTERN_CHECK),
