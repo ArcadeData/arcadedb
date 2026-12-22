@@ -35,6 +35,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -45,8 +46,10 @@ import java.util.logging.Level;
  * ({@link LocalSchema#rebuildPendingIndexesAfterOpen}).
  * <p>
  * When: once this node is the READY leader (it applied every entry of the previous terms, so it reads the definitions the previous
- * leader published), for the databases open then ({@link #recoverAsNewLeader}), and for a database opened later on the leader
- * ({@link #recoverOpenedDatabase}). Before each index the run checks that this node still leads in the term the run started in, and
+ * leader published), for the databases open then ({@link #recoverAsNewLeader}), and for a database opened later on the leader, or
+ * whose truncate ended leaving definitions on it ({@link #recoverOpenedDatabase}). The wait for READY lasts as long as this node leads
+ * in the term it leads in when the run starts: a leader that applies a long backlog of the previous terms is not ready within one
+ * quorum timeout, and no later event would run it again. Before each index the run checks that this node still leads in the term the run started in, and
  * that the database is open and not being replaced with a peer's copy: a run that lost any of them builds no more, and the next
  * leader, or the next open, takes over. A definition a truncate running on this node claimed is left to that truncate.
  * <p>
@@ -75,6 +78,12 @@ final class PendingIndexRebuildRecovery {
    */
   volatile boolean disabledForTests;
 
+  /** The wait for this node to be the READY leader, one quorum timeout at most: replaced by the tests that withhold the readiness. */
+  volatile Predicate<RaftHAServer> readinessWait = MaterializedViewRecovery::awaitLeaderReady;
+
+  /** The term of the last run for a leader change that ended, -1 before any: what a test waits on. */
+  private volatile long leaderRunEndedTerm = -1L;
+
   private final ThreadPoolExecutor executor = createExecutor();
 
   PendingIndexRebuildRecovery(final ArcadeStateMachine sm) {
@@ -100,22 +109,27 @@ final class PendingIndexRebuildRecovery {
     if (disabledForTests)
       return;
     submit(() -> {
-      if (!MaterializedViewRecovery.awaitLeaderReady(raftHA))
-        return;
-      final ArcadeDBServer server = sm.server;
-      if (server == null)
-        return;
-      for (final String dbName : MaterializedViewRecovery.openDatabaseNames(server)) {
-        if (ArcadeDBServer.isReservedDatabaseName(dbName))
-          continue;
-        try {
-          // Never loads one: a database not open now is recovered by its open
-          final ServerDatabase db = server.getDatabase(dbName, false, false);
-          if (db != null && db.isOpen())
-            rebuildAsLeader(dbName, db);
-        } catch (final Exception e) {
-          logFailure(dbName, e);
+      final long term = leadingTerm(raftHA);
+      try {
+        if (!awaitReadyWhileLeading(raftHA, term, "the databases open on it"))
+          return;
+        final ArcadeDBServer server = sm.server;
+        if (server == null)
+          return;
+        for (final String dbName : MaterializedViewRecovery.openDatabaseNames(server)) {
+          if (ArcadeDBServer.isReservedDatabaseName(dbName))
+            continue;
+          try {
+            // Never loads one: a database not open now is recovered by its open
+            final ServerDatabase db = server.getDatabase(dbName, false, false);
+            if (db != null && db.isOpen())
+              rebuildAsLeader(dbName, db);
+          } catch (final Exception e) {
+            logFailure(dbName, e);
+          }
         }
+      } finally {
+        leaderRunEndedTerm = term;
       }
     }, "the leader change");
   }
@@ -137,7 +151,7 @@ final class PendingIndexRebuildRecovery {
     }
     if (!submit(() -> {
       queued.remove(dbName);
-      if (MaterializedViewRecovery.awaitLeaderReady(raftHA))
+      if (awaitReadyWhileLeading(raftHA, leadingTerm(raftHA), "database '" + dbName + "'"))
         try {
           rebuildAsLeader(dbName, db);
         } catch (final Exception e) {
@@ -174,6 +188,11 @@ final class PendingIndexRebuildRecovery {
   /** The runs ended so far, whatever they did: what a test waits on. */
   long getRunsEnded() {
     return runs.get();
+  }
+
+  /** The term of the last run for a leader change that ended (it waited for READY in it), -1 before any: what a test waits on. */
+  long getLeaderRunEndedTerm() {
+    return leaderRunEndedTerm;
   }
 
   /** Test barrier: returns once every task queued before this call has ended, false when that took longer than the timeout. */
@@ -229,6 +248,39 @@ final class PendingIndexRebuildRecovery {
       if (contextInstalledHere)
         DatabaseContext.INSTANCE.removeContext(path);
     }
+  }
+
+  /**
+   * Waits for this node to be the READY leader, one quorum timeout after the other, as long as it leads in {@code term} (issue
+   * #14339). False when it no longer does, and the run of the next leadership takes over, or when the wait is interrupted (the state
+   * machine closes) while it still leads: then nothing would run it again, and a WARNING says what to run.
+   */
+  private boolean awaitReadyWhileLeading(final RaftHAServer raftHA, final long term, final String what) {
+    if (term < 0)
+      return false;
+    while (true) {
+      if (readinessWait.test(raftHA))
+        return true;
+      if (Thread.currentThread().isInterrupted() || executor.isShutdown()) {
+        if (leadingTerm(raftHA) == term)
+          LogManager.instance().log(sm, Level.WARNING,
+              "The indexes a truncate dropped in %s are not created again: this leader stopped waiting to be ready (its state machine "
+                  + "closes). The next leader creates them, REBUILD INDEX creates one now", null, what);
+        return false;
+      }
+      if (leadingTerm(raftHA) != term)
+        return false;
+      HALog.log(sm, HALog.BASIC, "The leader of term %d is not ready after %d ms: the creation of the indexes a truncate dropped in %s "
+          + "waits again", term, raftHA.getQuorumTimeout(), what);
+    }
+  }
+
+  /** The Raft term this node leads in, read on both sides of the role so it is one it led in; -1 when it does not lead. */
+  private static long leadingTerm(final RaftHAServer raftHA) {
+    final long term = raftHA.getCurrentTerm();
+    if (term < 0 || !raftHA.isLeader() || raftHA.getCurrentTerm() != term)
+      return -1L;
+    return term;
   }
 
   private void logFailure(final String dbName, final Exception e) {

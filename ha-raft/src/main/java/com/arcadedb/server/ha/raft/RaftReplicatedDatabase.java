@@ -6064,6 +6064,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return term;
   }
 
+  /** On the leader, queues the run that creates them (issue #14339); nothing on a node that does not lead. */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft != null)
+      raft.recoverPendingIndexRebuildsOfOpenedDatabase(proxied.getName(), proxied);
+  }
+
   @Override
   public String getLeaderHttpAddress() {
     return raftHAServer != null ? raftHAServer.getLeaderHttpAddress() : null;

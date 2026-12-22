@@ -702,6 +702,14 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * A {@code TRUNCATE TYPE} on this node ended its claim with definitions of indexes it dropped and could not create again, and that a
+   * retry can create (issue #14339). Nothing on a database of its own, whose next open creates them; on the leader of a cluster, queues
+   * the run that creates them, which skipped them while the truncate held them.
+   */
+  default void pendingIndexRebuildsLeftByATruncate() {
+  }
+
+  /**
    * True when this node is a follower of a cluster, so the engine-internal background work that writes replicated or derived
    * state (a periodic materialized view refresh, TimeSeries maintenance, an analytical view's persisted certificate, a vector
    * index compaction) must leave it to the leader, whose results the follower receives.

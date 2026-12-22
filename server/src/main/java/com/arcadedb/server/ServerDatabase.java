@@ -254,6 +254,12 @@ public class ServerDatabase implements DatabaseInternal {
     return current().getLeadershipTerm();
   }
 
+  /** Delegated with {@link #getLeadershipTerm()} (issue #14339). */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    current().pendingIndexRebuildsLeftByATruncate();
+  }
+
   @Override
   public boolean runWithCompactionReplication(final Callable<Boolean> compaction) throws IOException, InterruptedException {
     return current().runWithCompactionReplication(compaction);

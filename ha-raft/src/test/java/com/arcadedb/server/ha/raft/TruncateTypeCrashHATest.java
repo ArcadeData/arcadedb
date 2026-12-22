@@ -189,7 +189,7 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
         closeAndDeregister(i);
     getServer(leader).stop();
     final int newLeader = awaitNewLeader(leader);
-    assertThat(recovery(newLeader).awaitQueuedRuns(1, TimeUnit.MINUTES)).as("the leadership hook ran").isTrue();
+    awaitTheRunOfItsLeadership(newLeader);
     assertThat(getServer(newLeader).getDatabaseNames()).as("nothing opened the database on the new leader")
         .doesNotContain(getDatabaseName());
 
@@ -269,17 +269,22 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
     // first leadership change: the leader dies
     getServer(leader).stop();
     final int newLeader = awaitNewLeader(leader);
+    awaitTheRunOfItsLeadership(newLeader);
     Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200))
         .until(() -> failureOf(newLeader) != null);
-    assertThat(recovery(newLeader).awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
-    assertThat(recoveryAttempts.get()).as("one build of each index, the UNIQUE one failed").isEqualTo(2);
+    assertThat(getServerDatabase(newLeader, getDatabaseName()).getSchema().existsIndex(BY_V)).as("the other index is built").isTrue();
+    // at least one build of each index: an election that churns once can make it more, and is not what this test is about
+    assertThat(recoveryAttempts.get()).as("each index was tried").isGreaterThanOrEqualTo(2);
+    // from here nothing is left to build: the UNIQUE definition is marked failed, the other index is there
+    final int attemptsOnceMarked = recoveryAttempts.get();
 
     // second leadership change: the other survivor leads, and does not try again
     final int other = firstSurvivorBut(leader, newLeader);
     raft(newLeader).transferLeadership(peerIdForIndex(other), 10_000);
     Awaitility.await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(50))
         .until(() -> !raft(newLeader).isLeader() && raft(other).isLeaderReady());
-    assertThat(recovery(other).awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+    awaitTheRunOfItsLeadership(other);
+    assertThat(recoveryAttempts.get()).as("the second leader does not try the failed definition again").isEqualTo(attemptsOnceMarked);
     waitForAllServers();
 
     restartServer(leader);
@@ -292,7 +297,69 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
       assertThat(node.getSchema().getIndexByName(BY_V).countEntries()).as("the other index is rebuilt on server %d", i)
           .isEqualTo(left);
     }
-    assertThat(recoveryAttempts.get()).as("not tried again by the second leader").isEqualTo(2);
+    assertThat(recoveryAttempts.get()).as("not tried again by any leader once marked").isEqualTo(attemptsOnceMarked);
+    assertClusterConsistency();
+  }
+
+  /**
+   * The truncate's own creation of its indexes is refused retryably while its node still leads: the end of its claim queues the
+   * leader's run, which creates them. Before, nothing did until the next election or open, and the UNIQUE constraint was not enforced.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aTruncateWhoseOwnRebuildIsRefusedOnTheLeaderIsRebuiltWhenItEnds() throws Exception {
+    final int leader = requireLeaderIndex();
+    final Database db = getServerDatabase(leader, getDatabaseName());
+    final Future<?> truncate = executor.submit(() -> {
+      dying = Thread.currentThread();
+      db.command("sql", "TRUNCATE TYPE " + TYPE).close();
+      return null;
+    });
+    final Throwable failure = failureOf(truncate);
+    dying = null;
+    assertThat(failure).as("the truncate reports the indexes it could not create").isNotNull();
+    assertThat(raft(leader).isLeader()).as("the node still leads").isTrue();
+
+    awaitIndexesRebuiltOnStartedServers(0);
+    assertClusterConsistency();
+  }
+
+  /**
+   * A leader not READY within the quorum timeout (it applies a long backlog of the previous terms) keeps waiting while it leads in
+   * the same term, and then creates the indexes. A wait interrupted while it still leads (its state machine closes) gives up with a
+   * WARNING that names REBUILD INDEX.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aLeaderNotReadyWithinTheQuorumTimeoutKeepsWaitingWhileItLeads() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    final PendingIndexRebuildRecovery recovery = recovery(leader);
+    final RaftHAServer raft = raft(leader);
+    recovery.disabledForTests = false;
+
+    final CapturingTestLogger logger = CapturingTestLogger.install();
+    try {
+      recovery.readinessWait = r -> {
+        Thread.currentThread().interrupt();
+        return false;
+      };
+      recovery.recoverAsNewLeader(raft);
+      assertThat(recovery.awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+    } finally {
+      logger.uninstall();
+    }
+    assertThat(logger.formattedAt(Level.WARNING)).as("the interrupted wait says what to run")
+        .anyMatch(line -> line.contains("are not created again") && line.contains("REBUILD INDEX"));
+    assertThat(pendingNames(leader)).as("nothing created by the run that gave up").hasSize(2);
+
+    // readiness withheld for two quorum timeouts, then given
+    final AtomicInteger waits = new AtomicInteger();
+    recovery.readinessWait = r -> waits.incrementAndGet() > 2 && MaterializedViewRecovery.awaitLeaderReady(r);
+    recovery.recoverAsNewLeader(raft);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertThat(waits.get()).as("the run waited again after each timeout").isGreaterThanOrEqualTo(3);
     assertClusterConsistency();
   }
 
@@ -311,6 +378,9 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
       throw new IllegalStateException("TEST: the node dies after batch " + batch);
     });
 
+    // a process death runs nothing after it: not the run the end of the truncate's claim queues on the leader, which creates the
+    // indexes it left dropped (see aTruncateWhoseOwnRebuildIsRefusedOnTheLeaderIsRebuiltWhenItEnds)
+    recovery(leader).disabledForTests = true;
     final Future<?> truncate = executor.submit(() -> {
       dying = Thread.currentThread();
       db.command("sql", "TRUNCATE TYPE " + TYPE).close();
@@ -380,6 +450,13 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
       return false;
     });
     return found[0];
+  }
+
+  /** Waits for the run the leadership of {@code serverIndex} queued, in the term it leads in now, to have ended. */
+  private void awaitTheRunOfItsLeadership(final int serverIndex) {
+    final long term = raft(serverIndex).getCurrentTerm();
+    Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(50))
+        .until(() -> recovery(serverIndex).getLeaderRunEndedTerm() >= term);
   }
 
   private int firstSurvivorBut(final int stopped, final int excluded) {
