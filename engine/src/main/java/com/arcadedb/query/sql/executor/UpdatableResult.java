@@ -29,6 +29,8 @@ import java.util.Set;
  */
 public class UpdatableResult extends ResultInternal {
   protected ResultInternal previousValue = null;
+  // the values of the UNIQUE key an UPSERT looked the record up by, before the operations (UpsertStep.KeepKeyStep), otherwise null
+  Object[] upsertKey = null;
 
   public UpdatableResult(final MutableDocument element) {
     this.element = element;

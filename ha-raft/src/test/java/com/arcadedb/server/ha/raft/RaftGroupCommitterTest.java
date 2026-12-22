@@ -49,6 +49,7 @@ import org.apache.ratis.util.TimeDuration;
 import org.apache.ratis.util.Timestamp;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -686,10 +687,39 @@ class RaftGroupCommitterTest {
     final RetryPolicy.Action first = RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
         new ClientRetryEvent(1, request, 1, timeout, Timestamp.currentTime()));
     assertThat(first.shouldRetry()).isTrue();
-    assertThat(first.getSleepTime().toLong(TimeUnit.MILLISECONDS)).isEqualTo(1_000L);
+    assertThat(first.getSleepTime().toLong(TimeUnit.MILLISECONDS)).isEqualTo(50L);
     assertThat(RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
         new ClientRetryEvent(61, request, 61, timeout, Timestamp.currentTime())).shouldRetry()).isFalse();
     assertThat(((RaftGroupCommitter.EntryMessage) request.getMessage()).earlierAttemptMayHaveLanded).isTrue();
+  }
+
+  /**
+   * A write that meets a leadership hand-off fails two or three attempts in a row (a leader not ready yet, the stream that
+   * failure closed, a peer that is gone), and each used to cost a full second although the new leader was ready within
+   * milliseconds (issue #15733). The first retries are short; the later ones stay one second apart, so a write still waits
+   * out an election that takes most of a minute, within the same 60 attempts.
+   */
+  @Test
+  void theDataClientRetriesSoonAtFirstAndStillWaitsOutALongElection() {
+    final RaftClientRequest request = writeRequest(new RaftGroupCommitter.EntryMessage(ByteString.copyFromUtf8("x")));
+    final LeaderNotReadyException notReady = new LeaderNotReadyException(
+        RaftGroupMemberId.valueOf(RaftPeerId.valueOf("s1"), RaftGroupId.randomId()));
+
+    final long[] sleeps = new long[59];
+    long total = 0;
+    for (int attempt = 1; attempt <= sleeps.length; attempt++) {
+      final RetryPolicy.Action action = RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
+          new ClientRetryEvent(attempt, request, attempt, notReady, Timestamp.currentTime()));
+      assertThat(action.shouldRetry()).as("attempt %d is retried", attempt).isTrue();
+      sleeps[attempt - 1] = action.getSleepTime().toLong(TimeUnit.MILLISECONDS);
+      total += sleeps[attempt - 1];
+    }
+
+    assertThat(Arrays.copyOf(sleeps, 7)).containsExactly(50L, 100L, 200L, 400L, 800L, 1_000L, 1_000L);
+    assertThat(Arrays.stream(sleeps, 5, sleeps.length)).containsOnly(1_000L);
+    assertThat(total).as("the sleeps of one call, in ms").isGreaterThanOrEqualTo(55_000L);
+    assertThat(RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
+        new ClientRetryEvent(60, request, 60, notReady, Timestamp.currentTime())).shouldRetry()).isFalse();
   }
 
   private static RaftClientRequest writeRequest(final Message message) {

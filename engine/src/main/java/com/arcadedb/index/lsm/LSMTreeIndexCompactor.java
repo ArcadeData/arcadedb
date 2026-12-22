@@ -20,6 +20,7 @@ package com.arcadedb.index.lsm;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ImmutablePage;
@@ -30,6 +31,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockManager;
 
@@ -73,6 +75,12 @@ public class LSMTreeIndexCompactor {
 
     // reclaim compacted files retired by previous full compactions once their readers are gone
     mainIndex.dropRetiredCompactedIndexes();
+
+    // Before the commit lock below (issue #14339): the wait for the flush can last twice arcadedb.flushAllPagesTimeout, and no commit
+    // writes to the compacted file, which only this compaction changes
+    final LSMTreeIndexCompacted compactedIndex = mutableIndex.getSubIndex();
+    if (compactedIndex != null)
+      settleOwedRollback(mainIndex, compactedIndex);
 
     // The pages up to the last SEALED one are merged without a lock: a commit writes only into the last page of the file, a
     // sealed page never changes again, and the swap copies the pages after it under the commit lock. With no sealed page (the
@@ -181,6 +189,27 @@ public class LSMTreeIndexCompactor {
     database.getTransactionManager().unlockFile(fileId, Thread.currentThread());
   }
 
+  /**
+   * Swaps the result of the round in, unless another thread has the database to itself (issue #14339, see
+   * {@link LocalDatabase#tryLockForIndexSwap()}).
+   *
+   * @throws TimeoutException when it has: nothing was published, the caller undoes the round and {@link LSMTreeIndex#compact()}
+   *                          schedules another one
+   */
+  private static LSMTreeIndexMutable swap(final LSMTreeIndex mainIndex, final int startingFromPage,
+      final LSMTreeIndexCompacted compactedIndex) {
+    final LocalDatabase database = (LocalDatabase) mainIndex.getMutableIndex().getDatabase().getEmbedded();
+    if (!database.tryLockForIndexSwap()) {
+      mainIndex.setSwapRefused();
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: a schema change is in progress");
+    }
+    try {
+      return mainIndex.splitIndex(startingFromPage, compactedIndex);
+    } finally {
+      database.unlockAfterIndexSwap();
+    }
+  }
+
   private boolean compactPages(final LSMTreeIndex mainIndex, final LSMTreeIndexMutable mutableIndex, final int lastPageToMerge,
       final long startTime) throws IOException, InterruptedException {
     final DatabaseInternal database = mutableIndex.getDatabase();
@@ -222,9 +251,21 @@ public class LSMTreeIndexCompactor {
         // later load reported as "File with id N was not found" and served without its sub-index
         throw e;
       // Drain in-flight flushes of the orphan pages FIRST: the flush path's updatePageCount would otherwise
-      // race this rollback and re-raise the count right after it was reset.
-      mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreFlushed(mutableIndex.getDatabase());
-      compactedIndex.rollbackPageCountTo(preCompactionPages);
+      // race this rollback and re-raise the count right after it was reset. The cycle in progress too (issue #14339): finishSeries
+      // writes the data pages of a series again synchronously, which takes their queued copies out of the pending count but not one
+      // the flush thread is writing
+      if (mutableIndex.getDatabase().getPageManager().waitAllPagesOfDatabaseAreWritten(mutableIndex.getDatabase()))
+        compactedIndex.rollbackPageCountTo(preCompactionPages);
+      else if (!createdCompactedIndex) {
+        // A page of the round can still raise the count after a rollback, and the next round would start past it and publish it: the
+        // rollback is owed instead, and no round appends to the file before the writes are on disk (see settleOwedRollback)
+        compactedIndex.oweRollbackTo(preCompactionPages);
+        LogManager.instance().log(mainIndex, Level.WARNING,
+            "Index '%s': the flush made no progress for %s ms (arcadedb.flushAllPagesTimeout), the page count of '%s' is owed a rollback "
+                + "to %d and the file is not compacted into again before the pages of this round are on disk",
+            mainIndex.getName(), mutableIndex.getDatabase().getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT),
+            compactedIndex.getName(), preCompactionPages);
+      }
       // #5517: the rolled-back page range is reused by the next round, so a filter published for a series that lived
       // there must go with it - the new series at the same root page would otherwise be filtered by the old one's keys.
       final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
@@ -244,6 +285,23 @@ public class LSMTreeIndexCompactor {
       }
       throw e;
     }
+  }
+
+  /**
+   * Makes the rollback a round that gave up on its wait for the flush owes the compacted file (issue #14339), once the pages that round
+   * wrote are on disk: from then on none of them can raise the count again.
+   *
+   * @throws TimeoutException when they are still not: {@link LSMTreeIndex#compact()} leaves the compaction to a later round
+   */
+  private static void settleOwedRollback(final LSMTreeIndex mainIndex, final LSMTreeIndexCompacted compactedIndex) {
+    if (compactedIndex.getOwedRollback() < 0)
+      return;
+    FailPoints.hit(FailPoints.INDEX_SETTLING_OWED_ROLLBACK);
+    final DatabaseInternal database = compactedIndex.getDatabase();
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreWritten(database))
+      throw new TimeoutException("Cannot compact index '" + mainIndex.getName() + "' now: the pages of a round that gave up on '"
+          + compactedIndex.getName() + "' are not on disk yet");
+    compactedIndex.settleOwedRollback();
   }
 
   /**
@@ -472,7 +530,7 @@ public class LSMTreeIndexCompactor {
       // Issue #14462: the swap drops the source files, so the new file must be on the disk first. A failure here is before the
       // swap and drops the new file below
       mainIndex.makeCompactedFileDurable(newCompacted, 0);
-      mainIndex.splitIndex(lastPageToMerge + 1, newCompacted);
+      swap(mainIndex, lastPageToMerge + 1, newCompacted);
       releaseMutableFileLock(database);
       newCompacted.setEntryCount(streamWriter.getWrittenEntries());
       mainIndex.resetDeadEntriesSkippedSinceFullCompaction();
@@ -733,7 +791,7 @@ public class LSMTreeIndexCompactor {
     // Issue #14462: the swap drops the previous mutable file, so the series written above must be on the disk first. A failure
     // here is before the swap and rolls the round back (compactPages). The pages before the round were forced by their own
     mainIndex.makeCompactedFileDurable(compactedIndex, firstWrittenPage);
-    final LSMTreeIndexMutable newIndex = mainIndex.splitIndex(lastPageToMerge + 1, compactedIndex);
+    final LSMTreeIndexMutable newIndex = swap(mainIndex, lastPageToMerge + 1, compactedIndex);
     releaseMutableFileLock(database);
     compactedIndex.addEntries(streamWriter.getWrittenEntries());
 

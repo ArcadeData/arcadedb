@@ -1656,6 +1656,21 @@ public class TimeSeriesEngine implements AutoCloseable {
     return owned;
   }
 
+  /**
+   * Runs {@code work} owning the sealed-file rewrite of every shard ({@link #ownRewriteOfEveryShard}), for a caller that rewrites or
+   * moves the files of every shard under a database lock it takes inside {@code work}: the rename of the type (issue #15037). Owned
+   * before that lock, as every rewrite of the sealed files does, so a compaction that holds a shard's mutex and waits for the database
+   * lock is waited for here, never while the lock is held.
+   */
+  public void runOwningEveryShardRewrite(final Runnable work) {
+    final int owned = ownRewriteOfEveryShard();
+    try {
+      work.run();
+    } finally {
+      releaseRewriteOfEveryShard(owned);
+    }
+  }
+
   /** Gives back what {@link #ownRewriteOfEveryShard} took, last shard first. */
   private void releaseRewriteOfEveryShard(final int owned) {
     for (int s = owned - 1; s >= 0; s--)
