@@ -29,6 +29,7 @@ import com.arcadedb.server.ha.raft.PostSecuritySeedHandler.DeclaredPeerHttpAddre
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerControlPlane;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ServerException;
 import com.arcadedb.server.monitor.HAReplicationStatsProvider;
 import com.arcadedb.server.http.HttpServer;
@@ -59,6 +60,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
@@ -215,6 +217,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
         // A database the leader opens after its leadership hook ran owes its per-record materialized views the recovery the hook
         // made for the open ones (issue #11555)
         raft.recoverMaterializedViewsOfOpenedDatabase(db.getName(), db);
+        // ...and the indexes a truncate dropped and did not create again (issue #14339)
+        raft.recoverPendingIndexRebuildsOfOpenedDatabase(db.getName(), db);
         return wrapped;
       });
 
@@ -759,6 +763,14 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     return raftHAServer != null && raftHAServer.isLeader();
   }
 
+  /** See {@link IdleDatabaseClose#close}. */
+  @Override
+  public boolean closeIdleDatabase(final String databaseName, final ServerDatabase database, final BooleanSupplier close) {
+    final RaftHAServer s = raftHAServer;
+    final ArcadeStateMachine sm = s != null ? s.getStateMachine() : null;
+    return sm != null && sm.idleClose.close(databaseName, database, close);
+  }
+
   /** Asks every peer about its copy first (issue #8605); see {@link UnverifiedClosedCopyCheck}. */
   @Override
   public String refuseToReopenUnverifiedClosedCopy(final String databaseName) {
@@ -925,6 +937,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
    * {@code tasks.rejected};</li>
    * <li>{@code sm_lifecycle} (state machine): unbounded queue, never refuses running work - queue depth is the
    * signal;</li>
+   * <li>{@code pending_index_rebuild} (state machine, issue #14339): unbounded queue, an open whose run is already queued queues
+   * nothing - queue depth and {@code tasks.coalesced};</li>
    * <li>{@code database_deleter} (state machine): the submitter, the Raft apply thread, deletes the directory itself
    * when the queue is full - {@code tasks.caller_run_fallbacks};</li>
    * <li>{@code channel_recovery} (RaftHAServer): abort, each submitter logs what its drop means -
@@ -972,6 +986,14 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
           final ArcadeStateMachine sm = liveStateMachine();
           return sm != null ? sm.getLifecyclePoolStats() : IDLE_POOL_STATS;
         }, null, null));
+    haPoolMetrics.add(server.registerExecutorPoolMetrics("pending_index_rebuild",
+        "PendingIndexRebuildRecovery leader-side creation of the indexes a truncate dropped", () -> {
+          final ArcadeStateMachine sm = liveStateMachine();
+          return sm != null ? sm.getPendingIndexRebuildPoolStats() : IDLE_POOL_STATS;
+        }, () -> {
+          final ArcadeStateMachine sm = liveStateMachine();
+          return sm != null ? sm.getPendingIndexRebuildCoalescedRequests() : 0L;
+        }, null));
     haPoolMetrics.add(server.registerExecutorPoolMetrics("database_deleter",
         "DeferredDatabaseDeleter dropped-database directory deletion worker", () -> {
           final ArcadeStateMachine sm = liveStateMachine();

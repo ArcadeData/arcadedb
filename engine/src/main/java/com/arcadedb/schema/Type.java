@@ -28,6 +28,7 @@ import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValueOutOfRangeException;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -1849,6 +1850,16 @@ public enum Type {
     return value instanceof Double d && d.isInfinite() || value instanceof Float f && f.isInfinite();
   }
 
+  /**
+   * The BOOLEAN reading of a number, the one {@code convert(..., Boolean.class)} applies: 0 is false and every other
+   * number true, compared by the number's own type (never {@code intValue()}, which keeps the low 32 bits of a LONG and
+   * truncates the fraction of a DOUBLE), NaN is false. Every other reader of a number as a boolean shares it, so the same
+   * number answers alike whichever way it is asked (issue #15241).
+   */
+  public static boolean isNonZero(final Number number) {
+    return !isZero(number, null);
+  }
+
   private static boolean isZero(final Number number, final Property property) {
     if (isNaN(number)) {
       if (property == null)
@@ -3039,6 +3050,13 @@ public enum Type {
         entries.put(entry.getKey(), normalizeForKey(entry.getValue()));
       return entries;
     }
+    // A lightweight edge, as a record or as the row that holds one, keys as the relationship it is: two parallel lightweight edges
+    // of one type over the same ordered pair share their RID but are two relationships, as SELECT DISTINCT and openCypher tell them
+    // apart (issues #10008, #12132, #14858). Any other record keeps itself as its key
+    if (value instanceof Identifiable identifiable)
+      return identifiable.getIdentity() instanceof LightEdgeRID light ? light.distinctKey() : value;
+    if (value instanceof Result result && result.isElement() && result.getElement().get().getIdentity() instanceof LightEdgeRID light)
+      return light.distinctKey();
     if (value.getClass().isArray()) {
       if (value instanceof Object[] objects) {
         final List<Object> items = new ArrayList<>(objects.length);

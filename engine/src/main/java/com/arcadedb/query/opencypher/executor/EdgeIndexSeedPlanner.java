@@ -36,6 +36,8 @@ import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -254,14 +256,14 @@ public final class EdgeIndexSeedPlanner {
     return seeks.isEmpty() ? null : seeks;
   }
 
-  /** The rows a set of seeks is estimated to return out of {@code edgeCount} edges of their types. */
-  public static long estimateRows(final List<TypeSeek> seeks, final long edgeCount) {
+  /** The rows a set of seeks is estimated to return out of the edges of their types. */
+  public static long estimateRows(final List<TypeSeek> seeks, final StatisticsProvider statistics) {
     long rows = 0;
     for (final TypeSeek seek : seeks) {
       final long keys = seek.keyCount();
-      // A unique key resolves one edge per value; otherwise the selectivity a node index seek is costed with, per covered column
-      rows += seek.exact() ? keys :
-          Math.max(keys, (long) (edgeCount * Math.max(0.001, Math.pow(0.1, seek.propertyNames().length)) * keys));
+      // A unique key resolves one edge per value; otherwise as many as a key holds in the index, as a node index seek is costed
+      rows += seek.exact() ? keys : CostModel.saturatingCardinalityProduct(keys, statistics.estimateRowsPerKey(seek.indexName(),
+          seek.propertyNames().length, statistics.getCardinality(seek.edgeType())));
     }
     return Math.max(1, rows);
   }
