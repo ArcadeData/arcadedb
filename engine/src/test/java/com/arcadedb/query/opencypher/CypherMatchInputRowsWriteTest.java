@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -734,6 +735,68 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     // the map of the row holds the key looked up, so nothing keeps the write behind the read
     assertPathsAgree(manyKeys, "UNWIND [{k1: 1, k2: 500}, {k1: 1, k2: 600}] AS r MATCH (n:C {k1: r.k1}) SET n += r");
     assertPathsAgree(manyKeys, "UNWIND [{k1: 1}, {k1: 1}, {k1: 2}] AS r MATCH (n:C {k1: r.k1}) SET n = r");
+  }
+
+  /**
+   * A DOUBLE of the row equals every decimal that narrows to it, so a whole key is a walk of the keys around it as well: the entry of a
+   * node moves ahead of that walk when the statement writes the key.
+   */
+  @Test
+  void aSeekOfTheDecimalsAroundADoubleWhoseIndexTheStatementWrites() {
+    final Consumer<Database> decimals = db -> {
+      db.command("sql", "CREATE VERTEX TYPE D");
+      for (final String property : new String[] { "d", "e" })
+        db.command("sql", "CREATE PROPERTY D." + property + " DECIMAL");
+      db.command("sql", "CREATE PROPERTY D.k INTEGER");
+      db.command("sql", "CREATE INDEX ON D (d) NOTUNIQUE");
+      db.command("sql", "CREATE INDEX ON D (e, k) NOTUNIQUE");
+      db.transaction(() -> {
+        // 0.1 and the decimals around it, all of which narrow to the double 0.1, then one that does not. Fewer than 256: past that the
+        // steps walk the rest of a range as they serve it, and serve twice, or not at all, a node whose entry moves (#15815)
+        for (int i = -100; i <= 100; i++) {
+          final BigDecimal around = new BigDecimal("0.1").add(BigDecimal.valueOf(i, 20));
+          db.newVertex("D").set("d", around).set("e", around).set("k", i).set("name", "d" + i).save();
+        }
+        db.newVertex("D").set("d", new BigDecimal("0.2")).set("e", new BigDecimal("0.2")).set("k", 1).set("name", "other").save();
+      });
+    };
+    decimals.accept(database);
+    for (final String property : new String[] { "d", "e" }) {
+      final String read = "UNWIND [{%s: 0.1}, {%s: 0.3}, {%s: 0.1}] AS r MATCH (n:D {%s: r.%s})".replace("%s", property);
+      assertPlan(read, "IndexNestedLoopJoin(n:D)");
+      for (final String write : new String[] {
+          // the map of the row holds the key looked up, so nothing keeps the write behind the read: each entry moves to 0.1
+          "SET n += r, n.hits = coalesce(n.hits, 0) + 1 RETURN n.name, n.hits", "SET n += r RETURN n.name",
+          "SET n.k = 1000 - n.k, n.hits = coalesce(n.hits, 0) + 1 RETURN count(*)", "SET n.d = 0.2, n.e = 0.2 RETURN n.name",
+          "CREATE (:D {d: 0.1, e: 0.1, k: 7}) RETURN count(*)", "DELETE n RETURN count(*)" })
+        assertPathsAgree(decimals, read + " " + write);
+    }
+  }
+
+  /** A text that spells a record id no id can encode equals no number, and the other rows are written. */
+  @Test
+  void aRecordIdTextNoIdEncodesAsAKey() {
+    for (final String type : new String[] { "T", "U" }) {
+      final String name = type.toLowerCase() + "2";
+      final String query = "UNWIND ['#99999999:0', 2, '#-1:-1'] AS k MATCH (n:%s {id: k}) SET n.x = 1 RETURN n.name".formatted(type);
+      database.transaction(() -> assertThat(run(query)).as(query).containsExactly(name));
+      assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
+    }
+  }
+
+  /** The rows of a CALL that only reads are held ahead of the write behind it, and count against the same limit on both paths. */
+  @Test
+  void aReadCallBetweenTheMatchAndTheWrite() {
+    for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})" })
+      for (final String write : new String[] { "CREATE (:N {id: k, name: label}) RETURN k, n.name, label",
+          "SET n.x = coalesce(n.x, 0) + 1 RETURN k, n.name, n.x" }) {
+        final String query = "UNWIND range(1, 250) AS k " + read + " CALL db.labels() YIELD label " + write;
+        assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
+        assertVerdict(Verdict.BOTH_FAILED, db -> {
+          fixture(db);
+          db.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
+        }, query);
+      }
   }
 
   /** The seek of several types reads the whole key alone: a prefix walks the types. */
