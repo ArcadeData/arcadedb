@@ -32,9 +32,12 @@ enum WriteSkip {
   RECORD_IN_A_PARAMETER,
   /** The statement needs a type the schema does not have: no rollback takes a type back. */
   CREATES_A_TYPE,
-  /** The graph, before or after the statement, is larger than the comparison can afford. */
+  /** The graph is larger than the comparison can afford, before the statement or after it on both paths. */
   GRAPH_TOO_LARGE,
-  /** The graph was another one after the comparison than before it: something else writes to the database. */
+  /**
+   * The graph was another one after the comparison than before it. Another thread of the test writes to the database, or a path left
+   * something behind: the comparison cannot tell which, so the finding holds what changed and what the paths compared as.
+   */
   GRAPH_CHANGED_MEANWHILE,
   /** Too many created nodes of the same content are linked to each other to compare the graphs. */
   TIED_NODES,

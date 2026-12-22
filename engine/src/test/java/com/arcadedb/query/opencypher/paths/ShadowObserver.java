@@ -281,20 +281,23 @@ public final class ShadowObserver implements CypherPlanningObserver {
   }
 
   private void found(final DatabaseInternal database, final String prefix, final String text, final Outcome outcome) {
-    final String verdict = prefix + outcome.verdict();
+    final boolean differs = outcome.verdict() != Verdict.AGREE && outcome.verdict() != Verdict.COUNT_ONLY
+        && outcome.verdict() != Verdict.BOTH_FAILED;
+    final String verdict = prefix + (differs && isRunByAUser(database) ? "DIFFERS (run by a user, not shown)" : outcome.verdict());
     count(verdicts, verdict);
     // A write both paths refuse is shown: the comparison may be what makes it fail
-    if (outcome.verdict() != Verdict.AGREE && outcome.verdict() != Verdict.COUNT_ONLY
-        && (outcome.verdict() != Verdict.BOTH_FAILED || !prefix.isEmpty()))
+    if (differs || outcome.verdict() == Verdict.BOTH_FAILED && !prefix.isEmpty())
       finding(database, verdict, text, outcome.detail());
   }
 
-  /** Keeps a finding for the report. One of a statement a user runs is counted only: the report shows no rows of a user. */
+  /** Keeps a finding for the report, but none of a statement a user runs: it is only counted, like every other. */
   private void finding(final DatabaseInternal database, final String verdict, final String text, final String detail) {
-    if (DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).getCurrentUser() != null)
-      count(verdicts, verdict + " (run by a user, not shown)");
-    else
+    if (!isRunByAUser(database))
       findings.computeIfAbsent(verdict, k -> ConcurrentHashMap.newKeySet()).add(oneLine(text) + "\t" + oneLine(detail));
+  }
+
+  private static boolean isRunByAUser(final DatabaseInternal database) {
+    return DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).getCurrentUser() != null;
   }
 
   /**

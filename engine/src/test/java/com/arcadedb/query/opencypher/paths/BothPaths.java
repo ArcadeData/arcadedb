@@ -217,46 +217,91 @@ public final class BothPaths {
       final Map<String, Object> parameters, final String query, final long budgetMillis, final int maxRecords) {
     final Map<String, Object> params = parameters != null ? parameters : Map.of();
     return compareWritesRolledBack(database, statement, params, budgetMillis, maxRecords,
-        new CypherExecutionPlanner(database, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), query);
+        target -> new CypherExecutionPlanner(target, statement, params, OpenCypherQueryEngine.getExpressionEvaluator(), query), query);
   }
 
-  /** The same with the planner of the optimizer path given: a test feeds it another one. */
+  /** The same with the planner of the optimizer path given, made for the database it is to run on: a test feeds it another one. */
   static Outcome compareWritesRolledBack(final DatabaseInternal database, final CypherStatement statement,
       final Map<String, Object> parameters, final long budgetMillis, final int maxRecords,
-      final CypherExecutionPlanner optimizerPlanner, final String query) {
+      final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner, final String query) {
     final boolean outermost = !COMPARING.get();
     COMPARING.set(true);
     try (final Footprint footprint = new Footprint(database, false)) {
       final GraphSnapshot before = rolledBack(database, () -> snapshot(database, maxRecords));
-      // The steps first, on a database that refuses to create a type. Where they need none, the optimizer needs none either
+      // Both paths run on a database that refuses to create a type. The steps go first: a statement they need one for is skipped
       final DatabaseInternal fixedSchema = FixedSchema.of(database);
       final Written legacy = runRolledBack(database, new LegacyPlanner(fixedSchema, statement, parameters,
           OpenCypherQueryEngine.getExpressionEvaluator(), query), statement, budgetMillis, maxRecords);
       final NotComparableException refused = CauseChain.find(legacy.failure, NotComparableException.class);
       if (refused != null)
         throw refused;
-      final Written optimized = runRolledBack(database, optimizerPlanner, statement, budgetMillis, maxRecords);
-      if (!before.equals(rolledBack(database, () -> snapshot(database, maxRecords))))
-        throw new NotComparableException(WriteSkip.GRAPH_CHANGED_MEANWHILE, "the graph is not the one the comparison started from");
-
-      if (optimized.failure instanceof TimeoutException)
-        return new Outcome(Verdict.OPTIMIZER_TIMEOUT, optimized.failure.getMessage());
-      if (legacy.failure instanceof TimeoutException)
-        return new Outcome(Verdict.LEGACY_TIMEOUT, legacy.failure.getMessage());
-      if (optimized.failure == null && !optimized.planned)
-        return new Outcome(Verdict.NOT_OPTIMIZED, "");
-      if (optimized.failure != null || legacy.failure != null)
-        return compareFailures(optimized.rows, optimized.failure, legacy.rows, legacy.failure);
-      return compareWritten(statement, new GraphSnapshot.Comparison(before.knowing(before), before.knowing(before)), legacy.rows,
-          legacy.graph.knowing(before), optimized.rows, optimized.graph.knowing(before), MAX_PAIRS_ROLLED_BACK);
+      final Written optimized = runRolledBack(database, optimizerPlanner.apply(fixedSchema), statement, budgetMillis, maxRecords);
+      checkUnchanged(database, before, maxRecords, () -> compareRolledBack(statement, before, legacy, optimized));
+      return compareRolledBack(statement, before, legacy, optimized);
     } finally {
       if (outermost)
         COMPARING.set(false);
     }
   }
 
-  /** What a path answered and the graph its transaction held at the end, or what it threw. */
-  private record Written(boolean planned, List<Map<String, Object>> rows, GraphSnapshot graph, RuntimeException failure) {
+  /** The verdict on what the two paths answered and left before their rollback. */
+  private static Outcome compareRolledBack(final CypherStatement statement, final GraphSnapshot before, final Written legacy,
+      final Written optimized) {
+    if (optimized.failure instanceof TimeoutException)
+      return new Outcome(Verdict.OPTIMIZER_TIMEOUT, optimized.failure.getMessage());
+    if (legacy.failure instanceof TimeoutException)
+      return new Outcome(Verdict.LEGACY_TIMEOUT, legacy.failure.getMessage());
+    final NotComparableException refused = CauseChain.find(optimized.failure, NotComparableException.class);
+    if (refused != null)
+      return new Outcome(Verdict.MISMATCH, "only the optimizer: " + refused.getMessage());
+    if (optimized.failure == null && !optimized.planned)
+      return new Outcome(Verdict.NOT_OPTIMIZED, "");
+    if (optimized.failure != null || legacy.failure != null)
+      return compareFailures(optimized.rows, optimized.failure, legacy.rows, legacy.failure);
+    if (optimized.tooLarge != null && legacy.tooLarge != null)
+      throw legacy.tooLarge;
+    // One path stayed within the cap, so the graphs differ
+    if (optimized.tooLarge != null)
+      return new Outcome(Verdict.MISMATCH, "the graphs differ: only the optimizer left " + optimized.tooLarge.getMessage());
+    if (legacy.tooLarge != null)
+      return new Outcome(Verdict.MISMATCH, "the graphs differ: only the steps left " + legacy.tooLarge.getMessage());
+    return compareWritten(statement, new GraphSnapshot.Comparison(before.knowing(before), before.knowing(before)), legacy.rows,
+        legacy.graph.knowing(before), optimized.rows, optimized.graph.knowing(before), MAX_PAIRS_ROLLED_BACK);
+  }
+
+  /**
+   * Refuses the comparison when the graph is not the one it started from. Another thread of the test may have written, or a path may
+   * have left something behind: the two cannot be told apart, so the message holds what changed and what the paths compared as.
+   */
+  private static void checkUnchanged(final DatabaseInternal database, final GraphSnapshot before, final int maxRecords,
+      final Supplier<Outcome> compared) {
+    String changed;
+    try {
+      final GraphSnapshot after = rolledBack(database, () -> snapshot(database, maxRecords));
+      if (before.equals(after))
+        return;
+      changed = new GraphSnapshot.Comparison(before.knowing(before), after.knowing(before), MAX_PAIRS_ROLLED_BACK).difference()
+          .replace("only legacy", "only at the start").replace("only optimizer", "only at the end");
+    } catch (final NotComparableException e) {
+      changed = e.getMessage();
+    }
+    String paths;
+    try {
+      final Outcome outcome = compared.get();
+      paths = outcome.verdict() + " " + outcome.detail();
+    } catch (final NotComparableException e) {
+      paths = e.reason() + " " + e.getMessage();
+    }
+    throw new NotComparableException(WriteSkip.GRAPH_CHANGED_MEANWHILE,
+        "the graph is not the one the comparison started from: " + changed + "; the paths compared as " + paths);
+  }
+
+  /**
+   * What a path answered and the graph its transaction held at the end, or what it threw. A graph over the cap is not kept:
+   * {@code tooLarge} says so in its place.
+   */
+  private record Written(boolean planned, List<Map<String, Object>> rows, GraphSnapshot graph, NotComparableException tooLarge,
+                         RuntimeException failure) {
   }
 
   private static Written runRolledBack(final DatabaseInternal database, final CypherExecutionPlanner planner,
@@ -281,12 +326,18 @@ public final class BothPaths {
         existence.check();
       rows.replaceAll(RowComparison::asRead);
     } catch (final RuntimeException e) {
-      return new Written(false, null, null, e);
+      return new Written(false, null, null, null, e);
     } finally {
       if (existence != null)
         existence.close();
     }
-    return new Written(planned, rows, snapshot(database, maxRecords), null);
+    try {
+      return new Written(planned, rows, snapshot(database, maxRecords), null, null);
+    } catch (final NotComparableException e) {
+      if (e.reason() != WriteSkip.GRAPH_TOO_LARGE)
+        throw e;
+      return new Written(planned, rows, null, e, null);
+    }
   }
 
   /** The graph read as the owner of the database, whatever the user of the statement may read. */

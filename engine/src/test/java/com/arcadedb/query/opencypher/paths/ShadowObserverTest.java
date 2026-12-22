@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
@@ -324,6 +325,83 @@ class ShadowObserverTest extends TestHelper {
     assertThat(values("MATCH (a:A) RETURN DISTINCT a.x AS v")).containsExactly(1L);
   }
 
+  /** One path stayed within the cap and the other did not: the graphs differ, whatever their size. */
+  @Test
+  void aGraphTooLargeOnOnePathOnlyIsADifference() {
+    final String few = "MATCH (a:A) SET a.x = 1";
+    final String many = "MATCH (a:A {id: 1}) UNWIND range(1, " + (ShadowObserver.MAX_RECORDS + 100) + ") AS i CREATE (:B {id: 100 + i})";
+    final Outcome optimizer = compare(few, many);
+    assertThat(optimizer.verdict()).isEqualTo(Verdict.MISMATCH);
+    assertThat(optimizer.detail()).contains("only the optimizer").contains("more than " + ShadowObserver.MAX_RECORDS);
+    final Outcome steps = compare(many, few);
+    assertThat(steps.verdict()).isEqualTo(Verdict.MISMATCH);
+    assertThat(steps.detail()).contains("only the steps");
+    assertThatThrownBy(() -> compare(many, many)).isInstanceOfSatisfying(NotComparableException.class,
+        e -> assertThat(e.reason()).isEqualTo(WriteSkip.GRAPH_TOO_LARGE));
+  }
+
+  /** The steps needed no type: one the optimizer path asks for is a difference, and is not left in the database of the test. */
+  @Test
+  void aTypeOnlyTheOptimizerPathCreatesIsADifferenceAndIsNotCreated() {
+    for (final String write : new String[] { "CREATE (z:Zed) DELETE z", "CREATE (:Zed)", "CREATE (:A:B)", "CREATE (a)-[:S]->(a)",
+        "MERGE (:Zed {id: a.id})", "MERGE (a)-[:S]->(a)", "SET a:Zed" }) {
+      final Outcome outcome = compare("MATCH (a:A) SET a.x = 1", "MATCH (a:A) SET a.x = 1 " + write);
+      assertThat(outcome.verdict()).as(write + ": " + outcome.detail()).isEqualTo(Verdict.MISMATCH);
+      assertThat(outcome.detail()).as(write).contains("only the optimizer").contains("changes the schema");
+      assertThat(database.getSchema().getTypes()).as(write).extracting(DocumentType::getName).containsExactlyInAnyOrder("A", "B", "R");
+    }
+  }
+
+  /** The graph is read once more at the end. What changed, and what the paths compared as, stay in the message. */
+  @Test
+  void aGraphThatIsNotTheOneFoundAtTheStartIsSkippedWithWhatChanged() {
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    final String write = "MATCH (a:A) SET a.x = 1";
+    // what stays behind between the runs of the two paths, though neither path wrote it
+    assertThatThrownBy(() -> BothPaths.compareWritesRolledBack(internal, parse(write), Map.of(), 10_000, ShadowObserver.MAX_RECORDS,
+        target -> {
+          internal.transaction(() -> internal.newVertex("A").set("id", 77).save());
+          return new CypherExecutionPlanner(target, parse(write), Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(), write);
+        }, write)).isInstanceOfSatisfying(NotComparableException.class, e -> {
+          assertThat(e.reason()).isEqualTo(WriteSkip.GRAPH_CHANGED_MEANWHILE);
+          assertThat(e.getMessage()).contains("77").contains("the paths compared as MISMATCH");
+        });
+    // more of it than the comparison can afford is no graph of a path that is too large
+    assertThatThrownBy(() -> BothPaths.compareWritesRolledBack(internal, parse(write), Map.of(), 10_000, 11, target -> {
+      internal.transaction(() -> {
+        for (int i = 0; i < 10; i++)
+          internal.newVertex("A").set("id", 100 + i).save();
+      });
+      return new CypherExecutionPlanner(target, parse(write), Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(), write);
+    }, write)).isInstanceOfSatisfying(NotComparableException.class,
+        e -> assertThat(e.reason()).isEqualTo(WriteSkip.GRAPH_CHANGED_MEANWHILE));
+  }
+
+  /** An explicit lock belongs to the transaction of the test, though it changed nothing yet. */
+  @Test
+  void anOpenTransactionThatHoldsAnExplicitLockIsSkipped() {
+    database.transaction(() -> {
+      database.acquireLock().type("A").lock();
+      query("MATCH (a:A) SET a.x = 1");
+    });
+    assertThat(shadow.count("WRITE_SKIPPED:OPEN_TRANSACTION_WITH_CHANGES")).isEqualTo(1);
+    assertThat(shadow.count("WRITE:AGREE")).isZero();
+  }
+
+  @Test
+  void aTestThatMeasuresItsThreadIsSkipped() {
+    plainCountOverTwoHopsAllocatesNothingPerPath();
+    assertThat(shadow.count("TEST_MEASURES_THE_THREAD")).isEqualTo(1);
+    assertThat(shadow.count("WRITE_SKIPPED:TEST_MEASURES_THE_THREAD")).isEqualTo(1);
+    assertThat(shadow.count("AGREE")).isZero();
+  }
+
+  /** Named as the test the shadow knows by its name. */
+  private void plainCountOverTwoHopsAllocatesNothingPerPath() {
+    query("MATCH (a:A) RETURN a.id AS v");
+    query("MATCH (a:A) SET a.x = 1");
+  }
+
   @Test
   void aRowThatHoldsOneOfEqualCreatedRecordsIsSkipped() {
     query("MATCH (a:A) CREATE (b:B) RETURN b");
@@ -388,12 +466,67 @@ class ShadowObserverTest extends TestHelper {
     assertThat(reads.get()).isLessThanOrEqualTo(4);
   }
 
-  /** A user who may not read is answered as without the shadow, and the report shows no row of a user. */
+  /** A statement a user runs is counted once, and the report shows neither its text nor its rows. */
   @Test
-  void aStatementOfAUserIsCountedOnly() throws IOException {
-    query("MATCH (a:A) WHERE a.id = 1 SET a.shown = 1");
+  void aStatementOfAUserIsCountedOnceAndNotShown() throws IOException {
+    asUser(database, user(-1), () -> {
+      query("MATCH (a:A) CREATE (b:B) RETURN b");
+      assertThatThrownBy(() -> query("MATCH (a:A) SET a.x = 10 / a.id")).isNotNull();
+    });
+    assertThat(shadow.count("WRITE_SKIPPED:ROW_HOLDS_ONE_OF_EQUAL_RECORDS")).isEqualTo(1);
+    assertThat(shadow.count("WRITE:BOTH_FAILED")).isEqualTo(1);
+    final Path report = Files.createTempFile("shadow", ".tsv");
+    try {
+      shadow.writeReport(report);
+      final String text = Files.readString(report);
+      assertThat(text.substring(text.indexOf("# verdicts"), text.indexOf("# mismatches")).lines().skip(1))
+          .containsExactlyInAnyOrder("WRITE_SKIPPED:ROW_HOLDS_ONE_OF_EQUAL_RECORDS\t1", "WRITE:BOTH_FAILED\t1");
+      assertThat(text.substring(text.indexOf("# mismatches")).lines()).hasSize(1);
+    } finally {
+      Files.delete(report);
+    }
+  }
+
+  /** The graphs are compared whole, whoever runs the statement. */
+  @Test
+  void theGraphsAreComparedWholeWhoeverRunsTheStatement() {
+    // Without a security manager the engine asks for no permission
+    final DatabaseInternal secured = (DatabaseInternal) new DatabaseFactory(
+        "./target/databases/ShadowObserverTest-" + UUID.randomUUID()).setSecurity(db -> {
+    }).create();
+    try {
+      final int unread = secured.getSchema().createVertexType("B", 1).getBuckets(false).getFirst().getFileId();
+      secured.getSchema().createVertexType("A", 1);
+      secured.transaction(() -> {
+        for (int i = 0; i < 3; i++) {
+          secured.newVertex("A").set("id", i).save();
+          secured.newVertex("B").set("id", i).save();
+        }
+      });
+      final String write = "MATCH (a:A) SET a.x = 1";
+      asUser(secured, user(unread), () -> {
+        assertThat(compare(secured, write, write).verdict()).isEqualTo(Verdict.AGREE);
+        assertThat(compare(secured, write, write + " CREATE (:B {id: 9})").verdict()).isEqualTo(Verdict.MISMATCH);
+      });
+    } finally {
+      secured.drop();
+    }
+  }
+
+  private static void asUser(final Database database, final SecurityDatabaseUser user, final Runnable work) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
-    final SecurityDatabaseUser user = new SecurityDatabaseUser() {
+    context.setCurrentUser(user);
+    try {
+      work.run();
+      assertThat(context.getCurrentUser()).isSameAs(user);
+    } finally {
+      context.setCurrentUser(null);
+    }
+  }
+
+  /** A user who may do everything but read the file given. */
+  private static SecurityDatabaseUser user(final int unread) {
+    return new SecurityDatabaseUser() {
       @Override
       public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
         return true;
@@ -401,7 +534,7 @@ class ShadowObserverTest extends TestHelper {
 
       @Override
       public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
-        return true;
+        return fileId != unread || access != ACCESS.READ_RECORD;
       }
 
       @Override
@@ -419,14 +552,6 @@ class ShadowObserverTest extends TestHelper {
         return -1;
       }
     };
-    context.setCurrentUser(user);
-    try {
-      query("MATCH (a:A) CREATE (b:B) RETURN b");
-      assertThat(context.getCurrentUser()).isSameAs(user);
-    } finally {
-      context.setCurrentUser(null);
-    }
-    assertThat(shadow.count("WRITE_SKIPPED:ROW_HOLDS_ONE_OF_EQUAL_RECORDS (run by a user, not shown)")).isEqualTo(1);
   }
 
   /** The records, record IDs and counters of a database whose statements were compared are those of one whose were not. */
@@ -479,9 +604,13 @@ class ShadowObserverTest extends TestHelper {
   }
 
   private Outcome compare(final String steps, final String optimizer) {
-    final DatabaseInternal internal = (DatabaseInternal) database;
+    return compare((DatabaseInternal) database, steps, optimizer);
+  }
+
+  private static Outcome compare(final DatabaseInternal internal, final String steps, final String optimizer) {
     return BothPaths.compareWritesRolledBack(internal, parse(steps), Map.of(), 10_000, ShadowObserver.MAX_RECORDS,
-        new CypherExecutionPlanner(internal, parse(optimizer), Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(), optimizer), steps);
+        target -> new CypherExecutionPlanner(target, parse(optimizer), Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(), optimizer),
+        steps);
   }
 
   private static CypherStatement parse(final String query) {
