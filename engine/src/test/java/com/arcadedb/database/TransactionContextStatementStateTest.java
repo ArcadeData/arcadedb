@@ -189,6 +189,11 @@ class TransactionContextStatementStateTest {
     // the 2nd phase; a statement taken back poisons its pages for the merge, which marks them whole
     CLASSIFICATION.put("columnarRecordKeys", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("columnarRecordBuffer", NOT_STATEMENT_STATE);
+    // Issue #15287: the free room the commit measured on the pages it packed, stated once they are published. Filled in the first
+    // phase of the commit only, when no statement is open, and dropped on every teardown, so a statement taken back never meets it
+    CLASSIFICATION.put("measuredPageBuckets", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("measuredPages", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("measuredPageFreeSpace", NOT_STATEMENT_STATE);
   }
 
   @Test
