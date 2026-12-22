@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -63,6 +64,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -234,7 +236,7 @@ class CompactionNewFileHeldUntilPublishedTest {
       createdByCompaction.addAll(filesToAdd.keySet());
       throw new IllegalStateException("the broker refuses the compaction entry");
     });
-    leaderOver(broker);
+    final ArcadeStateMachine leaderStateMachine = leaderOver(broker);
 
     final TypeIndex leaderIndex = (TypeIndex) leaderDb.getSchema().getIndexByName(INDEX_NAME);
     leaderIndex.scheduleCompaction();
@@ -249,9 +251,15 @@ class CompactionNewFileHeldUntilPublishedTest {
       for (final int fileId : createdByCompaction)
         assertThat(lock.resource()).as("a lock still held on the new file %d", fileId).isNotEqualTo(String.valueOf(fileId));
 
-    // A commit on the compacted index goes through instead of waiting on a leaked lock
+    // Issue #15256: the compacted files are this node's only, so a commit is refused (retryable) until the resync replaces the copy
+    assertThat(leaderStateMachine.quarantineCause(leaderDb.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    assertThatThrownBy(() -> leaderDb.transaction(() -> leaderDb.newDocument("Work").set("id", "refused").save(), false, 1))
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining("refused to publish");
+    // The resync lifts the quarantine. A commit on the compacted index then goes through instead of waiting on a leaked lock
     // (a commit blocked on it would throw after COMMIT_LOCK_TIMEOUT, the hang detector set in setUp)
-    leaderDb.transaction(() -> leaderDb.newDocument("Work").set("id", "later").save());  }
+    leaderStateMachine.clearDivergedDatabase(leaderDb.getName());
+    leaderDb.transaction(() -> leaderDb.newDocument("Work").set("id", "later").save());
+  }
 
   /**
    * A schema change takes the exclusive lock first and then waits for the recording session, which the compaction holds: the swap
