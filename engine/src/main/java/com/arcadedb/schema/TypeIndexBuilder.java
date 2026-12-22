@@ -765,9 +765,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       if (recoveryMarker[0] != null) {
         final long cleanupStarted = System.nanoTime();
         // The index is published, and the save that published it removed the definition a truncate kept for it (issue #14339): a
-        // cleanup that fails from here must not reach the arms below, which drop the index. The manifest left names a published index,
-        // so the next open removes the spill workspace and the manifest and keeps the index files
+        // cleanup that fails from here must not reach the arms below, which drop the index. The manifest is marked published first, so
+        // one a failed cleanup leaves behind removes only the spill workspace and itself at the next open: the index may be dropped and
+        // other files created by then, and the schema no longer tells this build was published
         try {
+          recoveryMarker[0].markPublished();
           FailPoints.hit(FailPoints.INDEX_SORTED_BUILD_AFTER_PUBLISH);
           recoveryMarker[0].clear();
         } catch (final RuntimeException e) {
