@@ -546,14 +546,14 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(once.get()).as("the truncate ran during the rebuild").isTrue();
     assertThat(truncateFailure[0]).as("the truncate is refused").isNotNull();
     assertThat(causesOf(truncateFailure[0])).as("with a retryable conflict").anyMatch(ConcurrentModificationException.class::isInstance);
-    assertThat(database.countType("Doc", false)).as("nothing deleted").isEqualTo(2);
+    assertThat(scannedCount("Doc")).as("nothing deleted").isEqualTo(2);
     assertThat(failure).as("the rebuild built its definitions").isNull();
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
     assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
 
     // once the rebuild ended, the truncate runs
     database.command("sql", "TRUNCATE TYPE Doc").close();
-    assertThat(database.countType("Doc", false)).isZero();
+    assertThat(scannedCount("Doc")).isZero();
     assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactlyInAnyOrder("Doc[k]", "Doc[v]");
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
   }

@@ -2600,6 +2600,9 @@ public class LocalSchema implements Schema {
       if (claim == Claim.HELD_BY_ANOTHER) {
         for (final String name : claimed)
           runningTruncates.remove(name, current);
+        // a run of the leader meanwhile skipped what this call held: queued again, as the end of a claim does
+        if (!claimed.isEmpty())
+          notifyDefinitionsLeft(claimed);
         throw new ConcurrentModificationException(
             "The index '" + indexName + "' is created again from its definition by a TRUNCATE TYPE, a REBUILD INDEX or the rebuild of "
                 + "the indexes a truncate left running in another thread: try again once it ends");

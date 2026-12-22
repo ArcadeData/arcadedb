@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.TypeIndex;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
+import com.arcadedb.exception.ConcurrentModificationException;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -372,6 +374,107 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
     awaitIndexesRebuiltOnStartedServers(left);
     assertThat(waits.get()).as("the run waited again after each timeout").isGreaterThanOrEqualTo(3);
     assertClusterConsistency();
+  }
+
+  /**
+   * A database closed and opened again while the run its first open asked for is still queued: the second open finds the run queued
+   * and asks for none, so the queued run must build on the instance open now. It used to keep the closed one, found it closed and
+   * built nothing, and the indexes waited for the next election, open or REBUILD INDEX.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aDatabaseReopenedWhileItsRunIsQueuedIsRebuiltOnTheInstanceOpenNow() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+
+    final PendingIndexRebuildRecovery recovery = recovery(leader);
+    final RaftHAServer raft = raft(leader);
+    final CountDownLatch busy = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final AtomicInteger waits = new AtomicInteger();
+    // the first run (the leadership's) holds the only thread of the recovery, then gives up: the open's run stays queued meanwhile
+    recovery.readinessWait = r -> {
+      if (waits.incrementAndGet() > 1)
+        return MaterializedViewRecovery.awaitLeaderReady(r);
+      busy.countDown();
+      awaitQuietly(release);
+      Thread.currentThread().interrupt();
+      return false;
+    };
+    recovery.disabledForTests = false;
+    try {
+      recovery.recoverAsNewLeader(raft);
+      assertThat(busy.await(1, TimeUnit.MINUTES)).as("the first run holds the recovery thread").isTrue();
+
+      final DatabaseInternal first = embeddedOf(getServer(leader).getDatabaseForOperator(getDatabaseName()));
+      recovery.recoverOpenedDatabase(getDatabaseName(), first);
+      final long coalescedBefore = recovery.getCoalescedRequests();
+
+      closeAndDeregister(leader);
+      assertThat(first.isOpen()).isFalse();
+      // the open asks for a run through the HA wrapper, and finds the first one queued
+      final DatabaseInternal reopened = embeddedOf(getServer(leader).getDatabaseForOperator(getDatabaseName()));
+      assertThat(reopened).isNotSameAs(first);
+      assertThat(recovery.getCoalescedRequests()).as("the open's request joins the queued run").isEqualTo(coalescedBefore + 1);
+    } finally {
+      release.countDown();
+    }
+
+    assertThat(recovery.awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertClusterConsistency();
+  }
+
+  /**
+   * A truncate refused because another thread holds one of its indexes releases the ones it had claimed first. A run of the leader
+   * meanwhile skipped those, so the refusal queues the run again: before, they waited for the next election, open or REBUILD INDEX.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aTruncateRefusedForAnIndexHeldElsewhereQueuesTheRunForTheOnesItReleased() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+    final LocalSchema schema = (LocalSchema) getServerDatabase(leader, getDatabaseName()).getSchema().getEmbedded();
+
+    final CountDownLatch held = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final Future<?> holder = executor.submit(() -> {
+      try (final LocalSchema.TruncateClaim claim = schema.truncateRunning(List.of(BY_V))) {
+        held.countDown();
+        awaitQuietly(release);
+      }
+      return null;
+    });
+    try {
+      assertThat(held.await(1, TimeUnit.MINUTES)).as("another thread holds " + BY_V).isTrue();
+      recovery(leader).disabledForTests = false;
+      final long runsBefore = recovery(leader).getRunsEnded();
+
+      assertThatThrownBy(() -> schema.truncateRunning(List.of(UNIQUE, BY_V))).isInstanceOf(ConcurrentModificationException.class);
+
+      Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(100))
+          .until(() -> recovery(leader).getRunsEnded() > runsBefore);
+      assertThat(recovery(leader).awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+      assertThat(pendingNames(leader)).as("the run created the index the refused truncate released, not the one held")
+          .containsExactly(BY_V);
+    } finally {
+      release.countDown();
+    }
+    holder.get(1, TimeUnit.MINUTES);
+
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertClusterConsistency();
+  }
+
+  private static DatabaseInternal embeddedOf(final DatabaseInternal database) {
+    DatabaseInternal local = database;
+    while (local.getEmbedded() != local)
+      local = local.getEmbedded();
+    return local;
   }
 
   /**
