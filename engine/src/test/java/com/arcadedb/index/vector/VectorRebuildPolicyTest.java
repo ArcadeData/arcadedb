@@ -76,11 +76,12 @@ class VectorRebuildPolicyTest extends TestHelper {
     insert(10);
     index.findNeighborsFromVector(query(), 5);
     assertThat(stat(index, "graphRebuildCount")).as("10 writes are searched through the delta buffer").isEqualTo(builds);
-    assertThat(stat(index, "deltaVectorsCount")).isEqualTo(10L);
+    // Less the nodes a build left unreachable and re-queued on purpose (issue #7190): not writes waiting for a rebuild
+    assertThat(PendingDeltaVectors.of(index)).isEqualTo(10L);
     insert(40);
     index.findNeighborsFromVector(query(), 5);
     assertThat(stat(index, "graphRebuildCount")).as("the 50th write makes the next search rebuild").isEqualTo(builds + 1);
-    assertThat(stat(index, "deltaVectorsCount")).isZero();
+    assertThat(PendingDeltaVectors.of(index)).isZero();
   }
 
   @Test
