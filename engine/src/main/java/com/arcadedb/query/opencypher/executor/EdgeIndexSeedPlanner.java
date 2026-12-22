@@ -262,7 +262,7 @@ public final class EdgeIndexSeedPlanner {
     for (final TypeSeek seek : seeks) {
       final long keys = seek.keyCount();
       // A unique key resolves one edge per value; otherwise as many as a key holds in the index, as a node index seek is costed
-      rows += seek.exact() ? keys : CostModel.saturatingMultiply(keys, statistics.estimateRowsPerKey(seek.indexName(),
+      rows += seek.exact() ? keys : CostModel.saturatingCardinalityProduct(keys, statistics.estimateRowsPerKey(seek.indexName(),
           seek.propertyNames().length, statistics.getCardinality(seek.edgeType())));
     }
     return Math.max(1, rows);

@@ -114,6 +114,49 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     }
   }
 
+  /** A list only the execution can size keeps the written order. */
+  @Test
+  void anInListOfAnUnknownSizeKeepsTheWrittenOrder() {
+    for (final String list : new String[] { "[x IN range(1, 2) | 'ent' + x]", "$map.ids" }) {
+      final Map<String, Object> params = Map.of("map", Map.of("ids", List.of("ent1", "ent2")));
+      final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN " + list + " RETURN n.uuid AS uuid";
+
+      assertThat(explain(query, params)).contains("MATCH NODE (e:Episodic)").doesNotContain("MATCH NODE (n:Entity)");
+      assertThat(column(query, params, "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
+    }
+  }
+
+  /** An array parameter is sought once per element, so a long one is no cheaper than the scan. */
+  @Test
+  void anArrayParameterCountsAsItsElements() {
+    final String[] ids = new String[EPISODES + 1];
+    for (int i = 0; i < ids.length; i++)
+      ids[i] = "ent" + i;
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN n.uuid AS uuid";
+
+    assertThat(explain(query, Map.of("ids", ids))).doesNotContain("MATCH NODE (n:Entity)");
+  }
+
+  /** A composite index answers no IN-list in the node step, so it is no reason to start from the target. */
+  @Test
+  void anInListOnACompositeIndexKeepsTheWrittenOrder() {
+    database.command("sql", "CREATE VERTEX TYPE Pair");
+    database.command("sql", "CREATE PROPERTY Pair.a INTEGER");
+    database.command("sql", "CREATE PROPERTY Pair.b INTEGER");
+    database.command("sql", "CREATE INDEX ON Pair (a, b) NOTUNIQUE");
+    database.transaction(() -> {
+      final MutableVertex episode = database.newVertex("Episodic").set("uuid", "pair").save();
+      for (int i = 0; i < 100; i++)
+        episode.newEdge("MENTIONS", database.newVertex("Pair").set("a", i).set("b", i).save());
+    });
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Pair) WHERE n.a IN [1] AND n.b IN [1] RETURN n.a AS a";
+
+    assertThat(explain(query, Map.of())).contains("MATCH NODE (e:Episodic)");
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      assertThat(rs.next().<Integer>getProperty("a")).isEqualTo(1);
+    }
+  }
+
   @Test
   void theRowsOfAKeyAreReadFromTheIndex() {
     database.command("sql", "CREATE VERTEX TYPE K BUCKETS 4");

@@ -464,8 +464,8 @@ public class AnchorSelector {
 
   /**
    * The share of the type one seek finds: one row for a unique index resolved by its whole key, otherwise the rows a key holds
-   * in the index ({@link StatisticsProvider#estimateRowsPerKey}). A prefix of a composite unique key is a range like any other. Every seek of a node is costed with it, so the
-   * cheapest candidate is the one that reads the fewest rows (issue #10775).
+   * in the index ({@link StatisticsProvider#estimateRowsPerKey}). A prefix of a composite unique key is a range like any other.
+   * Every seek of a node is costed with it, so the cheapest candidate is the one that reads the fewest rows (issue #10775).
    */
   private double seekSelectivity(final IndexStatistics index, final int keyValueCount, final long typeCount) {
     if (resolvesOneRow(index, keyValueCount))

@@ -19,8 +19,6 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
-import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -30,9 +28,11 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.executor.steps.UniqueKeyAnchor;
 import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.index.TypeIndex;
@@ -66,12 +67,13 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
-import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -1490,8 +1492,9 @@ final class MatchStepBuilder {
    * The last node must carry one label of a vertex type, and an equality on every column of an index of it (through its inline
    * map or the {@code WHERE} clause) whose values are literals, parameters or variables an earlier clause bound. The seek is
    * estimated as the optimizer estimates it ({@link StatisticsProvider#estimateRowsPerKey}, once per item of an IN-list of a
-   * known size), and the chain is reversed only when the vertices found and their relationships of the last hop are fewer than
-   * the vertices of the first node's labels and the relationships of the first hop, which the written order reads. Every hop is typed and of a bidirectional type, so the reversed walk reads a stored incoming list. Not for an
+   * known size), and the chain is reversed only when that is fewer than
+   * the vertices of the first node's labels, which the written order starts from. Every hop is typed and of a bidirectional
+   * type, so the reversed walk reads a stored incoming list. Not for an
    * OPTIONAL MATCH, a path variable or a path mode, which bind the pattern in the order written, nor for a first node that
    * carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE
    * predicate of its own), nor for a variable-length or quantified hop.
@@ -1544,7 +1547,9 @@ final class MatchStepBuilder {
     final List<TypeIndex> seekable = new ArrayList<>(2);
     for (final TypeIndex index : lastType.getAllIndexes(true)) {
       final List<String> keys = index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
-      if (keys != null && pinned.containsAll(keys) && keys.stream().noneMatch(key -> listSizes.getOrDefault(key, 1L) < 0))
+      // an IN-list is sought through a single-property index only, as the node step seeks it
+      if (keys != null && pinned.containsAll(keys) && (keys.size() == 1 || Collections.disjoint(keys, listSizes.keySet()))
+          && keys.stream().noneMatch(key -> listSizes.getOrDefault(key, 1L) < 0))
         seekable.add(index);
     }
     if (seekable.isEmpty() || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
@@ -1554,7 +1559,6 @@ final class MatchStepBuilder {
     // read more vertices than the written order's scan of the labels it narrows
     if (!first.hasLabels())
       return false;
-    // Each plan reads the vertices it starts from and their relationships of the first hop walked, at the average degree
     try {
       final StatisticsProvider statistics = new StatisticsProvider(database);
       final long lastCount = database.countType(lastLabel, true);
@@ -1570,28 +1574,17 @@ final class MatchStepBuilder {
       long scanRows = 0;
       for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), first.getLabels(), first.isLabelDisjunction()))
         scanRows += database.countType(type.getName(), false);
-
-      final double walkBack = seekRows + seekRows * (double) countEdges(pathPattern.getRelationships().getLast()) / Math.max(1, lastCount);
-      // No more than every relationship of the type, which the written order reads from the labels it scans
-      final long forwardEdges = countEdges(pathPattern.getRelationships().getFirst());
-      return walkBack < (double) scanRows + forwardEdges;
+      return seekRows < scanRows;
     } catch (final SecurityException e) {
       // a type whose buckets the user may not count gives no estimate to compare, so the chain keeps the order it was written in
       return false;
     }
   }
 
-  /** The relationships of the types of one hop, the subtypes' included. */
-  private long countEdges(final RelationshipPattern relationship) {
-    long edges = 0;
-    for (final String type : relationship.getTypes())
-      edges += database.countType(type, true);
-    return edges;
-  }
-
   /**
-   * How many values each property of {@code variable} that an IN-list pins is sought with, -1 when only a row knows. A parameter
-   * holding a list counts as its items.
+   * How many values each property of {@code variable} that an IN-list pins is sought with, -1 when only the execution knows: the
+   * list is a variable, or is computed ({@code range()}, a property of a map). A parameter holding a list or an array counts as
+   * its items.
    */
   private static Map<String, Long> whereListSizes(final String variable, final BooleanExpression where, final CommandContext context) {
     final Set<String> listed = whereListedProperties(variable, where);
@@ -1600,20 +1593,28 @@ final class MatchStepBuilder {
     final Map<String, Object> rowIndependent = new LinkedHashMap<>();
     EdgeIndexSeedPlanner.collectWherePredicates(variable, where, rowIndependent);
     final Map<String, Long> sizes = new HashMap<>();
-    for (final String property : listed) {
-      long size = -1;
-      if (rowIndependent.get(property) instanceof InListValues list) {
-        size = 0;
-        for (final Expression value : list.getValues())
-          if (value instanceof ParameterExpression parameter && context.getInputParameters() != null
-              && context.getInputParameters().get(parameter.getParameterName()) instanceof Collection<?> items)
-            size += items.size();
-          else
-            ++size;
-      }
-      sizes.put(property, size);
-    }
+    for (final String property : listed)
+      sizes.put(property, rowIndependent.get(property) instanceof InListValues list ? listSize(list, context) : -1L);
     return sizes;
+  }
+
+  private static long listSize(final InListValues list, final CommandContext context) {
+    long size = 0;
+    for (final Expression value : list.getValues()) {
+      if (value instanceof LiteralExpression)
+        ++size;
+      else if (value instanceof ParameterExpression parameter && context.getInputParameters() != null) {
+        final Object bound = context.getInputParameters().get(parameter.getParameterName());
+        if (bound instanceof Collection<?> items)
+          size += items.size();
+        else if (MultiValue.isSequenceArray(bound))
+          size += MultiValue.getSize(bound);
+        else
+          ++size;
+      } else
+        return -1L;
+    }
+    return size;
   }
 
   /**

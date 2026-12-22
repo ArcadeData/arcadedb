@@ -19,8 +19,8 @@
 package com.arcadedb.query.opencypher.optimizer.statistics;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
@@ -315,7 +315,8 @@ public class StatisticsProvider {
       return -1L;
 
     final long recordCount = database.countType(index.getTypeName(), true);
-    final String cacheKey = indexName + '/' + boundColumns;
+    // the properties too: an index dropped and created again under its name may be on others
+    final String cacheKey = indexName + index.getPropertyNames() + '/' + boundColumns;
     if (graphStatisticsCache != null) {
       final long cached = graphStatisticsCache.getRowsPerKey(cacheKey, recordCount);
       if (cached >= 0)
@@ -492,10 +493,19 @@ public class StatisticsProvider {
         // an index inherited by several types holds the entries of all of them, so it is counted once
         if (first)
           rowsPerValue += index.isUnique() ? 1 :
-              estimateRowsPerKey(index.getName(), index.getPropertyNames().size(), Long.MAX_VALUE / 1_000);
+              estimateRowsPerKey(index.getName(), index.getPropertyNames().size(), indexedRecords(index, count));
       }
     }
     return sought.isEmpty() ? null : new MultiTypeCover(sought.size(), rowsPerValue, walked);
+  }
+
+  /** The records of the type an index is declared on, or {@code readable} when this user may not count them all. */
+  private long indexedRecords(final TypeIndex index, final long readable) {
+    try {
+      return database.countType(index.getTypeName(), true);
+    } catch (final SecurityException e) {
+      return readable;
+    }
   }
 
   private static TypeIndex indexAnswering(final DocumentType type, final BiPredicate<List<String>, Type[]> answers) {
