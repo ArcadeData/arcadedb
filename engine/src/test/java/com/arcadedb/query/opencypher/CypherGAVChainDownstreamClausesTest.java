@@ -36,6 +36,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -126,6 +129,12 @@ class CypherGAVChainDownstreamClausesTest {
       "$M WITH a DETACH DELETE a",
       "$M UNWIND [1] AS q SET a.v = 777",
       "UNWIND [1] AS q $M SET a.v = 777",
+      "$M WITH DISTINCT * SET a.v = 777",
+      // the chain in a body that only reads, the write around it
+      "CALL { $M RETURN a } SET a.v = 777",
+      "UNWIND COLLECT { $M RETURN a } AS a SET a.v = 777",
+      // a procedure that writes
+      "$M CALL apoc.merge.relationship(a, 'X', {w: 1}, {}, z) YIELD rel RETURN rel.w AS w",
       // other spellings of the chain
       "MATCH (z:A {id: 3})-[:R]->(n) MATCH (n)-[:S]->(a) SET a.v = 777",
       "MATCH (z:A {id: 3})-[:R]->(n)-[s:S]->(a) SET a.v = 777",
@@ -164,6 +173,23 @@ class CypherGAVChainDownstreamClausesTest {
       assertThat(records.stored()).as("the statement writes").isNotEqualTo(initialState());
       assertThat(run(true, executions, statement, parameters)).as("%d executions", executions).isEqualTo(records);
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "$M LOAD CSV FROM $url AS line SET a.v = a.v + toInteger(line[0])",
+      "$M LOAD CSV FROM $url AS line CREATE (a)-[:X {w: toInteger(line[0])}]->(z)",
+      "$M LOAD CSV FROM $url AS line RETURN a.v + toInteger(line[0]) AS v" })
+  void loadCsvAfterAChainReadsAndWritesTheSameWithAndWithoutAView(final String statement) throws IOException {
+    final Path directory = Files.createDirectories(Path.of("./target/test-data/cypher-gav-chain"));
+    final Path file = Files.writeString(directory.resolve("values.csv"), "100\n");
+    final Map<String, Object> parameters = Map.of("url", file.toAbsolutePath().toUri().toString());
+    final Outcome records = run(false, 1, statement, parameters);
+    if (statement.contains("RETURN"))
+      assertThat(records.rows()).containsExactly("{v=104}", "{v=105}");
+    else
+      assertThat(records.stored()).as("the statement writes").isNotEqualTo(initialState());
+    assertThat(run(true, 1, statement, parameters)).isEqualTo(records);
   }
 
   @Test
@@ -221,6 +247,35 @@ class CypherGAVChainDownstreamClausesTest {
       "$M RETURN collect(a.v) AS vs, max(z.v) AS m",
       "$M RETURN a {.id, .v} AS p",
       "$M WITH * RETURN a.v AS v, z.id AS i",
+      // clauses that compare or count whole rows: a node nobody names still tells two rows apart
+      "$M WITH DISTINCT * RETURN count(*) AS c",
+      "$M WITH DISTINCT * RETURN z.id AS i",
+      "$M WITH DISTINCT * SKIP 1 RETURN count(*) AS c",
+      "$M WITH DISTINCT * LIMIT 2 RETURN count(*) AS c",
+      "$M WITH DISTINCT *, 1 AS one RETURN count(*) AS c",
+      "$M WITH DISTINCT * WHERE z.id = 3 RETURN count(*) AS c",
+      "$M WITH * WITH DISTINCT * RETURN count(*) AS c",
+      "$M-[:T]->(e) WITH DISTINCT * RETURN e.id AS i",
+      "MATCH (z:A)-[:R|S|T]->(n)-[:R|S|T]->(a) WITH DISTINCT * RETURN count(*) AS c",
+      "UNWIND [1, 1, 2] AS u $M WITH DISTINCT * RETURN count(*) AS c",
+      "$M WITH DISTINCT * MATCH (z)-[:R]->(m) RETURN count(*) AS c",
+      "$M WITH DISTINCT z RETURN count(*) AS c",
+      "$M WITH DISTINCT z, a RETURN count(*) AS c",
+      "$M WITH *, count(*) AS c RETURN c",
+      "$M WITH *, count(*) AS c RETURN z.id AS i, c",
+      "$M WITH * RETURN count(*) AS c",
+      "$M WITH * RETURN z.id AS i, count(*) AS c",
+      "$M RETURN DISTINCT *",
+      "$M RETURN DISTINCT z.id AS i",
+      "$M RETURN *, count(*) AS c",
+      "$M RETURN count(DISTINCT a) AS c, count(DISTINCT z) AS d",
+      "$M RETURN size(collect(DISTINCT a.v)) AS c, size(collect(DISTINCT z)) AS d, count(*) AS e",
+      "$M WITH collect(DISTINCT z.id) AS zs, count(*) AS c RETURN zs, c",
+      "$M RETURN * UNION $M RETURN *",
+      "$M RETURN z.id AS i UNION $M RETURN z.id AS i",
+      "CALL { $M RETURN z, a UNION $M RETURN z, a } RETURN count(*) AS c",
+      "CALL { $M RETURN DISTINCT * } RETURN count(*) AS c",
+      "CALL { $M WITH DISTINCT * RETURN z.id AS i } RETURN count(*) AS c",
       "$M WITH a, n.v AS w WHERE w > a.v RETURN w",
       "$M RETURN [x IN [a.v] WHERE x > n.v - 100 | x + z.v] AS l",
       "$M RETURN [(a)-[:T]->(b) | b.v] AS l",
