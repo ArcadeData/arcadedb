@@ -33,6 +33,7 @@ import com.arcadedb.utility.FailPoints;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -62,6 +63,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * deleted. The node is then stopped. Killing it in the middle of the statement is not possible in one JVM: the statement holds the
  * database read lock across its scan, which the close of the database waits for.
  */
+// slow: seven cluster restarts, about two minutes. The ha-raft shard of unit-tests excludes the tag and the "Slow Unit Tests of the other
+// modules" step of mvn-test.yml selects it, ha-raft included, so the class still runs on every pull request
+@Tag("slow")
 class TruncateTypeCrashHATest extends BaseRaftHATest {
   private static final String TYPE    = "Truncated";
   private static final String UNIQUE  = TYPE + "[id]";

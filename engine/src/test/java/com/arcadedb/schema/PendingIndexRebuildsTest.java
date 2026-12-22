@@ -43,6 +43,7 @@ import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -212,6 +213,41 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(database.getSchema().getType("Again").getAllIndexes(false)).extracting(TypeIndex::getName)
         .containsExactlyInAnyOrder("Again[k]", "manualName");
     assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * A definition marked as failed is reported with a SEVERE line the first time this process sees it, and only at FINE by the next runs
+   * (each election of a leader, each open), which would otherwise repeat the same SEVERE line every time.
+   */
+  @Test
+  void aFailedDefinitionIsLoggedSevereOncePerProcess() {
+    docWithTwoIndexes();
+    // a key of its own, so no other test of this process logged the same failure before
+    final String key = "k-" + UUID.randomUUID();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = ?, v = 'x'", key));
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = ?, v = 'z'", key));
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNotNull();
+    assertThat(schema.getPendingIndexRebuild("Doc[k]").failure()).isNotNull();
+
+    final List<String> logged = new CopyOnWriteArrayList<>();
+    final Logger original = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(capturing(original, logged));
+    try {
+      schema.rebuildPendingIndexesAsLeader(definition -> true);
+      schema.rebuildPendingIndexesAsLeader(definition -> true);
+      database.close();
+      database = factory.open();
+      localSchema().rebuildPendingIndexesAsLeader(definition -> true);
+    } finally {
+      LogManager.instance().setLogger(original);
+    }
+
+    final List<String> reports = logged.stream().filter(line -> line.contains("is not tried again") && line.contains("Doc[k]")).toList();
+    assertThat(reports).as("one report per run").hasSize(4);
+    assertThat(reports.stream().filter(line -> line.startsWith("SEVERE "))).as("SEVERE the first time only").hasSize(1);
+    assertThat(reports.stream().filter(line -> line.startsWith("FINE "))).as("FINE afterwards").hasSize(3);
   }
 
   @Test
@@ -1018,6 +1054,56 @@ class PendingIndexRebuildsTest extends TestHelper {
 
     assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
     assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Doc[k]");
+  }
+
+  /**
+   * A build of a definition (the open, the leader of a cluster, a REBUILD INDEX) holds it the way a truncate does: a DROP INDEX of it,
+   * or a DROP INDEX *, from another thread is refused with the same retryable error while the build runs, and the build then creates
+   * the index.
+   */
+  @Test
+  void aDropIndexIsRefusedWhileABuildHoldsTheDefinition() throws Exception {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    final CountDownLatch building = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final AtomicBoolean first = new AtomicBoolean(true);
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (first.compareAndSet(true, false)) {
+        building.countDown();
+        try {
+          release.await(30, TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    });
+    final RuntimeException[] buildFailure = new RuntimeException[1];
+    final Thread builder = new Thread(() -> buildFailure[0] = schema.rebuildPendingIndexes(definition -> definition.name().equals("Doc[k]")));
+    final List<Throwable> refused = new CopyOnWriteArrayList<>();
+    try {
+      builder.start();
+      assertThat(building.await(30, TimeUnit.SECONDS)).as("the build reached its definition").isTrue();
+
+      for (final String statement : new String[] { "DROP INDEX `Doc[k]`", "DROP INDEX *" })
+        try {
+          database.command("sql", statement).close();
+        } catch (final Throwable e) {
+          refused.add(e);
+        }
+    } finally {
+      release.countDown();
+      builder.join();
+      FailPoints.disarmAll();
+    }
+
+    assertThat(refused).as("both refused").hasSize(2)
+        .allSatisfy(e -> assertThat(causesOf(e)).anyMatch(ConcurrentModificationException.class::isInstance));
+    assertThat(buildFailure[0]).isNull();
+    assertThat(schema.getType("Doc").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Doc[k]");
+    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly("Doc[v]");
   }
 
   /**

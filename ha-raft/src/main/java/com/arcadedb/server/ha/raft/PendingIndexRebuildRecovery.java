@@ -63,6 +63,8 @@ import java.util.logging.Level;
 final class PendingIndexRebuildRecovery {
   static final String THREAD_NAME  = "arcadedb-pending-index-rebuild";
   static final long   IDLE_SECONDS = 30L;
+  /** The shortest wait for readiness: a quorum timeout set to zero or less would make the wait loop spin without a pause. */
+  static final long   MIN_READY_WAIT_MS = 1_000L;
 
   private final ArcadeStateMachine sm;
 
@@ -79,7 +81,7 @@ final class PendingIndexRebuildRecovery {
   volatile boolean disabledForTests;
 
   /** The wait for this node to be the READY leader, one quorum timeout at most: replaced by the tests that withhold the readiness. */
-  volatile Predicate<RaftHAServer> readinessWait = MaterializedViewRecovery::awaitLeaderReady;
+  volatile Predicate<RaftHAServer> readinessWait = PendingIndexRebuildRecovery::awaitLeaderReady;
 
   /** The term of the last run for a leader change that ended, -1 before any: what a test waits on. */
   private volatile long leaderRunEndedTerm = -1L;
@@ -271,8 +273,27 @@ final class PendingIndexRebuildRecovery {
       if (leadingTerm(raftHA) != term)
         return false;
       HALog.log(sm, HALog.BASIC, "The leader of term %d is not ready after %d ms: the creation of the indexes a truncate dropped in %s "
-          + "waits again", term, raftHA.getQuorumTimeout(), what);
+          + "waits again", term, readyWaitMillis(raftHA.getQuorumTimeout()), what);
     }
+  }
+
+  /** Waits for this node to be the READY leader, for one quorum timeout ({@link #readyWaitMillis}). False when it is not ready by then. */
+  static boolean awaitLeaderReady(final RaftHAServer raftHA) {
+    try {
+      return raftHA.awaitApplied(raftHA::isLeaderReady, readyWaitMillis(raftHA.getQuorumTimeout()));
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /**
+   * How long one wait for readiness lasts: the quorum timeout, and at least {@link #MIN_READY_WAIT_MS}. The loop of
+   * {@link #awaitReadyWhileLeading} waits again after each one while this node leads, so with a quorum timeout of zero or less each
+   * wait would end at once and the loop would spin on the CPU for as long as the leader is not ready.
+   */
+  static long readyWaitMillis(final long quorumTimeoutMs) {
+    return Math.max(quorumTimeoutMs, MIN_READY_WAIT_MS);
   }
 
   /** The Raft term this node leads in, read on both sides of the role so it is one it led in; -1 when it does not lead. */

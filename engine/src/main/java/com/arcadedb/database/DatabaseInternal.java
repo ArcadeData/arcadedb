@@ -707,6 +707,7 @@ public interface DatabaseInternal extends Database {
    * the run that creates them, which skipped them while the truncate held them.
    */
   default void pendingIndexRebuildsLeftByATruncate() {
+    // nothing to queue: a database that is not the leader of a cluster has no run that creates them, and its next open creates them
   }
 
   /**

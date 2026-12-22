@@ -522,6 +522,11 @@ public class LocalSchema implements Schema {
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
   private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
   /**
+   * The failed definitions (database path, index name and failure) this process reported with a SEVERE line already (issue #14339):
+   * one entry per definition that failed, which an operator fixes and removes, so it stays small.
+   */
+  private static final Set<String>                          FAILED_DEFINITIONS_REPORTED   = ConcurrentHashMap.newKeySet();
+  /**
    * What {@link #readPendingIndexRebuilds} logged it cannot read since the schema was loaded, by index name ({@code ""} for the whole
    * set of an unknown version), so it is logged once per load and not at every read. Guarded by this monitor.
    */
@@ -2713,7 +2718,9 @@ public class LocalSchema implements Schema {
       final List<String> toCreate = new ArrayList<>();
       for (final PendingIndexRebuild definition : pending)
         if (definition.failure() != null)
-          LogManager.instance().log(this, Level.SEVERE,
+          // SEVERE the first time this process sees the failure, FINE at the next elections and opens, which would repeat it each time
+          LogManager.instance().log(this, FAILED_DEFINITIONS_REPORTED.add(
+                  database.getDatabasePath() + '\u0000' + definition.name() + '\u0000' + definition.failure()) ? Level.SEVERE : Level.FINE,
               "The index '%s' of type '%s' was not created again after a truncate and is not tried again: %s. The type is served "
                   + "without it. Run REBUILD INDEX `%s` to try again once the cause is removed, DROP INDEX `%s` to discard it, or "
                   + "CREATE INDEX of the same kind on the same properties to replace it", null, definition.name(),

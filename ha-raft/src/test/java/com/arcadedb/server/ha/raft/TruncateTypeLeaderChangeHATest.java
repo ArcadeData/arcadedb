@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -110,9 +111,13 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
 
     assertThat(batches.get()).as("no batch may be committed once the transfer was observed").isEqualTo(1);
     waitForAllServers();
+    final List<Integer> bucketIds = getServerDatabase(leader, getDatabaseName()).getSchema().getType(TYPE).getBucketIds(false);
     for (int i = 0; i < getServerCount(); i++) {
       final Database node = getServerDatabase(i, getDatabaseName());
       assertThat(node.countType(TYPE, false)).as("records left on server %d", i).isEqualTo(RECORDS - BATCH);
+      // a definition names the bucket file ids of its type, and the new leader discards one whose type holds none of them: the ids
+      // are the leader's on every node, so the node that leads next does not take a valid definition for one of another type
+      assertThat(node.getSchema().getType(TYPE).getBucketIds(false)).as("bucket ids on server %d", i).isEqualTo(bucketIds);
     }
     // the refusal of the rebuild on the node that no longer leads is retryable and marks nothing: the new leader rebuilds the index
     // over the records left, and the creation reaches every node
