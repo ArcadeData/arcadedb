@@ -620,8 +620,17 @@ function graphFinderChoose(rid) {
   graphFinderRender();
 }
 
-/** Arrow keys walk the rows, Escape closes the panel and returns to the text. */
+/** Arrow keys walk the rows, Enter in the box takes the first one, Escape closes the panel and returns to the text. */
 function graphFinderOnKeydown(event) {
+  if (event.key === "Enter" && event.target.id === "inputGraphSearch") {
+    const first = $("#graphFinderRows .graph-finder-row:not(:disabled)").first();
+    event.preventDefault();
+    if (first.length > 0 && !$("#graphFinderPanel").prop("hidden")) {
+      first.trigger("click");
+      graphFinderHide();
+    } else searchInGraph();
+    return;
+  }
   if (event.key === "Escape") {
     if ($("#graphFinderPanel").prop("hidden")) return;
     graphFinderHide();

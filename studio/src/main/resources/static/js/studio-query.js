@@ -672,6 +672,8 @@ function queryTabsRenderStrip() {
     $chip.append($close);
 
     $list.append($chip);
+    // With more tabs than the strip is wide, the one showing must not sit out of sight
+    if (active) $chip[0].scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 }
 
