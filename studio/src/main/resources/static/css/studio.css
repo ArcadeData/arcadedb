@@ -5397,6 +5397,12 @@ body.col-resizing * {
   width: 9rem;
 }
 
+/* The graph canvas fills what is left of the window below the editor, never less than a usable height */
+#graph {
+  width: 100%;
+  height: max(480px, calc(100vh - 360px));
+}
+
 /* The graph toolbar wraps onto a second line instead of widening the work area past the window */
 #navbarSupportedContent .navbar-nav {
   flex-wrap: wrap;
