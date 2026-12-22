@@ -1567,7 +1567,7 @@ class CypherDeleteEagerMaterializationRegressionTest {
         database.command("opencypher", "UNWIND range(1, 250) AS k MATCH (n:T {id: 7 + k % 7}) WITH n, k DELETE n CREATE (:N {k: k})");
       });
       assertThat(count("N")).isEqualTo(ROWS);
-      assertThat(count("T")).isEqualTo(NODES - 2 * MATCHED_NODES);
+      assertThat(ids("T")).containsExactlyInAnyOrder(14, 15, 16, 17, 18, 19);
     }
 
     // Regression: #15817
@@ -1610,7 +1610,7 @@ class CypherDeleteEagerMaterializationRegressionTest {
           rows++;
         }
         assertThat(rows).isEqualTo(ROWS);
-        assertThat(count("T")).isEqualTo(NODES - 1L);
+        assertThat(ids("T")).hasSize(NODES - 1).doesNotContain(3);
       } finally {
         database.rollback();
       }
@@ -1707,6 +1707,23 @@ class CypherDeleteEagerMaterializationRegressionTest {
       assertRows("UNWIND range(1, 250) AS k " + query);
     }
 
+    /** Every query here matches the entities 0..6 of the type it deletes from: the others stay, and so does every other type. */
+    private void assertSurvivors(final String query, final String type, final boolean matchedDeleted) {
+      final List<Integer> expected = new ArrayList<>(NODES);
+      for (int id = matchedDeleted ? MATCHED_NODES : 0; id < NODES; id++)
+        expected.add(id);
+      assertThat(ids(type)).as("%s left by %s", type, query).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    private List<Integer> ids(final String type) {
+      final List<Integer> ids = new ArrayList<>(NODES);
+      try (final ResultSet rs = database.query("sql", "SELECT id FROM " + type)) {
+        while (rs.hasNext())
+          ids.add(rs.next().<Number>getProperty("id").intValue());
+      }
+      return ids;
+    }
+
     private void assertRows(final String query) {
       final List<Integer> rows = new ArrayList<>(ROWS);
       database.begin();
@@ -1718,10 +1735,12 @@ class CypherDeleteEagerMaterializationRegressionTest {
           expected.add(k);
         assertThat(rows).as(query).containsExactlyInAnyOrderElementsOf(expected);
         // every entity a row names is gone once the statement ends, and nothing else is
-        if (query.contains("(n:T"))
-          assertThat(count("T")).as(query).isEqualTo(NODES - MATCHED_NODES);
-        else
-          assertThat(count("R")).as(query).isEqualTo(NODES - MATCHED_NODES);
+        final boolean deletesNodes = query.contains("(n:T");
+        final boolean deletesEnds = query.contains("DELETE s, e");
+        assertSurvivors(query, "T", deletesNodes);
+        assertSurvivors(query, "R", !deletesNodes);
+        assertSurvivors(query, "S", deletesEnds);
+        assertSurvivors(query, "E", deletesEnds);
       } finally {
         database.rollback();
       }
