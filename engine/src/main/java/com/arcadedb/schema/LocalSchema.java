@@ -1729,7 +1729,7 @@ public class LocalSchema implements Schema {
    * ({@code DatabaseFactory.setReplicatedNode}), and the settings are read too, on the rule the HA plugin starts on (the flag, or
    * a server list alone), for a node configured JVM-wide.
    */
-  boolean isReplicatedNode() {
+  public boolean isReplicatedNode() {
     if (database.getEmbedded() instanceof LocalDatabase local && local.isReplicatedNode())
       return true;
     final ContextConfiguration configuration = database.getConfiguration();

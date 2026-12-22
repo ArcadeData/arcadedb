@@ -151,6 +151,46 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     }
   }
 
+  /** The commands of Studio: the query, the relationship picker, the expansion of a linked vertex, the record editor. */
+  @Test
+  void studioShowsAndExpandsLinkedRecords() throws Exception {
+    final JSONObject graph = studio("SELECT expand(outE('Contains')) FROM Order", "studio");
+    assertThat(graph.getJSONArray("vertices").toString()).contains("\"" + linked + "\"").contains("\"Bike\"").contains("\"Order\"");
+    assertThat(graph.getJSONArray("edges").length()).isEqualTo(1);
+    assertThat(graph.getJSONArray("edges").getJSONObject(0).getString("i")).isEqualTo(linked.toString());
+
+    final JSONObject counts = new JSONObject(command(
+        "select @type as type, count(*) as total from (select expand( outE() ) from " + linked + ") group by @type", true, null).body());
+    assertThat(counts.getJSONArray("result").getJSONObject(0).getString("type")).isEqualTo("Has");
+
+    final JSONObject expanded = studio("select expand( outE() ) from " + linked + " limit 10", "studio");
+    assertThat(expanded.getJSONArray("edges").getJSONObject(0).getString("o")).isEqualTo(linked.toString());
+    assertThat(expanded.getJSONArray("vertices").toString()).contains("wheel");
+
+    assertThat(studio("select from " + linked, "graph").getJSONArray("vertices").getJSONObject(0).getString("r")).isEqualTo(linked.toString());
+  }
+
+  private JSONObject studio(final String sql, final String serializer) throws Exception {
+    final HttpResponse<String> response = HttpClient.newHttpClient().send(
+        request(getDatabaseName(), new JSONObject().put("language", "sql").put("command", sql).put("serializer", serializer), null)
+            .header(HEADER, "true").build(), HttpResponse.BodyHandlers.ofString());
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    return new JSONObject(response.body()).getJSONObject("result");
+  }
+
+  @Test
+  void linksAreManagedOverHttp() throws Exception {
+    assertThat(command("DROP DATABASE LINK catalog", false, null).statusCode()).isEqualTo(200);
+    final HttpResponse<String> created = command("CREATE DATABASE LINK again TO " + TARGET, false, null);
+    assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
+    assertThat(created.body()).contains("\"id\":2");
+    assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains("\"again\"").contains(TARGET);
+    // the caller's mistakes, not server errors
+    assertThat(command("CREATE DATABASE LINK again TO " + TARGET, false, null).statusCode()).isBetween(400, 499);
+    assertThat(command("CREATE DATABASE LINK other TO nope", false, null).statusCode()).isBetween(400, 499);
+    assertThat(command("DROP DATABASE LINK nope", false, null).statusCode()).isBetween(400, 499);
+  }
+
   private HttpResponse<String> command(final String sql, final boolean declares, final String accept) throws Exception {
     final HttpRequest.Builder request = request(getDatabaseName(), sql, accept);
     if (declares)
@@ -159,11 +199,15 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
   }
 
   private HttpRequest.Builder request(final String database, final String sql, final String accept) {
+    return request(database, new JSONObject().put("language", "sql").put("command", sql), accept);
+  }
+
+  private HttpRequest.Builder request(final String database, final JSONObject payload, final String accept) {
     final HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(getServerHttpUrl(0, "/api/v1/command/" + database)))
         .header("Authorization", "Basic " + Base64.getEncoder()
             .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
         .header("Content-Type", "application/json")
-        .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", "sql").put("command", sql).toString()));
+        .POST(HttpRequest.BodyPublishers.ofString(payload.toString()));
     if (accept != null)
       request.header("Accept", accept);
     return request;

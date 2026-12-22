@@ -492,3 +492,16 @@ function studioParseJson(text) {
 }
 
 if (typeof $ !== "undefined" && $.ajaxSetup) $.ajaxSetup({ converters: { "text json": studioParseJson } });
+
+// Studio reads the RIDs of linked databases, #<link>:<bucket>:<position>: the server refuses an answer that holds one to a client that
+// does not say so (issue #15819). Never sent to another site, where a header of ours would only cost a CORS preflight.
+function declareLinkedRids(options, originalOptions, jqXHR) {
+  if (!options.crossDomain) jqXHR.setRequestHeader("X-ArcadeDB-Linked-RIDs", "true");
+}
+
+if (typeof $ !== "undefined" && $.ajaxPrefilter) $.ajaxPrefilter(declareLinkedRids);
+
+// Whether a RID, or the element id of a lightweight edge, is of a record of a linked database. Such a record is read-only from here.
+function isLinkedRid(rid) {
+  return /^#\d+:\d+:-?\d+/.test(String(rid));
+}

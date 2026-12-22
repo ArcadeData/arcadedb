@@ -100,6 +100,45 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     }
   }
 
+  /** Creating a link asks for the schema grant, does not tell which databases exist, and a link to one the caller may not access is not listed. */
+  @Test
+  void linksAreManagedWithTheCallerGrants() throws Exception {
+    final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final ServerSecurity security = getServer(0).getSecurity();
+    try {
+      security.saveGroup(getDatabaseName(), GROUP, new JSONObject().put("access", new JSONArray()).put("types", new JSONObject()
+          .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))));
+      createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put(GROUP)).put(TARGET, new JSONArray().put("admin")));
+      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
+
+      // no schema grant: the same refusal whether the database exists or not
+      for (final String name : new String[] { TARGET, "nope" })
+        assertThat(query("linkboth", PASSWORD, "CREATE DATABASE LINK catalog TO " + name)).startsWith("403");
+
+      // the schema grant, and no access to the target
+      final String hidden = query("linksource", PASSWORD, "CREATE DATABASE LINK catalog TO " + TARGET);
+      final String missing = query("linksource", PASSWORD, "CREATE DATABASE LINK catalog TO nope");
+      assertThat(withoutRequestId(hidden)).startsWith("4").isEqualTo(withoutRequestId(missing).replace("nope", TARGET));
+
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK catalog TO " + TARGET)).startsWith("200");
+      final String list = "SELECT name, database FROM schema:databaseLinks";
+      assertThat(query("linkboth", PASSWORD, list)).startsWith("200").contains(TARGET);
+      assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET).doesNotContain("catalog");
+      assertThat(query("linkboth", PASSWORD, "DROP DATABASE LINK catalog")).startsWith("403");
+    } finally {
+      for (final String user : new String[] { "linkboth", "linksource" })
+        if (security.existsUser(user))
+          security.dropUser(user);
+      if (target.isOpen())
+        ((ServerDatabase) target).getEmbedded().drop();
+      getServer(0).removeDatabase(TARGET);
+    }
+  }
+
+  private static String withoutRequestId(final String answer) {
+    return answer.replaceAll("\"requestId\":\"[^\"]*\"", "");
+  }
+
   private void createUser(final String name, final JSONObject databases) {
     final ServerSecurity security = getServer(0).getSecurity();
     if (security.existsUser(name))

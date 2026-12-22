@@ -75,6 +75,7 @@ import com.arcadedb.query.sql.parser.ContainsTextCondition;
 import com.arcadedb.query.sql.parser.ContainsValueCondition;
 import com.arcadedb.query.sql.parser.CreateBucketStatement;
 import com.arcadedb.query.sql.parser.CreateContinuousAggregateStatement;
+import com.arcadedb.query.sql.parser.CreateDatabaseLinkStatement;
 import com.arcadedb.query.sql.parser.CreateDocumentTypeStatement;
 import com.arcadedb.query.sql.parser.CreateEdgeStatement;
 import com.arcadedb.query.sql.parser.CreateEdgeTypeStatement;
@@ -92,6 +93,7 @@ import com.arcadedb.query.sql.parser.DeleteFunctionStatement;
 import com.arcadedb.query.sql.parser.DeleteStatement;
 import com.arcadedb.query.sql.parser.DropBucketStatement;
 import com.arcadedb.query.sql.parser.DropContinuousAggregateStatement;
+import com.arcadedb.query.sql.parser.DropDatabaseLinkStatement;
 import com.arcadedb.query.sql.parser.DropGraphAnalyticalViewStatement;
 import com.arcadedb.query.sql.parser.DropIndexStatement;
 import com.arcadedb.query.sql.parser.DropMaterializedViewStatement;
@@ -7341,6 +7343,25 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // IF EXISTS
     stmt.ifExists = bodyCtx.IF() != null && bodyCtx.EXISTS() != null;
 
+    return stmt;
+  }
+
+  @Override
+  public CreateDatabaseLinkStatement visitCreateDatabaseLinkStmt(final SQLParser.CreateDatabaseLinkStmtContext ctx) {
+    final SQLParser.CreateDatabaseLinkBodyContext body = ctx.createDatabaseLinkBody();
+    final CreateDatabaseLinkStatement stmt = new CreateDatabaseLinkStatement();
+    stmt.name = (Identifier) visit(body.name);
+    stmt.target = (Identifier) visit(body.target);
+    stmt.ifNotExists = body.IF() != null;
+    return stmt;
+  }
+
+  @Override
+  public DropDatabaseLinkStatement visitDropDatabaseLinkStmt(final SQLParser.DropDatabaseLinkStmtContext ctx) {
+    final SQLParser.DropDatabaseLinkBodyContext body = ctx.dropDatabaseLinkBody();
+    final DropDatabaseLinkStatement stmt = new DropDatabaseLinkStatement();
+    stmt.name = (Identifier) visit(body.identifier());
+    stmt.ifExists = body.IF() != null;
     return stmt;
   }
 

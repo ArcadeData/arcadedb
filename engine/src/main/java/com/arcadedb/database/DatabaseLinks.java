@@ -32,6 +32,9 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -53,31 +56,114 @@ import java.util.function.Supplier;
  * <li>the two databases share no transaction: a commit does not check that the target of an edge is still there.</li>
  * </ul>
  * <p>
- * Proof of concept: the target must be already open and placed next to the source database, and is read-only.
+ * The target must be already open and placed next to the source database, and is read-only.
  */
 public final class DatabaseLinks {
   private static final String EXTENSION = "databaseLinks";
+  private static final String LINKS     = "links";
+  private static final String LAST_ID   = "lastId";
 
   private DatabaseLinks() {
   }
 
-  public static synchronized void create(final Database source, final String name, final String targetDatabaseName) {
-    if (targetDatabaseName.contains("/") || targetDatabaseName.contains("\\") || targetDatabaseName.contains(".."))
+  /** A link of a database: its name, the number its RIDs carry, and the database it points to. */
+  public record DatabaseLink(String name, int id, String database) {
+  }
+
+  /**
+   * Adds a link to {@code source}. Nothing is written in the target: the number is private to the source, and following references the other
+   * way takes a link, and edges, in the target.
+   *
+   * @return the link, with the number its RIDs carry
+   */
+  public static synchronized DatabaseLink create(final Database source, final String name, final String targetDatabaseName) {
+    final DatabaseInternal database = (DatabaseInternal) source;
+    // ASKED FIRST: WITHOUT IT THE REFUSALS BELOW TELL WHICH DATABASES EXIST
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
+    if (source.getSchema().getEmbedded().isReplicatedNode())
+      throw notInReplicated(source.getName());
+    if (name.isBlank())
+      throw new IllegalArgumentException("The name of a database link cannot be empty");
+    if (targetDatabaseName.isBlank() || targetDatabaseName.contains("/") || targetDatabaseName.contains("\\") || targetDatabaseName.contains(".."))
       throw new IllegalArgumentException("Invalid database name '" + targetDatabaseName + "'");
+    if (targetDatabaseName.equals(source.getName()))
+      throw new IllegalArgumentException("Database '" + targetDatabaseName + "' cannot have a link to itself");
 
     final JSONObject current = source.getSchema().getExtension(EXTENSION);
-    final JSONObject links = current != null ? current.copy() : new JSONObject();
+    final JSONObject links = current != null ? current.getJSONObject(LINKS) : new JSONObject();
     if (links.has(name))
       throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK, "Database link '" + name + "' already exists");
 
-    int id = 1;
-    for (final String existing : links.keySet())
-      id = Math.max(id, links.getJSONObject(existing).getInt("id") + 1);
+    // ONE ANSWER FOR A DATABASE THAT IS NOT THERE AND FOR ONE THE CALLER MAY NOT ACCESS
+    final Database target = targetOrNull(source, targetDatabaseName);
+    if (target == null || !canCurrentUserAccess(database, target))
+      throw new SchemaException("Database '" + targetDatabaseName + "' does not exist, or is not open");
+
+    final int id = (current != null ? current.getInt(LAST_ID) : 0) + 1;
     if (id > RID.MAX_LINK)
-      throw new IllegalStateException("A database cannot have more than " + RID.MAX_LINK + " links");
+      throw new IllegalStateException("Database '" + source.getName() + "' used all its " + RID.MAX_LINK
+          + " link numbers: the number of a dropped link is not used again");
 
     links.put(name, new JSONObject().put("id", id).put("database", targetDatabaseName));
-    source.getSchema().setExtension(EXTENSION, links);
+    source.getSchema().setExtension(EXTENSION, new JSONObject().put(LAST_ID, id).put(LINKS, links));
+    return new DatabaseLink(name, id, targetDatabaseName);
+  }
+
+  /**
+   * Removes a link. The edges and the link properties that use it stay, and fail when they are followed: its number is never given to another
+   * link, which would make them point to records of another database.
+   *
+   * @return false when there is no such link
+   */
+  public static synchronized boolean drop(final Database source, final String name) {
+    ((DatabaseInternal) source).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final JSONObject current = source.getSchema().getExtension(EXTENSION);
+    if (current == null || !current.getJSONObject(LINKS).has(name))
+      return false;
+    current.getJSONObject(LINKS).remove(name);
+    source.getSchema().setExtension(EXTENSION, current);
+    return true;
+  }
+
+  /** The links of {@code source}, in the order they were created. */
+  public static List<DatabaseLink> list(final Database source) {
+    final JSONObject links = linksOf(source);
+    if (links == null)
+      return List.of();
+    final List<DatabaseLink> result = new ArrayList<>();
+    for (final String name : links.keySet()) {
+      final JSONObject link = links.getJSONObject(name);
+      result.add(new DatabaseLink(name, link.getInt("id"), link.getString("database")));
+    }
+    result.sort(Comparator.comparingInt(DatabaseLink::id));
+    return result;
+  }
+
+  /** Whether the database a link points to is open, so the link can be followed. */
+  public static boolean isAvailable(final Database source, final DatabaseLink link) {
+    return targetOrNull(source, link.database()) != null;
+  }
+
+  /** Whether the current user may know the database a link points to. A database that is not open cannot be asked, and is not hidden. */
+  public static boolean isVisible(final Database source, final DatabaseLink link) {
+    final Database target = targetOrNull(source, link.database());
+    return target == null || canCurrentUserAccess((DatabaseInternal) source, target);
+  }
+
+  private static boolean canCurrentUserAccess(final DatabaseInternal source, final Database target) {
+    final SecurityDatabaseUser user = currentUser(source);
+    return user == null || user.onDatabase(target) != null;
+  }
+
+  private static SecurityDatabaseUser currentUser(final DatabaseInternal source) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(source.getDatabasePath());
+    return context != null ? context.getCurrentUser() : null;
+  }
+
+  private static JSONObject linksOf(final Database source) {
+    final JSONObject extension = source.getSchema().getExtension(EXTENSION);
+    return extension != null ? extension.getJSONObject(LINKS) : null;
   }
 
   public static boolean hasLinks(final Database database) {
@@ -85,7 +171,7 @@ public final class DatabaseLinks {
   }
 
   /**
-   * Whether the database of {@code schema} has links. A query over it can then reach vertices and edges of types the schema does not have,
+   * Whether the database of {@code schema} has links, or had one: dropping a link leaves the edges that use it. A query over it can then reach vertices and edges of types the schema does not have,
    * so the schema alone does not prove that a pattern matches nothing, nor that its edges are found from both ends.
    */
   public static boolean hasLinks(final Schema schema) {
@@ -139,7 +225,7 @@ public final class DatabaseLinks {
 
   /** The RID, seen from {@code source}, of a record of the database behind the link. */
   public static RID newRID(final Database source, final String name, final RID targetRID) {
-    final JSONObject links = source.getSchema().getExtension(EXTENSION);
+    final JSONObject links = linksOf(source);
     if (links == null || !links.has(name))
       throw new SchemaException("Database link '" + name + "' does not exist");
     return new DatabaseRID((DatabaseInternal) source,
@@ -223,7 +309,7 @@ public final class DatabaseLinks {
   }
 
   private static String databaseNameOrNull(final Database database, final int link) {
-    final JSONObject links = database.getSchema().getExtension(EXTENSION);
+    final JSONObject links = linksOf(database);
     if (links != null)
       for (final String existing : links.keySet())
         if (links.getJSONObject(existing).getInt("id") == link)
@@ -234,12 +320,26 @@ public final class DatabaseLinks {
   private static DatabaseInternal target(final DatabaseInternal source, final int link) {
     final String name = databaseName(source, link);
 
-    final Database target = DatabaseFactory.getActiveDatabaseInstance(
-        new File(source.getDatabasePath()).getParent() + File.separator + name);
-    if (target == null || !target.isOpen())
+    // A DATABASE THAT GOT ITS LINKS ELSEWHERE, FOR EXAMPLE RESTORED INTO A CLUSTER
+    if (source.getWrappedDatabaseInstance().isReplicated())
+      throw notInReplicated(source.getName());
+
+    final Database target = targetOrNull(source, name);
+    if (target == null)
       throw new DatabaseLinkException("Database '" + name + "' linked from '" + source.getName() + "' is not available");
 
     return (DatabaseInternal) target;
+  }
+
+  /** The open database {@code name} next to {@code source}, or null. */
+  private static Database targetOrNull(final Database source, final String name) {
+    final Database target = DatabaseFactory.getActiveDatabaseInstance(
+        new File(source.getDatabasePath()).getParent() + File.separator + name);
+    return target != null && target.isOpen() ? target : null;
+  }
+
+  private static DatabaseLinkException notInReplicated(final String databaseName) {
+    return new DatabaseLinkException("Database links are not supported in a replicated database yet: '" + databaseName + "' is in a cluster");
   }
 
   /**
@@ -252,8 +352,7 @@ public final class DatabaseLinks {
     if (targetContext == null)
       targetContext = DatabaseContext.INSTANCE.init(target);
 
-    final DatabaseContext.DatabaseContextTL sourceContext = DatabaseContext.INSTANCE.getContextIfExists(source.getDatabasePath());
-    final SecurityDatabaseUser user = sourceContext != null ? sourceContext.getCurrentUser() : null;
+    final SecurityDatabaseUser user = currentUser(source);
     if (user == null)
       return read.get();
 

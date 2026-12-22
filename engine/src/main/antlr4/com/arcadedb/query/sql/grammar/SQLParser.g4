@@ -99,6 +99,7 @@ statement
     | CREATE TIMESERIES TYPE createTimeSeriesTypeBody       # createTimeSeriesTypeStmt
     | CREATE CONTINUOUS AGGREGATE createContinuousAggregateBody  # createContinuousAggregateStmt
     | CREATE GRAPH ANALYTICAL VIEW createGraphAnalyticalViewBody  # createGraphAnalyticalViewStmt
+    | CREATE DATABASE LINK createDatabaseLinkBody    # createDatabaseLinkStmt
 
     // DDL Statements - ALTER variants
     | ALTER TYPE alterTypeBody                       # alterTypeStmt
@@ -119,6 +120,7 @@ statement
     | DROP MATERIALIZED VIEW dropMaterializedViewBody       # dropMaterializedViewStmt
     | DROP CONTINUOUS AGGREGATE dropContinuousAggregateBody # dropContinuousAggregateStmt
     | DROP GRAPH ANALYTICAL VIEW dropGraphAnalyticalViewBody   # dropGraphAnalyticalViewStmt
+    | DROP DATABASE LINK dropDatabaseLinkBody        # dropDatabaseLinkStmt
 
     // DDL Statements - TRUNCATE variants
     | TRUNCATE TYPE truncateTypeBody                 # truncateTypeStmt
@@ -822,6 +824,22 @@ triggerAction
  * Syntax: DROP TRIGGER [IF EXISTS] name
  */
 dropTriggerBody
+    : (IF EXISTS)? identifier
+    ;
+
+/**
+ * CREATE DATABASE LINK statement
+ * Syntax: CREATE DATABASE LINK [IF NOT EXISTS] name TO database
+ */
+createDatabaseLinkBody
+    : (IF NOT EXISTS)? name=identifier TO target=identifier
+    ;
+
+/**
+ * DROP DATABASE LINK statement
+ * Syntax: DROP DATABASE LINK [IF EXISTS] name
+ */
+dropDatabaseLinkBody
     : (IF EXISTS)? identifier
     ;
 

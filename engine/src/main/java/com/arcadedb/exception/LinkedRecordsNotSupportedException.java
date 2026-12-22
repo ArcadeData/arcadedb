@@ -32,4 +32,10 @@ public class LinkedRecordsNotSupportedException extends IllegalArgumentException
     return new LinkedRecordsNotSupportedException("The result holds records of a linked database, and this client did not declare that it can read their RIDs "
         + "(#link:bucket:position). Upgrade the client, or send the header '" + header + ": true' if it treats RIDs as plain text");
   }
+
+  /** @param property the property of the subscribe message a client declares its support with */
+  public static String undeclaredInSubscription(final String property) {
+    return "A change holds RIDs of a linked database (#link:bucket:position), and this client did not declare that it can read them. "
+        + "The change was not sent. Subscribe with \"" + property + "\": true if the client treats RIDs as plain text";
+  }
 }
