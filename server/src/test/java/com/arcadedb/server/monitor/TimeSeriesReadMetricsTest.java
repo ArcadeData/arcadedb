@@ -18,7 +18,11 @@
  */
 package com.arcadedb.server.monitor;
 
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.ServerDatabase;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.search.Search;
@@ -27,6 +31,9 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -74,6 +81,7 @@ class TimeSeriesReadMetricsTest {
   @BeforeEach
   void clearCache() {
     TimeSeriesReadMetrics.clearMeterCache();
+    DroppedDatabaseMetrics.forgetDroppedNames();
   }
 
   @AfterAll
@@ -175,6 +183,104 @@ class TimeSeriesReadMetricsTest {
         .isZero();
     assertThat(Search.in(registry).name("arcadedb.timeseries.read.phase").tag("db", "header-only")
         .tag("phase", "accumulate").timer().count()).isEqualTo(1);
+  }
+
+  /**
+   * Issue #15083: the meters of a dropped database - twelve for each of its types on each surface - leave the cache, the
+   * global registry and the registry attached to it, which is the one a scrape reads. Nothing removed them, so a server that
+   * creates and drops databases listed every one it ever had. Another database keeps its own.
+   */
+  @Test
+  void aDroppedDatabaseTakesItsMetersWithIt() {
+    final AggregationMetrics metrics = new AggregationMetrics();
+    metrics.addSkippedBlock();
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Readings", TimeSeriesReadMetrics.SURFACE_GRAFANA);
+    TimeSeriesReadMetrics.publish(metrics, "dropped15083", "Other", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    TimeSeriesReadMetrics.publish(metrics, "kept15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    assertThat(Search.in(registry).tag("db", "dropped15083").meters()).hasSize(3 * 12);
+    assertThat(TimeSeriesReadMetrics.cachedMeterSetCount()).isEqualTo(4);
+
+    DroppedDatabaseMetrics.remove("dropped15083");
+
+    assertThat(Search.in(registry).tag("db", "dropped15083").meters()).as("out of the registry a scrape reads").isEmpty();
+    assertThat(Search.in(Metrics.globalRegistry).tag("db", "dropped15083").meters()).isEmpty();
+    assertThat(TimeSeriesReadMetrics.cachedMeterSetCount()).as("and out of the cache").isEqualTo(1);
+    assertThat(Search.in(registry).tag("db", "kept15083").meters()).hasSize(12);
+    assertThat(blocks("kept15083", "skipped")).isEqualTo(1);
+
+    // The overflow tuple belongs to no database: a drop does not remove it
+    TimeSeriesReadMetrics.publish(metrics, "other", "other", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    DroppedDatabaseMetrics.remove("other");
+    assertThat(Search.in(registry).tag("db", "other").tag("type", "other")
+        .tag("surface", TimeSeriesReadMetrics.SURFACE_TS_QUERY).meters()).hasSize(12);
+
+    DroppedDatabaseMetrics.remove("kept15083");
+  }
+
+  /**
+   * Issue #15083: a read publishes in a finally, by the name of its database, so one in flight while the database is dropped
+   * publishes after the drop removed the meters. It registered twelve meters under the dropped name again, and nothing removed
+   * them a second time. The late read is counted under the overflow tuple of its surface, as a late query is.
+   */
+  @Test
+  void aReadPublishedAfterTheDropDoesNotRegisterTheMetersAgain() {
+    final AggregationMetrics metrics = new AggregationMetrics();
+    metrics.addSkippedBlock();
+    TimeSeriesReadMetrics.publish(metrics, "late15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    final double overflowBefore = overflowSkippedBlocks();
+    DroppedDatabaseMetrics.remove("late15083");
+
+    TimeSeriesReadMetrics.publish(metrics, "late15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    // a type and a surface the database was never read through before the drop: the name is what is refused, not the tuple
+    TimeSeriesReadMetrics.publish(metrics, "late15083", "Another", TimeSeriesReadMetrics.SURFACE_GRAFANA);
+
+    assertThat(Search.in(Metrics.globalRegistry).tag("db", "late15083").meters()).as("no meter under the dropped name").isEmpty();
+    assertThat(overflowSkippedBlocks()).as("the late read is counted, under the overflow tuple").isEqualTo(overflowBefore + 1);
+    assertThat(TimeSeriesReadMetrics.cachedMeterSetCount()).as("the two overflow tuples, one per surface").isEqualTo(2);
+  }
+
+  /**
+   * A database created again under a dropped name is a database: the server says so, and its meters register again, from zero.
+   */
+  @Test
+  void aDatabaseCreatedAgainUnderADroppedNameIsCountedAgain(@TempDir final Path root) {
+    final AggregationMetrics metrics = new AggregationMetrics();
+    metrics.addSkippedBlock();
+    TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+    DroppedDatabaseMetrics.remove("again15083");
+
+    final DatabaseInternal created = (DatabaseInternal) new DatabaseFactory(root.resolve("again15083").toString()).create();
+    final FakeArcadeDBServer withoutIt = FakeArcadeDBServer.create();
+    final FakeArcadeDBServer withIt = FakeArcadeDBServer.create().database("again15083", new ServerDatabase(null, created));
+    try {
+      DroppedDatabaseMetrics.serverStarted(withoutIt);
+      TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+      assertThat(Search.in(registry).tag("db", "again15083").meters()).as("still dropped for a server that does not have it")
+          .isEmpty();
+
+      DroppedDatabaseMetrics.serverStarted(withIt);
+      TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_TS_QUERY);
+      assertThat(Search.in(registry).tag("db", "again15083").meters()).hasSize(12);
+      assertThat(blocks("again15083", "skipped")).as("from zero").isEqualTo(1);
+
+      // and the name is forgotten: another tuple of it needs no server to be believed
+      DroppedDatabaseMetrics.serverStopped(withIt);
+      TimeSeriesReadMetrics.publish(metrics, "again15083", "Readings", TimeSeriesReadMetrics.SURFACE_GRAFANA);
+      assertThat(Search.in(registry).tag("db", "again15083").meters()).hasSize(2 * 12);
+    } finally {
+      DroppedDatabaseMetrics.serverStopped(withoutIt);
+      DroppedDatabaseMetrics.serverStopped(withIt);
+      DroppedDatabaseMetrics.remove("again15083");
+      created.drop();
+    }
+  }
+
+  private static double overflowSkippedBlocks() {
+    final Counter counter = Search.in(registry).name("arcadedb.timeseries.read.blocks").tag("db", "other").tag("type", "other")
+        .tag("surface", TimeSeriesReadMetrics.SURFACE_TS_QUERY).tag("outcome", "skipped").counter();
+    return counter == null ? 0 : counter.count();
   }
 
   /**

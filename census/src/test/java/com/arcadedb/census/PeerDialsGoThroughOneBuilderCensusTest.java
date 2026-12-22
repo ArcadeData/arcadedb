@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       client driver connects to, a file to import) are listed, and must never carry the cluster token, which the rule below
  *       keeps true of them;</li>
  *   <li>every call that SETS a header - {@code HttpRequest.Builder.header/setHeader},
- *       {@code URLConnection.setRequestProperty/addRequestProperty} - naming one of the two cluster headers, in every module,
+ *       {@code URLConnection.setRequestProperty/addRequestProperty} - naming one of the cluster headers, in every module,
  *       outside the builder ({@link CallOperands}).</li>
  * </ul>
  * The source-text censuses it replaces matched five spellings line by line, so a call split after the dot passed them, and they
@@ -56,7 +56,8 @@ class PeerDialsGoThroughOneBuilderCensusTest {
   private static final String       BUILDER         = "server/PeerRequest";
   /** A request start outside the two modules that dial peers today: reaching it proves the census reads every module. */
   private static final String       REMOTE_DRIVER   = "remote/RemoteHttpComponent#";
-  private static final Set<String>  CLUSTER_HEADERS = Set.of("X-ArcadeDB-Cluster-Token", "X-ArcadeDB-Forwarded-User");
+  private static final Set<String>  CLUSTER_HEADERS = Set.of("X-ArcadeDB-Cluster-Token", "X-ArcadeDB-Forwarded-User",
+      "X-ArcadeDB-Forwarded-User-Encoded");
 
   /** What starts a request: owner to method names. */
   private static final Map<String, Set<String>> STARTS_A_REQUEST = Map.of(//

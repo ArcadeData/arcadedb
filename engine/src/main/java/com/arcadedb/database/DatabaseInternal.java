@@ -35,6 +35,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.query.CypherPlanCache;
@@ -64,6 +65,12 @@ import java.util.logging.Level;
 public interface DatabaseInternal extends Database {
   enum CALLBACK_EVENT {
     TX_AFTER_WAL_WRITE, DB_NOT_CLOSED, DB_AFTER_OPEN,
+    /**
+     * Fired on the thread that closes (or drops) the database, as the first step of the close, before anything is torn down. For what
+     * runs in the background on behalf of the database and has to stop with it (the jobs of {@code apoc.periodic.submit}). A callback
+     * that throws is logged and does not stop the close.
+     */
+    DB_CLOSING,
     /**
      * Fired on the thread that ran a schema mutation, as the LAST step of the outermost
      * {@code LocalSchema.recordFileChanges} frame, still under the database write lock: the change is applied, its
@@ -131,6 +138,22 @@ public interface DatabaseInternal extends Database {
       if (tx.isActive())
         return tx;
     return null;
+  }
+
+  /**
+   * The statements begun in the transactions open on this thread, nested ones included (see
+   * {@link TransactionContext#getStatementsBegun()}): a statement run in a transaction nested in another is a statement of the
+   * outermost one too, which is the one the openCypher transaction clock belongs to (issue #15389). 0 without a transaction.
+   */
+  default int statementsBegunInTransaction() {
+    final DatabaseContext.DatabaseContextTL current = DatabaseContext.INSTANCE.getContextIfExists(getDatabasePath());
+    if (current == null)
+      return 0;
+    int begun = 0;
+    for (final TransactionContext tx : current.transactions)
+      if (tx.isActive())
+        begun += tx.getStatementsBegun();
+    return begun;
   }
 
   default TransactionContext getTransaction() {
@@ -279,6 +302,9 @@ public interface DatabaseInternal extends Database {
   GraphEngine getGraphEngine();
 
   TransactionManager getTransactionManager();
+
+  /** The owner of the columnar projections of this database, one per embedded database whatever wrapper is asked. */
+  ColumnarIndexManager getColumnarIndexManager();
 
   void createRecord(MutableDocument record);
 
@@ -470,12 +496,23 @@ public interface DatabaseInternal extends Database {
 
   /**
    * Refuses, before a single file is moved, a schema change that renames component files when this database could not
-   * publish the renames (issue #9762). A type rename moves its files first and opens a {@link #recordFileChanges} frame
-   * only to publish them, so a refusal from that frame would come after the files were already moved. Nothing to refuse
-   * on an embedded database; a replicated one refuses on a node that is not the leader, and when a peer could not decode
-   * the renames.
+   * publish the renames (issue #9762). A type rename moves its files inside the {@link #recordFileChanges} frame that publishes
+   * them (issue #15037), so a refusal of that frame finds nothing moved either: this check answers the common refusal before the
+   * rename drains the flush queue and opens the frame. Nothing to refuse on an embedded database; a replicated one refuses on a
+   * node that is not the leader, and when a peer could not decode the renames.
    */
   default void checkFileRenamesCanBePublished() {
+  }
+
+  /**
+   * Runs a schema change that renames component files, from the first file it moves to the publication of the renames, or
+   * their undoing. A replicated database marks its copy for the whole run (issue #14585): a node that dies after a file moved and
+   * before the entry that publishes the move is committed restarts with files under names the cluster never heard of. A type
+   * rename moves its files inside the {@link #recordFileChanges} frame that publishes them (issue #15037), and the mark still
+   * brackets the whole run, the frame included. Nothing to mark on an embedded database.
+   */
+  default void runFileRenames(final Runnable renames) {
+    renames.run();
   }
 
   /**
@@ -650,6 +687,27 @@ public interface DatabaseInternal extends Database {
    */
   default boolean isLeader() {
     return true;
+  }
+
+  /**
+   * The leadership session this node is in, for work that must stop once this node no longer leads in the term it started in
+   * (issue #14339: a {@code TRUNCATE TYPE} deleting in batches while the next leader rebuilds the indexes it dropped). Two reads that
+   * answer the same value were taken while this node led in one term, and losing the leadership then winning it back changes the value.
+   *
+   * @return 0 when the database is not replicated; under HA the Raft term while this node leads, -1 when it does not lead or the term
+   * cannot be read
+   */
+  default long getLeadershipTerm() {
+    return 0L;
+  }
+
+  /**
+   * A {@code TRUNCATE TYPE} on this node ended its claim with definitions of indexes it dropped and could not create again, and that a
+   * retry can create (issue #14339). Nothing on a database of its own, whose next open creates them; on the leader of a cluster, queues
+   * the run that creates them, which skipped them while the truncate held them.
+   */
+  default void pendingIndexRebuildsLeftByATruncate() {
+    // nothing to queue: a database that is not the leader of a cluster has no run that creates them, and its next open creates them
   }
 
   /**

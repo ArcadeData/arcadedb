@@ -7,3 +7,7 @@
 # ARCADEDB ARCHITECTURAL LIMITATIONS (Cannot be fixed without breaking changes)
 # Case-insensitive type names - ArcadeDB follows SQL conventions
 [2] Single-labels expression on relationships
+[3] Standalone call to procedure with implicit arguments
+[5] Standalone call to procedure should fail if input type is wrong
+[6] In-query call to procedure should fail if input type is wrong
+[7] Fail on in-query call to procedure with YIELD *

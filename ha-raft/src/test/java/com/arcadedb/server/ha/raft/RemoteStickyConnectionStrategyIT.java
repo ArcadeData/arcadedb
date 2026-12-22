@@ -18,7 +18,6 @@
  */
 package com.arcadedb.server.ha.raft;
 
-import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.remote.RemoteDatabase;
@@ -27,8 +26,6 @@ import com.arcadedb.server.BaseGraphServerTest;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-
-import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,7 +44,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <ul>
  *   <li>STICKY on a follower-connected client allows a write transaction to succeed
  *       end-to-end.</li>
- *   <li>ROUND_ROBIN executes (smoke check that the default path still works).</li>
+ *   <li>ROUND_ROBIN on a follower-connected client binds the transaction to that follower and
+ *       the write succeeds too (issue #13330).</li>
  *   <li>After commit, the pin is released so the next transaction repins fresh
  *       and a second back-to-back STICKY transaction succeeds.</li>
  *   <li>After rollback, the pin is also released and a second STICKY transaction
@@ -96,8 +94,13 @@ class RemoteStickyConnectionStrategyIT extends BaseRaftHATest {
     }
   }
 
+  /**
+   * Issue #13330: under ROUND_ROBIN (the default) the commands of a transaction went to the leader while the session lived on the
+   * follower the client is connected to, so the leader answered "Remote transaction ... not found or expired". The whole transaction
+   * is now bound to the node that answered begin, and the follower runs it and commits it through Raft (issue #10040).
+   */
   @Test
-  void roundRobinSmokeCheckExecutesAgainstFollower() {
+  void roundRobinOnFollowerConnectedClientSucceedsForWriteTransaction() {
     final int leaderIndex = findLeaderIndex();
     assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
     final int followerIndex = firstFollowerIndex(leaderIndex);
@@ -105,21 +108,29 @@ class RemoteStickyConnectionStrategyIT extends BaseRaftHATest {
 
     try (final RemoteDatabase db = newRemoteDatabase(followerPort)) {
       // The default strategy is ROUND_ROBIN; assert it explicitly so future default
-      // changes do not silently weaken this smoke check.
+      // changes do not silently weaken this check.
       db.setConnectionStrategy(RemoteHttpComponent.CONNECTION_STRATEGY.ROUND_ROBIN);
 
       createTypeIfMissing(db);
 
-      // We do not assert that ROUND_ROBIN must fail. The bug was racy, and the goal
-      // here is to verify the negative-control path still executes when given an
-      // explicit ROUND_ROBIN strategy without throwing.
-      try {
-        db.transaction(() ->
-          db.command("sql", "INSERT INTO " + TYPE_NAME + " SET tag = 'round-robin-smoke'"));
-      } catch (final Exception e) {
-        LogManager.instance()
-            .log(this, Level.INFO, "TEST: ROUND_ROBIN smoke run raised %s (acceptable, documented behaviour)",
-                e.getMessage());
+      // The type is created on the leader and replicated back; the transaction below runs on this follower, which must have
+      // applied it first (the default read consistency is eventual)
+      waitForReplicationIsCompleted(followerIndex);
+
+      db.transaction(() ->
+        db.command("sql", "INSERT INTO " + TYPE_NAME + " SET tag = 'round-robin-follower-write'"));
+      assertThat(db.isTransactionActive()).as("The session must be released after the commit").isFalse();
+
+      // Replication back to this follower is asynchronous; wait for it before reading on this
+      // same connection (see the note in the first test method in this class).
+      waitForReplicationIsCompleted(followerIndex);
+
+      try (final ResultSet rs = db.query("sql",
+          "SELECT count(*) AS c FROM " + TYPE_NAME + " WHERE tag = 'round-robin-follower-write'")) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result row = rs.next();
+        assertThat(((Number) row.getProperty("c")).longValue())
+            .as("ROUND_ROBIN follower-connected client must persist the row").isEqualTo(1L);
       }
     }
   }

@@ -40,11 +40,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -54,12 +56,67 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 import static org.mockito.Mockito.mockStatic;
 
 class FileUtilsTest {
 
   @TempDir
   Path tempDir;
+
+  /** Issue #15518: {@code atomicWriteFile} carries secrets, so it keeps publishing files only their owner can read. */
+  @Test
+  void atomicWriteFilePublishesAnOwnerOnlyFile(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path target = dir.resolve("secret.json");
+    FileUtils.atomicWriteFile(target.toFile(), "{}");
+    assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
+
+    Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("rw-r--r--"));
+    FileUtils.atomicWriteFile(target.toFile(), "{}");
+    assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
+  }
+
+  @Test
+  void atomicWriteSharedFileCreatesAFileLikeAnyOtherNewOne(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path target = dir.resolve("shared.json");
+    FileUtils.atomicWriteSharedFile(target.toFile(), "{}");
+    assertThat(Files.getPosixFilePermissions(target)).isEqualTo(
+        Files.getPosixFilePermissions(Files.createFile(dir.resolve("reference"))));
+    assertThat(Files.readString(target)).isEqualTo("{}");
+  }
+
+  @Test
+  void atomicWriteSharedFileKeepsThePermissionsOfTheReplacedFile(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path target = dir.resolve("shared.json");
+    FileUtils.atomicWriteSharedFile(target.toFile(), "1");
+    for (final String mode : new String[] { "rw-------", "rw-rw-rw-", "r--r-----" }) {
+      Files.setPosixFilePermissions(target, PosixFilePermissions.fromString(mode));
+      FileUtils.atomicWriteSharedFile(target.toFile(), mode);
+      assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString(mode));
+      assertThat(Files.readString(target)).isEqualTo(mode);
+    }
+  }
+
+  @Test
+  void atomicCopyFileGivesTheCopyThePermissionsOfTheSource(@TempDir final Path dir) throws IOException {
+    assumePosix();
+    final Path source = Files.writeString(dir.resolve("source"), "content");
+    final Path target = dir.resolve("target");
+    for (final String mode : new String[] { "rw-r--r--", "rw-------" }) {
+      Files.setPosixFilePermissions(source, PosixFilePermissions.fromString(mode));
+      FileUtils.atomicCopyFile(source.toFile(), target.toFile());
+      assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString(mode));
+      FileUtils.atomicCopyFileUnsynced(source.toFile(), target.toFile());
+      assertThat(Files.getPosixFilePermissions(target)).isEqualTo(PosixFilePermissions.fromString(mode));
+    }
+  }
+
+  private static void assumePosix() {
+    assumeThat(FileSystems.getDefault().supportedFileAttributeViews()).contains("posix");
+  }
 
   @Test
   void atomicByteWritePreservesContentWithoutCharacterConversion() throws Exception {
@@ -454,6 +511,35 @@ class FileUtilsTest {
     assertThat(Files.exists(subDir)).isFalse();
   }
 
+  /** A link whose target is gone first does not exist for {@link File#exists()}: it stayed behind, and kept its directory with it. */
+  @Test
+  void deleteRecursivelyRemovesALinkWhoseTargetIsGone(@TempDir final Path dir) throws Exception {
+    final Path root = Files.createDirectory(dir.resolve("root"));
+    Files.createSymbolicLink(Files.createDirectory(root.resolve("sub")).resolve("dangling"), dir.resolve("missing"));
+    final Path danglingRoot = Files.createSymbolicLink(dir.resolve("danglingRoot"), dir.resolve("missing"));
+
+    FileUtils.deleteRecursively(root.toFile());
+    FileUtils.deleteRecursively(danglingRoot.toFile());
+
+    assertThat(root).doesNotExist();
+    assertThat(Files.isSymbolicLink(danglingRoot)).isFalse();
+  }
+
+  /** What a link in the directory points to is not part of the directory. */
+  @Test
+  void deleteRecursivelyDoesNotEmptyTheTargetOfALink(@TempDir final Path dir) throws Exception {
+    final Path outside = Files.createDirectory(dir.resolve("outside"));
+    final Path kept = Files.writeString(outside.resolve("kept.txt"), "kept");
+    final Path root = Files.createDirectory(dir.resolve("root"));
+    Files.createSymbolicLink(root.resolve("directoryLink"), outside);
+    Files.createSymbolicLink(root.resolve("fileLink"), kept);
+
+    FileUtils.deleteRecursively(root.toFile());
+
+    assertThat(root).doesNotExist();
+    assertThat(kept).hasContent("kept");
+  }
+
   @Test
   void deleteFile() throws Exception {
     final Path file = tempDir.resolve("toDelete.txt");
@@ -812,6 +898,40 @@ class FileUtilsTest {
     assertThatThrownBy(() -> FileUtils.writeFully(zeroProgressChannel, ByteBuffer.wrap(new byte[] { 1, 2, 3 })))
         .isInstanceOf(IOException.class);
     assertThat(callCount.get()).as("must fail on the first zero-progress call, not retry it").isEqualTo(1);
+  }
+
+  /**
+   * Issue #14337: the sweep matches the staging name {@code atomicWriteFile} really creates (the JDK's own
+   * {@code createTempFile} naming, not a hand-written imitation of it), for the named targets only, and leaves the targets
+   * themselves and every other file in place.
+   */
+  @Test
+  void deleteAtomicWriteLeftoversDeletesOnlyTheStagingFilesOfTheNamedTargets(@TempDir final Path dir) throws IOException {
+    final Path target = Files.writeString(dir.resolve("schema.json"), "{}");
+    final Path other = Files.writeString(dir.resolve("other.json"), "{}");
+    final Path staged = Files.createTempFile(dir, "schema.json.", ".tmp");
+    final Path stagedOfOther = Files.createTempFile(dir, "other.json.", ".tmp");
+    final Path unrelated = Files.writeString(dir.resolve("schema.json.backup.tmp"), "x");
+
+    assertThat(FileUtils.isAtomicWriteLeftoverOf(staged.getFileName().toString(), "schema.json")).isTrue();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json.tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json..tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("xschema.json.1.tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json.1.2.tmp", "schema.json")).isFalse();
+
+    assertThat(FileUtils.deleteAtomicWriteLeftovers(dir.toFile(), "schema.json")).isEqualTo(1);
+
+    assertThat(staged).doesNotExist();
+    assertThat(target).exists();
+    assertThat(other).exists();
+    assertThat(stagedOfOther).exists();
+    assertThat(unrelated).exists();
+  }
+
+  @Test
+  void deleteAtomicWriteLeftoversOfAMissingDirectoryDeletesNothing(@TempDir final Path dir) {
+    assertThat(FileUtils.deleteAtomicWriteLeftovers(dir.resolve("missing").toFile(), "schema.json")).isZero();
   }
 
   /**
