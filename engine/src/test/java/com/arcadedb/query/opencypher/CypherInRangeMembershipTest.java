@@ -89,7 +89,7 @@ class CypherInRangeMembershipTest {
         (float) 3.0, (short) 3, (byte) 3, 3,                    // every boxed integral width reaches the same answer
         BigInteger.valueOf(7), new BigDecimal("7.0"), new BigDecimal("7.5"),
         BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.TEN),
-        "5", "#1:0", "not a rid", true, false,
+        "5", "#1:0", "#0:5", "#99999999:0", "#2147483648:0", "#-1:-1", "not a rid", true, false,
         List.of(5L), Map.of("a", 5L),
         null));
 
