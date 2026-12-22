@@ -19,8 +19,10 @@
 package com.arcadedb.query.opencypher.optimizer.rules;
 
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.operators.MultiTypeNodeSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionIndexSeek;
+import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
@@ -81,7 +83,7 @@ public class IndexSelectionRule implements OptimizationRule {
   @Override
   public boolean isApplicable(final LogicalPlan logicalPlan) {
     // Always applicable - we always need to choose scan vs seek for anchor
-    return !logicalPlan.getNodes().isEmpty();
+    return !logicalPlan.getPatternNodes().isEmpty();
   }
 
   @Override
@@ -113,6 +115,15 @@ public class IndexSelectionRule implements OptimizationRule {
     if (anchor.isIdSeek())
       return new NodeByIdSeek(anchor.getVariable(), labels, anchor.getNode().isLabelDisjunction(), anchor.getIds(),
           anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
+
+    // No label: any vertex satisfies the pattern (#15730)
+    if (anchor.isMultiTypeSeek()) {
+      final AnchorSelection.MultiTypeSeek seek = anchor.getMultiTypeSeek();
+      return new MultiTypeNodeSeek(anchor.getVariable(), seek.pinned(), seek.inList(), seek.inListProperty(), anchor.getEstimatedCost(),
+          anchor.getEstimatedCardinality());
+    }
+    if (labels.isEmpty())
+      return new AllNodesScan(anchor.getVariable(), anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
 
     // Label disjunction (n:A|B) requires scanning each label type separately — a composite
     // type A~B would not exist in the schema, so NodeByLabelScan would return 0 rows.

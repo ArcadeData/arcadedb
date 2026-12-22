@@ -347,6 +347,20 @@ public final class GrpcErrorMapper {
   }
 
   /**
+   * Same as {@link #toStatusRuntimeException(Throwable, String, HAServerPlugin, boolean)} for the failure of the statement
+   * {@code statement}, the text the RPC handed the engine: the refusal of that statement at compilation (it does not parse, or names a
+   * function, a procedure or a variable nothing answers) is answered in full in every mode (issue #15765). It is built from the
+   * client's own text, which is what it needs to fix it, and carries no stored data. A failure raised while the statement runs, or the
+   * one of a statement the engine compiled from a stored value, stays concealed: see {@link ErrorConcealment#isCompileRefusal}.
+   *
+   * @param statement the statement exactly as it was given to the engine; null when the RPC runs none
+   */
+  public static StatusRuntimeException toStatusRuntimeException(final Throwable t, final String contextPrefix,
+      final HAServerPlugin ha, final String statement, final boolean conceal) {
+    return toStatusRuntimeException(t, contextPrefix, ha, conceal && !ErrorConcealment.isCompileRefusal(t, statement));
+  }
+
+  /**
    * Maps everything not already special-cased above (leader redirects, duplicated keys, and the maintenance-slot
    * conflict all need extra trailers or a distinct reason to earn their own branch) through {@link ErrorCategory},
    * the classification every other wire protocol already answers a failure with (issue #7123): a SQL syntax

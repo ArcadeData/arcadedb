@@ -53,6 +53,8 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -387,7 +389,7 @@ final class CypherStepBuilder {
             if (currentStep != null && eagerness.needsBarrierAfterMerge(deleteClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
-            // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
+            // CypherExecutionPlanner.legacyRoute()), so neither the walk of an earlier segment (issue #12254) nor a row
             // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
             final DeleteStep deleteStep = new DeleteStep(deleteClause, context,
                 EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
@@ -464,7 +466,7 @@ final class CypherStepBuilder {
           // A WITH boundary starts a new segment: MATCH clauses before it no longer feed a DELETE
           // that comes after it (issue #6631). Unlike buildExecutionStepsWithOrder()'s WITH case, a
           // plain clear() here (no taint tracking for a DELETE that plainly forwards a disconnected
-          // variable through this WITH) is safe: CypherExecutionPlanner.shouldUseOptimizer() already
+          // variable through this WITH) is safe: CypherExecutionPlanner.legacyRoute() already
           // refuses to build a physical plan at all when a mutating clause (DELETE included) follows any
           // WITH, so this method never builds a DELETE fed by an already-cleared segment.
           currentSegmentMatchClauses.clear();
@@ -649,6 +651,30 @@ final class CypherStepBuilder {
     return false;
   }
 
+  /** The last clause of the run of MATCH clauses that starts at {@code first}: the run a {@code MatchSegment} is. */
+  private static int segmentEnd(final List<ClauseEntry> clausesInOrder, final int first) {
+    int last = first;
+    while (last + 1 < clausesInOrder.size() && clausesInOrder.get(last + 1).getType() == ClauseEntry.ClauseType.MATCH)
+      last++;
+    return last;
+  }
+
+  /** Adds every name the patterns of {@code match} bind, as the steps of the clause would have bound them. */
+  private static void addPatternVariables(final MatchClause match, final Set<String> boundVariables) {
+    if (!match.hasPathPatterns())
+      return;
+    for (final PathPattern path : match.getPathPatterns()) {
+      if (path.hasPathVariable())
+        boundVariables.add(path.getPathVariable());
+      for (final NodePattern node : path.getNodes())
+        if (node.getVariable() != null)
+          boundVariables.add(node.getVariable());
+      for (final RelationshipPattern relationship : path.getRelationships())
+        if (relationship.getVariable() != null)
+          boundVariables.add(relationship.getVariable());
+    }
+  }
+
   /**
    * Builds the execution step chain from the parsed statement.
    */
@@ -825,6 +851,11 @@ final class CypherStepBuilder {
     AbstractExecutionStep semiJoinOuter = null;
     SemiJoinStep.ChainInputStep semiJoinInput = null;
 
+    // The plans of the runs of MATCH clauses the optimizer planned on their own, for the clauses of the statement itself, never for
+    // a seeded body, whose seed binds names the plans do not know of (#15769)
+    final boolean segmentPlans = physicalPlan != null && initialStep == null && clausesInOrder == statement.getClausesInOrder();
+    // The last clause of the planned run of MATCH clauses the chain is in, -1 when there is none
+    int plannedSegmentEnd = -1;
     // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
     AbstractExecutionStep rowOrderWrite = null;
     // Process clauses in order (indexed loop to support look-ahead for optimizations)
@@ -935,7 +966,19 @@ final class CypherStepBuilder {
             break;
           }
         }
-        currentStep = matchSteps.buildMatchStep(matchClause, currentStep, context, boundVariables);
+        // A run of MATCH clauses the optimizer planned on its own (#15769) is one step, put in the place of its first clause's steps
+        final PhysicalPlan segmentPlan = segmentPlans ? physicalPlan.getSegment(entryIndex) : null;
+        if (segmentPlan != null) {
+          final OptimizedSegmentStep segmentStep = new OptimizedSegmentStep(segmentPlan, entryIndex, context);
+          if (currentStep != null)
+            segmentStep.setPrevious(currentStep);
+          currentStep = segmentStep;
+          plannedSegmentEnd = segmentEnd(clausesInOrder, entryIndex);
+        }
+        if (entryIndex <= plannedSegmentEnd)
+          addPatternVariables(matchClause, boundVariables);
+        else
+          currentStep = matchSteps.buildMatchStep(matchClause, currentStep, context, boundVariables);
         break;
 
       case WITH:
@@ -1982,7 +2025,7 @@ final class CypherStepBuilder {
                         matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
                       quantified, targetNode, uniquenessScope, clauseRelVariables,
-                      anonymousRelationships, context);
+                      anonymousRelationships, pathPattern.getEffectivePathMode(), context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
@@ -2020,6 +2063,9 @@ final class CypherStepBuilder {
                   currentStep = nextStep;
                 }
               }
+
+              // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+              currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
             }
           }
 

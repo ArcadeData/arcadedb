@@ -432,6 +432,19 @@ class Neo4jAdminCsvImporterTest {
     }
   }
 
+  /** A row over the parser's own column limit failed with the parser's message: the dump of its settings, about 40 lines. */
+  @Test
+  void aRowOverTheColumnLimitIsReportedOnOneLine() throws Exception {
+    final File nodes = text("nodes.csv", "id:ID,name\n1" + ",x".repeat(600) + "\n");
+
+    assertThatThrownBy(() -> new Neo4jAdminCsvImporter(database).nodes(nodes).run())
+        .isInstanceOf(ImportException.class)
+        .hasMessageContaining("nodes.csv")
+        .hasMessageContaining("a row can have at most 512 columns")
+        .hasMessageNotContaining("Parser Configuration")
+        .hasMessageNotContaining("\n");
+  }
+
   @Test
   void extraColumnsFailUnlessIgnored() throws Exception {
     final File nodes = text("nodes.csv", "id:ID,name\n1,one,surprise\n");
