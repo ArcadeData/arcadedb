@@ -66,6 +66,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
@@ -1553,7 +1554,7 @@ final class MatchStepBuilder {
           final TypeIndex index = longestKeyIndex(lastType, Set.of(property.getPropertyName()));
           if (index == null)
             continue;
-          final long size = listSize(in, context);
+          final long size = listSize(in, index.getKeyTypes(), context);
           // the node step takes the list of the fewest keys, so one of a size only a row knows may be the one it takes
           if (size < 0)
             return false;
@@ -1602,44 +1603,42 @@ final class MatchStepBuilder {
   }
 
   /**
-   * How many keys the node step seeks for an IN-list, -1 when only the execution knows (the list is a variable or is computed:
-   * {@code range()}, a property of a map) or when an element is no key (a list or a map), which leaves the node step scanning.
-   * A parameter holding a list or an array counts as its items.
+   * How many keys the node step seeks for an IN-list, its distinct non-null values ({@link DistinctKeySeek#keysOf}), -1 when
+   * only the execution knows (the list is a variable or is computed: {@code range()}, a property of a map) or when an element is
+   * no key (a list or a map), which leaves the node step scanning.
    */
-  private static long listSize(final InExpression in, final CommandContext context) {
+  private static long listSize(final InExpression in, final Type[] keyTypes, final CommandContext context) {
     List<Expression> list = in.getList();
+    Iterable<?> items = null;
     if (list.size() == 1) {
       if (list.getFirst() instanceof ListExpression literal)
         list = literal.getElements();
       else if (list.getFirst() instanceof ParameterExpression parameter) {
         final Object bound = parameterValue(parameter, context);
-        final Iterable<?> items = bound instanceof Collection<?> collection ? collection :
+        items = bound instanceof Collection<?> collection ? collection :
             MultiValue.isSequenceArray(bound) ? MultiValue.getMultiValueAsList(bound) : null;
         if (items == null)
           return -1L;
-        long size = 0;
-        for (final Object item : items) {
-          if (!isKeyValue(item))
-            return -1L;
-          ++size;
-        }
-        return size;
       } else
         return -1L;
     }
-    for (final Expression element : list)
-      if (!(element instanceof LiteralExpression literal && isKeyValue(literal.getValue())
-          || element instanceof ParameterExpression parameter && isKeyValue(parameterValue(parameter, context))))
-        return -1L;
-    return list.size();
+    if (items == null) {
+      final List<Object> values = new ArrayList<>(list.size());
+      for (final Expression element : list)
+        if (element instanceof LiteralExpression literal)
+          values.add(literal.getValue());
+        else if (element instanceof ParameterExpression parameter)
+          values.add(parameterValue(parameter, context));
+        else
+          return -1L;
+      items = values;
+    }
+    final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
+    return keys != null ? keys.size() : -1L;
   }
 
   private static Object parameterValue(final ParameterExpression parameter, final CommandContext context) {
     return context.getInputParameters() != null ? context.getInputParameters().get(parameter.getParameterName()) : null;
-  }
-
-  private static boolean isKeyValue(final Object value) {
-    return value == null || !(value instanceof Collection<?> || value instanceof Map<?, ?> || value.getClass().isArray());
   }
 
   /**

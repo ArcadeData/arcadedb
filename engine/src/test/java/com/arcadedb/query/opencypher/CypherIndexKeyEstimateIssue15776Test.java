@@ -168,6 +168,16 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     assertThat(column(query, params, "uuid")).containsExactly("ent1", "ent1");
   }
 
+  /** The node step takes the IN-list of the fewest distinct keys, so repeated items are counted once. */
+  @Test
+  void theListOfTheFewestDistinctKeysIsTheOneCosted() {
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:Entity) "
+        + "WHERE n.uuid IN ['ent1', 'ent2'] AND n.shared IN ['all', 'all', 'all'] RETURN n.uuid AS uuid";
+
+    assertThat(explain(query, Map.of())).doesNotContain("MATCH NODE (n:Entity)");
+    assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
+  }
+
   /** An element that is no key leaves the node step scanning, so it is no reason to start from the target. */
   @Test
   void anInListHoldingAListKeepsTheWrittenOrder() {
