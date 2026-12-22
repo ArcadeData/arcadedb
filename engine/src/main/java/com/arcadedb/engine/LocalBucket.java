@@ -4310,6 +4310,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
+   * How many times a read of a multi-page record walks its chain again after the first walk: {@code arcadedb.txRetries}, read as the
+   * retries after the first run, so a negative value is no retry and the chain is always walked once. Bounded by the raw value, the
+   * read loops ran zero times for a negative one: a read through the transaction failed with "Failed to load multi-page record" and
+   * a read of the committed pages with a conflict, on every record larger than a page (#15574).
+   */
+  private int chainReadRetries() {
+    return Math.max(0, database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+  }
+
+  /**
    * The committed content of the multi-page record whose head chunk sits at {@code headSlot} of {@code headPageId},
    * assembled from the committed pages only and validated against one commit ({@link #assembleFromNewestCommitted}).
    * A record no attempt could assemble whole is in motion or broken: it is not reported as missing, which a caller
@@ -4322,8 +4332,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   private Binary committedMultiPageRecord(final RID rid, final PageId headPageId, final int headSlot, final long headMarker,
                                           final OffPagePages offPages) throws IOException {
-    final Binary content = assembleCommitted(headPageId, headSlot, headMarker,
-            database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES), offPages);
+    final Binary content = assembleCommitted(headPageId, headSlot, headMarker, chainReadRetries(), offPages);
     if (content != null && content != GAVE_UP_IN_MOTION)
       return content;
 
@@ -6895,7 +6904,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private Binary loadMultiPageRecord(final RID originalRID, BasePage firstPage, int recordPositionInPage,
                                      long recordMarker, int recordHeaderSize, final boolean headPinnedByThisRead) throws IOException {
-    final int maxRetries = database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+    final int maxRetries = chainReadRetries();
     final PageId firstPageId = firstPage.pageId;
     final int firstChunkSlot = (int) (originalRID.getPosition() % maxRecordsInPage);
     final TransactionContext walkTransaction = database.getTransactionIfExists();
