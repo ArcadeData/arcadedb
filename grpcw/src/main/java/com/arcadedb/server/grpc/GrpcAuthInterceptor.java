@@ -22,6 +22,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
+import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -47,7 +48,7 @@ import java.util.logging.Level;
  */
 class GrpcAuthInterceptor implements ServerInterceptor {
 
-  private static final String               BEARER_TYPE          = "Bearer";
+  private static final String               BEARER_TYPE          = AbstractServerHttpHandler.AUTHORIZATION_BEARER;
   private static final Metadata.Key<String> AUTHORIZATION_HEADER =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
   private static final Metadata.Key<String> USER_HEADER          =
@@ -262,7 +263,9 @@ class GrpcAuthInterceptor implements ServerInterceptor {
 
       // Try Bearer token authentication first
       final String authorization = headers.get(AUTHORIZATION_HEADER);
-      if (authorization != null && authorization.startsWith(BEARER_TYPE)) {
+      // The scheme in any case and as a whole token, as the HTTP API reads it (RFC 9110 11.1, issue #14600): "bearer <token>"
+      // fell through to the user and password headers and was refused as "Authentication required"
+      if (AbstractServerHttpHandler.hasAuthorizationScheme(authorization, BEARER_TYPE)) {
         final String token = authorization.substring(BEARER_TYPE.length()).trim();
         final HttpAuthSession session = getValidSession(token, database);
         if (session == null) {

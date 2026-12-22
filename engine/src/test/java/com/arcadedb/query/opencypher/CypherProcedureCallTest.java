@@ -1064,6 +1064,13 @@ class CypherProcedureCallTest {
           .isInstanceOf(CommandParsingException.class).hasMessageContaining("Unknown function 'nosuch.fn'");
       assertThatThrownBy(() -> checkCalledNamesResolve("CALL nosuch.proc() YIELD x RETURN x"))
           .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("Unknown procedure/function: nosuch.proc");
+      // a refusal of the compilation of the text the caller gave (issue #15765)
+      assertThatThrownBy(() -> checkCalledNamesResolve("RETURN nosuch.fn(1) AS x"))
+          .isInstanceOfSatisfying(CommandParsingException.class,
+              e -> assertThat(e.isCompiledFrom("RETURN nosuch.fn(1) AS x")).isTrue());
+      assertThatThrownBy(() -> checkCalledNamesResolve("CALL nosuch.proc() YIELD x RETURN x"))
+          .isInstanceOfSatisfying(UnknownProcedureException.class,
+              e -> assertThat(e.isCompiledFrom("CALL nosuch.proc() YIELD x RETURN x")).isTrue());
 
       checkCalledNamesResolve("RETURN issue13564.write() AS x");
       checkCalledNamesResolve("CALL issue13564.write()");
@@ -1073,7 +1080,7 @@ class CypherProcedureCallTest {
 
     private void checkCalledNamesResolve(final String query) {
       OpenCypherQueryEngine.checkCalledNamesResolve(((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(),
-          database);
+          database, query);
     }
 
     private void assertNotIdempotent(final String query) {

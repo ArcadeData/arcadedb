@@ -722,7 +722,11 @@ class CypherVariableLengthTraversalTest {
           vertices.get(i).newEdge("E", vertices.get(i == 4 ? 1 : i + 1)).save();
         vertices.get(3).newEdge("F", vertices.get(5)).save();
       });
-      final String query = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
+      final String optimized = "MATCH (a:V {id: 1})-[:E*1..5]->(b) WHERE b <> a RETURN count(DISTINCT b) AS c";
+      assertThat(profileOf(optimized)).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContainIgnoringCase("aggregat");
+      assertThat(rows(optimized)).containsExactly("c=3");
+      // a label conjunction keeps the step-based plan
+      final String query = optimized.replace("(a:V ", "(a:V&V ");
       final String reference = query.replace("MATCH ", "MATCH p = ");
 
       assertThat(profileOf(query)).contains(FUSED_COUNT).contains(STEP_WALK).doesNotContainIgnoringCase("aggregat");
@@ -731,6 +735,41 @@ class CypherVariableLengthTraversalTest {
       createView();
       assertThat(profileOf(query)).contains(FUSED_COUNT);
       assertThat(rows(query)).isEqualTo(rows(reference));
+    }
+
+    /** Issue #15730: the optimizer plans an unlabelled end too, and counts it while the walk runs, with no view to walk. */
+    @Test
+    void aDistinctCountOverAnUnlabelledEndBuildsNoRowPerEnd() {
+      buildGraph(1);
+      for (final String query : new String[] { "MATCH (a)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
+          "MATCH (a)-[:E*0..2]-(b) WHERE b <> a RETURN count(DISTINCT b) AS c",
+          "MATCH (a)<-[:E*1..3]-(b) WHERE a <> b RETURN count(DISTINCT a) AS c" }) {
+        assertThat(profileOf(query)).as(query).contains(FUSED_COUNT).contains("VarLengthExpand").doesNotContain(STEP_WALK)
+            .doesNotContainIgnoringCase("aggregat");
+        assertThat(rows(query)).as(query).isEqualTo(rows(query.replace("MATCH ", "MATCH p = ")));
+      }
+    }
+
+    /** Both ends are bound before the walk runs: it reaches other vertices too, and no row has them. */
+    @Test
+    void aWalkBetweenTwoBoundEndsCountsOnlyTheBoundOne() {
+      // 0 -F-> 1, and 0 -E-> 1 -E-> 2 -E-> 3
+      database.transaction(() -> {
+        final List<MutableVertex> vertices = new ArrayList<>();
+        for (int i = 0; i < 4; i++)
+          vertices.add(database.newVertex("V").set("id", i).save());
+        vertices.get(0).newEdge("F", vertices.get(1)).save();
+        for (int i = 0; i < 3; i++)
+          vertices.get(i).newEdge("E", vertices.get(i + 1)).save();
+      });
+      for (final boolean withView : new boolean[] { false, true }) {
+        if (withView)
+          createView();
+        for (final String pattern : new String[] { "(a:V)-[:F]->(b:V), (a)-[:E*1..3]->(b)", "(a)-[:F]->(b), (a)-[:E*1..3]->(b)" })
+          for (final String counted : new String[] { "a", "b" })
+            assertThat(rows("MATCH " + pattern + " RETURN count(DISTINCT " + counted + ") AS c")).as(pattern + " " + counted + " " + withView)
+                .containsExactly("c=1");
+      }
     }
 
     /**
@@ -796,7 +835,9 @@ class CypherVariableLengthTraversalTest {
       createView();
       final String[] fused = {
           "MATCH (a:V)-[r:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
-          "MATCH (a:V)-[:E*0..2]-(b {id: 2}) WHERE a <> b RETURN count(DISTINCT a) AS c" };
+          "MATCH (a:V)-[:E*0..2]-(b {id: 2}) WHERE a <> b RETURN count(DISTINCT a) AS c",
+          // a condition that reads only the end the walk reaches is tested on it, wherever it is written (issue #15730)
+          "MATCH (a:V)-[:E*1..3]->(b) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c" };
       // planned either way, depending on which end the planner anchors: b is bound by the first pattern before the walk reaches it
       final String[] either = {
           "MATCH (b:V)-[:F]->(c), (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c",
@@ -810,7 +851,6 @@ class CypherVariableLengthTraversalTest {
       assertThat(rows(correlated)).isEqualTo(rows(correlated.replace("MATCH (x)-", "MATCH p = (x)-")))
           .anyMatch(row -> !row.endsWith("c=0"));
       final String[] notFused = {
-          "MATCH (a:V)-[:E*1..3]->(b) WHERE b <> a AND b.id > 1 RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b) WHERE b.id <> a.id RETURN count(DISTINCT b) AS c",
           "MATCH (a:V)-[:E*1..3]->(b) RETURN count(DISTINCT b) AS c, count(DISTINCT a) AS d",
           "MATCH (a:V)-[:E*1..3]->(b) RETURN count(b) AS c",

@@ -353,6 +353,11 @@ public class TypeBuilder<T> {
       } else
         checkBucketInstancesAreFree(schema);
 
+      // Before the type is registered: a save made by the creation of its first bucket would publish it without any
+      if (bucketInstances.isEmpty())
+        for (int i = 0; i < buckets; ++i)
+          schema.publishDropsInTheWayOf(FileUtils.encode(typeName, schema.getEncoding()) + "_" + i);
+
       final LocalDocumentType c;
       if (type.equals(VertexType.class))
         c = new LocalVertexType(schema, typeName);

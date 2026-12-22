@@ -527,8 +527,10 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
    * has no sealed store" - and the difference decides whether this answer covers them. The ...OrNull variant keeps
    * that distinction while still listing the directory ONCE (code review on PR #7474).
    */
-  private static List<ListedSealedStore> listSealedStores(final DatabaseInternal db) {
-    return ListedSealedStore.listOrNull(new File(db.getDatabasePath()));
+  static List<ListedSealedStore> listSealedStores(final DatabaseInternal db) {
+    // #14339: not the sealed file of a dropped type that is still on disk and that the schema no longer names, which the snapshot ship
+    // leaves out too: a follower installed from it does not have it
+    return ListedSealedStore.listOrNull(new File(db.getDatabasePath()), db.getSchema().getEmbedded().getPublishedDropPaths());
   }
 
   /** One sealed store's checksum and the number of bytes it was computed over. */

@@ -32,6 +32,7 @@ import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -50,6 +51,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -102,6 +104,12 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
    * relationship (null for a named one), or null when none is bound. See {@link #anonymousRelationshipVariables}.
    */
   private final String[]              anonymousRelationshipVariables;
+  /**
+   * Whether the path the group belongs to is {@code ACYCLIC}. The whole path is checked by {@link AcyclicPathCheckStep}; the search
+   * leaves a branch as soon as it repeats a vertex, instead of enumerating every trail of it first, whose number explodes on a
+   * cyclic graph (issue #14826).
+   */
+  private final boolean               acyclic;
   private final List<NodePattern>     innerNodes;
   private final List<RelationshipPattern> innerRelationships;
   /**
@@ -134,11 +142,12 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
    * @param clauseRelationshipVariables every relationship variable the clause writes - the other half
    * @param anonymousRelationshipVariables the hidden names of the inner relationships written without a variable, from
    *                               {@link #anonymousRelationshipVariables}; null when none is bound
+   * @param pathMode               the mode of the path the group belongs to
    */
   public QuantifiedPathStep(final String sourceVariable, final String targetVariable, final String pathVariable,
       final QuantifiedPathPattern group, final NodePattern targetNodePattern,
       final Set<String> clauseVariables, final Set<String> clauseRelationshipVariables,
-      final String[] anonymousRelationshipVariables, final CommandContext context) {
+      final String[] anonymousRelationshipVariables, final PathMode pathMode, final CommandContext context) {
     super(context);
     this.sourceVariable = sourceVariable;
     this.targetVariable = targetVariable;
@@ -148,6 +157,7 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
     this.clauseVariables = clauseVariables;
     this.clauseRelationshipVariables = clauseRelationshipVariables;
     this.anonymousRelationshipVariables = anonymousRelationshipVariables;
+    this.acyclic = pathMode == PathMode.ACYCLIC;
     this.innerNodes = group.getInnerPattern().getNodes();
     this.innerRelationships = group.getInnerPattern().getRelationships();
     this.dynamicLabelEvaluator = targetNodePattern != null && targetNodePattern.hasDynamicLabels() ?
@@ -316,6 +326,8 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
     private final WorkGuard                       guard;
     // NOT A Set<RID>: PARALLEL LIGHTWEIGHT TWINS SHARE THEIR RID AND ARE STILL TWO RELATIONSHIPS (ISSUE #9983)
     private final EdgeIdentityMultiset            usedEdges;
+    // The vertices of the path up to the last repetition taken, null unless it is ACYCLIC
+    private final Set<RID>                        pathVertices;
     private final List<Repetition>                repetitions = new ArrayList<>();
     // One iterator per visited level, see #advance
     private final Deque<Iterator<Repetition>>     pending     = new ArrayDeque<>();
@@ -336,7 +348,8 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
       this.start = start;
       this.guard = guard;
       this.heapLimit = OperationHeapLimit.of(context, "repetitions", "quantified path pattern");
-      this.levelBytes = LEVEL_BYTES + LEVEL_BYTES_PER_HOP * innerRelationships.size();
+      this.levelBytes = LEVEL_BYTES + LEVEL_BYTES_PER_HOP * innerRelationships.size() * (acyclic ? 2 : 1);
+      this.pathVertices = acyclic ? collectPathVertices(input, start) : null;
       // Seeding the used-relationship set with the ones the row already binds makes isomorphism a single
       // check inside the search instead of a whole-match rejection at the end, so a conflicting branch is
       // pruned as soon as it appears.
@@ -402,6 +415,9 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
           final Repetition next = candidates.next();
           for (final Edge edge : next.edges())
             usedEdges.add(edge.getIdentity());
+          if (acyclic)
+            for (int i = 1; i < next.nodes().length; i++)
+              pathVertices.add(next.nodes()[i].getIdentity());
           repetitions.add(next);
           visit(next.nodes()[next.nodes().length - 1], out);
         } else {
@@ -411,6 +427,9 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
             final Repetition undone = repetitions.remove(repetitions.size() - 1);
             for (final Edge edge : undone.edges())
               usedEdges.remove(edge.getIdentity());
+            if (acyclic)
+              for (int i = 1; i < undone.nodes().length; i++)
+                pathVertices.remove(undone.nodes()[i].getIdentity());
           }
         }
       }
@@ -518,6 +537,17 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
         hop = hopIndex;
       }
 
+      /** Whether the path already visits the vertex at {@code index}, in an earlier part of it or earlier in this repetition. */
+      private boolean repeatsAVertex(final int index) {
+        final RID identity = nodes[index].getIdentity();
+        if (pathVertices.contains(identity))
+          return true;
+        for (int i = 1; i < index; i++)
+          if (nodes[i].getIdentity().equals(identity))
+            return true;
+        return false;
+      }
+
       /** Goes on from where the last repetition was found, to the next complete assignment or to the end of the search. */
       private Repetition findNext() {
         final int lastHop = edges.length - 1;
@@ -541,6 +571,8 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
             // scope the repetition has built so far - the relationship that reached it included.
             edges[hop] = edge;
             nodes[hop + 1] = otherEnd(edge, nodes[hop], direction);
+            if (acyclic && repeatsAVertex(hop + 1))
+              continue;
             if (!matchesInnerNode(nodes, edges, hop + 1))
               continue;
 
@@ -708,6 +740,16 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
       row.setProperty(pathVariable, concatenated);
     }
     return row;
+  }
+
+  /** The vertices the segments before the group already visit, the group's left boundary included. */
+  private Set<RID> collectPathVertices(final Result input, final Vertex start) {
+    final Set<RID> visited = new HashSet<>();
+    visited.add(start.getIdentity());
+    if (pathVariable != null && input.getProperty(pathVariable) instanceof TraversalPath path)
+      for (final Vertex vertex : path.getVertices())
+        visited.add(vertex.getIdentity());
+    return visited;
   }
 
   private static TraversalPath toPath(final Repetition repetition) {
