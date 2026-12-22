@@ -234,6 +234,19 @@ function toggleGraphFilterPanel() {
   graphFilterRefreshUi();
 }
 
+// Escape closes the panel when focus is in it or on its button, and puts focus back on the button
+function graphFilterPanelEscape(event) {
+  if (event.key !== "Escape") return;
+  const panel = $("#graphFilterPanel");
+  if (panel.length === 0 || panel.hasClass("d-none")) return;
+  const target = event.target;
+  if (!panel[0].contains(target) && target !== $("#graphFilterBtn")[0]) return;
+  toggleGraphFilterPanel();
+  $("#graphFilterBtn").trigger("focus");
+}
+
+if (typeof document !== "undefined") $(document).on("keydown", graphFilterPanelEscape);
+
 // Applies the current filter to the canvas and refreshes the panel. No server call, no layout. With no filter set and
 // nothing hidden (every append and expansion calls this) the canvas is left alone.
 function graphFilterRun() {

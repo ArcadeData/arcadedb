@@ -5400,7 +5400,7 @@ body.col-resizing * {
 /* The graph canvas fills what is left of the window below the editor, never less than a usable height */
 #graph {
   width: 100%;
-  height: max(480px, calc(100vh - 360px));
+  height: max(480px, calc(100vh - 380px));
 }
 
 /* The graph toolbar wraps onto a second line instead of widening the work area past the window */

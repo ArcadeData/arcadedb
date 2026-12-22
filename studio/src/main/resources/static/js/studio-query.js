@@ -1016,6 +1016,14 @@ function closeQueryTab(id) {
   queryTabsRenderStrip();
 }
 
+// A middle click on a tab closes it, as it does in a browser (a tab with changes still asks first)
+if (typeof document !== "undefined")
+  $(document).on("auxclick", ".query-tab-name", function (event) {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    closeQueryTab($(this).closest(".query-tab").attr("data-tab-id"));
+  });
+
 /** Turns the tab's name into a field: Enter or leaving it keeps the typed name (a blank keeps the old one), Escape cancels. */
 function renameQueryTab(id) {
   const tab = queryTabs.byId[id];
