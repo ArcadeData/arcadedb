@@ -44,6 +44,23 @@ A drop followed by a create of the same name leaves the log with two incarnation
 - **It is read under the install gate.** An entry that waited for an install of its database reads the boundary that install recorded; read before the wait, it would miss it.
 - **A restore (`forceSnapshot`) records no boundary** (`createdDatabase` leaves it out): the entries older than a restore are still replayed over the restored copy, and a replayed restore reinstalls it from the leader unless the persisted position says a previous session did (#7143). Whether those older entries should be skipped too is not settled here.
 
+## A database closed for idleness is still held by this node (#15621)
+
+`arcadedb.server.databaseIdleTimeout` and `arcadedb.server.maxOpenDatabases` close replicated databases too, each node on its own clock: nothing goes into the log, no peer is told, and the apply of the next entry reopens the copy through `databaseFor()`. So "not in the registry" has three meanings now, and `ArcadeDBServer.existsDatabase` / `getDatabaseNames` tell none of them apart:
+
+- **closed for idleness**: in service. Every entry for it has reopened it, so it is no more behind than an open copy;
+- **closed by an operator, restored or dropped** (`isDatabaseHeld`): out of service on purpose;
+- **on disk and never opened since the start** (`databaseLoadAtStartup=false`).
+
+**Anything that answers a peer, or decides what this node holds, asks `isDatabaseOpenOrIdle` / `getOpenOrIdleDatabaseNames`.** The one that hurts is the leader's 404: a follower that resyncs takes it for "the cluster does not hold this database" and marks its own closed copy unverified, which locks it out of that follower (#8589). `existsDatabase` stays right only where the question is whether an instance is open now (the installer's close and swap, the alerts and statistics that must not open a database to report on it).
+
+`IdleDatabaseClose` closes under the database's `InstallApplyGate`, the lock the apply thread holds for a whole entry and an install for its whole run, and only tries it. The order is gate first, `databasesLock` inside it, as on the apply path. Two things a new feature owes it:
+
+- state of a database that lives in memory only, or that a check of the open databases has to lift (a quarantine, a held configuration, a schema change delivered in part), goes into `mustStayOpen`;
+- work that uses a database for long and moves no activity count (shipping or hashing its files) takes `DatabaseIdleCloser.keepOpen` before it resolves the database.
+
+The reopen runs on the apply thread, so every database of the node waits for it: `arcadedb.ha.apply.database_reopen` is that time.
+
 ## `RaftHAServer.getLastAppliedIndex()` does not read ArcadeDB's counter
 
 It reads Ratis: `division.getInfo().getLastAppliedIndex()` -> `StateMachineUpdater.appliedIndex`, which Ratis seeds from `getLatestSnapshot().getIndex()` (in its constructor, and again in `reload()` right *after* `reinitialize()` returns). `ArcadeStateMachine.lastAppliedIndex`, the `AtomicLong`, feeds `takeSnapshot()` and the phase-2 replay floor and is **not** on that path.

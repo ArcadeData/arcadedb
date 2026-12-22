@@ -168,6 +168,119 @@ final class MongoCommandFields {
         throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(),
             "Field '" + field + "' of '" + context + "' is not supported by ArcadeDB: the command would run as if it were not there");
     }
+    checkTypes(context, document);
+  }
+
+  /** The BSON type a field of a command must have. */
+  private enum Kind {
+    DOCUMENT("object"), BATCH("array"), BOOLEAN("bool"), NUMBER("number"),
+    /** A flag mongod reads from a boolean or from a number ({@code bypassDocumentValidation}). */
+    FLAG("bool or number");
+
+    final String text;
+
+    Kind(final String text) {
+      this.text = text;
+    }
+
+    boolean accepts(final Object value) {
+      return switch (this) {
+        case DOCUMENT -> value instanceof Document;
+        case BATCH -> value instanceof List;
+        case BOOLEAN -> value instanceof Boolean;
+        case NUMBER -> value instanceof Number;
+        case FLAG -> value instanceof Boolean || value instanceof Number;
+      };
+    }
+  }
+
+  /**
+   * A field and its type. {@code nullFails} when mongod refuses a null as a value of the wrong type (its documents and its optional
+   * booleans), where for the others it reads a null as the field not given.
+   */
+  private record Typed(String field, Kind kind, boolean nullFails) {
+  }
+
+  /** What mongod 7.0 answers a null where it expects the array of a batch. */
+  private static final int NULL_ARRAY        = 10065;
+  private static final int INVALID_LENGTH    = 16;
+  private static final int INVALID_NAMESPACE = 73;
+
+  /**
+   * The type of the fields the handlers read, by command, as mongod parses them (code 14, TypeMismatch). A handler used to cast what it
+   * read, and a wrong type was an uncoded error with a stack trace in the log, or was read as another value ({@code toString()} of a
+   * number named the collection). Every row is the answer of mongod 7.0.14 to the field given a value of another type, and to a null.
+   * The fields a handler checks as it reads them (the {@code limit} and {@code skip} of a count, the size of a batch of a cursor,
+   * the specifications of {@code createIndexes}) are not repeated here.
+   */
+  private static final Map<String, List<Typed>> TYPES = Map.of(
+      "find", List.of(new Typed("filter", Kind.DOCUMENT, true), new Typed("sort", Kind.DOCUMENT, true), new Typed("projection", Kind.DOCUMENT, true),
+          new Typed("skip", Kind.NUMBER, false), new Typed("limit", Kind.NUMBER, false), new Typed("batchSize", Kind.NUMBER, false),
+          new Typed("singleBatch", Kind.BOOLEAN, true), new Typed("noCursorTimeout", Kind.BOOLEAN, true), new Typed("allowDiskUse", Kind.BOOLEAN, true),
+          new Typed("allowPartialResults", Kind.BOOLEAN, true)),
+      "count", List.of(new Typed("query", Kind.DOCUMENT, false)),
+      "aggregate", List.of(new Typed("cursor", Kind.DOCUMENT, true), new Typed("allowDiskUse", Kind.BOOLEAN, true),
+          new Typed("bypassDocumentValidation", Kind.FLAG, false)),
+      "insert", List.of(new Typed("documents", Kind.BATCH, false), new Typed("ordered", Kind.BOOLEAN, false),
+          new Typed("bypassDocumentValidation", Kind.FLAG, false)),
+      "update", List.of(new Typed("updates", Kind.BATCH, false), new Typed("ordered", Kind.BOOLEAN, false),
+          new Typed("bypassDocumentValidation", Kind.FLAG, false)),
+      "delete", List.of(new Typed("deletes", Kind.BATCH, false), new Typed("ordered", Kind.BOOLEAN, false)));
+
+  /**
+   * Refuses a field of the wrong type with the code mongod answers it with, before any handler reads it: 14 for the wrong BSON type,
+   * 10065 for a null batch of writes, 40414 for a missing one, 16 for an empty one, 2 (73 for count) for a collection name that is not a string.
+   */
+  private static void checkTypes(final String context, final Document document) {
+    final Object name = document.get(context);
+    // the aggregate of a database is named by a number, and what getMore names is its cursor
+    if (document.containsKey(context) && !(name instanceof String) && !"aggregate".equals(context) && !"getMore".equals(context)) {
+      final boolean count = "count".equals(context);
+      throw new MongoServerError(count ? INVALID_NAMESPACE : ErrorCode.BadValue.getValue(), count ? "InvalidNamespace" : ErrorCode.BadValue.getName(),
+          "collection name has invalid type " + MongoDBDatabaseWrapper.typeName(name));
+    }
+    final List<Typed> typed = TYPES.get(context);
+    if (typed == null)
+      return;
+    for (int i = 0; i < typed.size(); i++) {
+      final Typed t = typed.get(i);
+      final Object value = document.get(t.field);
+      if (value == null) {
+        if (!document.containsKey(t.field)) {
+          if (t.kind == Kind.BATCH)
+            // a write without its batch used to fail on a null in the handler (insert), or be acknowledged as a write of nothing
+            throw new MongoServerError(MongoDBDatabaseWrapper.MISSING_FIELD, "Location" + MongoDBDatabaseWrapper.MISSING_FIELD,
+                "BSON field '" + context + "." + t.field + "' is missing but a required field");
+          continue;
+        }
+        if (t.kind == Kind.BATCH)
+          throw new MongoServerError(NULL_ARRAY, "Location" + NULL_ARRAY, "invalid parameter: expected an object (" + t.field + ")");
+        if (!t.nullFails)
+          continue;
+      } else if (t.kind.accepts(value)) {
+        if (t.kind == Kind.BATCH)
+          checkBatch(context, t.field, (List<?>) value);
+        continue;
+      }
+      throw mismatch(context + "." + t.field, value, t.kind);
+    }
+  }
+
+  /** The batch of a write holds at least one statement, and each is a document. The path is built only for a refusal. */
+  private static void checkBatch(final String context, final String field, final List<?> batch) {
+    if (batch.isEmpty())
+      throw new MongoServerError(INVALID_LENGTH, "InvalidLength", "Write batch sizes must be between 1 and 100000. Got 0 operations.");
+    int i = 0;
+    for (final Object statement : batch) {
+      if (!(statement instanceof Document))
+        throw mismatch(context + "." + field + "." + i, statement, Kind.DOCUMENT);
+      i++;
+    }
+  }
+
+  private static MongoServerError mismatch(final String path, final Object value, final Kind expected) {
+    return new MongoServerError(MongoDBDatabaseWrapper.TYPE_MISMATCH, "TypeMismatch",
+        "BSON field '" + path + "' is the wrong type '" + MongoDBDatabaseWrapper.typeName(value) + "', expected type '" + expected.text + "'");
   }
 
   /**

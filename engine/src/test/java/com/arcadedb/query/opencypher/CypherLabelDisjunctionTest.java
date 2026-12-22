@@ -129,9 +129,7 @@ class CypherLabelDisjunctionTest {
   }
 
   @Test
-  void labelDisjunctionAnchorWithRelationshipFallsBackToLegacy() {
-    // Anchor-side disjunction with a relationship — planner falls back to MatchNodeStep
-    // (ExpandAll cannot represent OR semantics on the target side). Must still return rows.
+  void labelDisjunctionAnchorWithRelationshipReturnsTheRowsOfBothLabels() {
     database.transaction(() ->
       database.command("opencypher",
           """

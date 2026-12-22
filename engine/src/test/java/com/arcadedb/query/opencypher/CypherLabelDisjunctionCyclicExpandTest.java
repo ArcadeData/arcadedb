@@ -32,8 +32,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A hop that ends on the node it started from, where that node carries a label disjunction, answers every alternative: the node is the anchor of the
- * plan, the disjunction scan has already filtered it, and the expand operator's single {@code targetLabel} must not filter it again on the first
- * alternative only. Before, {@code (n:A|C)-[*0..1]->(n)} and {@code (n:A|C)-[:R*1..1]->(n)} dropped the nodes labelled {@code C} only. The expected rows are what
+ * plan, the disjunction scan has already filtered it, and the expand operator, which tests the node again, must test every alternative and not the
+ * first one only. Before, {@code (n:A|C)-[*0..1]->(n)} and {@code (n:A|C)-[:R*1..1]->(n)} dropped the nodes labelled {@code C} only. The expected rows are what
  * Neo4j 5.26 answers for the same graph.
  */
 class CypherLabelDisjunctionCyclicExpandTest {
