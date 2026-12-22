@@ -70,6 +70,12 @@ public enum LegacyRoute {
   SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
   /** A run of MATCH clauses of a statement that writes (#15769, a later PR). */
   STATEMENT_WRITES,
+  /**
+   * A run of MATCH clauses of a statement that writes in a body: a FOREACH or a CALL { } that writes after the run, or a function that
+   * may run a body of its own anywhere (#15799). No read/write barrier holds back every write of such a body, so the rows the steps
+   * read after it, a pull batch at a time, depend on what it wrote for the rows before.
+   */
+  WRITES_IN_A_BODY,
   /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**

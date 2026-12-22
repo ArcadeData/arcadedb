@@ -124,6 +124,16 @@ public final class BothPaths {
         params, OpenCypherQueryEngine.getExpressionEvaluator(), query));
   }
 
+  /**
+   * {@link #compareWrites(Consumer, String, Map)} with the runs of MATCH clauses of a statement that writes planned by the optimizer,
+   * which the ordinary planner leaves to the steps (#15799).
+   */
+  public static Outcome compareWritesBySegments(final Consumer<Database> fixture, final String query,
+      final Map<String, Object> parameters) {
+    return compareWrites(fixture, query, parameters,
+        database -> new WritingSegmentsPlanner(database, new Cypher25AntlrParser().parse(query), parameters, query));
+  }
+
   /** {@link #compareWrites(Consumer, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
   static Outcome compareWrites(final Consumer<Database> fixture, final String query, final Map<String, Object> parameters,
       final Function<DatabaseInternal, CypherExecutionPlanner> optimizerPlanner) {
@@ -377,6 +387,29 @@ public final class BothPaths {
     @Override
     protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
       return new LegacyPlanner(database, branch, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), null);
+    }
+  }
+
+  /** The ordinary planner, with the segments of a statement that writes given to the optimizer too. */
+  private static final class WritingSegmentsPlanner extends CypherExecutionPlanner {
+    private final DatabaseInternal    database;
+    private final Map<String, Object> parameters;
+
+    private WritingSegmentsPlanner(final DatabaseInternal database, final CypherStatement statement,
+        final Map<String, Object> parameters, final String query) {
+      super(database, statement, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query);
+      this.database = database;
+      this.parameters = parameters;
+    }
+
+    @Override
+    protected boolean plansSegmentsOfWrites() {
+      return true;
+    }
+
+    @Override
+    protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
+      return new WritingSegmentsPlanner(database, branch, parameters, null);
     }
   }
 

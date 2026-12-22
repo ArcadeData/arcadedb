@@ -1224,6 +1224,10 @@ public class CypherOptimizer {
     return conditions;
   }
 
+  private boolean isSegmentOfAWrite() {
+    return segment != null && !statement.isReadOnly();
+  }
+
   /**
    * Picks the MATCH clauses whose colliding relationships are all walked through a Graph Analytical View, and the
    * view serving each of them (issue #8394).
@@ -1237,11 +1241,15 @@ public class CypherOptimizer {
    * concrete slice at a time and labels each relationship with the type of its slice, so a hop on {@code E} and a hop on
    * {@code F EXTENDS E} give one {@code F} edge the same label (issue #10213, which lifted the leaf-only rule of #8394).
    *
+   * <p>
+   * None in a segment of a statement that writes (#15799): a node read from a view keeps the values the view holds, whatever the
+   * statement writes to it, so such a segment reads it only where the steps do, on a hop with no relationship to track.
+   *
    * @return the view for every relationship that binds a label; the others must not be walked through a view
    */
   private Map<LogicalRelationship, GraphTraversalProvider> computeGavTrackedRelationships(
       final List<LogicalRelationship> relationships, final Set<LogicalRelationship> needsEdgeTracking) {
-    if (needsEdgeTracking.isEmpty())
+    if (needsEdgeTracking.isEmpty() || isSegmentOfAWrite())
       return Collections.emptyMap();
 
     final Map<Integer, List<LogicalRelationship>> byClause = new HashMap<>();
@@ -1902,9 +1910,10 @@ public class CypherOptimizer {
       // executor has always made that call; both branches below have to make the same one, or the
       // same query treats an unread variable as anonymous on one branch and as edge-carrying on the
       // other depending only on whether the hop happened to land on ExpandAll or ExpandInto (#5691).
+      // readLater() counts every name as read once a clause writes: a segment of such a statement asks what the steps ask (#15799).
       final boolean edgeIsMaterialized = rel.getVariable() != null && !rel.getVariable().isEmpty()
           && (needsEdgeTracking.contains(rel)
-              || (segment != null && segment.readLater().contains(rel.getVariable()))
+              || (segment != null && !isSegmentOfAWrite() && segment.readLater().contains(rel.getVariable()))
               || CypherVariableUsage.isEdgeVariableReferenced(statement, rel.getVariable()));
 
       final boolean anonymousTracked = (rel.getVariable() == null || rel.getVariable().isEmpty()) && needsEdgeTracking.contains(rel);

@@ -154,6 +154,37 @@ class MatchSegmentTest extends TestHelper {
     }
   }
 
+  /** The routes the segments of a statement that writes get once they are planned (#15799). */
+  static Stream<Arguments> routesOfAWrite() {
+    return Stream.of(//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = k", null),//
+        Arguments.of("MATCH (a:A) WITH a SET a.x = 1", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CREATE (n)-[:R]->(:B)", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { MATCH (n)-[:R]->(b) RETURN count(b) AS c } SET n.x = c", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL merge.node(['B'], {id: k}) YIELD node RETURN node", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
+  }
+
+  @ParameterizedTest
+  @MethodSource("routesOfAWrite")
+  void segmentsOfAStatementThatWrites(final String query, final LegacyRoute route) {
+    final CypherStatement statement = parse(query);
+    final CypherExecutionPlanner planner = new CypherExecutionPlanner((DatabaseInternal) database, statement, Map.of(),
+        new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance())), query) {
+      @Override
+      protected boolean plansSegmentsOfWrites() {
+        return true;
+      }
+    };
+    final MatchSegment segment = MatchSegment.of(statement).getFirst();
+    assertThat(planner.segmentRoute(segment)).as(query).isEqualTo(route);
+    // the ordinary planner keeps every one of them on the steps
+    assertThat(planner(statement, query).segmentRoute(segment)).as(query).isEqualTo(LegacyRoute.STATEMENT_WRITES);
+  }
+
   @Test
   void theInputRowHoldsWhatTheClausesBeforeBind() {
     assertThat(segment("UNWIND [1, 1] AS x MATCH (a:A) WITH x, a MATCH (a)-[:R]->(b) RETURN x, b", 1).boundNames())

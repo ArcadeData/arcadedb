@@ -161,9 +161,23 @@ public class CypherExecutionPlanner {
    */
   private boolean plansBySegments(final LegacyRoute route) {
     if (!statement.isReadOnly())
-      return false;
+      return plansSegmentsOfWrites() && isOrderOfSegmentsThatWrite(route == LegacyRoute.DISCONNECTED_MULTI_HOP
+          && patternRoute(statement.getMatchClauses(), false) == null ? clauseOrderRoute() : route);
     return route == LegacyRoute.MATCH_AFTER_NON_MATCH || (route == LegacyRoute.DISCONNECTED_MULTI_HOP
         && patternRoute(statement.getMatchClauses(), false) == null && clauseOrderRoute() == LegacyRoute.MATCH_AFTER_NON_MATCH);
+  }
+
+  /** Whether the order of its clauses is all that keeps a statement that writes from being planned by its segments. */
+  private static boolean isOrderOfSegmentsThatWrite(final LegacyRoute route) {
+    return route == LegacyRoute.MATCH_AFTER_NON_MATCH || route == LegacyRoute.WRITE_AFTER_ROW_SOURCE;
+  }
+
+  /**
+   * Whether the segments of a statement that writes are planned by the optimizer as those of a statement that only reads are: not yet
+   * (#15799). A test overrides it to run the plans they get.
+   */
+  protected boolean plansSegmentsOfWrites() {
+    return false;
   }
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
@@ -220,10 +234,11 @@ public class CypherExecutionPlanner {
    * or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
    * bounded by a range or a STARTS WITH the input row gives on a property an ordered index covers
    * ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
+   * A segment of a statement that writes in a body stays on the steps too ({@link LegacyRoute#WRITES_IN_A_BODY}).
    * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
-    if (!statement.isReadOnly())
+    if (!statement.isReadOnly() && !plansSegmentsOfWrites())
       return LegacyRoute.STATEMENT_WRITES;
 
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
@@ -234,6 +249,8 @@ public class CypherExecutionPlanner {
             && type != ClauseEntry.ClauseType.LOAD_CSV)
           return LegacyRoute.CALL_OR_FOREACH;
       }
+    if (!statement.isReadOnly() && writesInABody(segment))
+      return LegacyRoute.WRITES_IN_A_BODY;
 
     final LegacyRoute patternRoute = patternRoute(segment.matches());
     if (patternRoute != null)
@@ -255,6 +272,23 @@ public class CypherExecutionPlanner {
     if (readsARangeFromTheInputRow(segment))
       return LegacyRoute.RANGE_FROM_THE_INPUT_ROW;
     return null;
+  }
+
+  /**
+   * Whether the statement writes in a body the rows of the segment reach: a FOREACH or a CALL { } after it, or a function that may run
+   * a body of its own, in any clause. A write procedure is not one: it reads all its input rows before its first write.
+   */
+  private boolean writesInABody(final MatchSegment segment) {
+    if (statement.hasUnconfirmedFunctionCall())
+      return true;
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    for (int i = segment.lastClause() + 1; i < clauses.size(); i++) {
+      final ClauseEntry clause = clauses.get(i);
+      if (clause.getType() == ClauseEntry.ClauseType.FOREACH || (clause.getType() == ClauseEntry.ClauseType.SUBQUERY
+          && !clause.<SubqueryClause>getTypedClause().getInnerStatement().isReadOnly()))
+        return true;
+    }
+    return false;
   }
 
   /**
