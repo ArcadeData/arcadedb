@@ -888,6 +888,136 @@ class PendingIndexRebuildsTest extends TestHelper {
   }
 
   /**
+   * A REBUILD INDEX of a definition claims it for its build, as a truncate does: a DROP INDEX of another thread meanwhile is refused with
+   * a retryable conflict. It discarded the definition and returned, and the build published the index anyway.
+   */
+  @Test
+  void aDropIndexIsRefusedWhileARebuildIndexBuildsTheDefinition() throws Exception {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    final CountDownLatch building = new CountDownLatch(1);
+    final CountDownLatch dropEnded = new CountDownLatch(1);
+    final Throwable[] rebuildFailure = new Throwable[1];
+    final Thread rebuild = new Thread(() -> {
+      try {
+        database.command("sql", "REBUILD INDEX `Doc[k]`").close();
+      } catch (final Throwable e) {
+        rebuildFailure[0] = e;
+      }
+    });
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (Thread.currentThread() == rebuild && building.getCount() > 0) {
+        building.countDown();
+        awaitLatch(dropEnded);
+      }
+    });
+
+    final Throwable[] dropFailure = new Throwable[1];
+    try {
+      rebuild.start();
+      awaitLatch(building);
+      try {
+        database.command("sql", "DROP INDEX `Doc[k]`").close();
+      } catch (final Throwable e) {
+        dropFailure[0] = e;
+      }
+    } finally {
+      dropEnded.countDown();
+      rebuild.join();
+      FailPoints.disarmAll();
+    }
+
+    assertThat(dropFailure[0]).as("the DROP INDEX is refused").isNotNull();
+    assertThat(causesOf(dropFailure[0])).anyMatch(ConcurrentModificationException.class::isInstance);
+    assertThat(rebuildFailure[0]).isNull();
+    assertThat(schema.getPendingIndexRebuild("Doc[k]")).isNull();
+    assertThat(schema.getType("Doc").getIndexByProperties(List.of("k"), Schema.INDEX_TYPE.LSM_TREE).isUnique()).isTrue();
+  }
+
+  /**
+   * A REBUILD INDEX of a definition whose type is dropped and created again under its name once the build started does not attach the
+   * index to the new type: the build finds the definition gone under the schema lock, and the statement says it is discarded.
+   */
+  @Test
+  void aRebuildIndexDoesNotAttachTheIndexToATypeCreatedWhileItStarted() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    final AtomicBoolean once = new AtomicBoolean();
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (once.compareAndSet(false, true)) {
+        database.command("sql", "DROP TYPE Doc");
+        database.command("sql", "CREATE DOCUMENT TYPE Doc");
+        database.command("sql", "CREATE PROPERTY Doc.k STRING");
+      }
+    });
+    try {
+      assertThatThrownBy(() -> database.command("sql", "REBUILD INDEX `Doc[k]`").close()).isInstanceOf(SchemaException.class)
+          .hasMessageContaining("discarded");
+    } finally {
+      FailPoints.disarmAll();
+    }
+
+    assertThat(schema.getType("Doc").getAllIndexes(false)).as("nothing attached to the new type").isEmpty();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
+   * While a truncate holds the definition of a UNIQUE index, a CREATE INDEX of another thread of the same family on the same properties
+   * is refused with a retryable conflict. A NOT UNIQUE one was published, consumed the definition, and the truncate reported success
+   * without the UNIQUE constraint.
+   */
+  @Test
+  void aCreateIndexReplacingADefinitionATruncateHoldsIsRefused() throws Exception {
+    docWithTwoIndexes();
+    database.transaction(() -> database.command("sql", "INSERT INTO Doc SET k = 'a', v = 'x'"));
+    final LocalSchema schema = localSchema();
+
+    final CountDownLatch dropped = new CountDownLatch(1);
+    final CountDownLatch createEnded = new CountDownLatch(1);
+    final Throwable[] truncateFailure = new Throwable[1];
+    final Thread truncate = new Thread(() -> {
+      try {
+        database.command("sql", "TRUNCATE TYPE Doc").close();
+      } catch (final Throwable e) {
+        truncateFailure[0] = e;
+      }
+    });
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (Thread.currentThread() == truncate && dropped.getCount() > 0) {
+        dropped.countDown();
+        awaitLatch(createEnded);
+      }
+    });
+
+    final Throwable[] createFailure = new Throwable[1];
+    try {
+      truncate.start();
+      awaitLatch(dropped);
+      try {
+        database.command("sql", "CREATE INDEX ON Doc (k) NOTUNIQUE").close();
+      } catch (final Throwable e) {
+        createFailure[0] = e;
+      }
+    } finally {
+      createEnded.countDown();
+      truncate.join();
+      FailPoints.disarmAll();
+    }
+
+    assertThat(createFailure[0]).as("the CREATE INDEX is refused").isNotNull();
+    assertThat(causesOf(createFailure[0])).anyMatch(ConcurrentModificationException.class::isInstance);
+    assertThat(truncateFailure[0]).isNull();
+    assertThat(schema.getType("Doc").getIndexByProperties(List.of("k"), Schema.INDEX_TYPE.LSM_TREE).isUnique())
+        .as("the truncate ends with the UNIQUE index").isTrue();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
+  }
+
+  /**
    * A truncate whose definition is discarded while it runs (here by its own thread, the one a claim does not refuse) reports it, rather
    * than ending as a success with neither the index nor the definition.
    */
