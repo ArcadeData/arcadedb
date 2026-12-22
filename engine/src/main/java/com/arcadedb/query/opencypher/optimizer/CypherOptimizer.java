@@ -1234,11 +1234,9 @@ public class CypherOptimizer {
         continue;
       }
 
-      long edgeCount = 0;
       long keys = 0;
       boolean wholeKeys = true;
       for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
-        edgeCount += statisticsProvider.getCardinality(seek.edgeType());
         keys += seek.keyCount();
         wholeKeys &= database.getSchema().existsIndex(seek.indexName())
             && database.getSchema().getIndexByName(seek.indexName()).getPropertyNames().size() == seek.propertyNames().length;
@@ -1247,7 +1245,7 @@ public class CypherOptimizer {
         continue;
 
       // An undirected hop answers each edge in both orders of its endpoints
-      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount) * (undirected ? 2 : 1);
+      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, statisticsProvider) * (undirected ? 2 : 1);
       // Each key is an index lookup; each edge found is read with its two endpoints, the work of an expansion step
       final double cost = keys * CostModel.INDEX_SEEK_COST
           + rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);
