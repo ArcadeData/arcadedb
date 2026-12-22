@@ -832,10 +832,10 @@ public enum GlobalConfiguration {
    * Bolt and the Cypher and Gremlin engines. As the number of retries after the first run by the asynchronous executor
    * ({@code DatabaseAsyncTransaction} and the batch replay of {@code DatabaseAsyncExecutorImpl.commitBatch}), by the apply
    * retry of a replicated transaction ({@code EntryApplyRetry}) and by the re-read of a multi-page record
-   * ({@code LocalBucket.loadMultiPageRecord}).
+   * ({@code LocalBucket.loadMultiPageRecord}), where a negative value is no retry and so one run (issue #15574).
    */
   TX_RETRIES("arcadedb.txRetries", SCOPE.DATABASE,
-      "Retry budget in case of MVCC exception. Transactions run by the API or a server request count every execution: 3 means the first run and at most two retries, a value below 1 runs once. The asynchronous executor and the internal replays (HA apply, multi-page record re-read) count the retries after the first run: 3 means up to four runs",
+      "Retry budget in case of MVCC exception. Transactions run by the API or a server request count every execution: 3 means the first run and at most two retries, a value below 1 runs once. The asynchronous executor and the internal replays (HA apply, multi-page record re-read) count the retries after the first run: 3 means up to four runs, a value below 0 runs once",
       Integer.class, 3),
 
   TX_RETRY_DELAY("arcadedb.txRetryDelay", SCOPE.DATABASE,
@@ -1214,7 +1214,7 @@ public enum GlobalConfiguration {
       a SET value, a CREATE EDGE endpoint: its bytes are charged to the budget while the list is built, and given back when it is returned) and the rows of a user defined SQL function (against this cap only: no bytes are charged for \
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
-      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, and the rows the \
+      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
       YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
@@ -1237,7 +1237,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1376,19 +1376,24 @@ public enum GlobalConfiguration {
       by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
       consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
       loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
-      a full pool slows a parallel scan down without stopping it. 0 or a negative value disables the pool""",
-      Long.class, 200L),
+      a full pool slows a parallel scan down without stopping it. A queued row is charged with the whole page image it keeps in \
+      the heap, not with the size of its record (issue #15315). When left at the default it is an eighth of the JVM max heap, \
+      never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
+      Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
       """
       Memory backpressure bound that complements the parallel scan's row-count batch size (256): a producer \
       loads each scanned record's content before queuing it (issue #8265), so unlike the lazy shells the \
       queue used to carry, a batch of wide or multi-page records can retain far more heap than a row count \
-      alone predicts. Once a batch's total loaded bytes reach this bound, the producer stops adding to it \
-      early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
+      alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
+      that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
+      producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
       its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
-      that budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
+      that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
+      the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables this bound only, and that share still holds: a batch is \
+      bounded by its row count alone when the pool is disabled too""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER

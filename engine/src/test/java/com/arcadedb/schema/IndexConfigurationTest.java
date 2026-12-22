@@ -308,6 +308,7 @@ class IndexConfigurationTest {
       builder.withPendingDefinition(PendingIndexRebuild.fromJSON("Issue14339[k]",
           new JSONObject().put("typeName", "Issue14339").put("properties", new JSONArray().put("k")).put("type", "LSM_TREE")
               .put("pageSize", 8192)));
+      builder.withReplayOfOwnIndex(true);
       // Not a with*() setter: typeIndexName is written straight onto the metadata by addIndexInternal, and is one of the
       // two definition fields only the geospatial builder used to carry over.
       builder.metadata.typeIndexName = "Issue5606TypeIndex";

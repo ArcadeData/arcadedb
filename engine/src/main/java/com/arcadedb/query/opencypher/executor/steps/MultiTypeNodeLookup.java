@@ -327,7 +327,14 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
       final Object[] propertyValues) {
     // A DOUBLE or FLOAT value is equal to every decimal that narrows to it, where the index holds each under a key of its own: the keys
     // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
-    if (hasLossyDecimalKey(index, propertyValues))
+    final boolean lossyDecimalKey;
+    try {
+      lossyDecimalKey = hasLossyDecimalKey(index, propertyValues);
+    } catch (final IndexException e) {
+      // dropped or rebuilt since the plan named it (a plan kept for every row of an execution, #15778): the caller scans the type
+      return null;
+    }
+    if (lossyDecimalKey)
       return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
           FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;
