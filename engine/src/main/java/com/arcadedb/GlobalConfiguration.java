@@ -1376,19 +1376,24 @@ public enum GlobalConfiguration {
       by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
       consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
       loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
-      a full pool slows a parallel scan down without stopping it. 0 or a negative value disables the pool""",
-      Long.class, 200L),
+      a full pool slows a parallel scan down without stopping it. A queued row is charged with the whole page image it keeps in \
+      the heap, not with the size of its record (issue #15315). When left at the default it is an eighth of the JVM max heap, \
+      never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
+      // AN UNBOUNDED HEAP (Long.MAX_VALUE) TAKES THE CEILING
+      Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
       """
       Memory backpressure bound that complements the parallel scan's row-count batch size (256): a producer \
       loads each scanned record's content before queuing it (issue #8265), so unlike the lazy shells the \
       queue used to carry, a batch of wide or multi-page records can retain far more heap than a row count \
-      alone predicts. Once a batch's total loaded bytes reach this bound, the producer stops adding to it \
-      early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
+      alone predicts. A row counts for the memory it keeps: the buffer of a multi-page record, the whole page image for a record \
+      that fits in its page, once for all the rows of the batch on that page. Once a batch's total bytes reach this bound, the \
+      producer stops adding to it early even if under 256 rows, and starts a new one. Every unit of the scan (a range of pages) has a queue of \
       its own of up to 16 such batches, and the batches queued across all the units of all the parallel scans of the \
       JVM are bounded together by arcadedb.queryScanReadAheadMaxRAM (issue #15491), so this is the per-batch slice of \
-      that budget, not the whole of it. 0 or a negative value disables the byte bound (row count only)""",
+      that budget, not the whole of it. A batch is also held to its share of that pool: a quarter of it divided by the threads of \
+      the scan producer pool, never below 512 KB (issue #15315). 0 or a negative value disables the byte bound (row count only)""",
       Long.class, 16L * 1024 * 1024),
 
   // CYPHER
