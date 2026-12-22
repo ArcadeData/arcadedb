@@ -27,7 +27,6 @@ import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.monitor.PoolMetrics;
 import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -68,8 +67,12 @@ final class PendingIndexRebuildRecovery {
 
   private final ArcadeStateMachine sm;
 
-  /** The databases whose run for an open is queued and not started yet: a second open finds it there and queues nothing. */
-  private final Set<String> queued    = ConcurrentHashMap.newKeySet();
+  /**
+   * The databases whose run for an open is queued and not started yet, each with the instance of its latest open: a second open finds
+   * it there and queues nothing, but replaces the instance, so a database closed and opened again meanwhile is built on the instance
+   * open now rather than on the closed one.
+   */
+  private final ConcurrentHashMap<String, DatabaseInternal> queued = new ConcurrentHashMap<>();
   private final AtomicLong  coalesced = new AtomicLong();
   private final AtomicLong  runs      = new AtomicLong();
   private volatile Thread   worker;
@@ -147,15 +150,16 @@ final class PendingIndexRebuildRecovery {
       return;
     if (db.getSchema().getEmbedded().getPendingIndexRebuilds().isEmpty())
       return;
-    if (!queued.add(dbName)) {
+    if (queued.put(dbName, db) != null) {
       coalesced.incrementAndGet();
       return;
     }
     if (!submit(() -> {
-      queued.remove(dbName);
-      if (awaitReadyWhileLeading(raftHA, leadingTerm(raftHA), "database '" + dbName + "'"))
+      // the instance of the latest open: none when the database was dropped meanwhile
+      final DatabaseInternal latest = queued.remove(dbName);
+      if (latest != null && awaitReadyWhileLeading(raftHA, leadingTerm(raftHA), "database '" + dbName + "'"))
         try {
-          rebuildAsLeader(dbName, db);
+          rebuildAsLeader(dbName, latest);
         } catch (final Exception e) {
           logFailure(dbName, e);
         }
