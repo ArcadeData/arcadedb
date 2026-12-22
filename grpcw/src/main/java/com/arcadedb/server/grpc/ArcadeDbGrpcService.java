@@ -6012,12 +6012,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     /** The serialized size of the row errors in {@link #errors}. */
     private int rowErrorBytes;
 
-    /** How many of {@link #errors} are transaction-level, and the serialized size of those listed as they came. */
+    /**
+     * How many of {@link #errors} are transaction-level, and the serialized size of those listed as they came. The list of
+     * them is full once {@link #latestCallError} is set: from then on that one entry is replaced by each new error.
+     */
     private int callErrors;
     private int callErrorBytes;
 
     /** Where the latest transaction-level error sits in {@link #errors} once the list of them is full, otherwise -1. */
     private int latestCallError = -1;
+
+    /** Whether an entry that stays in {@link #errors} already names the leader to send the load to. */
+    private boolean redirectKept;
 
     /**
      * Lists {@code error}, its message cut to what an error description takes anywhere else on this transport
@@ -6049,16 +6055,24 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     /**
      * The first transaction-level errors are listed as they come. Past their count or their bytes one more entry is kept, for
      * the latest of them: the error that ended a load (a failed commit, a rollback) is recorded last and is always listed.
+     * One error naming the leader stays listed too, as a client that reads only the summary has no other way to learn it.
      */
     private void addCallError(final InsertError error) {
       if (latestCallError >= 0) {
-        errors.remove(latestCallError);
+        if (redirectKept || errors.get(latestCallError).getLeaderAddress().isEmpty())
+          errors.remove(latestCallError);
+        else {
+          // The only one naming the leader: it stays where it is, and the latest takes an entry after it
+          redirectKept = true;
+          callErrors++;
+        }
         latestCallError = errors.size();
       } else {
         final int size = error.getSerializedSize();
-        if (callErrors < MAX_REPORTED_CALL_ERRORS - 1 && size <= MAX_REPORTED_CALL_ERROR_BYTES - callErrorBytes)
+        if (callErrors < MAX_REPORTED_CALL_ERRORS - 1 && size <= MAX_REPORTED_CALL_ERROR_BYTES - callErrorBytes) {
           callErrorBytes += size;
-        else
+          redirectKept |= !error.getLeaderAddress().isEmpty();
+        } else
           latestCallError = errors.size();
         callErrors++;
       }

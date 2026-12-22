@@ -151,4 +151,18 @@ class GrpcInsertSummaryErrorCapTest {
     assertThat(counts.errors).hasSize(Counts.MAX_REPORTED_ERRORS + Counts.MAX_REPORTED_CALL_ERRORS);
     assertThat(counts.errors.getLast().getCode()).isEqualTo("COMMIT_FAILED");
   }
+
+  @Test
+  void theLeaderAddressStaysListedPastTheBounds() {
+    final Counts counts = new Counts();
+    for (int i = 0; i < Counts.MAX_REPORTED_CALL_ERRORS; i++)
+      counts.err(-1, "DB_ERROR", "chunk " + i, "");
+    counts.err(InsertError.newBuilder().setRowIndex(-1).setCode("NOT_LEADER").setLeaderAddress("leader:50051").build());
+    for (int i = 0; i < 10; i++)
+      counts.err(-1, "COMMIT_FAILED", "later " + i, "");
+
+    assertThat(counts.errors).hasSize(Counts.MAX_REPORTED_CALL_ERRORS + 1);
+    assertThat(counts.errors.stream().filter(e -> "leader:50051".equals(e.getLeaderAddress())).count()).isOne();
+    assertThat(counts.errors.getLast().getMessage()).isEqualTo("later 9");
+  }
 }
