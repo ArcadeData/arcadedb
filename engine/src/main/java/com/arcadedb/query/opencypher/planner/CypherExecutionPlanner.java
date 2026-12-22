@@ -18,15 +18,20 @@
  */
 package com.arcadedb.query.opencypher.planner;
 
-import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
@@ -212,7 +217,10 @@ public class CypherExecutionPlanner {
    * for a statement planned by its segments (see {@link #plansBySegments}). A segment
    * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
    * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
-   * or path the input row holds, and, when there is an input row, every connected part of its pattern holds a node of it.
+   * or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
+   * bounded by a range or a STARTS WITH the input row gives on a property an ordered index covers
+   * ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
+   * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
     if (!statement.isReadOnly())
@@ -242,32 +250,114 @@ public class CypherExecutionPlanner {
               return LegacyRoute.RELATIONSHIP_BOUND_BEFORE;
         }
 
-    // A segment after another clause starts from the input rows: a part of its pattern none of them reaches is a later PR's
-    if (segment.firstClause() > 0 && !everyPartHoldsABoundNode(segment))
-      return LegacyRoute.MATCH_WITHOUT_BOUND_NODE;
+    // A part of the pattern that holds no node of the input rows is joined onto them by the optimizer (#15778), unless an ordered
+    // index answers a range the input row bounds, which the steps read for each input row
+    if (readsARangeFromTheInputRow(segment))
+      return LegacyRoute.RANGE_FROM_THE_INPUT_ROW;
     return null;
   }
 
-  private static List<PathPattern> patternsOf(final MatchClause match) {
-    return match.hasPathPatterns() ? match.getPathPatterns() : List.of();
+  /**
+   * Whether a node of a part of the pattern of the segment that holds no node of the input rows is bounded, in the top-level AND
+   * chain of a WHERE of the segment, by a range ({@code <}, {@code <=}, {@code >}, {@code >=}) or a {@code STARTS WITH} whose value
+   * reads the input row and nothing the pattern binds, on a property an ordered index of its one label covers (#15778). The steps
+   * read that range in the index for each input row ({@code MatchNodeStep}); without such an index the bound is a filter of the
+   * optimizer's join.
+   */
+  private boolean readsARangeFromTheInputRow(final MatchSegment segment) {
+    final Set<String> boundNames = segment.boundNames();
+    if (boundNames.isEmpty())
+      return false;
+    final Map<String, NodePattern> freeNodes = freeNodes(segment);
+    if (freeNodes.isEmpty())
+      return false;
+    for (final MatchClause match : segment.matches()) {
+      final WhereClause where = match.getWhereClause();
+      if (where == null || where.getConditionExpression() == null)
+        continue;
+      for (final BooleanExpression conjunct : WhereClause.conjuncts(where.getConditionExpression()))
+        if (isRangeFromTheInputRow(conjunct, freeNodes, boundNames))
+          return true;
+    }
+    return false;
   }
 
-  /** Whether every connected part of the patterns of the segment, across its MATCH clauses, holds a node the input binds. */
-  private static boolean everyPartHoldsABoundNode(final MatchSegment segment) {
+  private boolean isRangeFromTheInputRow(BooleanExpression conjunct, final Map<String, NodePattern> freeNodes,
+      final Set<String> boundNames) {
+    while (conjunct instanceof BooleanWrapperExpression wrapper)
+      conjunct = wrapper.getBooleanExpression();
+    final PropertyAccessExpression property;
+    final Expression value;
+    if (conjunct instanceof ComparisonExpression comparison) {
+      switch (comparison.getOperator()) {
+      case GREATER_THAN, GREATER_THAN_OR_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL -> {
+      }
+      default -> {
+        return false;
+      }
+      }
+      if (comparison.getLeft() instanceof PropertyAccessExpression left && freeNodes.containsKey(left.getVariableName())) {
+        property = left;
+        value = comparison.getRight();
+      } else if (comparison.getRight() instanceof PropertyAccessExpression right && freeNodes.containsKey(right.getVariableName())) {
+        property = right;
+        value = comparison.getLeft();
+      } else
+        return false;
+    } else if (conjunct instanceof StringMatchExpression match
+        && match.getMatchType() == StringMatchExpression.MatchType.STARTS_WITH
+        && match.getExpression() instanceof PropertyAccessExpression left && freeNodes.containsKey(left.getVariableName())) {
+      property = left;
+      value = match.getPattern();
+    } else
+      return false;
+
+    if (value == null || !RowIndependentValues.isDeterministic(value))
+      return false;
+    final CypherReferencedVariables referenced = CypherReferencedVariables.of(value);
+    if (!referenced.isComplete() || referenced.getNames().isEmpty() || !boundNames.containsAll(referenced.getNames()))
+      return false;
+
+    final NodePattern node = freeNodes.get(property.getVariableName());
+    if (node.getLabels() == null || node.getLabels().size() != 1 || node.hasDynamicLabels())
+      return false;
+    final DocumentType type = database.getSchema().getTypeOrNull(node.getFirstLabel());
+    return type instanceof VertexType
+        && MatchNodeStep.rangeIndexOf(TypeIndex.filterReadyForQueries(type.getAllIndexes(true)), property.getPropertyName()) != null;
+  }
+
+  /**
+   * The named nodes of the connected parts of the patterns of the segment, across its MATCH clauses, that hold no node the input
+   * binds, by variable; empty when every part holds one.
+   */
+  private static Map<String, NodePattern> freeNodes(final MatchSegment segment) {
     final List<Set<String>> parts = new ArrayList<>();
+    final Map<String, NodePattern> nodes = new HashMap<>();
     for (final MatchClause match : segment.matches())
       for (final PathPattern path : patternsOf(match)) {
         final Set<String> part = pathVariables(path);
+        for (final NodePattern node : path.getNodes())
+          if (node.getVariable() != null)
+            nodes.putIfAbsent(node.getVariable(), node);
         // a part sharing a node with parts met before joins them into one
         for (int i = parts.size() - 1; i >= 0; i--)
           if (!Collections.disjoint(parts.get(i), part))
             part.addAll(parts.remove(i));
         parts.add(part);
       }
+    Map<String, NodePattern> free = null;
     for (final Set<String> part : parts)
       if (Collections.disjoint(part, segment.boundNodes()))
-        return false;
-    return true;
+        for (final String variable : part) {
+          if (free == null)
+            free = new HashMap<>();
+          free.put(variable, nodes.get(variable));
+        }
+    return free == null ? Map.of() : free;
+  }
+
+  private static List<PathPattern> patternsOf(final MatchClause match) {
+    return match.hasPathPatterns() ? match.getPathPatterns() : List.of();
   }
 
   /**

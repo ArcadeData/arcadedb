@@ -227,12 +227,17 @@ class DecimalDoubleBoundTest extends TestHelper {
     for (int i = 0; i < rows; i++)
       expected.add(i);
 
-    final String all = "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
-    assertThat(cypherProfile(all)).as("the prefix of the composite index is sought").contains("prefix: m");
-    assertThat(cypherIds(all)).containsExactlyElementsOf(expected);
-    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id LIMIT 1")).hasSize(1);
-    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x AND n.j >= 590 RETURN n.id AS id ORDER BY id"))
-        .containsExactly(590, 591, 592, 593, 594, 595, 596, 597, 598, 599);
+    // the widened prefix seek is the one of the steps, which a CALL subquery in front keeps; the optimizer joins a DECIMAL key
+    // without the index (#15778) and must answer the same rows
+    for (final String prefix : new String[] { "CALL { RETURN 1 AS one } ", "" }) {
+      final String all = prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
+      if (!prefix.isEmpty())
+        assertThat(cypherProfile(all)).as("the prefix of the composite index is sought").contains("prefix: m");
+      assertThat(cypherIds(all)).containsExactlyElementsOf(expected);
+      assertThat(cypherIds(prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id LIMIT 1")).hasSize(1);
+      assertThat(cypherIds(prefix + "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x AND n.j >= 590 RETURN n.id AS id ORDER BY id"))
+          .containsExactly(590, 591, 592, 593, 594, 595, 596, 597, 598, 599);
+    }
   }
 
   // Regression: #14700

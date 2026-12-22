@@ -470,6 +470,18 @@ public class StatisticsProvider {
    * @param answers whether an index whose whole key is these properties, of these key types, answers the lookup
    */
   public MultiTypeCover coverOfEveryVertexType(final BiPredicate<List<String>, Type[]> answers) {
+    return coverOfVertexTypes(List.of(), false, answers);
+  }
+
+  /**
+   * {@link #coverOfEveryVertexType} over the vertex types a node pattern's labels select (#15778): every type for no label, the types
+   * of any of the labels for a disjunction ({@code A|B}).
+   *
+   * @param labels      the labels written on the pattern
+   * @param disjunction whether the labels were written as alternatives
+   */
+  public MultiTypeCover coverOfVertexTypes(final List<String> labels, final boolean disjunction,
+      final BiPredicate<List<String>, Type[]> answers) {
     if (database == null)
       return null;
     estimatedForItsUser = true;
@@ -477,7 +489,7 @@ public class StatisticsProvider {
     double rowsPerValue = 0;
     long walked = 0L;
     for (final DocumentType type : database.getSchema().getTypes()) {
-      if (!(type instanceof VertexType))
+      if (!(type instanceof VertexType) || !Labels.matches(type, labels, disjunction))
         continue;
       long count = -1;
       if (SecurityHelper.isReadable(database, type))
