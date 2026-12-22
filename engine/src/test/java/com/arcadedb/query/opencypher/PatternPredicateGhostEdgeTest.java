@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
@@ -207,8 +208,11 @@ class PatternPredicateGhostEdgeTest {
     // Anonymous fixed-length hops follow the adjacency entry
     assertThat(count("MATCH (a:Account {number: 'ACC-G'})-[:INITIATED]->(t) RETURN t")).isEqualTo(1);
     assertThat(count("MATCH (a:Account {number: 'ACC-G'})-[:INITIATED]->()-[:SETTLED]->(s) RETURN s")).isEqualTo(1);
-    // An untyped variable-length expansion still materialises its relationships, so it skips the ghost
+    // So does an anonymous variable-length one, on whichever plan it runs (#15725), unless the probe is turned on
+    assertThat(count("MATCH (a:Account {number: 'ACC-G'})-[*2]->(s) RETURN s")).isEqualTo(1);
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, true);
     assertThat(count("MATCH (a:Account {number: 'ACC-G'})-[*2]->(s) RETURN s")).isZero();
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, false);
     // Read: the relationship is loaded, the ghost is skipped
     assertThat(count("MATCH (a:Account {number: 'ACC-G'})-[r:INITIATED]->()-[:SETTLED]->(s) RETURN r, s")).isZero();
     assertThat(count("MATCH (a:Account {number: 'ACC-G'})-[:INITIATED {transaction_id: 'TX-G'}]->()-[:SETTLED]->(s) RETURN s"))
