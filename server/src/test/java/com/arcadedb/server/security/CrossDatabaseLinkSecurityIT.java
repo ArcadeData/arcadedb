@@ -121,6 +121,10 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(withoutRequestId(hidden)).startsWith("4").isEqualTo(withoutRequestId(missing).replace("nope", TARGET));
 
       assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK catalog TO " + TARGET)).startsWith("200");
+      // a link the caller may not see is not told by the refusal of a second one either
+      assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK other TO " + TARGET))).isEqualTo(
+          withoutRequestId(missing).replace("nope", TARGET));
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CREATE DATABASE LINK other TO " + TARGET)).startsWith("4").contains("catalog");
       final String list = "SELECT name, database FROM schema:databaseLinks";
       assertThat(query("linkboth", PASSWORD, list)).startsWith("200").contains(TARGET);
       assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET).doesNotContain("catalog");

@@ -27,6 +27,7 @@ import com.arcadedb.graph.LinkedEdge;
 import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
@@ -51,7 +52,8 @@ import java.util.function.Supplier;
  * <li>a pattern starts from the vertices of the database the query runs on, so an edge no vertex of it leads to is not matched, an
  * undirected hop is matched from its source end only, and an edge the linked database stores towards this one is not seen from its end;
  * no error is raised for the rows left out;</li>
- * <li>a link is not followed into a third database, and graph algorithms refuse a vertex of a linked one;</li>
+ * <li>a link of a linked database to a third one is followed only when this database has a link to that one too;</li>
+ * <li>graph algorithms refuse a vertex of a linked database;</li>
  * <li>a database with links uses neither its analytical views nor most of the count shortcuts;</li>
  * <li>the two databases share no transaction: a commit does not check that the target of an edge is still there.</li>
  * </ul>
@@ -99,6 +101,12 @@ public final class DatabaseLinks {
     final Database target = targetOrNull(source, targetDatabaseName);
     if (target == null || !canCurrentUserAccess(database, target))
       throw new SchemaException("Database '" + targetDatabaseName + "' does not exist, or is not open");
+
+    // A SECOND LINK WOULD GIVE EVERY RECORD OF THAT DATABASE A SECOND RID, AND A QUERY WOULD TAKE IT FOR TWO RECORDS
+    for (final String existing : links.keySet())
+      if (links.getJSONObject(existing).getString("database").equals(targetDatabaseName))
+        throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
+            "Database '" + targetDatabaseName + "' is already linked, by the database link '" + existing + "'");
 
     final int id = (current != null ? current.getInt(LAST_ID) : 0) + 1;
     if (id > RID.MAX_LINK)
@@ -162,7 +170,8 @@ public final class DatabaseLinks {
   }
 
   private static JSONObject linksOf(final Database source) {
-    final JSONObject extension = source.getSchema().getExtension(EXTENSION);
+    // NOT getExtension(), WHICH COPIES THE JSON: THIS IS ASKED FOR EVERY RECORD READ THROUGH A LINK
+    final JSONObject extension = source.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
     return extension != null ? extension.getJSONObject(LINKS) : null;
   }
 
@@ -175,7 +184,8 @@ public final class DatabaseLinks {
    * so the schema alone does not prove that a pattern matches nothing, nor that its edges are found from both ends.
    */
   public static boolean hasLinks(final Schema schema) {
-    return schema.getExtension(EXTENSION) != null;
+    final LocalSchema embedded = schema.getEmbedded();
+    return (embedded != null ? embedded.getExtensionForRead(EXTENSION) : schema.getExtension(EXTENSION)) != null;
   }
 
   /** Whether {@code database} has the link number {@code link}. */
@@ -234,7 +244,8 @@ public final class DatabaseLinks {
 
   /**
    * A RID stored in a record of {@code target}, reached through the link number {@code link}, as seen from {@code source}. A record of the
-   * target gets the link number, one the target links back into the source is local again, and one of any other database is refused.
+   * target gets the link number, one the target links back into the source is local again, and one of any other database gets the number of
+   * the link the source has to it, so a record has one RID in a database whatever way it is reached. Refused when the source has none.
    */
   static RID fromTarget(final DatabaseInternal source, final DatabaseInternal target, final int link, final int bucketId,
       final long position) {
@@ -246,11 +257,17 @@ public final class DatabaseLinks {
       localBucketId = RID.linkedBucketId(link, bucketId);
     else {
       final String database = databaseName(target, targetLink);
-      if (!source.getName().equals(database))
-        throw new DatabaseLinkException(
-            "Database '" + target.getName() + "', linked from '" + source.getName() + "', links to the database '" + database
-                + "': a link cannot be followed into a third database");
-      localBucketId = RID.localBucketOf(bucketId);
+      if (source.getName().equals(database))
+        localBucketId = RID.localBucketOf(bucketId);
+      else {
+        // A THIRD DATABASE: THE NUMBER IS THE TARGET'S OWN, THE RECORD GETS THE ONE THIS DATABASE GAVE TO THE SAME DATABASE
+        final int ownLink = linkTo(source, database);
+        if (ownLink == 0)
+          throw new DatabaseLinkException(
+              "Database '" + target.getName() + "', linked from '" + source.getName() + "', links to the database '" + database
+                  + "', which '" + source.getName() + "' has no link to: create one to follow it");
+        localBucketId = RID.linkedBucketId(ownLink, RID.localBucketOf(bucketId));
+      }
     }
     return new DatabaseRID(source, localBucketId, position);
   }
@@ -306,6 +323,51 @@ public final class DatabaseLinks {
     if (name == null)
       throw new DatabaseLinkException("Database link " + link + " does not exist in database '" + database.getName() + "'");
     return name;
+  }
+
+  /** The number of the link of {@code database} to the database {@code name}, 0 when there is none. */
+  private static int linkTo(final Database database, final String name) {
+    final JSONObject links = linksOf(database);
+    if (links != null)
+      for (final String existing : links.keySet())
+        if (links.getJSONObject(existing).getString("database").equals(name))
+          return links.getJSONObject(existing).getInt("id");
+    return 0;
+  }
+
+  /**
+   * A linked database that has a link of its own to the database of a linked vertex, so it can hold edges into it.
+   *
+   * @param database     the database that can hold the edges
+   * @param link         its number in the source database
+   * @param linkToVertex the number it gave to the database of the vertex
+   */
+  public record EdgeHolder(DatabaseInternal database, int link, int linkToVertex) {
+  }
+
+  /**
+   * The linked databases of {@code source}, other than {@code vertexDatabase} itself, that can hold edges into the vertices of
+   * {@code vertexDatabase}. One the caller may not access is left out, as a type the caller may not read is; one that is not open is an
+   * error, as its edges would be missing from the answer.
+   */
+  public static List<EdgeHolder> edgeHoldersInto(final DatabaseInternal source, final Database vertexDatabase) {
+    final List<EdgeHolder> result = new ArrayList<>();
+    for (final DatabaseLink link : list(source)) {
+      if (link.database().equals(vertexDatabase.getName()))
+        continue;
+      final DatabaseInternal database = target(source, link.id());
+      if (!canCurrentUserAccess(source, database))
+        continue;
+      final int linkToVertex = linkTo(database, vertexDatabase.getName());
+      if (linkToVertex > 0)
+        result.add(new EdgeHolder(database, link.id(), linkToVertex));
+    }
+    return result;
+  }
+
+  /** {@code rid}, of {@code target}, as seen from {@code source}, that gave {@code target} the number {@code link}. */
+  public static RID seenFrom(final DatabaseInternal source, final DatabaseInternal target, final int link, final RID rid) {
+    return fromTarget(source, target, link, rid.getBucketId(), rid.getPosition());
   }
 
   private static String databaseNameOrNull(final Database database, final int link) {

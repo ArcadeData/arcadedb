@@ -316,6 +316,10 @@ class CrossDatabaseLinkEquivalenceTest {
   }
 
   private void assertSameAnswers(final String language, final String[] queries) {
+    assertSameAnswers(one, orders, language, queries);
+  }
+
+  static void assertSameAnswers(final Database one, final Database orders, final String language, final String[] queries) {
     final List<String> different = new ArrayList<>();
     for (final String query : queries) {
       final List<String> expected = answer(one, language, query);
@@ -328,7 +332,7 @@ class CrossDatabaseLinkEquivalenceTest {
     assertThat(different).as(String.join("\n", different)).isEmpty();
   }
 
-  private static List<String> answer(final Database database, final String language, final String query) {
+  static List<String> answer(final Database database, final String language, final String query) {
     final List<String> rows = new ArrayList<>();
     try {
       database.transaction(() -> {

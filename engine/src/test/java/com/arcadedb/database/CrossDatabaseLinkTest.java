@@ -523,37 +523,40 @@ class CrossDatabaseLinkTest {
   }
 
   private static SecurityDatabaseUser user(final SecurityDatabaseUser onOtherDatabase) {
-    return new SecurityDatabaseUser() {
+    return new StubUser() {
       @Override
       public SecurityDatabaseUser onDatabase(final Database database) {
         return onOtherDatabase;
       }
-
-      @Override
-      public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
-        return true;
-      }
-
-      @Override
-      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
-        return true;
-      }
-
-      @Override
-      public String getName() {
-        return "stub";
-      }
-
-      @Override
-      public long getResultSetLimit() {
-        return -1L;
-      }
-
-      @Override
-      public long getReadTimeout() {
-        return -1L;
-      }
     };
+  }
+
+  /** Every grant on whatever database. */
+  abstract static class StubUser implements SecurityDatabaseUser {
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return true;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      return true;
+    }
+
+    @Override
+    public String getName() {
+      return "stub";
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
+    }
   }
 
   private static List<String> names(final Vertex vertex) {

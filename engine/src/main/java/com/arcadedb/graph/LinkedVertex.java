@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * A vertex of a linked database (issue #15819). It is bound to that database, so its properties and edge lists are read there, while its
@@ -80,7 +81,7 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
 
   /** The edges {@code walk} reads from this vertex in the linked database, as seen from the source one. */
   Iterator<Edge> getEdges(final Function<Vertex, Iterator<Edge>> walk) {
-    return new LinkedIterator<>(() -> walk.apply(origin), edge -> LinkedEdge.of(source, (DatabaseInternal) database, this::linked, edge));
+    return new LinkedIterator<>(source, (DatabaseInternal) database, () -> walk.apply(origin), edge -> LinkedEdge.of(source, (DatabaseInternal) database, this::linked, edge));
   }
 
   @Override
@@ -123,7 +124,7 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     final String[] types = typesOfTheTarget(direction, edgeTypes);
     if (types == null)
       return Collections.emptyList();
-    return () -> new LinkedIterator<>(() -> origin.getConnectedVertexRIDs(direction, types).iterator(), this::linked);
+    return () -> new LinkedIterator<>(source, (DatabaseInternal) database, () -> origin.getConnectedVertexRIDs(direction, types).iterator(), this::linked);
   }
 
   @Override
@@ -164,6 +165,11 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
   String[] typesOfTheTarget(final DIRECTION direction, final String... edgeTypes) {
     if (direction == null)
       throw new IllegalArgumentException("Direction is null");
+    return typesOf(database, edgeTypes);
+  }
+
+  /** The names among {@code edgeTypes} that are edge types of {@code database}. Null when there is none, empty when no type was asked for. */
+  static String[] typesOf(final Database database, final String... edgeTypes) {
     if (edgeTypes == null || edgeTypes.length == 0)
       return new String[0];
     int found = 0;
@@ -172,6 +178,11 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
       if (edgeType != null && database.getSchema().getTypeOrNull(edgeType) instanceof EdgeType)
         types[found++] = edgeType;
     return found == 0 ? null : found == types.length ? types : Arrays.copyOf(types, found);
+  }
+
+  /** The database that stores the vertex. */
+  DatabaseInternal getLinkedDatabase() {
+    return (DatabaseInternal) database;
   }
 
   private static Function<Vertex, Iterator<Edge>> edgesOfOrigin(final DIRECTION direction, final String[] types) {
@@ -202,28 +213,39 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     return ((LinkedBinary) buffer).rid(rid.getBucketId(), rid.getPosition());
   }
 
+  /** The edges {@code walk} reads in {@code holder}, a linked database of {@code source}, as seen from {@code source}. */
+  static Iterator<Edge> edgesHeldBy(final DatabaseInternal source, final DatabaseLinks.EdgeHolder holder, final Supplier<Iterator<Edge>> walk) {
+    final UnaryOperator<RID> linked = rid -> DatabaseLinks.seenFrom(source, holder.database(), holder.link(), rid);
+    return new LinkedIterator<>(source, holder.database(), walk, edge -> LinkedEdge.of(source, holder.database(), linked, edge));
+  }
+
   private <T> T read(final Supplier<T> read) {
     return DatabaseLinks.readAsCaller(source, (DatabaseInternal) database, read);
   }
 
   /** Steps an iterator of the linked database as the caller, one entry at a time: a super-node is not copied, nor read past a LIMIT. */
-  private final class LinkedIterator<F, T> implements Iterator<T> {
-    private final Iterator<F>    iterator;
-    private final Function<F, T> converter;
+  private static final class LinkedIterator<F, T> implements Iterator<T> {
+    private final DatabaseInternal source;
+    private final DatabaseInternal target;
+    private final Iterator<F>      iterator;
+    private final Function<F, T>   converter;
 
-    private LinkedIterator(final Supplier<Iterator<F>> iterator, final Function<F, T> converter) {
-      this.iterator = read(iterator);
+    private LinkedIterator(final DatabaseInternal source, final DatabaseInternal target, final Supplier<Iterator<F>> iterator,
+        final Function<F, T> converter) {
+      this.source = source;
+      this.target = target;
+      this.iterator = DatabaseLinks.readAsCaller(source, target, iterator);
       this.converter = converter;
     }
 
     @Override
     public boolean hasNext() {
-      return read(iterator::hasNext);
+      return DatabaseLinks.readAsCaller(source, target, iterator::hasNext);
     }
 
     @Override
     public T next() {
-      return converter.apply(read(iterator::next));
+      return converter.apply(DatabaseLinks.readAsCaller(source, target, iterator::next));
     }
   }
 

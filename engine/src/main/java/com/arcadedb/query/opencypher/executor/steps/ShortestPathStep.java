@@ -466,7 +466,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       for (final Vertex v : currentLayer) {
         final RID vRid = v.getIdentity();
         // The incoming side of a unidirectional edge type comes from the query's lookup (issue #8625)
-        for (final Iterator<Vertex> neighbors = IncomingEdgeLookup.getVertices(context, v, direction, typesArray);
+        for (final Iterator<Vertex> neighbors = IncomingEdgeLookup.getVerticesOfPath(context, v, direction, typesArray);
             neighbors.hasNext(); ) {
           final Vertex neighbor = neighbors.next();
           final RID neighborRid = neighbor.getIdentity();
@@ -699,7 +699,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       final Deque<Vertex> next = new ArrayDeque<>();
       for (final Vertex v : frontier) {
         for (final Vertex.DIRECTION dir : directions) {
-          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir, typesArray); edges.hasNext(); ) {
+          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesOfPath(context, v, dir, typesArray); edges.hasNext(); ) {
             final Edge edge = edges.next();
             if (constraint != null && !constraint.matches(edge))
               continue;
@@ -839,7 +839,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       while (directionIndex[level] < directions.length) {
         Iterator<Edge> cursor = cursors[level];
         if (cursor == null) {
-          cursor = IncomingEdgeLookup.getEdges(context, vertices[level], directions[directionIndex[level]], typesArray);
+          cursor = IncomingEdgeLookup.getEdgesOfPath(context, vertices[level], directions[directionIndex[level]], typesArray);
           cursors[level] = cursor;
         }
         // An undirected walk meets a self-loop on both of its lists: it is one relationship, so it is taken from the outgoing one only
@@ -1054,7 +1054,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       final Deque<Vertex> next = new ArrayDeque<>();
       for (final Vertex v : frontier) {
         for (final Vertex.DIRECTION dir : directions) {
-          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir, typesArray); edges.hasNext(); ) {
+          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesOfPath(context, v, dir, typesArray); edges.hasNext(); ) {
             final Edge edge = edges.next();
             if (!constraint.matches(edge))
               continue;
@@ -1172,7 +1172,7 @@ public class ShortestPathStep extends AbstractExecutionStep {
       for (final Vertex v : currentLayer) {
         final RID vRid = v.getIdentity();
         for (final Vertex.DIRECTION dir : directions) {
-          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdges(context, v, dir, typesArray); edges.hasNext(); ) {
+          for (final Iterator<Edge> edges = IncomingEdgeLookup.getEdgesOfPath(context, v, dir, typesArray); edges.hasNext(); ) {
             final Edge edge = edges.next();
             if (!constraint.matches(edge))
               continue;

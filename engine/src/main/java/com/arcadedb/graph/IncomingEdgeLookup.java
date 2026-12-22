@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.DatabaseLinks.EdgeHolder;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.RecordCallback;
 import com.arcadedb.database.TransactionContext;
@@ -128,6 +129,8 @@ public final class IncomingEdgeLookup {
   private volatile long                  memoizedAt = -1L;
   // THE LOOKUPS OF THE LINKED DATABASES THE QUERY REACHES, BY PATH (ISSUE #15819)
   private          Map<String, IncomingEdgeLookup> linkedDatabases;
+  // THE LINKED DATABASES THAT CAN HOLD EDGES INTO THE VERTICES OF ANOTHER ONE, BY THE LINK NUMBER OF THE LATTER
+  private          Map<Integer, List<EdgeHolder>>  edgeHolders;
 
   public IncomingEdgeLookup() {
     this(false);
@@ -156,8 +159,8 @@ public final class IncomingEdgeLookup {
 
   /**
    * The edges of a vertex of a linked database (issue #15819): the ones that database holds, completed with the scans of its own
-   * unidirectional types, and the edges of this database that end in the vertex, which are always of a unidirectional type. Each database
-   * has a lookup of its own, as a type of the same name is another type in the other one.
+   * unidirectional types, and the edges of this and of the other linked databases that end in the vertex, always of a unidirectional type. Each
+   * database has a lookup of its own, as a type of the same name is another type in the other one.
    */
   private static Iterator<Edge> getEdgesOfLinked(final CommandContext context, final LinkedVertex vertex,
       final Vertex.DIRECTION direction, final String... edgeTypes) {
@@ -175,7 +178,77 @@ public final class IncomingEdgeLookup {
     if (involved != null)
       for (final Snapshot snapshot : involved.snapshots)
         result.addIterator(snapshot.edgesInto(vertex.getIdentity()));
+
+    lookup.addEdgesHeldElsewhere(result, context, (DatabaseInternal) vertex.getDatabase(), vertex.getLinkedDatabase(), vertex.getIdentity(),
+        direction, edgeTypes);
     return result;
+  }
+
+  /**
+   * {@link #getEdges} for the search of a path (issue #15819): a vertex of this database gets the edges its linked databases store towards it
+   * too. A search walks from both ends, and the walk from the target would not meet the edges the one from the source follows. A pattern
+   * reads the vertices of this database without them: it would depend on every linked database, also when it never leaves this one.
+   */
+  public static Iterator<Edge> getEdgesOfPath(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String... edgeTypes) {
+    final Iterator<Edge> edges = getEdges(context, vertex, direction, edgeTypes);
+    final Iterator<Edge> held = heldByLinkedDatabases(context, vertex, direction, edgeTypes);
+    if (held == null)
+      return edges;
+    final MultiIterator<Edge> result = new MultiIterator<>();
+    result.addIterator(edges);
+    result.addIterator(held);
+    return result;
+  }
+
+  /** {@link #getVertices} for the search of a path, see {@link #getEdgesOfPath}. */
+  public static Iterator<Vertex> getVerticesOfPath(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String... edgeTypes) {
+    final Iterator<Vertex> vertices = getVertices(context, vertex, direction, edgeTypes);
+    final Iterator<Edge> held = heldByLinkedDatabases(context, vertex, direction, edgeTypes);
+    if (held == null)
+      return vertices;
+    final MultiIterator<Vertex> result = new MultiIterator<>();
+    result.addIterator(vertices);
+    result.addIterator(new SourceVertices(held));
+    return result;
+  }
+
+  /** The edges the linked databases store towards a vertex of this one, null when there is none to look for. */
+  private static Iterator<Edge> heldByLinkedDatabases(final CommandContext context, final Vertex vertex, final Vertex.DIRECTION direction,
+      final String[] edgeTypes) {
+    final IncomingEdgeLookup lookup = context != null ? context.getIncomingEdgeLookup() : null;
+    if (lookup == null || direction == Vertex.DIRECTION.OUT || vertex instanceof LinkedVertex || !DatabaseLinks.hasLinks(vertex.getDatabase()))
+      return null;
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final MultiIterator<Edge> result = new MultiIterator<>();
+    lookup.addEdgesHeldElsewhere(result, context, database, database, vertex.getIdentity(), direction, edgeTypes);
+    return result;
+  }
+
+  /** The edges into {@code vertex}, of {@code vertexDatabase}, that the linked databases of {@code source} other than that one store. */
+  private void addEdgesHeldElsewhere(final MultiIterator<Edge> result, final CommandContext context, final DatabaseInternal source,
+      final DatabaseInternal vertexDatabase, final RID vertex, final Vertex.DIRECTION direction, final String[] edgeTypes) {
+    for (final EdgeHolder holder : edgeHoldersInto(source, vertexDatabase, vertex)) {
+      final DatabaseInternal database = holder.database();
+      final String[] types = LinkedVertex.typesOf(database, edgeTypes);
+      if (types == null)
+        continue;
+      final Involved held = DatabaseLinks.readAsCaller(source, database,
+          () -> involved(context, ofLinkedDatabase(database), database, direction, types));
+      if (held == null)
+        continue;
+      final RID target = new RID(RID.linkedBucketId(holder.linkToVertex(), RID.localBucketOf(vertex.getBucketId())), vertex.getPosition());
+      for (final Snapshot snapshot : held.snapshots)
+        result.addIterator(LinkedVertex.edgesHeldBy(source, holder, () -> snapshot.edgesInto(target)));
+    }
+  }
+
+  /** Asked per row: the links are read once per query for each linked database. */
+  private synchronized List<EdgeHolder> edgeHoldersInto(final DatabaseInternal source, final DatabaseInternal vertexDatabase, final RID vertex) {
+    if (edgeHolders == null)
+      edgeHolders = new HashMap<>();
+    return edgeHolders.computeIfAbsent(RID.linkOf(vertex.getBucketId()), link -> DatabaseLinks.edgeHoldersInto(source, vertexDatabase));
   }
 
   private synchronized IncomingEdgeLookup ofLinkedDatabase(final Database database) {

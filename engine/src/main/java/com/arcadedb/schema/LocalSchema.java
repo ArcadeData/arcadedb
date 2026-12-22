@@ -2299,6 +2299,11 @@ public class LocalSchema implements Schema {
     return ext != null ? ext.copy() : null;
   }
 
+  /** The extension itself and not a copy, for a caller that only reads it. A change replaces it, see {@link #setExtension}. */
+  public JSONObject getExtensionForRead(final String name) {
+    return extensions.get(name);
+  }
+
   @Override
   public void setExtension(final String name, final JSONObject value) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
