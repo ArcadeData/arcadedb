@@ -68,6 +68,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
@@ -79,7 +80,8 @@ import java.util.zip.CRC32;
  * <p>
  * Index file (.ts.sealed) layout — 35-byte header:
  * - [0..3]   magic "TSIX" (4 bytes)
- * - [4]      format version byte ({@value #CURRENT_VERSION} for every file this build writes whole)
+ * - [4]      format version byte (for a file this build writes whole: {@value #CURRENT_VERSION} when it holds a "TSB5" block,
+ *            {@value #OWNED_HEADER_VERSION} otherwise)
  * - [5..6]   column count (short)
  * - [7..10]  block count (int)
  * - [11..18] global min timestamp (long)
@@ -144,11 +146,14 @@ import java.util.zip.CRC32;
  * owners, which a type created with one never wrote. The refusal is the {@link IOException} a sealed file that cannot be read already
  * raises: the type stays registered with its engine unavailable and says why, nothing is adopted and nothing is overwritten. A store
  * told no owner (a type of a database written before version 4, a direct test of this class) reads any file as before. The header of
- * an older file is rewritten in place in its own 27-byte layout, stamped 3, and a rewrite of the whole file writes the current version.
+ * an older file is rewritten in place in its own 27-byte layout, stamped 3, and a rewrite of the whole file writes the header with the owner.
  * <p>
  * Version 5 (issue #12669) says a block may be TSB5, for the same reason as versions 2 and 3. Its header is the one of version 4.
  * Only a rewrite of the whole file writes a TSB5 block (a downsampling, a merge, a compaction or a truncation that copies one), and
- * that rewrite writes the header of the current version, so a file holding one is always stamped 5.
+ * that rewrite stamps the file 5 when it wrote one and 4 when it did not, so every file a build of version 4 can read says so.
+ * On a replicated database a TSB5 block is written only once every peer reads it ({@link #setDownsampledGranularityWritable}): the
+ * file is shipped to the followers as it is, and one of an older build could not open it. Until then a downsampled block is written
+ * TSB4, its marker lives in memory as it did before, and the next rewrite of the block after the upgrade records it.
  * <p>
  * <b>High-Availability / Replication note:</b>
  * Sealed store files ({@code .ts.sealed}) are written via {@link RandomAccessFile} and
@@ -172,8 +177,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   public static final  int CURRENT_VERSION  = 5;
   // The first version whose header carries the owner (issue #11274); an older file is rewritten in place stamped the one before it
-  private static final int OWNED_HEADER_VERSION   = 4;
-  private static final int LAST_UNOWNED_VERSION   = OWNED_HEADER_VERSION - 1;
+  static final         int OWNED_HEADER_VERSION   = 4;
+  static final         int LAST_UNOWNED_VERSION   = OWNED_HEADER_VERSION - 1;
+  private static final BooleanSupplier ALWAYS     = () -> true;
   /** The owner of a file, or of a store, that was not told one: a store told none reads any file, as before issue #11274. */
   public static final  long NO_OWNER               = 0L;
   private static final int MAGIC_VALUE       = 0x54534958; // "TSIX"
@@ -545,6 +551,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     // rewriting it when it is already coarse is that a block is only rewritten when two of its samples share a
     // (tag values, bucket): see irreducibleOn and downsampleBlocks (issue #11984).
     final long     downsampledGranularityMs;
+    // Whether the record of this block in the file is a "TSB5", carrying the marker above: what the version of the file says
+    final boolean  granularityOnDisk;
     // The grids this block was read against and found IRREDUCIBLE on: no two of its samples share a (tag values, bucket)
     // there, so a downsampling pass on such a grid has nothing to fold in it and leaves it alone. Several, because every tier
     // of a type has a grid of its own and a single verdict would be overwritten by each in turn, which reads the block again
@@ -558,10 +566,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
     /**
      * {@code blockStartOffset} (and {@code downsampledGranularityMs}, issue #12669) is a CONSTRUCTOR PARAMETER and not a field a
-     * caller may forget (#6360 item 3): every
-     * one of the three sites that builds an entry - {@code appendBlock}, {@code writeNewBlockToFile} and
-     * {@code loadDirectory} - knows the offset before it builds one, and the previous shape, where only the last of
-     * them assigned it afterwards, is exactly how two of the three came to hold zero.
+     * caller may forget (#6360 item 3): every one of the three sites that builds an entry - {@code appendBlock},
+     * {@code writeNewBlockToFile} and {@code loadDirectory} - knows the offset before it builds one, and the previous shape, where
+     * only the last of them assigned it afterwards, is exactly how two of the three came to hold zero.
      * <p>
      * {@code crcValidated} starts FALSE for the same reason. A block this process wrote is byte-for-byte what it
      * computed the CRC over, so re-reading it buys nothing - but that shortcut is granted by
@@ -569,9 +576,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
      * record one cannot silently inherit the other.
      */
     BlockEntry(final long minTs, final long maxTs, final int sampleCount, final int columnCount, final BlockStats stats,
-        final long blockStartOffset, final long blockId, final long downsampledGranularityMs) {
+        final long blockStartOffset, final long blockId, final long downsampledGranularityMs, final boolean granularityOnDisk) {
       this.blockId = blockId;
       this.downsampledGranularityMs = downsampledGranularityMs;
+      this.granularityOnDisk = granularityOnDisk;
       this.minTimestamp = minTs;
       this.maxTimestamp = maxTs;
       this.sampleCount = sampleCount;
@@ -631,6 +639,9 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * footprint of a whole type.
    */
   private final TimeSeriesDecodedColumnCache decodedColumnCache;
+
+  // See setDownsampledGranularityWritable
+  private volatile BooleanSupplier downsampledGranularityWritable = ALWAYS;
 
   /**
    * Opens a store whose decoded-column budget comes from the JVM-wide setting.
@@ -767,7 +778,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
       // #6360 item 3: the offset is given to the entry rather than patched onto it afterwards, so the entry
       // describes where its block is no matter which side of a restart wrote it.
-      final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats, blockStart, blockId, 0L);
+      final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats, blockStart, blockId, 0L, false);
       entry.tagDistinctValues = tagDistinctValues;
       // Write compressed column data
       for (int c = 0; c < colCount; c++) {
@@ -4686,8 +4697,8 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * a SIMPLE8B one, doubles for a GORILLA_XOR one - and the tag metadata. The one writer of the record, shared by
    * {@link #appendBlock} and {@link #writeNewBlockToFile}.
    * <p>
-   * A downsampled block is written "TSB5", which carries the granularity (issue #12669); a raw one, whose granularity is 0, is
-   * written "TSB4", the same record without it. So the layout a raw block takes is the one every build since version 3 reads, and
+   * A block given a granularity is written "TSB5", which carries it (issue #12669); one given 0, a raw block or a downsampled one
+   * whose marker the peers of the cluster could not all read, is written "TSB4", the same record without it. So the layout a raw block takes is the one every build since version 3 reads, and
    * {@link #appendBlock}, which writes into the file as it stands (a file of an older version included), never writes a TSB5.
    * <p>
    * Which columns carry statistics is keyed off the codec ({@link #hasNumericStats}), never off the VALUE of the declared
@@ -4910,7 +4921,10 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       throws IOException {
 
     final BlockStats exactStats = withExactIntegralStats(stats, compressedCols);
-    final ByteBuffer metaBuf = blockMeta(sampleCount, minTs, maxTs, blockId, downsampledGranularityMs, compressedCols, exactStats,
+    // Asked once per block: the record and the entry that describes it have to say the same
+    final boolean granularityOnDisk = downsampledGranularityMs != 0L && downsampledGranularityWritable.getAsBoolean();
+    final ByteBuffer metaBuf = blockMeta(sampleCount, minTs, maxTs, blockId, granularityOnDisk ? downsampledGranularityMs : 0L,
+        compressedCols, exactStats,
         buildTagMetadata(tagDistinctValues, colCount));
     final int metaSize = metaBuf.limit();
 
@@ -4927,7 +4941,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     // #6360 item 3: the temp file becomes the live file by an atomic move, so an offset into it is the offset the
     // block will have - exactly as the column offsets set below already are.
     final BlockEntry newEntry = new BlockEntry(minTs, maxTs, sampleCount, colCount, exactStats, blockStart, blockId,
-        downsampledGranularityMs);
+        downsampledGranularityMs, granularityOnDisk);
     newEntry.tagDistinctValues = tagDistinctValues;
     for (int c = 0; c < colCount; c++) {
       newEntry.columnOffsets[c] = dataOffset;
@@ -6779,10 +6793,13 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     writeHeader(ownedHeader(columns.size(), 0, Long.MAX_VALUE, Long.MIN_VALUE), true);
   }
 
-  /** The header of a file this store writes whole: the current version, and its owner (issue #11274). */
+  /**
+   * The header of a file this store writes whole, and its owner (issue #11274). It holds no block yet: {@link #rewriteHeader} stamps
+   * the version its blocks ask for once they are written.
+   */
   private ByteBuffer ownedHeader(final int colCount, final int blockCount, final long minTs, final long maxTs) {
     final ByteBuffer buf = ByteBuffer.allocate(HEADER_SIZE);
-    putSharedHeader(buf, CURRENT_VERSION, colCount, blockCount, minTs, maxTs);
+    putSharedHeader(buf, OWNED_HEADER_VERSION, colCount, blockCount, minTs, maxTs);
     buf.putLong(owner);
     buf.flip();
     return buf;
@@ -6830,7 +6847,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   /**
    * Rewrites the shared part of the header in the layout of the file on disk, whichever path put it there (issue #11274): a rewrite of
-   * the whole file swaps in a file of the current version, whose owner is left as written, and the header of an older file, whose blocks start
+   * the whole file swaps in a file whose owner is left as written, stamped 5 only when a block of it is a TSB5, and the header of an older file, whose blocks start
    * right after its 27 bytes, can only be stamped with the last version of that layout.
    */
   private void rewriteHeaderOnce() throws IOException {
@@ -6838,10 +6855,27 @@ public class TimeSeriesSealedStore implements AutoCloseable {
     readExactly(indexChannel, versionBuf, 4, "the header version");
     final int onDisk = versionBuf.get(0) & 0xFF;
     final ByteBuffer buf = ByteBuffer.allocate(LEGACY_HEADER_SIZE);
-    putSharedHeader(buf, onDisk >= OWNED_HEADER_VERSION ? CURRENT_VERSION : LAST_UNOWNED_VERSION, columns.size(), blockDirectory.size(),
+    putSharedHeader(buf, onDisk >= OWNED_HEADER_VERSION ? ownedVersion() : LAST_UNOWNED_VERSION, columns.size(), blockDirectory.size(),
         globalMinTs, globalMaxTs);
     buf.flip();
     writeHeaderOnce(buf, false);
+  }
+
+  /** The version of a file with the owner in its header: the lowest one a build has to know to read every block of it. */
+  private int ownedVersion() {
+    for (final BlockEntry block : blockDirectory)
+      if (block.granularityOnDisk)
+        return CURRENT_VERSION;
+    return OWNED_HEADER_VERSION;
+  }
+
+  /**
+   * Sets who says whether a downsampled block may record its granularity, in the "TSB5" record of issue #12669. {@code null}, as well
+   * as a store never told, allows it. A replicated database answers no until every peer advertised that it reads the record: the file
+   * is shipped to them as it is. Asked for each downsampled block a rewrite writes.
+   */
+  void setDownsampledGranularityWritable(final BooleanSupplier writable) {
+    downsampledGranularityWritable = writable != null ? writable : ALWAYS;
   }
 
   /**
@@ -7138,7 +7172,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
       }
 
       final BlockEntry entry = new BlockEntry(minTs, maxTs, sampleCount, colCount, stats.build(), pos, blockId,
-          downsampledGranularityMs);
+          downsampledGranularityMs, carriesGranularity);
       entry.tagDistinctValues = blockTagDistinctValues;
       long dataPos = tagEndPos;
       for (int c = 0; c < colCount; c++) {

@@ -754,6 +754,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return raft != null && raft.canWriteFixedWidthFloatArrays();
   }
 
+  /** Only once every peer has advertised that it reads the record (issue #12669): the sealed file is shipped to them as it is. */
+  @Override
+  public boolean canWriteDownsampledGranularity() {
+    final RaftHAServer raft = raftHAServer;
+    return raft != null && raft.canWriteDownsampledGranularity();
+  }
+
   @Override
   public boolean isReplicated() {
     return true;

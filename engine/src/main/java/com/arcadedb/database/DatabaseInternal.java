@@ -605,6 +605,15 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Whether a sealed TimeSeries block may record the granularity it was downsampled to, in a record a build before issue #12669
+   * cannot read. A replicated database ships the sealed files to its peers, so it answers {@code true} only once every one of them
+   * reads the record.
+   */
+  default boolean canWriteDownsampledGranularity() {
+    return true;
+  }
+
+  /**
    * The configuration the replication layer sizes its entries against: where engine code that must fit its work into
    * one replicated entry reads the cap from, as {@code GlobalConfiguration.maxReplicatedRaftEntrySize(...)} and the
    * sealed-store helpers next to it (issue #9430).

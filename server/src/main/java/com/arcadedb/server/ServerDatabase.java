@@ -223,6 +223,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean canWriteDownsampledGranularity() {
+    return current().canWriteDownsampledGranularity();
+  }
+
+  @Override
   public boolean isReplicated() {
     return current().isReplicated();
   }

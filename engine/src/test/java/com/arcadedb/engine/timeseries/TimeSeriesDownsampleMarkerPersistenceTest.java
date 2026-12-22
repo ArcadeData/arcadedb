@@ -35,6 +35,7 @@ import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -170,6 +171,56 @@ class TimeSeriesDownsampleMarkerPersistenceTest {
         .hasMessageContaining("Unsupported sealed store format version");
   }
 
+  /**
+   * While a peer of the cluster cannot read a TSB5 block, none is written and the file keeps the version that peer reads: the blocks
+   * keep their markers in memory only. The next rewrite after every peer reads it records them.
+   */
+  @Test
+  void theOldRecordAndVersionAreWrittenUntilTheRecordMayBeWritten() throws Exception {
+    final AtomicBoolean everyPeerReadsIt = new AtomicBoolean();
+    try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
+      store.setDownsampledGranularityWritable(everyPeerReadsIt::get);
+      appendBlock(store, List.of(new Sample(OFF, "a", 1), new Sample(OFF + 10 * MINUTE, "a", 3)));
+      appendBlock(store, List.of(new Sample(-5 * DAY, "a", 0), new Sample(-5 * DAY + MINUTE, "a", 0)));
+      appendBlock(store, List.of(new Sample(-9 * DAY, "a", 0), new Sample(-9 * DAY + MINUTE, "a", 0)));
+
+      // one pass per block: the blocks one pass rewrites come out as one
+      for (final long cutoff : new long[] { -7 * DAY, 0L, Long.MAX_VALUE })
+        store.downsampleBlocks(cutoff, DAY, OFF, 0, TAG_COLUMNS, NUMERIC_COLUMNS);
+      assertThat(magics(store)).containsExactly(TSB4, TSB4, TSB4);
+      assertThat(fileVersion()).isEqualTo(TimeSeriesSealedStore.OWNED_HEADER_VERSION);
+      assertThat(markers(store)).as("known until the store is closed").containsExactly(DAY, DAY, DAY);
+
+      // a rewrite that copies them is held to the same answer
+      store.truncateBefore(-7 * DAY);
+      assertThat(magics(store)).containsExactly(TSB4, TSB4);
+      assertThat(fileVersion()).isEqualTo(TimeSeriesSealedStore.OWNED_HEADER_VERSION);
+
+      everyPeerReadsIt.set(true);
+      store.truncateBefore(0L);
+      assertThat(magics(store)).containsExactly(TSB5);
+      assertThat(fileVersion()).isEqualTo(TimeSeriesSealedStore.CURRENT_VERSION);
+    }
+    try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
+      assertThat(markers(store)).containsExactly(DAY);
+    }
+  }
+
+  /** A file whose last TSB5 block is gone is stamped with the version an older build reads again. */
+  @Test
+  void aFileWithNoDownsampledBlockIsStampedTheVersionBefore() throws Exception {
+    try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
+      appendBlock(store, List.of(new Sample(OFF, "a", 1), new Sample(OFF + 10 * MINUTE, "a", 3)));
+      appendBlock(store, List.of(new Sample(OFF + 3 * DAY, "a", 5), new Sample(OFF + 3 * DAY + 10 * MINUTE, "a", 7)));
+      store.downsampleBlocks(OFF + 2 * DAY, DAY, OFF, 0, TAG_COLUMNS, NUMERIC_COLUMNS);
+      assertThat(fileVersion()).isEqualTo(TimeSeriesSealedStore.CURRENT_VERSION);
+
+      store.truncateBefore(OFF + 2 * DAY);
+      assertThat(magics(store)).containsExactly(TSB4);
+      assertThat(fileVersion()).isEqualTo(TimeSeriesSealedStore.OWNED_HEADER_VERSION);
+    }
+  }
+
   /** A rewrite that copies a downsampled block (a retention truncation here) carries the marker into the record it writes. */
   @Test
   void aRewriteThatKeepsADownsampledBlockKeepsItsMarkerOnDisk() throws Exception {
@@ -245,6 +296,13 @@ class TimeSeriesDownsampleMarkerPersistenceTest {
       assertThat(rows).containsExactly(new Sample(OFF, "a", 2), new Sample(OFF + DAY, "a", 6), new Sample(OFF + DAY, "a", 10),
           new Sample(OFF + 2 * DAY, "a", 14));
       return rows;
+    }
+  }
+
+  private static int fileVersion() throws IOException {
+    try (final RandomAccessFile file = new RandomAccessFile(STORE_PATH + TimeSeriesSealedStore.FILE_EXTENSION, "r")) {
+      file.seek(4);
+      return file.readUnsignedByte();
     }
   }
 
