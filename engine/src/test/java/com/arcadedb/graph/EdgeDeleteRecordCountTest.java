@@ -19,11 +19,19 @@
 package com.arcadedb.graph;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,6 +43,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * statistics). openCypher reached it through {@code MATCH (a)-[r]->(b) DETACH DELETE a DELETE r}: the DETACH deletes
  * {@code r} with {@code a}, and the second DELETE clause deleted it again. A lazily loaded edge was refused with the
  * not-found, a loaded one was not.
+ * <p>
+ * Issue #13190 is the cross-transaction twin: the delete through a handle loaded by an earlier transaction, of an edge a
+ * transaction that committed since already deleted, was counted too.
  */
 class EdgeDeleteRecordCountTest extends TestHelper {
   private static final int OTHER_EDGES = 5;
@@ -183,6 +194,142 @@ class EdgeDeleteRecordCountTest extends TestHelper {
     });
     // b took the edge a->b and its 5 edges to c with it
     assertCountsMatch(0);
+  }
+
+  // Regression: #13190
+  // The cross-transaction twin of loadedEdgeDeletedTwiceInOneTransaction: the handle was loaded by an EARLIER transaction, and a
+  // transaction that committed since deleted the edge. The caller swallows the not-found and commits, so a -1 folded into the
+  // counter, or a delete listener told of a delete that did not happen, would be persisted
+  @Test
+  void loadedEdgeHandleDeletedAfterACommittedDelete() {
+    final RID[] rids = createGraph(1);
+    final Edge[] handle = new Edge[1];
+    database.transaction(() -> handle[0] = rids[0].asEdge(true));
+    database.transaction(() -> rids[0].asEdge(true).delete());
+
+    final AtomicInteger afterDeletes = new AtomicInteger();
+    final AfterRecordDeleteListener listener = record -> afterDeletes.incrementAndGet();
+    database.getEvents().registerListener(listener);
+    try {
+      database.transaction(() -> assertThatThrownBy(handle[0]::delete).isInstanceOf(RecordNotFoundException.class));
+    } finally {
+      database.getEvents().unregisterListener(listener);
+    }
+
+    assertThat(afterDeletes.get()).isZero();
+    assertCountsMatch(OTHER_EDGES);
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #13190
+  // A handle the caller turned into a MutableEdge does not remember where it was read: it was refused the same way
+  @Test
+  void mutableEdgeHandleDeletedAfterACommittedDelete() {
+    final RID[] rids = createGraph(1);
+    final MutableEdge[] handle = new MutableEdge[1];
+    database.transaction(() -> handle[0] = rids[0].asEdge(true).modify());
+    database.transaction(() -> rids[0].asEdge(true).delete());
+
+    database.transaction(() -> assertThatThrownBy(handle[0]::delete).isInstanceOf(RecordNotFoundException.class));
+
+    assertCountsMatch(OTHER_EDGES);
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #13190
+  // Re-pointing an edge removes its record and creates a replacement: through a stale handle, the edge deleted by the committed
+  // transaction was brought back as the replacement, and the counter still took the -1 of the removal that found nothing
+  @Test
+  void edgeHandleMovedAfterACommittedDelete() {
+    final RID[] rids = createGraph(1);
+    final MutableEdge[] handle = new MutableEdge[1];
+    database.transaction(() -> handle[0] = rids[0].asEdge(true).modify());
+    database.transaction(() -> rids[0].asEdge(true).delete());
+
+    database.transaction(
+        () -> assertThatThrownBy(() -> handle[0].set("@in", rids[1])).isInstanceOf(RecordNotFoundException.class));
+
+    assertCountsMatch(OTHER_EDGES);
+    assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
+    assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.IN, "F")).isZero();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #13190
+  // The refusal comes before anything is written: neither the delete nor the move cleans up the index entries of the image the
+  // stale handle carries, so a caller that catches the not-found and commits keeps no write of the refused operation
+  @Test
+  void staleEdgeHandleIsRefusedBeforeAnyWrite() {
+    final RID[] rids = createGraph(1);
+    database.getSchema().getType("F").createProperty("k", Type.STRING);
+    database.getSchema().getType("F").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "k");
+    database.transaction(() -> rids[0].asEdge(true).modify().set("k", "x").save());
+
+    final Edge[] deleteHandle = new Edge[1];
+    final MutableEdge[] moveHandle = new MutableEdge[1];
+    database.transaction(() -> {
+      deleteHandle[0] = rids[0].asEdge(true);
+      moveHandle[0] = rids[0].asEdge(true).modify();
+    });
+    database.transaction(() -> rids[0].asEdge(true).delete());
+
+    database.transaction(() -> {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+
+      assertThatThrownBy(deleteHandle[0]::delete).isInstanceOf(RecordNotFoundException.class);
+      assertThat(tx.getIndexChanges().isEmpty()).as("index changes left by the refused delete").isTrue();
+
+      assertThatThrownBy(() -> moveHandle[0].set("@in", rids[1])).isInstanceOf(RecordNotFoundException.class);
+      assertThat(tx.getIndexChanges().isEmpty()).as("index changes left by the refused move").isTrue();
+    });
+
+    assertCountsMatch(OTHER_EDGES);
+    assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.OUT, "F")).isZero();
+    assertThat(rids[1].asVertex().countEdges(Vertex.DIRECTION.IN, "F")).isZero();
+    assertCheckDatabaseClean();
+  }
+
+  // Regression: #13190
+  // Control: a vertex and a document deleted through a stale handle already answered with their not-found
+  @Test
+  void vertexAndDocumentHandlesDeletedAfterACommittedDelete() {
+    final RID[] rids = createGraph(1);
+    database.getSchema().createDocumentType("D");
+    final RID[] document = new RID[1];
+    database.transaction(() -> {
+      for (int i = 0; i < 3; i++)
+        document[0] = database.newDocument("D").save().getIdentity();
+    });
+
+    final Vertex[] vertex = new Vertex[1];
+    final Document[] doc = new Document[1];
+    database.transaction(() -> {
+      vertex[0] = rids[1].asVertex(true);
+      doc[0] = (Document) document[0].getRecord(true);
+    });
+    database.transaction(() -> {
+      rids[1].asVertex(true).delete();
+      document[0].asDocument(true).delete();
+    });
+
+    database.transaction(() -> {
+      assertThatThrownBy(vertex[0]::delete).isInstanceOf(RecordNotFoundException.class);
+      assertThatThrownBy(doc[0]::delete).isInstanceOf(RecordNotFoundException.class);
+    });
+
+    assertCountsMatch(OTHER_EDGES);
+    assertThat(database.countType("D", false)).isEqualTo(2);
+    assertThat(scanned("D")).isEqualTo(2);
+    assertCheckDatabaseClean();
+  }
+
+  private void assertCheckDatabaseClean() {
+    try (final ResultSet rs = database.command("sql", "check database")) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        assertThat(row.<Long>getProperty("totalErrors")).as("check database: %s", row.toJSON()).isZero();
+      }
+    }
   }
 
   // Regression: #12253

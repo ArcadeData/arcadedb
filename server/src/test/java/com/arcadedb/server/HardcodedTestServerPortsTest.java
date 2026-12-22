@@ -105,6 +105,14 @@ class HardcodedTestServerPortsTest {
   private static final Pattern LITERAL_PORT_URL = Pattern.compile("://(?:localhost|127\\.0\\.0\\.1):2[45]\\d\\d\\b");
 
   /**
+   * {@code connect remote:localhost/db} in a class that starts a server (issue #15803): a console URL with no port goes to
+   * the default 2480, whatever port the server bound, and one that spells 2480 out does the same. A literal that ends at the
+   * host and is concatenated ({@code "remote:localhost:" + port}) is the derived form.
+   */
+  private static final Pattern DEFAULT_PORT_CONSOLE_URL = Pattern.compile(
+      "\\bremote:(?://)?(?:localhost|127\\.0\\.0\\.1)(?::2[45]\\d\\d\\b|[/\\s]|\"(?!\\s*\\+))");
+
+  /**
    * The HTTP/HTTPS port setting, or a Ratis gRPC server port, assigned a single value: captures the value expression.
    * A range ({@code "2480-2489"}) is not a single value: the server skips a held port and reports the one it bound.
    */
@@ -190,6 +198,14 @@ class HardcodedTestServerPortsTest {
         class HttpsIndexUrl extends BaseGraphServerTest { @Test void t() { url("https://localhost:249" + i); } }""");
     sources.put("a/LiteralUrl.java", """
         class LiteralUrl extends BaseGraphServerTest { @Test void t() { url("http://localhost:2480/prometheus"); } }""");
+    sources.put("a/PortlessConsoleUrl.java", """
+        class PortlessConsoleUrl extends BaseGraphServerTest { @Test void t() { console.parse("connect remote:localhost/db root wrong"); } }""");
+    sources.put("a/PortlessConsoleServerUrl.java", """
+        class PortlessConsoleServerUrl extends BaseGraphServerTest { @Test void t() { console.parse("list databases remote://127.0.0.1 root p"); } }""");
+    sources.put("a/PortlessConsoleConstant.java", """
+        class PortlessConsoleConstant extends BaseGraphServerTest { static final String URL = "remote:localhost"; @Test void t() { } }""");
+    sources.put("a/LiteralConsoleUrl.java", """
+        class LiteralConsoleUrl extends BaseGraphServerTest { @Test void t() { console.parse("connect remote:localhost:2480/db root p"); } }""");
     sources.put("a/LiteralSetting.java", """
         class LiteralSetting { @Test void t() { new ArcadeDBServer(c); c.setValue(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT, 2496); } }""");
     sources.put("a/ConstantSetting.java", """
@@ -250,6 +266,8 @@ class HardcodedTestServerPortsTest {
         class Fine extends BaseGraphServerTest {
           @Test void t() {
             url("http://127.0.0.1:" + getServerHttpPort(serverIndex) + "/api");
+            console.parse("connect remote:localhost:" + getServerHttpPort() + "/db root p");
+            console.parse("connect remote:localhost" + ":" + getServerHttpPort() + "/db root p");
             c.setValue(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT, "2490-2499");
             c.setValue(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT, "0");
             c.setValue(GlobalConfiguration.SERVER_HTTP_INCOMING_PORT, allocateFreePorts(1)[0]);
@@ -292,9 +310,13 @@ class HardcodedTestServerPortsTest {
         class Launcher { public static void main(String[] a) { new ArcadeDBServer(c); System.out.println("http://localhost:2480"); } }""");
     sources.put("b/UnitTest.java", """
         class UnitTest { @Test void t() { assertThat(url).isEqualTo("http://localhost:2480/api/v1/command"); } }""");
+    // A console URL used as data by a class that starts no server, like ConsoleCredentialsTest.
+    sources.put("b/ConsoleUrlAsData.java", """
+        class ConsoleUrlAsData { @Test void t() { assertThat(mask("connect remote:localhost/db root p")).isEqualTo("connect remote:localhost/db root ***"); } }""");
 
     final List<String> offenders = offenders(sources);
-    for (final String name : List.of("IndexUrl", "HttpsIndexUrl", "LiteralUrl", "LiteralSetting", "ConstantSetting", "BasePlusIndex",
+    for (final String name : List.of("IndexUrl", "HttpsIndexUrl", "LiteralUrl", "PortlessConsoleUrl", "PortlessConsoleServerUrl",
+        "PortlessConsoleConstant", "LiteralConsoleUrl", "LiteralSetting", "ConstantSetting", "BasePlusIndex",
         "GremlinDriverPort", "RatisPort", "WildcardStub", "WildcardStubInTry", "ReleasedProbeHelper", "ReleasedProbeHelperVariable",
         "ReleasedProbeVariable", "BareRaftRestart", "BareRaftRestartOfLeader",
         "AliasedRaftRestart", "VarAliasedRaftRestart", "IndirectRaftRestart"))
@@ -338,8 +360,11 @@ class HardcodedTestServerPortsTest {
       report(offenders, name, source, INDEX_DERIVED_URL.matcher(source), "builds a URL from a port index instead of getServerHttpUrl(...)");
 
       // A literal URL is only a defect where a server is started: unit tests of the URL parsers use 2480 as data.
-      if (STARTS_SERVER.matcher(source).find())
+      if (STARTS_SERVER.matcher(source).find()) {
         report(offenders, name, source, LITERAL_PORT_URL.matcher(source), "addresses a hand-picked port instead of getServerHttpUrl(...)");
+        report(offenders, name, source, DEFAULT_PORT_CONSOLE_URL.matcher(source),
+            "connects the console to the default port 2480 instead of getServerHttpPort()");
+      }
 
       report(offenders, name, source, LITERAL_GREMLIN_PORT.matcher(source),
           "points a Gremlin driver at the hand-picked port 8182 instead of the port the fixture drew");

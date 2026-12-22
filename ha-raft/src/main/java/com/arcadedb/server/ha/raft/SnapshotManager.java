@@ -348,7 +348,7 @@ public final class SnapshotManager {
    * <p>
    * #9751 adds two more families there: an LSM vector index's node-locally built graph with its manifest, ordinal map
    * and product quantization, and the {@code last-tx-id.bin} recency marker, which a snapshot does ship but which a live
-   * node rewrites at moments of its own.
+   * node rewrites at moments of its own. #14339 adds the manifest of the files a node dropped and has not deleted yet.
    */
   private static boolean isNodeLocalFileName(final String name) {
     return name.endsWith(".wal")
