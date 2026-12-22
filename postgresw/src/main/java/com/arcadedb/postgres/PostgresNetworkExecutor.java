@@ -113,6 +113,7 @@ import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -168,6 +169,8 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
   static final String SQLSTATE_PROGRAM_LIMIT_EXCEEDED = "54000";
+  static final String SQLSTATE_INVALID_PARAMETER_VALUE = "22023";
+  static final String SQLSTATE_FEATURE_NOT_SUPPORTED = "0A000";
 
   /** cannot_connect_now: the server is up but the database cannot take the connection at the moment (issue #10533). */
   static final String SQLSTATE_CANNOT_CONNECT_NOW = "57P03";
@@ -191,6 +194,13 @@ public class PostgresNetworkExecutor extends Thread {
   private static final long                                           MAX_PASSWORD_MESSAGE_LENGTH = 4L + BUFFER_LENGTH;
   /** The longest statement text the read buffer took, its terminator apart: the configured statement limit is never less. */
   private static final int                                            MIN_STATEMENT_TEXT_LIMIT = BUFFER_LENGTH - 1;
+  /**
+   * The longest CopyDone or CopyFail PostgreSQL reads ({@code PQ_SMALL_MESSAGE_LIMIT} in {@code pqcomm.h}), and the most that is read
+   * of the body of a message whose type is refused.
+   */
+  private static final long                                           MAX_SMALL_MESSAGE_LENGTH = 10000;
+  /** The longest CopyData PostgreSQL reads ({@code PQ_LARGE_MESSAGE_LIMIT} in {@code pqcomm.h}, 1 GB - 1). */
+  private static final long                                           MAX_COPY_DATA_LENGTH = (1L << 30) - 1;
   /** For the messages of an authenticated client: each handler bounds what it reads, not the length the message declares. */
   private static final long                                           NO_LENGTH_LIMIT = Long.MAX_VALUE;
   /**
@@ -255,6 +265,12 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean                           tlsActive;
   private boolean                           gssEncRequestAnswered;
   private final byte[]                      buffer                = new byte[BUFFER_LENGTH];
+  // True while replies written to the channel have not been flushed: they go out when the message that ends a statement is written
+  // (ReadyForQuery), at a Flush message, after an ErrorResponse, and before the connection blocks on the client with nothing more
+  // of it already read (readMessage(), the only place this executor waits for the client once the startup packet is read). What is
+  // still pending when the connection ends, a Terminate or a protocol error included, is sent by Channel.close(), which flushes
+  // its output before it closes the socket
+  private boolean                           unflushedReplies;
   // The bytes the last readString() took off the wire, its terminator included, for the messages that account for their own length
   private int                               lastStringBytes;
   // Why readStatementText() answered null: the text is longer than the maximum, and not only unterminated within its message
@@ -535,8 +551,14 @@ public class PostgresNetworkExecutor extends Thread {
         if (!openDatabase())
           return;
       } catch (final PostgresProtocolException e) {
-        // A client that never finished the handshake is a non-event: it gets no error message it could read
-        // anyway, and the connection is closed by the enclosing finally.
+        if (e instanceof UnexpectedMessageTypeException unexpected) {
+          // PostgreSQL's recv_password_packet() names what it was waiting for
+          writeError(ERROR_SEVERITY.FATAL, "expected password response, got message type " + (int) unexpected.type,
+              SQLSTATE_PROTOCOL_VIOLATION);
+          drainRefusedMessage(unexpected.bodyLength);
+        }
+        // A client that never finished the handshake is a non-event: beyond the refusal above it gets no error message it
+        // could read anyway, and the connection is closed by the enclosing finally.
         LogManager.instance().log(this, Level.FINE, "PSQL: connection closed before authentication completed: %s", e,
             e.getMessage());
         return;
@@ -582,6 +604,9 @@ public class PostgresNetworkExecutor extends Thread {
               case 'D' -> describeCommand();
               case 'C' -> closeCommand();
               case 'H' -> flushCommand();
+              // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
+              // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
+              case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
               case 'X' -> {
                 // TERMINATE
                 shutdown = true;
@@ -590,7 +615,7 @@ public class PostgresNetworkExecutor extends Thread {
               default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
               }
 
-            }, NO_LENGTH_LIMIT, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X'))
+            }, NO_LENGTH_LIMIT, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X', 'd', 'c', 'f'))
               return;
 
           } catch (final Exception e) {
@@ -608,7 +633,22 @@ public class PostgresNetworkExecutor extends Thread {
             else
               setExtendedProtocolError();
 
-            if (e instanceof PostgresProtocolException) {
+            if (e instanceof UnexpectedMessageTypeException unexpected) {
+              // Told to the client before the connection ends, as PostgreSQL does, and logged in one line: the client was answered,
+              // and a stack trace at SEVERE for each such connection let a client fill the log at the rate it can open them.
+              // FunctionCall is a message of the protocol, one this server does not implement: it is not called invalid
+              // Unless the rollback above failed and has already ended the connection with a FATAL of its own
+              if (!fatalErrorSent) {
+                final boolean functionCall = unexpected.type == 'F';
+                writeError(ERROR_SEVERITY.FATAL,
+                    functionCall ? "fastpath function calls are not supported" : "invalid frontend message type " + (int) unexpected.type,
+                    functionCall ? SQLSTATE_FEATURE_NOT_SUPPORTED : SQLSTATE_PROTOCOL_VIOLATION);
+              }
+              fatalErrorSent = true;
+              drainRefusedMessage(unexpected.bodyLength);
+              LogManager.instance().log(this, Level.WARNING, "PSQL: %s, closing connection with client", null, e.getMessage());
+              return;
+            } else if (e instanceof PostgresProtocolException) {
               LogManager.instance().log(this, Level.SEVERE, e.getMessage(), e);
               LogManager.instance().log(this, Level.SEVERE, "PSQL: Closing connection with client");
               return;
@@ -688,6 +728,12 @@ public class PostgresNetworkExecutor extends Thread {
     // Flush message does NOT generate any response according to PostgreSQL protocol.
     // It just forces the backend to deliver any data pending in its output buffers.
     // See: https://www.postgresql.org/docs/current/protocol-message-formats.html
+    flushReplies();
+  }
+
+  /** Sends what has been written to the channel since the last flush. */
+  private void flushReplies() throws IOException {
+    unflushedReplies = false;
     channel.flush();
   }
 
@@ -3244,8 +3290,6 @@ public class PostgresNetworkExecutor extends Thread {
     for (final Result row : resultSet)
       writeDataRow(row, columns, resultFormats, bufferData, bufferValues);
 
-    channel.flush();
-
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL:-> %d row(s) data written (thread=%s)", resultSet.size(),
           Thread.currentThread().threadId());
@@ -3286,6 +3330,7 @@ public class PostgresNetworkExecutor extends Thread {
 
     bufferData.flip();
     channel.writeBuffer(bufferData.getByteBuffer());
+    unflushedReplies = true;
 
     bufferData.clear();
     bufferValues.clear();
@@ -3628,7 +3673,7 @@ public class PostgresNetworkExecutor extends Thread {
       return;
     out.flip();
     channel.writeBuffer(out.getByteBuffer());
-    channel.flush();
+    flushReplies();
     out.clear();
   }
 
@@ -3739,14 +3784,25 @@ public class PostgresNetworkExecutor extends Thread {
       // PostgreSQL's exec_bind_message() refuses both mismatches with 08P01 before anything runs (issue #11018). A Bind short of
       // a value left its $N to the engine, which reads a $N with nothing bound at its position as the variable of that name:
       // an UPDATE wrote NULL and answered success. The values are still read off the wire, but not deserialized.
+      // A format code that is neither text nor binary comes after them, in PostgreSQL's order and with its SQLSTATE: 22023
+      // (invalid_parameter_value), raised for the codes that apply to a parameter, so a lone code of a Bind without parameters
+      // is not looked at. It reached the decoder, which answered it as a server fault (XX000) (issue #15129).
       final String bindViolation;
+      String bindViolationSqlState = SQLSTATE_PROTOCOL_VIOLATION;
       if (paramFormatCount > 1 && paramFormatCount != paramValuesCount)
         bindViolation = "bind message has " + paramFormatCount + " parameter formats but " + paramValuesCount + " parameters";
       else if (preparedStatement != null && paramValuesCount != requiredParameters(preparedStatement))
         bindViolation = "bind message supplies " + paramValuesCount + " parameters, but prepared statement \"" + sourcePreparedStatement
             + "\" requires " + requiredParameters(preparedStatement);
-      else
-        bindViolation = null;
+      else {
+        final int unsupportedParameterFormat = paramValuesCount > 0 ? firstUnsupportedFormat(portal.parameterFormats) : -1;
+        if (unsupportedParameterFormat < 0)
+          bindViolation = null;
+        else {
+          bindViolation = "unsupported format code: " + unsupportedParameterFormat;
+          bindViolationSqlState = SQLSTATE_INVALID_PARAMETER_VALUE;
+        }
+      }
 
       if (paramValuesCount > 0) {
         portal.parameterValues = new ArrayList<>(paramValuesCount);
@@ -3863,7 +3919,16 @@ public class PostgresNetworkExecutor extends Thread {
       if (bindViolation != null && preparedStatement != null) {
         // Ahead of the aborted-block refusal, in PostgreSQL's order. A Bind from a missing statement is refused for that below
         setExtendedProtocolError();
-        writeError(ERROR_SEVERITY.ERROR, bindViolation, "08P01");
+        writeError(ERROR_SEVERITY.ERROR, bindViolation, bindViolationSqlState);
+        return;
+      }
+
+      // A result format code that is neither text nor binary was read as text. PostgreSQL refuses it with the same 22023, when
+      // the portal sends its first row; here the Bind is refused, so a portal that could not send its rows is never created
+      final int unsupportedResultFormat = firstUnsupportedFormat(portal.resultFormats);
+      if (unsupportedResultFormat >= 0 && preparedStatement != null) {
+        setExtendedProtocolError();
+        writeError(ERROR_SEVERITY.ERROR, "unsupported format code: " + unsupportedResultFormat, SQLSTATE_INVALID_PARAMETER_VALUE);
         return;
       }
 
@@ -4001,6 +4066,62 @@ public class PostgresNetworkExecutor extends Thread {
     shutdown = true;
   }
 
+  /** The first format code of a Bind that is neither text (0) nor binary (1), which PostgreSQL refuses with 22023, or -1. */
+  private static int firstUnsupportedFormat(final List<Integer> formats) {
+    if (formats != null)
+      for (int i = 0; i < formats.size(); i++) {
+        final int format = formats.get(i);
+        if (format != 0 && format != 1)
+          return format;
+      }
+    return -1;
+  }
+
+  /**
+   * Reads and ignores a CopyData, CopyDone or CopyFail received outside a COPY, up to the length PostgreSQL reads of each. The
+   * body is skipped as it arrives, counted as a long: nothing is sized from the declared length, and a body of 2 GB or more is
+   * not cut to an int, which left the rest of it in the stream to be read as messages.
+   */
+  private void ignoreCopyMessage(final char type, final long bodyLength) throws IOException {
+    if (bodyLength < 0 || bodyLength + 4 > (type == 'd' ? MAX_COPY_DATA_LENGTH : MAX_SMALL_MESSAGE_LENGTH)) {
+      // PostgreSQL's pq_getmessage(): FATAL, the stream cannot be read past a message that is not read
+      writeError(ERROR_SEVERITY.FATAL, "invalid message length", SQLSTATE_PROTOCOL_VIOLATION);
+      fatalErrorSent = true;
+      shutdown = true;
+      return;
+    }
+    if (bodyLength > 0)
+      channel.getDataInput().skipNBytes(bodyLength);
+  }
+
+  /**
+   * Reads what has already arrived of the body of a message that was refused with a FATAL error, once the error is written:
+   * closing a socket with unread data resets it, and the client can then lose the error. Only the bytes at hand and no more than
+   * {@link #MAX_SMALL_MESSAGE_LENGTH}: a client that declared a body and did not send it is not waited for.
+   */
+  private void drainRefusedMessage(final long bodyLength) {
+    try {
+      final DataInputStream input = channel.getDataInput();
+      final long toSkip = Math.min(Math.min(bodyLength, MAX_SMALL_MESSAGE_LENGTH), input.available());
+      if (toSkip > 0)
+        input.skipNBytes(toSkip);
+    } catch (final IOException e) {
+      // The connection is closing anyway
+    }
+  }
+
+  /** A message whose type is not one its reader accepts. Nothing of its body has been read. */
+  private static final class UnexpectedMessageTypeException extends PostgresProtocolException {
+    private final char type;
+    private final long bodyLength;
+
+    private UnexpectedMessageTypeException(final char type, final long bodyLength, final String messageName) {
+      super("Unexpected message type " + (int) type + " for message " + messageName);
+      this.type = type;
+      this.bodyLength = bodyLength;
+    }
+  }
+
   private void parseCommand(final long messageBodyLength) {
     try {
       // PARSE
@@ -4064,24 +4185,31 @@ public class PostgresNetworkExecutor extends Thread {
       // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
       // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
       final String engineText = toEngineText(query.language, query.query);
-      final int highestPlaceholder = highestParameterPlaceholder(engineText);
+      // The type PostgreSQL infers for a placeholder the client left untyped: the count of a LIMIT, SKIP, OFFSET or FETCH FIRST is a
+      // bigint, so a driver that sends it as text (node-postgres, libpq, pgjdbc with stringtype=unspecified) or reads the type out of
+      // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number.
+      // Collected by the scan that counts the placeholders, so the statement text is still read once per Parse
+      final BitSet rowCountPlaceholders = new BitSet();
+      final int highestPlaceholder = scanPlaceholders(engineText, rowCountPlaceholders);
+      final long rowCountType = PostgresType.LONG.code;
 
       if (paramCount > 0) {
         portal.parameterTypes = new ArrayList<>(Math.max(paramCount, Math.min(highestPlaceholder, MAX_STATEMENT_PARAMETERS)));
-        for (final long declaredType : declaredTypes)
-          portal.parameterTypes.add(declaredType);
+        // A type the client declared is kept: only the ones it left to the server (0) are inferred
+        for (int i = 0; i < paramCount; i++)
+          portal.parameterTypes.add(declaredTypes[i] == 0L && rowCountPlaceholders.get(i + 1) ? rowCountType : declaredTypes[i]);
         // The statement requires a value for every $N up to the highest its text references, declared or not (issue #11018):
         // PostgreSQL infers the type of the ones the client left out, and bindCommand() checks the count against this list.
         // UNSPECIFIED is what bindCommand() already deserialized those values as.
         if (highestPlaceholder <= MAX_STATEMENT_PARAMETERS)
           for (int i = paramCount; i < highestPlaceholder; i++)
-            portal.parameterTypes.add(0L);
+            portal.parameterTypes.add(rowCountPlaceholders.get(i + 1) ? rowCountType : 0L);
       } else if (highestPlaceholder > 0 && highestPlaceholder <= MAX_STATEMENT_PARAMETERS) {
         // Client sent paramCount=0 (e.g., asyncpg, node-postgres): the $N placeholders in the query are the parameter count.
         // VARCHAR (OID 1043) rather than 0 (unspecified) keeps asyncpg from introspecting unknown types via pg_type.
         portal.parameterTypes = new ArrayList<>(highestPlaceholder);
         for (int i = 0; i < highestPlaceholder; i++)
-          portal.parameterTypes.add((long) PostgresType.VARCHAR.code);
+          portal.parameterTypes.add(rowCountPlaceholders.get(i + 1) ? rowCountType : (long) PostgresType.VARCHAR.code);
       }
 
       final int actualParamCount = portal.parameterTypes != null ? portal.parameterTypes.size() : 0;
@@ -5300,7 +5428,7 @@ public class PostgresNetworkExecutor extends Thread {
       writeString(errorCode);
 
       channel.writeByte((byte) 0);
-      channel.flush();
+      flushReplies();
     } catch (final IOException e) {
       setErrorInTx();
       throw new PostgresProtocolException("Error on sending error '" + errorMessage + "' to the client", e);
@@ -5314,7 +5442,10 @@ public class PostgresNetworkExecutor extends Thread {
       channel.writeUnsignedInt((int) length);
       if (callback != null)
         callback.write();
-      channel.flush();
+      // Not flushed here, see unflushedReplies: with TCP_NODELAY set, a flush per message was a write and a TCP segment per message
+      unflushedReplies = true;
+      if (messageCode == 'Z')
+        flushReplies();
 
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL:-> %s (%s - %s) (thread=%s)", null, messageName, messageCode,
@@ -5348,6 +5479,11 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean readMessage(final String messageName, final ReadMessageCallback callback, final long maxLength,
       final char... expectedMessageCodes) {
     try {
+      // About to wait for the client: what it is owed goes out first, unless the next message is already here (a pipeline). Any byte
+      // of it counts: a client finishes a message it started before it waits for a reply. Over TLS only decrypted bytes are seen,
+      // which flushes once more than needed, never once less
+      if (unflushedReplies && !reuseLastByte && !channel.inputHasData())
+        flushReplies();
       final char type = (char) readNextByte();
       final long length = channel.readUnsignedInt();
 
@@ -5366,12 +5502,10 @@ public class PostgresNetworkExecutor extends Thread {
           }
         }
 
-        if (!valid) {
-          // READ TILL THE END OF THE MESSAGE
-          if (length > 4)
-            readBytes((int) (length - 4));
-          throw new PostgresProtocolException("Unexpected message type '" + type + "' for message " + messageName);
-        }
+        if (!valid)
+          // Answered by the caller, which knows what it was waiting for, and the connection ends: the body is not read here. It
+          // used to be read to its end first, which waited on a client that declared a body and did not send it
+          throw new UnexpectedMessageTypeException(type, length - 4, messageName);
       }
 
       //if (length > 4)
@@ -5515,11 +5649,6 @@ public class PostgresNetworkExecutor extends Thread {
     return len;
   }
 
-  private void readBytes(final int len) throws IOException {
-    for (int i = 0; i < len; i++)
-      readNextByte();
-  }
-
   /** A CommandComplete for a statement the server did not parse: tagged from its text, see {@link PostgresCommandTag}. */
   private void writeCommandComplete(final String queryText, final long resultSetCount) {
     writeCommandComplete(null, queryText, resultSetCount);
@@ -5591,7 +5720,35 @@ public class PostgresNetworkExecutor extends Thread {
    * the raw text, which counted {@code '$5'} as a fifth parameter.
    */
   static int highestParameterPlaceholder(final String query) {
+    return scanPlaceholders(query, null);
+  }
+
+  /**
+   * The numbers of the placeholders {@code $N} of {@code query} that are the count of rows of a {@code LIMIT}, {@code SKIP},
+   * {@code OFFSET} or {@code FETCH FIRST | NEXT}: a bigint whatever the client sent it as, which is what PostgreSQL infers for them.
+   */
+  static BitSet rowLimitPlaceholders(final String query) {
+    final BitSet rowCounts = new BitSet();
+    scanPlaceholders(query, rowCounts);
+    return rowCounts;
+  }
+
+  /**
+   * One pass over {@code query} for both answers Parse needs: returns what {@link #highestParameterPlaceholder} documents and, when
+   * {@code rowCounts} is given, sets in it the number of each placeholder that is the operand of a row-count keyword (those above
+   * {@link #MAX_STATEMENT_PARAMETERS} left out: no Bind supplies them, and the set stays bounded whatever number the text spells).
+   * <p>
+   * The operand of a keyword is the placeholder whose preceding token, whitespace and comments apart, is that keyword:
+   * {@code LIMIT /* count *}{@code / $1} is one, and neither a keyword inside a comment or a literal nor {@code LIMIT (1) + $1} is.
+   * The words are compared where they stand in the text, so the scan allocates nothing per word.
+   */
+  private static int scanPlaceholders(final String query, final BitSet rowCounts) {
     int highest = 0;
+    // The word right before the current position (-1: what precedes is not a word), and the word right before that one
+    int wordStart = -1;
+    int wordEnd = -1;
+    int earlierStart = -1;
+    int earlierEnd = -1;
     final int length = query.length();
     int i = 0;
     while (i < length) {
@@ -5602,28 +5759,65 @@ public class PostgresNetworkExecutor extends Thread {
         while (i < length && query.charAt(i) != c)
           i += query.charAt(i) == '\\' ? 2 : 1;
         ++i;
+        wordStart = -1;
       } else if (c == '-' && i + 2 < length && query.charAt(i + 1) == '-' && query.charAt(i + 2) == ' ') {
         while (i < length && query.charAt(i) != '\n')
           ++i;
       } else if (c == '/' && i + 1 < length && query.charAt(i + 1) == '*') {
         final int end = query.indexOf("*/", i + 2);
         i = end < 0 ? length : end + 2;
+      } else if (Character.isWhitespace(c)) {
+        ++i;
+      } else if (Character.isLetter(c)) {
+        int end = i + 1;
+        while (end < length && (Character.isLetterOrDigit(query.charAt(end)) || query.charAt(end) == '_'))
+          ++end;
+        earlierStart = wordStart;
+        earlierEnd = wordEnd;
+        wordStart = i;
+        wordEnd = end;
+        i = end;
       } else if (c == '$' && i + 1 < length && query.charAt(i + 1) >= '0' && query.charAt(i + 1) <= '9') {
         long position = 0;
         int j = i + 1;
         for (; j < length && query.charAt(j) >= '0' && query.charAt(j) <= '9'; ++j)
           position = Math.min(position * 10 + (query.charAt(j) - '0'), Integer.MAX_VALUE);
         final boolean partOfIdentifier = j < length && (Character.isLetterOrDigit(query.charAt(j)) || query.charAt(j) == '_');
-        if (!partOfIdentifier && position > highest)
-          highest = (int) position;
+        if (!partOfIdentifier) {
+          if (position > highest)
+            highest = (int) position;
+          if (rowCounts != null && wordStart >= 0 && position <= MAX_STATEMENT_PARAMETERS
+              && isRowCountKeyword(query, wordStart, wordEnd, earlierStart, earlierEnd))
+            rowCounts.set((int) position);
+        }
+        wordStart = -1;
         i = j;
       } else if (c == '$') {
         final int end = endOfDollarQuotedLiteral(query, i);
         i = end > 0 ? end : i + 1;
-      } else
+        wordStart = -1;
+      } else {
+        wordStart = -1;
         ++i;
+      }
     }
     return highest;
+  }
+
+  /**
+   * Whether the word at {@code [start, end)} of {@code query} takes a count of rows as its operand: {@code LIMIT}, {@code SKIP},
+   * {@code OFFSET}, or the {@code FIRST} / {@code NEXT} of a {@code FETCH}, whose own word is at {@code [earlierStart, earlierEnd)}.
+   */
+  private static boolean isRowCountKeyword(final String query, final int start, final int end, final int earlierStart,
+      final int earlierEnd) {
+    if (isWord(query, start, end, "LIMIT") || isWord(query, start, end, "SKIP") || isWord(query, start, end, "OFFSET"))
+      return true;
+    return earlierStart >= 0 && isWord(query, earlierStart, earlierEnd, "FETCH") && (isWord(query, start, end, "FIRST") || isWord(query,
+        start, end, "NEXT"));
+  }
+
+  private static boolean isWord(final String query, final int start, final int end, final String keyword) {
+    return end - start == keyword.length() && query.regionMatches(true, start, keyword, 0, keyword.length());
   }
 
   /**
@@ -6396,7 +6590,6 @@ public class PostgresNetworkExecutor extends Thread {
     } finally {
       runningStatement = previous;
     }
-    channel.flush();
 
     portal.cursorRows += sent;
     if (more)

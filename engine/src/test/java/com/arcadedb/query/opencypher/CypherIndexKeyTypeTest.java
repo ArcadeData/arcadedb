@@ -570,7 +570,7 @@ class CypherIndexKeyTypeTest {
         database.command("sql", "CREATE EDGE TYPE " + types[1]);
         database.command("sql", "CREATE PROPERTY " + types[1] + ".w LONG");
         for (final String property : List.of("id LONG", "g LONG", "f DOUBLE", "i INTEGER", "s STRING", "a LONG", "b LONG", "d DECIMAL",
-            "sh SHORT", "bt BYTE"))
+            "sh SHORT", "bt BYTE", "h LONG", "hd DECIMAL", "ha LONG", "hb LONG"))
           database.command("sql", "CREATE PROPERTY " + vertex + "." + property);
       }
       database.command("sql", "CREATE INDEX ON P (id) UNIQUE");
@@ -582,12 +582,15 @@ class CypherIndexKeyTypeTest {
       database.command("sql", "CREATE INDEX ON P (i) NOTUNIQUE");
       database.command("sql", "CREATE INDEX ON P (s) NOTUNIQUE");
       database.command("sql", "CREATE INDEX ON P (a, b) NOTUNIQUE");
+      database.command("sql", "CREATE INDEX ON P (h) UNIQUE_HASH");
+      database.command("sql", "CREATE INDEX ON P (hd) NOTUNIQUE_HASH");
+      database.command("sql", "CREATE INDEX ON P (ha, hb) NOTUNIQUE_HASH");
       database.command("sql", "CREATE INDEX ON R (w) NOTUNIQUE");
       database.transaction(() -> {
         for (final String[] types : new String[][] { { "P", "R" }, { "Q", "S" } }) {
           for (int n = 0; n < VERTICES; n++)
             database.command("opencypher",
-                "CREATE (:" + types[0] + " {id: $n, g: $g, f: $f, i: $n, s: $s, a: $a, b: $b, d: $n, sh: $g, bt: $n})",
+                "CREATE (:" + types[0] + " {id: $n, g: $g, f: $f, i: $n, s: $s, a: $a, b: $b, d: $n, sh: $g, bt: $n, h: $n, hd: $n, ha: $a, hb: $b})",
                 Map.of("n", n, "g", n % 10, "f", n * 0.5, "s", n == 7 ? "#0:1" : "s" + n, "a", n % 4, "b", n % 3)).close();
           database.command("opencypher",
               "MATCH (x:" + types[0] + "), (y:" + types[0] + ") WHERE y.id = x.id + 1 CREATE (x)-[:" + types[1] + " {w: x.id}]->(y)")
@@ -677,39 +680,98 @@ class CypherIndexKeyTypeTest {
       assertThat(column("MATCH (p) WHERE p.g = '#0:1' RETURN p.id AS v")).hasSize(8);
     }
 
-    // Regression: #11933
+    // Regression: #11933, #15795
     /**
-     * A RID text whose bucket does not fit the bits {@code id()} reserves for it cannot stand for an id: the {@code =} of the scan
-     * refuses it, and so does the seek, rather than answering no row where the scan raises. A property map that compares through
-     * {@code InlineProperties} (the count anchor of issue #11594, a relationship's inline map) reads the text as no number and answers
-     * no row, and so do their seeks, rather than refusing the statement. An encodable text in a relationship's inline map is a key the
-     * seek keeps as text as well: the map rejects the relationship the id would find.
+     * A RID text whose bucket or position is negative, or does not fit the bits {@code id()} reserves for it, stands for no id: it is a
+     * text, which equals no number and has no order with one, as in Neo4j. The comparison used to refuse the statement instead, and so
+     * did the key of the seek. The statement answers the same rows with an index and without, whatever kind of index holds the key, and
+     * the other values of a list still match.
      */
     @ParameterizedTest
     @ValueSource(strings = {
-        "MATCH (p:{V}) WHERE p.id = '#70000:1' RETURN p.id AS v",
-        "MATCH (p:{V}) WHERE p.id IN ['#70000:1', 2] RETURN p.id AS v",
-        "MATCH (p:{V} {id: '#70000:1'}) RETURN p.id AS v",
-        "MATCH (p:{V} {id: '#70000:1'})-[:{E}]->() RETURN count(*) AS v",
-        "MATCH (p:{V})-[:{E}]->() WHERE p.id = '#70000:1' RETURN count(*) AS v",
-        "MATCH ()-[r:{E} {w: '#70000:1'}]->() RETURN r.w AS v",
-        "MATCH ()-[r:{E}]->() WHERE r.w = '#70000:1' RETURN r.w AS v",
-        "MATCH ()-[r:{E} {w: '#0:1'}]->() RETURN r.w AS v" })
-    void aRidTextNoIdEncodesAnswersAsTheScan(final String template) {
-      assertThat(outcome(template.replace("{V}", "P").replace("{E}", "R"))).as(template)
-          .isEqualTo(outcome(template.replace("{V}", "Q").replace("{E}", "S")));
+        "MATCH (p:{V}) WHERE p.id = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE {R} = p.id RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.id IN [{R}] RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.id IN [{R}, 2] RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.id IN [{R}, '#0:1', 2, 'x'] RETURN p.id AS v => [1, 2]",
+        "MATCH (p:{V}) WHERE p.id = {R} OR p.id = 2 RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.id <> {R} RETURN count(*) AS v => [40]",
+        "MATCH (p:{V}) WHERE NOT p.id = {R} RETURN count(*) AS v => [40]",
+        "MATCH (p:{V}) WHERE NOT p.id IN [{R}, 2] RETURN count(*) AS v => [39]",
+        "MATCH (p:{V}) WHERE p.id < {R} RETURN count(*) AS v => [0]",
+        "MATCH (p:{V}) WHERE p.id >= {R} RETURN count(*) AS v => [0]",
+        "MATCH (p:{V}) WHERE {R} < p.id RETURN count(*) AS v => [0]",
+        "MATCH (p:{V}) WHERE NOT p.id < {R} RETURN count(*) AS v => [0]",
+        "MATCH (p:{V}) WHERE p.g = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.i = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.i IN [{R}, 2] RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.f = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.f IN [{R}, 2] RETURN p.id AS v => [4]",
+        "MATCH (p:{V}) WHERE p.d = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.d IN [{R}, 2] RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.sh = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.bt IN [{R}, 2] RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.h = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.h IN [{R}, 2] RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.hd = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.hd IN [{R}, 2] RETURN p.id AS v => [2]",
+        "MATCH (p:{V}) WHERE p.ha = {R} AND p.hb = 1 RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.ha = 1 AND p.hb = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.a = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.a = {R} AND p.b = 1 RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.a = 1 AND p.b = {R} RETURN p.id AS v => []",
+        "MATCH (p:{V}) WHERE p.a IN [{R}, 1] AND p.b = 1 RETURN p.id AS v => [1, 13, 25, 37]",
+        "MATCH (p:{V} {id: {R}}) RETURN p.id AS v => []",
+        "MATCH (p:{V} {id: {R}})-[:{E}]->() RETURN count(*) AS v => [0]",
+        "MATCH (p:{V})-[:{E}]->() WHERE p.id = {R} RETURN count(*) AS v => [0]",
+        "MATCH (p:{V})-[:{E}]->(q) WHERE p.id IN [{R}, 2] RETURN q.id AS v => [3]",
+        "MATCH ()-[r:{E} {w: {R}}]->() RETURN r.w AS v => []",
+        "MATCH ()-[r:{E}]->() WHERE r.w = {R} RETURN r.w AS v => []",
+        "MATCH ()-[r:{E}]->() WHERE {R} = r.w RETURN r.w AS v => []",
+        "MATCH ()-[r:{E}]->() WHERE r.w IN [{R}, 2] RETURN r.w AS v => [2]",
+        "MATCH ()-[r:{E}]->() WHERE r.w <> {R} RETURN count(*) AS v => [39]",
+        "OPTIONAL MATCH (p:{V}) WHERE p.id = {R} RETURN p.id AS v => [null]",
+        "OPTIONAL MATCH (p:{V}) WHERE p.id IN [{R}, 2] RETURN p.id AS v => [2]",
+        "CALL { RETURN 1 AS one } MATCH (p:{V}) WHERE p.id = {R} RETURN p.id AS v => []",
+        "CALL { RETURN 1 AS one } MATCH (p:{V}) WHERE p.hd IN [{R}, 2] RETURN p.id AS v => [2]",
+        "CALL { RETURN 1 AS one } MATCH ()-[r:{E}]->() WHERE r.w IN [{R}, 2] RETURN r.w AS v => [2]",
+        "UNWIND [{R}, 2] AS r MATCH (p:{V}) WHERE p.id = r RETURN p.id AS v => [2]",
+        "UNWIND [{R}, 2] AS r MATCH (p:{V} {id: r}) RETURN p.id AS v => [2]",
+        "UNWIND [{R}, 2] AS r MATCH (p:{V}) WHERE p.h = r RETURN p.id AS v => [2]",
+        "MATCH (p:P|Q) WHERE p.id IN [{R}, 2] RETURN p.id AS v => [2, 2]" })
+    void aRidTextNoIdEncodesEqualsNoNumber(final String testCase) {
+      final String[] parts = testCase.split(" => ");
+      for (final String rid : new String[] { "#70000:1", "#99999999:0", "#2147483648:0", "#-1:-1", "#0:-1", "#0:140737488355328",
+          "#0:99999999999999999999" })
+        for (final String[] types : new String[][] { { "P", "R" }, { "Q", "S" } }) {
+          final String query = parts[0].replace("{V}", types[0]).replace("{E}", types[1]);
+          assertThat(String.valueOf(column(query.replace("{R}", "'" + rid + "'"), Map.of()))).as("%s with %s", query, rid)
+              .isEqualTo(parts[1]);
+          assertThat(String.valueOf(column(query.replace("{R}", "$r"), Map.of("r", rid)))).as("%s with $r = %s", query, rid)
+              .isEqualTo(parts[1]);
+        }
     }
 
-    /** The rows of the query, or the refusal it raises. */
-    private Object outcome(final String query) {
-      try {
-        return column(query);
-      } catch (final Exception e) {
-        Throwable cause = e;
-        while (cause.getCause() != null && !String.valueOf(cause.getMessage()).contains("Cannot encode RID"))
-          cause = cause.getCause();
-        return "refused: " + cause.getMessage();
-      }
+    // Regression: #11933
+    /** An encodable text in a relationship's inline map is a key the seek keeps as text: the map rejects what the id would find. */
+    @Test
+    void aRidTextInARelationshipMapAnswersAsTheScan() {
+      assertThat(column("MATCH ()-[r:R {w: '#0:1'}]->() RETURN r.w AS v"))
+          .isEqualTo(column("MATCH ()-[r:S {w: '#0:1'}]->() RETURN r.w AS v"));
+    }
+
+    // Regression: #15795
+    @Test
+    void aRidTextNoIdEncodesComparesAsAnyText() {
+      final Result row = single("RETURN 1 = '#99999999:0' AS eq, '#99999999:0' <> 1 AS ne, 1 < '#99999999:0' AS lt, "
+          + "'#-1:-1' >= 1.5 AS ge, 1 IN ['#99999999:0', 1] AS found, 1 IN ['#99999999:0'] AS missed, [1] = ['#99999999:0'] AS lists");
+      assertThat(row.<Boolean>getProperty("eq")).isFalse();
+      assertThat(row.<Boolean>getProperty("ne")).isTrue();
+      assertThat(row.<Boolean>getProperty("lt")).isNull();
+      assertThat(row.<Boolean>getProperty("ge")).isNull();
+      assertThat(row.<Boolean>getProperty("found")).isTrue();
+      assertThat(row.<Boolean>getProperty("missed")).isFalse();
+      assertThat(row.<Boolean>getProperty("lists")).isFalse();
     }
 
     // Regression: #11933
@@ -735,10 +797,14 @@ class CypherIndexKeyTypeTest {
       }
     }
 
-    @SuppressWarnings("unchecked")
     private List<Object> column(final String query) {
+      return column(query, PARAMS);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> column(final String query, final Map<String, Object> parameters) {
       final List<Object> values = new ArrayList<>();
-      try (final ResultSet rs = database.query("opencypher", query, PARAMS)) {
+      try (final ResultSet rs = database.query("opencypher", query, parameters)) {
         while (rs.hasNext())
           values.add(rs.next().getProperty("v"));
       }

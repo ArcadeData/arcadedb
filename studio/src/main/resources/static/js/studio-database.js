@@ -115,7 +115,7 @@ function selectDbInWidget(dbName) {
     $w.find(".db-name").text(dbName || "—");
     $w.attr("data-selected", dbName || "");
     $w.find(".db-select-list li").removeClass("active");
-    $w.find('.db-select-list li[data-db="' + dbName + '"]').addClass("active");
+    filterByAttribute($w.find(".db-select-list li"), "data-db", dbName).addClass("active");
   });
 }
 
@@ -3359,6 +3359,8 @@ function executeCommandTable() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3396,7 +3398,7 @@ function executeCommandTable() {
       queryChartResultChanged();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -3415,6 +3417,8 @@ function executeCommandGraph() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3464,7 +3468,7 @@ function executeCommandGraph() {
       $("#inputGraphSearch").val("");
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -4312,12 +4316,10 @@ function updateDatabaseSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayDatabaseSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }

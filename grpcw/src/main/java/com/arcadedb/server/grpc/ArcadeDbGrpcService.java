@@ -1171,7 +1171,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // everything else erased the exception type on the wire; the client's handleGrpcException/
       // GrpcClientErrorMapper already rebuilds the exact type from the status + trailers (issue #6192).
       if (!responded)
-        resp.onError(mapError(cause, "ExecuteCommand"));
+        resp.onError(mapError(cause, "ExecuteCommand", req.getCommand()));
     }
   }
 
@@ -2082,7 +2082,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (Exception e) {
       GrpcErrorMapper.logFailure(this, "Error executing query", e);
       if (!responded)
-        responseObserver.onError(mapError(e, "Query execution failed"));
+        responseObserver.onError(mapError(e, "Query execution failed", request.getQuery()));
     }
   }
 
@@ -2109,7 +2109,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       } else {
         GrpcErrorMapper.logFailure(this, "Error executing query", cause);
         if (!txResponded)
-          responseObserver.onError(mapError(cause, "Query execution failed"));
+          responseObserver.onError(mapError(cause, "Query execution failed", request.getQuery()));
       }
     }
   }
@@ -2864,7 +2864,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // GrpcErrorMapper both classifies the failure (a SQL syntax error, a missing type, etc. - issue
         // #7123) and passes an already-mapped StatusRuntimeException through unchanged (e.g.
         // RESOURCE_EXHAUSTED from the MATERIALIZE_ALL cap) instead of masking it as INTERNAL.
-        sendFinalError(responseObserver, mapError(e, "Stream query failed"), "Stream query");
+        sendFinalError(responseObserver, mapError(e, "Stream query failed", request.getQuery()), "Stream query");
     } finally {
       // Stream endpoints mix engine iteration and row serialization throughout; expose the
       // total cost as engineNanos so the Server Profiler still captures query-level metrics.
@@ -5115,6 +5115,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private StatusRuntimeException mapError(final Throwable t, final String contextPrefix) {
     return GrpcErrorMapper.toStatusRuntimeException(t, contextPrefix, ha(), concealErrors());
+  }
+
+  /**
+   * {@link #mapError(Throwable, String)} for the failure of {@code statement}, the text the RPC handed the engine: the refusal of
+   * that statement at compilation is answered in full in every mode (issue #15765).
+   */
+  private StatusRuntimeException mapError(final Throwable t, final String contextPrefix, final String statement) {
+    return GrpcErrorMapper.toStatusRuntimeException(t, contextPrefix, ha(), statement, concealErrors());
   }
 
   /**

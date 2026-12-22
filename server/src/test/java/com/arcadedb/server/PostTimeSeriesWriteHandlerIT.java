@@ -23,11 +23,13 @@ import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.zip.DeflaterOutputStream;
 import java.util.zip.GZIPOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -458,6 +460,97 @@ class PostTimeSeriesWriteHandlerIT extends BaseGraphServerTest {
       final JSONArray records = result.getJSONObject("result").getJSONArray("records");
       assertThat(records.length()).isEqualTo(2);
     });
+  }
+
+  // Issue #11509: only the first Content-Encoding line was compared with "gzip", and a body under any other coding was handed
+  // to the line-protocol parser still encoded. The plain-text bodies below are the sharp case: mislabelled, they were INGESTED
+  @Test
+  void aContentEncodingOtherThanGzipIsRefusedAndWritesNothing() throws Exception {
+    testEachServer(serverIndex -> {
+      command(serverIndex, "CREATE TIMESERIES TYPE enc_refused TIMESTAMP ts TAGS (host STRING) FIELDS (used DOUBLE)");
+
+      final byte[] plain = "enc_refused,host=server1 used=42.0 1000000000\n".getBytes(StandardCharsets.UTF_8);
+
+      final byte[] deflated;
+      try (final ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+        try (final DeflaterOutputStream deflate = new DeflaterOutputStream(baos)) {
+          deflate.write(plain);
+        }
+        deflated = baos.toByteArray();
+      }
+
+      assertRefusedEncoding(postEncoded(serverIndex, deflated, "deflate"), "deflate");
+      assertRefusedEncoding(postEncoded(serverIndex, plain, "br"), "br");
+      assertRefusedEncoding(postEncoded(serverIndex, plain, "zstd"), "zstd");
+      assertRefusedEncoding(postEncoded(serverIndex, plain, "identity, snappy"), "identity, snappy");
+      // Two layers of gzip, as one header line and as two: only one layer is ever removed
+      assertRefusedEncoding(postEncoded(serverIndex, gzip(gzip(plain)), "gzip, gzip"), "gzip, gzip");
+      assertRefusedEncoding(postEncoded(serverIndex, gzip(gzip(plain)), "gzip", "gzip"), "gzip, gzip");
+      // The second line used to be ignored, so this body was gunzipped and ingested
+      assertRefusedEncoding(postEncoded(serverIndex, gzip(plain), "gzip", "br"), "gzip, br");
+
+      final JSONArray records = executeCommand(serverIndex, "sql", "SELECT FROM enc_refused").getJSONObject("result")
+          .getJSONArray("records");
+      assertThat(records.length()).isZero();
+    });
+  }
+
+  @Test
+  void theSpellingsOfGzipAndOfNoEncodingAreStillAccepted() throws Exception {
+    testEachServer(serverIndex -> {
+      command(serverIndex, "CREATE TIMESERIES TYPE enc_accepted TIMESTAMP ts TAGS (host STRING) FIELDS (used DOUBLE)");
+
+      int sample = 0;
+      for (final String encoding : new String[] { "GZIP", " gzip ", "x-gzip", "identity, gzip", "gzip," }) {
+        final byte[] body = gzip(("enc_accepted,host=server1 used=42.0 " + (++sample) + "000000000\n").getBytes(StandardCharsets.UTF_8));
+        assertThat(postEncoded(serverIndex, body, encoding).status()).as("Content-Encoding: %s", encoding).isEqualTo(204);
+      }
+      for (final String encoding : new String[] { "identity", "Identity", "" }) {
+        final byte[] body = ("enc_accepted,host=server1 used=42.0 " + (++sample) + "000000000\n").getBytes(StandardCharsets.UTF_8);
+        assertThat(postEncoded(serverIndex, body, encoding).status()).as("Content-Encoding: %s", encoding).isEqualTo(204);
+      }
+
+      final JSONArray records = executeCommand(serverIndex, "sql", "SELECT FROM enc_accepted").getJSONObject("result")
+          .getJSONArray("records");
+      assertThat(records.length()).isEqualTo(sample);
+    });
+  }
+
+  private static void assertRefusedEncoding(final EncodedResponse response, final String declared) {
+    assertThat(response.status()).as("Content-Encoding: %s (body=%s)", declared, response.body()).isEqualTo(415);
+    final JSONObject error = new JSONObject(response.body());
+    // The label and exceptionArgs, not 'detail': those are what production mode still sends
+    assertThat(error.getString("error")).contains("Content-Encoding").contains("gzip");
+    assertThat(error.getString("exceptionArgs")).isEqualTo(declared);
+  }
+
+  private static byte[] gzip(final byte[] content) throws Exception {
+    try (final ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+      try (final GZIPOutputStream gzip = new GZIPOutputStream(baos)) {
+        gzip.write(content);
+      }
+      return baos.toByteArray();
+    }
+  }
+
+  private record EncodedResponse(int status, String body) {
+  }
+
+  /** Posts {@code body} with one {@code Content-Encoding} header line per element of {@code encodings}. */
+  private EncodedResponse postEncoded(final int serverIndex, final byte[] body, final String... encodings) throws Exception {
+    final HttpURLConnection connection = openWriteConnection(serverIndex, "ns");
+    for (final String encoding : encodings)
+      connection.addRequestProperty("Content-Encoding", encoding);
+
+    try (final OutputStream os = connection.getOutputStream()) {
+      os.write(body);
+      os.flush();
+    }
+
+    final int status = connection.getResponseCode();
+    try (final InputStream in = status >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
+      return new EncodedResponse(status, in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8));
+    }
   }
 
   private int postLineProtocol(final int serverIndex, final String body, final String precision) throws Exception {
