@@ -564,13 +564,13 @@ function commitPathPreview(preview) {
         length < 1 ? { x: from.x + spacing * missingVertices[i].index, y: from.y } : { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
       assignTypeColor(vertex.t);
       assignProperties(vertex);
-      nodes.push({ group: "nodes", data: createVertex(vertex), classes: vertex["t"], position: position });
+      nodes.push({ group: "nodes", data: createVertex(vertex), classes: graphTypeClass(vertex["t"]), position: position });
     }
     const connections = [];
     for (let i = 0; i < missingEdges.length; i++) {
       assignTypeColor(missingEdges[i].t);
       assignProperties(missingEdges[i]);
-      connections.push({ group: "edges", data: createEdge(missingEdges[i]), classes: missingEdges[i]["t"] });
+      connections.push({ group: "edges", data: createEdge(missingEdges[i]), classes: graphTypeClass(missingEdges[i]["t"]) });
     }
 
     graphOperationInBatch(function () {

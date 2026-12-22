@@ -100,6 +100,10 @@ var setGraphStyles = () => {
 };
 var $ = () => ({ val: () => "" });
 
+eval(extractFn(read("js/studio-utils.js"), "ownProperty"));
+var GRAPH_NODE_GROWTH_PER_DOUBLING = 0.3;
+var GRAPH_NODE_MAX_GROWTH = 1.5;
+var GRAPH_OUTSIDE_LABEL_WIDTH = 120;
 for (const name of [
   "sqlRid",
   "getOrCreateStyleTypeAttrib",
@@ -112,6 +116,12 @@ for (const name of [
   "assignProperties",
   "assignStyles",
   "commitPathPreview",
+  "graphTypeClass",
+  "graphNodeSize",
+  "graphVertexSize",
+  "graphDefaultLabelPosition",
+  "graphInsideLabelSize",
+  "graphLabelIsInside",
 ])
   eval(extractFn(widget, name));
 for (const name of [
