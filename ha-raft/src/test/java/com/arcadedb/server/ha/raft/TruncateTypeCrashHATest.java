@@ -156,6 +156,10 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
     final long left = RECORDS - 3 * BATCH;
     waitForAllServers();
 
+    // the whole cluster goes down at the crash: no node starts its recovery while the others are being stopped. A node that takes
+    // over meanwhile and is stopped mid-build is a different defect (a local schema change whose publish is refused), not this one
+    for (int i = 0; i < getServerCount(); i++)
+      recovery(i).disabledForTests = true;
     getServer(leader).stop();
     for (int i = 0; i < getServerCount(); i++)
       if (getServer(i).isStarted())
@@ -165,6 +169,9 @@ class TruncateTypeCrashHATest extends BaseRaftHATest {
 
     for (int i = 0; i < getServerCount(); i++)
       startServer(i);
+    // a start builds a new Raft server, with a recovery of its own: the flag set above is gone with the instances stopped
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(recovery(i).disabledForTests).as("the recovery of server %d runs after the restart", i).isFalse();
     final int newLeader = requireLeaderIndex();
     assertThat(newLeader).as("a leader is elected after the restart").isGreaterThanOrEqualTo(0);
     awaitIndexesRebuiltOnStartedServers(left);
