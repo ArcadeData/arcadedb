@@ -1257,7 +1257,7 @@ class ServerControlPlaneOperationsTest {
         assertThat(label(replacing)).contains("Invalid backup archive");
         assertThat(replacing.body).contains("Dictionary file not found");
         assertThat(getServer(0).existsDatabase("kept14829")).as("the database the restore would have replaced is still there").isTrue();
-        assertThat(getServer(0).getDatabase("kept14829").isOpen()).isTrue();
+        assertThat(getServer(0).getDatabaseForOperator("kept14829").isOpen()).isTrue();
 
         assertThat(databases.list()).as("no temporary directory of the restore is left behind")
             .noneMatch(name -> name.contains("restore-tmp-") || name.contains(".restore-"));
