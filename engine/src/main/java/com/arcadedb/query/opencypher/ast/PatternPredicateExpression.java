@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -36,7 +38,12 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -69,6 +76,16 @@ public class PatternPredicateExpression implements BooleanExpression {
   private final String[] namedRelationshipVariables;
   // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
   private volatile ExistsExpression existsSubquery;
+  // What the permission check of the types answered is kept under, for the rows of one execution only: the next may be another user's
+  private final String readableTypesKey;
+
+  /**
+   * The user may read the types of the pattern, asked while the schema had this many types: one a statement adds is asked too.
+   *
+   * @param walkRelationships whether the relationships each row matches are still to be asked
+   */
+  private record ReadableTypes(int types, boolean walkRelationships) {
+  }
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -78,6 +95,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     this.pathPattern = pathPattern;
     this.isNegated = isNegated;
     this.patternText = patternText;
+    this.readableTypesKey = "patternPredicate.readableTypes " + patternText;
     this.parenthesizedVariable = computeParenthesizedVariable(pathPattern);
     this.oneHop = OneHopPattern.of(pathPattern);
     this.namedNodeVariables = namedNodeVariablesOf(pathPattern);
@@ -628,6 +646,119 @@ public class PatternPredicateExpression implements BooleanExpression {
   }
 
   /**
+   * Asks the current user's permission to read what a walk from the first node of the pattern reads, when only a later node is
+   * bound: the vertex types the first node can be of, the relationship types the pattern names, and for one that names none the
+   * relationships it would match. The plan starts from the bound node and reads neither the first node nor the relationship (issue
+   * #15730), so left to itself it would tell a user who may not read a type whether a vertex has a neighbour or a relationship of
+   * that type (issue #11891). A pattern the step-based plan still answers loads what it walks, which asks by itself.
+   */
+  private void checkScanOfTheFirstNodeReadable(final Result result, final CommandContext context) {
+    if (result == null || !isUncorrelatedStart(result) || !bindsANode(result))
+      return;
+    final NodePattern first = pathPattern.getNode(0);
+    if (first.hasDynamicLabels() || first.hasWhereExpression())
+      return;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
+      if (pathPattern.getRelationship(i).hasWhereExpression())
+        return;
+    final DatabaseInternal database = context.getDatabase();
+    if (SecurityHelper.currentUser(database) == null)
+      return;
+
+    final Schema schema = database.getSchema();
+    final int types = schema.getTypes().size();
+    ReadableTypes readable = (ReadableTypes) context.getCachedValue(readableTypesKey);
+    if (readable == null || readable.types != types) {
+      readable = new ReadableTypes(types, checkTypesReadable(database, first));
+      context.setCachedValue(readableTypesKey, readable);
+    }
+    if (readable.walkRelationships)
+      checkUntypedRelationshipsReadable(result, context, database);
+  }
+
+  /**
+   * Asks the permissions that do not depend on the row, and answers whether the relationships of each row are left to ask: the
+   * pattern names no type for one, and some relationship type is not readable.
+   */
+  private boolean checkTypesReadable(final DatabaseInternal database, final NodePattern first) {
+    final Schema schema = database.getSchema();
+    for (final DocumentType type : schema.getTypes())
+      if (type instanceof VertexType && (!first.hasLabels() || Labels.matches(type, first.getLabels(), first.isLabelDisjunction())))
+        checkReadable(database, type);
+
+    boolean untyped = false;
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++) {
+      final RelationshipPattern relationship = pathPattern.getRelationship(i);
+      untyped |= !relationship.hasTypes();
+      for (final String type : relationship.getTypes())
+        SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(type));
+    }
+    return untyped && !readsEveryEdgeType(database);
+  }
+
+  private static boolean readsEveryEdgeType(final DatabaseInternal database) {
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (type instanceof EdgeType)
+        for (final int bucketId : type.getBucketIds(false))
+          if (!SecurityHelper.canAccessFile(database, bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+            return false;
+    return true;
+  }
+
+  /**
+   * The relationships of one hop are read off the edge list of the bound vertex, and each that leads to a first node the pattern
+   * accepts is asked of its bucket. A longer or variable-length pattern, or one over a type whose incoming side is not stored, is
+   * asked every relationship type.
+   */
+  private void checkUntypedRelationshipsReadable(final Result result, final CommandContext context, final DatabaseInternal database) {
+    final Schema schema = database.getSchema();
+    final RelationshipPattern relationship = pathPattern.getRelationship(0);
+    final Vertex.DIRECTION direction = switch (relationship.getDirection()) {
+      case OUT -> Vertex.DIRECTION.IN;
+      case IN -> Vertex.DIRECTION.OUT;
+      default -> Vertex.DIRECTION.BOTH;
+    };
+    final String[] anyType = new String[0];
+    if (pathPattern.getRelationshipCount() > 1 || relationship.isVariableLength()
+        || !(getVertexFromPattern(pathPattern.getNode(1), result) instanceof VertexInternal bound)
+        || IncomingEdgeLookup.isNeeded(context, database, direction, anyType)) {
+      for (final DocumentType type : schema.getTypes())
+        if (type instanceof EdgeType)
+          checkReadable(database, type);
+      return;
+    }
+
+    final NodePattern first = pathPattern.getNode(0);
+    final RID identity = bound.getIdentity();
+    long walked = 0;
+    WorkGuard guard = null;
+    final Iterator<Edge> edges = database.getGraphEngine().getEdgesKnowingEndpoints(bound, direction, anyType);
+    while (edges.hasNext()) {
+      guard = checkWalk(++walked, guard, context);
+      final Edge edge = edges.next();
+      final RID far = direction == Vertex.DIRECTION.IN || (direction == Vertex.DIRECTION.BOTH && !identity.equals(edge.getOut())) ?
+          edge.getOut() :
+          edge.getIn();
+      // A light edge has no record to read
+      if (edge.getIdentity().getPosition() >= 0 && (!first.hasLabels()
+          || Labels.matches(schema.getTypeByBucketId(far.getBucketId()), first.getLabels(), first.isLabelDisjunction())))
+        database.checkPermissionsOnFile(edge.getIdentity().getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
+    }
+  }
+
+  private static void checkReadable(final DatabaseInternal database, final DocumentType type) {
+    for (final int bucketId : type.getBucketIds(false))
+      database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  private boolean bindsANode(final Result result) {
+    for (final String variable : namedNodeVariables)
+      if (result.getProperty(variable) instanceof Vertex)
+        return true;
+    return false;
+  }
+
+  /**
    * Evaluates the pattern predicate by delegating to a Cypher {@code EXISTS { MATCH ... }}
    * subquery. Outer-row variables referenced inside the pattern are pinned via parameters,
    * matching the semantics used by {@link ExistsExpression}.
@@ -636,6 +767,7 @@ public class PatternPredicateExpression implements BooleanExpression {
     if (!bindsARelationshipVariable(result)) {
       if (patternText == null || patternText.isEmpty())
         return false;
+      checkScanOfTheFirstNodeReadable(result, context);
       final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
       return Boolean.TRUE.equals(exists.evaluate(result, context));
     }

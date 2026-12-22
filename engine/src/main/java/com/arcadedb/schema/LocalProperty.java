@@ -30,6 +30,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
+import java.util.function.BiConsumer;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -611,6 +612,89 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   }
 
   /**
+   * Sets every custom value of {@code values}, a null value removing its key, as {@link #setCustomValue} called on each entry
+   * would, in one copy of the map and at most one schema frame: called per value, each call copies the whole map and opens a frame
+   * of its own, so n values cost n^2 / 2 map insertions, under the database write lock when a statement sets them (issue #14831).
+   * <p>
+   * Every value is checked before the first one is set. A value that is refused is handed to {@code onRefused} with its key and
+   * the refusal, and the others are set unless the handler throws; without a handler the refusal is thrown. A refusal that is
+   * thrown leaves the custom values as they were.
+   * <p>
+   * A refusal of the whole change (the schema permission, the schema frame that publishes it) is handed to {@code onRefused} for
+   * every key it takes, as {@link #setCustomValue} called on each entry would have refused each of them: the schema load restores
+   * every other attribute of the property and keeps these values as read (issue #11301), instead of losing the property.
+   *
+   * @param onRefused takes each refused value, or {@code null} to have the first refusal thrown
+   */
+  public void setCustomValues(final Map<String, Object> values, final BiConsumer<String, RuntimeException> onRefused) {
+    try {
+      checkForSchemaMutation();
+    } catch (final RuntimeException e) {
+      refuseAll(values.keySet(), e, onRefused);
+      return;
+    }
+    // Not for the load: a value a schema file already holds is restored as it is, whatever its nesting
+    final boolean checkNesting = !owner.getSchema().getEmbedded().isReadingFromFile();
+
+    Set<String> refused = null;
+    for (final Map.Entry<String, Object> entry : values.entrySet()) {
+      final String key = entry.getKey();
+      try {
+        checkTimeSeriesRoleNotCustomised(key, entry.getValue());
+        if (checkNesting && SchemaValueNesting.isTooDeep(entry.getValue()))
+          throw SchemaValueNesting.refusal("the custom value '" + key + "' of property '" + owner.getName() + "." + name + "'");
+      } catch (final RuntimeException e) {
+        if (onRefused == null)
+          throw e;
+        onRefused.accept(key, e);
+        if (refused == null)
+          refused = new HashSet<>();
+        refused.add(key);
+      }
+    }
+
+    final Map<String, Object> accepted;
+    if (refused == null)
+      accepted = values;
+    else {
+      accepted = new LinkedHashMap<>(values);
+      accepted.keySet().removeAll(refused);
+    }
+    if (accepted.isEmpty())
+      return;
+
+    // Unchanged values are not a schema change: answered without a recording session (under HA, a Raft round trip) for nothing
+    final Map<String, Object> current = custom;
+    boolean changed = false;
+    for (final Map.Entry<String, Object> entry : accepted.entrySet())
+      if (!Objects.equals(current.get(entry.getKey()), entry.getValue())) {
+        changed = true;
+        break;
+      }
+
+    if (changed)
+      try {
+        owner.getSchema().getEmbedded().recordFileChanges(() -> {
+          replaceCustomValues(accepted);
+          return null;
+        });
+      } catch (final RuntimeException e) {
+        refuseAll(accepted.keySet(), e, onRefused);
+        return;
+      }
+    forgetUnrestoredCustomValues(accepted.keySet());
+  }
+
+  /** Throws {@code refusal} without a handler, otherwise hands it to {@code onRefused} once per key of {@code keys}. */
+  private static void refuseAll(final Set<String> keys, final RuntimeException refusal,
+      final BiConsumer<String, RuntimeException> onRefused) {
+    if (onRefused == null)
+      throw refusal;
+    for (final String key : keys)
+      onRefused.accept(key, refusal);
+  }
+
+  /**
    * Keeps what the schema file declared for the attributes of this property that the load could not restore (issue #11301), in
    * the JSON form of {@link #toJSON()} (custom values under {@code "custom"}): they are not served, and they are written back as
    * read, so a save does not lose what the file declared, until the attribute is set again.
@@ -659,6 +743,30 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final JSONObject remaining = unrestored.copy();
     final JSONObject customKept = remaining.getJSONObject(CUSTOM_KEY).copy();
     customKept.remove(key);
+    if (customKept.isEmpty())
+      remaining.remove(CUSTOM_KEY);
+    else
+      remaining.put(CUSTOM_KEY, customKept);
+    unrestoredAttributes = remaining.isEmpty() ? null : remaining;
+    publish(() -> {
+    });
+  }
+
+  /** {@link #forgetUnrestoredCustomValue} for every key of {@code keys}, with one copy of the kept values and one save. */
+  private void forgetUnrestoredCustomValues(final Set<String> keys) {
+    final JSONObject unrestored = unrestoredAttributes;
+    if (unrestored == null || !unrestored.has(CUSTOM_KEY))
+      return;
+    JSONObject customKept = null;
+    for (final String key : unrestored.getJSONObject(CUSTOM_KEY).keySet())
+      if (keys.contains(key)) {
+        if (customKept == null)
+          customKept = unrestored.getJSONObject(CUSTOM_KEY).copy();
+        customKept.remove(key);
+      }
+    if (customKept == null)
+      return;
+    final JSONObject remaining = unrestored.copy();
     if (customKept.isEmpty())
       remaining.remove(CUSTOM_KEY);
     else
