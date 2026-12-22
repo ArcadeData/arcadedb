@@ -676,7 +676,14 @@ class CypherWriteVisibilityTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void legacyPipelineRaisesEveryKeyOnce() {
-      // AN UNWIND BEFORE THE MATCH TAKES THE ORDINARY PIPELINE, WHICH READS NO INDEX RANGE
+      // A CALL BEFORE THE MATCH TAKES THE ORDINARY PIPELINE, WHICH READS NO INDEX RANGE
+      database.command("opencypher", "CALL { RETURN 1 AS x } MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000 * x").close();
+      assertRaisedOnce(1000);
+    }
+
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void matchBehindAnUnwindRaisesEveryKeyOnce() {
       database.command("opencypher", "UNWIND [1] AS x MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000 * x").close();
       assertRaisedOnce(1000);
     }

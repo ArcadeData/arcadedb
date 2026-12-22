@@ -119,28 +119,18 @@ public final class BothPaths {
    * the end of a statement, so a node created without a mandatory property fails at once.
    */
   public static Outcome compareWrites(final Consumer<Database> fixture, final String query, final Map<String, Object> parameters) {
-    final Map<String, Object> params = parameters != null ? parameters : Map.of();
-    return compareWrites(fixture, query, params, database -> new CypherExecutionPlanner(database, new Cypher25AntlrParser().parse(query),
-        params, OpenCypherQueryEngine.getExpressionEvaluator(), query));
+    return compareWrites(fixture, fixture, query, parameters);
   }
 
   /**
-   * {@link #compareWrites(Consumer, String, Map)} with the runs of MATCH clauses of a statement that writes planned by the optimizer,
-   * which the ordinary planner leaves to the steps (#15799).
+   * {@link #compareWrites(Consumer, String, Map)} with a fixture for each path. Both build the same graph, and may differ in what
+   * serves its reads: an index, an analytical view.
    */
-  public static Outcome compareWritesBySegments(final Consumer<Database> fixture, final String query,
-      final Map<String, Object> parameters) {
-    return compareWritesBySegments(fixture, fixture, query, parameters);
-  }
-
-  /**
-   * {@link #compareWritesBySegments(Consumer, String, Map)} with a fixture for each path. Both build the same graph, and may differ in
-   * what serves its reads: an index, an analytical view.
-   */
-  public static Outcome compareWritesBySegments(final Consumer<Database> optimizerFixture, final Consumer<Database> stepsFixture,
+  public static Outcome compareWrites(final Consumer<Database> optimizerFixture, final Consumer<Database> stepsFixture,
       final String query, final Map<String, Object> parameters) {
-    return compareWrites(optimizerFixture, stepsFixture, query, parameters,
-        database -> new WritingSegmentsPlanner(database, new Cypher25AntlrParser().parse(query), parameters, query));
+    final Map<String, Object> params = parameters != null ? parameters : Map.of();
+    return compareWrites(optimizerFixture, stepsFixture, query, params, database -> new CypherExecutionPlanner(database,
+        new Cypher25AntlrParser().parse(query), params, OpenCypherQueryEngine.getExpressionEvaluator(), query));
   }
 
   /** {@link #compareWrites(Consumer, String, Map)} with the planner of the optimizer path given: a test feeds it another one. */
@@ -402,29 +392,6 @@ public final class BothPaths {
     @Override
     protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
       return new LegacyPlanner(database, branch, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), null);
-    }
-  }
-
-  /** The ordinary planner, with the segments of a statement that writes given to the optimizer too. */
-  private static final class WritingSegmentsPlanner extends CypherExecutionPlanner {
-    private final DatabaseInternal    database;
-    private final Map<String, Object> parameters;
-
-    private WritingSegmentsPlanner(final DatabaseInternal database, final CypherStatement statement,
-        final Map<String, Object> parameters, final String query) {
-      super(database, statement, parameters, OpenCypherQueryEngine.getExpressionEvaluator(), query);
-      this.database = database;
-      this.parameters = parameters;
-    }
-
-    @Override
-    protected boolean plansSegmentsOfWrites() {
-      return true;
-    }
-
-    @Override
-    protected CypherExecutionPlanner branchPlanner(final CypherStatement branch) {
-      return new WritingSegmentsPlanner(database, branch, parameters, null);
     }
   }
 

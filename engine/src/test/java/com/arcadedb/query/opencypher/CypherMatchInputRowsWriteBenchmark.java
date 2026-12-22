@@ -31,11 +31,11 @@ import java.util.logging.Level;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The cost of a {@code MATCH} that receives input rows in a statement that writes (#15799), to compare the legacy steps that run it
- * today with the optimizer that will: {@value #VERTICES} vertices of {@code T} with a unique index on {@code id} and {@value #SMALL}
+ * The cost of a {@code MATCH} that receives input rows in a statement that writes (#15799), to compare the optimizer that runs it with
+ * the legacy steps that ran it before: {@value #VERTICES} vertices of {@code T} with a unique index on {@code id} and {@value #SMALL}
  * of {@code U} without index. Each shape runs with one input row, {@value #EXECUTIONS} times through the plan cache (fewer where each
  * execution scans), and with {@value #ROWS} input rows once. The last shapes are the control, the same write after a single
- * {@code MATCH}, which the optimizer plans already.
+ * {@code MATCH}, which the optimizer planned before too.
  * <p>
  * A measured run is one transaction, rolled back once the clock has stopped, so that every run finds the same graph: neither the
  * commit nor the rollback is measured. Reports the median, the fastest and the slowest of {@value #REPEATS} runs, and asserts the rows

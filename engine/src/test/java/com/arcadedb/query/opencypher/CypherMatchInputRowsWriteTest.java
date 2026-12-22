@@ -21,7 +21,10 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Record;
+import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.MutableVertex;
@@ -33,18 +36,23 @@ import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,9 +61,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A {@code MATCH} that receives input rows in a statement that writes, such as
  * {@code UNWIND $rows AS r MATCH (n:T {id: r.id}) SET n.x = r.x} (#15799): the rows it returns and the graph it leaves, pinned as
- * literals before that shape moves from the legacy steps to the optimizer. Each expected row is the values of the row joined by a
- * dash, in the order of the RETURN columns. The graph is pinned as what the statement changed: a line with a minus for each node or
- * relationship that is no longer as it was, a line with a plus for each one as it is now.
+ * literals before that shape moved from the legacy steps to the optimizer, and the same on both. Each expected row is the values of the
+ * row joined by a dash, in the order of the RETURN columns. The graph is pinned as what the statement changed: a line with a minus for
+ * each node or relationship that is no longer as it was, a line with a plus for each one as it is now.
  * <p>
  * The fixture, in which the nodes of each type have the ids 1, 2 and 3 and are named after them:
  * <pre>
@@ -68,7 +76,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * N, S:                     a type of nodes and one of relationships, both empty
  * </pre>
  */
+@Timeout(value = CypherMatchInputRowsWriteTest.HANG_DETECTOR_MINUTES, unit = TimeUnit.MINUTES,
+    threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class CypherMatchInputRowsWriteTest extends TestHelper {
+  /**
+   * A write that feeds the read of its own statement may never end, in a loop that answers no interrupt: each test runs on a thread of
+   * its own, so that it fails and the others still run. A hang detector, some fifty times what the slowest of them takes, not a latency
+   * bound: an endless CREATE fills the heap of the JVM within a few minutes, and nothing is reported after that.
+   */
+  static final int HANG_DETECTOR_MINUTES = 1;
 
   @Override
   protected void beginTest() {
@@ -392,6 +408,14 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
   }
 
   @Test
+  void aCreateInTheRangeMatched() {
+    assertPin("""
+        UNWIND [1, 2] AS k
+        MATCH (n:T) WHERE n.id > 1 CREATE (:T {id: n.id + 10 * k}) RETURN k, n.name""", rows("1-t2", "1-t3", "2-t2", "2-t3"),
+        "+T{id=12}", "+T{id=13}", "+T{id=22}", "+T{id=23}");
+  }
+
+  @Test
   void aCreateOfTheRelationshipExpanded() {
     assertPin("""
         MATCH (a:A) WITH a
@@ -462,6 +486,19 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     });
   }
 
+  /** A plan that is run again answers from the parameters and the graph it finds then. */
+  @Test
+  void aStatementRunAgainWithOtherParameters() {
+    final String query = "UNWIND $ids AS k MATCH (n:T {id: k}) SET n.v = n.v + $add RETURN n.name + n.v AS r";
+    for (final int id : new int[] { 1, 2, 1 })
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query, Map.of("ids", List.of(id), "add", id))) {
+          assertThat(rs.stream().map(row -> row.<String>getProperty("r")).toList()).hasSize(1);
+        }
+      });
+    assertThat(run("MATCH (n:T) WHERE n.id < 3 RETURN n.name, n.v")).containsExactlyInAnyOrder("t1-12", "t2-22");
+  }
+
   // The clauses around the MATCH
 
   /** The LIMIT cuts the rows returned, and none of the writes. */
@@ -483,6 +520,25 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         "-A{id=3, name=a3}", "+A{id=3, name=a3, x=1}");
   }
 
+  @Test
+  void severalMerges() {
+    assertPin("""
+        UNWIND [1, 1] AS k
+        MATCH (n:U {id: k}) MERGE (a:N {id: k}) MERGE (n)-[:S]->(a)
+        MERGE (b:N {id: k + 1}) RETURN n.name, b.id""", rows("u1-2", "u1-2"),
+        "+N{id=1}", "+N{id=2}", "+u1-S{}->null");
+  }
+
+  @Test
+  void aUnionOfStatementsThatWrite() {
+    assertPin("""
+        UNWIND [1] AS k MATCH (n:T {id: k}) SET n.x = k RETURN n.name AS name
+        UNION ALL
+        UNWIND [2] AS k MATCH (n:U {id: k}) SET n.x = k RETURN n.name AS name""", rows("t1", "u2"),
+        "-T{id=1, name=t1, v=10}", "+T{id=1, name=t1, v=10, x=1}",
+        "-U{id=2, name=u2}", "+U{id=2, name=u2, x=2}");
+  }
+
   /** The second MATCH reads what the clauses before it wrote. */
   @Test
   void aMatchAfterTheWrite() {
@@ -492,6 +548,104 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         MATCH (m:T {x: 5}) RETURN k, m.name""", rows("1-t1", "1-t2", "2-t1", "2-t2"),
         "-T{id=1, name=t1, v=10}", "+T{id=1, name=t1, v=10, x=5}",
         "-T{id=2, name=t2, v=20}", "+T{id=2, name=t2, v=20, x=5}");
+  }
+
+  /** The rows before the error were written when it came, and nothing of the statement stays: neither on its own nor in a transaction. */
+  @Test
+  void anErrorAfterSomeRowsLeavesTheGraphAsItWas() {
+    final AtomicInteger written = new AtomicInteger();
+    final AfterRecordUpdateListener listener = record -> written.incrementAndGet();
+    for (final String type : new String[] { "T", "U" }) {
+      final String query = "UNWIND [1, 2, 3] AS k MATCH (n:%s {id: k}) SET n.x = 10 / (3 - k)".formatted(type);
+      final List<String> before = graph();
+      written.set(0);
+      database.getEvents().registerListener(listener);
+      try {
+        assertThatThrownBy(() -> run(query)).as(query).hasStackTraceContaining("/ by zero");
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+      assertThat(written).as(query).hasValue(2);
+      assertThat(graph()).as(query).containsExactlyInAnyOrderElementsOf(before);
+
+      // the transaction goes on, with what it wrote before the statement
+      database.transaction(() -> {
+        run("CREATE (:N {name: '%s'})".formatted(type));
+        assertThatThrownBy(() -> run(query)).as(query).hasStackTraceContaining("/ by zero");
+      });
+      assertThat(changes(before, graph())).as(query).containsExactly("+N{name=%s}".formatted(type));
+      assertRefused(query, "/ by zero");
+    }
+  }
+
+  /** The first row holds a node that the second row writes, and answers it as written. */
+  @Test
+  void aNodeWrittenForALaterRowIsAnsweredAsWritten() {
+    for (final String type : new String[] { "T", "U" })
+      database.transaction(() -> assertThat(run("""
+          UNWIND [1, 2] AS k
+          MATCH (n:%s {id: k}), (m:%s {id: 3 - k}) SET m.x = k * 10 RETURN n.id, n.x""".formatted(type, type))).as(type)
+          .containsExactlyInAnyOrder("1-20", "2-10"));
+  }
+
+  // The user
+
+  /**
+   * A user without read permission on the type gets the same answer as on the steps, whatever joins the MATCH onto the rows: the
+   * same rows and the same graph, or the same refusal and the graph as it was.
+   */
+  @Test
+  void aUserWithoutReadPermissionOnTheTypeGetsTheSameAnswerAsOnTheSteps() {
+    final DatabaseFactory secured = new DatabaseFactory(getDatabasePath() + "-acl").setSecurity(db -> {
+    });
+    final Database restricted = secured.create();
+    try {
+      fixture(restricted);
+      restricted.command("sql", "CREATE VERTEX TYPE V");
+      restricted.transaction(() -> {
+        for (int i = 1; i <= 3; i++)
+          restricted.newVertex("V").set("id", i).set("name", "v" + i).save();
+      });
+      final String denied = restricted.query("sql", "SELECT @rid.asString() AS rid FROM U WHERE id = 1").next().getProperty("rid");
+      final String allowed = restricted.query("sql", "SELECT @rid.asString() AS rid FROM Q WHERE id = 1").next().getProperty("rid");
+      CypherMatchLookupByRowValueTest.deny(restricted, "T", "U");
+      final SecurityDatabaseUser user = DatabaseContext.INSTANCE.getContext(restricted.getDatabasePath()).getCurrentUser();
+      record Read(String clauses, String operator, boolean refused) {
+      }
+      for (final Read read : List.of(//
+          new Read("UNWIND [1, 9] AS k MATCH (n:T {id: k})", "IndexNestedLoopJoin", true),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:Q {id: k})", "IndexNestedLoopJoin", false),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:U {id: k})", "ValueHashJoin", true),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:V {id: k})", "ValueHashJoin", false),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:U)", "CartesianProduct", true),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:Q)", "CartesianProduct", false),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:T|Q {id: k})", "MultiTypeIndexNestedLoopJoin", true),//
+          new Read("UNWIND [1, 9] AS k MATCH (n:Q|A {id: k})", "MultiTypeIndexNestedLoopJoin", false),//
+          new Read("UNWIND ['" + denied + "'] AS k MATCH (n) WHERE elementId(n) = k", "IdNestedLoopJoin", false),//
+          new Read("UNWIND ['" + denied + "'] AS k MATCH (n:Q) WHERE elementId(n) = k", "IdNestedLoopJoin", false),//
+          new Read("UNWIND ['" + allowed + "'] AS k MATCH (n:Q) WHERE elementId(n) = k", "IdNestedLoopJoin", false),//
+          new Read("MATCH (n:T) WITH n, 1 AS k", "NodeByLabelScan", true),//
+          new Read("MATCH (n:Q) WITH n, 1 AS k", "NodeByLabelScan", false),//
+          new Read("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[:R]->(n:T)", "Expand", true),//
+          new Read("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[:R]->(n:A)", "Expand", false)))
+        for (final String write : new String[] { "SET n.x = k RETURN n.name", "CREATE (:N {id: 5, name: n.name}) RETURN n.name",
+            "DETACH DELETE n RETURN k" }) {
+          final String query = read.clauses() + " " + write;
+          // a CALL ahead of the MATCH keeps the statement on the steps
+          final String onTheSteps = "CALL { RETURN 1 AS one } " + query;
+          DatabaseContext.INSTANCE.getContext(restricted.getDatabasePath()).setCurrentUser(null);
+          assertThat(explain(restricted, query)).as(query).contains(read.operator());
+          assertThat(explain(restricted, onTheSteps)).as(query).contains("Using Traditional Execution");
+
+          final List<String> answer = answer(restricted, user, query);
+          assertThat(answer).as(query).isEqualTo(answer(restricted, user, onTheSteps));
+          assertThat(answer.getFirst().startsWith("refused")).as("%s: %s", query, answer.getFirst()).isEqualTo(read.refused());
+        }
+    } finally {
+      DatabaseContext.INSTANCE.getContext(restricted.getDatabasePath()).setCurrentUser(null);
+      restricted.drop();
+      secured.close();
+    }
   }
 
   // What the joins of the optimizer read while the statement writes, compared with the steps
@@ -512,7 +666,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
           "right side again per row past the buffer budget");
       for (final String write : new String[] { "SET n.v = coalesce(n.v, 0) + k", "SET n += {v: coalesce(n.v, 0) + k}", "REMOVE n.name",
           "MERGE (n)-[:S]->(q:N {id: 7})" })
-        assertSegmentsAgree(smallBudget, read + " " + write);
+        assertPathsAgree(smallBudget, read + " " + write);
       for (final String write : new String[] { "CREATE (:U {id: k % 4})", "SET n:T", "WITH k, n WHERE n.v IS NULL SET n.v = k" })
         assertVerdict(Verdict.BOTH_FAILED, smallBudget, read + " " + write);
     }
@@ -534,7 +688,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
       assertPlan(read, read.contains("m.id") ? "ValueHashJoin" : "CartesianProduct", "one input row");
       for (final String write : new String[] { "SET n.v = coalesce(n.v, 0) + m.id", "SET n.id = n.id + 1 RETURN count(*)",
           "CREATE (:U {id: 2}) RETURN count(*)", "MERGE (n)-[:S]->(q:N {id: 7})", "DETACH DELETE n RETURN count(*)" })
-        assertSegmentsAgree(manyNodes, read + " " + write);
+        assertPathsAgree(manyNodes, read + " " + write);
     }
   }
 
@@ -549,12 +703,13 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
       });
     };
     for (final String read : new String[] { "UNWIND [1, 2, 1] AS k MATCH (n:C {k1: k})", "UNWIND [1, 2] AS k MATCH (n:C {k1: 1})" })
-      for (final String write : new String[] { "SET n.k2 = n.k2 + 1000", "SET n.k2 = 1000 - n.k2 RETURN k, n.name", "SET n += {k2: k}",
+      // the first write turns the entries round, so a node served twice gets its old key back and the statement ends
+      for (final String write : new String[] { "SET n.k2 = 1000 - n.k2 RETURN k, n.name", "SET n.k2 = n.k2 + 1000", "SET n += {k2: k}",
           "REMOVE n.k2" })
-        assertSegmentsAgree(manyKeys, read + " " + write);
+        assertPathsAgree(manyKeys, read + " " + write);
     // the map of the row holds the key looked up, so nothing keeps the write behind the read
-    assertSegmentsAgree(manyKeys, "UNWIND [{k1: 1, k2: 500}, {k1: 1, k2: 600}] AS r MATCH (n:C {k1: r.k1}) SET n += r");
-    assertSegmentsAgree(manyKeys, "UNWIND [{k1: 1}, {k1: 1}, {k1: 2}] AS r MATCH (n:C {k1: r.k1}) SET n = r");
+    assertPathsAgree(manyKeys, "UNWIND [{k1: 1, k2: 500}, {k1: 1, k2: 600}] AS r MATCH (n:C {k1: r.k1}) SET n += r");
+    assertPathsAgree(manyKeys, "UNWIND [{k1: 1}, {k1: 1}, {k1: 2}] AS r MATCH (n:C {k1: r.k1}) SET n = r");
   }
 
   /** The seek of several types reads the whole key alone: a prefix walks the types. */
@@ -564,7 +719,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         "MATCH (n {id: k % 4})", "MATCH (n:T) WHERE n.id IN [k % 4, k % 3 + 1]" })
       for (final String write : new String[] { "SET n.k2 = 1", "SET n.k2 = n.k2 + 10 RETURN k, n.name", "SET n.k1 = n.k1 + 1 RETURN k",
           "SET n.v = coalesce(n.v, 0) + k", "CREATE (:T {k1: k % 3, k2: 1}) RETURN count(*)", "DELETE n RETURN k" })
-        assertSegmentsAgree(CypherMatchInputRowsWriteTest::withoutRelationships, "UNWIND range(1, 250) AS k " + read + " " + write);
+        assertPathsAgree(CypherMatchInputRowsWriteTest::withoutRelationships, "UNWIND range(1, 250) AS k " + read + " " + write);
   }
 
   /** A key the index cannot be asked with walks the label for that row, as a row does whose index went stale. */
@@ -574,7 +729,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     assertPlan(read, "IndexNestedLoopJoin(n:T)");
     for (final String write : new String[] { "SET n.v = n.v + 1", "SET n.id = n.id + 10 RETURN n.name",
         "CREATE (:T {name: 'new'}) RETURN count(*)", "DELETE n RETURN k", "SET n:L RETURN n.name" })
-      assertSegmentsAgree(CypherMatchInputRowsWriteTest::fixture, read + " " + write);
+      assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, read + " " + write);
   }
 
   /** The rows a join buffered hold the nodes as they were before the clauses behind it wrote them for the rows before. */
@@ -584,7 +739,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         "UNWIND range(1, 50) AS k MATCH (n:U {id: k % 4}), (m:U)", "UNWIND range(1, 250) AS k MATCH (n:T {id: k % 4}), (m:U {id: k % 3})" })
       for (final String write : new String[] { "SET n.v = coalesce(n.v, 0) + k", "SET m.v = coalesce(m.v, 0) + k RETURN k, n.v, m.v",
           "CREATE (:N {id: n.id}) SET n.v = coalesce(n.v, 0) + 1", "CREATE (n)-[:S]->(:N) SET n.v = COUNT { (n)-[:S]->() }" })
-        assertSegmentsAgree(CypherMatchInputRowsWriteTest::fixture, read + " " + write);
+        assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, read + " " + write);
   }
 
   /** Past 10,000 rows a buffer holds the addresses of the nodes, when the statement only adds, and reads them again. */
@@ -598,8 +753,8 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
           db.newVertex("U").set("id", 10 + i).set("name", "u").save();
       });
     };
-    assertSegmentsAgree(manyNodes, "UNWIND [1, 2] AS k MATCH (n:U) CREATE (n)-[:S {n: k}]->(:N {id: n.id})");
-    assertSegmentsAgree(manyNodes, "UNWIND [1, 2] AS k MATCH (n:U) SET n.v = coalesce(n.v, 0) + k");
+    assertPathsAgree(manyNodes, "UNWIND [1, 2] AS k MATCH (n:U) CREATE (n)-[:S {n: k}]->(:N {id: n.id})");
+    assertPathsAgree(manyNodes, "UNWIND [1, 2] AS k MATCH (n:U) SET n.v = coalesce(n.v, 0) + k");
   }
 
   /**
@@ -636,7 +791,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         // one hop, with a relationship no clause reads and with one of any length
         "UNWIND [1, 2] AS k MATCH (a:A)-[r:R]->(n) WHERE a.id > 9 SET a.v = n.v + k RETURN a.v, n.v",
         "MATCH (a:A) WHERE a.id > 9 WITH a, 1 AS k MATCH (a)-[:R*1..2]->(n) SET a.v = 7 RETURN DISTINCT a.v, n.id" }) {
-      final Outcome outcome = BothPaths.compareWritesBySegments(withView, CypherMatchInputRowsWriteTest::chain, query, Map.of());
+      final Outcome outcome = BothPaths.compareWrites(withView, CypherMatchInputRowsWriteTest::chain, query, Map.of());
       softly.assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(Verdict.AGREE);
     }
     softly.assertAll();
@@ -648,7 +803,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})", "MATCH (n:U) WHERE n.id = k % 4" })
       for (final String write : new String[] { "WITH n, k DELETE n RETURN count(*)", "WITH n AS m, k DETACH DELETE m RETURN k",
           "WITH n, k DELETE n CREATE (:N {id: k})", "WITH n, k UNWIND [1] AS x DELETE n RETURN count(*)" })
-        assertThat(BothPaths.compareWritesBySegments(CypherMatchInputRowsWriteTest::withoutRelationships,
+        assertThat(BothPaths.compareWrites(CypherMatchInputRowsWriteTest::withoutRelationships,
             "UNWIND range(1, 250) AS k " + read + " " + write, Map.of()).verdict()).as(read + " " + write).isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 
@@ -657,12 +812,13 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
   void aWriteInABodyKeepsTheSteps() {
     for (final String write : new String[] { "FOREACH (x IN [n] | DETACH DELETE x) RETURN k", "CALL (n) { DETACH DELETE n } RETURN k",
         "SET n.x = own.body(k)" })
-      assertThat(BothPaths.compareWritesBySegments(CypherMatchInputRowsWriteTest::fixture,
+      assertThat(BothPaths.compareWrites(CypherMatchInputRowsWriteTest::fixture,
           "UNWIND range(1, 250) AS k MATCH (n:U {id: k % 4}) " + write, Map.of()).verdict()).as(write).isEqualTo(Verdict.NOT_OPTIMIZED);
   }
 
   /**
-   * The rows of a statement and what it changes in the graph, then the comparison of the two paths, each on a graph of its own.
+   * The rows of a statement and what it changes in the graph, then the comparison of the two paths, each on a graph of its own: the
+   * optimizer plans the statement, and answers as the steps.
    *
    * @param changes a line with a minus for each node or relationship as it was, with a plus as it is now
    */
@@ -670,7 +826,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     final List<String> before = graph();
     database.transaction(() -> assertThat(run(query)).as(query).containsExactlyInAnyOrderElementsOf(rows));
     assertThat(changes(before, graph())).as(query).containsExactlyInAnyOrder(changes);
-    assertPaths(query);
+    assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
   }
 
   /** A statement that fails with the message given, and leaves the graph as it was. */
@@ -678,33 +834,52 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     final List<String> before = graph();
     assertThatThrownBy(() -> database.transaction(() -> run(query))).as(query).hasStackTraceContaining(message);
     assertThat(changes(before, graph())).as(query).isEmpty();
-    assertPaths(query);
+    assertVerdict(Verdict.BOTH_FAILED, CypherMatchInputRowsWriteTest::fixture, query);
   }
 
-  /** The optimizer does not plan these statements yet: the comparison is with the plans they get once it does. */
-  private static void assertPaths(final String query) {
-    final Outcome outcome = BothPaths.compareWrites(CypherMatchInputRowsWriteTest::fixture, query, Map.of());
-    assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(Verdict.NOT_OPTIMIZED);
-    final Outcome bySegments = BothPaths.compareWritesBySegments(CypherMatchInputRowsWriteTest::fixture, query, Map.of());
-    assertThat(bySegments.verdict()).as("%s: %s", query, bySegments.detail())
-        .isIn(Verdict.AGREE, Verdict.COUNT_ONLY, Verdict.BOTH_FAILED);
-  }
-
-  /** The segments of the statement run on the optimizer return the rows of the steps and leave the same graph. */
-  private static void assertSegmentsAgree(final Consumer<Database> fixture, final String query) {
+  /** The statement returns on the optimizer the rows of the steps, and leaves the same graph. */
+  private static void assertPathsAgree(final Consumer<Database> fixture, final String query) {
     assertVerdict(Verdict.AGREE, fixture, query);
   }
 
   private static void assertVerdict(final Verdict verdict, final Consumer<Database> fixture, final String query) {
-    final Outcome outcome = BothPaths.compareWritesBySegments(fixture, query, Map.of());
+    final Outcome outcome = BothPaths.compareWrites(fixture, query, Map.of());
     assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(verdict);
   }
 
   /** The plan of a pattern, read from a statement that only returns it. */
   private void assertPlan(final String read, final String... operators) {
-    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + read + " RETURN n")) {
-      assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(read).contains(operators);
+    assertThat(explain(database, read + " RETURN n")).as(read).contains(operators);
+  }
+
+  private static String explain(final Database database, final String query) {
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
     }
+  }
+
+  /** What a user gets for a statement, its rows or its refusal, then the graph it left, all of which is taken back. */
+  private static List<String> answer(final Database database, final SecurityDatabaseUser user, final String query) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    context.setCurrentUser(user);
+    final List<String> answer = new ArrayList<>();
+    database.begin();
+    try {
+      try {
+        final List<String> rows = run(database, query);
+        Collections.sort(rows);
+        answer.add("rows " + rows);
+      } catch (final SecurityException e) {
+        answer.add("refused " + e.getMessage());
+      }
+      context.setCurrentUser(null);
+      final List<String> graph = graph(database);
+      Collections.sort(graph);
+      answer.addAll(graph);
+    } finally {
+      database.rollback();
+    }
+    return answer;
   }
 
   private static List<String> rows(final String... rows) {
@@ -713,6 +888,10 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
 
   /** Runs a statement and returns its rows, each one as its values joined by a dash, in the order of its columns, a node as its line. */
   private List<String> run(final String query) {
+    return run(database, query);
+  }
+
+  private static List<String> run(final Database database, final String query) {
     final List<String> rows = new ArrayList<>();
     try (final ResultSet rs = database.command("opencypher", query)) {
       while (rs.hasNext()) {
@@ -740,6 +919,10 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
 
   /** A line for each node, its labels and properties, and for each relationship, its type and properties between the names of its ends. */
   private List<String> graph() {
+    return graph(database);
+  }
+
+  private static List<String> graph(final Database database) {
     final List<String> lines = new ArrayList<>();
     database.getSchema().getTypes().forEach(type -> {
       for (final Iterator<Record> records = database.iterateType(type.getName(), false); records.hasNext(); ) {

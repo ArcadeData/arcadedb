@@ -123,7 +123,7 @@ public class CypherExecutionPlanner {
     final LegacyRoute route = legacyRoute();
     final CypherPlanningObserver observer = CypherPlanningObserver.installed();
     if (plansBySegments(route))
-      // Each run of MATCH clauses of a statement that only reads and has a MATCH after another clause is planned on its own (#15769):
+      // Each run of MATCH clauses of a statement with a MATCH, or a write, after another clause is planned on its own (#15769, #15799):
       // the plan holds one per run the optimizer plans, the others keep their steps. No fallback: a failure of the optimizer on a run
       // it owns is the answer to the statement
       physicalPlan = optimizeSegments(observer);
@@ -153,31 +153,16 @@ public class CypherExecutionPlanner {
   }
 
   /**
-   * Whether the statement is planned by its runs of MATCH clauses (#15769): it only reads, and the gate refused it for a MATCH after
-   * another clause. Or for a pattern of its MATCH clauses, taken all together, that shares no node with the others, where the order
-   * of its clauses alone would have refused it for that: connected is a property of the patterns of one run, which
-   * {@link #segmentRoute} judges for each run on its own. A statement refused for the shape of one of its clauses (an OPTIONAL
-   * MATCH, a path variable, ...) keeps its steps, every run of it.
+   * Whether the statement is planned by its runs of MATCH clauses (#15769, #15799): the gate refused it for the order of its clauses,
+   * a MATCH after another clause or a write after one that makes rows. Or for a pattern of its MATCH clauses, taken all together,
+   * that shares no node with the others, where the order of its clauses alone would have refused it for that: connected is a property
+   * of the patterns of one run, which {@link #segmentRoute} judges for each run on its own. A statement refused for the shape of one
+   * of its clauses (an OPTIONAL MATCH, a path variable, ...) keeps its steps, every run of it.
    */
   private boolean plansBySegments(final LegacyRoute route) {
-    if (!statement.isReadOnly())
-      return plansSegmentsOfWrites() && isOrderOfSegmentsThatWrite(route == LegacyRoute.DISCONNECTED_MULTI_HOP
-          && patternRoute(statement.getMatchClauses(), false) == null ? clauseOrderRoute() : route);
-    return route == LegacyRoute.MATCH_AFTER_NON_MATCH || (route == LegacyRoute.DISCONNECTED_MULTI_HOP
-        && patternRoute(statement.getMatchClauses(), false) == null && clauseOrderRoute() == LegacyRoute.MATCH_AFTER_NON_MATCH);
-  }
-
-  /** Whether the order of its clauses is all that keeps a statement that writes from being planned by its segments. */
-  private static boolean isOrderOfSegmentsThatWrite(final LegacyRoute route) {
-    return route == LegacyRoute.MATCH_AFTER_NON_MATCH || route == LegacyRoute.WRITE_AFTER_ROW_SOURCE;
-  }
-
-  /**
-   * Whether the segments of a statement that writes are planned by the optimizer as those of a statement that only reads are: not yet
-   * (#15799). A test overrides it to run the plans they get.
-   */
-  protected boolean plansSegmentsOfWrites() {
-    return false;
+    final LegacyRoute orderRoute = route == LegacyRoute.DISCONNECTED_MULTI_HOP
+        && patternRoute(statement.getMatchClauses(), false) == null ? clauseOrderRoute() : route;
+    return orderRoute == LegacyRoute.MATCH_AFTER_NON_MATCH || orderRoute == LegacyRoute.WRITE_AFTER_ROW_SOURCE;
   }
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
@@ -228,24 +213,23 @@ public class CypherExecutionPlanner {
 
   /**
    * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted only
-   * for a statement planned by its segments (see {@link #plansBySegments}). A segment
-   * moves when the statement only reads, the clauses before it are MATCH, WITH, UNWIND or LOAD CSV (whose bindings
-   * {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's patterns, it names no relationship
-   * or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
+   * for a statement planned by its segments (see {@link #plansBySegments}). A segment moves when the clauses before it are MATCH, WITH,
+   * UNWIND or LOAD CSV (whose bindings {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's
+   * patterns, and it names no relationship or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
    * bounded by a range or a STARTS WITH the input row gives on a property an ordered index covers
    * ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
-   * A segment of a statement that writes in a body stays on the steps too ({@link LegacyRoute#WRITES_IN_A_BODY}), and so does one a
-   * DELETE behind a WITH may take nodes or relationships from while it is read ({@link LegacyRoute#DELETE_BEHIND_A_WITH}).
+   * In a statement that writes (#15799) a segment after a write stays on the steps ({@link LegacyRoute#MATCH_AFTER_WRITE}), and so do
+   * one whose rows reach a write in a body ({@link LegacyRoute#WRITES_IN_A_BODY}) and one a DELETE behind a WITH may take nodes or
+   * relationships from while it is read ({@link LegacyRoute#DELETE_BEHIND_A_WITH}).
    * A segment this method gives to the optimizer has no fallback: what the optimizer throws on it reaches the user.
    */
   public LegacyRoute segmentRoute(final MatchSegment segment) {
-    if (!statement.isReadOnly() && !plansSegmentsOfWrites())
-      return LegacyRoute.STATEMENT_WRITES;
-
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses != null)
       for (int i = 0; i < segment.firstClause() && i < clauses.size(); i++) {
         final ClauseEntry.ClauseType type = clauses.get(i).getType();
+        if (MUTATING_CLAUSES.contains(type))
+          return LegacyRoute.MATCH_AFTER_WRITE;
         if (type != ClauseEntry.ClauseType.MATCH && type != ClauseEntry.ClauseType.WITH && type != ClauseEntry.ClauseType.UNWIND
             && type != ClauseEntry.ClauseType.LOAD_CSV)
           return LegacyRoute.CALL_OR_FOREACH;

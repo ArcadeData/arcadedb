@@ -109,6 +109,22 @@ class CypherPlanningObserverTest extends TestHelper {
     assertThat(events).containsExactly("segment 1:null:UNREPRESENTABLE_LABEL_SET", "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
+  /** The runs of a statement that writes are planned too (#15799), up to its first write. */
+  @Test
+  void hearsTheRouteOfEachRunOfAStatementThatWrites() {
+    write("UNWIND [0, 1] AS x MATCH (c:A {id: x}) SET c.w = x WITH c MATCH (c)-[:R]->(d) RETURN d");
+    assertThat(events).containsExactly("segment 1:null:null", "segment 4:MATCH_AFTER_WRITE:null", "routed:null:null:true");
+
+    events.clear();
+    write("MATCH (a:A) WITH a SET a.w = 1");
+    assertThat(events).containsExactly("segment 0:null:null", "routed:null:null:true");
+
+    // none of its runs planned, the statement keeps the gate's route
+    events.clear();
+    write("UNWIND [0] AS x MATCH (c:A {id: x}) WITH c DETACH DELETE c");
+    assertThat(events).containsExactly("segment 1:DELETE_BEHIND_A_WITH:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+  }
+
   /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */
   @Test
   void aRangeFromTheInputRowNamesItsRoute() {
@@ -166,6 +182,16 @@ class CypherPlanningObserverTest extends TestHelper {
     final List<Object> observed = rows(query);
     CypherPlanningObserver.install(null);
     assertThat(rows(query)).isEqualTo(observed).hasSize(3);
+  }
+
+  /** Runs a statement that writes, and takes back what it wrote. */
+  private void write(final String query) {
+    database.begin();
+    try {
+      database.command("opencypher", query).close();
+    } finally {
+      database.rollback();
+    }
   }
 
   private List<Object> rows(final String query) {

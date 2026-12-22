@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
@@ -117,7 +118,7 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a statement that writes
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) SET b.x = 1",
-            List.of(segment(0, 0, 1, Set.of(), LegacyRoute.STATEMENT_WRITES), segment(2, 2, 1, Set.of("a"), LegacyRoute.STATEMENT_WRITES))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a relationship an earlier clause bound
         Arguments.of("MATCH (a:A)-[r:R]->(b) WITH r MATCH ()-[r]->(c) RETURN c",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), LegacyRoute.RELATIONSHIP_BOUND_BEFORE))),//
@@ -154,7 +155,7 @@ class MatchSegmentTest extends TestHelper {
     }
   }
 
-  /** The routes the segments of a statement that writes get once they are planned (#15799). */
+  /** The route of the first segment of a statement that writes (#15799). */
   static Stream<Arguments> routesOfAWrite() {
     return Stream.of(//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = k", null),//
@@ -180,6 +181,10 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, count(*) AS c DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n ORDER BY n.id DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k})-[:R]->(b) WITH n DETACH DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) MERGE (:B {id: k}) MERGE (:C {id: k})", null),//
+        // what keeps a segment of a statement that only reads on the steps keeps these too
+        Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
+        Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", LegacyRoute.PATH_VARIABLE),//
         Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
   }
 
@@ -187,17 +192,17 @@ class MatchSegmentTest extends TestHelper {
   @MethodSource("routesOfAWrite")
   void segmentsOfAStatementThatWrites(final String query, final LegacyRoute route) {
     final CypherStatement statement = parse(query);
-    final CypherExecutionPlanner planner = new CypherExecutionPlanner((DatabaseInternal) database, statement, Map.of(),
-        new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance())), query) {
-      @Override
-      protected boolean plansSegmentsOfWrites() {
-        return true;
-      }
-    };
-    final MatchSegment segment = MatchSegment.of(statement).getFirst();
-    assertThat(planner.segmentRoute(segment)).as(query).isEqualTo(route);
-    // the ordinary planner keeps every one of them on the steps
-    assertThat(planner(statement, query).segmentRoute(segment)).as(query).isEqualTo(LegacyRoute.STATEMENT_WRITES);
+    assertThat(planner(statement, query).segmentRoute(MatchSegment.of(statement).getFirst())).as(query).isEqualTo(route);
+  }
+
+  /** A segment reads for each input row what a write before it left for that row: it keeps the steps, and the segment before does not. */
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE (:B {id: a.id})", "MERGE (:B {id: a.id})", "SET a.x = 1", "REMOVE a.x", "DELETE a", "DETACH DELETE a" })
+  void aSegmentAfterAWriteKeepsTheSteps(final String write) {
+    final String query = "UNWIND [1] AS k MATCH (a:A {id: k}) " + write + " WITH k MATCH (b:B {id: k}) RETURN b";
+    final CypherStatement statement = parse(query);
+    assertThat(MatchSegment.of(statement).stream().map(planner(statement, query)::segmentRoute).toList()).as(query)
+        .containsExactly(null, LegacyRoute.MATCH_AFTER_WRITE);
   }
 
   @Test
