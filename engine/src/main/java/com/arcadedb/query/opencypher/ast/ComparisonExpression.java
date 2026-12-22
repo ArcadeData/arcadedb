@@ -219,11 +219,17 @@ public class ComparisonExpression implements BooleanExpression {
     // ordering stays consistent with id() / RID natural order. Only the RID-string form is coerced -
     // numeric strings are ambiguous and treating them as ids would break the Cypher TCK invariant
     // that 5 = "5" returns false. The text stands for that long, compared as any number is: a FLOAT is not
-    // truncated first, which made 1.5 equal to the id 1 (issue #11933).
-    if (left instanceof Number && right instanceof String rightStr && RID.is(rightStr))
-      return compareValuesTernary(left, IdFunction.encodeRidAsLong(new RID(rightStr)));
-    if (left instanceof String leftStr && right instanceof Number && RID.is(leftStr))
-      return compareValuesTernary(IdFunction.encodeRidAsLong(new RID(leftStr)), right);
+    // truncated first, which made 1.5 equal to the id 1 (issue #11933). A RID no id can encode stands for no
+    // number: it is a text like any other, and falls through to the comparison of two types (issue #15795).
+    if (left instanceof Number && right instanceof String rightStr) {
+      final Long id = IdFunction.encodeRidTextAsLong(rightStr);
+      if (id != null)
+        return compareValuesTernary(left, id);
+    } else if (left instanceof String leftStr && right instanceof Number) {
+      final Long id = IdFunction.encodeRidTextAsLong(leftStr);
+      if (id != null)
+        return compareValuesTernary(id, right);
+    }
 
     // Graph entities compare by record identity even when different implementations represent them.
     // This is common when a Graph Analytical View vertex is compared with a regular OLTP vertex (#6010).

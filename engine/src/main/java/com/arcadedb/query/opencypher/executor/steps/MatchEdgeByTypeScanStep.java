@@ -90,6 +90,8 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
 
   private boolean started;
   private boolean servedInParallel;
+  /** Told when this step scans in parallel, null when nobody asked. */
+  private Runnable onParallelScan;
   /** The rows of the parallel scan a result set of this step is reading, null when none is open. */
   private ResultSet openParallelRows;
 
@@ -272,9 +274,25 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
    */
   @Override
   public String parallelVariable() {
+    return parallelVariable(direction, edgeTypes, relationshipVariable, sourceVariable);
+  }
+
+  /** {@link #parallelVariable()} of a step that scans {@code pattern}. */
+  public static String parallelVariable(final Pattern pattern) {
+    return parallelVariable(pattern.direction(), pattern.edgeTypes(), pattern.relationshipVariable(), pattern.sourceVariable());
+  }
+
+  private static String parallelVariable(final Direction direction, final List<String> edgeTypes,
+      final String relationshipVariable, final String sourceVariable) {
     if (direction == Direction.BOTH || edgeTypes.size() != 1)
       return null;
     return relationshipVariable != null ? relationshipVariable : sourceVariable;
+  }
+
+  /** Has {@code listener} told when this step scans in parallel, on the thread that plans the scan. */
+  public MatchEdgeByTypeScanStep onParallelScan(final Runnable listener) {
+    onParallelScan = listener;
+    return this;
   }
 
   @Override
@@ -332,6 +350,8 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
     final BooleanExpression rowFilter = extra;
     final ParallelRecordScan scan = ParallelRecordScan.plan(context, edgeTypes.getFirst(), () -> new EdgeRows(rowFilter));
     servedInParallel = scan != null;
+    if (servedInParallel && onParallelScan != null)
+      onParallelScan.run();
     return scan;
   }
 
