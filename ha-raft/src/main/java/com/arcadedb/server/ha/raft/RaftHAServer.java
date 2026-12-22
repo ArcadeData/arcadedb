@@ -2830,6 +2830,25 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
   }
 
+  /**
+   * Called by the database wrapper for every database the server opens (issue #14339): on the leader, the open creates again the
+   * indexes a truncate dropped and did not create again, which the leadership hook could not because the database was not open when
+   * it ran. On another node it does nothing: the leader creates them through the replicated schema.
+   */
+  void recoverPendingIndexRebuildsOfOpenedDatabase(final String databaseName, final DatabaseInternal database) {
+    final ArcadeStateMachine sm = getStateMachine();
+    if (raftServer == null || shutdownRequested || sm == null)
+      return;
+    try {
+      sm.recoverPendingIndexRebuildsOfOpenedDatabase(databaseName, database);
+    } catch (final RuntimeException e) {
+      // The open itself must not fail for the recovery: the next leader, or REBUILD INDEX, creates the indexes
+      LogManager.instance().log(this, Level.WARNING,
+          "Cannot schedule the creation of the indexes a truncate dropped in database '%s' after its open: REBUILD INDEX creates "
+              + "them: %s", e, databaseName, e.getMessage());
+    }
+  }
+
   /** The bootstrap election, or {@code null} before the Raft server has started. */
   BootstrapElection getBootstrapElection() {
     return bootstrapElection;

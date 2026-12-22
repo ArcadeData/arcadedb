@@ -22,7 +22,9 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
@@ -494,6 +496,16 @@ public class TruncateTypeStatement extends DDLStatement {
     for (final PendingIndexRebuild def : indexDefs)
       indexNames.add(def.name());
 
+    // One truncate, one leader (issue #14339): the statement is bound to the leadership session it drops the indexes in, until its last
+    // batch. A leader that stepped down while alive would otherwise go on committing deletes through the next leader, under the
+    // indexes that leader rebuilds from the definitions kept below (#4352). Taken BEFORE the drop, so a session that ended in
+    // between is seen by the first check
+    final DatabaseInternal served = ((DatabaseInternal) db).getEmbedded().getWrappedDatabaseInstance();
+    final long term = served.getLeadershipTerm();
+    if (term < 0)
+      throw new NeedRetryException("TRUNCATE TYPE '" + typeName.getStringValue() + "' was not run: this node does not lead the "
+          + "cluster, or its Raft term cannot be read. Nothing was deleted. Please retry");
+
     FailPoints.hit(FailPoints.TRUNCATE_BEFORE_CLAIM);
     try (final LocalSchema.TruncateClaim claim = localSchema.truncateRunning(indexNames)) {
       // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
@@ -504,6 +516,8 @@ public class TruncateTypeStatement extends DDLStatement {
 
       final RuntimeException failure = TruncateRecordDeleter.deleteAllInOwnTransaction(db, batchSize,
           callback -> db.scanType(typeName.getStringValue(), polymorphic, callback::test),
+          // right after the drop, and before every batch commit: the leadership session is still the one the drop was made in
+          () -> checkStillLeading(served, term),
           // a batch is committed and the next one has not begun
           () -> FailPoints.hit(FailPoints.TRUNCATE_AFTER_BATCH),
           deletionFailure -> rebuildIndexes(localSchema, indexDefs, deletionFailure),
@@ -513,6 +527,19 @@ public class TruncateTypeStatement extends DDLStatement {
       if (failure != null)
         throw failure;
     }
+  }
+
+  /**
+   * Refuses the next batch once this node no longer leads in the term {@code term} the truncate started in (issue #14339): it stepped
+   * down, or it lost the leadership and won it back, and another leader may have started rebuilding the indexes meanwhile. Retryable:
+   * the statement run again on the leader deletes the rest.
+   */
+  private void checkStillLeading(final DatabaseInternal served, final long term) {
+    final long current = served.getLeadershipTerm();
+    if (current != term)
+      throw new NeedRetryException("TRUNCATE TYPE '" + typeName.getStringValue() + "' stopped: this node no longer leads the cluster in "
+          + "the Raft term it started in (" + term + ", now " + (current < 0 ? "not leading" : current) + "). The rest of the records "
+          + "were not deleted, and the leader rebuilds the indexes of the type. Run the statement again to delete them");
   }
 
   /**
