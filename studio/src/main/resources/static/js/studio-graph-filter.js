@@ -170,6 +170,14 @@ function graphFilterSetHidden(ele, hidden) {
   if (hidden && ele.selected()) ele.unselect();
 }
 
+// A record's own properties come before the system ones (@rid, @cat, ...), so the condition form starts on a real property.
+function graphFilterPropertyOrder(a, b) {
+  const aSystem = a.startsWith("@");
+  const bSystem = b.startsWith("@");
+  if (aSystem !== bSystem) return aSystem ? 1 : -1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 // What is on the canvas, by type: {vertexTypes: [...], edgeTypes: [...]} sorted by name, each entry
 // {type, edge, loaded, visible, properties: [{name, numeric}]}. `numeric` is true when every non-null value of that
 // property on the loaded elements of the type is a number, which picks the default operator of the condition form.
@@ -208,7 +216,7 @@ function graphFilterInventory(cy) {
     .forEach(function (type) {
       const entry = byType[type];
       const properties = Object.keys(entry.props)
-        .sort()
+        .sort(graphFilterPropertyOrder)
         .map(function (name) {
           return { name: name, numeric: entry.props[name].valued && entry.props[name].numeric };
         });

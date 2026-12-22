@@ -329,6 +329,18 @@ test("a property is numeric only when all its non-null values are numbers", () =
   }
 });
 
+test("the properties of a type list the record's own ones before the system ones (@rid, @cat)", () => {
+  const page = buildPage();
+  const cy = cytoscape({ headless: true, styleEnabled: true });
+  try {
+    cy.add({ group: "nodes", data: { id: "a", type: "T", properties: { "@cat": "v", "@rid": "#1:0", zeta: 1, alpha: 2 } } });
+    const names = page.graphFilterInventory(cy).vertexTypes[0].properties.map((p) => p.name);
+    assert.deepEqual(names, ["alpha", "zeta", "@cat", "@rid"]);
+  } finally {
+    cy.destroy();
+  }
+});
+
 test("value matching: contains is case-insensitive, comparisons are numeric, null never matches", () => {
   const page = buildPage();
   const m = page.graphFilterValueMatches;
