@@ -86,6 +86,8 @@ public final class DistinctKeySeek implements Iterator<Identifiable> {
    * as in {@code NodeIndexSeek}. Null when a concurrent DDL dropped or rebuilt the index before the first cursor opened,
    * for the scan to answer; once records have been returned, such a failure surfaces as it does on the optimizer path. Null too for
    * a DOUBLE or FLOAT key of a DECIMAL index with no key order (a hash index), which cannot read the keys around it (#15794).
+   * A list holding such a key on an ordered index is not read against one committed state: each key is sought as the caller pulls, as
+   * {@code NodeIndexSeek} reads a widened seek.
    *
    * @param keys at least one key
    */
