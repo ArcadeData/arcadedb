@@ -192,12 +192,14 @@ public final class PendingIndexRebuild {
 
   /**
    * Whether {@code type} is the type this definition was taken from, and not one created under its name since: it holds a bucket the
-   * dropped index covered. True for a definition that does not name its buckets.
+   * dropped index covered. True for a definition that does not name its buckets. The buckets of the subtypes count: the index of a
+   * type covers them, and a type with no bucket of its own names only theirs. A type created under the name since has buckets of its
+   * own and subtypes of its own, with ids none of the dropped index had
    */
   public boolean isOfType(final DocumentType type) {
     if (typeBucketIds.length == 0)
       return true;
-    final List<Integer> bucketIds = type.getBucketIds(false);
+    final List<Integer> bucketIds = type.getBucketIds(true);
     for (final int bucketId : typeBucketIds)
       if (bucketIds.contains(bucketId))
         return true;

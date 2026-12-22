@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
@@ -939,6 +940,29 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(localSchema().getType("Doc").getAllIndexes(false)).as("nothing attached to the new type").isEmpty();
     assertThat(localSchema().getPendingIndexRebuilds()).as("discarded").isEmpty();
     assertThat(logged).anyMatch(line -> line.contains("Doc[k]") && line.contains("not the one it was taken from"));
+  }
+
+  /**
+   * A parent with no bucket of its own still has an index, over the buckets of its subtypes: the definition names those buckets and
+   * belongs to the parent all the same. It was compared with the parent's own buckets only, found to be of another type, and
+   * discarded.
+   */
+  @Test
+  void theIndexOfAParentWithNoBucketIsRebuiltAfterATruncate() {
+    database.command("sql", "CREATE DOCUMENT TYPE Parent BUCKETS 0");
+    database.command("sql", "CREATE PROPERTY Parent.k STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Child EXTENDS Parent");
+    database.command("sql", "CREATE INDEX ON Parent (k) UNIQUE");
+    database.transaction(() -> database.command("sql", "INSERT INTO Child SET k = 'a'"));
+    assertThat(database.getSchema().getType("Parent").getBucketIds(false)).isEmpty();
+
+    database.command("sql", "TRUNCATE TYPE Parent POLYMORPHIC UNSAFE");
+
+    assertThat(localSchema().getPendingIndexRebuilds()).isEmpty();
+    assertThat(database.getSchema().getType("Parent").getAllIndexes(false)).extracting(TypeIndex::getName).containsExactly("Parent[k]");
+    database.transaction(() -> database.command("sql", "INSERT INTO Child SET k = 'b'"));
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO Child SET k = 'b'")))
+        .as("the UNIQUE constraint is back").isInstanceOf(DuplicatedKeyException.class);
   }
 
   /** The same type keeps its definitions through a rename: its buckets are the ones they name. */
