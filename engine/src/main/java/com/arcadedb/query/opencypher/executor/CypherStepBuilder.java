@@ -969,7 +969,7 @@ final class CypherStepBuilder {
         // A run of MATCH clauses the optimizer planned on its own (#15769) is one step, put in the place of its first clause's steps
         final PhysicalPlan segmentPlan = segmentPlans ? physicalPlan.getSegment(entryIndex) : null;
         if (segmentPlan != null) {
-          final OptimizedSegmentStep segmentStep = new OptimizedSegmentStep(segmentPlan, entryIndex, context);
+          final OptimizedSegmentStep segmentStep = new OptimizedSegmentStep(segmentPlan, entryIndex, !statement.isReadOnly(), context);
           if (currentStep != null)
             segmentStep.setPrevious(currentStep);
           currentStep = segmentStep;

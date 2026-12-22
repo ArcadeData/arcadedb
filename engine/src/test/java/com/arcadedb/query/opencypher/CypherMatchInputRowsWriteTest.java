@@ -591,6 +591,68 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     }
   }
 
+  /**
+   * The input rows are read to their end whether or not the pattern matches anything, so an error of one of them refuses the
+   * statement: nothing of what the clauses behind the MATCH create stays.
+   */
+  @Test
+  void anErrorOfTheInputRowsIsRaisedWhenNothingMatches() {
+    final String[][] inputs = { { "LOAD CSV WITH HEADERS FROM 'file:///no/such/file15799.csv' AS row WITH toInteger(row.id) AS k", "file15799" },
+        { "UNWIND [1, 0] AS d WITH 1 / d AS k", "/ by zero" },
+        { "UNWIND range(1, 300) AS i WITH 1 / (250 - i) AS k", "/ by zero" },
+        { "MATCH (t:T) WITH 1 / (t.id - 2) AS k", "/ by zero" } };
+    for (final String[] input : inputs)
+      for (final String read : new String[] {
+          "MATCH (m:N {id: k})", "MATCH (m:N)", "MATCH (m:T {id: 77})", "MATCH (m:U {id: 77})", "MATCH (m:T) WHERE false",
+          "MATCH (m:T {id: k}) WHERE 1 = 2", "MATCH (m:N)-[:R]->(o)", "MATCH (m:T), (o:N)", "MATCH (m:T) MATCH (o:N {id: k})",
+          // an index asked for the key of each row reads them all by itself
+          "MATCH (m:T {id: k})" })
+        for (final String write : new String[] { "SET m.x = 1", "WITH count(*) AS c CREATE (:U {id: 100 + c})" })
+          assertRefused(input[0] + " " + read + " " + write, input[1]);
+    assertRefused("LOAD CSV WITH HEADERS FROM 'file:///no/such/file15799.csv' AS row MATCH (m:N {id: toInteger(row.id)}) SET m.x = 1",
+        "file15799");
+  }
+
+  /** A run that ends early lets the runs before it reach the end of their input too. */
+  @Test
+  void anErrorOfTheInputRowsIsRaisedThroughSeveralRuns() {
+    for (final String reads : new String[] { "MATCH (m:N {id: k}) WITH m, k MATCH (o:T {id: k})", "MATCH (m:T) WITH m, k MATCH (o:N)",
+        "MATCH (m:T) WHERE false WITH m, k MATCH (o:N) WHERE false", "MATCH (m:T {id: 1}) WITH m, k MATCH (o:N {id: k}) WITH m, o MATCH (p:N)" })
+      for (final String write : new String[] { "SET m.x = 1", "WITH count(*) AS c CREATE (:U {id: 100 + c})" })
+        assertRefused("UNWIND [1, 0] AS d WITH 1 / d AS k " + reads + " " + write, "/ by zero");
+  }
+
+  /**
+   * A LIMIT that stops reading before the run ends leaves the rest of its input unread. The steps read a batch of rows ahead, so they
+   * may meet an error the optimizer does not reach; never the other way round.
+   */
+  @Test
+  void aLimitReadsNoMoreOfTheInputThanTheSteps() {
+    for (final String input : new String[] { "UNWIND [1, 2, 0] AS d WITH 1 / d AS k", "UNWIND range(1, 400) AS i WITH 1 / (350 - i) + i AS k" })
+      for (final String read : new String[] { "MATCH (m:T {id: 1})", "MATCH (m:T)", "MATCH (m:N)", "MATCH (m:T {id: k})", "MATCH (m:T) WHERE false" })
+        for (final String limit : new String[] { "WITH m LIMIT 0", "WITH m LIMIT 1", "WITH m LIMIT 2", "WITH m, k LIMIT 1 MATCH (o:N)" }) {
+          final String query = input + " " + read + " " + limit + " SET m.x = 1";
+          final Outcome outcome = BothPaths.compareWrites(CypherMatchInputRowsWriteTest::fixture, query, Map.of());
+          assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail())
+              .isIn(Verdict.AGREE, Verdict.COUNT_ONLY, Verdict.BOTH_FAILED, Verdict.LEGACY_FAILED);
+        }
+  }
+
+  /** The plan is reused, and what one execution read or left unread of its input says nothing about the next. */
+  @Test
+  void aReusedPlanReadsTheInputOfEachExecutionToItsEnd() {
+    final String query = "UNWIND $rows AS d WITH 1 / d AS k MATCH (m:N {id: k}) WITH count(*) AS c CREATE (:U {id: 100 + c})";
+    for (int i = 0; i < 3; i++) {
+      final List<String> before = graph();
+      assertThatThrownBy(() -> database.transaction(() -> run(query, Map.of("rows", List.of(1, 0))))).hasStackTraceContaining("/ by zero");
+      assertThat(changes(before, graph())).isEmpty();
+      database.transaction(() -> run(query, Map.of("rows", List.of(1, 2))));
+      assertThat(changes(before, graph())).containsExactly("+U{id=100}");
+    }
+    assertThat(BothPaths.compareWrites(CypherMatchInputRowsWriteTest::fixture, query, Map.of("rows", List.of(1, 0))).verdict())
+        .isEqualTo(Verdict.BOTH_FAILED);
+  }
+
   /** The rows before the error were written when it came, and nothing of the statement stays: neither on its own nor in a transaction. */
   @Test
   void anErrorAfterSomeRowsLeavesTheGraphAsItWas() {
@@ -1042,9 +1104,17 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     return run(database, query);
   }
 
+  private List<String> run(final String query, final Map<String, Object> parameters) {
+    return run(database, query, parameters);
+  }
+
   private static List<String> run(final Database database, final String query) {
+    return run(database, query, Map.of());
+  }
+
+  private static List<String> run(final Database database, final String query, final Map<String, Object> parameters) {
     final List<String> rows = new ArrayList<>();
-    try (final ResultSet rs = database.command("opencypher", query)) {
+    try (final ResultSet rs = database.command("opencypher", query, parameters)) {
       while (rs.hasNext()) {
         final Result row = rs.next();
         final List<String> values = new ArrayList<>();
