@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.http.handler.openapi;
 
+import com.arcadedb.server.http.handler.OpenApiSpecGenerator;
 import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.Paths;
@@ -41,13 +42,11 @@ import java.util.Map;
 final class OpenApiContributors {
 
   /**
-   * Every contributor {@code OpenApiSpecGenerator} assembles, built fresh. Named rather than discovered so a new
-   * contributor is a deliberate addition to the sweeps rather than something they silently stop covering.
+   * Every contributor {@code OpenApiSpecGenerator} assembles, read from the generator itself. This was a hand-written copy of that
+   * list, and {@code SupportApiSpec} was never added to it: the sweeps passed without looking at it.
    */
   static List<OpenApiContributor> all() {
-    return List.of(new CoreApiSpec(), new AuthApiSpec(), new SecurityAdminApiSpec(), new AiApiSpec(),
-        new McpApiSpec(), new PluginApiSpec(), new PrometheusApiSpec(), new GrafanaApiSpec(),
-        new TimeSeriesApiSpec(), new VectorApiSpec());
+    return OpenApiSpecGenerator.contributors();
   }
 
   static OpenAPI contribute(final OpenApiContributor contributor) {

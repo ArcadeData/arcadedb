@@ -50,6 +50,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
@@ -458,15 +459,20 @@ public class FileUtils {
     }
   }
 
+  /**
+   * Deletes a file, or a directory with what it contains. A symbolic link in the directory is removed as a link: its target is left
+   * alone, and it is removed also when its target is gone. Only logs what it cannot delete.
+   */
   public static void deleteRecursively(final File rootFile) {
     for (int attempt = 0; attempt < 3; attempt++) {
       try {
-        if (rootFile.exists()) {
+        // File.exists() follows a link, and answers false for one whose target is gone
+        if (Files.exists(rootFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
           if (rootFile.isDirectory()) {
             final File[] files = rootFile.listFiles();
             if (files != null) {
               for (final File f : files) {
-                if (f.isFile()) {
+                if (f.isFile() || Files.isSymbolicLink(f.toPath())) {
                   Files.delete(Path.of(f.getAbsolutePath()));
                 } else
                   deleteRecursively(f);

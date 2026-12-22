@@ -68,6 +68,26 @@ public final class FailPoints {
    * corrupted slot.
    */
   public static final String BUCKET_DELETE_RECORD  = "bucket.deleteRecord";
+  /**
+   * When a schema save is about to write the manifest of the files its schema no longer names (issue #14339). Reached, as the two
+   * points below, only by a save that has such files to delete.
+   */
+  public static final String SCHEMA_BEFORE_DROP_MANIFEST = "schema.beforeDropManifest";
+  /** The manifest of the dropped files is on disk, the schema without them is not. */
+  public static final String SCHEMA_AFTER_DROP_MANIFEST  = "schema.afterDropManifest";
+  /** The schema without the dropped files is on disk, the files are still there. */
+  public static final String SCHEMA_AFTER_DROP_PUBLISHED = "schema.afterDropPublished";
+  /** One of the dropped files was deleted, once per file. Not reached by a file whose deletion failed or a snapshot window took over. */
+  public static final String SCHEMA_AFTER_FILE_DELETED   = "schema.afterFileDeleted";
+
+  /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
+  public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";
+  /** The compaction has the lock, the swap has not started. */
+  public static final String INDEX_SWAP_LOCKED  = "index.swapLocked";
+  /** Another thread has the database to itself: the compaction gives up and is about to undo its round. */
+  public static final String INDEX_SWAP_REFUSED = "index.swapRefused";
+  /** A round of an LSM compaction is about to wait for the pages of a round that gave up before it, to settle the rollback it owes. */
+  public static final String INDEX_SETTLING_OWED_ROLLBACK = "index.settlingOwedRollback";
 
   /** Exit code of {@link #HALT}, the one a killed test child reports. */
   public static final int HALT_EXIT_CODE = 73;

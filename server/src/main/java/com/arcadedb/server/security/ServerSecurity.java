@@ -1223,9 +1223,9 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
    * {@code POST /api/v1/server} forward, the gRPC admin RPCs refuse off-leader, and openCypher
    * {@code CREATE/ALTER/DROP USER} reach these entry points only after {@code RaftReplicatedDatabase.command} has
    * forwarded the non-idempotent statement. What remained was host code running with the engine's privileges: a
-   * JavaScript/Java trigger or a {@code LANGUAGE js} function gets the real {@code database} object, so it can call
-   * {@code database.getSecurity().createUser(...)}, and a function called from an idempotent {@code SELECT} runs on
-   * a follower without any forward. There the mutation was built from the follower's own, possibly lagging, view of
+   * Java trigger gets the real {@code database} object, so it can call {@code database.getSecurity().createUser(...)}, and
+   * what an idempotent {@code SELECT} calls runs on a follower without any forward (a script reaches no member of the
+   * {@link SecurityManager}, on any node). There the mutation was built from the follower's own, possibly lagging, view of
    * the user list and decided off the leader. The compare-and-set of #7509 kept that safe but not cheap: the stale
    * payload could be refused and retried, and deciding whether to attach the precondition could dial every peer
    * synchronously ({@code RaftHAPlugin.preconditionEveryPeerCanRead}) while this node's security monitor was held.

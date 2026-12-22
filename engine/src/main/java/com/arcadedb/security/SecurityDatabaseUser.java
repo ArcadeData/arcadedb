@@ -91,6 +91,17 @@ public interface SecurityDatabaseUser {
     return false;
   }
 
+  /**
+   * An object standing for the per-type and per-file access of this user as it is now: as long as the same instance is returned,
+   * {@link #requestAccessOnFile} and {@link #requestAccessOnType} keep their answers, so a caller asking many of them on a hot path
+   * may remember what it found. A change of the grants or of the schema's types answers another instance.
+   * <p>
+   * Defaults to {@code null}, nothing to remember an answer by: the caller asks again each time.
+   */
+  default Object getAccessState() {
+    return null;
+  }
+
   String getName();
 
   long getResultSetLimit();

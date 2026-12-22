@@ -25,6 +25,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.engine.timeseries.TimeSeriesBucket;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedInstallLock;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.SchemaException;
@@ -49,6 +50,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -634,9 +636,14 @@ final class SchemaEntryApplier {
         continue;
 
       final Component component = db.getSchema().getEmbedded().getFileByIdIfExists(fileId);
-      if (component instanceof PaginatedComponent paginated)
+      if (component instanceof PaginatedComponent paginated) {
+        // It moves the sealed file of its shard too, to a name this node can still list as dropped, or hold queued as a deposed leader
+        // (issue #14339): the leftover there goes, whatever the state of its drop
+        if (paginated instanceof TimeSeriesBucket)
+          db.getSchema().getEmbedded()
+              .releaseDroppedSealedFileForARename(Path.of(db.getDatabasePath(), newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
         paginated.rename(newComponentName);
-      else if (component == null && createdByTheChange.contains(fileId) && file instanceof PaginatedComponentFile delivered)
+      } else if (component == null && createdByTheChange.contains(fileId) && file instanceof PaginatedComponentFile delivered)
         PaginatedComponent.moveComponentFile(db, delivered, delivered.getComponentName(), newComponentName);
       else
         throw new SchemaException("File id " + fileId + " of database '" + db.getName() + "' ('" + file.getComponentName()
@@ -691,6 +698,7 @@ final class SchemaEntryApplier {
         addUnrepaired(unrepaired, blob.typeName(), blob.shardIndex(), "not a TIMESERIES type");
         continue;
       }
+      releaseSealedFileName(db, tsType, blob.shardIndex());
       if (tsType.getEngine() == null) {
         // The type is registered with no engine (issue #6356), which used to end here: the blob was logged away,
         // and since a Raft entry is applied once and never re-shipped, that made every one of them a permanent
@@ -711,6 +719,16 @@ final class SchemaEntryApplier {
 
     if (!unrepaired.isEmpty())
       throw sealedStoreNotInstalled(db, unrepaired, "blob");
+  }
+
+  /**
+   * Before an install replaces the sealed file of a shard: a path this node still lists as the one of a file it dropped would be deleted
+   * by the next open (issue #14339). A leftover there is not deleted, the install replaces it.
+   */
+  private static void releaseSealedFileName(final DatabaseInternal db, final LocalTimeSeriesType tsType, final int shardIndex)
+      throws IOException {
+    db.getSchema().getEmbedded().releaseDroppedSealedFile(
+        Path.of(db.getDatabasePath(), TimeSeriesSealedStore.sealedFileNameFor(tsType.getName(), shardIndex)), false);
   }
 
   /**
@@ -858,6 +876,7 @@ final class SchemaEntryApplier {
             chunk.typeName(), chunk.shardIndex(), decodedDbName(db), assembledCrc, chunk.fileCrc()));
       }
 
+      releaseSealedFileName(db, tsType, chunk.shardIndex());
       if (tsType.getEngine() == null) {
         // Same repair as a whole-file blob performs (issue #6839): the slices ARE the authoritative copy of the
         // file whose failure to open left this type without an engine, so they go down first and initEngine()

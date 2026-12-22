@@ -165,7 +165,11 @@ class CypherReadWithoutKeyIndexesTest {
           new Shape("pattern comprehension", "MATCH (a:A) RETURN size([(n:L {p: a.x})-[:R]->(m) | m]) AS c", List.of(5L)),
           new Shape("exists subquery", "MATCH (a:A) WHERE EXISTS { MATCH (n:L {p: a.x}) WHERE n.id = 5 } RETURN count(a) AS c",
               List.of(1L)),
-          new Shape("label disjunction", "MATCH (n:L|X) WHERE n.p = 5 RETURN count(n) AS c", List.of(11L)));
+          new Shape("label disjunction", "MATCH (n:L|X) WHERE n.p = 5 RETURN count(n) AS c", List.of(11L)),
+          // the types of an unlabelled node are sought through the index each has
+          new Shape("unlabelled equality", "MATCH (n {k: 7}) RETURN n.k AS c", List.of(7L)),
+          new Shape("range from the input row", "UNWIND [5] AS x MATCH (n:L) WHERE n.p <= x RETURN count(n) AS c", List.of(60L)),
+          new Shape("join of two parts", "MATCH (a:A), (n:L) WHERE n.p = a.x RETURN count(n) AS c", List.of(10L)));
     }
 
     @Override
