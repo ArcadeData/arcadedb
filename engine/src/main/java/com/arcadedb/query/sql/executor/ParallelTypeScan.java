@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.engine.Bucket;
@@ -36,8 +37,11 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.Interruptions;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -103,6 +107,10 @@ final class ParallelTypeScan {
   // holds at least 1024 of them. Loading a record by its address costs more than reading it in a page scan, so a unit
   // of entries is smaller than the records of a unit of pages.
   private static final int ENTRIES_PER_UNIT_PAGE = 32;
+  // THE BATCHES ALL THE PRODUCERS OF THE JVM MAY QUEUE PAST A FULL READ-AHEAD POOL (THE ROOM IS CHECKED BEFORE A BATCH IS LOADED,
+  // THE BYTES ARE TAKEN AFTER) ARE HELD TOGETHER TO THIS FRACTION OF IT, WITH A FLOOR OF A FEW PAGES PER BATCH (#15315)
+  private static final int  POOL_OVERSHOOT_SHARE = 4;
+  private static final long MIN_POOL_BATCH_BYTES = 512L * 1024;
   // A BATCH OF ITS OWN, COMPARED BY IDENTITY
   private static final QueuedBatch END_OF_UNIT = new QueuedBatch(new ArrayList<>(0), 0L);
   // HOW LONG A PRODUCER WAITING FOR ROOM IN THE READ-AHEAD POOL SLEEPS AT MOST BEFORE IT LOOKS AGAIN: ROOM ANOTHER SCAN GIVES BACK
@@ -131,9 +139,11 @@ final class ParallelTypeScan {
   private volatile long                    lastConsumed;
   // VOLATILE: THE PRODUCERS READ IT TO KNOW WHICH OF THEM THE CONSUMER WAITS ON, THE ONE ALWAYS ADMITTED BY A FULL POOL
   private volatile int                     consumerUnit;
-  // WHAT THE BATCHES QUEUED IN THE CHANNELS HOLD OF THE JVM-WIDE READ-AHEAD POOL (#15491), AND THE POOL'S LIMIT, 0 WHEN DISABLED
+  // THE LIMIT OF THE JVM-WIDE READ-AHEAD POOL, 0 WHEN DISABLED: READ ONCE PER SCAN, SO THE ROOM A PRODUCER WAITS FOR AND THE SIZE OF
+  // ITS BATCHES FOLLOW THE SAME VALUE
+  private final    long                    readAheadLimit = ScanReadAheadBudget.getLimitBytes();
+  // WHAT THE BATCHES QUEUED IN THE CHANNELS HOLD OF THE POOL (#15491)
   private          ScanReadAheadBudget.Reservation readAhead;
-  private          long                    readAheadLimit;
   private final    Object                  roomMonitor = new Object();
   private final    AtomicInteger           roomWaiters = new AtomicInteger();
   private          List<Result>            consumerBatch;
@@ -404,10 +414,11 @@ final class ParallelTypeScan {
     return fetchBatch(step, workerContext, cursor, maxBatchBytes, new long[1]);
   }
 
-  /** @param batchBytes where the loaded bytes of the batch are written, in its first element */
+  /** @param batchBytes where the bytes the batch keeps in the heap are written, in its first element */
   private List<Result> fetchBatch(final AbstractExecutionStep step, final CommandContext workerContext, final ResultSet[] cursor,
       final long maxBatchBytes, final long[] batchBytes) {
     final List<Result> batch = new ArrayList<>(SCAN_BATCH_SIZE);
+    final RetainedArrays arrays = new RetainedArrays();
     batchBytes[0] = 0L;
     final boolean more = database.executeInReadLock(() -> {
       ResultSet rs = cursor[0];
@@ -427,7 +438,7 @@ final class ParallelTypeScan {
         ++examined;
         if (loadContent(r)) {
           batch.add(r);
-          batchBytes[0] += loadedContentBytes(r);
+          batchBytes[0] += retainedBytes(r, arrays);
         }
       }
       return true;
@@ -438,7 +449,21 @@ final class ParallelTypeScan {
   private long maxBatchBytes() {
     // 0 OR NEGATIVE DISABLES THE BYTE BOUND (ROW COUNT ONLY): TAKEN AS A LIMIT IT WOULD NEVER ADMIT A ROW
     final long configured = database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES);
-    return configured > 0 ? configured : Long.MAX_VALUE;
+    return maxBatchBytes(configured, readAheadLimit, ParallelScanProducerPool.getInstance().getMaxParallelism());
+  }
+
+  /**
+   * The bytes a batch may hold: the configured bound, and no more than its share of the read-ahead pool, because every producer
+   * running may take the pool past its limit by the batch it loads. With the configured 16 MB alone, twenty of them could hold
+   * more than the whole pool on top of it (#15315).
+   *
+   * @param poolLimit the read-ahead pool in bytes, 0 when it is disabled
+   */
+  static long maxBatchBytes(final long configured, final long poolLimit, final int producers) {
+    final long bound = configured > 0 ? configured : Long.MAX_VALUE;
+    return poolLimit > 0 ?
+        Math.min(bound, Math.max(MIN_POOL_BATCH_BYTES, poolLimit / ((long) producers * POOL_OVERSHOOT_SHARE))) :
+        bound;
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -599,7 +624,6 @@ final class ParallelTypeScan {
       channels[i] = new UnitChannel();
     // GIVEN BACK BY close(), OR BY THE GARBAGE COLLECTOR FOR A RESULT SET NEVER CLOSED
     readAhead = ScanReadAheadBudget.newReservation(this);
-    readAheadLimit = ScanReadAheadBudget.getLimitBytes();
     lastConsumed = System.currentTimeMillis();
 
     final long abandonedTimeoutMs = database.getConfiguration().getValueAsLong(GlobalConfiguration.PARALLEL_SCAN_ABANDONED_TIMEOUT);
@@ -988,15 +1012,40 @@ final class ParallelTypeScan {
   }
 
   /**
-   * The size {@link #loadContent(Result)} just brought into memory, for the byte half of the batch bound: a row count
-   * alone does not cap what a batch retains once the content is loaded eagerly.
+   * The heap a queued row keeps on its own, for the byte bound of a batch and for the read-ahead pool: the whole array behind the
+   * content of its records, not the size of the records. A record that fits in its page is a view of the page image, so its row
+   * keeps the whole page once the page cache has let it go (issue #15315). An openCypher row binds its records to variables
+   * instead of being backed by one.
    */
-  private static long loadedContentBytes(final Result result) {
-    if (result instanceof ResultInternal internal && internal.element instanceof ImmutableDocument document) {
-      final Binary buffer = document.getBuffer();
-      if (buffer != null)
-        return buffer.size();
+  private static long retainedBytes(final Result result, final RetainedArrays arrays) {
+    if (!(result instanceof ResultInternal internal))
+      return 0L;
+    if (internal.element != null)
+      return arrays.add(internal.element);
+    long bytes = 0L;
+    if (internal.content != null)
+      for (final Object value : internal.content.values())
+        if (value instanceof Document document)
+          bytes += arrays.add(document);
+    return bytes;
+  }
+
+  /** The arrays the rows of one batch keep, each one counted once: the rows read from one page are views of the same array. */
+  private static final class RetainedArrays {
+    private final Set<byte[]> arrays = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** @return the bytes the record adds to what the batch already keeps */
+    long add(final Document document) {
+      if (!(document instanceof ImmutableDocument record))
+        return 0L;
+      final Binary buffer = record.getBuffer();
+      // THE CONTENT AN AFTER-READ LISTENER REWROTE KEEPS THE STORED IMAGE TOO. FOR ANY OTHER RECORD IT IS THE SAME ARRAY
+      return buffer == null ? 0L : add(buffer) + add(record.getStoredBuffer());
     }
-    return 0L;
+
+    private long add(final Binary buffer) {
+      final byte[] array = buffer.getContent();
+      return arrays.add(array) ? array.length : 0L;
+    }
   }
 }

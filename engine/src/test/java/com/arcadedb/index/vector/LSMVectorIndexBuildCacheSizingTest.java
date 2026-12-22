@@ -254,7 +254,7 @@ class LSMVectorIndexBuildCacheSizingTest extends TestHelper {
     }
     final long fitting = low;
     assertThat(index.searchCaches().availableHeapNetOfSearchCaches(fitting)).isEqualTo(fitting);
-    assertThat(index.fitSearchBuildToHeap(NUM_VECTORS, fitting, 0L)).as("the whole build fits").isZero();
+    assertThat(index.rebuildPolicy().fitSearchBuildToHeap(NUM_VECTORS, fitting, 0L)).as("the whole build fits").isZero();
 
     index.searchCaches().getSearchVectorCache(() -> 1L << 30);
     final long planned = index.searchCaches().searchCachesPlannedBytes();
@@ -262,7 +262,7 @@ class LSMVectorIndexBuildCacheSizingTest extends TestHelper {
     assertThat(index.searchCaches().availableHeapNetOfSearchCaches(fitting)).isEqualTo(Math.max(0L, fitting - planned));
 
     final int[] cap = { 0 };
-    final Throwable refused = catchThrowable(() -> cap[0] = index.fitSearchBuildToHeap(NUM_VECTORS, fitting, 0L));
+    final Throwable refused = catchThrowable(() -> cap[0] = index.rebuildPolicy().fitSearchBuildToHeap(NUM_VECTORS, fitting, 0L));
     assertThat(refused == null ? cap[0] > 0 : refused instanceof VectorGraphBuildRefusedException)
         .as("with the search cache's plan charged the same reading no longer fits the whole build: cut (%d) or refused (%s)",
             cap[0], refused).isTrue();

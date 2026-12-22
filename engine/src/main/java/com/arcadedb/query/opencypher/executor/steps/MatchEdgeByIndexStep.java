@@ -597,8 +597,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /**
    * The key types {@link RidTextKeys} reads a RID spelled as text against, column by column: the index's, except for a column the
    * inline property map pins to such a text. The map compares through {@link InlineProperties}, which reads that text as no number,
-   * so the id the text stands for under {@code =} finds only relationships the map rejects, and a text no id encodes would refuse
-   * the statement where the scan answers no row. That column keeps the text as its key, as the scan compares it (issue #11933).
+   * so the id the text stands for under {@code =} finds only relationships the map rejects. That column keeps the text as its key, as
+   * the scan compares it (issue #11933).
    */
   private Type[] ridTextKeyTypes(final EdgeIndexSeedPlanner.TypeSeek seek, final Type[] keyTypes) {
     if (relationshipProperties == null || keyTypes == null)
