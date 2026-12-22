@@ -68,6 +68,13 @@ import java.util.regex.Pattern;
  *   refused with {@code 0A000} for any other; {@code transaction_read_only} and {@code default_transaction_read_only}
  *   are accepted only as {@code off}, since this server has no read-only transactions (issue #8392).</li>
  * </ul>
+ * <p>
+ * <b>Startup parameters</b>: the same parameters named by a startup packet, or by the {@code options} parameter of one,
+ * are held to the same rule. The connection is refused with {@code 0A000} once the client is authenticated and the
+ * database is open ({@link #checkStartupRequests()}), as PostgreSQL ends a connection whose startup parameter it cannot
+ * apply; a request for the user the connection runs as is true, and accepted. Every other startup parameter is a
+ * preference, ignored when it cannot be applied ({@link #setFromStartup}).
+ * <p>
  * <b>Transaction scope</b> (issue #8242), as in PostgreSQL: a {@code SET} made inside a transaction that is then rolled
  * back is undone by the rollback, and a {@code SET LOCAL} lasts only until the end of the transaction it was made in,
  * committed or not. The executor reports the end of every transaction through {@link #commit()} and
@@ -124,6 +131,10 @@ final class PostgresSessionSettings {
   static final int MAX_LOGGED_TEXT = 256;
   private static final String TRUNCATED_MARK = "...";
 
+  // The identity and transaction parameters the startup packet named, in its order, until checkStartupRequests() decides them;
+  // null when it named none.
+  private List<StartupRequest> startupRequests = null;
+
   /**
    * A parsed {@code SET [SESSION | LOCAL] <name> = <value>}, {@code RESET <name>} or {@code RESET ALL}. A null
    * {@code value} restores the reset value ({@code DEFAULT}, {@code RESET}); a null {@code name} is {@code RESET ALL}.
@@ -154,6 +165,12 @@ final class PostgresSessionSettings {
       super(message);
       this.sqlState = sqlState;
     }
+  }
+
+  /**
+   * An identity or transaction parameter the startup packet named, lower-cased, and the value it asked for.
+   */
+  private record StartupRequest(String key, String value) {
   }
 
   // What the startup packet named: the value SET ... TO DEFAULT and RESET restore, as in PostgreSQL.
@@ -250,9 +267,21 @@ final class PostgresSessionSettings {
    * Records a parameter the client sent in its startup packet, which is also what {@code RESET} restores it to. Unlike
    * {@link #set}, a value that would be refused is logged and ignored: failing the whole connection for a startup
    * preference would be harsher than PostgreSQL, which reports a bad one as a warning for most parameters.
+   * <p>
+   * The parameters that say who the connection runs as or what its transactions guarantee ({@code role},
+   * {@code session_authorization}, the isolation level and the read-only mode) are not preferences: a connection that
+   * cannot be given what was asked would run as something the client did not ask for. They are only recorded here,
+   * because the packet is read before the user is authenticated and before the database is open, and are decided by
+   * {@link #checkStartupRequests()}.
    */
   void setFromStartup(final String name, final String value) {
     final String key = name.toLowerCase(Locale.ENGLISH);
+    if (isStartupRequest(key)) {
+      if (startupRequests == null)
+        startupRequests = new ArrayList<>(2);
+      startupRequests.add(new StartupRequest(key, value));
+      return;
+    }
     try {
       if (!isStored(key, value, true))
         return;
@@ -261,10 +290,68 @@ final class PostgresSessionSettings {
         resetValues.put(key, normalized);
       ++version;
     } catch (final SettingException e) {
-      if (LogManager.instance().isLoggable(this, Level.FINE))
-        LogManager.instance()
-            .log(this, Level.FINE, "Ignoring startup parameter %s='%s': %s", loggedText(name), loggedText(value), loggedText(e.getMessage()));
+      logIgnoredStartupParameter(name, value, e);
     }
+  }
+
+  /**
+   * Decides what the startup packet asked for about the identity and the transactions of the connection, once the user is
+   * authenticated ({@link #setSessionUser}) and the database is open ({@link #setIsolationLevels}), which is when what has to
+   * be compared with is known. A request this server cannot honour ends the connection, as in PostgreSQL, instead of
+   * leaving a client with a connection that is not what it asked for: the same {@code SET} on an open connection is
+   * refused with the same {@code 0A000}.
+   * <p>
+   * A request for the user the connection runs as, or for no role, is true and accepted. A value that is no Boolean and no
+   * isolation level asks for nothing this server can fail to do, and is ignored like any other startup preference. The
+   * requests are decided once, in the order the packet named them.
+   *
+   * @throws SettingException {@code 0A000} for the first request the connection cannot be given
+   */
+  void checkStartupRequests() {
+    final List<StartupRequest> requests = startupRequests;
+    if (requests == null)
+      return;
+    startupRequests = null;
+
+    for (int i = 0; i < requests.size(); i++) {
+      final StartupRequest request = requests.get(i);
+      if (isSessionUserRequest(request))
+        continue;
+      try {
+        isStored(request.key(), request.value(), true);
+      } catch (final SettingException e) {
+        if (SQLSTATE_FEATURE_NOT_SUPPORTED.equals(e.sqlState))
+          throw e;
+        logIgnoredStartupParameter(request.key(), request.value(), e);
+      }
+    }
+  }
+
+  /**
+   * True for the startup parameters {@link #isStored} refuses with {@code 0A000}: the ones that are decided once the user
+   * and the database are known ({@link #checkStartupRequests()}).
+   */
+  private static boolean isStartupRequest(final String key) {
+    return switch (key) {
+      case "role", "session_authorization", "transaction_isolation", "default_transaction_isolation", "transaction_read_only",
+           "default_transaction_read_only" -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * A {@code role} or {@code session_authorization} request that names the user the connection already runs as, which is
+   * the identity the client asked for.
+   */
+  private boolean isSessionUserRequest(final StartupRequest request) {
+    return !sessionUser.isEmpty() && ("role".equals(request.key()) || "session_authorization".equals(request.key()))
+        && sessionUser.equals(request.value());
+  }
+
+  private void logIgnoredStartupParameter(final String name, final String value, final SettingException e) {
+    if (LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance()
+          .log(this, Level.FINE, "Ignoring startup parameter %s='%s': %s", loggedText(name), loggedText(value), loggedText(e.getMessage()));
   }
 
   /**
@@ -287,7 +374,8 @@ final class PostgresSessionSettings {
    * {@code -cname=value} and {@code --name=value} set a parameter, a dash in its name standing for an underscore. This is how
    * libpq's {@code PGOPTIONS} and pgjdbc's {@code options} start a connection with, e.g.,
    * {@code standard_conforming_strings} off (issue #10871). Any other switch is ignored, as is a parameter that would be
-   * refused ({@link #setFromStartup}).
+   * refused, but for the identity and transaction ones, which are decided like those of the packet itself
+   * ({@link #setFromStartup}, {@link #checkStartupRequests()}).
    */
   void setFromStartupOptions(final String options) {
     final List<String> switches = new ArrayList<>();

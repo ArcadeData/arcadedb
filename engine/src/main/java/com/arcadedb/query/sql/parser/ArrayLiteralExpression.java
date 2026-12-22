@@ -19,7 +19,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
@@ -101,6 +101,20 @@ public class ArrayLiteralExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the items sit outside childExpressions, so the inherited walker would answer for an empty list
+    for (final Expression item : items) {
+      if (!item.isIndexKeyResolvable(context)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * {@code items} sit outside {@code childExpressions}; the inherited walker would miss them.
    *
    * @see Expression#isLiteral(boolean)
@@ -172,7 +186,7 @@ public class ArrayLiteralExpression extends MathExpression {
             result.items.add(expr);
           } else {
             // This shouldn't happen, but follow the same pattern as MathExpression
-            throw new CommandExecutionException(
+            throw new CommandSemanticException(
                 "Cannot mix aggregate and single record attribute values in the same array projection");
           }
         } else {

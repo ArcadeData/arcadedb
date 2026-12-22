@@ -40,6 +40,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -99,6 +100,7 @@ public class GrpcSchemaTypedConversionRefusalTest extends BaseGrpcServerTest {
     type.createProperty("d", Type.DATETIME);
     type.createProperty("dbl", Type.DOUBLE);
     type.createProperty("ints", Type.ARRAY_OF_INTEGERS);
+    type.createProperty("dec", Type.DECIMAL);
   }
 
   @AfterEach
@@ -207,6 +209,36 @@ public class GrpcSchemaTypedConversionRefusalTest extends BaseGrpcServerTest {
     final String rid = createStored();
     assertThat(partialUpdate(rid, "i", GrpcValue.newBuilder().setInt64Value(9L).build()).getUpdated()).isTrue();
     assertThat(lookup(rid).getInteger("i")).isEqualTo(9);
+  }
+
+  // Issue #14735: a float_value for a DECIMAL property was refused as a kind the type cannot take, where a double, an integer or
+  // text was stored. 0.1f tells the conversions apart: the double it widens to is 0.10000000149011612
+  @Test
+  void createAndPartialUpdateStoreAFloatInADecimalProperty() {
+    final GrpcValue value = GrpcValue.newBuilder().setFloatValue(0.1f).build();
+
+    final String rid = stub.createRecord(CreateRecordRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
+        .setType(TYPE).setRecord(GrpcRecord.newBuilder().setType(TYPE).putProperties("dec", value).build()).build()).getRid();
+    assertThat(lookup(rid).getDecimal("dec")).isEqualTo(new BigDecimal("0.1"));
+
+    final String updated = createStored();
+    assertThat(partialUpdate(updated, "dec", value).getUpdated()).isTrue();
+    assertThat(lookup(updated).getDecimal("dec")).isEqualTo(new BigDecimal("0.1"));
+  }
+
+  // Issue #14735: a float with no decimal value is refused, as the double of the same value is
+  @Test
+  void aFloatWithNoDecimalValueIsRefusedForADecimalProperty() {
+    assertCreateRefused("dec", GrpcValue.newBuilder().setFloatValue(Float.NaN).build());
+    assertCreateRefused("dec", GrpcValue.newBuilder().setFloatValue(Float.POSITIVE_INFINITY).build());
+    assertCreateRefused("dec", GrpcValue.newBuilder().setFloatValue(Float.NEGATIVE_INFINITY).build());
+    assertCreateRefused("dec", GrpcValue.newBuilder().setDoubleValue(Double.NaN).build());
+    assertThat(count()).isZero();
+
+    final String rid = createStored();
+    assertThatThrownBy(() -> partialUpdate(rid, "dec", GrpcValue.newBuilder().setFloatValue(Float.NaN).build()))
+        .satisfies(this::isInvalidArgument);
+    assertThat(lookup(rid).getDecimal("dec")).isNull();
   }
 
   private String createStored() {
