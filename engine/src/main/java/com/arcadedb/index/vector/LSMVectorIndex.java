@@ -39,15 +39,14 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
-import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.NeedRetryException;
@@ -55,7 +54,6 @@ import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
-import com.arcadedb.exception.VectorGraphBuildRefusedException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
@@ -123,7 +121,6 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
@@ -133,11 +130,9 @@ import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -179,9 +174,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   // first query to reach each of them after a reopen: see buildGraphFromScratchUnderRebuildPermit(). It is always
   // acquired BEFORE graphBuildLock, never after, because startAsyncGraphRebuild()'s thread holds it while waiting
   // for that lock.
-  private static final int       MAX_CONCURRENT_REBUILDS = GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS
+  static final int               MAX_CONCURRENT_REBUILDS = GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS
       .getValueAsInteger();
-  private static final Semaphore REBUILD_SEMAPHORE       = new Semaphore(MAX_CONCURRENT_REBUILDS);
+  static final Semaphore         REBUILD_SEMAPHORE       = new Semaphore(MAX_CONCURRENT_REBUILDS);
 
   /** Test access to {@link #REBUILD_SEMAPHORE}: a columnar test holds its permits to prove the columnar rebuild never waits on them. */
   static Semaphore rebuildSemaphoreForTesting() {
@@ -435,15 +430,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   // The search caches, the pool of graph searchers and their share of the heap (#15592).
   private final VectorSearchCaches searchCaches;
   private final VectorDeltaBuffer  deltaBuffer;
+  private final VectorRebuildPolicy rebuildPolicy;
+  private final VectorRebuildScheduler rebuildScheduler;
 
-  // Async graph rebuild support (issue #3679): when mutations reach the configured threshold,
-  // the graph is rebuilt in a background daemon thread and hot-swapped when ready.
-  // This prevents vectorNeighbors queries from blocking for minutes on large indexes.
-  private volatile Thread  asyncRebuildThread     = null;
-  private volatile boolean asyncRebuildInProgress = false;
-  // The build a search decided on and handed off, so the search can stop waiting for it when its statement is
-  // cancelled while the build runs on for everyone else (issue #9896). See buildGraphForSearch().
-  private volatile Thread  searchBuildThread      = null;
   // The build cache the last graph build ran with, in vectors (issue #11497): reported by getStats(), so a build the heap
   // gate cut down to a smaller cache can be told apart from one that ran with what the configuration asks for.
   private volatile int     lastGraphBuildCacheSize = 0;
@@ -454,34 +443,18 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   // VectorGraphBuildCacheLedger. Set and charged once the cache is sized, released when the build ends, whether it
   // succeeded or not. One build runs at a time on an index (graphBuildLock).
   private volatile long    graphBuildCachePlannedBytes = 0L;
-  // Whether a refusal of a search-decided build has been logged since a build last got through the heap gate: one
-  // WARNING per streak (issue #11497), since every query that reaches the missing graph is refused the same way while the
-  // heap stays that full, and the second line of a streak tells the operator nothing the first did not.
-  private volatile boolean searchBuildRefusalLogged = false;
   // Whether the issue #3722 document scan of a build found no vector missing from the pages (issue #11938). An index on a
   // property only some records carry always parses fewer vectors than its bucket has records, so the cross-check would
   // scan the whole bucket on every build to recover nothing. What the scan guards against is pages written by an older
   // version, which a load finds or does not, so a scan that recovered nothing is not repeated until the index is loaded
   // again; one that did recover something keeps the cross-check on every build.
   private volatile boolean documentScanFoundNothing = false;
-  // Heap figures pinned by a test in place of the live readings the search-build heap gate takes, -1 when not pinned
-  private volatile long    pinnedAvailableHeapForTest   = -1L;
-  private volatile long    pinnedReclaimableCacheForTest = -1L;
-  // When the last online rebuild was declined for lack of heap (issue #6503). A deferral does not consume the
-  // mutations that triggered it - only a successful build does - so without this the trigger is still true the
-  // instant the deferred cycle ends, and rebuildGraphBeforeSearch() runs on EVERY query: one rebuild thread, one
-  // JVM-wide permit acquire and one WARNING per search, precisely when the JVM is already short of memory.
-  private volatile long    lastRebuildDeferralMs  = 0L;
   // The on-heap graph whose persist committed and was certified by the manifest, i.e. the one graph for which
   // gf.loadGraph() reads back the very same ordinals. Reference identity is the whole check: a graph a later build
   // published, or one whose persist failed, is simply not this object (issue #7260). Never set while another graph, or
   // none, is resident: every assignment of graphIndex clears it, because this field alone keeps the whole on-heap graph
   // reachable - its neighbour map and, through the diversity provider, the build's reader and vector cache (issue #12380).
   private volatile ImmutableGraphIndex persistedGraphSource;
-  // Deferrals since a rebuild last got through: the WARNING is worth one line per streak, not one per attempt
-  // (issue #7260), because the second line of a streak tells the operator nothing the first did not.
-  private final AtomicInteger          rebuildDeferralStreak = new AtomicInteger();
-  private volatile boolean            demotionFailureLogged;
   // When the resident graph was published: a heap reading only counts it if a collection ended after this.
   private volatile long               graphPublishedAtMs;
   // Incremented each time a graph build snapshots its start mutation counter. Lets callers (and tests) observe
@@ -493,6 +466,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * index are held off for the page read, the document scan fallback when pages miss vectors, and the rewrite.
    */
   private          int     compactionFileLock = -1;
+  /** Whether the compaction in progress left the data file as it is because of a schema change of another thread. Its thread only. */
+  private          boolean swapRefused;
 
   // Dedicated ForkJoinPool for graph building, so we can shut it down on close() to cancel
   // long-running build operations that would otherwise block server shutdown.
@@ -624,60 +599,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * operator can see that N vectors are reachable only through the delta scan.
    */
   private volatile int[] graphUnreachableOrdinals = null;
-
-  /**
-   * Exponential moving average of the nodes a graph walk scores per query, from JVector's own
-   * {@code visitedCount}. The denominator of {@link #deltaScanBudget()} (issue #6797); 0 until a search has
-   * actually walked this index's graph. See {@link #recordGraphWalkCost(int)} for why it is measured rather than
-   * derived, and why a plain volatile is enough.
-   */
-  private volatile int graphWalkVisited;
-
-  /**
-   * Similarity computations the brute-force delta scan has performed since the last graph build, summed across
-   * every query. The amortization half of {@link #deltaScanOverBudget()} (issue #6797): a rebuild is only worth
-   * triggering once the scans it would have removed have already cost more than the rebuild itself will, which
-   * is what keeps the extra rebuild CPU this policy introduces bounded by the query CPU it saves.
-   */
-  private final AtomicLong deltaScanWorkSinceRebuild = new AtomicLong();
-
-  // Inactivity rebuild timer (issue #3737): when mutations exist but haven't reached the threshold,
-  // a task of the JVM-wide VectorInactivityScheduler triggers a rebuild after a period of inactivity (issue #15591).
-  private volatile InactivityTask inactivityRebuildTask;
-
-  /** Whether the build of a small graph started by {@link #startInactivityBuild()} is running. One at a time for an index. */
-  private final AtomicBoolean inactivityBuildRunning = new AtomicBoolean();
-
-  /**
-   * A window ended while {@link #inactivityBuildRunning} was set: the build looks at what is pending as soon as it ends. Written inside
-   * the instance monitor.
-   */
-  private volatile boolean inactivityWindowEndedDuringBuild;
-
-  /** Test-only hook, null by default: runs on the thread of an inactivity build, right before it builds. */
-  private volatile Runnable beforeInactivityBuildForTest;
-
-  /**
-   * {@link System#nanoTime()} of the most recent mutation, which is what the inactivity window is measured
-   * against.
-   * <p>
-   * The window used to be measured by CANCELLING and rescheduling the timer task on every mutation. That is a
-   * monitor acquisition, a {@code Timer.purge()} of the task queue under the timer's own lock, and a fresh
-   * {@code TimerTask} allocation, all on the path that runs once per written record - which on the 4.2M-record
-   * load of issue #7357 is 4.2M of each, to move a deadline. Writing a timestamp costs one volatile store, and
-   * the armed task checks the deadline when it fires and re-arms itself for the remainder if it is early. Same
-   * window, same semantics, one task per quiet period instead of one per write.
-   */
-  private volatile long lastMutationNanos = System.nanoTime();
-
-  /**
-   * How many bulk loads have suspended this index's speculative background maintenance (issue #7357), zero when
-   * none has.
-   * <p>
-   * Counted rather than flagged so overlapping suspensions compose: a caller that suspends must be able to resume
-   * without cancelling somebody else's suspension.
-   */
-  private final AtomicInteger backgroundMaintenanceSuspensions = new AtomicInteger();
 
   // Compaction support
   private final    AtomicInteger           currentMutablePages;
@@ -880,6 +801,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     boolean swapNotPersisted = false;
     LSMVectorIndexMutable previousMutable = null;
     LSMVectorIndexCompacted previousCompacted = null;
+    // Whether the swap has the database lock, see LocalDatabase.tryLockForIndexSwap()
+    boolean swapLocked = false;
 
     try {
       lock.writeLock().lock();
@@ -908,6 +831,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         sorted.sort((a, b) -> Integer.compare(a.vectorId, b.vectorId));
         // the old id of each entry, ascending: the position of an old id is its new one (issue #9241)
         final int[] oldVectorIds = new int[sorted.size()];
+        final long[] newOffsets = new long[sorted.size()];
         for (int i = 0; i < oldVectorIds.length; i++)
           oldVectorIds[i] = sorted.get(i).vectorId;
 
@@ -958,10 +882,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           page.writeNumber(freeContent, newVectorId);
           page.writeByteArray(freeContent + newIdSize, buffer, oldIdSize, restLength);
 
-          // Re-point the entry at its new home and its new id before anything downstream reads it back.
-          entry.absoluteFileOffset = (long) pageNum * pageSize + BasePage.PAGE_HEADER_SIZE + freeContent;
-          entry.isCompacted = false;
-          entry.vectorId = newVectorId;
+          newOffsets[newVectorId] = (long) pageNum * pageSize + BasePage.PAGE_HEADER_SIZE + freeContent;
 
           freeContent += newEntryLength;
           entriesInPage++;
@@ -969,12 +890,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           page.writeInt(OFFSET_NUM_ENTRIES, entriesInPage);
         }
         newPages.add(page); // the last page stays mutable: new vectors append to it
-
-        // The live set now occupies exactly ids [0, denseId), so the dense count IS the next id to hand out: future
-        // inserts continue the dense sequence instead of resuming from whatever the pre-compaction high-water mark
-        // was, which is what keeps the id space dense rather than merely bounding the partially drained band
-        // (issue #5870). Set before publishLocationIndex(), which reads this field back below.
-        nextId.set(denseId);
 
         final List<MutablePage> versionedPages = new ArrayList<>(newPages.size());
         for (final MutablePage p : newPages) {
@@ -987,6 +902,29 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         newMutable.updatePageCount(newPages.size());
         newMutable.removeTempSuffix();
+
+        // Issue #14339: nothing but the new file has changed so far, so a swap another thread keeps out only has to drop it. The build
+        // goes on with the entries of the file that stays, and compact() schedules another round
+        swapLocked = ((LocalDatabase) database.getEmbedded()).tryLockForIndexSwap();
+        if (!swapLocked) {
+          swapRefused = true;
+          dropReplacedComponent(newMutable);
+          return false;
+        }
+
+        // Re-point the entries at their new home and their new id before anything downstream reads them back.
+        for (int i = 0; i < newOffsets.length; i++) {
+          final VectorEntryForGraphBuild entry = sorted.get(i);
+          entry.absoluteFileOffset = newOffsets[i];
+          entry.isCompacted = false;
+          entry.vectorId = i;
+        }
+
+        // The live set now occupies exactly ids [0, denseId), so the dense count IS the next id to hand out: future
+        // inserts continue the dense sequence instead of resuming from whatever the pre-compaction high-water mark
+        // was, which is what keeps the id space dense rather than merely bounding the partially drained band
+        // (issue #5870). Set before publishLocationIndex(), which reads this field back below.
+        nextId.set(denseId);
 
         // SWAP: from here on every reader sees the compacted file
         previousMutable = mutable;
@@ -1081,6 +1019,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       return true;
     } finally {
+      if (swapLocked)
+        ((LocalDatabase) database.getEmbedded()).unlockAfterIndexSwap();
       if (newFileId > -1 && !newFileLockKept)
         database.getTransactionManager().unlockFile(newFileId, Thread.currentThread());
       if (locked == LockManager.LOCK_STATUS.YES)
@@ -1541,6 +1481,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final ComponentFile.MODE mode, final int pageSize, final LSMVectorIndexMetadata metadata) {
     this.searchCaches = new VectorSearchCaches(this);
     this.deltaBuffer = new VectorDeltaBuffer(this);
+    this.rebuildPolicy = new VectorRebuildPolicy(this);
+    this.rebuildScheduler = new VectorRebuildScheduler(this);
     try {
       this.indexName = name;
 
@@ -1595,6 +1537,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
     this.searchCaches = new VectorSearchCaches(this);
     this.deltaBuffer = new VectorDeltaBuffer(this);
+    this.rebuildPolicy = new VectorRebuildPolicy(this);
+    this.rebuildScheduler = new VectorRebuildScheduler(this);
     this.indexName = name;
 
     this.metadata = new LSMVectorIndexMetadata(null, new String[0], -1);
@@ -2143,7 +2087,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * The second disjunct is the one that makes an ingest-then-query session reach the same persisted-graph load and
    * prefix reuse (issue #6655) a query-only session gets. Without it the promotion {@code put()}/{@code putBatch()}
    * /{@code remove()} perform on the first write closes the door on the load for the rest of the session, and the
-   * first search pays a full synchronous rebuild through {@link #rebuildGraphBeforeSearch()}'s null-graph arm
+   * first search pays a full synchronous rebuild through {@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}'s null-graph arm
    * instead.
    * <p>
    * That disjunct is additionally conditioned on {@link #graphIndex} being null, which is the structural half of
@@ -2158,7 +2102,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * purpose: {@link #buildGraphFromScratchWithRetry} raises the flag before it clears the latch, so a read that finds
    * the latch cleared is guaranteed to find the flag raised (or the build finished and the flag lowered).
    */
-  private boolean graphNotYetMaterialised() {
+  boolean graphNotYetMaterialised() {
     return graphState == GraphState.LOADING || (persistedGraphUnresolved && graphIndex == null) || firstGraphBuildRunning;
   }
 
@@ -2297,7 +2241,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // already false - buildGraphFromScratchWithRetry() clears it as its first act - but a build that never got that
       // far, because queueing for the permit was interrupted, must not leave the latch set against a decision made and
       // abandoned.
-      buildGraphForSearch(this::graphNotYetMaterialised, true, guard);
+      rebuildScheduler.buildGraphForSearch(this::graphNotYetMaterialised, true, guard);
 
     if (prefixReuseCandidate != null) {
       // Unlocked with respect to lock.writeLock(): reuseStalePrefixGraph() does its own graphBuildLock-serialized
@@ -2957,7 +2901,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         "Reusing the persisted graph of index %s with %d of its %d nodes tombstoned, instead of rebuilding it from "
             + "scratch (issue #7842). Searches skip those nodes already; a rebuild folds them out once the ordinary "
             + "mutation threshold (%d) is crossed%s",
-        indexName, deadOrdinals, mapVectorIds.length, getEffectiveMutationsBeforeRebuild(),
+        indexName, deadOrdinals, mapVectorIds.length, rebuildPolicy.getEffectiveMutationsBeforeRebuild(),
         queuedUnreachable > 0 ?
             ", plus %d vector(s) its build left unreachable and queued into the delta scan".formatted(
                 queuedUnreachable) : "");
@@ -3205,9 +3149,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // isCoolingDownFromRebuildDeferral()), and as the path that eventually folds in a gap too small to trigger
     // anything here once the index goes quiet.
     if (queuedIntoDelta > 0
-        && (mutationsSinceSerialize.get() >= getEffectiveMutationsBeforeRebuild() || deltaScanOverBudget()))
-      startAsyncGraphRebuild();
-    scheduleInactivityRebuild();
+        && (mutationsSinceSerialize.get() >= rebuildPolicy.getEffectiveMutationsBeforeRebuild() || rebuildPolicy.deltaScanOverBudget()))
+      rebuildScheduler.startAsyncGraphRebuild();
+    rebuildScheduler.scheduleInactivityRebuild();
   }
 
   /**
@@ -3554,7 +3498,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Build graph from scratch by reading all active vectors and constructing the graph index.
    * After building, persists the graph to disk and transitions to IMMUTABLE state.
    */
-  private void buildGraphFromScratch() {
+  void buildGraphFromScratch() {
     buildGraphFromScratch(null, false);
   }
 
@@ -3598,7 +3542,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * around the swap. Degrading rather than corrupting is why this is acceptable on a path where the contract
    * holds, and exactly why it must not be used where it does not.
    * <p>
-   * Deliberately not used by an online rebuild ({@link #rebuildGraphBeforeSearch()}, {@link #startAsyncGraphRebuild()},
+   * Deliberately not used by an online rebuild ({@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}, {@link VectorRebuildScheduler#startAsyncGraphRebuild()},
    * an explicit {@link #buildVectorGraphNow(GraphBuildCallback)}, or {@code compact()}): none of those gate
    * concurrent searches on {@link #status}, so the old graph and cache must stay resident until the new one is
    * ready to swap in.
@@ -3630,7 +3574,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param buildCacheCapacityCap the most vectors the build cache may hold, or 0 (or less) for no cap: the cache is then
    *                              sized by {@link #computeGraphBuildCacheCapacity(int)} alone
    */
-  private void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
+  void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
     if (isDatabaseReadOnly())
       throw new DatabaseIsReadOnlyException("Cannot build the vector graph of index '" + indexName
@@ -3705,7 +3649,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // effect is bounded by the queries in flight at this instant and biases the next rebuild marginally early -
       // never late - which is the same tolerance graphWalkVisited is documented to have. Closing it would mean
       // holding a lock across the whole build to bracket a counter that only feeds a heuristic.
-      deltaScanWorkSinceRebuild.set(0L);
+      rebuildPolicy.resetDeltaScanWork();
       // Before the unlock, so a search queued behind this build finds the flag clear and the graph published (or the build failed)
       if (ownsFirstGraphBuildFlag)
         firstGraphBuildRunning = false;
@@ -4937,8 +4881,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         metrics.incrementGraphRebuildCount();
         // A build got through, so whatever heap shortage deferred the last online attempt is no longer in the
         // way: clear the cooldown rather than let a stale deferral keep gating triggers (issue #6503).
-        lastRebuildDeferralMs = 0L;
-        rebuildDeferralStreak.set(0);
+        rebuildPolicy.clearRebuildDeferral();
         // Reset page tracking since we rebuilt from persisted pages
         currentInsertPageNum = -1;
 
@@ -4982,7 +4925,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         // Cancel inactivity timer if all mutations were flushed (issue #3737)
         if (mutationsSinceSerialize.get() <= 0)
-          cancelInactivityRebuildTimer();
+          rebuildScheduler.cancelInactivityRebuildTimer();
 
         // Only transition to IMMUTABLE if no new mutations arrived during rebuild. Nodes this build orphaned are
         // deliberately not consulted here - see hasPendingWrites above.
@@ -5599,15 +5542,15 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * <p>
    * Also the threshold {@link #flush()} uses to decide whether a close-time rebuild is cheap enough to run
    * synchronously or should be deferred to the next SEARCH on this index instead (issue #6067) - opening the
-   * database alone never triggers it, only {@link #ensureGraphAvailable()}/{@link #rebuildGraphBeforeSearch()}
+   * database alone never triggers it, only {@link #ensureGraphAvailable()}/{@link VectorRebuildScheduler#rebuildGraphBeforeSearch()}
    * do, and that deferred rebuild is itself still synchronous on whichever search first reaches it, not async.
    */
-  private static final int ASYNC_REBUILD_MIN_GRAPH_SIZE = 1000;
+  static final int ASYNC_REBUILD_MIN_GRAPH_SIZE = 1000;
 
   /**
    * How many vectors' worth of PERMIT-EXEMPT graph building may be in flight across the JVM at once (issue #7930).
    * <p>
-   * {@link #buildGraphFromScratchUnderRebuildPermit} lets a build below {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE} past
+   * {@link VectorRebuildScheduler#buildGraphFromScratchUnderRebuildPermit} lets a build below {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE} past
    * the permit, and on its own terms that is right: queueing a millisecond of work behind a multi-minute rebuild is
    * the wrong trade, and a thousand vectors cannot threaten the heap. But it is a PER-BUILD test, and it therefore
    * says nothing about how many such builds run at once - a database of hundreds of small vector indexes reopening
@@ -5632,99 +5575,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private static final int[] EMPTY_ORDINALS             = new int[0];
 
   /**
-   * Check if the graph needs rebuilding before a search, and trigger the appropriate rebuild strategy.
-   * <ul>
-   *   <li>If graph was never built (graphIndex == null): synchronous build (no existing graph to search).
-   *       {@link #ensureGraphAvailable()} runs immediately before this on every search path, so by the time this
-   *       test is made a null graph really does mean "nothing was persisted either" - it no longer also means
-   *       "a graph is on disk but this session wrote before it searched, so it was never loaded" (issue #6772).</li>
-   *   <li>If threshold reached and graph is small (&lt; 1000 vectors): synchronous rebuild (fast enough). Not
-   *       before: a resident small graph is searched through the delta buffer until then, so one write does not
-   *       cost the next search a build under {@link #graphBuildLock} (issue #12342).</li>
-   *   <li>If threshold reached and graph is large (&ge; 1000 vectors): async rebuild + search the current graph
-   *       (valid but excludes the newest vectors not yet incorporated into the graph topology).</li>
-   *   <li>Below threshold: no rebuild — search uses current graph.</li>
-   * </ul>
-   *
-   * @see <a href="https://github.com/ArcadeData/arcadedb/issues/3679">Issue #3679</a>
-   */
-  private void rebuildGraphBeforeSearch(final WorkGuard guard) {
-    if (isDatabaseReadOnly() || graphState != GraphState.MUTABLE || mutationsSinceSerialize.get() <= 0)
-      return;
-
-    final int mutations = mutationsSinceSerialize.get();
-    final int threshold = getEffectiveMutationsBeforeRebuild();
-    final boolean isSmallGraph = graphIndex == null || graphIndex.size() < ASYNC_REBUILD_MIN_GRAPH_SIZE;
-
-    if (isSmallGraph) {
-      // Small graph or first-ever build: synchronous rebuild (fast enough to not block noticeably).
-      // buildGraphFromScratch() manages its own locking internally - do not wrap in an external
-      // write lock, as that would prevent the internal lock release during graph build (issue #3722).
-      //
-      // "Small" here is the RESIDENT graph, and a null one reaches this arm too - which on a session that
-      // ingested before it searched is not a small build at all but a first build over everything written so far
-      // (issue #7814). Routed through the permit for that case; the permit is skipped below the same
-      // ASYNC_REBUILD_MIN_GRAPH_SIZE threshold, so a genuinely small index still rebuilds inline and unqueued.
-      //
-      // And through the same one-owner protocol ensureGraphAvailable() uses, because this arm is reachable
-      // without it: an index whose graph was already resolved once - an empty one searched before anything was
-      // written to it - leaves graphIndex null with the latch cleared, so every later query walks straight past
-      // ensureGraphAvailable() into this branch and would decide, independently and concurrently, to build the
-      // same corpus. The javadoc on the parameter below reads "already resolved", and graphIndex == null is
-      // precisely not that.
-      if (smallGraphRebuildIsDue())
-        buildGraphFromScratchAsSoleOwner(guard);
-    } else if (!asyncRebuildInProgress && (mutations >= threshold || deltaScanOverBudget()))
-      // Large graph (>= 1000 vectors): async rebuild once either trigger fires - enough mutations have piled up,
-      // or the linear delta scan those mutations left behind has outgrown the graph walk it supplements
-      // (issue #6797). Search uses the current graph (valid, just missing newest vectors) while rebuild runs in
-      // background.
-      startAsyncGraphRebuild();
-  }
-
-  /**
-   * The delta-scan half of {@link #rebuildGraphBeforeSearch()}, for the approximate search path (issue #6797).
-   * <p>
-   * {@link #findNeighborsFromVectorApproximate} has never called {@code rebuildGraphBeforeSearch()} - only the
-   * exact, grouped and {@code get()} paths do - so no search on it has ever triggered a rebuild of any kind. That
-   * is survivable for the mutation-count thresholds, which the other paths and the inactivity timer reach anyway
-   * on any index that sees more than one kind of query. It is not survivable for a bound whose entire subject is
-   * the cost of a delta scan this path performs on every query: leaving it out would mean the one search mode
-   * sold on microsecond latency is the one mode where the scan still grows without limit.
-   * <p>
-   * Only the new trigger is evaluated here, deliberately, and not by calling {@code rebuildGraphBeforeSearch()}
-   * outright. That method's small-graph arm rebuilds <em>synchronously, on the calling thread</em>, and putting a
-   * synchronous full rebuild into a path whose contract is zero disk I/O and microsecond latency is a change of
-   * a different kind from the one this issue is about. Whether the count thresholds should reach this path too
-   * is a real question, and a separate one.
-   * <p>
-   * <b>What the calling query can wait on, and what it cannot.</b> Not {@code graphBuildLock}: that is taken by
-   * the spawned daemon thread, never by the thread that spawned it, so no query here ever waits on a build. The
-   * only lock this can reach is the instance monitor {@link #startAsyncGraphRebuild()} holds while it starts that
-   * thread, briefly, and only on the rare query that actually fires the trigger - the {@code asyncRebuildInProgress}
-   * check above turns the common case away before it. That is the identical exposure the exact search path has
-   * carried through {@code rebuildGraphBeforeSearch()} since issue #3679; it is new to this path, not to the class.
-   */
-  private void boundDeltaScanBeforeApproximateSearch() {
-    if (graphState != GraphState.MUTABLE || asyncRebuildInProgress)
-      return;
-
-    final ImmutableGraphIndex graph = this.graphIndex;
-    if (graph == null || graph.size() < ASYNC_REBUILD_MIN_GRAPH_SIZE)
-      // Same gate the search path applies: below this size a rebuild is cheap, and the only thing that rebuilds
-      // a small graph here is the synchronous arm this method exists to stay out of.
-      return;
-
-    if (deltaScanOverBudget())
-      startAsyncGraphRebuild();
-  }
-
-  /**
-   * The build step of an async graph rebuild (issue #6859). {@link #startAsyncGraphRebuild}'s daemon thread
+   * The build step of an async graph rebuild (issue #6859). {@link VectorRebuildScheduler#startAsyncGraphRebuild}'s daemon thread
    * calls this instead of {@link #buildGraphFromScratch()} directly.
    * <p>
    * When this session has never resolved what is on disk for this index ({@link #graphIndex} still {@code
-   * null} - the large-but-unloaded case {@link #inactivityRebuildScopeSize()} already recognises, issue
+   * null} - the large-but-unloaded case {@link VectorRebuildPolicy#inactivityRebuildScopeSize()} already recognises, issue
    * #6798), the same persisted-graph decision {@link #ensureGraphAvailable()} makes on a search is made here
    * first: a fully up-to-date persisted graph is published outright, with no rebuild needed at all, and a
    * stale-but-verified prefix (issue #6655) is published and its gap queued into the delta buffer before the
@@ -5741,15 +5596,15 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * on-disk graph over a newer in-memory one would throw away progress.
    * <p>
    * Deliberately NOT implemented by calling {@link #ensureGraphAvailable()} itself: that method's own
-   * prefix-reuse branch calls {@link #startAsyncGraphRebuild()} at its tail to close the gap it just queued,
+   * prefix-reuse branch calls {@link VectorRebuildScheduler#startAsyncGraphRebuild()} at its tail to close the gap it just queued,
    * and this method already runs from inside that very rebuild's daemon thread - the recursive call would find
-   * {@link #asyncRebuildInProgress} still {@code true} and no-op, leaving the gap queued but never folded into
+   * {@link VectorRebuildScheduler#asyncRebuildInProgress} still {@code true} and no-op, leaving the gap queued but never folded into
    * a real graph, and the next inactivity cycle would repeat the same reuse forever without ever finishing one.
    * Calling {@link #loadPersistedGraphOrDecidePrefix()} and {@link #reuseStalePrefixGraph} directly, then
    * falling through to {@code buildGraphFromScratch()} in this same invocation, folds the gap in exactly once,
    * on this rebuild's own dime, the same way an async rebuild always has.
    */
-  private void buildOrReuseGraphForAsyncRebuild() {
+  void buildOrReuseGraphForAsyncRebuild() {
     // Deliberately does NOT consult searchRebuildPending, although it can reach the same "never loaded this
     // session" state a search thread may already have claimed (issue #6798). This method runs holding the
     // JVM-wide permit, and a search that claimed the build is at that moment waiting FOR that permit - so waiting
@@ -5788,142 +5643,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * Start an asynchronous graph rebuild in a background daemon thread (issue #3679).
-   * The current graph remains available for searches while the rebuild is in progress.
-   * When the rebuild completes, the new graph is hot-swapped atomically.
-   * If a rebuild is already in progress, this method does nothing (the next search will check again).
-   * <p>
-   * A JVM-wide semaphore limits the number of concurrent rebuilds to prevent OOM kills
-   * when multiple indexes trigger rebuilds simultaneously (issue #3868).
-   */
-  private synchronized void startAsyncGraphRebuild() {
-    if (asyncRebuildInProgress || isDatabaseReadOnly())
-      return; // Another rebuild is already running, or the database never builds a graph
-
-    if (superseded)
-      return; // Retired by a schema reload: its successor does this work (issue #8310)
-
-    // Still cooling down from a rebuild that did not fit the heap (issue #6503). Checked HERE, before the thread
-    // is spawned, rather than inside admitOnlineRebuild(): the point is to not pay for the attempt at all - no
-    // daemon thread, no JVM-wide permit acquire and release, no O(allocated chunks) getActiveCount() - on a path
-    // that a search reaches on every single query while the trigger condition stays true.
-    if (isCoolingDownFromRebuildDeferral())
-      return;
-
-    asyncRebuildInProgress = true;
-    final int mutations = mutationsSinceSerialize.get();
-
-    LogManager.instance().log(this, Level.INFO,
-        "Starting async graph rebuild (accumulated %d mutations, threshold: %d, index: %s)",
-        mutations, getEffectiveMutationsBeforeRebuild(), indexName);
-
-    asyncRebuildThread = new Thread(() -> {
-      final boolean acquired;
-      try {
-        // Acquire a rebuild permit to limit concurrent rebuilds across all indexes (issue #3868).
-        // This prevents multiple large graph rebuilds from running simultaneously and exhausting
-        // heap memory. Bounded rather than a plain acquire(): REBUILD_SEMAPHORE is JVM-wide with a
-        // default of a single permit, so one rebuild that never returns it (its ForkJoinPool workers
-        // not responding to shutdownNow()'s interrupt inside a tight JVector compute loop - see
-        // releaseBackgroundResources()) would otherwise starve every OTHER vector index's rebuild,
-        // process-wide, until restart - not just this index's.
-        acquired = REBUILD_SEMAPHORE.tryAcquire(
-            GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong(), TimeUnit.MILLISECONDS);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-        asyncRebuildInProgress = false;
-        asyncRebuildThread = null;
-        return;
-      }
-      if (!acquired) {
-        // Give up this cycle rather than wait longer: the next mutation-threshold or inactivity trigger
-        // (rebuildGraphBeforeSearch()) retries, so nothing is permanently lost, only delayed.
-        LogManager.instance().log(this, Level.WARNING,
-            "Timed out after %dms waiting for a vector index rebuild permit for index %s; skipping this rebuild "
-                + "cycle. Another vector index has been holding the sole JVM-wide REBUILD_SEMAPHORE permit for at "
-                + "least that long - if this recurs, that other index's rebuild is likely stuck",
-            GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong(), indexName);
-        asyncRebuildInProgress = false;
-        asyncRebuildThread = null;
-        return;
-      }
-      boolean completed = false;
-      try {
-        LogManager.instance().log(this, Level.INFO,
-            "Acquired rebuild permit for index: %s (available permits: %d)",
-            indexName, REBUILD_SEMAPHORE.availablePermits());
-        // Measured here, holding the permit, rather than at scheduling time: this is the moment the memory is
-        // actually about to be claimed, and any other index's rebuild has by now released whatever it held.
-        if (!admitOnlineRebuild())
-          return;
-        buildOrReuseGraphForAsyncRebuild();
-        completed = true;
-        LogManager.instance().log(this, Level.INFO,
-            "Async graph rebuild completed for index: %s", indexName);
-      } catch (final Throwable e) {
-        // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits
-        // (issue #6503) is an Error too, and an escaping one would kill this daemon thread past the point where
-        // the in-progress flag is cleared, the same way an escaping AssertionError would.
-        //
-        // Checked by exception type first, not just isInterrupted(): releaseBackgroundResources() cancels
-        // the build's ForkJoinTask directly (issue #5872), which unblocks this thread's join() with a
-        // CancellationException without necessarily having interrupted it yet - its own rebuildThread.interrupt()
-        // call is a separate, later step in that method, so isInterrupted() alone can race false here.
-        if (e instanceof CancellationException || Thread.currentThread().isInterrupted()) {
-          LogManager.instance().log(this, Level.INFO,
-              "Async graph rebuild cancelled for index: %s", indexName);
-        } else {
-          LogManager.instance().log(this, Level.SEVERE,
-              "Error during async graph rebuild for index %s: %s", indexName, e.getMessage());
-        }
-      } finally {
-        REBUILD_SEMAPHORE.release();
-        asyncRebuildInProgress = false;
-        asyncRebuildThread = null;
-      }
-
-      // A rebuild only absorbs the vectors that were already persisted when it started; anything ingested
-      // while it ran stays in the RAM-resident delta buffer. Waiting for the next search to notice leaves the
-      // graph frozen under sustained ingestion - every new vector then piles up in the delta buffer and every
-      // query degrades into a full brute-force scan over it (issue #5391). Chain straight into another rebuild
-      // instead. Only a rebuild that ran to completion chains, so a failing one cannot spin, and each chained
-      // rebuild subtracts the mutations it snapshotted, so the counter cannot be re-served indefinitely without
-      // new writes actually arriving.
-      //
-      // Deliberately NOT also chained on deltaScanOverBudget() (issue #6797): the build that just completed reset
-      // the scan-work counter its amortization half reads, so the condition could only be true here in the race
-      // window between that reset and this line - and it SHOULD be false, because a rebuild whose residue nobody
-      // has queried yet has not been paid for. The next search picks it up once it has been.
-      if (completed && !Thread.currentThread().isInterrupted() && isValid()
-          && mutationsSinceSerialize.get() >= getEffectiveMutationsBeforeRebuild())
-        startAsyncGraphRebuild();
-    }, "VectorIndex-AsyncRebuild-" + indexName);
-    asyncRebuildThread.setDaemon(true);
-    asyncRebuildThread.start();
-  }
-
-  /**
-   * Whether {@link #rebuildGraphBeforeSearch()}'s synchronous arm still has a reason to build, re-asked after a
-   * wait. The build this thread queued behind publishes a graph and subtracts the mutations it absorbed, so the
-   * reason to build is routinely gone by the time this thread is let through.
-   */
-  private boolean smallGraphRebuildIsDue() {
-    if (graphState != GraphState.MUTABLE)
-      return false;
-    final int mutations = mutationsSinceSerialize.get();
-    if (mutations <= 0)
-      return false;
-    final ImmutableGraphIndex graph = this.graphIndex;
-    if (graph == null)
-      return true; // nothing to search yet: the first build cannot wait for a threshold
-    // A resident graph is rebuilt on the calling thread only once the mutation threshold is reached, like a large one is in the
-    // background. Before that the vectors written since the graph was built are searched through the delta buffer, exactly,
-    // so a rebuild per search after every write bought nothing but a build under graphBuildLock that every other search of this
-    // bucket queued behind. The size is that of the graph of ONE bucket, so a type with many buckets has many such graphs.
-    return graph.size() < ASYNC_REBUILD_MIN_GRAPH_SIZE && mutations >= getEffectiveMutationsBeforeRebuild();
-  }
-
-  /**
    * Takes ownership of a from-scratch build so that concurrent searches produce one build between them rather
    * than one each, then runs it under the rebuild permit (issue #7814).
    * <p>
@@ -5934,18 +5653,18 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * build it waited out has usually removed it - which is the same recheck the owner performs once its permit is
    * in hand.
    */
-  private void buildGraphFromScratchAsSoleOwner(final WorkGuard guard) {
+  void buildGraphFromScratchAsSoleOwner(final WorkGuard guard) {
     lockGraphBuild(guard);
     try {
-      awaitPendingSearchRebuild(this::smallGraphRebuildIsDue, guard);
-      if (!smallGraphRebuildIsDue())
+      awaitPendingSearchRebuild(rebuildPolicy::smallGraphRebuildIsDue, guard);
+      if (!rebuildPolicy.smallGraphRebuildIsDue())
         return; // the build this thread waited out did the work
       searchRebuildPending = true;
     } finally {
       graphBuildLock.unlock();
     }
 
-    buildGraphForSearch(this::smallGraphRebuildIsDue, false, guard);
+    rebuildScheduler.buildGraphForSearch(rebuildPolicy::smallGraphRebuildIsDue, false, guard);
   }
 
   /**
@@ -5983,7 +5702,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param alsoClearPersistedGraphLatch for {@link #ensureGraphAvailable(WorkGuard)}, which owns
    *                                     {@link #persistedGraphUnresolved} across the same span
    */
-  private void endSearchRebuildOwnership(final boolean alsoClearPersistedGraphLatch) {
+  void endSearchRebuildOwnership(final boolean alsoClearPersistedGraphLatch) {
     graphBuildLock.lock();
     try {
       searchRebuildPending = false;
@@ -5992,151 +5711,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       searchRebuildPublished.signalAll();
     } finally {
       graphBuildLock.unlock();
-    }
-  }
-
-  /**
-   * Performs the from-scratch build a search took ownership of, and hands the ownership back however it ends - the
-   * only caller of {@link #endSearchRebuildOwnership(boolean)} for a search-decided build.
-   * <p>
-   * <b>A build too small to matter runs inline</b> on the search thread, taking no permit (see
-   * {@link #buildGraphFromScratchUnderRebuildPermit}): it costs milliseconds, and moving it would cost a thread.
-   * <p>
-   * <b>Any other build is handed to a thread of its own, and the search waits for it under its guard</b> (issue #9896).
-   * The build has to outlive the search that decided on it. It is not that search's work: every search of the index
-   * needs it, and the other ones are already waiting for it. And a build abandoned because its search was cancelled
-   * would be decided again by the next search, which can be cancelled in its turn - an index whose build takes longer
-   * than the command timeout would then never get a graph, each query paying for a slice of the build and throwing it
-   * away. The search can only leave while the build runs on if it is not the thread running it, so a cancelled or
-   * expired search stops waiting at once - for the permit (ten minutes by default) as much as for the build - while
-   * the build completes for everyone else.
-   * <p>
-   * The search that is not cancelled gets exactly what it got when it built inline: the build's failure is rethrown to
-   * it, and a build it no longer needed (the async rebuild published a graph first) is skipped by the same recheck.
-   * <p>
-   * <b>A thread of its own, not a pool</b> - the same choice {@link #startAsyncGraphRebuild()} makes. At most one is alive
-   * per index, since only the search that set {@link #searchRebuildPending} starts one, and what makes a build heavy -
-   * its heap - is bounded JVM-wide by the rebuild permit it queues for. A bounded pool would queue a build behind other
-   * indexes' builds that are themselves only waiting for the permit, and its caller-runs fallback would put the build
-   * back on the search thread, which is what this method exists to avoid. The thread carries no database context or
-   * transaction of the search, and needs none: the build reads committed pages and records exactly as the async rebuild
-   * does, so a search inside a transaction gets the graph of the committed index, which is the one the index serves.
-   *
-   * @param stillNeeded                  the search's own reason to build, see
-   *                                     {@link #buildGraphFromScratchUnderRebuildPermit}
-   * @param alsoClearPersistedGraphLatch see {@link #endSearchRebuildOwnership(boolean)}
-   */
-  private void buildGraphForSearch(final BooleanSupplier stillNeeded, final boolean alsoClearPersistedGraphLatch,
-      final WorkGuard guard) {
-    boolean handedOff = false;
-    try {
-      final int scope = rebuildScopeSize();
-      if (scope < ASYNC_REBUILD_MIN_GRAPH_SIZE && chargeSmallRebuildBudget(scope)) {
-        try {
-          // Asked here too, not only after a permit wait. The caller decided under graphBuildLock and released it
-          // before calling, and the async rebuild the inactivity timer dispatches for an index this session has never
-          // loaded (issue #6798) can publish a graph inside that window - so the reason to build can be gone even
-          // though this thread never waited for anything. One volatile read against a redundant build of the whole
-          // corpus.
-          if (stillNeeded.getAsBoolean())
-            buildGraphFromScratch();
-        } finally {
-          releaseSmallRebuildBudget(scope);
-        }
-        return;
-      }
-      if (scope < ASYNC_REBUILD_MIN_GRAPH_SIZE)
-        // Small, but the budget for small builds is already spent: N of them at once ARE the large build the permit
-        // exists for (issue #7930), so this one takes the slow path with the rest. Counted separately from
-        // searchRebuildsQueuedForPermit, which it is about to bump as well, because the cause is different and so is
-        // the remedy: that one says some OTHER index is holding the permit, this one says this database has more
-        // small indexes resolving their graphs at once than the budget covers.
-        metrics.incrementSmallRebuildsOverBudget();
-
-      final CountDownLatch built = new CountDownLatch(1);
-      final AtomicReference<Throwable> failure = new AtomicReference<>();
-      final Thread builder = new Thread(() -> {
-        try {
-          buildGraphFromScratchUnderRebuildPermit(scope, stillNeeded);
-        } catch (final Throwable t) {
-          failure.set(t);
-          // The search that started it may have stopped waiting: this is the one place sure to report it. Except for a
-          // refusal by the heap gate (issue #11497), which reported itself, once per streak, with everything this line
-          // would repeat: logged here as well it would be a WARNING per refused query on a server already short of heap
-          if (!(t instanceof VectorGraphBuildRefusedException))
-            LogManager.instance().log(this, Level.WARNING, "Graph build of vector index %s, started by a search, failed: %s",
-                indexName, t.toString());
-        } finally {
-          try {
-            // A refusal by the heap gate leaves persistedGraphUnresolved SET (issue #11497): the gate refused before the
-            // build cleared it, so nothing about the on-disk graph was settled, and the question is still open for the next
-            // search. Cleared, it would close the door on ensureGraphAvailable() for a session that wrote before it searched
-            // (graphState already MUTABLE): the PQ path, which reaches the build through ensureGraphAvailable() alone, would
-            // then answer from the delta buffer only - the incomplete result the refusal exists to avoid
-            endSearchRebuildOwnership(alsoClearPersistedGraphLatch && !(failure.get() instanceof VectorGraphBuildRefusedException));
-          } finally {
-            if (searchBuildThread == Thread.currentThread())
-              searchBuildThread = null;
-            built.countDown();
-          }
-        }
-      }, "VectorIndex-SearchBuild-" + indexName);
-      builder.setDaemon(true);
-      searchBuildThread = builder;
-      try {
-        builder.start();
-      } catch (final Throwable e) {
-        // No thread to hand the build to (an OutOfMemoryError "unable to create native thread"): the ownership is
-        // handed back below, and the next search decides again
-        searchBuildThread = null;
-        throw e;
-      }
-      handedOff = true;
-
-      awaitSearchBuild(built, guard);
-      final Throwable t = failure.get();
-      if (t != null) {
-        // Rethrown as it is, so a caller still sees the type the build failed with (an OutOfMemoryError stays one), with
-        // this thread's frames attached: the trace itself is the builder thread's
-        t.addSuppressed(new IndexException("Rethrown to the search waiting for the graph of vector index '" + indexName + "'"));
-        if (t instanceof RuntimeException e)
-          throw e;
-        if (t instanceof Error e)
-          throw e;
-        throw new IndexException("Error building the graph of vector index '" + indexName + "'", t);
-      }
-    } catch (final CancellationException e) {
-      // A drop or a close cancels the build through releaseBackgroundResources(), which sets valid = false first (see the
-      // catch in buildGraphFromScratchExclusively()): on an invalid index, the index went away under the search. Answered
-      // as a search arriving just after the drop is, by the missing index, not as an internal error (issue #11849). Any
-      // other cancellation (an interrupted read on an index that is still valid) keeps its type
-      if (!isValid())
-        throw new CommandSQLParsingException(
-            "Vector index '" + indexName + "' was dropped or closed while the search was building its graph", e);
-      throw e;
-    } finally {
-      if (!handedOff)
-        endSearchRebuildOwnership(alsoClearPersistedGraphLatch);
-    }
-  }
-
-  /**
-   * Waits for the build {@link #buildGraphForSearch} handed off, in slices that check {@code guard}. Leaving early leaves
-   * the build running: that is the point of having handed it off.
-   */
-  private void awaitSearchBuild(final CountDownLatch built, final WorkGuard guard) {
-    try {
-      while (!built.await(guardedWaitSliceNanos(guard), TimeUnit.NANOSECONDS)) {
-        // the next slice checks the guard again
-      }
-    } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException e) {
-      LogManager.instance().log(this, Level.FINE,
-          "A search on vector index %s stopped waiting for the graph build it started (%s); the build goes on in the background",
-          indexName, e.getMessage());
-      throw e;
-    } catch (final InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IndexException("Interrupted while waiting for the graph of vector index '" + indexName + "' to be built", e);
     }
   }
 
@@ -6161,144 +5735,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Checks {@code guard}, then answers how long the next park of a guarded wait may last: {@link #GUARDED_WAIT_SLICE_MS},
    * cut to what is left of the deadline so it is never slept through.
    */
-  private static long guardedWaitSliceNanos(final WorkGuard guard) {
+  static long guardedWaitSliceNanos(final WorkGuard guard) {
     guard.check();
     return TimeUnit.MILLISECONDS.toNanos(Math.max(1L, Math.min(GUARDED_WAIT_SLICE_MS, guard.millisToDeadline())));
-  }
-
-  /**
-   * Runs a from-scratch graph build reached from a SEARCH thread under the same JVM-wide concurrency bound an
-   * async rebuild takes, instead of straight past it (issue #7814).
-   * <p>
-   * {@code VECTOR_INDEX_MAX_CONCURRENT_REBUILDS} exists because concurrent graph builds are what exhaust the heap
-   * (issue #3868), but until this method the only builds that honoured it were the ones with a background thread
-   * to honour it on: {@link #startAsyncGraphRebuild()} and the inactivity timer's small-graph arm. The build a
-   * search falls through to when there is no usable graph on disk took no permit at all - and that is the build
-   * that fires for EVERY index of a database at once, on the first query to reach each of them after a reopen.
-   * Eight large indexes rebuilding concurrently on eight request threads is the reported failure: the heap pinned
-   * at its ceiling, {@link OutOfMemoryError} surfacing in unrelated handlers, and the node restarted under it.
-   * <p>
-   * <b>It waits for a permit, and is refused only by the heap.</b> {@link #admitOnlineRebuild()}'s deferral is not
-   * extended here: a search with no graph does not fail loudly, it answers from the delta buffer alone (see
-   * {@code findNeighborsFromVector}'s {@code graphIndex == null} branch), which for a persisted corpus is an
-   * incomplete result returned as a complete one, so this build is never quietly skipped. Serializing costs latency
-   * and returns the right answer. What the heap gate does instead is {@link #fitSearchBuildToHeap(int)}: reclaim page
-   * cache, then run with a smaller build cache, and only when the graph itself cannot fit, FAIL the search with a
-   * retryable {@link VectorGraphBuildRefusedException} rather than build on a heap that full (issue #11497) - the
-   * build it used to run "anyway" there is what ended in an {@link OutOfMemoryError} that stopped the server.
-   * <p>
-   * <b>A build too small to matter takes no permit</b>, and does not pay {@link #fitSearchBuildToHeap(int)} either:
-   * {@link #buildGraphForSearch} runs it inline and never reaches here. Below {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE} -
-   * the same threshold this class already uses to separate a build cheap enough to run inline from one worth a
-   * background thread - queueing would trade milliseconds of work for however long the permit holder's rebuild takes,
-   * which is the wrong trade for an index that cannot threaten the heap in the first place.
-   * <p>
-   * <b>But the exemption is bounded in aggregate</b> (issue #7930). "Too small to matter" is a per-build test and
-   * says nothing about how many such builds run at once, which is what a database of hundreds of small vector
-   * indexes reopening together produces - one per index, on one request thread each. Each exempt build therefore
-   * charges its scope against {@link #SMALL_REBUILD_BUDGET_VECTORS} for its duration, and one that no longer fits
-   * comes here: N small builds together are the large build the permit exists for, and at that point the queueing
-   * this exemption avoids is the right trade after all. Charging the scope rather than counting builds keeps a
-   * thousand one-vector indexes free while two near-threshold ones already count.
-   * <p>
-   * Runs on the thread {@link #buildGraphForSearch} handed the build to, never on the search's own (issue #9896).
-   * <p>
-   * <b>On timeout it proceeds rather than fails.</b> The bound is
-   * {@code VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS}, ten minutes by default, and it exists for a permit holder
-   * that is stuck rather than slow - the async path documents the same case. Proceeding without the permit is
-   * exactly the pre-issue-#7814 behaviour, so the degraded case is never worse than what it replaces, and it is
-   * counted ({@code searchRebuildsWithoutPermit}) and logged at WARNING so it can be told apart from the
-   * ordinary case, which is the whole point of bounding it.
-   *
-   * @param scope       the vectors the build walks, as {@link #rebuildScopeSize()} measured it when it was decided
-   * @param stillNeeded the caller's own reason to build, re-asked once the permit is in hand. What the permit was
-   *                    being held BY may well have been this index's own async rebuild - the inactivity timer
-   *                    dispatches one for an index this session has never loaded (issue #6798) - and rebuilding
-   *                    what it just published would pay for the same corpus twice.
-   */
-  private void buildGraphFromScratchUnderRebuildPermit(final int scope, final BooleanSupplier stillNeeded) {
-    boolean acquired = REBUILD_SEMAPHORE.tryAcquire();
-    // The wait this thread gave up on, or 0 if it never had to give up. Read past the recheck below, where
-    // whether an unpermitted build actually happens is finally known.
-    long timedOutMs = 0L;
-    try {
-      if (!acquired) {
-        final long timeoutMs = GlobalConfiguration.VECTOR_INDEX_REBUILD_PERMIT_TIMEOUT_MS.getValueAsLong();
-        metrics.incrementSearchRebuildsQueuedForPermit();
-        LogManager.instance().log(this, Level.INFO,
-            """
-                Query on vector index %s needs a graph built over %d vectors and is waiting up to %d ms for one of \
-                the %d JVM-wide rebuild permits that %s allows, so this build does not run alongside every other \
-                index's rebuild""",
-            indexName, scope, timeoutMs, MAX_CONCURRENT_REBUILDS,
-            GlobalConfiguration.VECTOR_INDEX_MAX_CONCURRENT_REBUILDS.getKey());
-        try {
-          acquired = REBUILD_SEMAPHORE.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS);
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IndexException(
-              "Interrupted while waiting for a rebuild permit for vector index '" + indexName + "'", e);
-        }
-        if (!acquired)
-          timedOutMs = timeoutMs; // gave up; whether that means an unpermitted build is settled past the recheck
-      }
-
-      if (!stillNeeded.getAsBoolean())
-        return; // Someone built it while this thread queued - most likely whoever was holding the permit.
-
-      // Counted and warned HERE, past the recheck, rather than where the wait gave up. The two are not the same
-      // moment: the likeliest holder of the permit this thread waited out is this index's own async rebuild, and
-      // that rebuild publishing a graph just as the wait expires is precisely the case the recheck above catches.
-      // Counting at the timeout would report an unpermitted build that never ran - and this counter is the signal
-      // an operator is meant to read as "some other index has held a permit for at least the timeout", which
-      // would send them chasing contention that did not happen.
-      if (timedOutMs > 0) {
-        metrics.incrementSearchRebuildsWithoutPermit();
-        LogManager.instance().log(this, Level.WARNING,
-            """
-                Timed out after %d ms waiting for a rebuild permit for vector index %s, and a query cannot be \
-                answered without the graph, so the build of %d vectors proceeds WITHOUT one. Another vector \
-                index has held a permit for at least that long - if this recurs, that index's rebuild is likely \
-                stuck, and until it is not, concurrent rebuilds are unbounded again (issue #7814)""",
-            timedOutMs, indexName, scope);
-      }
-
-      // Measured here, holding the permit, for the reason the async path measures there: this is the moment the memory
-      // is about to be claimed, and the build this thread may have queued behind has released what it held by now.
-      // Throws when even the smallest build does not fit (issue #11497), with nothing built and the permit returned.
-      buildGraphFromScratchWithRetry(null, false, false, fitSearchBuildToHeap(scope));
-    } finally {
-      if (acquired)
-        REBUILD_SEMAPHORE.release();
-    }
-  }
-
-  /**
-   * How many vectors a from-scratch build would walk right now: the live persisted set, or the delta buffer when that is larger
-   * (the buffer holds vectors that are located already, so it is never added to the live set).
-   * <p>
-   * Deliberately not {@link #inactivityRebuildScopeSize()}, which answers 0 whenever nothing is persisted next to
-   * the index so that a first build is never gated by the "is a rebuild worth it" policy. The question here is
-   * the opposite one - how much heap is about to be claimed - and a reopened index with half a million vectors
-   * and no graph file beside them is the most expensive build there is, not a free one.
-   * <p>
-   * {@code size()} rather than {@code getActiveCount()}, for the reason {@link #inactivityRebuildScopeSize()}
-   * gives: on this backend a resident location IS a live vector, and {@code size()} is O(1) where the popcount
-   * walks every allocated chunk.
-   * <p>
-   * Saturated to {@code Integer.MAX_VALUE} and floored at zero: a negative scope would read as "too small to bother
-   * queueing", and the build that skipped the permit would be the largest one this class can produce - exactly the
-   * case the permit exists for.
-   */
-  private int rebuildScopeSize() {
-    // The larger of the two, not their sum: every entry of the delta buffer names a vector that is located already (put() and
-    // putBatchUnderLock() locate it before they queue it, under the write lock), so after an ingest with no graph the sum counted
-    // each vector twice and the heap gate refused, or cut the cache of, a build that fits (issue #14514).
-    // The buffer is read FIRST: what it held then is located by the time the located count is read, so a batch landing between
-    // the two reads is counted. A delete in that window only lowers the count, as it lowers what the build walks.
-    final long delta = Math.max(deltaBuffer.deltaSize(), 0);
-    final long scope = Math.max(Math.max(vectorIndex().size(), 0), delta);
-    return (int) Math.min(scope, Integer.MAX_VALUE);
   }
 
   /**
@@ -6339,479 +5778,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** The whole budget, so a test can spend exactly it without restating how it is derived. */
   static long smallRebuildBudgetVectors() {
     return SMALL_REBUILD_BUDGET_VECTORS;
-  }
-
-  /**
-   * The heap gate of a from-scratch build a SEARCH decided on: fits the build to the heap that
-   * {@code VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT} allows it, giving up evictable page cache and then build cache to get
-   * there, and refuses it when even that is not enough (issue #11497).
-   * <p>
-   * The estimate is the OFFLINE one: the caller has no resident graph to keep alive while it builds - that is why it is
-   * building - so charging the online path's extra term would ask for heap nobody is holding. In order:
-   * <ol>
-   *   <li><b>It fits as it is.</b> Built with the cache {@link #computeGraphBuildCacheCapacity(int)} sizes.</li>
-   *   <li><b>It fits once page cache is given up</b> (issue #7814). Exactly as much is reclaimed as closes the gap,
-   *   before the build allocates: the pages are strongly referenced, so no collection would take them on its behalf.</li>
-   *   <li><b>It fits with a smaller build cache.</b> The cache is the one term of the estimate the build can do without:
-   *   a vector it does not hold is read back from the pages it is stored in, which costs time, while the graph being built
-   *   has to be held whole. So the cache is cut down to what fits beside the graph - never below the
-   *   {@link ArcadePageVectorValues#DEFAULT_CACHE_SIZE} floor {@link #computeGraphBuildCacheCapacity(int)} itself applies,
-   *   or the corpus if that is smaller - and the page cache gives up what that smaller build still needs. Counted
-   *   ({@code searchRebuildsWithReducedCache}).</li>
-   *   <li><b>Nothing fits: the search is refused</b> with a {@link VectorGraphBuildRefusedException}, and nothing is built
-   *   or reclaimed. This used to log "It is built anyway" and build, and on a heap whose live set was at 95% of the
-   *   ceiling that build ended in an {@link OutOfMemoryError}, thrown on whichever thread allocated next, that stopped every
-   *   database of the server. The refusal costs this one query instead, with an error that says why and is retryable.
-   *   Counted ({@code searchRebuildsRefusedForMemory}), and logged once per streak.</li>
-   * </ol>
-   * <b>Why a refusal and not the delta scan.</b> Issue #7814 decided this path must never decline, because the search
-   * methods answer a missing graph from the delta buffer, which for a corpus already persisted is an incomplete result
-   * returned as a complete one. That still holds, and it is why this throws rather than returning. What #7814 weighed the
-   * refusal against was a slower answer; past the point where the gate says the build does not fit, the alternative is an
-   * {@link OutOfMemoryError}, and a defined failure of one query is the better trade against that. The retry is the query
-   * itself: no later trigger is needed, because the next search that reaches the missing graph asks the gate again.
-   * <p>
-   * Setting {@code VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT} to 0 disables the gate, as it does for the online path, and the
-   * build then runs with its full cache whatever the heap reads.
-   *
-   * @param nodes how many vectors the build will walk, from {@link #rebuildScopeSize()}
-   *
-   * @return the most vectors the build cache may hold, for
-   * {@link #buildGraphFromScratchWithRetry(GraphBuildCallback, boolean, boolean, int)}, or 0 for no cap
-   *
-   * @throws VectorGraphBuildRefusedException when the build does not fit even with the smallest cache it may run with
-   */
-  private int fitSearchBuildToHeap(final int nodes) {
-    final long pinnedAvailable = pinnedAvailableHeapForTest;
-    final long pinnedReclaimable = pinnedReclaimableCacheForTest;
-    final PageManager pageManager = getDatabase().getPageManager();
-    return fitSearchBuildToHeap(nodes, pinnedAvailable >= 0L ? pinnedAvailable : VectorHeapBudget.availableHeapBytes(),
-        pinnedReclaimable >= 0L ? pinnedReclaimable : pageManager != null ? pageManager.getReadCacheRAM() : 0L);
-  }
-
-  /**
-   * {@link #fitSearchBuildToHeap(int)} against supplied heap figures, so a test can drive the shapes of issue #11497 - a
-   * build of 150,000 vectors at 768 dimensions against a few hundred MB of heap - without a heap that size. Nothing is
-   * reclaimed from the page cache when {@code reclaimableCacheBytes} is 0.
-   *
-   * @param availableHeapReading  what {@link VectorHeapBudget#availableHeapBytes()} would have answered; the database's
-   *                              search caches' plan is taken off it ({@link VectorSearchCaches#availableHeapNetOfSearchCaches(long)})
-   * @param reclaimableCacheBytes what {@code PageManager.getReadCacheRAM()} would have answered
-   */
-  int fitSearchBuildToHeap(final int nodes, final long availableHeapReading, final long reclaimableCacheBytes) {
-    // The search caches' plan is not heap the build may take (issue #12511), here as in computeGraphBuildCacheCapacity()
-    final long availableHeap = searchCaches.availableHeapNetOfSearchCaches(availableHeapReading);
-    final int percent = getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT);
-    // The nodes test is defence in depth rather than a live branch: the only caller reaches this after its own scope
-    // check, so nothing under ASYNC_REBUILD_MIN_GRAPH_SIZE arrives here today. It stands because every term below is
-    // derived from it, and a future caller passing 0 would otherwise be judged against an estimate of nothing.
-    if (percent <= 0 || nodes <= 0)
-      return admitSearchBuild(0); // gate disabled by configuration, or nothing to build: a build gets through all the same
-
-    final int dimensions = metadata.dimensions;
-    final int fullCache = computeGraphBuildCacheCapacity(nodes);
-    final long fullEstimate = VectorHeapBudget.estimateRebuildHeapBytes(nodes, dimensions, fullCache, false);
-    final long fullReclaimNeeded = VectorHeapBudget.reclaimNeededFor(fullEstimate, percent, availableHeap,
-        reclaimableCacheBytes);
-    if (fullReclaimNeeded == 0L)
-      return admitSearchBuild(0); // it already fits
-
-    // The smallest cache the build may run with: the floor computeGraphBuildCacheCapacity() applies whatever the heap
-    // percent says, or the whole of what it asked for when that is less (a small corpus, an explicit cache size)
-    final int floorCache = Math.min(fullCache, ArcadePageVectorValues.DEFAULT_CACHE_SIZE);
-    final int cache = fullReclaimNeeded > 0L ? fullCache :
-        (int) Math.min(fullCache, VectorHeapBudget.largestBuildCacheThatFits(nodes, dimensions, percent, availableHeap,
-            reclaimableCacheBytes));
-    if (cache < floorCache)
-      throw refuseSearchBuild(nodes, floorCache, percent, availableHeap, reclaimableCacheBytes);
-
-    final long estimate = cache == fullCache ? fullEstimate :
-        VectorHeapBudget.estimateRebuildHeapBytes(nodes, dimensions, cache, false);
-    final long reclaimNeeded = VectorHeapBudget.reclaimNeededFor(estimate, percent, availableHeap, reclaimableCacheBytes);
-    final PageManager pageManager = getDatabase().getPageManager();
-    int admittedCache = cache;
-    long freed = 0L;
-    if (reclaimNeeded > 0L && pageManager != null) {
-      freed = pageManager.reclaimReadCacheRAM(reclaimNeeded);
-      if (freed < reclaimNeeded) {
-        // The cache was smaller by the time it was asked than when it was measured a moment earlier: it is a process-wide
-        // LRU, and another database's build or plain eviction can take pages from it in between. The build is then judged
-        // again against what the reclaim actually delivered, never run on heap it was not given (the WARNING that used to
-        // say "proceeds anyway" here is gone with the build it announced)
-        admittedCache = (int) Math.min(cache, VectorHeapBudget.largestBuildCacheThatFits(nodes, dimensions, percent,
-            availableHeap, freed));
-        if (admittedCache < floorCache)
-          throw refuseSearchBuild(nodes, floorCache, percent, availableHeap, freed);
-      }
-    }
-
-    final long admittedEstimate = admittedCache == fullCache ? fullEstimate :
-        VectorHeapBudget.estimateRebuildHeapBytes(nodes, dimensions, admittedCache, false);
-    if (freed > 0L)
-      LogManager.instance().log(this, Level.INFO,
-          """
-              Freed %d MB of the %d MB page read cache so the graph build of vector index %s (about %d MB for %d \
-              vectors) fits the %d MB of available heap that %s allows it. Those pages are read back from disk on \
-              demand, and the cache is process-wide, so some of them may belong to another database""",
-          freed / (1024 * 1024), reclaimableCacheBytes / (1024 * 1024), indexName, admittedEstimate / (1024 * 1024), nodes,
-          availableHeap / (1024 * 1024), GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey());
-
-    if (admittedCache >= fullCache)
-      return admitSearchBuild(0);
-
-    metrics.incrementSearchRebuildsWithReducedCache();
-    LogManager.instance().log(this, Level.INFO,
-        """
-            The graph build of vector index %s over %d vectors does not fit the heap that %s allows it with a build \
-            cache of %d vectors (about %d MB in all), so it runs with a cache of %d vectors (about %d MB in all) and \
-            reads the rest of its vectors back from the pages: slower, with the same graph""",
-        indexName, nodes, GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), fullCache,
-        fullEstimate / (1024 * 1024), admittedCache, admittedEstimate / (1024 * 1024));
-    return admitSearchBuild(admittedCache);
-  }
-
-  /** A search-decided build got through the heap gate: the next refusal starts a new streak, worth its own WARNING. */
-  private int admitSearchBuild(final int buildCacheCapacityCap) {
-    searchBuildRefusalLogged = false;
-    return buildCacheCapacityCap;
-  }
-
-  /**
-   * Counts and reports the refusal of a search-decided build that does not fit the heap (issue #11497), and builds the
-   * exception the search fails with. The message names the estimate, the heap it was judged against and the setting
-   * involved, since it is what the client of the refused query gets to read.
-   *
-   * @param reclaimableBytes the page cache the build was judged with: what could be given up, or what a short reclaim
-   *                         actually gave up
-   */
-  private VectorGraphBuildRefusedException refuseSearchBuild(final int nodes, final int floorCache, final int percent,
-      final long availableHeap, final long reclaimableBytes) {
-    metrics.incrementSearchRebuildsRefusedForMemory();
-    final long smallestEstimate = VectorHeapBudget.estimateRebuildHeapBytes(nodes, metadata.dimensions, floorCache, false);
-    final long reclaimable = Math.max(0L, reclaimableBytes);
-    final long budget = VectorHeapBudget.budgetBytes(percent, Math.max(0L, availableHeap) + reclaimable);
-    final String message = String.format(Locale.ENGLISH, """
-            The query needs the graph of vector index '%s' built over %d vectors, which needs about %d MB of heap even with \
-            its build cache cut to %d vectors, and that does not fit the %d MB that %s=%d allows it of the %d MB of heap \
-            currently available plus the %d MB of page cache that could be given up. The graph is not built, so that the \
-            JVM does not run out of memory building it: retry once the heap has room, give the JVM more heap, or persist \
-            the graph (REBUILD INDEX) so that no query has to build it""",
-        indexName, nodes, smallestEstimate / (1024 * 1024), floorCache, budget / (1024 * 1024),
-        GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), percent, availableHeap / (1024 * 1024),
-        reclaimable / (1024 * 1024));
-    final Level level = searchBuildRefusalLogged ? Level.FINE : Level.WARNING;
-    searchBuildRefusalLogged = true;
-    LogManager.instance().log(this, level,
-        "%s (issue #11497: counted in searchRebuildsRefusedForMemory, further refusals are logged at FINE until a build gets "
-            + "through)", message);
-    return new VectorGraphBuildRefusedException(message);
-  }
-
-  /**
-   * Decides whether an ONLINE rebuild - one that keeps the old graph resident so searches keep working - is going
-   * to fit the heap that is actually available, and declines the cycle when it will not (issue #6503).
-   * <p>
-   * There was no such gate before: {@code REBUILD_SEMAPHORE} bounds how many rebuilds run at once, which is not
-   * the same question, and nothing else consulted memory at all. A rebuild that did not fit was simply attempted,
-   * and died with an {@link OutOfMemoryError}. Declining costs a longer delta scan per query until the next
-   * trigger retries; dying costs the rebuild, and used to cost the manifest's integrity with it.
-   * <p>
-   * Only the online path is gated. A first build, a rebuild on close, {@code REBUILD INDEX} and
-   * {@code COMPACT INDEX} are lifecycle- or operator-driven, have no later trigger to retry them, and in the
-   * close case have already released the old graph - declining one of those would turn "slower" into "never".
-   * That reasoning is why issue #7814 did NOT extend this deferral to the build a search falls through to, whose
-   * caller answers an incomplete result from the delta buffer without a graph. That build has its own gate,
-   * {@link #fitSearchBuildToHeap(int)}, under the concurrency bound of {@code REBUILD_SEMAPHORE}: it reclaims page
-   * cache, then shrinks its build cache, and when the graph itself does not fit it fails the query loudly instead of
-   * deferring quietly (issue #11497) - the query is its own retry.
-   * <p>
-   * <b>What issue #7184 changed, on both sides of the comparison.</b> A deferral costs every subsequent query a
-   * linear scan of a delta buffer that keeps growing, and nothing else bounds that scan, so a gate that refuses a
-   * rebuild which would in fact have fitted is not the conservative choice - it is the unbounded one. Two readings
-   * were producing exactly that at 10M vectors in a 24 GB heap, at every attempt. The COST side charged a second
-   * full on-heap graph for the graph kept resident, which a reopened session does not have: it serves an
-   * {@code OnDiskGraphIndex} whose topology lives in pages, so that term is now measured
-   * ({@code ramBytesUsed()}) instead of assumed. The HEAP side counted ArcadeDB's own page read cache as occupied -
-   * true - without saying it is evictable; the gate now asks how much of it must be given up and gives that up
-   * before admitting, rather than counting it as free and hoping.
-   * <p>
-   * <b>Two indexes do not normally race each other through this gate</b>, which is why the reclaimable figure can be
-   * read as a plain snapshot: {@link #startAsyncGraphRebuild()}'s thread calls this while HOLDING the JVM-wide
-   * {@code REBUILD_SEMAPHORE} permit, so at its default of one permit no other index is inside this method deciding
-   * against the same process-wide page cache. Widen that semaphore and two rebuilds could each be admitted on bytes
-   * only one of them gets - which is what the "did the cache actually give up what it was asked for" check below
-   * exists for, and past that the {@link OutOfMemoryError} handler and the deferral cooldown.
-   * <p>
-   * Package-private so tests can drive the decision directly rather than through a background thread.
-   *
-   * @return true to proceed with the rebuild
-   */
-  boolean admitOnlineRebuild() {
-    final PageManager pageManager = getDatabase().getPageManager();
-    return admitOnlineRebuild(VectorHeapBudget.availableHeapBytes(),
-        pageManager != null ? pageManager.getReadCacheRAM() : 0L,
-        VectorHeapBudget.lastCollectionEndMillis() >= graphPublishedAtMs);
-  }
-
-  /**
-   * {@link #admitOnlineRebuild()} against pinned heap figures, so a test can drive the 24 GB shape of issue #7260
-   * without a 24 GB fixture. Nothing is reclaimed from the page cache when {@code reclaimableCacheBytes} is 0.
-   *
-   * @param availableHeapReading  what {@link VectorHeapBudget#availableHeapBytes()} would have answered; the database's
-   *                              search caches' plan is taken off it ({@link VectorSearchCaches#availableHeapNetOfSearchCaches(long)})
-   * @param reclaimableCacheBytes what {@code PageManager.getReadCacheRAM()} would have answered
-   * @param heapReadingCountsResident whether a tenured-pool collection ended after the resident graph was
-   *                                  published, i.e. whether {@code availableHeap} can have counted it as live
-   */
-  boolean admitOnlineRebuild(final long availableHeapReading, final long reclaimableCacheBytes,
-      final boolean heapReadingCountsResident) {
-    // The search caches' plan is not heap the rebuild may take (issue #12511), here as in computeGraphBuildCacheCapacity()
-    final long availableHeap = searchCaches.availableHeapNetOfSearchCaches(availableHeapReading);
-    final int percent = getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT);
-    if (percent <= 0)
-      return true; // gate disabled by configuration
-
-    final ImmutableGraphIndex resident = graphIndex;
-    if (resident == null)
-      return true; // nothing built yet: this is a first build in all but name, and must not be declined
-
-    final long nodes = Math.max(resident.getIdUpperBound(), vectorIndex().getActiveCount());
-    final long buildCacheCapacity = computeGraphBuildCacheCapacity((int) Math.min(nodes, Integer.MAX_VALUE / 2));
-
-    // What the graph being kept resident actually costs, asked of the graph rather than assumed (issue #7184). A
-    // reopened session serves an OnDiskGraphIndex, whose topology is in pages: charging it a second full on-heap
-    // graph is how a rebuild the close path would run unconditionally came to be refused at every attempt.
-    final long residentGraphBytes = residentGraphHeapBytes(resident);
-    final long estimate = VectorHeapBudget.estimateOnlineRebuildHeapBytes(nodes, metadata.dimensions,
-        buildCacheCapacity, residentGraphBytes, resident.getIdUpperBound(), resident instanceof OnHeapGraphIndex,
-        metadata.neighborOverflowFactor);
-
-    // The page read cache is heap the last collection counted as live and that the engine can hand back on demand,
-    // so the gate asks how much of it has to go rather than pretending the heap is already free (issue #7184).
-    final PageManager pageManager = getDatabase().getPageManager();
-    final long reclaimable = reclaimableCacheBytes;
-    final long reclaimNeeded = VectorHeapBudget.reclaimNeededFor(estimate, percent, availableHeap, reclaimable);
-
-    if (reclaimNeeded == 0L)
-      return true;
-
-    if (reclaimNeeded > 0L) {
-      // Admitted BECAUSE the cache counts as reclaimable, so reclaim it now, before the build allocates: the pages
-      // are strongly referenced and no collection would have taken them on the build's behalf. They are read back
-      // from disk as they are needed again, which is a cost paid in I/O by whoever touches them - against a rebuild
-      // that stops every query paying a linear delta scan.
-      final long freed = pageManager.reclaimReadCacheRAM(reclaimNeeded);
-      if (freed >= reclaimNeeded) {
-        LogManager.instance().log(this, Level.INFO,
-            "Freed %d MB of the %d MB page read cache so the graph rebuild of vector index %s (about %d MB for %d "
-                + "nodes) fits the %d MB of available heap that %s allows it. Those pages are read back from disk on "
-                + "demand, and the cache is process-wide, so some of them may belong to another database",
-            freed / (1024 * 1024), reclaimable / (1024 * 1024), indexName, estimate / (1024 * 1024), nodes,
-            availableHeap / (1024 * 1024), GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey());
-        return true;
-      }
-
-      // The cache was smaller by the time it was asked than when it was measured a moment earlier - it shrank on its
-      // own, or something else reclaimed from the same process-wide LRU first. The admission was conditional on
-      // getting those bytes, so not getting them means declining, not proceeding and relying on the
-      // OutOfMemoryError handler this gate exists to keep out of the picture.
-      LogManager.instance().log(this, Level.INFO,
-          "The page read cache of index %s gave up %d MB of the %d MB the graph rebuild needed, so the rebuild is "
-              + "not admitted as it stands rather than attempted on heap it was not actually given",
-          indexName, freed / (1024 * 1024), reclaimNeeded / (1024 * 1024));
-    }
-
-    // Issue #7260: keeping the resident graph ON the heap is what does not fit, and the gate used to stop there.
-    // Once the buffered writes of a long first rebuild outgrow what a heap of about twice the graph can hold
-    // beside a second one, that refusal repeats at every later trigger, and the delta scan it was protecting
-    // searches from grows without bound. The same graph is on disk: swap it in and price the build again.
-    if (admitByDemotingResidentGraph(resident, nodes, buildCacheCapacity, availableHeap, reclaimableCacheBytes,
-        percent, heapReadingCountsResident))
-      return true;
-
-    metrics.incrementRebuildsDeferredForMemory();
-    // Start the cooldown BEFORE logging, so the timestamp is set no matter what the log call does.
-    lastRebuildDeferralMs = System.currentTimeMillis();
-    final Level deferralLevel = rebuildDeferralStreak.getAndIncrement() == 0 ? Level.WARNING : Level.FINE;
-    LogManager.instance().log(this, deferralLevel,
-        "Deferring the graph rebuild of vector index %s: it needs about %d MB (%d nodes, plus the %d MB the graph "
-            + "it replaces costs to keep resident so searches keep working) against %d MB of the %d MB currently "
-            + "available heap that %s allows it, and the %d MB of evictable page cache that could be given up does "
-            + "not close the gap. The %d pending vectors stay searchable through the delta scan, and the next "
-            + "mutation or inactivity trigger retries - but until one fits, every query pays that scan. Give the JVM "
-            + "more heap, lower %s, or set %s to 0 to attempt the rebuild regardless",
-        indexName, estimate / (1024 * 1024), nodes, residentGraphBytes / (1024 * 1024),
-        VectorHeapBudget.budgetBytes(percent) / (1024 * 1024), availableHeap / (1024 * 1024),
-        GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), reclaimable / (1024 * 1024),
-        mutationsSinceSerialize.get(),
-        GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_MAX_HEAP_PERCENT.getKey(),
-        GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey());
-    return false;
-  }
-
-  /**
-   * The fallback admission of issue #7260: swaps the resident on-heap graph for its persisted on-disk twin and
-   * admits the rebuild when it fits with only the twin kept, instead of deferring.
-   * <p>
-   * The twin is the graph a build persisted right after publishing it, so its ordinals are the ones
-   * {@link #ordinalToVectorId} already describes and nothing else changes hands - the same swap the persist step
-   * makes for {@code storeVectorsInGraph}, only later. {@link #persistedGraphSource} is what proves the resident
-   * graph IS the persisted one; without it (the persist failed, or a later build replaced it) there is no
-   * certified twin and the answer is no. Searches keep working throughout, reading the topology from pages at the
-   * cost of a page access per visited node until the rebuild publishes its replacement, which is the latency price
-   * of the "searches read the old graph from pages while the new one builds" mode the issue asks for.
-   * <p>
-   * Nothing is changed unless the rebuild is admitted: the twin is loaded and measured on the side, and a build
-   * that would not fit even with it leaves the on-heap graph, and the searches that depend on it, alone.
-   * <p>
-   * The heap reading is a post-collection one and still counts the on-heap graph until a collection runs after the
-   * swap, so the graph's own bytes are credited to it for this decision.
-   */
-  private boolean admitByDemotingResidentGraph(final ImmutableGraphIndex resident, final long nodes,
-      final long buildCacheCapacity, final long availableHeap, final long reclaimableCacheBytes, final int percent,
-      final boolean heapReadingCountsResident) {
-    if (!(resident instanceof OnHeapGraphIndex) || resident != persistedGraphSource)
-      return false;
-
-    final LSMVectorIndexGraphFile gf = graphFile;
-    if (gf == null || !gf.hasPersistedGraph())
-      return false;
-    if (graphIndex != resident)
-      return false; // cheap early exit, before anything is loaded or reclaimed; re-checked under the lock below
-
-    OnDiskGraphIndex twin = null;
-    try {
-      twin = gf.loadGraph();
-      // A cheap sanity check only: that the twin IS this graph is guaranteed by persistedGraphSource's identity.
-      if (twin == null || twin.getIdUpperBound() != resident.getIdUpperBound())
-        return false;
-
-      final long onHeapBytes = residentGraphHeapBytes(resident);
-      final long twinBytes = residentGraphHeapBytes(twin);
-      final long estimate = VectorHeapBudget.estimateOnlineRebuildHeapBytes(nodes, metadata.dimensions,
-          buildCacheCapacity, onHeapBytes, resident.getIdUpperBound(), true, metadata.neighborOverflowFactor,
-          twinBytes);
-      // The post-collection reading counts the on-heap graph only if a collection ended after it was published.
-      // When none did, crediting its bytes would count them twice and admit a build that may not fit, so no credit
-      // is given: the estimate then has to fit on its own, which only the twin's smaller footprint can change. The
-      // credit is also capped at the heap ceiling, so it can never promise more than -Xmx holds.
-      final long creditedHeap = heapReadingCountsResident ?
-          Math.min(availableHeap + onHeapBytes, VectorHeapBudget.maxHeapBytes()) : availableHeap;
-      final long reclaimNeeded = VectorHeapBudget.reclaimNeededFor(estimate, percent, creditedHeap,
-          reclaimableCacheBytes);
-      if (reclaimNeeded < 0L)
-        return false;
-
-      if (reclaimNeeded > 0L) {
-        final PageManager pageManager = getDatabase().getPageManager();
-        if (pageManager == null || pageManager.reclaimReadCacheRAM(reclaimNeeded) < reclaimNeeded)
-          return false;
-      }
-
-      lock.writeLock().lock();
-      try {
-        if (graphIndex != resident)
-          return false; // a build published another graph meanwhile: this decision was about the one it replaced
-        // Nothing mutates a published graph in place (graphIndex is only ever assigned a whole new graph, and
-        // deletes are answered by LiveVectorBitsFilter and the orphan set, not by editing the graph), so the twin
-        // is the same graph and ordinalToVectorId and graphUnreachableOrdinals stay valid untouched. Searchers
-        // already checked out keep the old graph until they return and are then dropped by the pool's identity
-        // check, exactly as when a build publishes.
-        // The twin is never closed on replacement, like every OnDiskGraphIndex this index has published (a
-        // reopened session, the storeVectorsInGraph reload): it reads through the page manager and holds no file
-        // handle or other resource that outlives the garbage collector's reach.
-        graphIndex = twin;
-        persistedGraphSource = null;
-        demotionFailureLogged = false;
-        rebuildDeferralStreak.set(0); // admitted: a later deferral is a new problem, worth its own WARNING
-        searchCaches.releasePooledSearchers();
-      } finally {
-        lock.writeLock().unlock();
-      }
-      twin = null; // published: owned by the index now
-
-      metrics.incrementResidentGraphDemotions();
-      LogManager.instance().log(this, Level.INFO,
-          "Vector index %s keeps its graph on disk while it rebuilds: %d nodes did not fit beside the %d MB "
-              + "the on-heap graph occupies, and with that graph counted as freed (%d MB of heap that %s allows "
-              + "it) the build fits next to the persisted copy (%d MB on the heap), with about %d MB for the "
-              + "build. Searches read the topology from pages until a "
-              + "rebuild publishes its replacement; if this one fails the next trigger retries it against the "
-              + "much smaller on-disk graph (issue #7260)",
-          indexName, nodes, onHeapBytes / (1024 * 1024), VectorHeapBudget.budgetBytes(percent, creditedHeap) / (1024 * 1024),
-          GlobalConfiguration.VECTOR_INDEX_REBUILD_MAX_HEAP_PERCENT.getKey(), twinBytes / (1024 * 1024),
-          estimate / (1024 * 1024));
-      return true;
-    } catch (final Exception e) {
-      // One WARNING per index: a persistent load failure would otherwise repeat at every trigger.
-      final Level level = demotionFailureLogged ? Level.FINE : Level.WARNING;
-      demotionFailureLogged = true;
-      LogManager.instance().log(this, level,
-          "Could not swap the graph of vector index %s for its persisted copy to make room for a rebuild: %s",
-          indexName, e.getMessage());
-      return false;
-    } finally {
-      if (twin != null)
-        try {
-          twin.close();
-        } catch (final Exception e) {
-          // already declining; a close failure of a never-published graph changes nothing
-        }
-    }
-  }
-
-  /**
-   * What the resident graph costs to keep on the heap, from the graph itself. Every {@code ImmutableGraphIndex} is
-   * {@code Accountable}; a future implementation that refuses the question falls back to the flat per-node estimate
-   * this method exists to replace, so a throwing {@code ramBytesUsed()} costs accuracy rather than a rebuild.
-   */
-  private long residentGraphHeapBytes(final ImmutableGraphIndex resident) {
-    try {
-      return Math.max(0L, resident.ramBytesUsed());
-    } catch (final Exception | LinkageError e) {
-      LogManager.instance().log(this, Level.FINE,
-          "Could not measure the resident graph of index %s (%s): falling back to the per-node estimate", indexName,
-          e.getMessage());
-      return VectorHeapBudget.estimateGraphBytes(resident.getIdUpperBound());
-    }
-  }
-
-  /**
-   * Whether an online rebuild declined for lack of heap is still within its retry cooldown (issue #6503).
-   * <p>
-   * The cooldown exists because a deferral leaves its own trigger intact: {@code mutationsSinceSerialize} is only
-   * decremented by a build that actually ran, so the moment the deferred cycle ends the condition
-   * {@link #rebuildGraphBeforeSearch()} tests is true again - and that method runs on every query. Without a
-   * cooldown a large, heap-constrained index spawns a rebuild thread, acquires and releases the JVM-wide permit
-   * and logs a WARNING once per search, adding thread churn and contention exactly when memory is already tight.
-   * <p>
-   * Nothing is lost by waiting: the pending vectors stay searchable through the delta scan throughout, which is
-   * what a deferral costs in the first place.
-   *
-   * @return true when another attempt must be skipped for now
-   */
-  private boolean isCoolingDownFromRebuildDeferral() {
-    final long deferredAt = lastRebuildDeferralMs;
-    if (deferredAt == 0L)
-      return false; // nothing has been deferred yet
-
-    final long cooldownMs = getDatabase().getConfiguration()
-        .getValueAsLong(GlobalConfiguration.VECTOR_INDEX_REBUILD_DEFERRAL_COOLDOWN_MS);
-    if (cooldownMs <= 0)
-      return false; // cooldown disabled: retry on the next trigger, as before
-
-    final long elapsed = System.currentTimeMillis() - deferredAt;
-    // A backwards clock step would otherwise park the index for as long as the step lasted: treat any negative
-    // elapsed time as "the cooldown is over" rather than trusting the arithmetic.
-    if (elapsed < 0 || elapsed >= cooldownMs)
-      return false;
-
-    LogManager.instance().log(this, Level.FINE,
-        "Skipping the rebuild trigger for vector index %s: still %d ms into the %d ms cooldown from the last "
-            + "rebuild deferred for lack of heap", indexName, elapsed, cooldownMs);
-    return true;
   }
 
   /**
@@ -7988,6 +6954,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return ordinalToVectorId;
   }
 
+  /** Visible for tests: the ordinals of the resident graph that its build left unreachable, or {@code null}. */
+  int[] graphUnreachableOrdinalsForTest() {
+    return graphUnreachableOrdinals;
+  }
+
   /**
    * Which record holds each vector id after a replay of the pages, in primitives.
    * <p>
@@ -8543,7 +7514,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // and charging the amortization guard for work no core performed would make it rebuild sooner than the CPU
     // it is trading against justifies. The prune above is not subtracted - it skips the allocation, not the
     // comparison, which is the expensive half.
-    recordDeltaScanWork(compared);
+    rebuildPolicy.recordDeltaScanWork(compared);
 
     if (added) {
       results.clear();
@@ -9562,7 +8533,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       ensureGraphAvailable(guard);
 
       // Issue #3679: rebuild graph if needed (sync for first build or small graphs, async for large graphs)
-      rebuildGraphBeforeSearch(guard);
+      rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
       // What the calling transaction has written to this index and not yet committed (issue #7378). Null - and
       // free - on every search that is not inside a transaction that has written here, which is every read-only
@@ -9675,7 +8646,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard));
         }
 
-        recordGraphWalkCost(searchResult.getVisitedCount());
+        rebuildPolicy.recordGraphWalkCost(searchResult.getVisitedCount());
 
         LogManager.instance()
             .log(this, Level.FINE, "GraphSearcher returned %d nodes, graphSize=%d, vectorsSize=%d, ordinalToVectorIdLength=%d",
@@ -10193,7 +9164,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // A statement already terminated, or already past its deadline, gets no search at all (issue #9896)
       guard.check();
       ensureGraphAvailable(guard);
-      rebuildGraphBeforeSearch(guard);
+      rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
       // Rows the caller can receive at most: limit groups of groupSize each. Used as the floor on the
       // beam exactly the way the ungrouped path uses k, so the two efSearch policies stay in step.
@@ -10417,7 +9388,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           else
             pool.discard(searcher);
         }
-        recordGraphWalkCost(visited);
+        rebuildPolicy.recordGraphWalkCost(visited);
         // examined can never exceed graphSize - every pass contributes only nodes resume() had not already visited -
         // so reaching it here means every reachable node was walked, whichever break fired.
         final boolean graphExhausted = walkRanDry || examined >= graphSize;
@@ -10884,7 +9855,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
     // `kept`, not `buffered`: the entries an allow-list or a tombstone rejected were never compared, and the
     // amortization guard has to be charged for comparisons actually performed - see mergeWithDeltaScan.
-    recordDeltaScanWork(kept);
+    rebuildPolicy.recordDeltaScanWork(kept);
     return kept == 0 ? null : new ScoredCandidateCursor(distances, positions, kept);
   }
 
@@ -11066,7 +10037,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // This path scans the delta buffer too - mergeWithDeltaScanApproximate delegates the scan itself to
       // mergeWithDeltaScan - so the bound on that scan has to apply here as well, or the one search mode sold on
       // microsecond latency is the one mode where the linear scan still grows without limit (issue #6797).
-      boundDeltaScanBeforeApproximateSearch();
+      rebuildScheduler.boundDeltaScanBeforeApproximateSearch();
 
       // What the calling transaction has written to this index and not yet committed (issue #7378); see
       // findNeighborsFromVector for why it is resolved here and why its rows count toward the clamp below.
@@ -11210,7 +10181,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
                       guard));
             }
 
-            recordGraphWalkCost(searchResult.getVisitedCount());
+            rebuildPolicy.recordGraphWalkCost(searchResult.getVisitedCount());
 
             // Extract RIDs and scores from search results
             results = new ArrayList<>(k);
@@ -11362,7 +10333,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     ensureGraphAvailable(guard);
 
     // Issue #3679: rebuild graph if needed (sync for first build or small graphs, async for large graphs)
-    rebuildGraphBeforeSearch(guard);
+    rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
     // Not under this index's lock: findNeighborsFromVector takes the database lock and then this one around its walk (issue
     // #11836), and held across the call this lock would be held while the search takes the database lock and while it waits
@@ -11775,7 +10746,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       lock.writeLock().unlock();
     }
 
-    scheduleInactivityRebuild();
+    rebuildScheduler.scheduleInactivityRebuild();
     metrics.addInsertLatency(System.currentTimeMillis() - startTime);
   }
 
@@ -11913,7 +10884,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         }
 
         // Schedule inactivity rebuild timer outside the lock (issue #3737)
-        scheduleInactivityRebuild();
+        rebuildScheduler.scheduleInactivityRebuild();
       }
     } finally {
       // Track insert latency (only for actual writes, not transaction registration)
@@ -12431,7 +11402,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
 
     // Schedule ONE inactivity rebuild for the entire batch (outside the lock)
-    scheduleInactivityRebuild();
+    rebuildScheduler.scheduleInactivityRebuild();
 
     final long elapsed = System.currentTimeMillis() - startTime;
     metrics.addInsertLatency(elapsed);
@@ -12672,7 +11643,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             undo.mutationsCharged += deletedIds.size();
 
           // Schedule inactivity rebuild timer (issue #3737)
-          scheduleInactivityRebuild();
+          rebuildScheduler.scheduleInactivityRebuild();
         }
       } finally {
         lock.writeLock().unlock();
@@ -13082,6 +12053,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return graphIndex;
   }
 
+  /**
+   * Visible for tests: publishes {@code graph} as the resident graph, with no lock and no other state, so a test can release the
+   * graph under a reader the way a build that makes heap room, or the publish of an emptied index, does (issue #15710).
+   */
+  void setGraphIndexForTest(final ImmutableGraphIndex graph) {
+    this.graphIndex = graph;
+  }
+
   @Override
   public IndexInternal getAssociatedIndex() {
     return null;
@@ -13282,6 +12261,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // synthetic WAL ships the new component to followers atomically with the leader's commit. The compacted
         // pages are written synchronously, so the wait below is not what makes THEM durable: it is the guard that
         // the session ships nothing still pending from the rest of the rebuild (#4928).
+        // A mark left on this thread by a compaction that did not take it
+        ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
         final boolean success = database.getWrappedDatabaseInstance().runWithCompactionReplication(() -> {
           final int fileIdBefore = getFileId();
           buildGraphFromScratch(null, true);
@@ -13303,7 +12284,15 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // IGNORE IT, WILL RETRY LATER
         return false;
       } finally {
+        final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+        // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+        final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
+        swapRefused = false;
         status.set(INDEX_STATUS.AVAILABLE);
+        if (retry) {
+          LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: a schema change is in progress", null, indexName);
+          local.retryCompaction(this);
+        }
       }
 
     } finally {
@@ -13506,7 +12495,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
   }
 
-  private boolean isDatabaseReadOnly() {
+  boolean isDatabaseReadOnly() {
     return getDatabase().getMode() == ComponentFile.MODE.READ_ONLY;
   }
 
@@ -13750,7 +12739,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   @Override
   public synchronized void onSuperseded() {
     superseded = true;
-    cancelInactivityRebuildTimer();
+    rebuildScheduler.cancelInactivityRebuildTimer();
     // The buffer goes with this instance once the queries still holding it are done, and its successor charges its
     // own: left open, the payloads of every retired instance would be counted against the database for good (#12379)
     deltaBuffer.closeDeltaPayloadAccount();
@@ -13766,7 +12755,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // Invalidate first so a task already running on the inactivity scheduler, which wins the monitor after
     // cancelInactivityRebuildTimer() cleared the armed one, cannot bypass the isValid() guard and arm another.
     valid = false;
-    cancelInactivityRebuildTimer();
+    rebuildScheduler.cancelInactivityRebuildTimer();
 
     // This instance is no longer the schema's (a close, a drop, a simulated crash): whatever its buffer still holds
     // stops counting against the heap share the vector indexes of the database have together (issue #12379)
@@ -13817,45 +12806,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       }
     }
 
-    // Cancel any in-progress async graph rebuild
-    final Thread rebuildThread = asyncRebuildThread;
-    if (rebuildThread != null && rebuildThread.isAlive()) {
-      rebuildThread.interrupt();
-      try {
-        rebuildThread.join(5000); // Wait up to 5 seconds for clean shutdown
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      if (rebuildThread.isAlive())
-        // The pool shutdownNow() above and this interrupt() are best-effort: if JVector's build code was in a
-        // stretch that does not check interruption, the thread outlives this close() call. It still holds its
-        // REBUILD_SEMAPHORE permit - only released in startAsyncGraphRebuild()'s own finally block once
-        // buildGraphFromScratch() actually returns - so surface that here rather than let it show up minutes
-        // later as an unrelated rebuild-permit timeout on a completely different index.
-        LogManager.instance().log(this, Level.WARNING,
-            "Async graph rebuild thread for index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold the JVM-wide REBUILD_SEMAPHORE permit until it finishes",
-            indexName);
-      asyncRebuildThread = null;
-      asyncRebuildInProgress = false;
-    }
+    rebuildScheduler.stopAsyncRebuildThread();
 
-    // The same for a build a search handed off (issue #9896): it may be queued for a rebuild permit, which an interrupt
-    // ends, or building on the pool shut down above. Ending it hands the ownership back and fails the search still
-    // waiting for it, if any, with the build's own error.
-    final Thread searchBuilder = searchBuildThread;
-    if (searchBuilder != null && searchBuilder.isAlive()) {
-      searchBuilder.interrupt();
-      try {
-        searchBuilder.join(5000);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      if (searchBuilder.isAlive())
-        LogManager.instance().log(this, Level.WARNING,
-            "Graph build thread started by a search on index %s did not terminate within 5s of close(); it may keep "
-                + "running in the background and hold a JVM-wide rebuild permit until it finishes", indexName);
-    }
+    rebuildScheduler.stopSearchBuildThread();
 
     // Release the pooled graph searchers (and the graph views they hold) - issue #5413.
     searchCaches.releasePooledSearchers();
@@ -13962,27 +12915,30 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // component registered in the file manager and in the schema for the rest of the open (issue #11568 review)
       final LSMVectorIndexGraphFile gf = graphFile;
       if (gf != null) {
+        boolean dropped = false;
         try {
           if (db != null && db.isOpen() && db.getFileManager().existsFile(gf.getFileId())) {
             db.getPageManager().deleteFile(db, gf.getFileId());
-            db.getFileManager().dropFile(gf.getFileId());
+            dropped = db.getFileManager().dropFile(gf.getFileId());
             db.getSchema().getEmbedded().removeFile(gf.getFileId());
           }
         } catch (final Exception e) {
           LogManager.instance()
               .log(this, Level.WARNING, "Error dropping the graph file of '%s': %s", indexName, e.getMessage());
         }
+        // Only a file the file manager did not drop: a dropped one can still be on disk, until the schema without the index is there
+        // (issue #14339) or a backup is done with it
         final File graphIndexFile = gf.getOSFile();
-        if (graphIndexFile != null && graphIndexFile.exists())
-          graphIndexFile.delete();
+        if (!dropped && graphIndexFile != null)
+          dropSideFiles(fileManager -> fileManager.deleteSideFile(graphIndexFile.toPath()));
         // And the sidecar that describes it: left behind, it would be read as vouching for whatever graph file a
         // later index happened to create under the same name (issue #6106).
-        gf.getManifest().invalidate();
+        dropSideFiles(gf.getManifest()::drop);
       }
 
       // And the Product Quantization file next to it, which no component owns: left behind by every DROP INDEX of a PRODUCT
       // index, and by the load sweep of a replaced one (issue #11568 review)
-      productQuantization.discardProductQuantization();
+      dropSideFiles(productQuantization::drop);
 
       // NOTE: Metadata is now embedded in the schema JSON via toJSON() and is automatically
       // deleted when the schema is updated. We no longer need to delete separate .metadata.json files.
@@ -13992,6 +12948,19 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       lock.writeLock().unlock();
       valid = false;
+    }
+  }
+
+  private interface SideFilesDrop {
+    void run(FileManager fileManager) throws IOException;
+  }
+
+  /** Runs one step of {@link #drop()} on files that no component holds. A failure is logged: the others have to go all the same. */
+  private void dropSideFiles(final SideFilesDrop step) {
+    try {
+      step.run(getDatabase().getFileManager());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Error dropping a side file of vector index '%s': %s", indexName, e.getMessage());
     }
   }
 
@@ -14016,7 +12985,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     stats.put("graphState", (long) graphState.ordinal()); // LOADING=0, IMMUTABLE=1, MUTABLE=2
     stats.put("graphNodeCount", graphIndex != null ? (long) graphIndex.getIdUpperBound() : 0L);
     stats.put("mutationsSinceRebuild", (long) mutationsSinceSerialize.get());
-    stats.put("asyncRebuildInProgress", asyncRebuildInProgress ? 1L : 0L);
+    rebuildScheduler.populateSchedulerStats(stats);
     stats.put("rebuildSnapshotGeneration", rebuildSnapshotGeneration);
     // The build cache the last graph build of this session ran with, in vectors, 0 before the first one. Below the corpus
     // size a build read the rest of its vectors back from pages; below what the configuration asks for, the heap gate of a
@@ -14047,13 +13016,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         (long) metadata.mutationsBeforeRebuild : (long) defaultMutationsThreshold);
     // The threshold actually used: the absolute one above, raised to a fraction of the graph size so a large
     // index is not fully rebuilt for a trickle of inserts (issue #5391).
-    stats.put("effectiveMutationsThreshold", (long) getEffectiveMutationsBeforeRebuild());
+    stats.put("effectiveMutationsThreshold", (long) rebuildPolicy.getEffectiveMutationsBeforeRebuild());
 
     deltaBuffer.populateDeltaStats(stats);
     // Bulk loads currently holding this index's speculative rebuild off (issue #7357). Exposed because a
     // suspension that is never lifted is otherwise invisible: the index simply stops rebuilding, with nothing in
     // the logs and no gauge moving, until the database is reopened.
-    stats.put("backgroundMaintenanceSuspensions", (long) backgroundMaintenanceSuspensions.get());
 
     // Nodes the build that produced the current graph could not link, which no beam search can return at any
     // efSearch and which the delta scan therefore has to serve (issues #5615, #7190). Answered from the field
@@ -14068,20 +13036,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         (long) unreachableOrdinals.length :
         manifestContent != null ? (long) manifestContent.unreachableOrdinals().length : 0L);
 
-    // The size-independent bound on that scan and the measured walk cost it is derived from (issue #6797).
-    // deltaScanBudget is Long.MAX_VALUE when the policy is off or no search has walked this graph yet, which is
-    // the same thing the engine means by it: nothing here will trigger a rebuild.
-    stats.put("graphWalkVisitedAvg", (long) graphWalkVisited);
-    final int scanBudget = deltaScanBudget();
-    stats.put("deltaScanBudget", scanBudget == Integer.MAX_VALUE ? Long.MAX_VALUE : (long) scanBudget);
-    // The amortization half of the same trigger: how much brute-force work the scans have cost since the last
-    // build, and what the next build is estimated to cost. The trigger needs BOTH the budget above to be
-    // exceeded and the first of these to have reached the second.
-    stats.put("deltaScanWorkSinceRebuild", deltaScanWorkSinceRebuild.get());
-    final ImmutableGraphIndex statsGraph = graphIndex;
-    stats.put("estimatedRebuildWork", statsGraph != null ? estimateRebuildWork(statsGraph.size()) : 0L);
-    stats.put("deltaScanWorkTarget",
-        statsGraph != null ? deltaScanWorkTarget(statsGraph.size(), maxDeltaScanRatio()) : 0L);
+    rebuildPolicy.populateRebuildPolicyStats(stats);
 
     // Populate metrics from LSMVectorIndexMetrics
     metrics.populateStats(stats);
@@ -14864,6 +13819,75 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return lock.isWriteLockedByCurrentThread();
   }
 
+  /**
+   * The drop half of the demotion of the resident graph (#15592, spec note 4): swaps the on-heap graph for its persisted
+   * twin under the write lock, unless a build published another graph meanwhile. The caller has decided and holds no lock.
+   *
+   * @return false when the resident graph is no longer {@code resident}, and nothing was changed
+   */
+  boolean demoteResidentGraph(final ImmutableGraphIndex resident, final OnDiskGraphIndex twin) {
+    lock.writeLock().lock();
+    try {
+      if (graphIndex != resident)
+        return false; // a build published another graph meanwhile: this decision was about the one it replaced
+      // Nothing mutates a published graph in place (graphIndex is only ever assigned a whole new graph, and
+      // deletes are answered by LiveVectorBitsFilter and the orphan set, not by editing the graph), so the twin
+      // is the same graph and ordinalToVectorId and graphUnreachableOrdinals stay valid untouched. Searchers
+      // already checked out keep the old graph until they return and are then dropped by the pool's identity
+      // check, exactly as when a build publishes.
+      // The twin is never closed on replacement, like every OnDiskGraphIndex this index has published (a
+      // reopened session, the storeVectorsInGraph reload): it reads through the page manager and holds no file
+      // handle or other resource that outlives the garbage collector's reach.
+      graphIndex = twin;
+      persistedGraphSource = null;
+      rebuildPolicy.onResidentGraphDemoted();
+      searchCaches.releasePooledSearchers();
+      return true;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** The counters of this index. */
+  LSMVectorIndexMetrics metrics() {
+    return metrics;
+  }
+
+  /** The mutations since the graph was last built or serialized. */
+  int mutationsSinceSerializeValue() {
+    return mutationsSinceSerialize.get();
+  }
+
+  /** The state of the graph: whether it is being built, needs a build, or is published. */
+  GraphState graphState() {
+    return graphState;
+  }
+
+  /** Whether {@code graph} is the graph whose persisted copy is certified to be the same graph. */
+  boolean isPersistedGraphSource(final ImmutableGraphIndex graph) {
+    return graph == persistedGraphSource;
+  }
+
+  /** When the resident graph was published, in milliseconds. */
+  long graphPublishedAtMs() {
+    return graphPublishedAtMs;
+  }
+
+  /** Whether a schema reload retired this instance (issue #8310). */
+  boolean isSuperseded() {
+    return superseded;
+  }
+
+  /** The rebuild thresholds, the delta-scan budget and the heap admission of the builds (#15592). */
+  VectorRebuildPolicy rebuildPolicy() {
+    return rebuildPolicy;
+  }
+
+  /** The async, search-started and inactivity builds, and the permit waits of their threads (#15592). */
+  VectorRebuildScheduler rebuildScheduler() {
+    return rebuildScheduler;
+  }
+
   /** The delta buffer, the count of its resident payloads and their share of the heap (#15592). */
   VectorDeltaBuffer deltaBuffer() {
     return deltaBuffer;
@@ -15255,7 +14279,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // on a node nobody searches, which keeps the buffer bounded there, and a follower promoted to leader takes over a
       // graph that already holds everything it replicated.
       if (mutated)
-        scheduleInactivityRebuild();
+        rebuildScheduler.scheduleInactivityRebuild();
 
       LogManager.instance()
           .log(this, Level.FINE, "Applied replicated page update: pageNum=%d, fileId=%d, isCompacted=%b, entries=%d",
@@ -15345,8 +14369,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * build then filled their caches into them, and a 2 GB heap ran out while a server built the graphs of a 768-dimension
    * corpus. The whole capacity of the database's search caches is now taken off the available heap before the 90% cap
    * applies ({@link VectorSearchCaches#availableHeapNetOfSearchCaches(long)}), as {@link VectorSearchCaches#affordableSearchCacheEntries} charges it among the
-   * search caches (issue #12391). The heap gates of a build ({@link #fitSearchBuildToHeap(int, long, long)},
-   * {@link #admitOnlineRebuild(long, long, boolean)}) take the same charge. The share of the ceiling is left as it is, so an
+   * search caches (issue #12391). The heap gates of a build ({@link VectorRebuildPolicy#fitSearchBuildToHeap(int, long, long)},
+   * {@link VectorRebuildPolicy#admitOnlineRebuild(long, long, boolean)}) take the same charge. The share of the ceiling is left as it is, so an
    * embedded and a served build still agree (issue #7146).
    *
    * @param expectedSize number of vectors the build will walk
@@ -15423,254 +14447,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * Get the mutations before rebuild threshold from configuration (per-index metadata or global default).
-   *
-   * @return Number of mutations before rebuilding graph index
-   */
-  private int getMutationsBeforeRebuild() {
-    if (metadata != null && metadata.mutationsBeforeRebuild > 0) {
-      return metadata.mutationsBeforeRebuild;
-    }
-    return mutable.getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_MUTATIONS_BEFORE_REBUILD);
-  }
-
-  /**
-   * Threshold actually used to decide whether the graph should be rebuilt.
-   * <p>
-   * A rebuild always re-indexes the whole graph, so triggering one every fixed number of mutations means
-   * spending O(index size) to absorb a handful of vectors: at 200K vectors the engine rebuilds a 200K-node graph
-   * for every 100 inserts, which is the escalating GC and CPU load reported in issue #5391 and makes bulk
-   * ingestion quadratic. Scaling the threshold with the current graph size amortizes rebuilds geometrically
-   * (a constant number of full rebuilds per doubling), while pending vectors stay exactly searchable through the
-   * delta buffer in the meantime. The result is capped so the delta buffer's RAM stays bounded.
-   *
-   * @return Number of pending mutations that trigger a graph rebuild
-   */
-  private int getEffectiveMutationsBeforeRebuild() {
-    final ImmutableGraphIndex graph = this.graphIndex;
-    final int absolute = getMutationsBeforeRebuild();
-    if (graph == null)
-      return absolute;
-
-    final ContextConfiguration configuration = mutable.getDatabase().getConfiguration();
-    return computeRebuildThreshold(absolute, graph.size(),
-        configuration.getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO),
-        configuration.getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_MAX_PENDING_MUTATIONS));
-  }
-
-  /**
-   * The arithmetic of {@link #getEffectiveMutationsBeforeRebuild()}, as a pure function of its four inputs.
-   * <p>
-   * Extracted so the shape of the threshold across graph sizes no engine test can build - a million vectors, ten
-   * million - can be asserted directly instead of inferred (issue #6797). The behaviour is unchanged: the
-   * ratio-derived term is capped by {@code maxPending} and the absolute floor is applied last, so an explicit
-   * {@code mutationsBeforeRebuild} above the ceiling still wins.
-   *
-   * @param absolute   the absolute {@code mutationsBeforeRebuild} floor
-   * @param graphSize  number of nodes in the graph the rebuild would re-index
-   * @param ratio      fraction of {@code graphSize} that may accumulate as pending mutations, 0 to disable scaling
-   * @param maxPending ceiling on the ratio-derived term, 0 for no ceiling
-   *
-   * @return number of pending mutations that trigger a graph rebuild
-   */
-  static int computeRebuildThreshold(final int absolute, final long graphSize, final float ratio, final int maxPending) {
-    if (ratio <= 0f)
-      return absolute;
-
-    final long scaled = (long) (graphSize * (double) ratio);
-    final long capped = maxPending > 0 ? Math.min(scaled, maxPending) : scaled;
-    return (int) Math.max(absolute, capped);
-  }
-
-  /**
-   * Records what one graph walk actually cost, in nodes whose similarity it computed.
-   * <p>
-   * This is the denominator {@link #deltaScanBudget()} measures the brute-force delta scan against, and it is
-   * taken from JVector's own {@code visitedCount} rather than estimated from {@code efSearch}, {@code
-   * maxConnections} and the graph size: the beam is chosen adaptively per query, a {@code Bits} filter can make a
-   * walk visit far more nodes than the beam suggests, and a degraded graph can make it visit far fewer. Only the
-   * measurement knows.
-   * <p>
-   * Smoothed as an exponential moving average with a weight of 1/4 on the new sample, so a single unusually wide
-   * or narrow query cannot move the rebuild policy on its own, and kept in a plain volatile int rather than an
-   * atomic: this is on the hot path of every search, samples are all of the same order, and a lost update under
-   * concurrency costs nothing but a slightly staler average.
-   *
-   * The unit is node visits, not nanoseconds, and it is compared against a buffered-vector count that is also a
-   * node visit - which is what makes the two comparable at all. It is not a perfect exchange rate: a visit on the
-   * PQ-scored approximate path is cheaper than the exact compare a buffered vector costs, so a query mix that
-   * includes that path raises this average relative to the wall-clock it stands for and leaves the budget more
-   * generous than the ratio literally asks for. That is the side to err on - a too-generous budget only leaves
-   * the engine nearer the behaviour it had before this policy existed, whereas a too-tight one would spend
-   * rebuild CPU nobody asked for - and {@code maxDeltaScanRatio} is there to move it either way.
-   *
-   * @param visited number of nodes the walk scored, from {@link SearchResult#getVisitedCount()}
-   */
-  private void recordGraphWalkCost(final int visited) {
-    if (visited <= 0)
-      return;
-    final int previous = graphWalkVisited;
-    // Integer division, deliberately: a sample within three visits of the current average truncates to no change
-    // at all. That is a feature at this resolution - the average is a denominator for a rebuild decision, not a
-    // measurement anyone reads - and it keeps the whole update to one add, one subtract and one shift on a path
-    // every query takes. A float would track those last three visits and buy nothing with them.
-    graphWalkVisited = previous <= 0 ? visited : previous + (visited - previous) / 4;
-  }
-
-  /**
-   * The largest delta buffer a query is willing to scan before a rebuild is triggered to drain it, or
-   * {@link Integer#MAX_VALUE} when the policy is disabled or has nothing measured to work from (issue #6797).
-   * <p>
-   * <b>Why a second trigger at all.</b> Every other rebuild trigger is denominated in mutations, and no number of
-   * mutations bounds what a query pays. The delta buffer is answered by a linear scan, so its cost is
-   * {@code O(buffer)}; the graph walk it supplements is {@code O(log corpus)}. {@code rebuildGraphRatio} makes the
-   * buffer a fixed <em>fraction of the corpus</em>, which is asymptotically the wrong shape - 20% of the corpus
-   * scanned linearly dominates a logarithmic walk at every scale - and {@code maxPendingMutations} caps it at a
-   * fixed count, which stops scaling entirely (at the defaults, from 250,000 vectors upward the same absolute scan
-   * cost lands on an index of any size). Measured at that cap on a 200,000-vector index, the scan was roughly four
-   * fifths of query time.
-   * <p>
-   * <b>Why it does not simply cost bulk ingest more rebuilds.</b> The two goals genuinely conflict - a full rebuild
-   * is {@code O(corpus)}, so bounding the buffer by a constant makes ingestion quadratic, which is exactly what
-   * {@code rebuildGraphRatio} exists to prevent - and no single threshold can serve both. What breaks the tie is
-   * that only one of the two workloads is paying: this budget is evaluated on the search path, against a walk cost
-   * that only searches produce. An ingest-only workload never reaches it and keeps the geometric amortization
-   * untouched; a query-heavy workload trades rebuild CPU it has to spare for the latency it is actually losing.
-   * The floor applied on top is the <em>absolute</em> {@code mutationsBeforeRebuild}, deliberately, and not the
-   * ratio-scaled {@link #getEffectiveMutationsBeforeRebuild()} the count trigger uses. Flooring at the effective
-   * threshold would make this policy inert by construction: the count trigger already fires there, so a budget
-   * that could never bind below it could never fire first, and firing below it is the entire point. What the
-   * absolute floor buys is the guarantee that no configuration of this setting rebuilds more eagerly than
-   * {@code mutationsBeforeRebuild} already permits, which is the promise an operator tuning that knob is owed.
-   * <p>
-   * <b>One workload it cannot see.</b> The issue #6502 and #6514 pre-filter plans answer a narrow allow-list by
-   * scanning it directly and return without walking the graph at all, so they produce no {@code visitedCount} to
-   * feed {@link #recordGraphWalkCost(int)}. An index queried <em>only</em> that way therefore keeps a
-   * {@link Integer#MAX_VALUE} budget and this policy stays inert for it, however long its delta buffer gets. That
-   * is deliberate rather than an oversight: the budget's whole claim is that the scan is measured against a walk
-   * this index actually performs, and there is no walk on that path to measure it against. Inventing a
-   * denominator from {@code efSearch} and the corpus size is exactly the assumed-not-measured estimate this
-   * design rejects. Such a workload still has the count thresholds, and its pre-filter scan is bounded by the
-   * allow-list rather than by the corpus.
-   *
-   * @return buffered-vector count at which the scan is judged to have outgrown the walk
-   */
-  private int deltaScanBudget() {
-    return deltaScanBudget(maxDeltaScanRatio());
-  }
-
-  private int deltaScanBudget(final float ratio) {
-    if (ratio <= 0f)
-      return Integer.MAX_VALUE;
-
-    final int walkCost = graphWalkVisited;
-    if (walkCost <= 0)
-      // Nothing measured yet: no search has walked this graph, so there is no query latency to protect.
-      return Integer.MAX_VALUE;
-
-    final long budget = (long) Math.max(1.0d, walkCost * (double) ratio);
-    return (int) Math.min(Integer.MAX_VALUE, Math.max(getMutationsBeforeRebuild(), budget));
-  }
-
-  private float maxDeltaScanRatio() {
-    return mutable.getDatabase().getConfiguration()
-        .getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_MAX_DELTA_SCAN_RATIO);
-  }
-
-  /**
-   * Whether the delta buffer has outgrown {@link #deltaScanBudget()} <em>and</em> the scans have paid for the
-   * rebuild that would drain it. Split out so the search path and the inactivity timer decide it identically: it
-   * would be odd for a search to judge the scan too expensive and the timer, looking at the same buffer with the
-   * machine idle, to decline.
-   */
-  private boolean deltaScanOverBudget() {
-    // Buffer size first, before the setting is read: this runs on the search path of every query whose pending
-    // mutations have not reached the count threshold, and an empty buffer - the state an index spends most of its
-    // life in - can be answered with one field read and no configuration lookup at all.
-    final int buffered = deltaBuffer.deltaSize();
-    if (buffered <= 0)
-      return false;
-
-    final float ratio = maxDeltaScanRatio();
-    if (buffered < deltaScanBudget(ratio))
-      return false;
-
-    final ImmutableGraphIndex graph = this.graphIndex;
-    return graph != null
-        && deltaScanPaysForARebuild(deltaScanWorkSinceRebuild.get(), deltaScanWorkTarget(graph.size(), ratio));
-  }
-
-  /**
-   * The second half of the trigger, and the one that keeps it honest.
-   * <p>
-   * {@link #deltaScanBudget()} says the scan has outgrown the walk. It is denominated in the cost of ONE query
-   * and knows nothing about what draining the buffer costs, so on its own it would ask for a rebuild the moment
-   * the buffer refilled - seconds after a rebuild that took minutes on a large index, and again after that,
-   * turning a background thread into a permanently busy one. That would be a worse problem than the one being
-   * fixed.
-   * <p>
-   * What decides it instead is the amortized argument, in the one currency both sides can be counted in:
-   * similarity computations. The scan work already spent since the last rebuild is measured
-   * ({@code deltaScanWorkSinceRebuild}); what a rebuild will cost is estimated from the graph. A rebuild is
-   * triggered only once the first has reached the second - so the extra rebuild CPU this policy can introduce is
-   * bounded by the query CPU it removes, whatever the budget or the ingest rate. It also needs no clock and no
-   * arbitrary duty-cycle constant, and self-tunes in both directions at once: a bigger index makes the rebuild
-   * side larger, and a busier query load makes the scan side fill faster.
-   * <p>
-   * The two conditions are complementary, and each blocks a case the other admits: a 50-entry buffer scanned a
-   * million times satisfies this one and buys nothing, which the budget rejects; a buffer far over the budget on
-   * an index nobody is querying satisfies that one and is not worth a rebuild, which this rejects.
-   *
-   * @param scanWorkSinceRebuild similarity computations the delta scan has performed since the last build
-   * @param rebuildWork          similarity computations the next build is expected to perform
-   */
-  static boolean deltaScanPaysForARebuild(final long scanWorkSinceRebuild, final long rebuildWork) {
-    return scanWorkSinceRebuild >= rebuildWork;
-  }
-
-  /**
-   * Order-of-magnitude estimate of the similarity computations a from-scratch build of a graph this size will
-   * perform: one beam search per node, at the construction beam width. The real figure is a few times higher -
-   * JVector's diversity pruning compares each node's candidate neighbours against each other on top of the
-   * search - and deliberately not modelled, because this feeds a policy rather than a report and the factor it
-   * is off by is exactly what {@code ratio} is there to absorb. Erring low makes the amortization guard slightly
-   * more willing to rebuild than a perfect estimate would.
-   * <p>
-   * {@code maxDeltaScanRatio} scales this as well as the per-query budget, so the setting reads the same way on
-   * both halves of the trigger: raising it makes the engine more tolerant of the scan and rebuild less often,
-   * lowering it does the opposite.
-   */
-  private long estimateRebuildWork(final int graphSize) {
-    return (long) Math.max(0, graphSize) * Math.max(1, metadata.beamWidth);
-  }
-
-  /**
-   * {@link #estimateRebuildWork(int)} scaled by {@code maxDeltaScanRatio}: the number the accumulated scan work is
-   * actually compared against, so the setting reads the same way on both halves of the trigger - raising it makes
-   * the engine more tolerant of the scan and rebuild less often, lowering it does the opposite.
-   * <p>
-   * Kept apart from the estimate rather than folded into it so that neither number lies. {@code getStats()}
-   * reports both, and an operator reading {@code estimatedRebuildWork} to answer "how expensive is my next
-   * rebuild" gets an answer that depends on the graph alone - not one that moves when a latency-tuning knob does,
-   * which would make two databases differing only in {@code maxDeltaScanRatio} appear to have differently
-   * expensive rebuilds.
-   */
-  private long deltaScanWorkTarget(final int graphSize, final float ratio) {
-    return (long) Math.min(Long.MAX_VALUE, (double) estimateRebuildWork(graphSize) * Math.max(0f, ratio));
-  }
-
-  /**
-   * Visible for tests: the amortization counter, without the manifest read {@link #getStats()} performs. A test
-   * that has to poll this after every query in a loop cannot afford the full snapshot.
-   */
-  long deltaScanWorkForTest() {
-    return deltaScanWorkSinceRebuild.get();
-  }
-
-  /**
    * Test-only hook: saturates the JVM-wide {@link #REBUILD_SEMAPHORE} so that any async graph rebuild dispatched
-   * afterwards parks in {@link #startAsyncGraphRebuild()} before it touches anything, letting a test assert on the
+   * afterwards parks in {@link VectorRebuildScheduler#startAsyncGraphRebuild()} before it touches anything, letting a test assert on the
    * state a search left behind - {@code deltaVectorsCount}, {@code mutationsSinceRebuild}, {@code graphState},
    * {@code graphRebuildCount} - instead of racing the rebuild that consumes it.
    * <p>
@@ -15704,7 +14482,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Test-only hook: whether {@link #graphBuildLock} is currently held by anyone.
    * <p>
    * Pins the ordering invariant issue #7814 rests on. A rebuild permit is taken BEFORE this lock everywhere in
-   * this class, never after, because {@link #startAsyncGraphRebuild()}'s thread holds the permit while it waits
+   * this class, never after, because {@link VectorRebuildScheduler#startAsyncGraphRebuild()}'s thread holds the permit while it waits
    * for this lock - so a search that waited for a permit while holding it would deadlock the pair until the
    * permit timeout expired ten minutes later. Nothing in the type system says so, and the failure is a stall
    * rather than an exception, so a test asserts it directly: while a search is parked on the permit, this must
@@ -15727,157 +14505,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * Test-only hook: pins the heap figures the heap gate of a search-decided build reads ({@link #fitSearchBuildToHeap(int)},
-   * issue #11497), so a test can make that gate refuse, or cut the build cache, through a real search without filling a
-   * real heap. A negative figure goes back to the live reading.
-   *
-   * @param availableHeap         what {@link VectorHeapBudget#availableHeapBytes()} answers for the gate
-   * @param reclaimableCacheBytes what the page read cache answers for the gate as the bytes it could give up
-   */
-  void pinSearchBuildHeapReadingForTest(final long availableHeap, final long reclaimableCacheBytes) {
-    pinnedAvailableHeapForTest = availableHeap;
-    pinnedReclaimableCacheForTest = reclaimableCacheBytes;
-  }
-
-  /** Charges one query's brute-force scan of {@code scanned} buffered vectors to the amortization window. */
-  private void recordDeltaScanWork(final int scanned) {
-    if (scanned > 0)
-      deltaScanWorkSinceRebuild.addAndGet(scanned);
-  }
-
-  /**
-   * Get the inactivity rebuild timeout from configuration (per-index metadata or global default).
-   *
-   * @return Inactivity timeout in milliseconds, or 0 if disabled
-   */
-  private int getInactivityRebuildTimeoutMs() {
-    if (metadata != null && metadata.inactivityRebuildTimeoutMs >= 0)
-      return metadata.inactivityRebuildTimeoutMs;
-    return mutable.getDatabase().getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS);
-  }
-
-  /**
-   * Decide whether the inactivity rebuild timer should actually rebuild the graph.
-   * <p>
-   * A rebuild is only expensive - O(current graph size) - once the graph has grown past
-   * {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE}. The timer used to rebuild on {@code pending > 0} alone regardless
-   * of graph size, so a single insert into a large settled index cost a full O(N) rebuild on the next quiet
-   * period (issue #6496). The fix is not to gate small graphs too - that would defer a rebuild that was never
-   * expensive to begin with, taking away the guarantee that a handful of buffered vectors get flushed out of
-   * the linear-scan delta buffer promptly - but to apply the same threshold the search path uses, and only
-   * where it is a matter of cost: once the graph is large enough that a rebuild is no longer free.
-   * <p>
-   * The two paths now deliberately differ on a small graph (issue #12342). The timer rebuilds it on any pending
-   * mutation, because it runs after a quiet period and off the search thread, so the build delays no query. The
-   * search path does not: {@link #rebuildGraphBeforeSearch()} rebuilds a resident small graph only once the
-   * mutation threshold is reached ({@link #smallGraphRebuildIsDue()}), because the build runs on the calling
-   * thread under {@link #graphBuildLock} and a rebuild per search after every write made every other search of
-   * the bucket queue behind it, while the new vectors are searched exactly through the delta buffer anyway.
-   * <p>
-   * "How large is the graph" is asked through {@link #inactivityRebuildScopeSize()} rather than off
-   * {@link #graphIndex} directly, because on this path a null graph does not mean what it means on the search
-   * path (issue #6798).
-   *
-   * Package-private so a test can put the index into a given state and ask the timer's question directly. Driving
-   * it through a real timer instead would have to race the search path, which evaluates the same condition on
-   * every query and would usually get there first (issue #6797).
-   *
-   * @return {@code true} when pending mutations justify (or exceed) a rebuild
-   */
-  boolean inactivityRebuildIsWorthIt() {
-    final int pending = mutationsSinceSerialize.get();
-    if (pending <= 0)
-      return false;
-
-    if (inactivityRebuildScopeSize() < ASYNC_REBUILD_MIN_GRAPH_SIZE)
-      // Small graph (or none yet): a rebuild is cheap regardless of how many mutations are pending, and it runs
-      // here, after a quiet period, not on a search thread (the search path waits for the mutation threshold,
-      // see smallGraphRebuildIsDue()). Any pending mutation is worth flushing promptly.
-      return true;
-
-    final int threshold = getEffectiveMutationsBeforeRebuild();
-    // Rebuild once the mutation-driven threshold is reached...
-    if (pending >= threshold)
-      return true;
-
-    // ...or when the buffer those mutations left behind has outgrown what a query can afford to scan
-    // (issue #6797). A quiet period is the best possible moment to pay for that rebuild, and the two policies
-    // have to agree: it would be odd for the search path to judge the scan too expensive and the timer, looking
-    // at the same buffer with the machine idle, to decline.
-    if (deltaScanOverBudget())
-      return true;
-
-    // ...or when enough of it has accumulated to justify a full rebuild.
-    // The floor prevents a single insert from triggering a full O(N) rebuild
-    // on every quiet period while still eventually absorbing a trickle of writes.
-    final int floor = Math.max(threshold / 10, 1);
-    return pending >= floor;
-  }
-
-  /**
-   * How many vectors a rebuild triggered by the inactivity timer would actually have to cover - which is the
-   * question both {@link #inactivityRebuildIsWorthIt()} and the timer task's sync/async arm choice are really
-   * asking when they compare against {@link #ASYNC_REBUILD_MIN_GRAPH_SIZE}.
-   * <p>
-   * They used to ask it of {@link #graphIndex} alone, and {@code graphIndex == null} counted as "small". Null
-   * carries three meanings, though, and only two of them are small (issue #6798):
-   * <ol>
-   *   <li>no graph has ever been built for this index - a first build, which must run whatever it costs, since
-   *       nothing else will ever produce a graph;</li>
-   *   <li>a graph was built and is genuinely tiny (or emptied out by deletions) - cheap by definition;</li>
-   *   <li><b>a large graph is fully persisted and this session has simply never loaded it</b>, because the load
-   *       is lazy on the first search and this session has not searched.</li>
-   * </ol>
-   * The third is the ordinary shape of a loader process - open, write, go quiet - and it was being read as the
-   * first two: the mutation threshold was skipped entirely and one insert rebuilt every vector in the index,
-   * synchronously, on the timer thread. It is the same conflation issue #6772 fixed for a session that searches;
-   * that fix works by loading the persisted graph inside {@link #ensureGraphAvailable()}, which the timer never
-   * calls, so it does not reach here.
-   * <p>
-   * The answer for that third case is the <b>live</b> vector count rather than the persisted graph's node count,
-   * because {@link #buildGraphFromScratch()} covers the live set, not the graph it replaces - so the live count
-   * is the direct measure of the cost being gated, where a graph size is only ever a proxy for it. It also gives
-   * the right answer where the two diverge: a large persisted graph whose vectors have since been deleted really
-   * is cheap to rebuild, and gets flushed promptly like any other small index.
-   * <p>
-   * Deliberately confined to the case {@link #graphNotYetMaterialised()} identifies - this session has not yet
-   * resolved what is on disk - so that everything downstream of a resolution keeps answering exactly as before,
-   * including the window inside {@code buildGraphFromScratchExclusively()} where a rebuild nulls the resident
-   * graph before publishing its replacement. {@link #rebuildGraphBeforeSearch()} is left reading
-   * {@link #graphIndex} directly for a related reason: {@link #ensureGraphAvailable()} always runs immediately
-   * before it, so a null there really is case 1 or 2, and routing a search down the large-graph arm would hand
-   * it the async rebuild and an empty result set instead of a slow but correct one.
-   *
-   * @return the number of vectors a rebuild would build over, or 0 when that is a first build
-   */
-  private int inactivityRebuildScopeSize() {
-    final ImmutableGraphIndex resident = this.graphIndex;
-    if (resident != null)
-      return resident.size();
-
-    if (!graphNotYetMaterialised())
-      // Already resolved: nothing is on disk that this session has not accounted for, so a null graph here is a
-      // first build or an emptied index, and both are cheap.
-      return 0;
-
-    final LSMVectorIndexGraphFile gf = graphFile;
-    if (gf == null || !gf.hasPersistedGraph())
-      return 0; // Case 1: no graph anywhere. A first build must not be gated - see the javadoc above.
-
-    // Case 3. size(), not getActiveCount(): the two agree on this backend - markDeleted() drops the location and
-    // keeps only the id in the tombstone set, so a resident location IS a live vector, the same equivalence
-    // estimatePagesForLiveSet() relies on - but size() is O(1) where getActiveCount() popcounts every allocated
-    // chunk. That matters here specifically: inactivityRebuildIsWorthIt() runs from scheduleInactivityRebuild(),
-    // which put() calls after EVERY single insert, and graphNotYetMaterialised() stays true for a whole
-    // ingest-then-idle load - so a per-chunk scan here would make an O(N) load O(N^2), on exactly the workload
-    // this fix exists to protect, and would do it inside the instance monitor every other insert serializes on.
-    // The location index is already materialised: this is only reached with pending mutations, and recording
-    // those materialised it.
-    return vectorIndex().size();
-  }
-
-  /**
    * {@inheritDoc}
    * <p>
    * On this index the maintenance in question is the speculative graph rebuild the inactivity timer starts
@@ -15893,7 +14520,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   @Override
   public void suspendBackgroundMaintenance() {
-    backgroundMaintenanceSuspensions.incrementAndGet();
+    rebuildScheduler.suspendBackgroundMaintenance();
   }
 
   /**
@@ -15904,285 +14531,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   @Override
   public void resumeBackgroundMaintenance() {
-    final int before = backgroundMaintenanceSuspensions.getAndUpdate(current -> current > 0 ? current - 1 : 0);
-
-    // Only the call that lifts the LAST suspension arms anything. The two other cases return without touching the
-    // timer, and the first of them is why this reads the count BEFORE the decrement rather than after (PR #7360
-    // review): an unpaired resume must be a true no-op, and arming here would reset lastMutationNanos and so push
-    // the inactivity deadline out by a whole window - a side effect the javadoc promises this does not have.
-    if (before != 1)
-      return;
-
-    // The window starts now: what the load left behind is exactly what a rebuild should cover, and the timer is
-    // measuring quiet from the last write, which may be some way back.
-    if (mutationsSinceSerialize.get() > 0)
-      scheduleInactivityRebuild();
-  }
-
-  /**
-   * Records a mutation against the inactivity rebuild window (issue #3737), arming the timer if it is not already.
-   * Called after each mutation.
-   * <p>
-   * The window is measured from {@link #lastMutationNanos} rather than by rescheduling the task, so this costs one
-   * volatile store on the write path and touches the timer only when nothing is armed - see that field for why the
-   * difference matters at ingest scale (issue #7357). The gate that decides whether a rebuild is worth running at
-   * all has moved to the moment the task fires for the same reason: asked here it ran once per written record,
-   * asked there it runs once per quiet period, and the answer that counts is the one at fire time anyway.
-   * <p>
-   * When the task fires it triggers a rebuild for any pending mutation count on a small graph, or once pending
-   * mutations reach {@link #inactivityRebuildIsWorthIt() a threshold-derived floor} on a large one (issue #6496) -
-   * see that method for why the two cases are treated differently.
-   */
-  private void scheduleInactivityRebuild() {
-    if (isDatabaseReadOnly())
-      return;
-    lastMutationNanos = System.nanoTime();
-    if (inactivityRebuildTask == null)
-      armInactivityRebuild(getInactivityRebuildTimeoutMs());
-  }
-
-  /**
-   * Arms the inactivity rebuild task to fire in {@code delayMs}, unless one is already armed.
-   *
-   * @param delayMs delay in milliseconds; a non-positive value means the feature is disabled and arms nothing
-   */
-  private synchronized void armInactivityRebuild(final long delayMs) {
-    if (inactivityRebuildTask != null)
-      return; // Already armed: it re-arms itself for the remainder if it fires early
-
-    if (!isValid())
-      return; // Index closed or dropped - no point scheduling
-
-    if (superseded)
-      return; // Retired by a schema reload: a write landing here after the swap must not arm it again (issue #8310)
-
-    if (delayMs <= 0)
-      return; // Disabled
-
-    final InactivityTask task = new InactivityTask();
-    task.future = VectorInactivityScheduler.schedule(task, delayMs);
-    inactivityRebuildTask = task;
-  }
-
-  /**
-   * One wait for the inactivity window, on the shared scheduler. An object of its own, and not only the future the scheduler returns,
-   * because the task has to recognise itself when it stands down.
-   */
-  private final class InactivityTask implements Runnable {
-    /** Assigned and read inside the instance monitor. */
-    private ScheduledFuture<?> future;
-
-    @Override
-    public void run() {
-      try {
-        runInactivityRebuild(this);
-      } catch (final Throwable e) {
-        logInactivityRebuildError(e);
-      }
-    }
-  }
-
-  private void logInactivityRebuildError(final Throwable e) {
-    LogManager.instance().log(this, Level.WARNING,
-        "Error during inactivity rebuild for index %s: %s", indexName, e.getMessage());
-  }
-
-  /**
-   * Clears {@code task} as the armed one, so the index is free to arm another. A no-op when a later task has
-   * already replaced it, which is what makes a task cancelled by {@link #cancelInactivityRebuildTimer()} and
-   * running anyway unable to disarm its successor.
-   *
-   * @param task the task that is standing down
-   */
-  private synchronized void disarmInactivityRebuild(final InactivityTask task) {
-    if (inactivityRebuildTask == task)
-      inactivityRebuildTask = null;
-  }
-
-  /**
-   * The inactivity rebuild task's body, running on a thread of the scheduler shared with every other index: it decides, and builds nothing.
-   *
-   * @param self the task that fired, so it can stand down before deciding whether to arm a successor
-   */
-  private void runInactivityRebuild(final InactivityTask self) {
-    final int timeoutMs = getInactivityRebuildTimeoutMs();
-
-    // Spent from here on, whatever this call decides: every arm below goes through armInactivityRebuild(), which
-    // declines while a task is still armed.
-    disarmInactivityRebuild(self);
-
-    if (timeoutMs <= 0)
-      return; // Disabled since this task was armed
-
-    if (superseded)
-      return; // Retired by a schema reload while this task was already running: cancel() cannot stop it (issue #8310)
-
-    // The deadline is read here, not enforced by the scheduling: a write that landed after this task was armed
-    // moved it, and the remaining wait is what is left of the window from that write (issue #7357).
-    final long quietMs = (System.nanoTime() - lastMutationNanos) / 1_000_000L;
-    if (quietMs < timeoutMs) {
-      armInactivityRebuild(timeoutMs - quietMs);
-      return;
-    }
-
-    // A bulk load is open on this index, so the quiet window means nothing: a loader pauses for a compaction, a
-    // page-flush burst or a long GC, and reading that as "the load is over" is what made an inactivity rebuild
-    // start over a partial corpus and then be superseded by the next one, over and over, for a load that never
-    // completed (issue #7357). Keep waiting instead; resumeBackgroundMaintenance() arms this again at the end.
-    if (backgroundMaintenanceSuspensions.get() > 0) {
-      armInactivityRebuild(timeoutMs);
-      return;
-    }
-
-    // The build this index started at an earlier window is still running, so what is pending now is for the next one
-    if (leaveToRunningInactivityBuild(timeoutMs))
-      return;
-
-    // Only rebuild if there are enough pending mutations to justify a full O(N) rebuild (issue #6496). Staying
-    // disarmed on a "no" is deliberate: nothing about the answer changes until the next mutation, and that
-    // mutation arms this again.
-    if (!inactivityRebuildIsWorthIt())
-      return;
-
-    LogManager.instance().log(this, Level.INFO,
-        "Inactivity timeout expired (%d ms), triggering graph rebuild for %d pending mutations (index: %s)",
-        timeoutMs, mutationsSinceSerialize.get(), indexName);
-
-    // Asked again rather than reusing what inactivityRebuildIsWorthIt() just computed: the two questions
-    // are "is a rebuild worth it" and "which arm", and answering the second from a value read before the
-    // first would pin the arm to a graph size that a concurrent rebuild may already have moved on from.
-    // O(1) either way - see inactivityRebuildScopeSize() on why it does not walk anything.
-    if (inactivityRebuildScopeSize() >= ASYNC_REBUILD_MIN_GRAPH_SIZE) {
-      // Large graph: async rebuild (semaphore acquired inside the async thread).
-      // Asked through inactivityRebuildScopeSize() so a large graph this session has never loaded takes
-      // this arm rather than the small one below (issue #6798), which does not ask admitOnlineRebuild()
-      // whether the build fits the heap.
-      startAsyncGraphRebuild();
-    } else if (!startInactivityBuild()) {
-      // If another rebuild holds the permit, re-arm the timer so this index retries at the next interval rather
-      // than staying stuck with pending mutations.
-      LogManager.instance().log(this, Level.FINE,
-          "Skipping inactivity rebuild for index %s: another rebuild is already in progress, will retry in %d ms",
-          indexName, timeoutMs);
-      armInactivityRebuild(timeoutMs);
-    }
-  }
-
-  /**
-   * Leaves a window that ended during the build of this index to that build, which looks at what is pending as soon as it ends. One step
-   * with {@link #endInactivityBuild()}: a build that ended between the check and the mark would miss the mark, and what is pending would
-   * wait for another window.
-   *
-   * @return false when no build is running, so the caller decides by itself
-   */
-  private synchronized boolean leaveToRunningInactivityBuild(final int timeoutMs) {
-    if (!inactivityBuildRunning.get())
-      return false;
-    inactivityWindowEndedDuringBuild = true;
-    armInactivityRebuild(timeoutMs);
-    return true;
-  }
-
-  /** The other half of {@link #leaveToRunningInactivityBuild}. */
-  private synchronized void endInactivityBuild() {
-    inactivityBuildRunning.set(false);
-    if (inactivityWindowEndedDuringBuild) {
-      inactivityWindowEndedDuringBuild = false;
-      cancelInactivityRebuildTimer();
-      armInactivityRebuild(1);
-    }
-  }
-
-  /**
-   * Starts the build of a small graph on a thread of its own, if a rebuild permit is free: never waits for one, because the caller is a
-   * thread of the shared scheduler. The permit is taken before the thread is started, so there are never more of these threads than
-   * permits, however many indexes go quiet at once.
-   *
-   * @return false when nothing was started: no permit is free, the previous build of this index is still running, or the JVM has no
-   * thread to give
-   */
-  private boolean startInactivityBuild() {
-    // A second build of the same index would only queue behind the first on graphBuildLock, holding a permit meanwhile
-    if (!inactivityBuildRunning.compareAndSet(false, true))
-      return false;
-
-    boolean acquired = false;
-    boolean started = false;
-    try {
-      acquired = REBUILD_SEMAPHORE.tryAcquire();
-      if (acquired) {
-        final Thread builder = new Thread(this::runInactivityBuild, "VectorIndex-InactivityRebuild-" + indexName);
-        builder.setDaemon(true);
-        builder.start();
-        started = true;
-      }
-    } catch (final Throwable e) {
-      logInactivityRebuildError(e);
-    } finally {
-      // Also when the thread could not be started: a permit that is not given back stops every rebuild of the JVM
-      if (!started) {
-        inactivityBuildRunning.set(false);
-        if (acquired)
-          REBUILD_SEMAPHORE.release();
-      }
-    }
-    return started;
-  }
-
-  /** The body of the thread {@link #startInactivityBuild()} starts, which holds the permit and gives it back here. */
-  private void runInactivityBuild() {
-    try {
-      final Runnable beforeBuild = beforeInactivityBuildForTest;
-      if (beforeBuild != null)
-        beforeBuild.run();
-
-      // Asked again right before the build, not only when the task fired: a retirement landing in between would
-      // otherwise still pay for one full build on the retired instance (issue #8310). What is left after this
-      // read is the same case as a build already running when the retirement arrives - bounded and finished. The
-      // same for a close or a drop, whose files are about to go away.
-      if (!superseded && isValid())
-        buildGraphFromScratch();
-    } catch (final Throwable e) {
-      // Throwable, not just Exception|AssertionError: an OutOfMemoryError from a rebuild that no longer fits (issue #6503)
-      // is an Error too, and JVector validates with `assert`, so a build over an index whose vectors can no longer be
-      // read (a closing database, say) throws an AssertionError
-      logInactivityRebuildError(e);
-    } finally {
-      // The permit first: the check that the end of the build may ask for needs one
-      REBUILD_SEMAPHORE.release();
-      endInactivityBuild();
-    }
-  }
-
-  /** Test-only: whether a window ended during the build that is running. */
-  boolean inactivityWindowEndedDuringBuildForTest() {
-    return inactivityWindowEndedDuringBuild;
-  }
-
-  /** Test-only: the task that is armed, to tell it from the one that replaces it. */
-  Object armedInactivityTaskForTest() {
-    return inactivityRebuildTask;
-  }
-
-  void setBeforeInactivityBuildForTest(final Runnable hook) {
-    beforeInactivityBuildForTest = hook;
+    rebuildScheduler.resumeBackgroundMaintenance();
   }
 
   /** Whether an inactivity rebuild is waiting for its window. For tests: there is no other sign of it from outside. */
   public boolean isInactivityRebuildArmed() {
-    return inactivityRebuildTask != null;
-  }
-
-  /**
-   * Cancel the inactivity rebuild timer if one is scheduled.
-   */
-  private synchronized void cancelInactivityRebuildTimer() {
-    final InactivityTask task = inactivityRebuildTask;
-    if (task != null) {
-      // Not interrupted: a task already running stands down by itself, on the checks it makes
-      task.future.cancel(false);
-      inactivityRebuildTask = null;
-    }
+    return rebuildScheduler.isInactivityRebuildArmed();
   }
 
   /**

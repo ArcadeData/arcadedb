@@ -373,10 +373,10 @@ class CypherPatternJoinRegressionTest {
 
     // Regression: #8584
     @Test
-    void aPatternNamingNoNodeIsLeftToTheOrdinaryPipeline() {
+    void aPatternNamingNoNodeIsCountedFromItsLabels() {
       for (final String query : List.of("MATCH (:City), (:Item) RETURN count(*) AS c", "MATCH (:City) MATCH (:Item) RETURN count(*) AS c")) {
         try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
-          assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).as(query).doesNotContain("Using Cost-Based Query Optimizer");
+          assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).as(query).contains("COUNT CARTESIAN PRODUCT");
         }
         assertThat(count(query)).as(query).isEqualTo((long) ALL_CITIES * 14);
       }

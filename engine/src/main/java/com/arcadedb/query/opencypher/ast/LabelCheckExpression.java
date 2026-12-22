@@ -31,6 +31,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -53,6 +54,8 @@ public class LabelCheckExpression implements BooleanExpression {
   private final LabelOperator operator;
   private final LabelPredicate predicate;
   private final String text;
+  // Set by the parser right after the construction, see ofPattern()
+  private       boolean ofPattern;
 
   /**
    * Operator for combining multiple labels.
@@ -238,6 +241,27 @@ public class LabelCheckExpression implements BooleanExpression {
   @Override
   public String getText() {
     return text;
+  }
+
+  /**
+   * Marks the check as the part of a pattern's label expression that the label list of the pattern does not carry, as in
+   * {@code (n:(A&B)|C)} or {@code (n:A|$(expr))}: the names in it are written in the pattern, wherever a rewrite moves the check.
+   */
+  public LabelCheckExpression ofPattern() {
+    this.ofPattern = true;
+    return this;
+  }
+
+  public boolean isOfPattern() {
+    return ofPattern;
+  }
+
+  /** Adds to {@code out} every label written in the check, the dynamic ones excluded. */
+  public void collectNames(final Collection<String> out) {
+    if (predicate != null)
+      predicate.collectNames(out);
+    else if (labels != null)
+      out.addAll(labels);
   }
 
   public Expression getVariableExpression() {

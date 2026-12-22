@@ -19,7 +19,10 @@
 package com.arcadedb.server.http.handler.openapi;
 
 import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.Operation;
+import io.swagger.v3.oas.models.PathItem;
 import io.swagger.v3.oas.models.media.Schema;
+import io.swagger.v3.oas.models.responses.ApiResponse;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -111,6 +114,33 @@ class OpenApiSchemaSweepTest {
         .getAdditionalProperties()).isEqualTo(Boolean.TRUE);
   }
 
+  /**
+   * An operation that answers 200 or 201 has something to say, and says 204 when it does not. Without a content, a generated client
+   * returns nothing from the call and the answer is lost, whatever the description says about it.
+   */
+  @Test
+  void everyOperationThatAnswers200Or201DeclaresItsBody() {
+    final List<String> silent = new ArrayList<>();
+    int answers = 0;
+
+    for (final OpenApiContributor contributor : OpenApiContributors.all())
+      for (final Map.Entry<String, PathItem> path : OpenApiContributors.contribute(contributor).getPaths().entrySet())
+        for (final Map.Entry<PathItem.HttpMethod, Operation> operation : path.getValue().readOperationsMap().entrySet())
+          for (final String status : List.of("200", "201")) {
+            final ApiResponse response = operation.getValue().getResponses().get(status);
+            if (response == null)
+              continue;
+            answers++;
+            if (response.getContent() == null || response.getContent().isEmpty())
+              silent.add(operation.getKey() + " " + path.getKey() + " " + status);
+          }
+
+    assertThat(answers).as("the sweep must reach the 200 and 201 answers of the contributors").isGreaterThan(50);
+    assertThat(silent)
+        .as("operations that answer 200 or 201 with no declared body: declare it with SpecBuilders.jsonResponse, or answer 204")
+        .isEmpty();
+  }
+
   private static boolean isBareObject(final Schema<?> schema) {
     return "object".equals(schema.getType())
         && (schema.getProperties() == null || schema.getProperties().isEmpty())
@@ -156,6 +186,11 @@ class OpenApiSchemaSweepTest {
       Map.entry("TransferLeaderRequest", "an empty object is a valid request - it lets Raft choose the target"),
       // Issue #10295: PostBeginHandler falls back to the database's default isolation when 'isolationLevel' is absent
       Map.entry("BeginRequest", "an empty object is a valid request - it begins at the database's default isolation"),
+      // SupportService.buildPreview: the logs and the thread dump default to false, the diagnostics to true
+      Map.entry("SupportPreviewRequest", "an empty object is a valid request - it previews the diagnostics alone"),
+      Map.entry("SupportConnectRequest", "an empty object is a valid request - the label is optional"),
+      // SupportService.addAttachments refuses a body with neither, which a required list cannot say
+      Map.entry("SupportAttachRequest", "'previewId', 'screenshots' or both, so neither can be required"),
       Map.entry("UpdateUserRequest", "both members are optional; a body carrying neither is accepted and changes nothing"),
       // Every member is optional and the schema's own descriptions say so: `reason` is "Optional.", `catchUp`
       // reads "false (or absent)", and `fingerprints` says "Omit them to have every document seeded", which is
