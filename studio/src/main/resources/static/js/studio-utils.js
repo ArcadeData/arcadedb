@@ -192,6 +192,28 @@ function quoteSqlName(name) {
   return "`" + String(name).replace(/[\\`]/g, "\\$&") + "`";
 }
 
+/**
+ * The elements of a jQuery collection whose attribute `attribute` is exactly `value`.
+ *
+ * A database or type name is free-form, so it must never be spliced into an attribute selector such as `li[data-db="NAME"]`:
+ * a quote in the name ends the selector's value early and jQuery throws a syntax error (a database named `a"b` stopped the
+ * whole Studio from loading, a type named `it's` stopped a permission row from being added). The comparison is made on the
+ * attribute itself, so no name can change what is being asked.
+ */
+function filterByAttribute(elements, attribute, value) {
+  return elements.filter(function () {
+    return $(this).attr(attribute) === value;
+  });
+}
+
+/**
+ * Whether the `<select>` holds an option whose value is exactly `value`. The value is a database or type name, so it is
+ * compared as it is and never spliced into an `option[value="..."]` selector (see filterByAttribute).
+ */
+function hasOptionWithValue(select, value) {
+  return filterByAttribute(select.find("option"), "value", value).length > 0;
+}
+
 function arrayRemove(array, predicate) {
   for (var i = 0; i < array.length; i++) {
     if (predicate(array[i])) {

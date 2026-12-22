@@ -42,7 +42,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a striped super-node list.
  */
 class BoundPairShorterSideTest extends TestHelper {
-  private static final int FILLERS = 200;
+  private static final int FILLERS       = 200;
+  // EVERY LIST OF THE PAIR STAYS SHORTER THAN THE 64 ENTRIES OF THE HEAD START (GraphEngine.BOUND_PAIR_HEAD_START)
+  private static final int SHORT_FILLERS = 12;
 
   @Test
   void readsThePairOffTheShorterList() {
@@ -151,6 +153,74 @@ class BoundPairShorterSideTest extends TestHelper {
 
   @Test
   void answersAsTheWalkOfEitherEnd() {
+    final RID[] ends = pairWithEveryKindOfEdge(FILLERS);
+    assertSameAsWalk(ends[0], ends[1]);
+  }
+
+  /**
+   * Every list shorter than the head start: the probe answers from the entries it steps there (issue #15427). A pair
+   * that no edge joins is answered without the walk, a pair that an edge of another type joins still goes through the
+   * type filter of the walk.
+   */
+  @Test
+  void answersAsTheWalkOfEitherEndOnListsShorterThanTheHeadStart() {
+    final RID[] ends = pairWithEveryKindOfEdge(SHORT_FILLERS);
+    final RID[] stranger = new RID[1];
+    database.transaction(() -> {
+      final MutableVertex vertex = database.newVertex("N").save();
+      vertex.newEdge("T", database.newVertex("N").save());
+      database.newVertex("N").save().newEdge("S", vertex);
+      stranger[0] = vertex.getIdentity();
+    });
+
+    assertSameAsWalk(ends[0], ends[1]);
+    assertSameAsWalk(ends[0], stranger[0]);
+    assertSameAsWalk(ends[1], stranger[0]);
+  }
+
+  /**
+   * A list shorter than the head start is read once, as before the race (issue #15427): the head start steps the
+   * entries the walk of the named end would read, so a pair that no edge joins is answered on the way rather than by
+   * stepping the list and walking it again. That is the common answer of a pattern that closes a cycle, asked once per
+   * row: the second walk doubled the cost of every such row. The probe costs the page lookups of the plain walk.
+   */
+  @Test
+  void aListShorterThanTheHeadStartIsReadOnce() {
+    // ONE CLASSIC CHAIN, SPREAD OVER SEVERAL CHUNKS: A SECOND WALK WOULD LOOK EVERY ONE OF THEM UP AGAIN
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 0);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    final RID[] ends = new RID[2];
+    database.transaction(() -> {
+      final MutableVertex leaf = database.newVertex("N").save();
+      final MutableVertex stranger = database.newVertex("N").save();
+      for (int i = 0; i < 60; i++)
+        leaf.newEdge("T", database.newVertex("N").save());
+      stranger.newEdge("T", database.newVertex("N").save());
+      ends[0] = leaf.getIdentity();
+      ends[1] = stranger.getIdentity();
+    });
+
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final long[] walk = new long[1];
+    for (int round = 0; round < 2; round++)
+      database.transaction(() -> {
+        final VertexInternal leaf = (VertexInternal) ends[0].asVertex();
+        final PageManager.PPageManagerStats before = pageManager.getStats();
+        assertThat(drain(engine().getEdgeHeadChunk(leaf, Vertex.DIRECTION.OUT).edgeIteratorConnectedTo(ends[1], new String[] { "T" })))
+            .isEmpty();
+        final PageManager.PPageManagerStats after = pageManager.getStats();
+        walk[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
+      });
+
+    final long probe = pagesOfProbe(ends[0], Vertex.DIRECTION.OUT, ends[1], 0);
+    assertThat(walk[0]).as("the premise: the list spans more than one chunk").isGreaterThan(2);
+    assertThat(probe).as("page lookups of the probe of a short list, against %d for the plain walk of it", walk[0])
+        .isLessThanOrEqualTo(walk[0]);
+  }
+
+  /** A hub and a leaf joined by edges of every kind, the hub holding {@code fillers} more of each towards other vertices. */
+  private RID[] pairWithEveryKindOfEdge(final int fillers) {
     database.command("sql", "CREATE VERTEX TYPE N");
     database.command("sql", "CREATE EDGE TYPE T");
     database.command("sql", "CREATE EDGE TYPE S");
@@ -160,7 +230,7 @@ class BoundPairShorterSideTest extends TestHelper {
     database.transaction(() -> {
       final MutableVertex hub = database.newVertex("N").save();
       final MutableVertex leaf = database.newVertex("N").save();
-      for (int i = 0; i < FILLERS; i++) {
+      for (int i = 0; i < fillers; i++) {
         final MutableVertex filler = database.newVertex("N").save();
         hub.newEdge("T", filler);
         hub.newEdge("L", filler);
@@ -180,7 +250,7 @@ class BoundPairShorterSideTest extends TestHelper {
       ends[1] = leaf.getIdentity();
     });
 
-    assertSameAsWalk(ends[0], ends[1]);
+    return ends;
   }
 
   @Test

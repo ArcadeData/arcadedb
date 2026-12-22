@@ -59,13 +59,15 @@ class CypherUnlabelledNodePlanningTest {
    * reached by an expansion that accepts any vertex. A pattern the optimizer would start from a scan of a whole label, or one with
    * no labelled node at all, keeps the traditional plan.
    * <p>
-   * Differential: every statement is checked against the same statement after a leading {@code WITH 1 AS one}, which keeps it on
-   * the traditional plan (a MATCH after a WITH), over a randomized graph with missing properties, values of several types and
+   * Differential: every statement is checked against the same statement after a leading {@code CALL { RETURN 1 AS one }}, which
+   * keeps it on the traditional plan (a MATCH after a CALL), over a randomized graph with missing properties, values of several types and
    * bounds of several types.
    */
   @Nested
   class UnlabelledNodeOptimizer extends TestHelper {
-    private static final int VERTICES = 240;
+    private static final int    VERTICES = 240;
+    /** A leading clause that keeps the statement on the traditional plan without changing its rows. */
+    private static final String STEPS    = "CALL { RETURN 1 AS one } ";
 
     @Override
     protected void beginTest() {
@@ -153,20 +155,25 @@ class CypherUnlabelledNodePlanningTest {
     }
 
     // Regression: #11904
+    /** A pattern with no labelled node starts from a scan of every vertex, on the optimizer's plan too (issue #15730). */
+    @Test
+    void aPatternWithAnUnlabelledNodeStartsFromEveryVertexOrAnIndex() {
+      assertOptimized("MATCH (a)-[:K]->(b) WHERE a.id < 50 RETURN id(a) AS a, id(b) AS b", Map.of(), "AllNodesScan(a)");
+      assertOptimized("MATCH (a)-[:K]->(b) RETURN count(*) AS a", Map.of(), "AllNodesScan(a)");
+      assertOptimized("MATCH (p:P)-[:K*1..2]->(q) WHERE p.id < 20 RETURN id(p) AS a, id(q) AS b", Map.of(), "NodeIndexRangeScan(p:P)");
+    }
+
+    // Regression: #11904
     /**
-     * A pattern with no labelled node has nowhere to start but every vertex type, and a lone unlabelled node is a scan of every
-     * vertex type: both keep the traditional plan. So do a pattern the optimizer would start from a scan of a whole label, which
-     * walks every vertex of it on either plan, and a variable-length hop into an unlabelled node, whose step counts the distinct
-     * ends of the walk while it walks (issue #10557).
+     * A pattern with an unlabelled node and no index to start from is planned by the optimizer too, from the scan of its label
+     * (issue #15730).
      */
     @Test
-    void aPatternWithNoLabelKeepsTheTraditionalPlan() {
-      for (final String query : List.of("MATCH (a)-[:K]->(b) WHERE a.id < 50 RETURN id(a) AS a, id(b) AS b",
-          "MATCH (a)-[:K]->(b) RETURN count(*) AS a", "MATCH (p:P)-[:K]->(q), (z) RETURN count(*) AS a",
-          "MATCH (p:P)-[:K*1..2]->(q) WHERE p.id < 20 RETURN id(p) AS a, id(q) AS b",
+    void aPatternWithNoIndexStartsFromAScanOfItsLabel() {
+      for (final String query : List.of("MATCH (p:P)-[:K]->(q), (z) RETURN count(*) AS a",
           "MATCH (p:P)-[:K]->(q)-[:K]->(r) RETURN id(p) AS a, id(r) AS b",
           "MATCH (p:P)-[:K]->(q) WHERE p.x < 3 RETURN id(p) AS a, id(q) AS b")) {
-        assertThat(explainOf(query, Map.of())).as(query).doesNotContain("Cost-Based");
+        assertThat(explainOf(query, Map.of())).as(query).contains("Cost-Based").contains("NodeByLabelScan(p:P)");
         assertSameRows(query, Map.of());
       }
     }
@@ -191,13 +198,9 @@ class CypherUnlabelledNodePlanningTest {
       final List<String> strings = List.of("a", "ab", "", "1", "Z");
       for (final String shape : shapes)
         for (final String predicate : predicates) {
-          // the statement under test is the optimizer's where the predicate offers an index, so the comparison is between the
-          // two plans; on the unindexed x it is the traditional plan on both sides
-          final String plan = explainOf(String.format(shape, predicate), Map.of("v", 5, "s", "a"));
-          if (predicate.startsWith("p.x"))
-            assertThat(plan).as(shape + " " + predicate).doesNotContain("Cost-Based");
-          else
-            assertThat(plan).as(shape + " " + predicate).contains("Cost-Based");
+          // the statement under test is the optimizer's, so the comparison is between the two plans
+          assertThat(explainOf(String.format(shape, predicate), Map.of("v", 5, "s", "a"))).as(shape + " " + predicate)
+              .contains("Cost-Based");
           for (int i = 0; i < values.size(); i++) {
             final Map<String, Object> params = new HashMap<>();
             params.put("v", values.get(i));
@@ -343,10 +346,10 @@ class CypherUnlabelledNodePlanningTest {
       assertSameRows(query, params);
     }
 
-    /** A MATCH after a WITH keeps the traditional plan, and a leading WITH 1 AS one changes no row. */
+    /** A MATCH after a CALL keeps the traditional plan, and a leading CALL { RETURN 1 AS one } changes no row. */
     private void assertSameRows(final String query, final Map<String, Object> params) {
-      final List<String> expected = rowsOf("WITH 1 AS one " + query, params);
-      assertThat(explainOf("WITH 1 AS one " + query, params)).as(query).doesNotContain("Cost-Based");
+      final List<String> expected = rowsOf(STEPS + query, params);
+      assertThat(explainOf(STEPS + query, params)).as(query).doesNotContain("Cost-Based");
       final List<String> actual = rowsOf(query, params);
       if (query.contains("ORDER BY"))
         assertThat(actual).as(query + " " + params).isEqualTo(expected);
@@ -356,8 +359,8 @@ class CypherUnlabelledNodePlanningTest {
 
     /** What the graph holds after the statement ran, and what it returned: the same on the optimizer's plan as on the traditional one. */
     private void assertSameWrites(final String query, final Map<String, Object> params) {
-      final List<String> expected = outcomeOfWriting("WITH 1 AS one " + query, params);
-      assertThat(explainOf("WITH 1 AS one " + query, params)).as(query).doesNotContain("Cost-Based");
+      final List<String> expected = outcomeOfWriting(STEPS + query, params);
+      assertThat(explainOf(STEPS + query, params)).as(query).doesNotContain("Cost-Based");
       assertThat(outcomeOfWriting(query, params)).as(query + " " + params).isEqualTo(expected);
     }
 
@@ -422,12 +425,12 @@ class CypherUnlabelledNodePlanningTest {
    * under PROFILE) and the answer, compared with the same pattern written from the pinned end.
    * <p>
    * The cost-based optimizer plans a plain MATCH of such a pattern from the labelled node by itself (issue #11904), so every query
-   * here follows a {@code WITH 1 AS one}: a MATCH after another clause stays on the step-based plan, which is the one under test.
+   * here follows a {@code CALL { RETURN 1 AS one }}: a MATCH after a CALL stays on the step-based plan, which is the one under test.
    */
   @Nested
   class UnlabelledSourceReverse {
     private static final String PATH  = "./target/databases/cypher-unlabelled-source-reverse-12149";
-    private static final String STEPS = "WITH 1 AS one ";
+    private static final String STEPS = "CALL { RETURN 1 AS one } ";
     private static final int    ITEMS = 60;
 
     private Database database;
@@ -508,16 +511,24 @@ class CypherUnlabelledNodePlanningTest {
       final String query = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) RETURN x.i AS i";
       final Map<String, Object> params = Map.of("keys", List.of(1, 2, 99));
 
+      // the optimizer looks the Doc up by the key of each row, then expands from it (#15778)
       final String plan = profile(query, params);
-      assertThat(plan).doesNotContain("Cost-Based");
-      assertThat(plan.indexOf(":Doc)")).as(plan).isLessThan(plan.indexOf("MATCH RELATIONSHIP"));
-      assertThat(lineOf(plan, ":Doc)")).as(plan).contains("[index:").matches(".*, 2 rows\\)$");
+      assertThat(lineOf(plan, "IndexNestedLoopJoin")).as(plan).contains(":Doc) [index=Doc[key], key=k]");
+      assertThat(plan).as(plan).doesNotContain("NodeByLabelScan").doesNotContain("AllNodesScan");
       assertThat(ints(query, params)).hasSize(12)
           .containsExactlyInAnyOrderElementsOf(ints("UNWIND $keys AS k MATCH (:Doc {key: k})<-[:OF]-(x) RETURN x.i AS i", params));
 
       final String withRow = "WITH 5 AS k MATCH (x)-[r:OF]->(:Doc {key: k}) RETURN x.i AS i";
-      assertThat(lineOf(profile(withRow, Map.of()), "MATCH NODE")).contains(":Doc)");
+      assertThat(lineOf(profile(withRow, Map.of()), "IndexNestedLoopJoin")).contains(":Doc) [index=Doc[key], key=k]");
       assertThat(ints(withRow, Map.of())).containsExactlyInAnyOrder(5, 15, 25, 35, 45, 55);
+
+      // an OPTIONAL MATCH keeps the statement on the steps, which start from the Doc once per row
+      final String onTheSteps = "UNWIND $keys AS k MATCH (x)-[:OF]->(:Doc {key: k}) OPTIONAL MATCH (x)-[:NONE]->(z) RETURN x.i AS i";
+      final String stepPlan = profile(onTheSteps, params);
+      assertThat(stepPlan).doesNotContain("Cost-Based");
+      assertThat(stepPlan.indexOf(":Doc)")).as(stepPlan).isLessThan(stepPlan.indexOf("MATCH RELATIONSHIP"));
+      assertThat(lineOf(stepPlan, ":Doc)")).as(stepPlan).contains("[index:").matches(".*, 2 rows\\)$");
+      assertThat(ints(onTheSteps, params)).containsExactlyInAnyOrderElementsOf(ints(query, params));
     }
 
     // Regression: #12149
@@ -529,8 +540,12 @@ class CypherUnlabelledNodePlanningTest {
         final String query = "UNWIND $keys AS k MATCH (x)-[:OF]->(d:Doc) WHERE " + where + " RETURN x.i AS i";
 
         final String plan = profile(query, params);
-        assertThat(plan).as(where).doesNotContain("Cost-Based");
-        assertThat(lineOf(plan, "MATCH NODE")).as(plan).contains("(d:Doc)").contains("[index:").matches(".*, 2 rows\\)$");
+        if (where.contains(" IN "))
+          // the optimizer seeks the list of each row in the index of the Doc, then expands from it (#15778)
+          assertThat(lineOf(plan, "MultiTypeIndexNestedLoopJoin")).as(plan).contains("(d:Doc) [index: Doc[key]");
+        else
+          // the optimizer looks the Doc up by the key of each row, then expands from it (#15778)
+          assertThat(lineOf(plan, "IndexNestedLoopJoin")).as(plan).contains("(d:Doc) [index=Doc[key], key=k]");
         assertThat(ints(query, params)).as(where).hasSize(12)
             .containsExactlyInAnyOrderElementsOf(ints("UNWIND $keys AS k MATCH (:Doc {key: k})<-[:OF]-(x) RETURN x.i AS i", params));
       }
