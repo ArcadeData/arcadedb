@@ -39,6 +39,7 @@ import com.arcadedb.database.RecordEvents;
 import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RefusedBeforePublishingException;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.ErrorCallback;
@@ -1977,8 +1978,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // see issue #4039), where the local page cache lags behind the asynchronous state
       // machine apply and produces inconsistent IDs across the cluster.
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed)) {
+          refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, null, args, analyzed.isDDL() || !analyzed.isIdempotent());
+        }
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
       }
@@ -1998,6 +2001,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
     return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
         "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
+  }
+
+  /**
+   * Refuses to forward a script (a polyglot command) that a function or a trigger issued on this replica. The leader would run it as
+   * a command the user sent, with nothing to tell it that user code did, so what user code may not do would be allowed there.
+   */
+  static void refuseScriptOfUserCode(final QueryEngine queryEngine) {
+    if (UserCodeNesting.current() > 0 && queryEngine.analysisEvaluatesQuery())
+      throw new SecurityException("A function or a trigger cannot run a '" + queryEngine.getLanguage()
+          + "' command on a replica server: run it on the leader");
   }
 
   /**
@@ -2239,8 +2252,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       if (analyzed.inspectsTheLocalNode())
         return runInspectionOfThisNode(language, query, configuration, args);
       if (queryEngine.isExecutedByTheLeader() || analyzed.isDDL() || !analyzed.isIdempotent()) {
-        if (!runsInTheClientTransaction(queryEngine, analyzed))
+        if (!runsInTheClientTransaction(queryEngine, analyzed)) {
+          refuseScriptOfUserCode(queryEngine);
           return forwardCommandToLeaderViaRaft(language, query, args, null, analyzed.isDDL() || !analyzed.isIdempotent());
+        }
         ForwardedRequestIdContext.markExecutedLocally();
         return proxied.command(language, query, configuration, args);
       }
