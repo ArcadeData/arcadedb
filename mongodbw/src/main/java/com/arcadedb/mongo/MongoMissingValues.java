@@ -68,8 +68,9 @@ final class MongoMissingValues {
   }
 
   /**
-   * The pipeline with the expressions that build an array of one element for each of their operands (the array literal of a
-   * {@code $project}, the only one the library evaluates, and the {@code in} of a {@code $map}) answering a null for a missing one,
+   * The pipeline with the expressions that build an array of one element for each of their operands (the array literal a
+   * {@code $project} gives a field, and the {@code in} of a {@code $map}, which {@link MongoArrayLiterals} has made of the other
+   * literals by now) answering a null for a missing one,
    * in the sub-pipelines as well. A {@code $match} holds a query and a {@code $literal} a value: neither is read.
    */
   static List<Document> nullWhereAnArrayTakesMissing(final List<Document> pipeline) {
