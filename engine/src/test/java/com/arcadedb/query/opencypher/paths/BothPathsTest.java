@@ -22,7 +22,9 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
@@ -35,6 +37,9 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -49,6 +54,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class BothPathsTest extends TestHelper {
   /** Divides by zero on the second node, once the first one is written. */
   private static final String FAILS_MIDWAY = "MATCH (a:A) SET a.x = 1 / (a.id - 2)";
+
+  private static final String TAKES_A_KEY_TWICE = "UNWIND [1, 2] AS k MATCH (a:A {id: k}) SET a.id = 5";
 
   @BeforeEach
   void graph() {
@@ -310,6 +317,49 @@ class BothPathsTest extends TestHelper {
     assertThat(outcome.detail()).contains("refused");
   }
 
+  /** Each path has a database of its own, and the index of a bucket another generated name on each. */
+  @Test
+  void aDuplicateKeyOfTheSameIndexIsTheSameRefusal() {
+    final Outcome outcome = BothPaths.compareWrites(BothPathsTest::uniquePairs, TAKES_A_KEY_TWICE, Map.of());
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.BOTH_FAILED);
+    assertThat(outcome.detail()).contains("Duplicated key [5] found on index 'A_");
+  }
+
+  /** The node (A 1) takes the key first in the statement and in the first of the others: only the property tells those two apart. */
+  @Test
+  void aDuplicateKeyOfAnotherPropertyKeyOrTypeIsAMismatch() {
+    for (final String other : new String[] { "UNWIND [1, 2] AS k MATCH (a:A {id: k}) SET a.code = 5",
+        "UNWIND [1, 2] AS k MATCH (a:A {id: k}) SET a.id = 6", "UNWIND [1, 2] AS k MATCH (a:B {id: k}) SET a.id = 5" }) {
+      final Outcome outcome = compareWrites(BothPathsTest::uniquePairs, TAKES_A_KEY_TWICE, database -> other);
+      assertThat(outcome.verdict()).as("%s: %s", other, outcome.detail()).isEqualTo(Verdict.MISMATCH);
+      assertThat(outcome.detail()).contains("optimizer threw").contains("Duplicated key");
+    }
+  }
+
+  /** One part of the message differs at a time, the record that holds the key being the same. */
+  @Test
+  void onlyTheGeneratedNameOfAnIndexIsLeftOutOfARefusal() {
+    uniquePairs(database, "X", "Y");
+    final String id = bucketIndex("X", "id");
+    final RuntimeException refusal = duplicate(id, "[2]", 7);
+    assertThat(BothPaths.sameRefusal(refusal, database, duplicate(id, "[2]", 7), database)).isTrue();
+    assertThat(BothPaths.sameRefusal(refusal, database, duplicate(id, "[3]", 7), database)).as("key").isFalse();
+    assertThat(BothPaths.sameRefusal(refusal, database, duplicate(id, "[2]", 8), database)).as("record").isFalse();
+    assertThat(BothPaths.sameRefusal(refusal, database, duplicate(bucketIndex("X", "code"), "[2]", 7), database)).as("property").isFalse();
+    assertThat(BothPaths.sameRefusal(refusal, database, duplicate(bucketIndex("Y", "id"), "[2]", 7), database)).as("type").isFalse();
+    assertThat(BothPaths.sameRefusal(refusal, database, duplicate("X[id]", "[2]", 7), database)).as("index of the type").isFalse();
+    assertThat(BothPaths.sameRefusal(refusal, database, new CommandExecutionException("x",
+        new IllegalArgumentException(refusal.getCause().getMessage())), database)).as("class").isFalse();
+  }
+
+  private static RuntimeException duplicate(final String index, final String keys, final int position) {
+    return new CommandExecutionException("x", new DuplicatedKeyException(index, keys, new RID(1, position)));
+  }
+
+  private String bucketIndex(final String type, final String property) {
+    return database.getSchema().getType(type).getPolymorphicIndexByProperties(property).getIndexesOnBuckets()[0].getName();
+  }
+
   @Test
   void aFixtureThatBuildsAnotherGraphEachTimeIsRefused() {
     final int[] built = { 0 };
@@ -328,6 +378,26 @@ class BothPathsTest extends TestHelper {
     database.transaction(() -> {
       for (int i = 1; i <= 3; i++)
         database.newVertex("A").set("id", i).save().newEdge("R", database.newVertex("B").set("id", i).save()).save();
+    });
+  }
+
+  /** The nodes (A 1), (A 2), (A 3), (B 1), (B 2) and (B 3), each with its id as its code too, both with a unique index. */
+  private static void uniquePairs(final Database database) {
+    uniquePairs(database, "A", "B");
+  }
+
+  private static void uniquePairs(final Database database, final String... types) {
+    for (final String name : types) {
+      final VertexType type = database.getSchema().createVertexType(name);
+      for (final String property : new String[] { "id", "code" }) {
+        type.createProperty(property, Type.INTEGER);
+        type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, property);
+      }
+    }
+    database.transaction(() -> {
+      for (final String name : types)
+        for (int i = 1; i <= 3; i++)
+          database.newVertex(name).set("id", i).set("code", i).save();
     });
   }
 

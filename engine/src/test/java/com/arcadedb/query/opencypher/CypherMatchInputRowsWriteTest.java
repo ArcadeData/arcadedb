@@ -34,7 +34,11 @@ import com.arcadedb.query.opencypher.executor.operators.RowBuffer;
 import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.paths.Outcome;
 import com.arcadedb.query.opencypher.paths.Verdict;
+import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import org.assertj.core.api.SoftAssertions;
@@ -55,6 +59,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -575,6 +580,17 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         "-T{id=2, name=t2, v=20}", "+T{id=2, name=t2, v=20, x=5}");
   }
 
+  /** The write ahead of a MATCH that finds nothing is made all the same: the rows of the clauses before it are read to the end. */
+  @Test
+  void aMatchAfterTheWriteThatFindsNothing() {
+    for (final String read : new String[] { "MATCH (m:N)", "MATCH (m:N {id: k})" }) {
+      assertPin("UNWIND [1, 2] AS k MATCH (n:T {id: k}) SET n.x = 5 + k WITH k " + read + " RETURN k, m.name", List.of(),
+          "-T{id=1, name=t1, v=10}", "+T{id=1, name=t1, v=10, x=6}",
+          "-T{id=2, name=t2, v=20}", "+T{id=2, name=t2, v=20, x=7}");
+      database.transaction(() -> run("MATCH (n:T) REMOVE n.x"));
+    }
+  }
+
   /** The rows before the error were written when it came, and nothing of the statement stays: neither on its own nor in a transaction. */
   @Test
   void anErrorAfterSomeRowsLeavesTheGraphAsItWas() {
@@ -773,30 +789,69 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     }
   }
 
-  /** A text that spells a record id no id can encode equals no number, and the other rows are written. */
+  /**
+   * A text that spells a record id no id can encode equals no number, read from the row by the pattern or by a WHERE, whose key the
+   * steps look up in the index. The other rows are written.
+   */
   @Test
-  void aRecordIdTextNoIdEncodesAsAKey() {
-    for (final String type : new String[] { "T", "U" }) {
-      final String name = type.toLowerCase() + "2";
-      final String query = "UNWIND ['#99999999:0', 2, '#-1:-1'] AS k MATCH (n:%s {id: k}) SET n.x = 1 RETURN n.name".formatted(type);
-      database.transaction(() -> assertThat(run(query)).as(query).containsExactly(name));
-      assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
+  void aRecordIdTextNoIdEncodesAsAKeyOfTheRow() {
+    for (final String type : new String[] { "T", "U" })
+      for (final String read : new String[] { "MATCH (n:%s {id: k})", "MATCH (n:%s) WHERE n.id = k" }) {
+        final String query = "UNWIND ['#99999999:0', 2, '#-1:-1'] AS k " + read.formatted(type) + " SET n.x = 1 RETURN n.name";
+        database.transaction(() -> assertThat(run(query)).as(query).containsExactly(type.toLowerCase() + "2"));
+        assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
+      }
+  }
+
+  /** The same as a constant of the pattern, which the optimizer looks up in the index: nothing is written. */
+  @Test
+  void aRecordIdTextNoIdEncodesAsAConstantKey() {
+    for (final String type : new String[] { "T", "U" })
+      for (final String constant : new String[] { "'#99999999:0'", "'#-1:-1'" })
+        assertPin("UNWIND [1, 2] AS k MATCH (n:%s {id: %s}) SET n.x = 1 RETURN n.name".formatted(type, constant), List.of());
+  }
+
+  /**
+   * A CALL that only reads runs for every input row ahead of the write behind it, on both paths: none of its rows counts a node the
+   * statement creates.
+   */
+  @Test
+  void aReadCallAnswersAsBeforeTheWriteBehindIt() {
+    final CypherProcedure probe = new CreatedProbe();
+    CypherProcedureRegistry.registerOrReplace(probe);
+    try {
+      for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})" }) {
+        final String query = "UNWIND range(1, 250) AS k " + read
+            + " CALL probe15799.created() YIELD created CREATE (:N {id: k}) RETURN created, count(*)";
+        database.transaction(() -> assertThat(run(query)).as(query).containsExactly("0-188"));
+        database.transaction(() -> run("MATCH (n:N) DELETE n"));
+        assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
+      }
+    } finally {
+      CypherProcedureRegistry.unregister(probe.getName());
     }
   }
 
-  /** The rows of a CALL that only reads are held ahead of the write behind it, and count against the same limit on both paths. */
+  /** The rows a CALL holds ahead of the write behind it count against the same limit on both paths, and nothing else refuses these. */
   @Test
-  void aReadCallBetweenTheMatchAndTheWrite() {
+  void theRowsOfAReadCallAheadOfAWriteAreLimited() {
     for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})" })
-      for (final String write : new String[] { "CREATE (:N {id: k, name: label}) RETURN k, n.name, label",
-          "SET n.x = coalesce(n.x, 0) + 1 RETURN k, n.name, n.x" }) {
+      for (final String write : new String[] { "CREATE (:N {id: k, name: label})", "SET n.x = coalesce(n.x, 0) + 1" }) {
         final String query = "UNWIND range(1, 250) AS k " + read + " CALL db.labels() YIELD label " + write;
         assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, query);
-        assertVerdict(Verdict.BOTH_FAILED, db -> {
+        final Outcome limited = BothPaths.compareWrites(db -> {
           fixture(db);
           db.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
-        }, query);
+        }, query, Map.of());
+        assertThat(limited.verdict()).as("%s: %s", query, limited.detail()).isEqualTo(Verdict.BOTH_FAILED);
+        assertThat(limited.detail()).as(query).contains("procedure call rows ahead of a write");
       }
+  }
+
+  /** The key a later row writes is taken by an earlier one: both paths refuse the statement for the same key of the same index. */
+  @Test
+  void aDuplicateKeyIsRefusedAlike() {
+    assertRefused("UNWIND range(1, 300) AS k MATCH (n:T {id: k}) SET n.id = 5", "Duplicated key [5]");
   }
 
   /** The seek of several types reads the whole key alone: a prefix walks the types. */
@@ -1092,5 +1147,38 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
       as[1].newEdge("R", as[3]).set("n", 2).save();
       as[2].newEdge("R", as[3]).set("n", 3).save();
     });
+  }
+
+  /** Answers one row, the number of {@code N} nodes at the time of the call. */
+  private static final class CreatedProbe implements CypherProcedure {
+    @Override
+    public String getName() {
+      return "probe15799.created";
+    }
+
+    @Override
+    public int getMinArgs() {
+      return 0;
+    }
+
+    @Override
+    public int getMaxArgs() {
+      return 0;
+    }
+
+    @Override
+    public String getDescription() {
+      return "Returns the number of N nodes";
+    }
+
+    @Override
+    public List<String> getYieldFields() {
+      return List.of("created");
+    }
+
+    @Override
+    public Stream<Result> execute(final Object[] args, final Result input, final CommandContext context) {
+      return Stream.of(new ResultInternal().setProperty("created", context.getDatabase().countType("N", false)));
+    }
   }
 }

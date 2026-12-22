@@ -25,7 +25,10 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
@@ -49,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -178,7 +182,8 @@ public final class BothPaths {
     final GraphSnapshot optimizerAfter = GraphSnapshot.of(optimizer.database);
     final GraphSnapshot legacyAfter = GraphSnapshot.of(legacy.database);
     if (optimizer.failure != null || legacy.failure != null) {
-      final Outcome failures = compareFailures(optimizer.rows, optimizer.failure, legacy.rows, legacy.failure);
+      final Outcome failures = compareFailures(optimizer.rows, optimizer.failure, legacy.rows, legacy.failure,
+          () -> sameRefusal(optimizer.failure, optimizer.database, legacy.failure, legacy.database));
       if (failures.verdict() == Verdict.BOTH_FAILED && !(optimizerAfter.equals(optimizerBefore) && legacyAfter.equals(legacyBefore)))
         return new Outcome(Verdict.MISMATCH, "a refused statement changed the graph: " + failures.detail());
       return failures;
@@ -257,7 +262,8 @@ public final class BothPaths {
     if (optimized.failure == null && !optimized.planned)
       return new Outcome(Verdict.NOT_OPTIMIZED, "");
     if (optimized.failure != null || legacy.failure != null)
-      return compareFailures(optimized.rows, optimized.failure, legacy.rows, legacy.failure);
+      return compareFailures(optimized.rows, optimized.failure, legacy.rows, legacy.failure,
+          () -> sameRefusal(optimized.failure, legacy.failure));
     if (optimized.tooLarge != null && legacy.tooLarge != null)
       throw legacy.tooLarge;
     // One path stayed within the cap, so the graphs differ
@@ -432,17 +438,20 @@ public final class BothPaths {
       legacyFailure = e;
     }
 
-    if (optimizerFailure != null || legacyFailure != null)
-      return compareFailures(optimized, optimizerFailure, legacy, legacyFailure);
+    if (optimizerFailure != null || legacyFailure != null) {
+      final RuntimeException ofOptimizer = optimizerFailure;
+      final RuntimeException ofLegacy = legacyFailure;
+      return compareFailures(optimized, ofOptimizer, legacy, ofLegacy, () -> sameRefusal(ofOptimizer, ofLegacy));
+    }
     return RowComparison.compare(legacy, optimized, statement.getOrderByClause() != null, comparesCountsOnly(statement),
         listsAreOrdered(statement));
   }
 
   /** The outcome of two runs of which one or both threw: a path that did has a failure and no rows. */
   private static Outcome compareFailures(final List<Map<String, Object>> optimized, final RuntimeException optimizerFailure,
-      final List<Map<String, Object>> legacy, final RuntimeException legacyFailure) {
+      final List<Map<String, Object>> legacy, final RuntimeException legacyFailure, final BooleanSupplier sameRefusal) {
     if (optimizerFailure != null && legacyFailure != null)
-      return sameRefusal(optimizerFailure, legacyFailure) ?
+      return sameRefusal.getAsBoolean() ?
           new Outcome(Verdict.BOTH_FAILED, optimizerFailure.toString()) :
           new Outcome(Verdict.MISMATCH, "optimizer threw " + optimizerFailure + ", legacy threw " + legacyFailure);
     if (optimizerFailure != null)
@@ -511,6 +520,27 @@ public final class BothPaths {
     final Throwable rootA = rootCause(a);
     final Throwable rootB = rootCause(b);
     return rootA.getClass() == rootB.getClass() && Objects.equals(rootA.getMessage(), rootB.getMessage());
+  }
+
+  /**
+   * The same for two failures of which each path had a database of its own: a duplicate key names the index of one bucket, whose name
+   * ends in a number made up when the index is created. It is compared by its bucket, its type and its properties instead.
+   */
+  static boolean sameRefusal(final RuntimeException a, final Database databaseOfA, final RuntimeException b,
+      final Database databaseOfB) {
+    final Throwable rootA = rootCause(a);
+    final Throwable rootB = rootCause(b);
+    return rootA.getClass() == rootB.getClass() && Objects.equals(refusal(rootA, databaseOfA), refusal(rootB, databaseOfB));
+  }
+
+  private static String refusal(final Throwable root, final Database database) {
+    if (!(root instanceof DuplicatedKeyException duplicate) || !database.getSchema().existsIndex(duplicate.getIndexName()))
+      return root.getMessage();
+    final Index index = database.getSchema().getIndexByName(duplicate.getIndexName());
+    if (index instanceof TypeIndex)
+      return root.getMessage();
+    final String bucket = database.getSchema().getBucketById(index.getAssociatedBucketId()).getName();
+    return root.getMessage().replace("'" + index.getName() + "'", bucket + " " + index.getTypeName() + index.getPropertyNames());
   }
 
   private static Throwable rootCause(final Throwable throwable) {
