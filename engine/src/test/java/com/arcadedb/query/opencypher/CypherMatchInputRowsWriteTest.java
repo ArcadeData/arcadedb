@@ -884,6 +884,15 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     softly.assertAll();
   }
 
+  /** A relationship that is named and never read again is not loaded, as on the steps, although a clause writes behind it. */
+  @Test
+  void aRelationshipNoClauseReadsIsNotLoaded() {
+    final String read = "UNWIND [1, 2] AS k MATCH (a:A {id: k})-[r:R]->(b) ";
+    assertThat(explain(database, read + "SET b.x = k RETURN b.name")).contains("ExpandAll(a)-[:R]->(b)");
+    assertThat(explain(database, read + "SET b.x = r.n RETURN b.name")).contains("ExpandAll(a)-[r:R]->(b)");
+    assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, read + "SET b.x = k RETURN b.name");
+  }
+
   /** Nothing keeps a DELETE behind a WITH from the reads of the rows after it: such a statement keeps its steps. */
   @Test
   void aDeleteBehindAWithKeepsTheSteps() {
