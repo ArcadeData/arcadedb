@@ -57,6 +57,10 @@ for (const name of ["GRAPH_LABEL_AUTO", "GRAPH_LABEL_NONE", "GRAPH_LABEL_AUTO_PR
   eval(m[0]);
 }
 
+function ownProperty(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+}
+
 var globalGraphSettings = { types: {}, maxLabelLength: 45, defaultLabel: "@auto" };
 var globalStorageSave = () => {};
 for (const name of [

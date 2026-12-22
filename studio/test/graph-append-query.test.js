@@ -124,6 +124,9 @@ for (const name of [
   "graphLabelIsInside",
   "resolveLabel",
   "resolveFullLabel",
+  "graphDefaultLabelSetting",
+  "graphLabelSetting",
+  "graphLabelProperty",
 ]) {
   eval(extractFn(widgetSrc, name));
 }
@@ -131,6 +134,9 @@ eval(extractFn(databaseSrc, "appendQueryToGraph"));
 
 // What the real functions do in a browser, minus the browser: the layout is recorded (the vertices it is asked to
 // move), the style rules are not needed by a headless graph
+var GRAPH_LABEL_AUTO = "@auto";
+var GRAPH_LABEL_NONE = "@none";
+var GRAPH_LABEL_AUTO_PROPERTIES = ["name", "title", "label"];
 const GRAPH_NODE_GROWTH_PER_DOUBLING = 0.3;
 const GRAPH_NODE_MAX_GROWTH = 1.5;
 function graphFilterRun() {}

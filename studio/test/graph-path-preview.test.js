@@ -101,6 +101,9 @@ var setGraphStyles = () => {
 var $ = () => ({ val: () => "" });
 
 eval(extractFn(read("js/studio-utils.js"), "ownProperty"));
+var GRAPH_LABEL_AUTO = "@auto";
+var GRAPH_LABEL_NONE = "@none";
+var GRAPH_LABEL_AUTO_PROPERTIES = ["name", "title", "label"];
 var GRAPH_NODE_GROWTH_PER_DOUBLING = 0.3;
 var GRAPH_NODE_MAX_GROWTH = 1.5;
 var GRAPH_OUTSIDE_LABEL_WIDTH = 120;
@@ -127,6 +130,9 @@ for (const name of [
   "graphDefaultLabelPosition",
   "graphInsideLabelSize",
   "graphLabelIsInside",
+  "graphDefaultLabelSetting",
+  "graphLabelSetting",
+  "graphLabelProperty",
 ])
   eval(extractFn(widget, name));
 for (const name of [
