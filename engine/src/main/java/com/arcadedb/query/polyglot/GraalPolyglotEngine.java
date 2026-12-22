@@ -27,6 +27,7 @@ import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.SecurityUser;
 import com.arcadedb.utility.DedicatedThreadPool;
 import org.graalvm.polyglot.Context;
@@ -125,6 +126,8 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(DatabaseContext.DatabaseContextTL.class)//
       .denyAccess(SecurityDatabaseUser.class)//
       .denyAccess(SecurityUser.class)//
+      // USERS BELONG TO THE SERVER, NOT TO THE DATABASE A SCRIPT WORKS WITH
+      .denyAccess(SecurityManager.class)//
       // QUERY ENGINES: A SCRIPT RUNS STATEMENTS THROUGH database.command()/query(), NEVER THROUGH AN ENGINE INSTANCE
       .denyAccess(QueryEngine.class)//
       .denyAccess(QueryEngine.QueryEngineFactory.class)//

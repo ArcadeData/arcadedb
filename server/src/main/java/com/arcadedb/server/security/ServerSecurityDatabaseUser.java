@@ -191,6 +191,15 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   }
 
   /**
+   * The snapshot itself: it is never mutated, and a refresh or a schema change publishes another one. A principal denied everything
+   * answers none: it is denied whatever its snapshot says, and the one it starts from is shared with the other principals.
+   */
+  @Override
+  public Object getAccessState() {
+    return denyAll ? null : accessForCurrentSchema();
+  }
+
+  /**
    * The current permission state, rebuilt first when the schema's types changed since it was built. The common case is
    * one volatile read of the schema's serial and a comparison: no lock, no allocation. After a change, a principal pays
    * one rebuild over the files and types of the database, on its next check.

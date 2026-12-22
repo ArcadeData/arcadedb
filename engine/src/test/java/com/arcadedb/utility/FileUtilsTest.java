@@ -511,6 +511,35 @@ class FileUtilsTest {
     assertThat(Files.exists(subDir)).isFalse();
   }
 
+  /** A link whose target is gone first does not exist for {@link File#exists()}: it stayed behind, and kept its directory with it. */
+  @Test
+  void deleteRecursivelyRemovesALinkWhoseTargetIsGone(@TempDir final Path dir) throws Exception {
+    final Path root = Files.createDirectory(dir.resolve("root"));
+    Files.createSymbolicLink(Files.createDirectory(root.resolve("sub")).resolve("dangling"), dir.resolve("missing"));
+    final Path danglingRoot = Files.createSymbolicLink(dir.resolve("danglingRoot"), dir.resolve("missing"));
+
+    FileUtils.deleteRecursively(root.toFile());
+    FileUtils.deleteRecursively(danglingRoot.toFile());
+
+    assertThat(root).doesNotExist();
+    assertThat(Files.isSymbolicLink(danglingRoot)).isFalse();
+  }
+
+  /** What a link in the directory points to is not part of the directory. */
+  @Test
+  void deleteRecursivelyDoesNotEmptyTheTargetOfALink(@TempDir final Path dir) throws Exception {
+    final Path outside = Files.createDirectory(dir.resolve("outside"));
+    final Path kept = Files.writeString(outside.resolve("kept.txt"), "kept");
+    final Path root = Files.createDirectory(dir.resolve("root"));
+    Files.createSymbolicLink(root.resolve("directoryLink"), outside);
+    Files.createSymbolicLink(root.resolve("fileLink"), kept);
+
+    FileUtils.deleteRecursively(root.toFile());
+
+    assertThat(root).doesNotExist();
+    assertThat(kept).hasContent("kept");
+  }
+
   @Test
   void deleteFile() throws Exception {
     final Path file = tempDir.resolve("toDelete.txt");
