@@ -170,6 +170,13 @@ public class PostgresCatalog {
    */
   private static final long WORK_BUDGET = 5_000_000L;
   /**
+   * How many characters of text the expressions of one statement may build in all: the texts a function or an operator makes of other
+   * texts, and the texts an aggregate joins. Every one of them is kept in the answer until it is sent, and a statement of a few nodes
+   * can make a text of any length, so the rows or the nodes of a statement do not bound what its values take. The names a catalog
+   * holds are some tens of characters, and a definition some hundreds.
+   */
+  private static final long TEXT_BUDGET = 32_000_000L;
+  /**
    * How many FROM entries a node of an expression looks through at the price of one: a statement a client writes has a handful,
    * and one with more is charged for each further {@code FROM_ENTRIES_PER_NODE} as for another evaluation of its expressions.
    */
@@ -1324,6 +1331,9 @@ public class PostgresCatalog {
   private static Answer resolveJoined(final Statement statement, final List<FromEntry> from, final Context context,
       final RowResolver outer) {
     final int size = from.size();
+    // before any row of any entry is read: see PostgresCatalogJoin.MAX_ENTRIES
+    if (size > PostgresCatalogJoin.MAX_ENTRIES)
+      throw new PostgresCatalogExpression.BudgetExceeded();
 
     // What each entry reads, built once: the rows of a relation, or of a derived table or a table function
     final JoinedEntry[] entries = new JoinedEntry[size];
@@ -1982,6 +1992,8 @@ public class PostgresCatalog {
     private long                         work;
     /** The nodes of expressions evaluated that no whole unit of {@link #work} has been charged for yet. */
     private int                          unchargedNodes;
+    /** The characters of text the expressions of the statement have built so far, see {@link #TEXT_BUDGET}. */
+    private long                         text;
     /**
      * The character reads the text patterns of the statement may make in all: one for every expression of it, and for every
      * sub-select parsed again for a row of the query around it (see {@link PostgresCatalogExpression.StatementPatterns}).
@@ -2174,6 +2186,21 @@ public class PostgresCatalog {
       final long total = unchargedNodes + nodes;
       unchargedNodes = (int) (total % PostgresCatalogExpression.NODES_PER_UNIT);
       charge(unitsOf(total / PostgresCatalogExpression.NODES_PER_UNIT));
+    }
+
+    /**
+     * Charges the statement for a text of {@code characters} characters an expression is about to build, or is adding to the one
+     * it is building: against the text a statement may build in all, and as the work of reading as much text as a literal of that
+     * length is, see {@link PostgresCatalogExpression#CHARACTERS_PER_NODE}.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has built the text it may, {@link #TEXT_BUDGET}
+     */
+    void built(final long characters) {
+      // compared before it is added: a text as long as a call can announce does not wrap the sum around
+      if (characters > TEXT_BUDGET - text)
+        throw new PostgresCatalogExpression.BudgetExceeded();
+      text += characters;
+      evaluated(characters / PostgresCatalogExpression.CHARACTERS_PER_NODE);
     }
 
     PostgresCatalogExpression.StatementPatterns patterns() {
@@ -3151,6 +3178,23 @@ public class PostgresCatalog {
   }
 
   /**
+   * The name of the relation row type {@code oid} is, as {@code format_type} prints it, among the relations the user bound to
+   * {@code database}'s context may read (issue #13978), or null for an OID that is none: what a refused Bind parameter is named by.
+   * Name order decides a collision, as in {@link Context#rowTypeNamed}. Walks the schema, so it is for an error path only.
+   */
+  static String rowTypeNameOf(final Database database, final long oid) {
+    if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE)
+      return null;
+    String found = null;
+    for (final DocumentType type : readableTypes(database)) {
+      final String name = type.getName();
+      if (rowTypeOidOf(name) == oid && (found == null || name.compareTo(found) < 0))
+        found = name;
+    }
+    return found == null ? null : PostgresCatalogIndexes.quoteIdentifier(found);
+  }
+
+  /**
    * The OID of the {@code _RETURN} rule of a materialized view, its {@code pg_rewrite.oid} (issue #10976): stable for the same reason
    * {@link #oidOf} is, and drawn apart from the view's own OID and its row type's.
    */
@@ -3995,6 +4039,11 @@ public class PostgresCatalog {
     }
 
     @Override
+    public void building(final long characters) {
+      context.built(characters);
+    }
+
+    @Override
     public Object window(final PostgresCatalogExpression.WindowCall call) {
       if (windows == null)
         return PostgresCatalogExpression.UNKNOWN;
@@ -4087,7 +4136,7 @@ public class PostgresCatalog {
         }
       }
 
-      return aggregateOf(call.name, values, separators, context::charge);
+      return aggregateOf(call.name, values, separators, context::charge, this);
     }
 
     @Override
@@ -4127,12 +4176,12 @@ public class PostgresCatalog {
         // object that has none.
         case "obj_description", "col_description", "shobj_description" -> null;
         // The query of a materialized view (issue #10691), which psql's \d+ prints under the view's columns
-        case "pg_get_viewdef" -> viewDefinition(arguments);
+        case "pg_get_viewdef" -> definition(viewDefinition(arguments));
         // The _RETURN rule of a materialized view, the one rule pg_rewrite lists (issue #10976)
-        case "pg_get_ruledef" -> ruleDefinition(arguments);
+        case "pg_get_ruledef" -> definition(ruleDefinition(arguments));
         // The statement that creates an index, and the constraint a unique index is (issue #10473)
-        case "pg_get_indexdef" -> indexDefinition(arguments);
-        case "pg_get_constraintdef" -> constraintDefinition(arguments);
+        case "pg_get_indexdef" -> definition(indexDefinition(arguments));
+        case "pg_get_constraintdef" -> definition(constraintDefinition(arguments));
         // The session probes a client sends schema-qualified, which ArcadeDB's SQL engine cannot read (issue #10695)
         case "pg_backend_pid" -> {
           final Integer pid = arguments.isEmpty() ? PostgresBackendFunctions.currentProcessId(null) : null;
@@ -4234,20 +4283,38 @@ public class PostgresCatalog {
      * declining the query, which is what it always answered: psql's {@code \d+} builds the reloptions list with
      * one out of a sub-select over {@code unnest()}, and a table here has no options to list.
      */
-    private static Object arrayToString(final List<Object> arguments) {
+    private Object arrayToString(final List<Object> arguments) {
       if (arguments.size() < 2 || !(arguments.get(0) instanceof List<?> list) || arguments.get(1) == null
           || arguments.get(1) == PostgresCatalogExpression.UNKNOWN)
         return null;
       final String separator = PostgresCatalogExpression.asString(arguments.get(1));
       final StringBuilder buffer = new StringBuilder();
+      int read = 0;
       for (final Object element : list) {
+        checkStopped(read++);
         if (element == null)
           continue;
-        if (!buffer.isEmpty())
+        final String text = PostgresCatalogExpression.asString(element);
+        final boolean separated = !buffer.isEmpty();
+        // each element is charged before it is joined, so the one that takes the result past what is allowed is never copied
+        building((separated ? separator.length() : 0L) + (long) text.length());
+        if (separated)
           buffer.append(separator);
-        buffer.append(PostgresCatalogExpression.asString(element));
+        buffer.append(text);
       }
       return buffer.toString();
+    }
+
+    /**
+     * The text of a definition ({@code pg_get_viewdef}, {@code pg_get_indexdef}, ...), which a statement is given as often as it asks
+     * for it, however it is found: it counts for its length in the text the statement builds, as one it had joined would.
+     *
+     * @return {@code definition}
+     */
+    private Object definition(final Object definition) {
+      if (definition instanceof String text)
+        building(text.length());
+      return definition;
     }
 
 

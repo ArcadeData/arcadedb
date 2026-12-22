@@ -50,8 +50,11 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.security.ApiTokenConfiguration;
+import com.arcadedb.server.security.SecurityDefinitionCheck;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
+import com.arcadedb.server.security.UserNameCheck;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SystemVariableResolver;
@@ -59,6 +62,7 @@ import com.arcadedb.utility.SystemVariableResolver;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -66,6 +70,7 @@ import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -79,6 +84,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1156,6 +1162,8 @@ public class ServerControlPlane {
    */
   public ServerDatabase createDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
+    // Refused before anything is submitted to the cluster: a database no HTTP request can address is created nowhere (issue #14612)
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     final HAServerPlugin ha = server.getHA();
     if (ha != null && ha.createDatabaseInCluster(databaseName)) {
@@ -1214,10 +1222,36 @@ public class ServerControlPlane {
       if (!server.isDatabaseOfServer(databaseName))
         throw new IllegalArgumentException("Database '" + databaseName + "' does not exist");
 
-      dropDatabaseClusterWide(server.getDatabaseForOperator(databaseName), databaseName);
+      dropOpenedOrUnreadable(databaseName);
     } finally {
       server.getBackupCoordinator().end(databaseName, Operation.DROP);
     }
+  }
+
+  /**
+   * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
+   * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
+   * replicated log to tell.
+   * <p>
+   * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
+   * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
+   * unreadable copy on an HA node still fails here with the error of the open.
+   */
+  private void dropOpenedOrUnreadable(final String databaseName) {
+    final ServerDatabase database;
+    try {
+      database = server.getDatabaseForOperator(databaseName);
+    } catch (final RuntimeException e) {
+      final JSONException unreadable = ArcadeDBServer.unreadableFilesCause(e);
+      if (unreadable != null && server.getHA() == null && !server.isHARequested()) {
+        LogManager.instance().log(this, Level.WARNING, "Dropping database '%s', which cannot be opened: its files cannot be read (%s)",
+            null, databaseName, unreadable.getMessage());
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
+      throw e;
+    }
+    dropDatabaseClusterWide(database, databaseName);
   }
 
   /**
@@ -1494,11 +1528,12 @@ public class ServerControlPlane {
 
     final JSONObject json = new JSONObject(user.toString());
 
-    final String userPassword = json.getString("password");
+    final String name = json.getString("name");
+    // A body without a password is refused by the validation below, like any other password a user cannot be created with
+    final String userPassword = json.getString("password", null);
 
-    // Enforce the single shared credentials policy (min length 8, correct message) used by the REST
-    // create-user path, instead of a divergent off-by-one length check.
-    server.getSecurity().getCredentialsValidator().validateCredentials(json.getString("name"), userPassword);
+    // The same validation both routes that create a user apply, so they cannot drift apart (issue #14075).
+    validateNewUser(name, userPassword);
 
     json.put("password", server.getSecurity().encodePassword(userPassword));
 
@@ -1506,6 +1541,46 @@ public class ServerControlPlane {
     // The HA-vs-local decision, and the read-compute-submit serialisation it needs, live in ServerSecurity
     // so the REST /api/v1/server/users handlers replicate through exactly the same path (issue #6808).
     server.getSecurity().createUserClusterWide(json);
+  }
+
+  /**
+   * The name and the password a new user must have, checked the same way by the two routes that create a user: the REST route
+   * ({@code POST /api/v1/server/users}) and the {@code create user} server command ({@code POST /api/v1/server}).
+   * <p>
+   * They are one operation with two spellings, so they must answer the same thing for the same request: a name shorter than the
+   * policy allows, a name in the reserved {@code apitoken:} namespace, a name the whitespace rules refuse - all of them were
+   * accepted by one route and refused by the other, and the one that accepted them created a user the server itself refuses to
+   * create (issue #14075).
+   * <p>
+   * Every refusal is an {@link IllegalArgumentException}, so every protocol answers it as the caller's mistake and not as a
+   * server fault.
+   *
+   * @throws IllegalArgumentException when the name or the password is not one a user can be created with
+   */
+  public void validateNewUser(final String name, final String password) {
+    if (name == null || name.isBlank())
+      throw new IllegalArgumentException("User name is required");
+
+    // The whitespace rules, the control characters and the reserved 'apitoken:' prefix: one place, so every route that
+    // stores a user name refuses the same ones.
+    final String nameProblem = UserNameCheck.storedNameProblem(name);
+    if (nameProblem != null)
+      throw new IllegalArgumentException("The user name " + nameProblem);
+
+    // Not left to the policy below, which is pluggable: a user is never created without a password, whatever the
+    // validator in force accepts.
+    if (password == null || password.isEmpty())
+      throw new IllegalArgumentException("User password is required");
+
+    try {
+      // The server's own credentials policy - the length of the name and of the password among it - is a pluggable validator,
+      // so it is asked here and not re-implemented.
+      server.getSecurity().getCredentialsValidator().validateCredentials(name, password);
+    } catch (final ServerSecurityException e) {
+      // A credential the shared policy refuses is a malformed request, not a permission the caller lacks: the caller can fix
+      // it and send it again. 400, like every other malformed body, and the same answer on both routes.
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
   }
 
   public void dropUser(final String userName) {
@@ -1550,8 +1625,15 @@ public class ServerControlPlane {
       updatedConfig.put("password", security.encodePassword(newPassword));
     }
 
-    if (newDatabases != null)
+    if (newDatabases != null) {
+      // Before anything is stored or replicated, and only on what the caller sent: a group list holding anything but names
+      // failed every request of the user that reached a database (issue #14594). The stored half is not checked here, so a
+      // password change of a user whose stored grants predate the check still goes through
+      final String problem = SecurityDefinitionCheck.userDatabasesProblem(newDatabases);
+      if (problem != null)
+        throw new IllegalArgumentException(problem);
       updatedConfig.put("databases", newDatabases);
+    }
 
     security.updateUserClusterWide(updatedConfig);
   }
@@ -1618,6 +1700,13 @@ public class ServerControlPlane {
       throw new IllegalArgumentException("Database name is required");
     if (name == null || name.isBlank())
       throw new IllegalArgumentException("Group name is required");
+
+    // Before anything is saved or replicated: a group the permission evaluator cannot read is not stored. An access name the
+    // engine does not know (issue #14077) or a type entry without a readable access list (issue #14594) was stored as it was
+    // written, listed back as a valid group, and only failed when it was used, by every request of every member of the group
+    final String problem = SecurityDefinitionCheck.groupProblem(groupConfig);
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
 
     final JSONObject normalized = new JSONObject();
     normalized.put("resultSetLimit", groupConfig.getLong("resultSetLimit", -1L));
@@ -1734,7 +1823,7 @@ public class ServerControlPlane {
 
     final JSONObject effectivePermissions = permissions != null ? permissions : new JSONObject();
 
-    final String validationError = validateTokenPermissions(effectivePermissions);
+    final String validationError = SecurityDefinitionCheck.tokenPermissionsProblem(effectivePermissions);
     if (validationError != null)
       throw new IllegalArgumentException(validationError);
 
@@ -1775,44 +1864,6 @@ public class ServerControlPlane {
 
     if (!server.getSecurity().deleteApiTokenClusterWide(tokenHash))
       throw new NotFoundException("Token not found");
-  }
-
-  private static final Set<String> VALID_TOKEN_ACCESS_VALUES = Set.of(
-      "createRecord", "readRecord", "updateRecord", "deleteRecord");
-
-  /**
-   * Checks the shape of a token's permission document, returning the complaint or null. It is a
-   * shape check, not a semantic one: an unknown type name is allowed - the type may be created later -
-   * while an access verb outside the four the engine defines is not, because it would silently grant
-   * nothing.
-   */
-  private static String validateTokenPermissions(final JSONObject permissions) {
-    if (permissions.has("types")) {
-      if (!(permissions.get("types") instanceof final JSONObject types))
-        return "'permissions.types' must be a JSON object";
-
-      for (final String typeName : types.keySet()) {
-        if (!(types.get(typeName) instanceof final JSONObject typeObj))
-          return "'permissions.types." + typeName + "' must be a JSON object";
-
-        if (typeObj.has("access")) {
-          if (!(typeObj.get("access") instanceof final JSONArray access))
-            return "'permissions.types." + typeName + ".access' must be a JSON array";
-
-          for (int i = 0; i < access.length(); i++) {
-            final String value = access.getString(i);
-            if (!VALID_TOKEN_ACCESS_VALUES.contains(value))
-              return "Invalid access value '" + value + "' in permissions.types." + typeName
-                  + ". Valid values: " + VALID_TOKEN_ACCESS_VALUES;
-          }
-        }
-      }
-    }
-
-    if (permissions.has("database") && !(permissions.get("database") instanceof JSONArray))
-      return "'permissions.database' must be a JSON array";
-
-    return null;
   }
 
   /**
@@ -1920,6 +1971,9 @@ public class ServerControlPlane {
    * with a size and a modification time of 0, a zero-byte archive dated 1970 that a retention or monitoring tool takes
    * for a broken or the oldest backup (issue #10880). The common cause is the retention sweep deleting it under the
    * listing, which is logged at FINE; any other failure (permissions, a broken mount) is logged as a WARNING.
+   * <p>
+   * {@code sha256} is the digest the backup wrote beside the archive, and is left out when there is none to trust, see
+   * {@link #readBackupDigest} (issue #15629).
    */
   public JSONObject listBackups(final String databaseName) {
     requireBackupDatabaseName(databaseName);
@@ -1966,6 +2020,10 @@ public class ServerControlPlane {
       final LocalDateTime timestamp = BackupCoordinator.parseArchiveTimestamp(p.getFileName().toString());
       backup.put("timestamp", timestamp != null ? timestamp.toString() : JSONObject.NULL);
 
+      final String digest = readBackupDigest(p);
+      if (digest != null)
+        backup.put("sha256", digest);
+
       backups.put(backup);
     }
 
@@ -1985,6 +2043,44 @@ public class ServerControlPlane {
   private void requireBackupDatabaseName(final String databaseName) {
     requireDatabaseName(databaseName);
     server.checkDatabaseNameIsValid(databaseName);
+  }
+
+  /**
+   * The SHA-256 of {@code archive} as its backup wrote it beside the archive, 64 lowercase hex characters, or {@code null} when there
+   * is none: an archive written by an older version, or a file that holds anything else (issue #15629).
+   * <p>
+   * The file is in the format of {@code sha256sum}. The digest alone is accepted too, and so is upper case. The name after the digest
+   * is ignored: an archive that was renamed together with its digest file is still the same archive.
+   * <p>
+   * Also {@code null} when the archive was modified after its digest file was. A backup writes the digest last, so such an archive
+   * was put under the name later, by hand or by an older server, and the digest is the one of the archive it replaced. Reporting no
+   * digest is harmless, reporting a wrong one makes a good archive look damaged.
+   */
+  public static String readBackupDigest(final Path archive) {
+    final Path digestFile = BackupRetentionManager.digestFileOf(archive);
+    try {
+      final BasicFileAttributes attributes = Files.readAttributes(digestFile, BasicFileAttributes.class);
+      if (!attributes.isRegularFile() || attributes.lastModifiedTime().compareTo(Files.getLastModifiedTime(archive)) < 0)
+        return null;
+
+      // The digest and the character after it, whatever the size of the file
+      final byte[] start;
+      try (final InputStream in = Files.newInputStream(digestFile)) {
+        start = in.readNBytes(BackupRetentionManager.DIGEST_LENGTH + 1);
+      }
+      if (start.length < BackupRetentionManager.DIGEST_LENGTH
+          || start.length > BackupRetentionManager.DIGEST_LENGTH && !Character.isWhitespace(start[BackupRetentionManager.DIGEST_LENGTH]))
+        return null;
+      for (int i = 0; i < BackupRetentionManager.DIGEST_LENGTH; i++)
+        if (!HexFormat.isHexDigit(start[i]))
+          return null;
+      return new String(start, 0, BackupRetentionManager.DIGEST_LENGTH, StandardCharsets.US_ASCII).toLowerCase(Locale.ROOT);
+    } catch (final NoSuchFileException e) {
+      return null;
+    } catch (final IOException e) {
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING, "Cannot read the digest of the backup archive '%s'", e, archive);
+      return null;
+    }
   }
 
   /** Whether a file of a database's backup folder is an archive the backup commands address: any .zip, see {@link #resolveBackupFile}. */
@@ -2009,7 +2105,8 @@ public class ServerControlPlane {
   }
 
   /**
-   * Runs a full backup inline and returns {@code {"result":"ok","backupFile":...}}.
+   * Runs a full backup inline and returns {@code {"result":"ok","backupFile":...,"server":...,"fileName":...,"size":...}} and, when the
+   * archive has a digest, {@code "sha256"} (issue #15629).
    *
    * @throws BackupInProgressException    when another backup of the same database is already running.
    *                                      This command runs the backup inline, so it is one of the entry points that
@@ -2055,21 +2152,15 @@ public class ServerControlPlane {
    * statement reaches this through {@code BackupDirectoryResolver.applyRetention()} from inside the
    * BACKUP slot it holds, for the same reason (issue #9844).
    * <p>
-   * The partial archives that a backup killed mid-write left behind are swept here, before the plugin is consulted, so the
-   * sweep runs whatever the auto-backup state is (issue #12530): the plugin's retention does nothing while auto-backup is
-   * disabled, which is the default, yet the on-demand backups write partial archives just the same and no other command can
-   * reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
+   * The partial archives that a backup killed mid-write left behind, and the digest files of archives that are gone, are swept here,
+   * before the plugin is consulted, so the sweep runs whatever the auto-backup state is (issue #12530): the plugin's
+   * retention does nothing while auto-backup is disabled, which is the default, yet the on-demand backups write partial
+   * archives just the same and no other command can reach one. That sweep is not a retention: it removes no archive and is not counted in the result.
    *
    * @return the number of archives deleted
    */
   int pruneBackups(final Path backupDirectory, final String databaseName) {
-    try {
-      BackupRetentionManager.deleteStalePartialArchives(backupDirectory.resolve(databaseName).toFile());
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.WARNING,
-          "Cannot sweep the partial archives left by a backup that did not complete for database '%s': %s", databaseName,
-          e.getMessage());
-    }
+    BackupRetentionManager.sweepLeftovers(backupDirectory.resolve(databaseName).toFile(), databaseName);
 
     final AutoBackupSchedulerPlugin plugin = getBackupPlugin();
     if (plugin == null)
@@ -2118,6 +2209,7 @@ public class ServerControlPlane {
     } catch (final IOException e) {
       throw new CommandExecutionException("Error deleting backup file '" + fileName + "'", e);
     }
+    BackupRetentionManager.deleteDigestOf(backupFile);
 
     return new JSONObject().put("result", "ok");
   }
@@ -2160,9 +2252,13 @@ public class ServerControlPlane {
 
   private JSONObject executeImmediateBackup(final String databaseName) {
     final Path dbBackupPath = resolveBackupDirectory().resolve(databaseName);
+    // Resolved before the catch-all below, as the sibling commands of the handler ('align', 'close', 'open database')
+    // resolve it: a name that is no database (DatabaseNotFoundException, 404) or one the server cannot serve now
+    // (DatabaseNotAvailableException: being dropped, awaiting HA recovery, 503) is the resolver's own refusal and must
+    // reach the caller as it is. Wrapped in a RuntimeException, every one of them read as a 500 server fault (issue #14074)
+    final Database database = server.getDatabaseForOperator(databaseName);
     try {
       // Perform backup using reflection (same as BackupTask)
-      final Database database = server.getDatabaseForOperator(databaseName);
       final Class<?> clazz = Class.forName("com.arcadedb.integration.backup.Backup");
 
       final String backupFileName = server.getBackupCoordinator().newArchiveName(databaseName);
@@ -2189,6 +2285,13 @@ public class ServerControlPlane {
       final JSONObject response = new JSONObject();
       response.put("result", "ok");
       response.put("backupFile", backupFile);
+
+      // Where the archive is and what it is, so a client can download it from this node and verify it (issue #15629). Additive: the
+      // gRPC TriggerBackup reads backupFile only. The archive is in the directory the backup was told to write to
+      final String archiveName = new File(backupFile).getName();
+      response.put("server", server.getServerName());
+      response.put("fileName", archiveName);
+      addArchiveDetails(response, dbBackupPath.resolve(archiveName));
       return response;
 
     } catch (final ClassNotFoundException e) {
@@ -2196,6 +2299,24 @@ public class ServerControlPlane {
     } catch (final Exception e) {
       final Throwable cause = e.getCause() != null ? e.getCause() : e;
       throw new RuntimeException("Error triggering backup for database '" + databaseName + "': " + cause.getMessage(), cause);
+    }
+  }
+
+  /**
+   * Adds {@code size} and, when the archive has one, {@code sha256} to the answer of {@code trigger backup} (issue #15629). The backup
+   * is finished when this runs, so an archive that cannot be read now (deleted meanwhile, unreadable) costs the answer these fields
+   * and nothing else: a finished backup is never reported as failed because of them.
+   */
+  static void addArchiveDetails(final JSONObject response, final Path archive) {
+    try {
+      final long size = Files.size(archive);
+      final String digest = readBackupDigest(archive);
+      response.put("size", size);
+      if (digest != null)
+        response.put("sha256", digest);
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(ServerControlPlane.class, Level.WARNING,
+          "Cannot describe the backup archive '%s', the answer omits its size and digest", e, archive);
     }
   }
 
@@ -2465,8 +2586,9 @@ public class ServerControlPlane {
 
     validateClientRestoreImportUrl(url);
 
-    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx).
-    server.checkDatabaseNameIsValid(databaseName);
+    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx). The name is a NEW database's, so it
+    // must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.RESTORE);
     try {
@@ -2513,8 +2635,8 @@ public class ServerControlPlane {
 
     // The target is a caller-supplied name that becomes a directory under SERVER_DATABASE_DIRECTORY,
     // exactly as 'restore database' name is; validating only the latter left this one able to escape
-    // the directory (issue #7308).
-    server.checkDatabaseNameIsValid(targetDatabase);
+    // the directory (issue #7308). A new database's name must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(targetDatabase);
 
     final Path backupFile = resolveBackupFile(databaseName, fileName);
 
@@ -2599,8 +2721,11 @@ public class ServerControlPlane {
   /**
    * Creates {@code databaseName} and imports {@code url} into it in one step, returning the
    * importer's own final report. The database is created cluster-wide first, so in HA every replica
-   * has it before the import's transactions start replicating; a failure to create it on the
-   * replicas drops the local one again so the operator can retry cleanly.
+   * has it before the import's transactions start replicating; a definite failure to create it on the
+   * replicas drops the local one again so the operator can retry cleanly. One whose outcome is unknown
+   * keeps it, empty (see {@link #installInReplicas}), and one that is committed but not confirmed by every
+   * server does not stop the import: the database exists cluster-wide, and reporting the creation as
+   * committed would read as if the data had been imported.
    *
    * The import holds the per-database slot for its whole duration, so a restore cannot drop and replace
    * the directory it is loading into (issue #7384). It does <b>not</b> exclude a backup: an import is
@@ -2617,19 +2742,17 @@ public class ServerControlPlane {
     // Validate BEFORE creating the database so a rejected URL leaves no empty database behind.
     validateClientRestoreImportUrl(url);
 
-    server.checkDatabaseNameIsValid(databaseName);
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.IMPORT);
     try {
       final ServerDatabase createdDb = server.createDatabase(databaseName, ComponentFile.MODE.READ_WRITE);
-      if (createdDb.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb) {
+      if (createdDb.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb)
         try {
-          haDb.createInReplicas();
-        } catch (final RuntimeException e) {
-          dropQuietly(createdDb, databaseName);
-          throw e;
+          installInReplicas(haDb, false, createdDb, databaseName);
+        } catch (final TransactionCommittedRemotelyException e) {
+          LogManager.instance().log(this, Level.INFO, "Database '%s' is created on the cluster: the import goes on", databaseName);
         }
-      }
 
       // A failed import deliberately leaves the created database in place, as both HTTP branches do:
       // dropping it would destroy whatever was imported before the failure, and the operator needs to
@@ -2949,24 +3072,68 @@ public class ServerControlPlane {
    * Drops the database a restore is about to replace. HA-aware in the same way the {@code drop
    * database} command is: on a replicated database the drop is submitted through Raft and applied on
    * every peer including this one, rather than performed locally behind the cluster's back.
+   * <p>
+   * A drop that is committed, but not confirmed by every server, does not stop the restore (issue #15760): the previous
+   * database is gone from the cluster, and giving up here would discard the restored copy too and leave neither. It goes on
+   * only once this server has applied the drop and its files are gone, since the drop would otherwise delete the files the
+   * swap is about to install.
    */
   private void dropDatabaseForRestore(final String databaseName) {
-    dropDatabaseClusterWide(server.getDatabaseForOperator(databaseName), databaseName);
+    try {
+      dropOpenedOrUnreadable(databaseName);
+    } catch (final TransactionCommittedRemotelyException e) {
+      if (databaseNameIsTaken(databaseName, databaseDirectory(databaseName)))
+        throw e;
+      LogManager.instance().log(this, Level.WARNING,
+          "The drop of database '%s', which a restore replaces, is committed on the cluster, but not every server confirmed it. "
+              + "The restore goes on", e, databaseName);
+    }
   }
 
   /**
    * Post-restore HA hook. In HA mode, submits an install-database Raft entry with
-   * {@code forceSnapshot=true} so every replica pulls the restored files. On any failure, drops the
-   * just-restored local database so the operator can retry cleanly.
+   * {@code forceSnapshot=true} so every replica pulls the restored files. On a definite failure, drops the
+   * just-restored local database so the operator can retry cleanly: see {@link #installInReplicas}.
    */
   private void replicateRestoredDatabase(final ServerDatabase restored, final String databaseName) {
     if (!(restored.getWrappedDatabaseInstance() instanceof HAReplicatedDatabase haDb))
       return;
 
+    installInReplicas(haDb, true, restored, databaseName);
+  }
+
+  /**
+   * Submits the install-database entry of a database this server has just restored or created, and undoes the local copy only
+   * when the entry definitely did not commit (issue #15760).
+   * <p>
+   * An entry that is committed, or may still commit, makes the other servers fetch the database from this one, whose own files
+   * the apply takes as the authoritative ones: dropping them would leave the cluster with no copy at all, after a restore with
+   * {@code overwrite} not even the previous one. The price of keeping them is that a database whose entry never commits stays
+   * on this server alone, which is what the caller is told to check.
+   */
+  private void installInReplicas(final HAReplicatedDatabase haDb, final boolean forceSnapshot, final ServerDatabase database,
+      final String databaseName) {
     try {
-      haDb.createInReplicas(true);
+      haDb.createInReplicas(forceSnapshot);
+    } catch (final TransactionCommittedRemotelyException e) {
+      // Committed cluster-wide: the other servers install the database from this copy, so there is nothing to undo
+      LogManager.instance().log(this, Level.WARNING,
+          "The installation of database '%s' on the cluster is committed, but not every server confirmed it. The copy on this "
+              + "server is kept: check the database on every server", e, databaseName);
+      throw e;
+    } catch (final TransactionOutcomeUnknownException e) {
+      final String message = "The outcome of the installation of database '" + databaseName + "' on the cluster is unknown: it may "
+          + "still complete, or never. The copy on this server is kept" + (forceSnapshot ? "" : ", empty: nothing was imported")
+          + ". Check the database on every server before retrying: if it stays on this server only, drop it and repeat the command";
+      LogManager.instance().log(this, Level.WARNING, "%s", e, message);
+      // Suppressed rather than the cause: the streamed answer of these commands shows the message of the cause in place of this one
+      final TransactionOutcomeUnknownException unknown =
+          new TransactionOutcomeUnknownException(message + " (" + e.getMessage() + ")");
+      unknown.addSuppressed(e);
+      throw unknown;
     } catch (final RuntimeException e) {
-      dropQuietly(restored, databaseName);
+      // A definite failure: the entry did not and will not commit, so no other server will ask for this copy
+      dropQuietly(database, databaseName);
       throw e;
     }
   }

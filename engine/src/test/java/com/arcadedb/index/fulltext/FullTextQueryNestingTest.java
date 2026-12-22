@@ -190,8 +190,11 @@ class FullTextQueryNestingTest extends TestHelper {
       assertThat(search(type, "\\(".repeat(many) + "alpha")).as(type).isEqualTo(holding("alpha"));
       assertThat(search(type, "alpha OR \"" + "(".repeat(many) + "\"")).as(type).isEqualTo(holding("alpha"));
       assertThat(search(type, "alpha OR /" + "(".repeat(many) + "a" + ")".repeat(many) + "/")).as(type).isEqualTo(holding("alpha"));
-      assertThat(search(type, "alpha OR [a" + "(".repeat(many) + " TO z]")).as(type).isEqualTo(holding("alpha"));
     }
+    // a range is no group either, so the parentheses in it are not counted: it is refused as the range it is (issue #14147), and
+    // not as a query that nests too deep
+    assertThatThrownBy(() -> run(null, "alpha OR [a" + "(".repeat(many) + " TO z]")).isInstanceOf(FullTextQueryParseException.class)
+        .hasMessageContaining("range clause").hasMessageNotContaining("parentheses");
   }
 
   @Test

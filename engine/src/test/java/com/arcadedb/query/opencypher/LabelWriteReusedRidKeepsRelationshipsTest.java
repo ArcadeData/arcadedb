@@ -35,6 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * and the vertex the first write creates takes it: the relationships then point at the new vertex itself (a self loop). The commit
  * used to be accepted, because a vertex this transaction created on a RID freed since it began is taken for the transaction's own.
  * Two vertices joined by {@code a -> b} and {@code b -> a}, one client each, must still be joined by exactly those two relationships.
+ * <p>
+ * Issue #15007: the RID can also be taken by a vertex another transaction created (the neighbour's next move, or the previous image
+ * of this vertex), and the relationships then join this vertex to that one: duplicated, lost, or a self loop. The commit is refused
+ * when a vertex named by the RID of the other end was deleted after the transaction began. A failure here is rare (a few runs in a
+ * thousand before the fix): loop it to check a change.
  */
 class LabelWriteReusedRidKeepsRelationshipsTest extends TestHelper {
   private static final int WRITES = 600;

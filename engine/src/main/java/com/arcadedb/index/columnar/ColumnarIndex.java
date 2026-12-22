@@ -20,7 +20,6 @@ package com.arcadedb.index.columnar;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
@@ -376,6 +375,6 @@ public final class ColumnarIndex implements IndexInternal {
 
   /** The manager of the database this index belongs to. */
   ColumnarIndexManager manager() {
-    return ((LocalDatabase) shell.getComponent().getDatabase().getEmbedded()).getColumnarIndexManager();
+    return shell.getComponent().getDatabase().getColumnarIndexManager();
   }
 }

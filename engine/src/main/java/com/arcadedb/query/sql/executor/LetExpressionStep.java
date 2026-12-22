@@ -35,6 +35,11 @@ public class LetExpressionStep extends AbstractExecutionStep {
     this.expression = expression;
   }
 
+  /** The variable the step binds for each record, with its {@code $}. */
+  String getVariableName() {
+    return varName.getStringValue();
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     checkForPrevious("Cannot execute a local LET on a query without a target");
