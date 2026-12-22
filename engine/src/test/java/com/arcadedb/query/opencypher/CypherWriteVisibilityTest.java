@@ -33,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
@@ -972,33 +974,42 @@ class CypherWriteVisibilityTest {
     private static final String EAGER = "EAGER";
     private static final int    ROWS  = 150;
 
-    @Test
-    void duplicateLookupsMatchBeforeAnOpaqueWriteOfAnotherMapRewritesTheKey() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void duplicateLookupsMatchBeforeAnOpaqueWriteOfAnotherMapRewritesTheKey(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
         rows.add(Map.of("id", 1, "props", Map.of("id", 2)));
-      assertThat(count("UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row.props RETURN count(*) AS c", Map.of("rows", rows)))
+      assertThat(count(clauseBefore + "UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row.props RETURN count(*) AS c",
+          Map.of("rows", rows)))
           .isEqualTo((long) ROWS);
     }
 
-    @Test
-    void duplicateLookupsMatchBeforeAWholeMapReplacementRewritesTheKey() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void duplicateLookupsMatchBeforeAWholeMapReplacementRewritesTheKey(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
         rows.add(Map.of("id", 1, "props", Map.of("id", 2)));
-      assertThat(count("UNWIND $rows AS row MATCH (n:P) WHERE n.id = row.id SET n = row.props RETURN count(*) AS c", Map.of("rows", rows)))
+      assertThat(count(clauseBefore + "UNWIND $rows AS row MATCH (n:P) WHERE n.id = row.id SET n = row.props RETURN count(*) AS c",
+          Map.of("rows", rows)))
           .isEqualTo((long) ROWS);
     }
 
-    @Test
-    void theUpsertShapeStillAnswersEveryRow() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void theUpsertShapeStillAnswersEveryRow(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database.command("opencypher", "CREATE (:P {id: 1})");
       final List<Object> rows = new ArrayList<>();
       for (int i = 0; i < ROWS; i++)
         rows.add(Map.of("id", 1, "name", "x"));
-      assertThat(count("UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row RETURN count(*) AS c", Map.of("rows", rows)))
+      assertThat(count(clauseBefore + "UNWIND $rows AS row MATCH (n:P {id: row.id}) SET n += row RETURN count(*) AS c",
+          Map.of("rows", rows)))
           .isEqualTo((long) ROWS);
     }
 
@@ -1091,6 +1102,18 @@ class CypherWriteVisibilityTest {
       assertThat(checkDatabaseErrors()).isZero();
     }
 
+    /** The CALL in front keeps the statement on the steps, whose own walk of the edge list then meets the deleted segments. */
+    @Test
+    void deletingTheOldestEdgesOnTheStepsDeletesThemAll() {
+      buildHub(3000);
+
+      assertThat(deleteRange("CALL { RETURN 1 AS one } " + DELETE, 0, 999)).isEqualTo(1000);
+      assertThat(hubDegree()).isEqualTo(2000);
+      assertThat(hubDegreeTo("E999")).isZero();
+      assertThat(hubDegreeTo("E1000")).isEqualTo(1);
+      assertThat(checkDatabaseErrors()).isZero();
+    }
+
     @Test
     void aSmallerHubFailsTheSameWay() {
       buildHub(300);
@@ -1170,7 +1193,11 @@ class CypherWriteVisibilityTest {
     }
 
     private long deleteRange(final int from, final int to) {
-      try (final ResultSet rs = database.command("opencypher", DELETE, Map.of("from", from, "to", to))) {
+      return deleteRange(DELETE, from, to);
+    }
+
+    private long deleteRange(final String delete, final int from, final int to) {
+      try (final ResultSet rs = database.command("opencypher", delete, Map.of("from", from, "to", to))) {
         return rs.stream().count();
       }
     }

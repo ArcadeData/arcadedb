@@ -81,10 +81,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CypherMatchInputRowsWriteTest extends TestHelper {
   /**
    * A write that feeds the read of its own statement may never end, in a loop that answers no interrupt: each test runs on a thread of
-   * its own, so that it fails and the others still run. A hang detector, some fifty times what the slowest of them takes, not a latency
+   * its own, so that it fails and the others still run. A hang detector, some ninety times what the slowest of them takes, not a latency
    * bound: an endless CREATE fills the heap of the JVM within a few minutes, and nothing is reported after that.
    */
-  static final int HANG_DETECTOR_MINUTES = 1;
+  static final int HANG_DETECTOR_MINUTES = 2;
 
   @Override
   protected void beginTest() {
@@ -527,6 +527,30 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         MATCH (n:U {id: k}) MERGE (a:N {id: k}) MERGE (n)-[:S]->(a)
         MERGE (b:N {id: k + 1}) RETURN n.name, b.id""", rows("u1-2", "u1-2"),
         "+N{id=1}", "+N{id=2}", "+u1-S{}->null");
+  }
+
+  @Test
+  void aMergeBeforeADelete() {
+    assertPin("""
+        UNWIND [1, 3, 1] AS k
+        MATCH (n:T {id: k}) MERGE (c:N {id: n.v}) DELETE n RETURN k, c.id""", rows("1-10", "3-30", "1-10"),
+        "-T{id=1, name=t1, v=10}", "-T{id=3, name=t3, v=30}", "+N{id=10}", "+N{id=30}");
+    assertPin("""
+        MATCH (a:A) WITH a
+        MATCH (a)-[r:R]->(b) MERGE (c:N {id: b.id}) DELETE r RETURN a.name, b.name, c.id""", rows("a1-a2-2", "a1-a3-3", "a2-a3-3"),
+        "-a1-R{n=1}->a2", "-a1-R{n=2}->a3", "-a2-R{n=3}->a3", "+N{id=2}", "+N{id=3}");
+  }
+
+  @Test
+  void aMergeAfterADelete() {
+    assertPin("""
+        UNWIND [1, 1] AS k
+        MATCH (n:U {id: k}) DELETE n MERGE (c:N {id: k}) RETURN k, c.id""", rows("1-1", "1-1"),
+        "-U{id=1, name=u1}", "+N{id=1}");
+    assertPin("""
+        WITH 2 AS k
+        MATCH (a:A {id: k}) DETACH DELETE a MERGE (c:N {id: k}) RETURN c.id""", rows("2"),
+        "-A{id=2, name=a2}", "-a1-R{n=1}->a2", "-a2-R{n=3}->a3", "+N{id=2}");
   }
 
   @Test

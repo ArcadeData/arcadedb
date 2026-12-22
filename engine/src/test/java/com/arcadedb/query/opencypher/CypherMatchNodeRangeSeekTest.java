@@ -535,11 +535,11 @@ class CypherMatchNodeRangeSeekTest {
     assertThat(run("MATCH (n:P) RETURN n.id AS id", Map.of())).isEqualTo(run("MATCH (n:N) RETURN n.id AS id", Map.of()));
     assertThat(run("MATCH (n:P) WHERE n.id > 3000 RETURN n.id AS id", Map.of())).isEqualTo("rows [3001, 3002, 3003, 3004, 3005]");
 
-    // a vertex created for one row is not a candidate of the next (issue #6602); a CALL keeps a constant range on the steps
+    // a vertex created for one row is not a candidate of the next (issue #6602)
     for (final String type : new String[] { "P", "N" })
       database.transaction(() -> database.command("opencypher",
-          "CALL { RETURN 1 AS one } UNWIND [1, 2, 3] AS x MATCH (n:" + type + ") WHERE n.id > 3003 CREATE (:" + type
-              + " {id: n.id + 100 * x, city: 'new'})").close());
+          "UNWIND [1, 2, 3] AS x MATCH (n:" + type + ") WHERE n.id > 3003 CREATE (:" + type + " {id: n.id + 100 * x, city: 'new'})")
+          .close());
     assertThat(run("MATCH (n:P) WHERE n.city = 'new' RETURN n.id AS id", Map.of()))
         .isEqualTo(run("MATCH (n:N) WHERE n.city = 'new' RETURN n.id AS id", Map.of()));
     for (final String type : new String[] { "P", "N" })
@@ -548,6 +548,15 @@ class CypherMatchNodeRangeSeekTest {
           .close());
     assertThat(run("MATCH (n:P) WHERE n.city = 'newer' RETURN n.id AS id", Map.of()))
         .isEqualTo(run("MATCH (n:N) WHERE n.city = 'newer' RETURN n.id AS id", Map.of()));
+
+    // the same with a constant range on the steps, where a CALL in front keeps it: the optimizer plans the first of the two above
+    for (final String type : new String[] { "P", "N" })
+      database.transaction(() -> database.command("opencypher",
+          "CALL { RETURN 1 AS one } UNWIND [1, 2, 3] AS x MATCH (n:" + type + ") WHERE n.id > 3003 AND n.id < 3006 CREATE (:" + type
+              + " {id: n.id + 1000 * x, city: 'newest'})").close());
+    assertThat(run("MATCH (n:P) WHERE n.city = 'newest' RETURN n.id AS id", Map.of()))
+        .isEqualTo(run("MATCH (n:N) WHERE n.city = 'newest' RETURN n.id AS id", Map.of()))
+        .isEqualTo("rows [4004, 4005, 5004, 5005, 6004, 6005]");
   }
 
   /**

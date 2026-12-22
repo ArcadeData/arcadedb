@@ -215,9 +215,9 @@ public class CypherExecutionPlanner {
    * Why one segment of the statement stays on the step path, or null when the optimizer plans it on its own (#15769). Consulted only
    * for a statement planned by its segments (see {@link #plansBySegments}). A segment moves when the clauses before it are MATCH, WITH,
    * UNWIND or LOAD CSV (whose bindings {@link MatchSegment} knows), its patterns pass the checks the gate makes on a statement's
-   * patterns, and it names no relationship or path the input row holds. A part of its pattern that holds no node of the input rows is joined onto them (#15778), unless it is
-   * bounded by a range or a STARTS WITH the input row gives on a property an ordered index covers
-   * ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
+   * patterns, and it names no relationship or path the input row holds. A part of its pattern that holds no node of the input rows is
+   * joined onto them (#15778), unless it is bounded by a range or a STARTS WITH the input row gives on a property an ordered index
+   * covers ({@link LegacyRoute#RANGE_FROM_THE_INPUT_ROW}).
    * In a statement that writes (#15799) a segment after a write stays on the steps ({@link LegacyRoute#MATCH_AFTER_WRITE}), and so do
    * one whose rows reach a write in a body ({@link LegacyRoute#WRITES_IN_A_BODY}) and one a DELETE behind a WITH may take nodes or
    * relationships from while it is read ({@link LegacyRoute#DELETE_BEHIND_A_WITH}).

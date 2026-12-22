@@ -706,12 +706,14 @@ class CypherMergeSemanticsTest {
       assertThat(database.countType("A", true)).isEqualTo(16L);
     }
 
-    @Test
-    void singleNonChainedMatchIsUnaffected() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void singleNonChainedMatchIsUnaffected(final String clauseBefore) {
       // A single MATCH (not cartesian-joined with a second pattern) never re-opens its scan mid-query, so it
       // was never affected by the bug and must keep behaving exactly as before: only alias0 = 'D' survives the
       // WHERE filter, contributing the 15 pre-existing Seed vertices - MERGE's new vertex must not appear.
-      final ResultSet rs = database.command("opencypher", """
+      // The CALL in front keeps the statement on the steps.
+      final ResultSet rs = database.command("opencypher", clauseBefore + """
           UNWIND ['D', 'eUu'] AS alias0
           MATCH (n:Seed)
           WHERE NOT ((alias0 + alias0) >= 'a')
