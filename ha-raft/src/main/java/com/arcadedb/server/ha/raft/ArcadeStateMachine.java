@@ -819,6 +819,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
   final ExclusiveDatabaseWindows exclusiveWindows = new ExclusiveDatabaseWindows(this);
   final CriticalHaltHandler criticalHalt = new CriticalHaltHandler(this);
   final MaterializedViewRecovery viewRecovery = new MaterializedViewRecovery(this);
+  final PendingIndexRebuildRecovery indexRecovery = new PendingIndexRebuildRecovery(this);
 
   public void setServer(final ArcadeDBServer server) {
     this.server = server;
@@ -2618,6 +2619,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
       } catch (final RejectedExecutionException ree) {
         HALog.log(this, HALog.BASIC, "Cannot schedule the materialized view recovery on the leader change: executor is shut down");
       }
+      // Issue #14339: the indexes a truncate dropped and did not create again, because its leader died or stepped down, are created
+      // again by this leader once it is ready. On a thread of their own, not the lifecycleExecutor: a build is as long as the type
+      // is large, and the snapshot downloads queued there would wait for it
+      indexRecovery.recoverAsNewLeader(raftHA);
     }
 
     if (needsSnapshotDownload.compareAndSet(true, false)) {
@@ -2645,6 +2650,19 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   void recoverMaterializedViewsOfOpenedDatabase(final String dbName, final DatabaseInternal db) {
     viewRecovery.recoverMaterializedViewsOfOpenedDatabase(dbName, db);
+  }
+
+  void recoverPendingIndexRebuildsOfOpenedDatabase(final String dbName, final DatabaseInternal db) {
+    indexRecovery.recoverOpenedDatabase(dbName, db);
+  }
+
+  /** The {@code pool=pending_index_rebuild} executor row (issue #14339), see {@link PendingIndexRebuildRecovery}. */
+  PoolStats getPendingIndexRebuildPoolStats() {
+    return indexRecovery.getPoolStats();
+  }
+
+  long getPendingIndexRebuildCoalescedRequests() {
+    return indexRecovery.getCoalescedRequests();
   }
 
   /**
@@ -4986,6 +5004,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     final DeferredDatabaseDeleter deleter = dropEntries.deferredDatabaseDeleter;
     lifecycleExecutor.shutdownNow();
     snapshotInstallExecutor.shutdownNow();
+    indexRecovery.shutdown();
     seeder.close();
     securityCatchUp.close();
     deleter.close();
@@ -4995,7 +5014,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // @TempDir teardown in the unit tests, and a restartRatis() about to start a new state machine installing into
     // the same directory in production. The helpers' single workers are waited for too (issue #8364): the deleter
     // goes on removing entries under the database directory, the seeder on submitting security documents
-    // cluster-wide and the catch-up on applying them locally. One deadline for all five, so the bound is the whole
+    // cluster-wide and the catch-up on applying them locally, and the rebuild of the indexes a truncate dropped (issue #14339) on
+    // committing an index through the replicated schema. One deadline for all six, so the bound is the whole
     // wait.
     //
     // shutdownNow() also interrupts the caller when the caller is one of those workers (a task closing its own state
@@ -5012,6 +5032,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
         LIFECYCLE_THREAD_NAME, deadline, DATABASE_DIRECTORY_WRITES);
     waitInterrupted |= !ExecutorTermination.await(this, snapshotInstallExecutor, snapshotInstallWorker,
         SNAPSHOT_INSTALL_THREAD_NAME, deadline, DATABASE_DIRECTORY_WRITES);
+    waitInterrupted |= !indexRecovery.awaitTermination(deadline);
     waitInterrupted |= !seeder.awaitTermination(deadline);
     waitInterrupted |= !securityCatchUp.awaitTermination(deadline);
     waitInterrupted |= !deleter.awaitTermination(deadline);

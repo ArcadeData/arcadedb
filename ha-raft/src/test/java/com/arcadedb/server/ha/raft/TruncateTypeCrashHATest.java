@@ -1,0 +1,428 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.ha.raft;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.PendingIndexRebuild;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.utility.FailPoints;
+import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Issue #14339, in a cluster: the indexes a {@code TRUNCATE TYPE} dropped come back when the truncate cannot create them again. Their
+ * definitions are kept in the schema of every node by the save that drops them; the leader creates them again, through the
+ * replicated schema, when it becomes ready and when a database opens on it.
+ * <p>
+ * The leader's death in the middle of the truncate is a crash image made with {@link FailPoints}: at the chosen batch the truncate
+ * fails, and the index creations of the dying node are refused as a node that is going away refuses them (retryably, so nothing is
+ * marked). The cluster then holds what a process death there leaves: the indexes dropped, their definitions kept, part of the records
+ * deleted. The node is then stopped. Killing it in the middle of the statement is not possible in one JVM: the statement holds the
+ * database read lock across its scan, which the close of the database waits for.
+ */
+class TruncateTypeCrashHATest extends BaseRaftHATest {
+  private static final String TYPE    = "Truncated";
+  private static final String UNIQUE  = TYPE + "[id]";
+  private static final String BY_V    = TYPE + "[v]";
+  private static final int    BATCH   = 10;
+  private static final int    RECORDS = 6 * BATCH;
+
+  /** The index builds the recovery threads of this JVM tried, counted at {@link FailPoints#SCHEMA_BEFORE_PENDING_INDEX_REBUILD}. */
+  private final AtomicInteger recoveryAttempts = new AtomicInteger();
+
+  private int             batchSizeBefore;
+  private ExecutorService executor;
+  /** The thread of a truncate being cut short: its index creations are refused as those of a node going away. */
+  private volatile Thread dying;
+
+  @Override
+  protected int getServerCount() {
+    return 3;
+  }
+
+  @Override
+  protected boolean persistentRaftStorage() {
+    return true;
+  }
+
+  @Override
+  protected int[] getServerToCheck() {
+    return startedServers();
+  }
+
+  @BeforeEach
+  void createTheType() {
+    batchSizeBefore = GlobalConfiguration.TRUNCATE_BATCH_SIZE.getValueAsInteger();
+    GlobalConfiguration.TRUNCATE_BATCH_SIZE.setValue(BATCH);
+    executor = Executors.newSingleThreadExecutor();
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      if (Thread.currentThread() == dying)
+        throw new NeedRetryException("TEST: the node is going away, the index is not created");
+      if (PendingIndexRebuildRecovery.THREAD_NAME.equals(Thread.currentThread().getName()))
+        recoveryAttempts.incrementAndGet();
+    });
+
+    final Database db = getServerDatabase(requireLeaderIndex(), getDatabaseName());
+    db.command("sql", "CREATE DOCUMENT TYPE " + TYPE).close();
+    db.command("sql", "CREATE PROPERTY " + TYPE + ".id INTEGER").close();
+    db.command("sql", "CREATE PROPERTY " + TYPE + ".v INTEGER").close();
+    db.command("sql", "CREATE INDEX ON " + TYPE + " (id) UNIQUE").close();
+    db.command("sql", "CREATE INDEX ON " + TYPE + " (v) NOTUNIQUE").close();
+    db.transaction(() -> {
+      for (int i = 0; i < RECORDS; i++)
+        db.newDocument(TYPE).set("id", i).set("v", i % 7).save();
+    });
+    waitForAllServers();
+  }
+
+  @AfterEach
+  void restore() throws InterruptedException {
+    FailPoints.disarmAll();
+    GlobalConfiguration.TRUNCATE_BATCH_SIZE.setValue(batchSizeBefore);
+    executor.shutdownNow();
+    executor.awaitTermination(1, TimeUnit.MINUTES);
+  }
+
+  /**
+   * The leader dies at the third batch. The new leader creates the indexes again over the records left, on every node; the node that
+   * died gets them when it comes back.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES) // a hang detector, not a latency bound
+  void aLeaderKilledDuringATruncateLeavesTheIndexesOnEveryNode() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+
+    getServer(leader).stop();
+    final int newLeader = awaitNewLeader(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+
+    restartServer(leader);
+    assertThat(requireLeaderIndex()).as("the leadership stays with the survivors").isNotEqualTo(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertDuplicateRefusedOn(newLeader);
+    assertClusterConsistency();
+  }
+
+  /** Every node is stopped with the truncate cut short, and the whole cluster started again: the first leader creates the indexes. */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aWholeClusterRestartedRebuilds() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+
+    getServer(leader).stop();
+    for (int i = 0; i < getServerCount(); i++)
+      if (getServer(i).isStarted())
+        getServer(i).stop();
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServer(i).isStarted()).as("server %d stopped", i).isFalse();
+
+    for (int i = 0; i < getServerCount(); i++)
+      startServer(i);
+    final int newLeader = requireLeaderIndex();
+    assertThat(newLeader).as("a leader is elected after the restart").isGreaterThanOrEqualTo(0);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertDuplicateRefusedOn(newLeader);
+    assertClusterConsistency();
+  }
+
+  /**
+   * The database is closed on every survivor when the leader dies, so the leadership hook finds it nowhere. Opened on the new leader
+   * later, it gets its indexes from the open.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aDatabaseOpenedAfterTheElectionIsRebuilt() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 3, false);
+    final long left = RECORDS - 3 * BATCH;
+    waitForAllServers();
+
+    for (int i = 0; i < getServerCount(); i++)
+      if (i != leader)
+        closeAndDeregister(i);
+    getServer(leader).stop();
+    final int newLeader = awaitNewLeader(leader);
+    assertThat(recovery(newLeader).awaitQueuedRuns(1, TimeUnit.MINUTES)).as("the leadership hook ran").isTrue();
+    assertThat(getServer(newLeader).getDatabaseNames()).as("nothing opened the database on the new leader")
+        .doesNotContain(getDatabaseName());
+
+    // the other survivor first, so the creations replicate to an open copy; it does not lead: it creates nothing at its open
+    for (int i = 0; i < getServerCount(); i++)
+      if (i != leader && i != newLeader)
+        getServer(i).getDatabaseForOperator(getDatabaseName());
+    getServer(newLeader).getDatabaseForOperator(getDatabaseName());
+
+    awaitIndexesRebuiltOnStartedServers(left);
+    restartServer(leader);
+    awaitIndexesRebuiltOnStartedServers(left);
+    assertClusterConsistency();
+  }
+
+  /**
+   * A truncate holds its definitions while it runs: the leader's recovery, asked meanwhile, creates none of them, and the truncate
+   * creates each once when it ends.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aRunningTruncateIsLeftAlone() throws Exception {
+    final int leader = requireLeaderIndex();
+    final CountDownLatch held = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final AtomicInteger batches = new AtomicInteger();
+    FailPoints.arm(FailPoints.TRUNCATE_AFTER_BATCH, point -> {
+      if (batches.incrementAndGet() == 1) {
+        held.countDown();
+        awaitQuietly(release);
+      }
+    });
+
+    final Future<?> truncate = executor.submit(() -> {
+      getServerDatabase(leader, getDatabaseName()).command("sql", "TRUNCATE TYPE " + TYPE).close();
+      return null;
+    });
+    try {
+      assertThat(held.await(2, TimeUnit.MINUTES)).as("the truncate reaches its first batch").isTrue();
+      final RaftHAServer raft = getRaftPlugin(leader).getRaftHAServer();
+      recovery(leader).recoverAsNewLeader(raft);
+      assertThat(recovery(leader).awaitQueuedRuns(1, TimeUnit.MINUTES)).as("the recovery ran").isTrue();
+
+      final Schema schema = getServerDatabase(leader, getDatabaseName()).getSchema();
+      assertThat(schema.existsIndex(UNIQUE)).as("no index is created while the truncate runs").isFalse();
+      assertThat(schema.existsIndex(BY_V)).isFalse();
+      assertThat(recoveryAttempts.get()).as("the recovery tried no build").isZero();
+      assertThat(pendingNames(leader)).containsExactlyInAnyOrder(UNIQUE, BY_V);
+    } finally {
+      release.countDown();
+    }
+    truncate.get(2, TimeUnit.MINUTES);
+
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++) {
+      final Database node = getServerDatabase(i, getDatabaseName());
+      assertThat(node.countType(TYPE, false)).as("server %d", i).isZero();
+      final List<String> indexNames = indexNamesOf(node);
+      assertThat(indexNames).as("one index of each on server %d", i).containsExactlyInAnyOrder(UNIQUE, BY_V);
+      assertThat(pendingNames(i)).as("server %d", i).isEmpty();
+    }
+    assertThat(recoveryAttempts.get()).isZero();
+    assertClusterConsistency();
+  }
+
+  /**
+   * Duplicates written while the indexes were dropped: the new leader's build of the UNIQUE index fails. The failure is marked on the
+   * definition, replicated to every node, and the next leader does not try again.
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aFailedDefinitionIsSeenOnEveryNodeAndNotRetried() throws Exception {
+    final int leader = requireLeaderIndex();
+    crashTheTruncateAt(leader, 1, true);
+    final long left = RECORDS - BATCH + 1;
+
+    // first leadership change: the leader dies
+    getServer(leader).stop();
+    final int newLeader = awaitNewLeader(leader);
+    Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200))
+        .until(() -> failureOf(newLeader) != null);
+    assertThat(recovery(newLeader).awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+    assertThat(recoveryAttempts.get()).as("one build of each index, the UNIQUE one failed").isEqualTo(2);
+
+    // second leadership change: the other survivor leads, and does not try again
+    final int other = firstSurvivorBut(leader, newLeader);
+    raft(newLeader).transferLeadership(peerIdForIndex(other), 10_000);
+    Awaitility.await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(50))
+        .until(() -> !raft(newLeader).isLeader() && raft(other).isLeaderReady());
+    assertThat(recovery(other).awaitQueuedRuns(1, TimeUnit.MINUTES)).isTrue();
+    waitForAllServers();
+
+    restartServer(leader);
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++) {
+      final Database node = getServerDatabase(i, getDatabaseName());
+      assertThat(node.countType(TYPE, false)).as("server %d", i).isEqualTo(left);
+      assertThat(node.getSchema().existsIndex(UNIQUE)).as("no UNIQUE index on server %d", i).isFalse();
+      assertThat(failureOf(i)).as("the failure is seen on server %d", i).isNotNull().contains("Duplicated key");
+      assertThat(node.getSchema().getIndexByName(BY_V).countEntries()).as("the other index is rebuilt on server %d", i)
+          .isEqualTo(left);
+    }
+    assertThat(recoveryAttempts.get()).as("not tried again by the second leader").isEqualTo(2);
+    assertClusterConsistency();
+  }
+
+  /**
+   * Runs the truncate on {@code leader} and fails it right after batch {@code batch}: what a process death there leaves, see the class
+   * javadoc. With {@code duplicate}, a record with the key of one left is written first, while the UNIQUE index is dropped.
+   */
+  private void crashTheTruncateAt(final int leader, final int batch, final boolean duplicate) throws Exception {
+    final Database db = getServerDatabase(leader, getDatabaseName());
+    final AtomicInteger batches = new AtomicInteger();
+    FailPoints.arm(FailPoints.TRUNCATE_AFTER_BATCH, point -> {
+      if (batches.incrementAndGet() != batch)
+        return;
+      if (duplicate)
+        db.transaction(() -> db.newDocument(TYPE).set("id", RECORDS - 1).set("v", 0).save());
+      throw new IllegalStateException("TEST: the node dies after batch " + batch);
+    });
+
+    final Future<?> truncate = executor.submit(() -> {
+      dying = Thread.currentThread();
+      db.command("sql", "TRUNCATE TYPE " + TYPE).close();
+      return null;
+    });
+    final Throwable failure = failureOf(truncate);
+    assertThat(failure).as("the truncate is cut short").isNotNull();
+    assertThat(batches.get()).isEqualTo(batch);
+    FailPoints.disarm(FailPoints.TRUNCATE_AFTER_BATCH);
+    dying = null;
+
+    // the crash image, on every node: no index, both definitions kept and not failed
+    waitForAllServers();
+    for (int i = 0; i < getServerCount(); i++) {
+      final Schema schema = getServerDatabase(i, getDatabaseName()).getSchema();
+      assertThat(schema.existsIndex(UNIQUE)).as("server %d", i).isFalse();
+      assertThat(schema.existsIndex(BY_V)).as("server %d", i).isFalse();
+      assertThat(((LocalSchema) schema.getEmbedded()).getPendingIndexRebuilds()).as("server %d", i).hasSize(2)
+          .allMatch(definition -> definition.failure() == null);
+    }
+  }
+
+  private void awaitIndexesRebuiltOnStartedServers(final long records) {
+    for (final int i : startedServers())
+      Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
+        final Database node = getServerDatabase(i, getDatabaseName());
+        final Schema schema = node.getSchema();
+        assertThat(pendingNames(i)).as("no definition left on server %d", i).isEmpty();
+        assertThat(indexNamesOf(node)).as("one index of each on server %d", i).containsExactlyInAnyOrder(UNIQUE, BY_V);
+        assertThat(schema.getIndexByName(UNIQUE).isUnique()).isTrue();
+        assertThat(schema.getIndexByName(BY_V).isUnique()).isFalse();
+        assertThat(node.countType(TYPE, false)).as("records left on server %d", i).isEqualTo(records);
+        assertThat(schema.getIndexByName(UNIQUE).countEntries()).as("server %d", i).isEqualTo(records);
+        assertThat(schema.getIndexByName(BY_V).countEntries()).as("server %d", i).isEqualTo(records);
+      });
+  }
+
+  private void assertDuplicateRefusedOn(final int serverIndex) {
+    final Database db = getServerDatabase(serverIndex, getDatabaseName());
+    assertThatThrownBy(() -> db.transaction(() -> db.newDocument(TYPE).set("id", RECORDS - 1).set("v", 0).save()))
+        .as("the UNIQUE index refuses a duplicate").isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  private static List<String> indexNamesOf(final Database node) {
+    return node.getSchema().getType(TYPE).getAllIndexes(false).stream().map(TypeIndex::getName).toList();
+  }
+
+  private List<String> pendingNames(final int serverIndex) {
+    return ((LocalSchema) getServerDatabase(serverIndex, getDatabaseName()).getSchema().getEmbedded()).getPendingIndexRebuilds()
+        .stream().map(PendingIndexRebuild::name).toList();
+  }
+
+  private String failureOf(final int serverIndex) {
+    final PendingIndexRebuild definition = ((LocalSchema) getServerDatabase(serverIndex, getDatabaseName()).getSchema()
+        .getEmbedded()).getPendingIndexRebuild(UNIQUE);
+    return definition != null ? definition.failure() : null;
+  }
+
+  private int awaitNewLeader(final int formerLeader) {
+    final int[] found = { -1 };
+    Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(100)).until(() -> {
+      for (int i = 0; i < getServerCount(); i++)
+        if (i != formerLeader && getServer(i).isStarted() && raft(i) != null && raft(i).isLeaderReady()) {
+          found[0] = i;
+          return true;
+        }
+      return false;
+    });
+    return found[0];
+  }
+
+  private int firstSurvivorBut(final int stopped, final int excluded) {
+    for (int i = 0; i < getServerCount(); i++)
+      if (i != stopped && i != excluded)
+        return i;
+    throw new IllegalStateException("no third server");
+  }
+
+  /** As a database not loaded at startup is: not open and not registered, opened by the next request that names it. */
+  private void closeAndDeregister(final int serverIndex) {
+    final ArcadeDBServer server = getServer(serverIndex);
+    final ServerDatabase database = server.getDatabaseForOperator(getDatabaseName());
+    database.getEmbedded().close();
+    server.removeDatabase(getDatabaseName());
+  }
+
+  private RaftHAServer raft(final int serverIndex) {
+    final RaftHAPlugin plugin = getRaftPlugin(serverIndex);
+    return plugin != null ? plugin.getRaftHAServer() : null;
+  }
+
+  private PendingIndexRebuildRecovery recovery(final int serverIndex) {
+    return raft(serverIndex).getStateMachine().indexRecovery;
+  }
+
+  private static Throwable failureOf(final Future<?> future) throws InterruptedException {
+    try {
+      future.get(2, TimeUnit.MINUTES);
+      return null;
+    } catch (final ExecutionException e) {
+      LogManager.instance().log(TruncateTypeCrashHATest.class, Level.INFO, "TEST: the truncate failed as planned: %s", e.getCause());
+      return e.getCause();
+    } catch (final TimeoutException e) {
+      throw new AssertionError("the truncate did not end", e);
+    }
+  }
+
+  private static void awaitQuietly(final CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+}

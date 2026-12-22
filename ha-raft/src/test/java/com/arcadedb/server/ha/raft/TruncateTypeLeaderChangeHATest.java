@@ -24,7 +24,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.Index;
 import com.arcadedb.schema.LocalSchema;
-import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.utility.FailPoints;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
@@ -115,10 +114,19 @@ class TruncateTypeLeaderChangeHATest extends BaseRaftHATest {
       final Database node = getServerDatabase(i, getDatabaseName());
       assertThat(node.countType(TYPE, false)).as("records left on server %d", i).isEqualTo(RECORDS - BATCH);
     }
-    // the refusal of the rebuild on the node that no longer leads is retryable and marks nothing: the leader rebuilds the definition
-    final LocalSchema schema = getServerDatabase(next, getDatabaseName()).getSchema().getEmbedded();
-    assertThat(schema.getPendingIndexRebuilds()).extracting(PendingIndexRebuild::name).containsExactly(UNIQUE);
-    assertThat(schema.getPendingIndexRebuilds().getFirst().failure()).isNull();
+    // the refusal of the rebuild on the node that no longer leads is retryable and marks nothing: the new leader rebuilds the index
+    // over the records left, and the creation reaches every node
+    for (int i = 0; i < getServerCount(); i++) {
+      final int server = i;
+      Awaitility.await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
+        final Database node = getServerDatabase(server, getDatabaseName());
+        assertThat(((LocalSchema) node.getSchema().getEmbedded()).getPendingIndexRebuilds()).as("no definition left on server %d",
+            server).isEmpty();
+        assertThat(node.getSchema().existsIndex(UNIQUE)).as("the index is rebuilt on server %d", server).isTrue();
+        assertThat(node.getSchema().getIndexByName(UNIQUE).countEntries()).as("over the records left on server %d", server)
+            .isEqualTo(RECORDS - BATCH);
+      });
+    }
   }
 
   /**

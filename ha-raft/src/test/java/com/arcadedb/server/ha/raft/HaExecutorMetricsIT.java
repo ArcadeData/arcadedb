@@ -87,7 +87,7 @@ class HaExecutorMetricsIT extends SharedClusterRaftHATest {
 
     final JSONObject executors = GetServerHandler.buildExecutorsJSON(Metrics.globalRegistry);
     for (final String pool : new String[] { "snapshot_install", "sm_lifecycle", "database_deleter", "channel_recovery",
-        "stalled_resync", "self_dial_probe" }) {
+        "stalled_resync", "self_dial_probe", "pending_index_rebuild" }) {
       assertThat(executors.has(pool)).as("Studio's card must receive the %s row", pool).isTrue();
       assertThat(executors.getJSONObject(pool).has("queue.depth")).isTrue();
       assertThat(executors.getJSONObject(pool).has("tasks.caller_run_fallbacks")).isTrue();
@@ -101,6 +101,9 @@ class HaExecutorMetricsIT extends SharedClusterRaftHATest {
     assertThat(executors.getJSONObject("self_dial_probe").has("tasks.coalesced")).isFalse();
     // ...and the channel-recovery pool also skips a #8491 hand-off already queued: coalesced
     assertThat(executors.getJSONObject("channel_recovery").has("tasks.coalesced")).isTrue();
+    // ...and so does the rebuild of the indexes a truncate dropped (issue #14339): an open whose run is queued queues nothing
+    assertThat(executors.getJSONObject("pending_index_rebuild").has("tasks.coalesced")).isTrue();
+    assertThat(executors.getJSONObject("pending_index_rebuild").has("tasks.rejected")).isFalse();
     // caller-runs or unbounded pools: neither extra applies
     for (final String pool : new String[] { "sm_lifecycle", "database_deleter", "stalled_resync" }) {
       assertThat(executors.getJSONObject(pool).has("tasks.rejected")).as(pool).isFalse();

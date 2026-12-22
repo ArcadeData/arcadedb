@@ -2587,12 +2587,27 @@ public class LocalSchema implements Schema {
   public void rebuildPendingIndexesAfterOpen() {
     if (database.getMode() != ComponentFile.MODE.READ_WRITE || isReplicatedNode())
       return;
+    restorePendingIndexes(definition -> true, "the database opens without them");
+  }
 
+  /**
+   * The leader of a cluster creating again the indexes a truncate dropped and that a process death, or a leader that stepped down,
+   * kept it from creating (issue #14339): what {@link #rebuildPendingIndexesAfterOpen} does on a database of its own, through the
+   * replicated schema. {@code which} is asked again right before each index is built, so a caller that stopped leading meanwhile
+   * builds no more. The definitions a truncate running on this node claimed are left to it. Never throws: a failure is marked on its
+   * definition, or left for the next leader when a retry can cure it, and logged.
+   */
+  public void rebuildPendingIndexesAsLeader(final Predicate<PendingIndexRebuild> which) {
+    restorePendingIndexes(which, "the type is served without them until the next leader or REBUILD INDEX creates them");
+  }
+
+  private void restorePendingIndexes(final Predicate<PendingIndexRebuild> which, final String whenFailed) {
     try {
       final List<PendingIndexRebuild> pending = getPendingIndexRebuilds();
       if (pending.isEmpty())
         return;
 
+      final Thread current = Thread.currentThread();
       final List<String> toCreate = new ArrayList<>();
       for (final PendingIndexRebuild definition : pending)
         if (definition.failure() != null)
@@ -2601,19 +2616,21 @@ public class LocalSchema implements Schema {
                   + "without it. Run REBUILD INDEX `%s` to try again once the cause is removed, DROP INDEX `%s` to discard it, or "
                   + "CREATE INDEX of the same kind on the same properties to replace it", null, definition.name(),
               definition.typeName(), definition.failure(), definition.name(), definition.name());
-        else
-          toCreate.add(definition.name());
+        else {
+          final Thread truncating = runningTruncates.get(definition.name());
+          if ((truncating == null || truncating == current) && which.test(definition))
+            toCreate.add(definition.name());
+        }
       if (toCreate.isEmpty())
         return;
 
       LogManager.instance().log(this, Level.WARNING,
           "Creating again the indexes %s of database '%s': a truncate dropped them and did not end. The records it did not delete "
               + "are kept", null, toCreate, database.getName());
-      rebuildPendingIndexes(definition -> true);
+      rebuildPendingIndexes(which);
     } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.SEVERE,
-          "Error on creating again the indexes a truncate dropped in database '%s': the database opens without them", e,
-          database.getName());
+      LogManager.instance().log(this, Level.SEVERE, "Error on creating again the indexes a truncate dropped in database '%s': %s", e,
+          database.getName(), whenFailed);
     }
   }
 
@@ -2644,11 +2661,23 @@ public class LocalSchema implements Schema {
   private boolean isRetryableRebuildFailure(final Throwable failure) {
     if (!database.isOpen())
       return true;
-    // bounded by identity: a chain that comes back to a cause already met ends there
+    // The causes and the SUPPRESSED exceptions: a block that committed part of its work reports the refusal it failed with as a
+    // suppressed one of its TransactionException (TransactionContext.notReplayable), which is how the build on a leader that is
+    // stopping fails. Bounded by identity: a graph that comes back to an exception already met ends there
     final Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause())
-      if (cause instanceof NeedRetryException || cause instanceof DatabaseIsReadOnlyException)
+    final ArrayDeque<Throwable> toVisit = new ArrayDeque<>();
+    toVisit.add(failure);
+    while (!toVisit.isEmpty()) {
+      final Throwable current = toVisit.poll();
+      if (!seen.add(current))
+        continue;
+      if (current instanceof NeedRetryException || current instanceof DatabaseIsReadOnlyException)
         return true;
+      if (current.getCause() != null)
+        toVisit.add(current.getCause());
+      for (final Throwable suppressed : current.getSuppressed())
+        toVisit.add(suppressed);
+    }
     return false;
   }
 

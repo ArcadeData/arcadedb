@@ -21,7 +21,9 @@ package com.arcadedb.schema;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -255,6 +257,32 @@ class PendingIndexRebuildsTest extends TestHelper {
     assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
     assertThat(schema.getPendingIndexRebuilds()).isEmpty();
     assertThat(schema.getType("Doc").getAllIndexes(false)).hasSize(2);
+  }
+
+  /**
+   * A transaction block that committed part of its work reports a retryable refusal as a {@link TransactionException} carrying it as
+   * a SUPPRESSED exception, not as its cause: how the build of an index on a leader that is stopping fails. The definition stays
+   * unmarked, for the next leader to build.
+   */
+  @Test
+  void aRetryableFailureSuppressedByAPartialCommitIsNotMarked() {
+    docWithTwoIndexes();
+    final LocalSchema schema = localSchema();
+    schema.dropIndexesKeepingDefinitions(definitionsOf("Doc"));
+
+    FailPoints.arm(FailPoints.SCHEMA_BEFORE_PENDING_INDEX_REBUILD, point -> {
+      final TransactionException partial = new TransactionException("Transaction block committed part of its work before failing");
+      partial.addSuppressed(new NeedRetryException("Raft transaction broker is not available (server may be stopping)"));
+      throw new SchemaException("Error on creating index", partial);
+    });
+    final RuntimeException failure = schema.rebuildPendingIndexes(definition -> true);
+    FailPoints.disarmAll();
+
+    assertThat(failure).isInstanceOf(SchemaException.class);
+    assertThat(schema.getPendingIndexRebuilds()).hasSize(2).extracting(PendingIndexRebuild::failure).containsOnlyNulls();
+
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).isNull();
+    assertThat(schema.getPendingIndexRebuilds()).isEmpty();
   }
 
   @Test
