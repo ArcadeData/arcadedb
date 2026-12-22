@@ -96,18 +96,7 @@ class LeaderHandOffOnShutdownIT extends BaseRaftHATest {
     assertThat(getServer(leader).isStarted()).as("the leader must still complete its shutdown").isFalse();
   }
 
-  @Test
-  void disconnectingTheLeaderFromTheClusterHandsItsLeadershipOffToo() {
-    final int leader = requireLeaderIndex();
-    final RaftHAServer ha = getRaftPlugin(leader).getRaftHAServer();
-
-    // The 'disconnect cluster' server command: it closes Raft through the same RaftHAServer.stop() as a shutdown.
-    getRaftPlugin(leader).disconnectCluster();
-
-    assertThat(ha.getShutdownHandOff())
-        .as("disconnecting the leader from the cluster must hand its leadership to a follower first")
-        .isEqualTo(RaftHAServer.ShutdownHandOff.HANDED_OFF);
-  }
+  // The 'disconnect cluster' case moved to LeaderHandOffOnShutdownTest (issue #15239), which gates a merge.
 
   @Test
   void theSwitchTurnsTheHandOffOff() {

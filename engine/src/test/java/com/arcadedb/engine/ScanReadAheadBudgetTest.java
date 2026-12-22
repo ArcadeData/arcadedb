@@ -134,6 +134,14 @@ class ScanReadAheadBudgetTest {
     assertThat(ScanReadAheadBudget.getLimitBytes()).isEqualTo(Long.MAX_VALUE);
   }
 
+  // Regression: #15315
+  @Test
+  void theDefaultPoolFollowsTheHeap() {
+    GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.reset();
+    final long heapMB = Runtime.getRuntime().maxMemory() / 1024 / 1024;
+    assertThat(GlobalConfiguration.QUERY_SCAN_READ_AHEAD_MAX_RAM.getValueAsLong()).isEqualTo(Math.max(16L, Math.min(200L, heapMB / 8)));
+  }
+
   @Test
   void aReservationNobodyReleasedGoesBackWhenItsOwnerIsCollected() {
     final long baseline = ScanReadAheadBudget.getReservedBytes();
@@ -244,12 +252,15 @@ class ScanReadAheadBudgetTest {
       final String sql = "PROFILE SELECT id FROM Large";
       final String cypher = "PROFILE MATCH (n:Large) RETURN n.id AS id";
       // A CLAUSE ORDER THE OPTIMIZER DECLINES, WHICH TAKES THE STEP-BY-STEP PATH
-      final String legacyCypher = "PROFILE UNWIND [1] AS x MATCH (n:Large) RETURN n.id AS id";
+      final String legacyCypher = "PROFILE CALL { RETURN 1 AS x } MATCH (n:Large) RETURN n.id AS id";
+      // THE SCAN THE OPTIMIZER JOINS ONTO THE ROWS OF AN EARLIER CLAUSE (#15778)
+      final String joinedCypher = "PROFILE UNWIND [1] AS x MATCH (n:Large) RETURN n.id AS id";
 
       // WITH THE BUDGET FREE A PROFILE SAYS NOTHING OF IT
       assertThat(profile("sql", sql)).contains("FETCH FROM BUCKET").doesNotContain("read-ahead reduced");
       assertThat(profile("opencypher", cypher)).contains("NodeByLabelScan").doesNotContain("read-ahead reduced");
       assertThat(profile("opencypher", legacyCypher)).contains("MATCH NODE").doesNotContain("read-ahead reduced");
+      assertThat(profile("opencypher", joinedCypher)).contains("NodeByLabelScan").doesNotContain("read-ahead reduced");
 
       final long previousBudget = GlobalConfiguration.QUERY_MAX_HEAP_RAM.getValueAsLong();
       GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1024L);
@@ -262,6 +273,7 @@ class ScanReadAheadBudgetTest {
         assertThat(profile("sql", sql)).contains("read-ahead reduced in").contains("by memory pressure");
         assertThat(profile("opencypher", cypher)).contains("read-ahead reduced in").contains("by memory pressure");
         assertThat(profile("opencypher", legacyCypher)).contains("MATCH NODE").contains("read-ahead reduced in");
+        assertThat(profile("opencypher", joinedCypher)).contains("NodeByLabelScan").contains("read-ahead reduced in");
 
         // AND THE SERVER PROFILER COUNTS THEM
         assertThat(QueryHeapBudget.getScanBatchesShrunk()).isGreaterThan(shrunkBefore);

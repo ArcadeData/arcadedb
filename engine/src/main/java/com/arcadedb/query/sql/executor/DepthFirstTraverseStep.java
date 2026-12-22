@@ -40,6 +40,11 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
   // wrongly pruned and the result became non-monotonic in d (issue #5159). We instead keep the smallest depth seen per node (AbstractTraverseStep.improvesDepth)
   // and re-expand it whenever a strictly shorter path arrives, so every node reachable within d hops is expanded. Nodes are still emitted once. On single-path
   // graphs no relaxation fires, so the walk is byte-for-byte identical to before.
+  // Only a depth-sensitive walk (AbstractTraverseStep.depthSensitive) relaxes. In any other one the first visit of a node expands everything it reaches, so a
+  // shorter path would re-walk a subtree emitted already, quadratic on a chain with shortcuts (issue #14763): such a walk expands a node once and keeps no depth.
+  // Its rows, their order, $depth and $path are the same, because the depths in the stack never decrease towards the top: a shorter path can only reach a node
+  // that was emitted already, never one still queued.
+  // The emitted set is kept in both: an entry point that is a projection row with a @rid column is queued even when its record was visited.
   // Same rationale as AbstractTraverseStep.traversed (issue #7480): a plain RidHashSet keys every lightweight edge
   // of a type to the same (bucket, placeholder position) pair, so this second dedup point needs the same fallback.
   private final EdgeIdentitySet emitted = new EdgeIdentitySet();
@@ -83,12 +88,12 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
         final RID rid = item.getElement().get().getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        setBestDepth(rid, 0);
       } else if (item.getProperty(RID_PROPERTY) instanceof Identifiable) {
         final RID rid = ((Identifiable) item.getProperty(RID_PROPERTY)).getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        setBestDepth(rid, 0);
+        if (depthSensitive)
+          setBestDepth(rid, 0);
       }
     }
   }
@@ -102,7 +107,7 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
 
       // A strictly shorter path to this node was found after this copy was queued: a better-depth copy is (or was) in the queue, so this one is stale. Skipping it
       // avoids both a duplicate emission and a redundant (deeper) expansion; the better copy carries the correct depth and re-expands the subtree.
-      if (rid != null) {
+      if (depthSensitive && rid != null) {
         final Integer best = bestDepth(rid);
         if (best != null && depth > best) {
           releaseFrontier(item);
@@ -146,7 +151,7 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
 
   private void addNextEntryPoint(final Identifiable nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
-    if (!improvesDepth(nextStep.getIdentity(), depth))
+    if (!startsAHop(nextStep.getIdentity(), depth))
       return;
 
     final TraverseResult res = new TraverseResult((Document) nextStep.getRecord());
@@ -164,7 +169,7 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
     if (!nextStep.isElement())
       return;
 
-    if (!improvesDepth(nextStep.getElement().get().getIdentity(), depth))
+    if (!startsAHop(nextStep.getElement().get().getIdentity(), depth))
       return;
 
     if (nextStep instanceof TraverseResult result) {
@@ -210,10 +215,10 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
       markTraversed(((Identifiable) res.getProperty(RID_PROPERTY)).getIdentity());
   }
 
-  /** A record visited also takes an entry of the best-depth map and one of {@link #emitted}. */
+  /** A record visited also takes one entry of {@link #emitted} and, in a depth-sensitive walk, one of the best-depth map. */
   @Override
   protected int visitedEntryBytes() {
-    return DEPTH_TRACKED_ENTRY_BYTES;
+    return depthSensitive ? DEPTH_TRACKED_ENTRY_BYTES : 2 * VISITED_ENTRY_BYTES;
   }
 
   @Override

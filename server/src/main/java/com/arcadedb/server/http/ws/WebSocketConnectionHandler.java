@@ -24,6 +24,9 @@ import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.handler.ExecutionResponse;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.HeaderMap;
+import io.undertow.util.Headers;
+import io.undertow.util.Methods;
 import io.undertow.websockets.WebSocketConnectionCallback;
 import io.undertow.websockets.WebSocketProtocolHandshakeHandler;
 
@@ -37,9 +40,31 @@ public class WebSocketConnectionHandler extends AbstractServerHttpHandler {
     this.webSocketEventBus = webSocketEventBus;
   }
 
+  /**
+   * True when the request asks for a websocket handshake (a GET with the {@code Sec-WebSocket-Key} and
+   * {@code Sec-WebSocket-Version} headers) and carries no {@code Upgrade} header. It is the one handshake
+   * {@code HttpServerExchange.upgradeChannel} refuses by throwing (an {@link IllegalStateException}, "UT000133"), where
+   * every other malformed one is passed on and answered with a 4xx.
+   */
+  private static boolean isHandshakeWithoutUpgradeHeader(final HttpServerExchange exchange) {
+    if (!Methods.GET.equals(exchange.getRequestMethod()))
+      return false;
+    final HeaderMap headers = exchange.getRequestHeaders();
+    return !headers.contains(Headers.UPGRADE) && headers.contains(Headers.SEC_WEB_SOCKET_KEY) && headers.contains(
+        Headers.SEC_WEB_SOCKET_VERSION);
+  }
+
   @Override
   protected ExecutionResponse execute(final HttpServerExchange exchange, final ServerSecurityUser user,
       final JSONObject payload) throws Exception {
+    // The mistake is the caller's, so it is refused here with the 400 the websocket handshake itself answers. Left to
+    // Undertow it is an IllegalStateException, which the error ladder answers as a 500 "Internal error" (issue #14119).
+    // Checked ahead of the delegation rather than caught around it: an IllegalStateException raised anywhere else in
+    // the handshake is a server fault and must stay one.
+    if (isHandshakeWithoutUpgradeHeader(exchange))
+      return new ExecutionResponse(400,
+          error2json("Invalid websocket handshake", "The request has no Upgrade header", null, null, null));
+
     final var handler = new WebSocketProtocolHandshakeHandler((WebSocketConnectionCallback) (webSocketHttpExchange, channel) -> {
       final var listener = new WebSocketReceiveListener(this.httpServer, webSocketEventBus);
       // Bound to its channel before receives are resumed, so the very first frame's heap budget is already
