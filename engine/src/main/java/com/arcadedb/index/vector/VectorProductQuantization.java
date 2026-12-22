@@ -20,6 +20,7 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.VectorApiSupport;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
@@ -32,6 +33,7 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -601,6 +603,13 @@ final class VectorProductQuantization {
     this.pqCodes = null;
     if (pqFile != null && pqFile.deletePQFile())
       persistedPQKnownStale = false;
+  }
+
+  /** As {@link #discardProductQuantization()}, for an index that is being dropped: see {@link LSMVectorIndexPQFile#drop}. */
+  void drop(final FileManager fileManager) throws IOException {
+    this.pqCodes = null;
+    if (pqFile != null)
+      pqFile.drop(fileManager);
   }
 
   /**

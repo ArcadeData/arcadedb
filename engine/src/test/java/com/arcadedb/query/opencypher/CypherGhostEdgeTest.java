@@ -31,6 +31,7 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.paths.BothPaths;
 import com.arcadedb.query.opencypher.traversal.BreadthFirstTraverser;
 import com.arcadedb.query.opencypher.traversal.DepthFirstTraverser;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
@@ -50,6 +51,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -584,6 +586,55 @@ class CypherGhostEdgeTest {
       final long beforeProbe = GhostEdgeReporter.getTotalSkipped();
       assertThat(names("MATCH (a:G {name: 'ga'})-[:LINK*1..1]->(b:G) RETURN b.name AS name")).containsExactly("gc");
       assertThat(GhostEdgeReporter.getTotalSkipped()).as("the probing walk reports the ghost").isGreaterThan(beforeProbe);
+    }
+
+    // Regression: #15725
+    /** The step-based plan, which a WITH in front selects, follows the entry as the optimizer's plan does, and probes it alike. */
+    @Test
+    void theStepBasedPlanFollowsTheGhostAsTheOptimizerDoes() {
+      ghostEdge("LINK");
+      ghostEdge("UNI");
+
+      for (final boolean probe : new boolean[] { false, true }) {
+        database.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, probe);
+        final String[] expected = probe ? new String[] { "gc" } : new String[] { "gb", "gc" };
+        for (final String type : new String[] { "LINK", "UNI" })
+          for (final String hops : new String[] { "*1..1", "*1..3", "*" }) {
+            final String hop = "MATCH (a:G {name: 'ga'})-[:" + type + hops + "]->(b:G) RETURN b.name AS name";
+            assertThat(names(hop)).as("%s, probe %s", hop, probe).containsExactly(expected);
+            assertThat(names("WITH 1 AS one " + hop)).as("steps, %s, probe %s", hop, probe).containsExactly(expected);
+            BothPaths.assertBothPathsAgree(database, hop, Map.of());
+          }
+      }
+    }
+
+    // Regression: #15725
+    /** What reads the relationships loads them, so it skips the ghost on both plans, whatever the probe setting. */
+    @Test
+    void aVariableLengthHopThatReadsItsRelationshipsSkipsTheGhostOnBothPlans() {
+      ghostEdge("LINK");
+
+      for (final String query : new String[] {//
+          "MATCH (a:G {name: 'ga'})-[r:LINK*1..2]->(b:G) RETURN b.name AS name, size(r) AS hops",//
+          "MATCH p = (a:G {name: 'ga'})-[:LINK*1..2]->(b:G) RETURN b.name AS name, length(p) AS hops",//
+          "MATCH (a:G {name: 'ga'})-[:LINK*1..2 {tag: 'live'}]->(b:G) RETURN b.name AS name",//
+          "MATCH (a:G {name: 'ga'})-[x:LINK*1..2 WHERE x.tag IS NOT NULL]->(b:G) RETURN b.name AS name" }) {
+        assertThat(names(query)).as(query).containsExactly("gc");
+        assertThat(names("WITH 1 AS one " + query)).as("steps, " + query).containsExactly("gc");
+      }
+    }
+
+    // Regression: #15725
+    /** Two hops that could walk the same relationship still never do, now that the step follows the entries of an anonymous one. */
+    @Test
+    void anAnonymousHopKeepsRelationshipUniquenessOnBothPlans() {
+      ghostEdge("LINK");
+
+      for (final String query : new String[] {//
+          "MATCH (a:G {name: 'ga'})-[:LINK*1..1]-(m:G)-[:LINK*1..1]-(b:G) RETURN b.name AS name",//
+          "MATCH (a:G {name: 'gb'})-[:LINK*1..1]-(m:G)-[:LINK*1..1]-(b:G) RETURN b.name AS name",//
+          "MATCH (a:G {name: 'gc'})-[:LINK*1..2]-(m:G)-[:LINK*1..1]-(b:G) RETURN b.name AS name" })
+        BothPaths.assertBothPathsAgree(database, query, Map.of());
     }
 
     @Test

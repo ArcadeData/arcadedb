@@ -274,7 +274,7 @@ final class BootstrapDivergenceCheck {
             "Bootstrap divergence of '%s' could not be verified: the leader reported no state for it", dbName);
         continue;
       }
-      if (sm.server == null || !sm.server.existsDatabase(dbName)) {
+      if (sm.server == null || !sm.server.isDatabaseOpenOrIdle(dbName)) {
         // Not currently loaded on this node. Deliberately neither cleared nor opened: existsDatabase
         // answers "is it in the registry", not "is it on disk", so retiring the alert here would drop a
         // real divergence for a database that is merely closed - and opening one just to fingerprint it
