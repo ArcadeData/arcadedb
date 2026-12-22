@@ -38,6 +38,7 @@ import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TempIndexCursor;
@@ -243,7 +244,7 @@ public class HashIndex implements IndexInternal {
           pendingEntries = values.size();
           for (final TransactionIndexContext.IndexKey value : values.values()) {
             if (value != null) {
-              if (unique && PendingIndexRemovals.removesWholeKey(value))
+              if (unique && PendingIndexRemovals.emptiesUniqueKey(value))
                 // ON A UNIQUE INDEX NOTHING SURVIVES A WHOLE-KEY REMOVAL: ANSWER BEFORE ALLOCATING THE FILTER
                 return EMPTY_CURSOR;
 
@@ -1034,13 +1035,16 @@ public class HashIndex implements IndexInternal {
 
   /**
    * Whether every component of a lookup key, converted already by {@link #convertKeys}, was read as a key of the index (issue #10541);
-   * a null component is not asked about.
+   * a null component is not asked about. A number no integral key equals is no key either: the conversion truncated it, 5.9 read as 5
+   * (issue #14393).
    */
   private boolean areReadAsKeys(final Object[] keys, final Object[] convertedKeys) {
     if (keys == null || convertedKeys == null)
       return true;
 
     final byte[] keyTypes = bucket.declaredKeyTypes;
+    if (IntegralKeyBound.hasInexactNumberItem(keyTypes, keys))
+      return false;
     for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
       if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
         return false;

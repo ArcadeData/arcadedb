@@ -76,6 +76,7 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -500,6 +501,14 @@ public class TransactionContext implements Transaction {
   // so that a nested transaction (a context of its own) can never share a value with the one it is nested in.
   private static final AtomicLong                    BEGIN_SEQUENCE        = new AtomicLong();
   private       long                                 beginSequence         = -1;
+  // #15389: the wall-clock instant this transaction began at, the transaction clock of openCypher (datetime.transaction()): every
+  // wall-clock reading of the transaction, whatever its language or function, is at or after it, as in Neo4j
+  private       Instant                              beginInstant;
+  // #15389: the statements begun in this transaction (beginStatement() outside another statement), so the first one can be told apart:
+  // in Neo4j its statement clock is the transaction clock. Counted by nesting depth, not by savepoint: a statement run by another one
+  // is not one more, whether or not savepoints are enabled
+  private       int                                  statementsBegun;
+  private       int                                  statementDepth;
   // ISSUE #11713: THE COMMITS PUBLISHED WHEN THIS TRANSACTION BEGAN, SEE getPublishedCommitsAtBegin(), AND HOW MANY OF THE ONES
   // PUBLISHED SINCE WERE TRANSACTIONS NESTED IN IT, SEE getNestedPublications()
   private       long                                 publishedCommitsAtBegin = -1;
@@ -666,6 +675,10 @@ public class TransactionContext implements Transaction {
     if (unidirectionalEdgeChanges != null)
       unidirectionalEdgeChanges.transactionEnded();
     beginSequence = BEGIN_SEQUENCE.incrementAndGet();
+    beginInstant = Instant.now();
+    statementsBegun = 0;
+    // a statement that began this transaction from inside another (a script's BEGIN) ends past it: the statements of this one count
+    statementDepth = 0;
     indexRegistrationSequenceAtBegin = database.getTransactionManager().getIndexRegistrationSequence();
     publishedCommitsAtBegin = database.getTransactionManager().getPublishedCommits();
     nestedPublications = 0;
@@ -1230,6 +1243,8 @@ public class TransactionContext implements Transaction {
    * {@link GlobalConfiguration#TX_STATEMENT_SAVEPOINT_MAX_ENTRIES} disables them
    */
   public StatementSavepoint beginStatement() {
+    if (statementDepth++ == 0 && status == STATUS.BEGUN)
+      ++statementsBegun;
     if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
     StatementSavepoint savepoint = pooledStatement;
@@ -1238,6 +1253,34 @@ public class TransactionContext implements Transaction {
     savepoint.begin(statementJournalLimit);
     statement = savepoint;
     return savepoint;
+  }
+
+  /**
+   * The wall-clock instant this transaction began at, or {@code null} before the first {@link #begin}. It is the openCypher
+   * transaction clock ({@code datetime.transaction()}): fixed when the transaction begins, as in Neo4j, so every wall-clock reading
+   * taken in the transaction, by any statement, language or function, is at or after it (issue #15389).
+   */
+  public Instant getBeginInstant() {
+    return beginInstant;
+  }
+
+  /**
+   * How many statements have begun in this transaction since {@link #begin}: a statement begun through {@link #beginStatement} while
+   * no other runs is counted, a statement it runs is not. In Neo4j the statement clock of the first statement of a transaction is
+   * the transaction clock (issue #15389).
+   */
+  public int getStatementsBegun() {
+    return statementsBegun;
+  }
+
+  /**
+   * Takes the statements a transaction nested in this one ran, when it ends: they were statements of this transaction too, so a
+   * statement run after it is not the first one (issue #15389). They are moved, not copied: the nested context can be begun again
+   * by its own after-commit callbacks, and the sum over the open transactions stays what it was.
+   */
+  void inheritStatementsBegun(final TransactionContext nested) {
+    statementsBegun += nested.statementsBegun;
+    nested.statementsBegun = 0;
   }
 
   /** The savepoint of the statement running in this transaction, or null. */
@@ -1267,6 +1310,8 @@ public class TransactionContext implements Transaction {
    * writing, and that this one did not fail with, left its half in the transaction: it cannot be committed.
    */
   public void endStatement(final StatementSavepoint savepoint) {
+    if (statementDepth > 0)
+      --statementDepth;
     if (savepoint == null)
       return;
     // A statement that concluded the transaction it ran in (a script's own COMMIT) ended its savepoint with it: what it saw of the
@@ -1782,8 +1827,26 @@ public class TransactionContext implements Transaction {
     }
   }
 
+  /**
+   * Rolls this transaction back with the interrupt flag of the thread CLEARED, and handed back afterwards (#13431), as a 2nd phase is
+   * concluded ({@link #concludePhase2}, #10521). The rollback reads files (the dictionary and every modified record are reloaded) and
+   * runs the after-completion callbacks, which commit work of their own, and an NIO channel that a thread with the flag set uses is
+   * closed under it ({@code ClosedByInterruptException}), for every thread of the database. A thread rolls back with the flag set
+   * whenever what it rolls back was cancelled: a session request that failed because it was interrupted (#12805), a terminated
+   * statement.
+   */
   @Override
   public void rollback() {
+    final boolean interrupted = Thread.interrupted();
+    try {
+      rollbackInternal();
+    } finally {
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  private void rollbackInternal() {
     if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance()
           .log(this, Level.FINE, "Rollback transaction newPages=%s modifiedPages=%s (threadId=%d)", newPages, modifiedPages,
@@ -1865,18 +1928,10 @@ public class TransactionContext implements Transaction {
     reset();
 
     if (completion != null) {
-      if (completionOwner == Thread.currentThread()) {
-        // With the interrupt flag cleared, and handed back afterwards, as a 2nd phase is concluded (#10521): the work owed commits
-        // a transaction of its own, and a channel written by a thread with the flag set is closed under the write, for every
-        // thread of the database. A session request that failed because it was interrupted rolls back with the flag up (#12805)
-        final boolean interrupted = Thread.interrupted();
-        try {
-          fireOrDefer(null, false, completion);
-        } finally {
-          if (interrupted)
-            Thread.currentThread().interrupt();
-        }
-      } else
+      if (completionOwner == Thread.currentThread())
+        // With the interrupt flag cleared by rollback() (#12805, #13431): the work owed commits a transaction of its own
+        fireOrDefer(null, false, completion);
+      else
         LogManager.instance().log(this, Level.INFO,
             "Dropping %d after-completion callback(s) of a transaction rolled back by another thread than the one that carries it: "
                 + "the continuous aggregates they would have refreshed catch up at their next refresh",
@@ -1961,7 +2016,12 @@ public class TransactionContext implements Transaction {
     indexChanges.armEarlyUniqueCheck();
   }
 
-  /** Whether {@link #armEarlyUniqueCheck()} was called since this transaction began. Released by {@link #reset()}. */
+  /** Takes {@link #armEarlyUniqueCheck()} back: see {@link TransactionIndexContext#disarmEarlyUniqueCheck()}. */
+  public void disarmEarlyUniqueCheck() {
+    indexChanges.disarmEarlyUniqueCheck();
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force. Released by {@link #reset()} and by {@link #disarmEarlyUniqueCheck()}. */
   public boolean isEarlyUniqueCheckArmed() {
     return indexChanges.isEarlyUniqueCheckArmed();
   }
@@ -2183,7 +2243,17 @@ public class TransactionContext implements Transaction {
     }
     if (callbacks == null && completion == null)
       return;
-    final Runnable owed = () -> fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+    // Run by the driver once it has left its locks, on a thread whose flag nothing cleared (#13431): with the flag cleared and handed
+    // back, as where the transaction concludes (concludePhase2, rollback()), since the work owed commits a transaction of its own
+    final Runnable owed = () -> {
+      final boolean interrupted = Thread.interrupted();
+      try {
+        fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+      } finally {
+        if (interrupted)
+          Thread.currentThread().interrupt();
+      }
+    };
     final Runnable earlier = deferredCallbacks;
     if (earlier == null)
       deferredCallbacks = owed;
@@ -5408,7 +5478,7 @@ public class TransactionContext implements Transaction {
       // with the failed one, the fence write (made before the failed commit's reset() released those locks)
       // is visible here - it cannot append a WAL record targeting the same page version the orphaned record
       // already claims.
-      if (database.getEmbedded() instanceof LocalDatabase localDatabase && localDatabase.isFencedForRecovery())
+      if (database.isFencedForRecovery())
         throw new TransactionException(
             "Cannot commit: the database is fenced after a failure past the WAL commit point, close and reopen it to run recovery");
 
@@ -5842,7 +5912,7 @@ public class TransactionContext implements Transaction {
       // modified records are intentionally NOT reloaded: their in-memory content is exactly what the
       // cluster committed, so there is nothing to restore.
       reset();
-    else if (database.getEmbedded() instanceof LocalDatabase localDatabase && localDatabase.isFencedForRecovery()) {
+    else if (database.isFencedForRecovery()) {
       // A fence-REFUSED commit (this tx appended nothing; the fence came from an earlier failure) cannot
       // roll back its record state: rollback()'s record reload would hit the fence choke point itself and
       // replace the fence error with a confusing secondary failure. Release resources only - the database

@@ -447,6 +447,15 @@ public class MatchExecutionPlanner {
         }
 
         if (!boundAliases.contains(startAlias(edge))) {
+          // THE HOP LEADS INTO A NODE THE ROWS ALREADY BOUND: WALK IT ONCE PER CANDIDATE AND PROBE THE WALKS WITH EVERY ROW, RATHER THAN
+          // WALKING IT AGAIN FOR EVERY (ROW, CANDIDATE) PAIR (ISSUE #15159)
+          if (boundAliases.contains(endpointAlias(edge)) && canHashJoin(edge)) {
+            final PatternNode source = edge.out ? edge.edge.out : edge.edge.in;
+            plan.chain(new MatchHashJoinStep(context, source, edge, createRootPlan(source.alias, context)));
+            boundAliases.add(startAlias(edge));
+            i++;
+            continue;
+          }
           joinRootOf(plan, edge.out ? edge.edge.out : edge.edge.in, context);
           boundAliases.add(startAlias(edge));
         }
@@ -563,6 +572,29 @@ public class MatchExecutionPlanner {
     final boolean readsMatched = collectMatchedAliases(aliasFilters.get(alias), new HashSet<>()) > 0 || ridReadsMatched(alias);
     plan.chain(new MatchJoinRootStep(context, source, createRootPlan(alias, context),
         readsMatched ? perRowContext -> createRootPlan(alias, perRowContext) : null));
+  }
+
+  /**
+   * Whether the hop from an unbound source into an already bound node can be served by {@link MatchHashJoinStep}: the walk from a
+   * candidate of the source must not depend on the row it is joined to. So neither end, nor the hop itself, reads anything through
+   * {@code $matched}; neither end is optional (an optional node is never a root, and an optional hop keeps rows with no match) nor keeps
+   * a {@code $score}/{@code $similarity} (the step that binds a scoring node keeps the score it was evaluated with, per row); and the
+   * hop is a plain {@code out()}/{@code in()}/{@code both()}, which reaches a vertex identified by its RID.
+   */
+  private boolean canHashJoin(final EdgeTraversal edge) {
+    final PatternNode from = edge.edge.out;
+    final PatternNode to = edge.edge.in;
+    if (from.isOptionalNode() || to.isOptionalNode() || from.bindsScoring() || to.bindsScoring())
+      return false;
+    final MatchPathItem item = edge.edge.item;
+    if (item instanceof MultiMatchPathItem || item instanceof FieldMatchPathItem || directionFor(item, true) == null)
+      return false;
+    if (collectMatchedAliases(item, new HashSet<>()) > 0)
+      return false;
+    for (final PatternNode node : new PatternNode[] { from, to })
+      if (collectMatchedAliases(aliasFilters.get(node.alias), new HashSet<>()) > 0 || ridReadsMatched(node.alias))
+        return false;
+    return true;
   }
 
   /** Per hop of a fused chain, the type the pattern gives the node it reaches, null where it gives none. */

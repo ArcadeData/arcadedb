@@ -303,6 +303,7 @@ class IndexConfigurationTest {
       builder.withBuildSpillDirectory(Path.of("target"));
       builder.withBuildMergeFanIn(4);
       builder.withBuildParallelism(3);
+      builder.withReplayOfOwnIndex(true);
       // Not a with*() setter: typeIndexName is written straight onto the metadata by addIndexInternal, and is one of the
       // two definition fields only the geospatial builder used to carry over.
       builder.metadata.typeIndexName = "Issue5606TypeIndex";

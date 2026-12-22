@@ -199,14 +199,17 @@ public class ArcadeGraphManager implements GraphManager {
    * caller gets the source of the current database, and finds it in the executor's bindings under the alias.
    */
   TraversalSource getTraversalSource(final String traversalSourceName, final String dbName) {
+    // THE DEFAULT SOURCE IS PUBLISHED BY EVERY LOOKUP OF IT, ALSO WHEN IT RESOLVES TO A DATABASE NAMED 'g' (ISSUE #15377): THAT IS NO
+    // ALIAS MAPPING, BUT THE BINDING MAY HAVE BEEN TAKEN OUT WHILE 'g' STOOD FOR ANOTHER DATABASE, AND THE CACHED SOURCE OF THE
+    // DATABASE 'g' IS RETURNED WITHOUT REGISTERING IT AGAIN
+    final boolean defaultSource = DEFAULT_SOURCE.equals(traversalSourceName) && serverInstance != null;
     String target = dbName;
     for (int retries = 0; ; retries++) {
-      final boolean alias = !target.equals(traversalSourceName);
-      if (alias)
+      if (!target.equals(traversalSourceName))
         LogManager.instance().log(this, announceAliasMappingLevel(target), "Mapping 'g' alias to database '%s'", target);
 
       final TraversalSource ts = getDatabaseTraversalSource(target);
-      if (!alias || publishAliasSource(traversalSourceName, target, ts) || retries == ALIAS_LOOKUP_RETRIES)
+      if (!defaultSource || publishAliasSource(traversalSourceName, target, ts) || retries == ALIAS_LOOKUP_RETRIES)
         return ts;
 
       target = resolveDatabaseName(traversalSourceName);

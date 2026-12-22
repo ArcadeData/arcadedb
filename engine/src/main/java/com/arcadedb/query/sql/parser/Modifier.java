@@ -22,7 +22,8 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.ImmutableEmbeddedDocument;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.CorrelatedSubQueryCache;
 import com.arcadedb.query.sql.executor.FilterVerdictCache;
@@ -75,7 +76,26 @@ public class Modifier extends SimpleNode {
       next.toString(params, builder);
   }
 
-  public Object execute(final Identifiable currentRecord, Object result, final CommandContext context) {
+  public Object execute(final Identifiable currentRecord, final Object result, final CommandContext context) {
+    return execute(currentRecord, result, context, false, false);
+  }
+
+  /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex(boolean)}. */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
+  Object execute(final Identifiable currentRecord, final BaseIdentifier head, final Object value, final CommandContext context,
+      final boolean answerIsRead) {
+    final Object target = endpointTarget(currentRecord, head, value, answerIsRead);
+    return execute(currentRecord, target, context, target != value, answerIsRead);
+  }
+
+  /**
+   * @param endpointAsVertex whether {@code result} holds edge endpoints handed over as vertices instead of RIDs, which a filter that
+   *                         ends the read of them has to give back as the RIDs they are
+   * @param answerIsRead     whether the caller reads the records the chain answers: see {@link #readsVertex(boolean)}
+   */
+  private Object execute(final Identifiable currentRecord, Object result, final CommandContext context, final boolean endpointAsVertex,
+      final boolean answerIsRead) {
+    final boolean answersEndpointAsVertex = answersEndpointAsVertex(endpointAsVertex, answerIsRead);
     if (methodCall != null)
       result = methodCall.execute(result, context);
     else if (suffix != null) {
@@ -83,12 +103,12 @@ public class Modifier extends SimpleNode {
         result = ((CorrelatedSubQueryCache.ParentView) result).getVariableMember(suffix.identifier.getStringValue(), next.suffix, context);
         return next.next != null ? next.next.execute(currentRecord, result, context) : result;
       }
-      result = suffix.execute(result, context);
+      result = answersEndpointAsVertex ? suffix.executeAsVertex(result, context) : suffix.execute(result, context);
     }
     else if (arrayRange != null)
       result = arrayRange.execute(currentRecord, result, context);
     else if (condition != null)
-      result = filterByCondition(result, context);
+      result = filterEndpoints(result, context, endpointAsVertex && !answersEndpointAsVertex);
     else if (arraySingleValues != null)
       result = arraySingleValues.execute(currentRecord, result, context);
     else if (rightBinaryCondition != null)
@@ -97,12 +117,31 @@ public class Modifier extends SimpleNode {
       result = nestedProjection.apply(null, result, context);
 
     if (next != null)
-      result = next.execute(currentRecord, result, context);
+      result = next.execute(currentRecord, result, context, answersEndpointAsVertex, answerIsRead);
 
     return result;
   }
 
-  public Object execute(final Result currentRecord, Object result, final CommandContext context) {
+  public Object execute(final Result currentRecord, final Object result, final CommandContext context) {
+    return execute(currentRecord, result, context, false, false);
+  }
+
+  /** The chain applied to {@code value}, which {@code head} read off {@code currentRecord}: see {@link #readsVertex(boolean)}. */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
+  Object execute(final Result currentRecord, final BaseIdentifier head, final Object value, final CommandContext context,
+      final boolean answerIsRead) {
+    final Object target = endpointTarget(currentRecord, head, value, answerIsRead);
+    return execute(currentRecord, target, context, target != value, answerIsRead);
+  }
+
+  /**
+   * @param endpointAsVertex whether {@code result} holds edge endpoints handed over as vertices instead of RIDs, which a filter that
+   *                         ends the read of them has to give back as the RIDs they are
+   * @param answerIsRead     whether the caller reads the records the chain answers: see {@link #readsVertex(boolean)}
+   */
+  private Object execute(final Result currentRecord, Object result, final CommandContext context, final boolean endpointAsVertex,
+      final boolean answerIsRead) {
+    final boolean answersEndpointAsVertex = answersEndpointAsVertex(endpointAsVertex, answerIsRead);
     if (methodCall != null)
       result = methodCall.execute(result, context);
     else if (suffix != null) {
@@ -110,12 +149,12 @@ public class Modifier extends SimpleNode {
         result = ((CorrelatedSubQueryCache.ParentView) result).getVariableMember(suffix.identifier.getStringValue(), next.suffix, context);
         return next.next != null ? next.next.execute(currentRecord, result, context) : result;
       }
-      result = suffix.execute(result, context);
+      result = answersEndpointAsVertex ? suffix.executeAsVertex(result, context) : suffix.execute(result, context);
     }
     else if (arrayRange != null)
       result = arrayRange.execute(currentRecord, result, context);
     else if (condition != null)
-      result = filterByCondition(result, context);
+      result = filterEndpoints(result, context, endpointAsVertex && !answersEndpointAsVertex);
     else if (arraySingleValues != null)
       result = arraySingleValues.execute(currentRecord, result, context);
     else if (rightBinaryCondition != null)
@@ -124,9 +163,65 @@ public class Modifier extends SimpleNode {
       result = nestedProjection.apply(null, result, context);
 
     if (next != null)
-      result = next.execute(currentRecord, result, context);
+      result = next.execute(currentRecord, result, context, answersEndpointAsVertex, answerIsRead);
 
     return result;
+  }
+
+  /**
+   * {@code value}, which {@code head} read off {@code row}, or the vertex of the endpoint it is when this chain reads it: the head names
+   * the endpoint ({@code @in.name}) or is a function that answered it ({@code coalesce(@in).name}, issue #15596).
+   */
+  private Object endpointTarget(final Object row, final BaseIdentifier head, final Object value, final boolean answerIsRead) {
+    return value instanceof Identifiable && head != null && head.mayAnswerEdgeEndpoint() && readsVertex(answerIsRead) ?
+        head.endpointVertex(row, value) :
+        value;
+  }
+
+  /** The chain applied to {@code value}, which an ORDER BY read off {@code row} under {@code name}. */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // whether the value was replaced is the point
+  Object execute(final Result row, final String name, final Object value, final CommandContext context) {
+    final Object target = value instanceof Identifiable && readsVertex(false) ? SuffixIdentifier.endpointVertex(row, name, value) : value;
+    return execute(row, target, context, target != value, false);
+  }
+
+  /**
+   * Whether the chain, applied to a vertex or to a collection of vertices, reads the vertex: a property, a step of the graph, a filter
+   * or a nested projection, directly or after a position picked it from the collection, or a method that reads the record it is applied
+   * to ({@code field()}, {@code include()}, see {@link MethodCall#readsRecord()}, issue #15596). The endpoint of an edge is then handed
+   * over as the vertex looked up through the graph (issue #15036, {@link SuffixIdentifier#endpointVertex}), and as its RID, with no
+   * lookup, in every other case: {@code @in.@rid}, {@code @in.asString()}, {@code outE().in[0]}.
+   *
+   * @param answerIsRead whether the caller reads the records the chain answers, as a nested projection the parser took out of it does
+   *                     ({@code outE().in:{name}})
+   */
+  boolean readsVertex(final boolean answerIsRead) {
+    if (methodCall != null)
+      return methodCall.isGraphFunction() || methodCall.readsRecord();
+    if (suffix != null)
+      return suffix.readsRecord() || suffix.readsIdentity() && answerIsReadAfterThis(answerIsRead);
+    if (arrayRange != null || arraySingleValues != null)
+      return answerIsReadAfterThis(answerIsRead);
+    return condition != null || nestedProjection != null;
+  }
+
+  /**
+   * Whether this link hands the endpoints of edges over as vertices to what reads its answer: it reads the endpoint itself
+   * ({@code .in}), or it was handed vertices and answers those, some of them (a position, a filter) or their identity
+   * ({@code @in.@rid.name}, where a RID would be loaded outside the graph). Every other link answers something else.
+   */
+  private boolean answersEndpointAsVertex(final boolean endpointAsVertex, final boolean answerIsRead) {
+    final boolean keepsEndpoint;
+    if (suffix != null)
+      keepsEndpoint = suffix.namesEdgeEndpoint() || endpointAsVertex && suffix.readsIdentity();
+    else
+      keepsEndpoint = endpointAsVertex && (arrayRange != null || arraySingleValues != null || condition != null);
+    return keepsEndpoint && answerIsReadAfterThis(answerIsRead);
+  }
+
+  /** Whether what this link answers is read as a vertex, by the rest of the chain or, at the end of it, by the caller. */
+  private boolean answerIsReadAfterThis(final boolean answerIsRead) {
+    return next != null ? next.readsVertex(answerIsRead) : answerIsRead;
   }
 
   /**
@@ -137,6 +232,22 @@ public class Modifier extends SimpleNode {
   private boolean readsMemberOfOuterVariable(final Object target) {
     return target instanceof CorrelatedSubQueryCache.ParentView && suffix.identifier != null && !suffix.star && next != null
         && next.methodCall == null && next.suffix != null && next.suffix.isMemberAccess();
+  }
+
+  /** The items the condition keeps; {@code asRIDs} when they are endpoints handed over as vertices that nothing reads further. */
+  private Object filterEndpoints(final Object value, final CommandContext context, final boolean asRIDs) {
+    final Object filtered = filterByCondition(value, context);
+    return asRIDs ? toRIDs(filtered) : filtered;
+  }
+
+  /** The endpoints a filter kept, which it was handed as vertices, as the RIDs they are. */
+  private static Object toRIDs(final Object filtered) {
+    if (!(filtered instanceof List<?> items))
+      return filtered;
+    final List<Object> result = new ArrayList<>(items.size());
+    for (final Object item : items)
+      result.add(item instanceof Vertex vertex ? vertex.getIdentity() : item);
+    return result;
   }
 
   private Object filterByCondition(Object iResult, final CommandContext context) {
@@ -294,12 +405,11 @@ public class Modifier extends SimpleNode {
     else if (arrayRange != null)
       arrayRange.setValue(target, value, context);
     else if (condition != null)
-      //TODO
-      throw new UnsupportedOperationException("SET value on conditional filtering will be supported soon");
+      throw new CommandSemanticException("Cannot SET a value through the conditional filter " + this + ": not supported");
     else if (arraySingleValues != null)
       arraySingleValues.setValue(currentRecord, target, value, context);
     else if (rightBinaryCondition != null)
-      throw new UnsupportedOperationException("SET value on conditional filtering will be supported soon");
+      throw new CommandSemanticException("Cannot SET a value through the conditional filter " + this + ": not supported");
   }
 
   private Object calculateLocal(final Result currentRecord, final Object target, final CommandContext context) {
@@ -354,16 +464,15 @@ public class Modifier extends SimpleNode {
       if (arrayRange != null)
         arrayRange.applyRemove(currentValue, originalRecord, context);
       else if (condition != null)
-        //TODO
-        throw new UnsupportedOperationException("Remove on conditional filtering will be supported soon");
+        throw new CommandSemanticException("Cannot REMOVE through the conditional filter " + this + ": not supported");
       else if (arraySingleValues != null)
         arraySingleValues.applyRemove(currentValue, originalRecord, context);
       else if (rightBinaryCondition != null)
-        throw new UnsupportedOperationException("Remove on conditional filtering will be supported soon");
+        throw new CommandSemanticException("Cannot REMOVE through the conditional filter " + this + ": not supported");
       else if (suffix != null)
         suffix.applyRemove(currentValue, context);
       else
-        throw new CommandExecutionException("cannot apply REMOVE " + this);
+        throw new CommandSemanticException("cannot apply REMOVE " + this);
     }
   }
 

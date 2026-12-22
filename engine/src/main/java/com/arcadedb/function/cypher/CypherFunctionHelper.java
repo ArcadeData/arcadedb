@@ -52,6 +52,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -1371,20 +1372,33 @@ public final class CypherFunctionHelper {
    */
   private static final class StatementClock {
     private Map<String, Object> values;
-    // Whether the transaction the statement runs in has been offered this clock as its own (see offerToTransaction)
-    private boolean             transactionOffered;
+    // Whether the statement is the first of its transaction, whose statement clock is the transaction's (issue #15389). Decided when the
+    // statement starts (see inheritStatementTime), never when its rows are read: a statement begun since must not change it
+    private boolean             firstOfTransaction;
+    // Whether the statement's transaction was looked for when its clock was first read (see getStatementTime)
+    private boolean             transactionAsked;
+
+    private StatementClock() {
+    }
+
+    /** A clock fixed at {@code instant}: the transaction clock, which is the instant the transaction began at (issue #15389). */
+    private StatementClock(final ZonedDateTime instant) {
+      values = freeze(instant);
+    }
 
     private Map<String, Object> values() {
-      if (values == null) {
-        // One clock reading, every entry derived from it.
-        final ZonedDateTime now = readWallClock();
-        final Map<String, Object> frozen = new HashMap<>();
-        frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
-        for (final String type : CLOCK_TYPES)
-          frozen.put(type, clockValue(now, type));
-        values = frozen;
-      }
+      if (values == null)
+        values = freeze(readWallClock());
       return values;
+    }
+
+    /** One clock reading, every entry derived from it. */
+    private static Map<String, Object> freeze(final ZonedDateTime now) {
+      final Map<String, Object> frozen = new HashMap<>();
+      frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
+      for (final String type : CLOCK_TYPES)
+        frozen.put(type, clockValue(now, type));
+      return frozen;
     }
   }
 
@@ -1449,9 +1463,18 @@ public final class CypherFunctionHelper {
    */
   public static Map<String, Object> getStatementTime(final CommandContext context) {
     final StatementClock clock = statementClock(context);
-    // The first statement of a transaction to read a clock gives the transaction its instant, whichever clock it read (issue #15230)
-    if (!clock.transactionOffered)
-      offerToTransaction(context, clock);
+    // The first statement of a transaction answers the transaction clock as its own, as in Neo4j (issues #15230, #15389). Asked once
+    // per statement clock, so a row-by-row evaluation of datetime() pays for a flag and nothing else
+    if (!clock.transactionAsked) {
+      clock.transactionAsked = true;
+      if (clock.values == null) {
+        final TransactionContext transaction = outermostActiveTransaction(context);
+        // A transaction no statement has begun in is one this statement opened for itself (a write outside a transaction): its
+        // first statement too
+        if (transaction != null && (clock.firstOfTransaction || ((DatabaseInternal) context.getDatabase()).statementsBegunInTransaction() == 0))
+          clock.values = transactionClock(context, transaction).values();
+      }
+    }
     return clock.values();
   }
 
@@ -1479,61 +1502,44 @@ public final class CypherFunctionHelper {
   private static final String TRANSACTION_CLOCK_ATTACHMENT = "cypher.transactionClock";
 
   /**
-   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but pinned for the whole
+   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but fixed for the whole
    * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
    * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
    * <p>
-   * The first statement of the transaction that reads any clock ({@code datetime()}, {@code date.statement()}, {@code timestamp()},
-   * {@code X.realtime()}, {@code X.transaction()}...) attaches its own statement clock to the transaction, so that statement's {@code X()} and
-   * {@code X.transaction()} agree, the instant is never later than the statement clock of any statement of the transaction (the
-   * rows a statement stamped with {@code datetime()} are inside a later {@code WHERE e.at >= datetime.transaction()}, issue #15230),
-   * and every later statement reads the same instant until the transaction ends, by commit or by rollback
-   * ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement clock answers.
+   * The instant is the one the transaction began at ({@link TransactionContext#getBeginInstant()}), as in Neo4j, and the first
+   * statement of the transaction answers it as its own statement clock, so that statement's {@code X()} and {@code X.transaction()}
+   * agree. Being taken before anything of the transaction runs, it is never later than any wall-clock reading of the transaction,
+   * whatever reads it: a statement clock, {@code X.realtime()}, {@code apoc.date.currentTimestamp()}, SQL {@code sysdate()} or the
+   * application through the Java API, so the rows any of them stamped are inside a later {@code WHERE e.at >= datetime.transaction()}
+   * (issues #15230, #15389). The values are built on first use and attached to the transaction until it ends, by commit or by
+   * rollback ({@code TransactionContext.reset()} releases them). Without a transaction the statement is its own: the statement clock
+   * answers.
    * <p>
    * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
    */
   public static Map<String, Object> getTransactionTime(final CommandContext context) {
-    return transactionClock(context).values();
+    final TransactionContext transaction = outermostActiveTransaction(context);
+    return transaction != null ? transactionClock(context, transaction).values() : statementClock(context).values();
   }
 
-  private static StatementClock transactionClock(final CommandContext context) {
-    final StatementClock statementClock = statementClock(context);
-    final TransactionContext transaction = outermostActiveTransaction(context);
-    if (transaction == null)
-      return statementClock;
+  private static StatementClock transactionClock(final CommandContext context, final TransactionContext transaction) {
     if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
       return clock;
-    // The instant a statement reads is not state it can take back: a failed statement that read it leaves the same transaction
-    // clock behind, which is what the next statement of the transaction has to see
-    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, statementClock);
-    return statementClock;
-  }
-
-  /**
-   * Gives the transaction the clock of the statement that is reading a clock for the first time, unless an earlier statement gave it
-   * one. The instant of the statement clock is read here, before the caller reads whatever it came for, so the transaction instant is
-   * never later than the reading that pinned it, a {@code X.realtime()} one included. Done once per statement clock, so a row-by-row
-   * evaluation of {@code datetime()} pays for a flag and nothing else. A statement outside a transaction has nothing to offer it to,
-   * and nothing is read for it.
-   */
-  private static void offerToTransaction(final CommandContext context, final StatementClock clock) {
-    clock.transactionOffered = true;
-    final TransactionContext transaction = outermostActiveTransaction(context);
-    if (transaction != null && transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) == null) {
-      clock.values();
-      transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
-    }
-  }
-
-  /**
-   * {@code X.realtime()} reads the wall clock at each evaluation and never the statement clock, but it is a clock reading all the
-   * same: the first statement of a transaction to read one of them pins the transaction instant, so a row stamped with
-   * {@code datetime.realtime()} is inside a later {@code WHERE e.at >= datetime.transaction()} (issue #15230).
-   */
-  private static void offerBeforeRealtime(final CommandContext context) {
-    final StatementClock clock = statementClock(context);
-    if (!clock.transactionOffered)
-      offerToTransaction(context, clock);
+    // A statement that read its clock before it began the transaction it runs in (a write opening its own) read an instant before
+    // the begin: the transaction takes it, so it stays the earliest reading of the transaction and the statement's X() and
+    // X.transaction() agree. A transaction with no begin instant (never begun) has nothing else to give: the statement's clock is it
+    final Instant begin = transaction.getBeginInstant();
+    final StatementClock statementClock = statementClock(context);
+    final StatementClock clock;
+    if (begin == null || (statementClock.values != null
+        && ((CypherDateTime) statementClock.values.get("datetime")).getValue().toInstant().isBefore(begin)))
+      clock = statementClock;
+    else
+      clock = new StatementClock(begin.atZone(ZoneOffset.UTC));
+    // The instant is not state a statement can take back: a failed statement that read it leaves the same transaction clock behind,
+    // which is what the next statement of the transaction has to see
+    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
+    return clock;
   }
 
   private static TransactionContext outermostActiveTransaction(final CommandContext context) {
@@ -1547,10 +1553,7 @@ public final class CypherFunctionHelper {
    */
   public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
     return switch (clock) {
-      case REALTIME -> {
-        offerBeforeRealtime(context);
-        yield getRealtimeValue(type);
-      }
+      case REALTIME -> getRealtimeValue(type);
       case TRANSACTION -> getTransactionTime(context).get(type);
       case STATEMENT -> getStatementTime(context).get(type);
     };
@@ -1565,10 +1568,7 @@ public final class CypherFunctionHelper {
   public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
     // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
     return switch (clock) {
-      case REALTIME -> {
-        offerBeforeRealtime(context);
-        yield ZonedDateTime.now(zone);
-      }
+      case REALTIME -> ZonedDateTime.now(zone);
       case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
       case STATEMENT -> getStatementTime(context, zone);
     };
@@ -1582,6 +1582,10 @@ public final class CypherFunctionHelper {
    * {@code CALL { RETURN timestamp() AS a } RETURN timestamp() AS b} could still report two values a tick apart -
    * the reported defect moved one level up (issue #7052). This is the same treatment the command deadline and
    * the label replacements already get in {@code CypherExecutionPlan}.
+   * <p>
+   * A plan with no enclosing statement is a statement starting: that is where it is decided whether it is the first statement of its
+   * transaction, whose statement clock is the transaction clock (issue #15389), so the answer does not depend on when its rows are
+   * read.
    *
    * @param context      the nested plan's context
    * @param outerContext the enclosing statement's context, or {@code null} when there is no enclosing statement
@@ -1589,6 +1593,13 @@ public final class CypherFunctionHelper {
   public static void inheritStatementTime(final CommandContext context, final CommandContext outerContext) {
     if (outerContext != null)
       context.setVariable(STATEMENT_CLOCK_VARIABLE, statementClock(outerContext));
+    else if (context.getDatabase() instanceof DatabaseInternal database && database.statementsBegunInTransaction() == 1) {
+      // The statement starting is the first of its transaction: decided now, so a statement begun before its rows are read does not
+      // make it a later one (issue #15389). Only the first statement of a transaction pays for a holder before reading a clock
+      final StatementClock clock = new StatementClock();
+      clock.firstOfTransaction = true;
+      context.setVariable(STATEMENT_CLOCK_VARIABLE, clock);
+    }
   }
 
   private static StatementClock statementClock(final CommandContext context) {

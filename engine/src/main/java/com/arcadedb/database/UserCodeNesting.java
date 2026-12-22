@@ -76,6 +76,23 @@ public final class UserCodeNesting {
     return outer;
   }
 
+  /** How many functions and triggers the calling thread is running, one inside the other. 0 for none. */
+  public static int current() {
+    return DEPTH.get()[0];
+  }
+
+  /**
+   * Continues on the calling thread the nesting of the thread that handed it the work, as {@link #current} answered it there.
+   *
+   * @return the depth the calling thread had, to give back to {@link #exit}
+   */
+  public static int resume(final int nesting) {
+    final int[] depth = DEPTH.get();
+    final int previous = depth[0];
+    depth[0] = nesting;
+    return previous;
+  }
+
   /**
    * Leaves the level {@link #enter} entered.
    *

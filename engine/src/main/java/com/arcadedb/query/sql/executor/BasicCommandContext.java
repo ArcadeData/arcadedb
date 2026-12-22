@@ -341,7 +341,7 @@ public class BasicCommandContext implements CommandContext {
           final long timeout = getCommandTimeout();
           if (timeout > 0) {
             commandDeadlineDescription = GlobalConfiguration.COMMAND_TIMEOUT.getKey() + " of " + timeout + "ms";
-            commandDeadline = System.currentTimeMillis() + timeout;
+            commandDeadline = StatementTimeouts.deadlineIn(timeout);
           } else
             commandDeadline = Long.MAX_VALUE;
         } else
@@ -349,8 +349,9 @@ public class BasicCommandContext implements CommandContext {
       } else {
         final long timeout = getCommandTimeout();
         // The clock is read here and never again: everything downstream compares against this one instant, so
-        // a statement cannot buy itself more time by nesting.
-        commandDeadline = timeout > 0 ? System.currentTimeMillis() + timeout : Long.MAX_VALUE;
+        // a statement cannot buy itself more time by nesting. The sum saturates: a timeout of Long.MAX_VALUE is a
+        // deadline that never comes, not one already past (issue #15056).
+        commandDeadline = timeout > 0 ? StatementTimeouts.deadlineIn(timeout) : Long.MAX_VALUE;
       }
     }
     return commandDeadline;

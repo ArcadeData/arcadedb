@@ -43,6 +43,7 @@ import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.query.sql.parser.BaseExpression;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -94,6 +95,11 @@ public class OrientDBImporter {
    */
   private static final String                     FIELD_TYPES_ATTRIBUTE           = "@fieldTypes";
   private static final int                        CONCURRENT_MAX_RETRY            = 3;
+  /**
+   * The most entries the RID map is sized for. The expected counts are a sizing hint (the map grows past it), and the map allocates
+   * ten bytes for each expected vertex and each expected edge in one int-sized buffer: the two together must stay below 2^31.
+   */
+  static final int                                MAX_EXPECTED_INDEX_ENTRIES      = Integer.MAX_VALUE / 20;
   private final        File                       file;
   private final        Map<String, OrientDBClass> classes                         = new LinkedHashMap<>();
   private final        Map<String, Long>          totalRecordByType               = new HashMap<>();
@@ -236,6 +242,14 @@ public class OrientDBImporter {
     return new GZIPInputStream(new FileInputStream(file));
   }
 
+  /**
+   * An expected count as the size the RID map takes. A plain {@code (int)} cast wrapped a count past 2^31 into a wrong, possibly
+   * negative, size (issue #15123).
+   */
+  static int expectedIndexEntries(final long expected) {
+    return (int) Math.min(expected, MAX_EXPECTED_INDEX_ENTRIES);
+  }
+
   public Database run() throws IOException, ClassNotFoundException {
     try {
       return runImport();
@@ -300,8 +314,8 @@ public class OrientDBImporter {
       }
     }
 
-    this.compressedRecordsRidMap = new CompressedRID2RIDIndex(database, (int) settings.expectedVertices,
-        (int) settings.expectedEdges);
+    this.compressedRecordsRidMap = new CompressedRID2RIDIndex(database, expectedIndexEntries(settings.expectedVertices),
+        expectedIndexEntries(settings.expectedEdges));
 
     phase = Phase.CREATE_SCHEMA;
     totalAttributesParsed = 0L;
@@ -1786,9 +1800,22 @@ public class OrientDBImporter {
         // that are already defined in a supertype.
         final Property property = t.getOrCreateProperty(entry.getKey(), Type.valueOf(orientdbType), orientdbProperty.ofType);
 
-        if (orientdbProperty.customFields != null)
-          for (Map.Entry<String, Object> customEntry : orientdbProperty.customFields.entrySet())
-            property.setCustomValue(customEntry.getKey(), customEntry.getValue());
+        if (orientdbProperty.customFields != null) {
+          // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
+          if (property instanceof LocalProperty local) {
+            // A refused value does not take the accepted ones with it: they are set, and the first refusal is thrown after them, so
+            // the property keeps what it kept when each value was set on its own
+            final RuntimeException[] refusal = new RuntimeException[1];
+            local.setCustomValues(orientdbProperty.customFields, (key, e) -> {
+              if (refusal[0] == null)
+                refusal[0] = e;
+            });
+            if (refusal[0] != null)
+              throw refusal[0];
+          } else
+            for (Map.Entry<String, Object> customEntry : orientdbProperty.customFields.entrySet())
+              property.setCustomValue(customEntry.getKey(), customEntry.getValue());
+        }
 
         if (orientdbProperty.mandatory != null)
           property.setMandatory(orientdbProperty.mandatory);
