@@ -829,7 +829,7 @@ class VectorSearchCacheTest {
         entriesWhenTight.set(searched.searchCaches().affordableSearchCacheEntries(1, bytesPerEntry, tight, false));
         searchedHeapForABuild.set(searched.searchCaches().availableHeapNetOfSearchCaches(available));
         buildingHeapForItsBuild.set(building.searchCaches().availableHeapNetOfSearchCaches(available));
-        buildingHeapForDeltas.set(building.availableHeapNetOfVectorCaches(available));
+        buildingHeapForDeltas.set(building.deltaBuffer().availableHeapNetOfVectorCaches(available));
       });
 
       assertThat(observed.get()).as("precondition: the build reported progress while its cache was alive").isTrue();
