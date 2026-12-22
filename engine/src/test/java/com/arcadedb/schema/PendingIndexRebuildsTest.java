@@ -965,6 +965,32 @@ class PendingIndexRebuildsTest extends TestHelper {
         .as("the UNIQUE constraint is back").isInstanceOf(DuplicatedKeyException.class);
   }
 
+  /**
+   * {@code REBUILD INDEX} of a definition whose type was dropped and created again under its name discards the definition and creates
+   * nothing: it must say so. It reported the index rebuilt, and no index was there.
+   */
+  @Test
+  void aRebuildIndexOfADiscardedDefinitionFails() throws IOException {
+    docWithTwoIndexes();
+    final JSONObject indexes = new JSONObject();
+    // marked failed, so the open leaves it for the statement instead of discarding it
+    for (final PendingIndexRebuild definition : definitionsOf("Doc"))
+      indexes.put(definition.name(), definition.withFailure("an earlier build failed").toJSON());
+    database.command("sql", "DROP TYPE Doc");
+    database.command("sql", "CREATE DOCUMENT TYPE Doc");
+    database.command("sql", "CREATE PROPERTY Doc.k STRING");
+    database.command("sql", "CREATE PROPERTY Doc.v STRING");
+    writePendingOnDisk(new JSONObject().put("version", PendingIndexRebuilds.VERSION).put("indexes", indexes));
+    database = factory.open();
+    assertThat(localSchema().getPendingIndexRebuild("Doc[k]")).isNotNull();
+
+    assertThatThrownBy(() -> database.command("sql", "REBUILD INDEX `Doc[k]`").close()).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("Doc[k]").hasMessageContaining("discarded");
+
+    assertThat(localSchema().getPendingIndexRebuild("Doc[k]")).as("the stale definition stays discarded").isNull();
+    assertThat(localSchema().getType("Doc").getAllIndexes(false)).as("nothing attached to the new type").isEmpty();
+  }
+
   /** The same type keeps its definitions through a rename: its buckets are the ones they name. */
   @Test
   void aRenamedTypeKeepsItsDefinitionsAcrossAReopen() {

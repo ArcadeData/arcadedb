@@ -2470,8 +2470,10 @@ public class LocalSchema implements Schema {
         continue;
 
       // A TYPE OF THE NAME THAT IS NOT THE ONE THE DEFINITION WAS TAKEN FROM (DROPPED AND CREATED AGAIN BY A VERSION THAT KEEPS THE
-      // DEFINITIONS WITHOUT READING THEM): ITS INDEX, A UNIQUE CONSTRAINT MAYBE, IS NOT THE NEW TYPE'S
-      if (existsType(latest.typeName()) && !latest.isOfType(getType(latest.typeName()))) {
+      // DEFINITIONS WITHOUT READING THEM): ITS INDEX, A UNIQUE CONSTRAINT MAYBE, IS NOT THE NEW TYPE'S. ONE LOOKUP, WHICH A CONCURRENT
+      // DROP TYPE CANNOT MAKE THROW: A TYPE GONE IS THE CASE OF NO TYPE, AND THE OTHER DEFINITIONS ARE TRIED ALL THE SAME
+      final LocalDocumentType currentType = getTypeOrNull(latest.typeName());
+      if (currentType != null && !latest.isOfType(currentType)) {
         LogManager.instance().log(this, Level.WARNING,
             "The index '%s' that a truncate dropped is not created again and its definition is discarded: the type '%s' is not the one it "
                 + "was taken from, which was dropped, and a type of the same name created since", null, latest.name(), latest.typeName());
@@ -2587,9 +2589,15 @@ public class LocalSchema implements Schema {
     final RuntimeException failure = rebuildPendingIndexes(candidate -> candidate.name().equals(indexName), buildSettings);
     if (failure != null)
       throw failure;
-    if (lookupIndex(indexName) == null && getPendingIndexRebuild(indexName) != null)
-      throw new SchemaException("The index '" + indexName + "' was not created: the TRUNCATE TYPE running on type '"
-          + definition.typeName() + "' creates it when it ends");
+    if (lookupIndex(indexName) == null && replacingIndex(definition) == null) {
+      if (getPendingIndexRebuild(indexName) != null)
+        throw new SchemaException("The index '" + indexName + "' was not created: the TRUNCATE TYPE running on type '"
+            + definition.typeName() + "' creates it when it ends");
+      // the definition is gone and no index took its place: discarded, its type not the one it was taken from
+      throw new SchemaException("The index '" + indexName + "' was not created and its definition is discarded: the type '"
+          + definition.typeName() + "' is not the one it was taken from (it was dropped and a type of the same name created since). "
+          + "Create the index again with CREATE INDEX if the new type needs it");
+    }
     return true;
   }
 
@@ -2676,7 +2684,7 @@ public class LocalSchema implements Schema {
     changePendingIndexRebuilds(pending -> pending.removeReplacedBy(definition -> {
       if (!definition.typeName().equals(index.getTypeName()) || !definition.propertyNames().equals(index.getPropertyNames()))
         return false;
-      final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
+      final LocalDocumentType type = getTypeOrNull(definition.typeName());
       return type != null && type.getIndexByProperties(definition.propertyNames(), definition.indexType()) == index;
     }));
   }
@@ -2693,7 +2701,7 @@ public class LocalSchema implements Schema {
 
   /** The index of the family of {@code definition} its type holds on its properties, the one a create would be refused for, or null. */
   private TypeIndex replacingIndex(final PendingIndexRebuild definition) {
-    final LocalDocumentType type = existsType(definition.typeName()) ? getType(definition.typeName()) : null;
+    final LocalDocumentType type = getTypeOrNull(definition.typeName());
     return type != null ? type.getIndexByProperties(definition.propertyNames(), definition.indexType()) : null;
   }
 
