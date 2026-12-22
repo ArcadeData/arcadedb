@@ -118,6 +118,7 @@ test("a failed save in the record editor shows the server's error as text, not a
   const code = [
     extractFn(utilsSrc, "escapeHtml"),
     extractFn(utilsSrc, "quoteSqlName"),
+    extractFn(utilsSrc, "globalErrorNotification"),
     extractFn(utilsSrc, "globalNotifyError"),
     extractFn(editorSrc, "recordEditorDisplayValue"),
     extractFn(editorSrc, "recordEditorSqlValue"),

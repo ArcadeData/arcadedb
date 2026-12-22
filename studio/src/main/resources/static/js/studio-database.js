@@ -220,6 +220,7 @@ function handleSessionExpired() {
   clearSession();
   globalCredentials = null;
   globalUsername = null;
+  resetQueryTabs();
 
   $("#studioPanel").hide();
   $("#welcomePanel").hide();
@@ -364,6 +365,8 @@ function logout() {
           clearSession();
           globalCredentials = null;
           globalUsername = null;
+          // Nothing of this user's results stays for the next login
+          resetQueryTabs();
 
           // Show login page and hide studio panel
           $("#studioPanel").hide();
@@ -2306,6 +2309,7 @@ function saveCurrentQuery() {
     queries.unshift({ name: name.trim(), l: language, c: command, d: database });
     storeSavedQueries(queries);
     populateSavedQueriesPanel();
+    queryTabMarkClean();
     globalNotify("Saved", "Query saved as '" + name.trim() + "'", "success");
   });
 }
@@ -2316,6 +2320,7 @@ function loadSavedQuery(index) {
   if (!q) return;
   if (q.l) setEditorLanguage(q.l);
   editor.setValue(q.c || "");
+  queryTabMarkClean();
   globalActivateTab("tab-query");
   editor.focus();
 }
@@ -2456,6 +2461,7 @@ function loadHistoryEntry(index) {
   if (!q) return;
   if (q.l) setEditorLanguage(q.l);
   editor.setValue(q.c || "");
+  queryTabMarkClean();
   globalActivateTab("tab-query");
   editor.focus();
 }
@@ -3220,10 +3226,14 @@ function applyDefaultLabel(value) {
  * Renders the number of returned rows, flagging a response the server cut short at its row limit so a partial
  * result cannot be read as a complete one (issue #5711).
  */
-function renderResultCount(data, count) {
+function resultCountHtml(data, count) {
   if (data.truncated === true)
-    $("#result-num").html(count + ' <span class="text-warning" title="More rows matched: raise the limit to see them.">(truncated)</span>');
-  else $("#result-num").html(count);
+    return count + ' <span class="text-warning" title="More rows matched: raise the limit to see them.">(truncated)</span>';
+  return String(count);
+}
+
+function renderResultCount(data, count) {
+  $("#result-num").html(resultCountHtml(data, count));
 }
 
 function browseType(typeName) {
@@ -3247,7 +3257,9 @@ function browseType(typeName) {
     return;
   }
 
-  $("#executeSpinner").show();
+  const run = queryRunStart();
+  // The canvas this browse was asked from: the answer is added to that canvas or to none
+  const canvas = globalCy;
 
   jQuery.ajax({
     type: "POST",
@@ -3255,24 +3267,41 @@ function browseType(typeName) {
     data: JSON.stringify({ language: "sql", command: query, limit: limit, serializer: "studio" }),
     beforeSend: function(xhr) { xhr.setRequestHeader("Authorization", globalCredentials); }
   }).done(function(data) {
-    $("#executeSpinner").hide();
+    const tab = queryRunOwner(queryTabs, run);
+    if (tab == null) return;
+
+    if (tab.id !== queryTabs.activeId) {
+      // The tab is not showing, so there is no canvas to append to: say so instead of replacing what it kept
+      queryTabNotify(tab, "Browse", "The result of " + query + " arrived after you left this tab and was not added to its graph. Run it again here.", "warning");
+      return;
+    }
+
     $("#resultJson").val(JSON.stringify(data, null, 2));
 
-    if (globalCy != null && globalResultset != null && data.result.vertices.length > 0) {
+    if (canvas != null && globalCy === canvas && globalResultset != null && data.result.vertices.length > 0) {
       reportAppendResult(appendToGraph(data.result));
       $("#result-num").html(globalResultset.vertices.length + " vertices, " + globalTotalEdges + " edges");
     } else {
-      globalResultset = data.result;
-      globalCy = null;
-      renderResultCount(data, data.result.records.length);
+      queryResultStore(tab, {
+        result: data.result,
+        countHtml: resultCountHtml(data, data.result.records.length),
+        elapsed: $("#result-elapsed").html(),
+        json: JSON.stringify(data, null, 2),
+        explainText: $("#resultExplain").val(),
+        explainPlan: globalExplainPlan,
+        profileData: tab.profileData,
+      });
       renderGraph();
     }
 
     $("#inputGraphSearch").val("");
     graphFinderReset();
   }).fail(function(jqXHR) {
-    $("#executeSpinner").hide();
-    globalNotifyError(jqXHR.responseText);
+    const tab = queryRunOwner(queryTabs, run);
+    if (tab == null) return;
+    queryTabNotifyError(tab, jqXHR.responseText);
+  }).always(function() {
+    queryRunFinish(run);
   });
 }
 
@@ -3377,6 +3406,8 @@ function executeCommand(language, query) {
   if (escapeHtml(query) == "") return;
 
   globalActivateTab("tab-query");
+  // Run, so in the history: the text is not an unrun draft any more
+  queryTabMarkClean();
 
   let activeTab = $("#tabs-command .active").attr("id");
   if (vecModeForLanguage(language) != null) executeSearchCommand();
@@ -3408,17 +3439,26 @@ function executeCommand(language, query) {
 // poll the server's progress endpoint and render a small progress bar below the editor toolbar.
 // #commandProgress is a static placeholder in query.html, kept outside the circular run button so its
 // label/bar never overflow into it (it previously overlapped the button, see issue report).
-let globalCommandProgressTimer = null;
-
-function startCommandProgressMonitor(database, command) {
+// The timer and the progress belong to the run's tab: another tab showing never sees them, and a closed tab or a
+// newer run of the same tab stops them.
+function startCommandProgressMonitor(database, command, run) {
   // The maintenance commands that publish live progress in the operation registry (issues #5372, #5376).
   if (!/^\s*(check\s+database|rebuild\s+index|compact\s+index|backup\s+database|import\s+database)/i.test(command)) return;
 
-  stopCommandProgressMonitor();
+  const tab = queryRunOwner(queryTabs, run);
+  if (tab == null) return;
 
-  $("#commandProgress").show();
+  stopCommandProgressMonitor(tab);
 
-  globalCommandProgressTimer = setInterval(function () {
+  tab.progress = { label: "", width: "0%" };
+  if (tab.id === queryTabs.activeId) queryRunPaint(tab);
+
+  tab.progressTimer = setInterval(function () {
+    if (queryRunOwner(queryTabs, run) == null) {
+      stopCommandProgressMonitor(tab);
+      return;
+    }
+
     jQuery
       .ajax({
         type: "GET",
@@ -3428,6 +3468,7 @@ function startCommandProgressMonitor(database, command) {
         },
       })
       .done(function (data) {
+        if (queryRunOwner(queryTabs, run) == null) return;
         if (data.result == null || data.result.length == 0) return;
 
         // Deliberate limitation: only the oldest running operation is rendered (the endpoint returns all).
@@ -3435,25 +3476,25 @@ function startCommandProgressMonitor(database, command) {
         let pct = op.percentage >= 0 ? op.percentage : null;
         let label = escapeHtml(op.operation) + " [step " + op.stepIndex + "/" + op.totalSteps + "] " + escapeHtml(op.stepName) + (pct != null ? " - " + pct + "%" : "");
 
-        $("#commandProgressLabel").html(label);
-        $("#commandProgressBar").css("width", (pct != null ? pct : 100) + "%");
+        tab.progress = { label: label, width: (pct != null ? pct : 100) + "%" };
+        if (tab.id === queryTabs.activeId) queryRunPaint(tab);
       })
       .fail(function () {
         // The endpoint is unavailable (older server, auth change, network): stop polling instead of firing
         // a failing request every second until the command completes.
-        stopCommandProgressMonitor();
+        stopCommandProgressMonitor(tab);
       });
   }, 1000);
 }
 
-function stopCommandProgressMonitor() {
-  if (globalCommandProgressTimer != null) {
-    clearInterval(globalCommandProgressTimer);
-    globalCommandProgressTimer = null;
+function stopCommandProgressMonitor(tab) {
+  if (tab == null) return;
+  if (tab.progressTimer != null) {
+    clearInterval(tab.progressTimer);
+    tab.progressTimer = null;
   }
-  $("#commandProgress").hide();
-  $("#commandProgressLabel").html("");
-  $("#commandProgressBar").css("width", "0%");
+  tab.progress = null;
+  if (tab.id === queryTabs.activeId) queryRunPaint(tab);
 }
 
 function executeCommandTable() {
@@ -3468,8 +3509,8 @@ function executeCommandTable() {
 
   let origin = queryErrorOrigin(command);
   queryErrorClear();
-  $("#executeSpinner").show();
-  startCommandProgressMonitor(database, command);
+  const run = queryRunStart();
+  startCommandProgressMonitor(database, command, run);
 
   let beginTime = new Date();
 
@@ -3489,29 +3530,47 @@ function executeCommandTable() {
       },
     })
     .done(function (data) {
-      let elapsed = new Date() - beginTime;
-      $("#result-elapsed").html(elapsed);
+      // The answer belongs to the tab that asked, which may have been closed, run again or left since
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
 
-      renderResultCount(data, data.result.records.length);
-      $("#resultJson").val(JSON.stringify(data, null, 2));
-      $("#resultExplain").val(data.explain != null ? data.explain : "No profiler data found");
+      queryResultStore(tab, queryCommandResultParts(data, new Date() - beginTime));
 
-      globalExplainPlan = data.explainPlan || null;
-      renderFlameGraph(globalExplainPlan, data.profile || null);
-
-      globalResultset = data.result;
-      globalCy = null;
-      renderTable();
-      queryChartResultChanged();
-      splitViewResultChanged();
+      if (tab.id === queryTabs.activeId) {
+        renderTable();
+        queryChartResultChanged();
+        splitViewResultChanged();
+      }
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      queryErrorShow(jqXHR.responseText, command, origin);
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
+      if (tab.id === queryTabs.activeId) queryErrorShow(jqXHR.responseText, command, origin);
+      else queryTabNotifyError(tab, jqXHR.responseText);
     })
     .always(function (data) {
-      $("#executeSpinner").hide();
-      stopCommandProgressMonitor();
+      queryRunFinish(run);
     });
+}
+
+/** What a command's response leaves in its tab: the result and the texts of the Json and Explain views. */
+function queryCommandResultParts(data, elapsed) {
+  return {
+    result: data.result,
+    countHtml: resultCountHtml(data, data.result.records.length),
+    elapsed: String(elapsed),
+    json: JSON.stringify(data, null, 2),
+    explainText: data.explain != null ? data.explain : "No profiler data found",
+    explainPlan: data.explainPlan || null,
+    profileData: data.profile || null,
+  };
+}
+
+/** The result view a graph command's answer lands on: the chart stays, rows with no vertices go to the table, the rest to the graph. */
+function queryGraphAnswerView(currentView, result) {
+  if (currentView == "tab-chart-sel") return currentView;
+  if (result.vertices.length == 0 && result.records.length > 0) return "tab-table-sel";
+  return "tab-graph-sel";
 }
 
 function executeCommandGraph() {
@@ -3527,8 +3586,8 @@ function executeCommandGraph() {
 
   let origin = queryErrorOrigin(command);
   queryErrorClear();
-  $("#executeSpinner").show();
-  startCommandProgressMonitor(database, command);
+  const run = queryRunStart();
+  startCommandProgressMonitor(database, command, run);
 
   let beginTime = new Date();
 
@@ -3548,20 +3607,18 @@ function executeCommandGraph() {
       },
     })
     .done(function (data) {
-      let elapsed = new Date() - beginTime;
-      $("#result-elapsed").html(elapsed);
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
 
-      renderResultCount(data, data.result.records.length);
-      $("#resultJson").val(JSON.stringify(data, null, 2));
-      $("#resultExplain").val(data.explain != null ? data.explain : "No profiler data found");
+      queryResultStore(tab, queryCommandResultParts(data, new Date() - beginTime));
 
-      globalExplainPlan = data.explainPlan || null;
-      renderFlameGraph(globalExplainPlan, data.profile || null);
+      if (tab.id !== queryTabs.activeId) {
+        // Not showing: the tab will show it on the view the answer belongs to, built when it is activated
+        tab.view = queryGraphAnswerView(tab.view, data.result);
+        return;
+      }
 
-      globalResultset = data.result;
-      globalCy = null;
-
-      let activeTab = $("#tabs-command .active").attr("id");
+      let activeTab = queryCurrentView();
 
       if (activeTab == "tab-chart-sel") queryChartResultChanged();
       else if (data.result.vertices.length == 0 && data.result.records.length > 0) {
@@ -3579,11 +3636,13 @@ function executeCommandGraph() {
       graphFinderReset();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      queryErrorShow(jqXHR.responseText, command, origin);
+      const tab = queryRunOwner(queryTabs, run);
+      if (tab == null) return;
+      if (tab.id === queryTabs.activeId) queryErrorShow(jqXHR.responseText, command, origin);
+      else queryTabNotifyError(tab, jqXHR.responseText);
     })
     .always(function (data) {
-      $("#executeSpinner").hide();
-      stopCommandProgressMonitor();
+      queryRunFinish(run);
     });
 }
 

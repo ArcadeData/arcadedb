@@ -182,12 +182,14 @@ function renderGraph() {
     },
   });
 
+  // Each query tab keeps its own canvas element: this one replaces the active tab's previous canvas
   globalCy = cytoscape({
-    container: $("#graph"),
+    container: queryGraphContainer(),
     elements: elements,
     style: styles,
     maxZoom: 2.0,
   });
+  queryGraphRegister(globalCy);
 
   initGraph();
   graphFilterReset();
@@ -1245,6 +1247,10 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
 
   let beginTime = new Date();
 
+  // The canvas this expansion was asked from: the answer is added to that canvas or to none, never to whatever
+  // another query tab put on the page since
+  const canvas = globalCy;
+
   jQuery
     .ajax({
       type: "POST",
@@ -1260,6 +1266,10 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
       },
     })
     .done(function (data) {
+      if (globalCy !== canvas) {
+        globalNotify("Expand", "The neighbours of " + String(rid) + " arrived after the canvas they were asked for was left, and were not added.", "warning");
+        return;
+      }
       globalCy.startBatch();
 
       let reachedMax = false;
@@ -1408,6 +1418,8 @@ function expandNodePrompt(rid) {
   }
 
   const database = getCurrentDatabase();
+  // The canvas the picker was opened from: what is chosen is added to that canvas or to none
+  const canvas = globalCy;
   const counts = { out: null, in: null };
   // Told apart from "answered, and the answer was no edges": both end up as an empty array, and the picker's
   // empty state says "this node has no connections", which contradicts the error toast that just fired. What
@@ -1459,13 +1471,13 @@ function expandNodePrompt(rid) {
         // Nothing was learned in either direction. The two toasts have already said why; a picker reporting
         // "no connections" on top of them would be the one statement that is not true.
         if (failed.out && failed.in) return;
-        showExpandNodeModal(safeRid, counts.out, counts.in);
+        showExpandNodeModal(safeRid, counts.out, counts.in, canvas);
       });
   });
 }
 
 /** The picker itself: one row per (direction, edge type) with its edge count, plus a ceiling. */
-function showExpandNodeModal(rid, outRows, inRows) {
+function showExpandNodeModal(rid, outRows, inRows, canvas) {
   if (outRows.length === 0 && inRows.length === 0) {
     globalNotify("Expand", "This node has no connections to expand", "info");
     return;
@@ -1530,6 +1542,11 @@ function showExpandNodeModal(rid, outRows, inRows) {
     const limit = parseInt($("#expandNodeLimit").val(), 10);
     if (!(limit > 0)) {
       globalNotify("Expand", "Max elements must be at least 1", "info");
+      return;
+    }
+
+    if (globalCy !== canvas) {
+      globalNotify("Expand", "The canvas this was opened from is not the one showing, so nothing was added.", "warning");
       return;
     }
 

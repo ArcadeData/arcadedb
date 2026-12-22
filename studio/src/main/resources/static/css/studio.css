@@ -5544,4 +5544,119 @@ body.col-resizing * {
 .graph-path-rid {
   font-family: monospace;
   font-size: 0.8rem;
+
+/* Query tabs: a strip above the editor */
+.query-tab-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 8px 0 8px;
+  border-bottom: 1px solid var(--border-main);
+}
+
+.query-tab-list {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  gap: 2px;
+}
+
+.query-tab {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 260px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  background-color: var(--bg-reference);
+}
+
+.query-tab.active {
+  border-color: var(--border-main);
+  background-color: var(--bg-card);
+  box-shadow: inset 0 2px 0 #00aeee;
+}
+
+.query-tab-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 4px 6px 12px;
+  border: none;
+  background: none;
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.query-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.query-tab-dirty {
+  color: var(--text-warning);
+  font-size: 0.6rem;
+}
+
+.query-tab-running {
+  color: #00aeee;
+  font-size: 0.75rem;
+}
+
+.query-tab-action {
+  padding: 4px 5px;
+  border: none;
+  background: none;
+  color: var(--text-faint);
+  font-size: 0.7rem;
+  opacity: 0.45;
+  cursor: pointer;
+}
+
+.query-tab:hover .query-tab-action,
+.query-tab.active .query-tab-action,
+.query-tab:focus-within .query-tab-action {
+  opacity: 1;
+}
+
+.query-tab-action:hover {
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.query-tab-rename-input {
+  width: 150px;
+  padding: 0 4px;
+  font-size: 0.85rem;
+}
+
+.query-tab-new {
+  flex: 0 0 auto;
+  margin-bottom: 2px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.query-tab-new:hover {
+  background-color: var(--bg-reference);
+}
+
+/* Each query tab keeps its own graph canvas inside #graph; the others stay hidden */
+.query-graph-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.query-graph-canvas[hidden] {
+  display: none;
 }

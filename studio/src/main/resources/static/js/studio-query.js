@@ -52,6 +52,7 @@ function historyPrevious() {
     setEditorLanguage(q.l);
     editor.setValue(q.c);
     editor.setCursor(editor.lineCount(), 0);
+    queryTabMarkClean();
   }
 }
 
@@ -64,6 +65,7 @@ function historyNext() {
     setEditorLanguage(q.l);
     editor.setValue(q.c);
     editor.setCursor(editor.lineCount(), 0);
+    queryTabMarkClean();
   } else {
     historyNavIndex = -1;
     editor.setValue(historyNavBuffer);
@@ -108,10 +110,7 @@ function initQuery() {
   $('a[data-toggle="tab"]').on("shown.bs.tab", function (e) {
     let activeTab = $("#tabs-command .active").attr("id");
     let keepTable = splitViewConsumeKeepTable();
-    if (activeTab == "tab-table-sel") {
-      if (!keepTable) renderTable();
-    } else if (activeTab == "tab-graph-sel" && globalCy == null) renderGraph();
-    else if (activeTab == "tab-chart-sel") renderQueryChart();
+    if (!(activeTab == "tab-table-sel" && keepTable)) queryViewRender(activeTab);
 
     updateGraphAppendButton();
     if ($(e.target).closest("#tabs-command").length > 0 && activeTab != null)
@@ -232,6 +231,9 @@ function renderCodeEditor() {
   editor.on("change", function () {
     queryErrorClear();
     vecLoadFormFromEditor();
+    // The dot on the tab that has an edit not yet run or saved
+    const tab = queryActiveTab();
+    if (tab != null && !queryTabs.restoring) queryTabsRefreshBadges(tab);
   });
 
   editor.on("inputRead", function (cm, event) {
@@ -248,6 +250,9 @@ function renderCodeEditor() {
   });
 
   setTimeout(function () { editor.refresh(); }, 1);
+
+  // A new editor is a new session: login, and every login after a logout, starts from a blank Query 1
+  resetQueryTabs();
 }
 
 // Keyboard exit from the query editor (issue #15381, WCAG 2.1.2 "No Keyboard Trap"). Tab indents inside the editor,
@@ -436,3 +441,693 @@ function queryErrorShow(responseText, command, origin) {
   $("#queryError").show();
   queryErrorMarkEditor(failure, origin, command);
 }
+
+// ===== Named query tabs =====
+//
+// Each tab is an independent investigation: its own draft (a CodeMirror document, so its undo history too), language,
+// limit and profiling choice, and its own result with the view it was left on (table search, order and page, chart
+// choices, graph canvas with its pins, selection, pan and zoom, graph search). Switching back restores all of it from
+// memory without running anything. Results live in memory for the current login and database only: a login, a logout
+// or another database starts again from a blank "Query 1".
+//
+// A response belongs to the tab that asked for it. Every run is stamped { session, tabId, runId } when it is
+// dispatched, and the stamp is checked when the response arrives: a closed tab, a newer run of the same tab or a
+// session that has ended since all mean "ignore". A response for a tab that is not showing is stored in that tab and
+// rendered when it is activated; it never paints into the tab that is.
+//
+// The rules above are plain functions over a state object (studio/test/query-tabs.test.js); the DOM functions below
+// them only move the shared editor, result views and canvas between that state and the page.
+
+var QUERY_TAB_NAME_MAX = 60;
+
+/** The tabs of one session: in strip order, by id, and which one is showing. */
+function queryTabsCreateState() {
+  return { session: 0, nextId: 1, order: [], byId: {}, activeId: null, database: null, restoring: false };
+}
+
+/** A blank tab. The canvas, table and chart parts are filled in as the tab is used. */
+function queryTabNew(id, doc) {
+  return {
+    id: id,
+    name: "Query " + id,
+    doc: doc,
+    cleanGeneration: doc.changeGeneration(true),
+    language: "sql",
+    limit: "20",
+    profile: false,
+    historyIndex: -1,
+    historyBuffer: "",
+    runId: 0,
+    running: false,
+    progressTimer: null,
+    progress: null,
+    pending: [],
+    result: null,
+    explainPlan: null,
+    profileData: null,
+    countHtml: "",
+    elapsed: "",
+    json: "",
+    explainText: "",
+    chart: { spec: null, signature: "", type: "line" },
+    table: { search: "", order: [], page: 0 },
+    graph: { cy: null, el: null, ridMap: {}, totalEdges: 0, search: "", layout: null, statusHtml: "" },
+    view: "tab-table-sel",
+  };
+}
+
+/** Adds a tab at the end of the strip. `makeDoc()` supplies its document. Ids only grow within a session. */
+function queryTabsAdd(state, makeDoc) {
+  const tab = queryTabNew(state.nextId++, makeDoc());
+  state.order.push(tab.id);
+  state.byId[tab.id] = tab;
+  return tab;
+}
+
+/** What the user typed as a name: trimmed and cut to the length the strip can show; a blank keeps the current name. */
+function queryTabName(text, current) {
+  const name = text == null ? "" : String(text).trim();
+  return name === "" ? current : name.substring(0, QUERY_TAB_NAME_MAX);
+}
+
+/** An edit since the text was last run, saved or loaded from the history or the saved queries. */
+function queryTabIsDirty(tab) {
+  return !tab.doc.isClean(tab.cleanGeneration);
+}
+
+/** Takes a tab out of the strip. Returns { removed, successor } (the right neighbour, else the left, else null), or null. */
+function queryTabsRemove(state, id) {
+  const index = state.order.indexOf(id);
+  if (index < 0) return null;
+
+  const removed = state.byId[id];
+  state.order.splice(index, 1);
+  delete state.byId[id];
+  const successor = state.order.length === 0 ? null : index < state.order.length ? state.order[index] : state.order[index - 1];
+  return { removed: removed, successor: successor };
+}
+
+/**
+ * Ends the session: every tab is handed back (so its canvas, timers and results can be released) and the next tab is
+ * Query 1 again. Every run of the old session stops owning anything, whatever ids the next session hands out.
+ */
+function queryTabsReset(state, database) {
+  const dropped = state.order.map(function (id) {
+    return state.byId[id];
+  });
+  state.session++;
+  state.nextId = 1;
+  state.order = [];
+  state.byId = {};
+  state.activeId = null;
+  state.database = database;
+  return dropped;
+}
+
+/** Stamps a run of a tab: { session, tabId, runId }, or null when there is no such tab. A newer run supersedes older ones. */
+function queryRunBegin(state, tabId) {
+  const tab = state.byId[tabId];
+  if (tab == null) return null;
+  tab.runId++;
+  tab.running = true;
+  return { session: state.session, tabId: tabId, runId: tab.runId };
+}
+
+/** The tab a response belongs to, or null when it must be ignored (session ended, tab closed, run superseded). */
+function queryRunOwner(state, run) {
+  if (run == null || run.session !== state.session) return null;
+  const tab = state.byId[run.tabId];
+  return tab != null && tab.runId === run.runId ? tab : null;
+}
+
+/** A run is over (answered or failed): marks its tab idle, unless the run no longer owns it. Returns the tab or null. */
+function queryRunEnd(state, run) {
+  const tab = queryRunOwner(state, run);
+  if (tab != null) tab.running = false;
+  return tab;
+}
+
+/**
+ * Closes a tab, asking first when it holds a draft that was neither run nor saved. Answering no changes nothing. The
+ * hooks do what the page does: confirmDiscard(tab, proceed), dispose(tab), activate(id) and createBlank().
+ */
+function queryTabsClose(state, id, hooks) {
+  const tab = state.byId[id];
+  if (tab == null) return;
+
+  const close = function () {
+    const result = queryTabsRemove(state, id);
+    if (result == null) return;
+    hooks.dispose(result.removed);
+    if (state.activeId !== id) return;
+    state.activeId = null;
+    if (result.successor != null) hooks.activate(result.successor);
+    else hooks.createBlank();
+  };
+
+  if (queryTabIsDirty(tab)) hooks.confirmDiscard(tab, close);
+  else close();
+}
+
+/**
+ * Another database was picked: the tabs and results belong to the old one, so they go. When a tab holds a draft that
+ * was neither run nor saved the user is asked first, with the tabs named; answering no puts the old database back and
+ * leaves everything as it was. Picking the database that is already open does nothing. The hooks do what the page
+ * does: confirmDiscard(names, proceed, cancel), reset() and revert(previousDatabase).
+ */
+function queryTabsSwitchDatabase(state, database, hooks) {
+  if (!database || database === state.database) return;
+  // The tabs were opened before any database was picked: nothing ran, so the first pick is theirs, not a switch
+  if (state.database == null) {
+    state.database = database;
+    return;
+  }
+
+  const drafts = [];
+  for (let i = 0; i < state.order.length; i++) {
+    const tab = state.byId[state.order[i]];
+    if (queryTabIsDirty(tab)) drafts.push(tab.name);
+  }
+  if (drafts.length === 0) {
+    hooks.reset();
+    return;
+  }
+
+  const previous = state.database;
+  hooks.confirmDiscard(drafts, hooks.reset, function () {
+    hooks.revert(previous);
+  });
+}
+
+// ----- The page side -----
+
+var queryTabs = queryTabsCreateState();
+
+function queryActiveTab() {
+  return queryTabs.byId[queryTabs.activeId] || null;
+}
+
+function queryTabsRestoring() {
+  return queryTabs.restoring;
+}
+
+/** The shared view a tab is showing: the id of the result view (Table, Graph, Chart, Json, Explain). */
+function queryCurrentView() {
+  return $("#tabs-command .active").attr("id");
+}
+
+function queryNewDoc() {
+  return new CodeMirror.Doc("", getEditorMode());
+}
+
+// ----- Strip -----
+
+function queryTabsRenderStrip() {
+  const $list = $("#queryTabList").empty();
+  for (let i = 0; i < queryTabs.order.length; i++) {
+    const tab = queryTabs.byId[queryTabs.order[i]];
+    const active = tab.id === queryTabs.activeId;
+    const $chip = $("<div>", { class: "query-tab" + (active ? " active" : ""), "data-tab-id": tab.id });
+
+    const $name = $("<button>", {
+      type: "button",
+      role: "tab",
+      class: "query-tab-name",
+      "aria-selected": active ? "true" : "false",
+      tabindex: active ? "0" : "-1",
+      title: tab.name,
+    });
+    $name.attr("data-on-click", "activateQueryTab").attr("data-args", JSON.stringify([tab.id]));
+    $name.append($("<span>", { class: "query-tab-label" }).text(tab.name));
+    $name.append($("<i>", { class: "fa fa-spinner fa-spin query-tab-running", "aria-hidden": "true", title: "Running" }).prop("hidden", !tab.running));
+    $name.append($("<span>", { class: "query-tab-dirty", title: "Not run or saved", "aria-label": "has changes that were not run or saved" }).text("\u25CF").prop("hidden", !queryTabIsDirty(tab)));
+    $chip.append($name);
+
+    const $rename = $("<button>", { type: "button", class: "query-tab-action", title: "Rename", "aria-label": "Rename " + tab.name });
+    $rename.attr("data-on-click", "renameQueryTab").attr("data-args", JSON.stringify([tab.id])).append($("<i>", { class: "fa fa-pen", "aria-hidden": "true" }));
+    $chip.append($rename);
+
+    const $close = $("<button>", { type: "button", class: "query-tab-action", title: "Close", "aria-label": "Close " + tab.name });
+    $close.attr("data-on-click", "closeQueryTab").attr("data-args", JSON.stringify([tab.id])).append($("<i>", { class: "fa fa-times", "aria-hidden": "true" }));
+    $chip.append($close);
+
+    $list.append($chip);
+  }
+}
+
+/** The dirty dot and the running spinner of one tab, without rebuilding the strip (this runs on every keystroke). */
+function queryTabsRefreshBadges(tab) {
+  const $chip = $("#queryTabList .query-tab[data-tab-id='" + tab.id + "']");
+  $chip.find(".query-tab-dirty").prop("hidden", !queryTabIsDirty(tab));
+  $chip.find(".query-tab-running").prop("hidden", !tab.running);
+}
+
+// ----- Moving the shared page between tabs -----
+
+/** Where the table was left: the search text, the order and the page. */
+function queryTableCapture() {
+  if (!$.fn.dataTable.isDataTable("#result")) return { search: "", order: [], page: 0 };
+  const dt = $("#result").DataTable();
+  return { search: dt.search(), order: dt.order(), page: dt.page() };
+}
+
+/** Puts the table back where the active tab left it; run after the table was rebuilt from the tab's result. */
+function queryTableApply(state) {
+  if (!$.fn.dataTable.isDataTable("#result")) return;
+  const dt = $("#result").DataTable();
+  if (state.search) dt.search(state.search);
+  if (state.order && state.order.length > 0) dt.order(state.order);
+  dt.draw(false);
+  if (state.page > 0) dt.page(state.page).draw("page");
+}
+
+/** Rebuilds the Table view from the active tab's result, then restores its search, order and page. */
+function queryRenderTable() {
+  // A tab with no result must not show the rows of the tab before it
+  if (globalResultset == null && $.fn.dataTable.isDataTable("#result")) {
+    $("#result").DataTable().destroy();
+    $("#result").empty();
+  }
+  renderTable();
+  const tab = queryActiveTab();
+  if (tab != null && globalResultset != null && globalResultset.records.length > 0) queryTableApply(tab.table);
+}
+
+/** The Graph view was shown: build the canvas for the result, or wake the one this tab kept. */
+function queryShowGraph() {
+  if (globalCy == null) {
+    renderGraph();
+    return;
+  }
+  if (queryTabs.graphResume) {
+    queryTabs.graphResume = false;
+    globalCy.resize();
+    physicsSync();
+  }
+}
+
+/** Renders the view that is showing, from the active tab's state. */
+function queryViewRender(view) {
+  if (view == "tab-table-sel") queryRenderTable();
+  else if (view == "tab-graph-sel") queryShowGraph();
+  else if (view == "tab-chart-sel") renderQueryChart();
+}
+
+/** Gives the active tab the canvas element renderGraph() will draw into, releasing the one it had. */
+function queryGraphContainer() {
+  const tab = queryActiveTab();
+  if (tab == null) return $("#graph");
+  queryGraphRelease(tab);
+  const el = document.createElement("div");
+  el.className = "query-graph-canvas";
+  document.getElementById("graph").appendChild(el);
+  tab.graph.el = el;
+  return $(el);
+}
+
+/** renderGraph() built a canvas: it belongs to the active tab, which now keeps it. */
+function queryGraphRegister(cy) {
+  const tab = queryActiveTab();
+  if (tab != null) tab.graph.cy = cy;
+}
+
+/** Destroys a tab's canvas (a new result replaced it, or the tab closed) and forgets what went with it. */
+function queryGraphRelease(tab) {
+  if (tab.graph.cy != null) {
+    if (globalCy === tab.graph.cy) {
+      physicsStop();
+      globalCy = null;
+    }
+    try {
+      tab.graph.cy.destroy();
+    } catch (e) {
+      // already gone
+    }
+  }
+  if (tab.graph.el != null && tab.graph.el.parentNode != null) tab.graph.el.parentNode.removeChild(tab.graph.el);
+  tab.graph = { cy: null, el: null, ridMap: {}, totalEdges: 0, search: "", layout: null, statusHtml: "" };
+}
+
+/** Leaves the active tab: everything the shared page holds for it goes into the tab. */
+function queryTabCapture(tab) {
+  tab.language = $("#inputLanguage").val();
+  tab.limit = $("#inputLimit").val();
+  tab.profile = $("#profileCommand").prop("checked");
+  tab.historyIndex = historyNavIndex;
+  tab.historyBuffer = historyNavBuffer;
+  tab.result = globalResultset;
+  tab.explainPlan = globalExplainPlan;
+  tab.countHtml = $("#result-num").html();
+  tab.elapsed = $("#result-elapsed").html();
+  tab.json = $("#resultJson").val();
+  tab.explainText = $("#resultExplain").val();
+  tab.chart = { spec: chartSpec, signature: chartSignature, type: chartType };
+  tab.table = queryTableCapture();
+  tab.view = queryCurrentView() || "tab-table-sel";
+  tab.graph.search = $("#inputGraphSearch").val();
+
+  // The canvas stays where it is, hidden: its selection, pan, zoom and pins are the canvas's own state
+  physicsStop();
+  if (typeof cancelRecordEditor === "function") cancelRecordEditor();
+  if (globalCy != null && globalCy === tab.graph.cy) {
+    tab.graph.ridMap = globalRenderedVerticesRID;
+    tab.graph.totalEdges = globalTotalEdges;
+    tab.graph.layout = globalLayout;
+    tab.graph.statusHtml = $("#graphStatus").html();
+  } else if (globalCy == null && tab.graph.cy != null) {
+    queryGraphRelease(tab);
+  }
+  if (tab.graph.el != null) tab.graph.el.hidden = true;
+}
+
+/** Shows a tab: its document, controls, result, chart choices, canvas and view are put on the shared page. */
+function queryTabRestore(tab) {
+  queryTabs.restoring = true;
+  try {
+    editor.swapDoc(tab.doc);
+    // The language change must not mistake a switch between two tabs for the user changing the editor's purpose
+    vecWasSearching = vecModeForLanguage(tab.language) != null;
+    setEditorLanguage(tab.language);
+    $("#inputLimit").val(tab.limit);
+    $("#profileCommand").prop("checked", tab.profile);
+    historyNavIndex = tab.historyIndex;
+    historyNavBuffer = tab.historyBuffer;
+
+    globalResultset = tab.result;
+    globalExplainPlan = tab.explainPlan;
+    $("#result-num").html(tab.countHtml);
+    $("#result-elapsed").html(tab.elapsed);
+    $("#resultJson").val(tab.json);
+    $("#resultExplain").val(tab.explainText);
+    renderFlameGraph(tab.explainPlan, tab.profileData);
+
+    chartSpec = tab.chart.spec;
+    chartSignature = tab.chart.signature;
+    chartType = tab.chart.type;
+    $("#chartTypeBtns button").removeClass("active");
+    $("#chartTypeBtns button[data-chart-type='" + chartType + "']").addClass("active");
+
+    // The canvas of this tab, and no other, is the one showing
+    queryTabs.order.forEach(function (id) {
+      const other = queryTabs.byId[id];
+      if (other.graph.el != null) other.graph.el.hidden = other !== tab;
+    });
+    globalCy = tab.graph.cy;
+    globalRenderedVerticesRID = tab.graph.cy != null ? tab.graph.ridMap : {};
+    globalTotalEdges = tab.graph.cy != null ? tab.graph.totalEdges : 0;
+    if (tab.graph.cy != null) {
+      globalLayout = tab.graph.layout;
+      $("#graphStatus").html(tab.graph.statusHtml);
+      queryTabs.graphResume = true;
+    } else {
+      // No canvas yet: the status of another tab's graph must not stay under this one
+      $("#graphStatus").html("<span>&nbsp;</span>");
+    }
+    $("#inputGraphSearch").val(tab.graph.search);
+
+    queryRunPaint(tab);
+
+    const current = queryCurrentView();
+    if (current === tab.view) queryViewRender(tab.view);
+    else $("#" + tab.view).tab("show");
+  } finally {
+    queryTabs.restoring = false;
+  }
+
+  queryTabsFlushPending(tab);
+}
+
+/** What happened to a tab while it was not showing (a failed run, a warning) is told when it is. */
+function queryTabsFlushPending(tab) {
+  const pending = tab.pending;
+  tab.pending = [];
+  for (let i = 0; i < pending.length; i++) {
+    if (pending[i].type === "notify") globalNotify.apply(null, pending[i].args);
+    else if (pending[i].type === "vecError") vecShowError(pending[i].message);
+  }
+}
+
+/** A message for a tab: shown now when it is the one showing, otherwise kept for when it is. */
+function queryTabNotify(tab, title, message, type) {
+  if (tab.id === queryTabs.activeId) globalNotify(title, message, type);
+  else tab.pending.push({ type: "notify", args: [title, message, type] });
+}
+
+/** The same for a failed command, from the response text the server sent. */
+function queryTabNotifyError(tab, responseText) {
+  const notification = globalErrorNotification(responseText);
+  queryTabNotify(tab, notification[0], notification[1], "danger");
+}
+
+function queryTabVecError(tab, message) {
+  if (tab.id === queryTabs.activeId) vecShowError(message);
+  else tab.pending.push({ type: "vecError", message: message });
+}
+
+// ----- Runs -----
+
+/** The spinner and the progress bar follow the tab that is showing. */
+function queryRunPaint(tab) {
+  $("#executeSpinner").toggle(tab.running);
+  if (tab.progress != null) {
+    $("#commandProgressLabel").html(tab.progress.label);
+    $("#commandProgressBar").css("width", tab.progress.width);
+    $("#commandProgress").show();
+  } else {
+    $("#commandProgress").hide();
+    $("#commandProgressLabel").html("");
+    $("#commandProgressBar").css("width", "0%");
+  }
+}
+
+/** Dispatches a run for the tab that is showing: its stamp is how the response finds its way back. */
+function queryRunStart() {
+  const tab = queryActiveTab();
+  if (tab == null) return null;
+  stopCommandProgressMonitor(tab);
+  const run = queryRunBegin(queryTabs, tab.id);
+  queryTabsRefreshBadges(tab);
+  queryRunPaint(tab);
+  return run;
+}
+
+/** The run is over: its tab stops spinning and stops polling, unless a newer run of that tab took over. */
+function queryRunFinish(run) {
+  const tab = queryRunEnd(queryTabs, run);
+  if (tab == null) return;
+  stopCommandProgressMonitor(tab);
+  queryTabsRefreshBadges(tab);
+  if (tab.id === queryTabs.activeId) queryRunPaint(tab);
+}
+
+/** Marks the text of the active tab as run, saved or loaded, so closing the tab does not ask about it. */
+function queryTabMarkClean() {
+  const tab = queryActiveTab();
+  if (tab == null) return;
+  tab.cleanGeneration = tab.doc.changeGeneration(true);
+  queryTabsRefreshBadges(tab);
+}
+
+/**
+ * Stores a result in its tab. When the tab is showing, the page shows it; otherwise it waits in the tab. Either way
+ * the tab's old canvas, table position and search are gone: they belonged to the old result.
+ */
+function queryResultStore(tab, parts) {
+  queryGraphRelease(tab);
+  tab.result = parts.result;
+  tab.explainPlan = parts.explainPlan;
+  tab.profileData = parts.profileData;
+  tab.countHtml = parts.countHtml;
+  tab.elapsed = parts.elapsed;
+  tab.json = parts.json;
+  tab.explainText = parts.explainText;
+  tab.table = { search: "", order: [], page: 0 };
+  tab.graph.search = "";
+
+  if (tab.id !== queryTabs.activeId) return;
+  globalResultset = tab.result;
+  globalExplainPlan = tab.explainPlan;
+  globalCy = null;
+  $("#result-num").html(tab.countHtml);
+  $("#result-elapsed").html(tab.elapsed);
+  $("#resultJson").val(tab.json);
+  $("#resultExplain").val(tab.explainText);
+  renderFlameGraph(tab.explainPlan, tab.profileData);
+}
+
+// ----- Tab commands -----
+
+function queryTabsLeaveActive() {
+  const tab = queryActiveTab();
+  if (tab != null) queryTabCapture(tab);
+}
+
+function queryTabsActivate(tab) {
+  queryTabs.activeId = tab.id;
+  queryTabRestore(tab);
+  queryTabsRenderStrip();
+}
+
+function newQueryTab() {
+  queryTabsLeaveActive();
+  const tab = queryTabsAdd(queryTabs, queryNewDoc);
+  queryTabsActivate(tab);
+  editor.focus();
+}
+
+function activateQueryTab(id) {
+  if (id === queryTabs.activeId || queryTabs.byId[id] == null) return;
+  queryTabsLeaveActive();
+  queryTabsActivate(queryTabs.byId[id]);
+}
+
+/** Releases what a tab holds that does not free itself: its canvas, its progress timer, its run. */
+function queryTabDispose(tab) {
+  tab.runId++;
+  tab.running = false;
+  stopCommandProgressMonitor(tab);
+  queryGraphRelease(tab);
+}
+
+function closeQueryTab(id) {
+  const tab = queryTabs.byId[id];
+  if (tab == null) return;
+  if (id === queryTabs.activeId) queryTabsLeaveActive();
+
+  queryTabsClose(queryTabs, id, {
+    confirmDiscard: function (dirty, proceed) {
+      globalConfirm(
+        "Close query tab",
+        "<b>" + escapeHtml(dirty.name) + "</b> has changes that were not run or saved. Close it and discard them?",
+        "warning",
+        proceed
+      );
+    },
+    dispose: queryTabDispose,
+    activate: function (nextId) {
+      queryTabsActivate(queryTabs.byId[nextId]);
+    },
+    createBlank: function () {
+      queryTabsActivate(queryTabsAdd(queryTabs, queryNewDoc));
+    },
+  });
+  queryTabsRenderStrip();
+}
+
+/** Turns the tab's name into a field: Enter or leaving it keeps the typed name (a blank keeps the old one), Escape cancels. */
+function renameQueryTab(id) {
+  const tab = queryTabs.byId[id];
+  if (tab == null) return;
+  const $label = $("#queryTabList .query-tab[data-tab-id='" + id + "'] .query-tab-label");
+  if ($label.length === 0 || $label.find("input").length > 0) return;
+
+  const $input = $("<input>", { type: "text", class: "query-tab-rename-input", maxlength: QUERY_TAB_NAME_MAX, "aria-label": "Tab name" }).val(tab.name);
+  let done = false;
+  const finish = function (keep) {
+    if (done) return;
+    done = true;
+    if (keep) tab.name = queryTabName($input.val(), tab.name);
+    queryTabsRenderStrip();
+    $("#queryTabList .query-tab[data-tab-id='" + id + "'] .query-tab-name").trigger("focus");
+  };
+  $input.on("keydown", function (e) {
+    e.stopPropagation();
+    if (e.key === "Enter") finish(true);
+    else if (e.key === "Escape") finish(false);
+  });
+  $input.on("blur", function () {
+    finish(true);
+  });
+  $input.on("click", function (e) {
+    e.stopPropagation();
+  });
+  $label.empty().append($input);
+  $input.trigger("focus").trigger("select");
+}
+
+/** Arrow keys, Home and End move between tabs, F2 renames: the tab strip is one tab stop, as a tablist is. */
+$(document).on("keydown", "#queryTabList .query-tab-name", function (e) {
+  const ids = queryTabs.order;
+  const at = ids.indexOf(Number($(this).closest(".query-tab").attr("data-tab-id")));
+  let next = null;
+  if (e.key === "ArrowRight") next = ids[(at + 1) % ids.length];
+  else if (e.key === "ArrowLeft") next = ids[(at - 1 + ids.length) % ids.length];
+  else if (e.key === "Home") next = ids[0];
+  else if (e.key === "End") next = ids[ids.length - 1];
+  else if (e.key === "F2") {
+    e.preventDefault();
+    renameQueryTab(ids[at]);
+    return;
+  }
+  if (next == null) return;
+  e.preventDefault();
+  activateQueryTab(next);
+  $("#queryTabList .query-tab[data-tab-id='" + next + "'] .query-tab-name").trigger("focus");
+});
+
+/**
+ * Starts the session over: every tab and result of the old one is released and a blank Query 1 is showing. A login, a
+ * logout and a change of database all end the session, so no result is ever shown to another user or database.
+ */
+function resetQueryTabs() {
+  const dropped = queryTabsReset(queryTabs, typeof getCurrentDatabase === "function" ? getCurrentDatabase() : null);
+  dropped.forEach(queryTabDispose);
+  if (editor == null) return;
+
+  // Nothing of the old session stays on the shared page
+  globalResultset = null;
+  globalExplainPlan = null;
+  globalCy = null;
+  globalRenderedVerticesRID = {};
+  globalTotalEdges = 0;
+  $("#graph").empty();
+  resetHistoryNavigation();
+  const tab = queryTabsAdd(queryTabs, queryNewDoc);
+  tab.profileData = null;
+  queryTabs.activeId = tab.id;
+  queryTabs.restoring = true;
+  try {
+    editor.swapDoc(tab.doc);
+    vecWasSearching = false;
+    setEditorLanguage("sql");
+    $("#result-num").html("");
+    $("#result-elapsed").html("");
+    $("#resultJson").val("");
+    $("#resultExplain").val("");
+    $("#inputGraphSearch").val("");
+    renderFlameGraph(null, null);
+    chartSpec = null;
+    chartSignature = "";
+    queryRunPaint(tab);
+    if ($.fn.dataTable.isDataTable("#result")) {
+      $("#result").DataTable().destroy();
+      $("#result").empty();
+    }
+  } finally {
+    queryTabs.restoring = false;
+  }
+  queryTabsRenderStrip();
+}
+
+// A database that is not the one the tabs were opened for ends the session, after asking when a draft would be lost;
+// picking the same one again does not
+$(document).on("databaseChanged", function (e, dbName) {
+  if (editor == null) return;
+  queryTabsSwitchDatabase(queryTabs, dbName, {
+    confirmDiscard: function (names, proceed, cancel) {
+      globalConfirm(
+        "Switch database",
+        "Switching to <b>" + escapeHtml(dbName) + "</b> closes every query tab and result of <b>" + escapeHtml(queryTabs.database) +
+          "</b>. These tabs have changes that were not run or saved: <b>" + names.map(escapeHtml).join("</b>, <b>") + "</b>. Switch anyway?",
+        "warning",
+        proceed,
+        cancel
+      );
+    },
+    reset: resetQueryTabs,
+    revert: function (previous) {
+      setCurrentDatabase(previous);
+      $(document).trigger("databaseChanged", [previous]);
+    },
+  });
+});
