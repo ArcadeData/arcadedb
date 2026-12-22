@@ -1029,40 +1029,22 @@ final class ParallelTypeScan {
     return bytes;
   }
 
-  /** The arrays the rows of one batch keep, each one counted once: consecutive rows are views of the same page. */
+  /** The arrays the rows of one batch keep, each one counted once: the rows read from one page are views of the same array. */
   private static final class RetainedArrays {
-    private byte[]      last;
-    // CREATED BY THE SECOND ARRAY OF THE BATCH ONLY
-    private Set<byte[]> all;
+    private final Set<byte[]> arrays = Collections.newSetFromMap(new IdentityHashMap<>());
 
     /** @return the bytes the record adds to what the batch already keeps */
     long add(final Document document) {
       if (!(document instanceof ImmutableDocument record))
         return 0L;
       final Binary buffer = record.getBuffer();
-      if (buffer == null)
-        return 0L;
-      final long bytes = add(buffer.getContent());
-      // THE CONTENT AN AFTER-READ LISTENER REWROTE KEEPS THE STORED IMAGE TOO
-      final Binary stored = record.getStoredBuffer();
-      return stored == null || stored == buffer ? bytes : bytes + add(stored.getContent());
+      // THE CONTENT AN AFTER-READ LISTENER REWROTE KEEPS THE STORED IMAGE TOO. FOR ANY OTHER RECORD IT IS THE SAME ARRAY
+      return buffer == null ? 0L : add(buffer) + add(record.getStoredBuffer());
     }
 
-    private long add(final byte[] array) {
-      if (array == last)
-        return 0L;
-      if (last != null) {
-        if (all == null) {
-          all = Collections.newSetFromMap(new IdentityHashMap<>());
-          all.add(last);
-        }
-        if (!all.add(array)) {
-          last = array;
-          return 0L;
-        }
-      }
-      last = array;
-      return array.length;
+    private long add(final Binary buffer) {
+      final byte[] array = buffer.getContent();
+      return arrays.add(array) ? array.length : 0L;
     }
   }
 }
