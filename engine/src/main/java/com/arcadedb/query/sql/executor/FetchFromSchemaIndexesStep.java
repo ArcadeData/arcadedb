@@ -132,9 +132,8 @@ public class FetchFromSchemaIndexesStep extends AbstractFetchFromSchemaListStep 
     // they are found without reading the log, and hidden as the others from a user who cannot read their type. Marked pendingRebuild:
     // a client that reads a row as an index that is there (RemoteSchema.existsIndex) tells them apart by it
     for (final PendingIndexRebuild pending : schema.getEmbedded().getPendingIndexRebuilds()) {
-      if (schema.existsIndex(pending.name()) || !schema.existsType(pending.typeName()))
-        continue;
-      if (!SecurityHelper.canAccessType(currentUser, schema.getType(pending.typeName()), SecurityDatabaseUser.ACCESS.READ_RECORD))
+      final DocumentType pendingType = schema.existsIndex(pending.name()) ? null : schema.getTypeOrNull(pending.typeName());
+      if (pendingType == null || !SecurityHelper.canAccessType(currentUser, pendingType, SecurityDatabaseUser.ACCESS.READ_RECORD))
         continue;
 
       final ResultInternal r = new ResultInternal(context.getDatabase());
@@ -148,7 +147,9 @@ public class FetchFromSchemaIndexesStep extends AbstractFetchFromSchemaListStep 
       r.setProperty("valid", false);
       r.setProperty("pendingRebuild", true);
       r.setProperty("upgradeWarning", pending.failure() != null ?
-          "Not created again after a TRUNCATE TYPE: " + pending.failure()
+          "Not created again after a TRUNCATE TYPE: " + (canReadEveryCoveredBucket(schema, currentUser, pending, pendingType) ?
+              pending.failure() :
+              "the build failed, the cause is in the server log")
               + ". Run REBUILD INDEX once the cause is removed, DROP INDEX to discard it, or CREATE INDEX of the same kind on the same "
               + "properties to replace it" :
           "Dropped by a TRUNCATE TYPE that creates it again when it ends, or by the next open");
@@ -171,6 +172,25 @@ public class FetchFromSchemaIndexesStep extends AbstractFetchFromSchemaListStep 
     final Map<String, Object> settings = metadata.getUserSettings();
     if (!settings.isEmpty())
       r.setProperty("metadata", settings);
+  }
+
+  /**
+   * Whether {@code user} can read the records of every bucket the index of {@code pending} covers: the ones the dropped index covered
+   * that are still there, and the buckets of its type and subtypes now. The failure of a build can carry the key values and a record of
+   * any of them (the duplicate of a UNIQUE build), and the row of the definition is listed to whoever reads the declaring type (issue
+   * #14339). No bound user (embedded usage) reads every bucket.
+   */
+  private static boolean canReadEveryCoveredBucket(final Schema schema, final SecurityDatabaseUser user,
+      final PendingIndexRebuild pending, final DocumentType type) {
+    if (user == null)
+      return true;
+    for (final int bucketId : pending.typeBucketIds())
+      if (schema.getBucketByIdIfExists(bucketId) != null && !user.requestAccessOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+    for (final int bucketId : type.getBucketIds(true))
+      if (!user.requestAccessOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+    return true;
   }
 
   private static SecurityDatabaseUser currentUser(final CommandContext context) {

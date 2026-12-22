@@ -206,6 +206,11 @@ public final class PendingIndexRebuild {
     return false;
   }
 
+  /** The ids of the buckets the dropped index covered, those of the subtypes included: a copy. Empty when the definition names none. */
+  public int[] typeBucketIds() {
+    return typeBucketIds.clone();
+  }
+
   /** Why the last attempt to create the index failed, or null when none did. */
   public String failure() {
     return failure;

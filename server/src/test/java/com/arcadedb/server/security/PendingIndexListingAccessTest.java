@@ -23,6 +23,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.remote.RemoteDatabase;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.PendingIndexRebuild;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -71,6 +72,45 @@ class PendingIndexListingAccessTest extends BaseGraphServerTest {
   }
 
   /**
+   * The failure of a UNIQUE rebuild names the duplicated key and a record: of a subtype, maybe, that the index covers and the reader
+   * cannot read. The row shows it only to a user who can read every bucket the definition covers; to the others it says the build
+   * failed, with no value. It was shown to whoever could read the declaring type.
+   */
+  @Test
+  void theFailureOfADefinitionIsShownOnlyToAUserWhoCanReadEveryBucketItCovers() {
+    final DatabaseInternal database = (DatabaseInternal) getServerDatabase(0, getDatabaseName());
+    database.command("sql", "CREATE DOCUMENT TYPE Parent");
+    database.command("sql", "CREATE PROPERTY Parent.k STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Secret EXTENDS Parent");
+    database.command("sql", "CREATE INDEX ON Parent (k) UNIQUE");
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    schema.dropIndexesKeepingDefinitions(List.of(PendingIndexRebuild.of((TypeIndex) database.getSchema().getIndexByName("Parent[k]"))));
+    database.transaction(() -> {
+      database.newDocument("Secret").set("k", "confidential-value").save();
+      database.newDocument("Secret").set("k", "confidential-value").save();
+    });
+    assertThat(schema.rebuildPendingIndexes(definition -> true)).as("the duplicate fails the build").isNotNull();
+    assertThat(schema.getPendingIndexRebuild("Parent[k]").failure()).contains("confidential-value");
+
+    final ServerSecurity security = getServer(0).getSecurity();
+    security.getDatabaseGroupsConfiguration(getDatabaseName()).put("parentReaders", new JSONObject().put("access", new JSONArray())
+        .put("types", new JSONObject().put("Parent", new JSONObject().put("access", new JSONArray().put("readRecord")))));
+    security.saveGroups();
+    final ServerSecurityUser user = security.createUser(new JSONObject().put("name", USER).put("password", security.encodePassword(PASSWORD))
+        .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("parentReaders"))));
+    try {
+      final String restricted = DatabaseUserContext.runAs(database, user, () -> upgradeWarningOf(database, "Parent[k]"));
+      assertThat(restricted).as("listed to the user who reads Parent").isNotNull().doesNotContain("confidential-value")
+          .contains("server log");
+      assertThat(upgradeWarningOf(database, "Parent[k]")).as("root reads every bucket").contains("confidential-value");
+    } finally {
+      security.dropUser(USER);
+      security.getDatabaseGroupsConfiguration(getDatabaseName()).remove("parentReaders");
+      security.saveGroups();
+    }
+  }
+
+  /**
    * The row of a definition is no index to a client that reads the listing as the list of the indexes there are: a remote
    * {@code existsIndex} answers false for it, as the embedded one does, and the index lookups of a remote type do not answer it. The
    * row is marked {@code pendingRebuild}, which tells it from an index that is there and not valid.
@@ -104,6 +144,12 @@ class PendingIndexListingAccessTest extends BaseGraphServerTest {
         try (final ResultSet rs = remote.query("sql", "SELECT FROM schema:indexes WHERE name = ? AND pendingRebuild IS NULL", name)) {
           assertThat(rs.hasNext()).as(name).isEqualTo(name.equals("Waiting[v]"));
         }
+    }
+  }
+
+  private static String upgradeWarningOf(final DatabaseInternal database, final String name) {
+    try (final ResultSet rs = database.query("sql", "SELECT FROM schema:indexes WHERE name = ?", name)) {
+      return rs.hasNext() ? rs.next().getProperty("upgradeWarning") : null;
     }
   }
 
