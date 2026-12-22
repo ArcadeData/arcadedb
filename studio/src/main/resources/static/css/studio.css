@@ -5394,7 +5394,12 @@ body.col-resizing * {
 
 /* Vertex finder: the list under the Graph search box */
 #inputGraphSearch {
-  width: 11rem;
+  width: 9rem;
+}
+
+/* The graph toolbar wraps onto a second line instead of widening the work area past the window */
+#navbarSupportedContent .navbar-nav {
+  flex-wrap: wrap;
 }
 
 .graph-finder-panel {

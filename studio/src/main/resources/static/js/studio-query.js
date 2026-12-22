@@ -850,6 +850,8 @@ function queryTabRestore(tab) {
     const current = queryCurrentView();
     if (current === tab.view) queryViewRender(tab.view);
     else $("#" + tab.view).tab("show");
+    // The split view is one mode of the page, not of a tab: a tab with no result to split leaves it
+    splitViewResultChanged();
   } finally {
     queryTabs.restoring = false;
   }
