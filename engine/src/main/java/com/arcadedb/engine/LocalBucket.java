@@ -436,6 +436,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
      * room those transactions give back by rolling back is not left unlisted until the next gather.
      */
     private boolean         delisted;
+    /**
+     * The layout of the committed page as last measured for a claim made with an older image (#15721), or {@code null}. Immutable
+     * and checked against the committed version on every use, so it is read and replaced without the entry's monitor.
+     */
+    private volatile CommittedLayout committedLayout;
+  }
+
+  /** The record count and the content insertion offset of one committed version of a page (#11498). */
+  private record CommittedLayout(long version, int recordCount, int contentEnd) {
   }
 
   private static final Function<Integer, PageInsertReservation> NEW_INSERT_RESERVATION = k -> new PageInsertReservation();
@@ -3567,12 +3576,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final boolean packedAppend = spaceNeeded <= spaceAvailableInCurrentPage;
       final boolean previousPackedWrite = packedAppend && selectedPage.beginPackedWrite();
       final short recordCountInPage;
-      // The record table summary of the page (see getFreeSpaceInPage) stays true across a plain insert into the slot it pointed
-      // at, be it a hole or the end of the table, of a page it described, or into a brand-new page: the table writes below drop
-      // it, the insert re-states it.
+      // The record table summary of the page (see getFreeSpaceInPage) stays true across a plain insert into a page it described,
+      // or into a brand-new page: the table writes below drop it, the insert re-states it. The slot taken is the one the summary
+      // pointed at, be it a hole or the end of the table, or one past it when other transactions insert into the page too: the
+      // slots skipped for them are holes of this image, so the first free slot stays where it was. Dropping the summary there
+      // made every insert of a transaction walk the whole table as soon as it shared the page (#15721).
       final int recordCountBefore = packedAppend ? selectedPage.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET) : 0;
+      final int firstFreeSlotBefore = createNewPage ? 0 : selectedPage.getSlotScanFirstFreeSlot();
       final boolean keepsSlotScan = packedAppend && (createNewPage ? recordCountBefore == 0 && availablePositionIndex == 0
-              : selectedPage.hasSlotScan(recordCountBefore) && availablePositionIndex == selectedPage.getSlotScanFirstFreeSlot());
+              : selectedPage.hasSlotScan(recordCountBefore) && availablePositionIndex >= firstFreeSlotBefore);
       try {
         // RESERVE A SPOT IMMEDIATELY TO AVOID USAGE FOR MULTI PAGE RECORD
         selectedPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + availablePositionIndex * INT_SERIALIZED_SIZE,
@@ -3610,9 +3622,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                   bufferSize);
           updatePageStatistics(selectedPage, spaceAvailableInCurrentPage, -spaceNeeded);
           if (keepsSlotScan) {
-            // the record sits at the end of the content, so it is the highest one; the slots up to its own are taken
+            // the record sits at the end of the content, so it is the highest one; the slots below the first free one are taken,
+            // its own included when it took that one
             final int recordCountAfter = Math.max(recordCountBefore, availablePositionIndex + 1);
-            selectedPage.rememberSlotScan(recordCountAfter, newRecordPositionInPage, availablePositionIndex + 1,
+            selectedPage.rememberSlotScan(recordCountAfter, newRecordPositionInPage,
+                    availablePositionIndex == firstFreeSlotBefore ? availablePositionIndex + 1 : firstFreeSlotBefore,
                     PAGE_RECORD_TABLE_OFFSET + recordCountAfter * INT_SERIALIZED_SIZE);
           }
         }
@@ -3890,12 +3904,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // pinned it before a concurrent commit into it: the slot it offers can be one that commit used, and the room it sees
     // can be gone. The insert then failed its replay at commit, as a conflict on a record nobody else wrote. The committed
     // page is asked only when the image is older, so the common case pays a version read and nothing else.
-    final int[] committedLayout = committedLayoutIfNewer(foundPage);
+    final CommittedLayout committedLayout = committedLayoutIfNewer(foundPage);
     if (committedLayout != null) {
       if (holeCandidate && !isSlotFreeInCommittedPage(reusedPageNumber, candidateSlot))
         holeCandidate = false;
-      appendBase = Math.max(appendBase, committedLayout[0]);
-      offset = Math.max(offset, committedLayout[1]);
+      appendBase = Math.max(appendBase, committedLayout.recordCount());
+      offset = Math.max(offset, committedLayout.contentEnd());
     }
     final PageInsertReservation probe = insertReservations.get(reusedPageNumber);
     final boolean holeVerified = holeCandidate && (committedLayout != null || probe != null && probe.soleOwner != tx//
@@ -4021,8 +4035,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     if (res == null)
       return true;
 
-    final int[] committedLayout = committedLayoutIfNewer(page);
-    int contentEnd = committedLayout != null ? Math.max(ownContentEnd, committedLayout[1]) : ownContentEnd;
+    final CommittedLayout committedLayout = committedLayoutIfNewer(page);
+    int contentEnd = committedLayout != null ? Math.max(ownContentEnd, committedLayout.contentEnd()) : ownContentEnd;
     synchronized (res) {
       if (res.removed)
         return true;
@@ -4044,17 +4058,32 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   /**
    * The record count and the content insertion offset of the committed version of {@code page}, when it is newer than
    * {@code page} (issue #11498), or {@code null} when it is not, or cannot be read.
+   * <p>
+   * Measuring it walks the whole record table, and the image of a transaction stays older until it ends, so the layout is
+   * remembered with the reservations of the page and measured again only once the committed version moved (#15721).
    */
-  private int[] committedLayoutIfNewer(final BasePage page) {
+  private CommittedLayout committedLayoutIfNewer(final BasePage page) {
     try {
       final PageId pageId = page.getPageId();
-      if (database.getPageManager().getMostRecentVersionOfPage(pageId, pageSize) == page.getVersion())
+      final int committedVersion = database.getPageManager().getMostRecentVersionOfPage(pageId, pageSize);
+      if (committedVersion == page.getVersion())
         return null;
+
+      final PageInsertReservation res = insertReservations.get(pageId.getPageNumber());
+      final CommittedLayout known = res != null ? res.committedLayout : null;
+      if (known != null && known.version() == committedVersion)
+        return known;
+
       final BasePage committed = database.getPageManager().getImmutablePage(pageId, pageSize, false, false);
       if (committed == null)
         return null;
       final int recordCount = committed.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
-      return new int[] { recordCount, findContentInsertionOffset(committed, recordCount) };
+      insertSlotsRead.addAndGet(recordCount);
+      final CommittedLayout measured = new CommittedLayout(committed.getVersion(), recordCount,
+              findContentInsertionOffset(committed, recordCount));
+      if (res != null)
+        res.committedLayout = measured;
+      return measured;
     } catch (final Exception e) {
       // not being able to read the committed page leaves the claim as it was before #11498
       return null;
