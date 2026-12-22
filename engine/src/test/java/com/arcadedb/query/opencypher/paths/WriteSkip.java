@@ -36,7 +36,9 @@ enum WriteSkip {
   GRAPH_TOO_LARGE,
   /**
    * The graph was another one after the comparison than before it. Another thread of the test writes to the database, or a path left
-   * something behind: the comparison cannot tell which, so the finding holds what changed and what the paths compared as.
+   * something behind: the comparison cannot tell which, so the finding holds what changed and what the paths compared as. Or a record
+   * changed while the graph was being read: there is no graph to compare then, and the finding holds only the message of the
+   * {@code ConcurrentModificationException}.
    */
   GRAPH_CHANGED_MEANWHILE,
   /** Too many created nodes of the same content are linked to each other to compare the graphs. */
