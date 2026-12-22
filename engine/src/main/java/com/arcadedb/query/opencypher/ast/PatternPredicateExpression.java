@@ -31,6 +31,7 @@ import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
+import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.opencypher.traversal.VariableLengthPathTraverser;
@@ -797,7 +798,9 @@ public class PatternPredicateExpression implements BooleanExpression {
 
     CypherStatement body = existsBody;
     if (body == null) {
-      final MatchClause match = new MatchClause(new ArrayList<>(List.of(patternLoadingItsRelationships())), false);
+      // Normalized as the parser normalizes a MATCH: the steps read the inline WHERE of a node, which a dynamic label is as well, from
+      // the WHERE of the clause
+      final MatchClause match = CypherASTBuilder.newMatchClause(new ArrayList<>(List.of(patternLoadingItsRelationships())), false, null);
       final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0)));
       final String text = "MATCH " + (patternText != null && !patternText.isEmpty() ? patternText : pathPattern.toString());
       existsBody = body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,

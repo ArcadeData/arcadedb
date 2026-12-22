@@ -1286,6 +1286,48 @@ class CypherPredicateEvaluationTest {
       assertThat(correlated("MATCH (s:P)-[`r s`]->() RETURN s.n AS v", "r s", heavy)).containsExactly("C");
     }
 
+    /** A generated parameter never takes the name of one the caller passes: the body reads the caller's value. */
+    @Test
+    void theTextCorrelationLeavesTheParametersOfTheCallerAlone() {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty("x", 1);
+      final Map<String, Object> params = CorrelatedSubqueryRewriter.newParams(null);
+      params.put("__exists_0", 2);
+      final String rewritten = CorrelatedSubqueryRewriter.correlate("WITH x WHERE x = $__exists_0 RETURN 1 AS v", row, "__exists_", params,
+          (patterns, text) -> text);
+      assertThat(params).containsEntry("__exists_0", 2).containsEntry("__exists_1", 1);
+      try (final ResultSet rs = database.query("opencypher", rewritten, params)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    /** The inline WHERE of a node filters it wherever the predicate starts from, and so does a label only the statement's run knows. */
+    @Test
+    void anInlineWhereOrADynamicLabelOfANodeFiltersThePredicate() {
+      for (final String pattern : List.of("(WHERE x.n = 'B')-[:K]->(x)", "(:P WHERE x.n = 'B')-[:K]->(x)", "(x)<-[:K]-(WHERE x.n = 'B')",
+          "(:$('P') WHERE x.n = 'B')-[:K]->(x)", "()-[:K]->(x WHERE x.n = 'B')"))
+        assertThat(names("MATCH (x:P) WHERE " + pattern + " RETURN x.n AS v ORDER BY v")).as(pattern).containsExactly("B");
+      for (final String pattern : List.of("(WHERE false)-[:K]->(x)", "(:$('Q'))-[:K]->(x)", "(:$('Q'))-[:K]->(x:P)", "(x)<-[:K]-(:$('Q'))",
+          "()-[:K]->(x WHERE x.n = 'Z')"))
+        assertThat(names("MATCH (x:P) WHERE " + pattern + " RETURN x.n AS v ORDER BY v")).as(pattern).isEmpty();
+      assertThat(names("MATCH (x:P) WHERE (:$('P'))-[:K]->(x) RETURN x.n AS v ORDER BY v")).containsExactly("B", "D");
+      assertThat(names("MATCH (x:Q) WHERE (:Q WHERE x.n = 'E')-[:J]->()-[:J]->(x) RETURN x.n AS v ORDER BY v")).containsExactly("E");
+      assertThat(names("MATCH (x:Q) WHERE (x)-[:J]->(WHERE x.n = 'A')-[:J]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      // a relationship the row binds takes the same path
+      assertThat(names(BOUND + "WHERE (x WHERE x.n = 'C')-[r]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:$('Q')) RETURN x.n AS v ORDER BY v")).isEmpty();
+    }
+
+    /** Two lightweight edges between the same vertices have one RID and are two relationships: the hop takes the bound one only. */
+    @Test
+    void aComprehensionTellsTheBoundLightweightEdgeFromItsTwin() {
+      database.command("sql", "CREATE EDGE TYPE LT LIGHTWEIGHT");
+      for (int i = 0; i < 2; i++)
+        database.transaction(() -> database.command("opencypher", "MATCH (a:P {n: 'A'}), (b:P {n: 'B'}) CREATE (a)-[:LT]->(b)"));
+      assertThat(lists("MATCH (:P {n: 'A'})-[r:LT]->() WITH r MATCH (x:P {n: 'A'}) RETURN 1 AS k, [(x)-[r]->(y) | y.n] AS v"))
+          .containsExactly(List.of("B"), List.of("B"));
+    }
+
     private List<String> correlated(final String body, final String name, final Object value) {
       final ResultInternal row = new ResultInternal();
       row.setProperty(name, value);

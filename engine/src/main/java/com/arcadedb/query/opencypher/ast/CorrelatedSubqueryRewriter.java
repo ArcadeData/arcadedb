@@ -253,7 +253,10 @@ public final class CorrelatedSubqueryRewriter {
       if (variable.equals(propertyName) ? !variableUsedInSubquery(subquery, propertyName) : !subquery.contains(variable))
         continue;
 
-      final String paramName = paramPrefix + generated++;
+      // Nor over a parameter the caller passes under the same name, which the body may read
+      String paramName = paramPrefix + generated++;
+      while (params.containsKey(paramName))
+        paramName = paramPrefix + generated++;
 
       if (value instanceof Identifiable identifiable && !(value instanceof Edge)) {
         params.put(paramName, identifiable.getIdentity().toString());

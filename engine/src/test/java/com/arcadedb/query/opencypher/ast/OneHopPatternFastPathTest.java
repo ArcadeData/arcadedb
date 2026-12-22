@@ -44,6 +44,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -534,12 +535,14 @@ class OneHopPatternFastPathTest {
      */
     @Test
     void anInlineWhereOrDynamicLabelsDoNotSkipTheCheckOfTheFirstNode() {
-      for (final String predicate : List.of("()-[:K WHERE true]->(p)", "(WHERE true)-[:K]->(p)", "(:$('Q'))-[:K]->(p)",
-          "(:Q)-[:K WHERE true]->(p)", "()-[WHERE true]->(p)")) {
+      for (final Map.Entry<String, String> expected : Map.of("()-[:K WHERE true]->(p)", "[2=1, 5=1]", "(WHERE true)-[:K]->(p)",
+          "[2=1, 5=1]", "()-[WHERE true]->(p)", "[1=1, 2=1, 5=1]", "(:$('Q'))-[:K]->(p)", "[]", "(:Q)-[:K WHERE true]->(p)", "[]").entrySet()) {
+        final String predicate = expected.getKey();
         bindUserDenying(Set.of("Q"));
         assertThat(outcome("MATCH (p:P) WHERE " + predicate + " RETURN 1 AS v")).as(predicate).isEqualTo("refused");
         bindUserDenying(Set.of());
-        assertThat(outcome("MATCH (p:P) WHERE " + predicate + " RETURN 1 AS v")).as(predicate).startsWith("[");
+        assertThat(outcome("MATCH (p:P) WHERE " + predicate + " RETURN 1 AS v")).as(predicate)
+              .isEqualTo(expected.getValue());
       }
     }
 

@@ -26,6 +26,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentityMultiset;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
@@ -607,7 +608,7 @@ public class PatternComprehensionExpression implements Expression {
     while (edges.hasNext()) {
       resultList.step();
       final Edge edge = edges.next();
-      if (boundEdge != null && !boundEdge.equals(edge.getIdentity()))
+      if (boundEdge != null && !LightEdgeRID.isSameEdge(boundEdge, edge.getIdentity()))
         continue;
       // Relationship uniqueness: an edge an earlier hop of the pattern walked cannot be walked again
       if (usedEdges != null && usedEdges.contains(edge.getIdentity()))
