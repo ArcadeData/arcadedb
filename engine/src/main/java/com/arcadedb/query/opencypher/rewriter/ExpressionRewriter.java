@@ -547,8 +547,13 @@ public abstract class ExpressionRewriter {
       return expr;
 
     if (expr.getPredicate() != null)
-      return new LabelCheckExpression(newSubject, expr.getPredicate(), expr.getText());
-    return new LabelCheckExpression(newSubject, expr.getLabels(), newDynamicLabels, expr.getOperator(), expr.getText());
+      return keepOrigin(expr, new LabelCheckExpression(newSubject, expr.getPredicate(), expr.getText()));
+    return keepOrigin(expr,
+        new LabelCheckExpression(newSubject, expr.getLabels(), newDynamicLabels, expr.getOperator(), expr.getText()));
+  }
+
+  private static LabelCheckExpression keepOrigin(final LabelCheckExpression from, final LabelCheckExpression to) {
+    return from.isOfPattern() ? to.ofPattern() : to;
   }
 
   /**

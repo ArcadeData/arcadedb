@@ -20,6 +20,7 @@ package com.arcadedb.engine.timeseries;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.ChannelReopenLog;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.engine.codec.DeltaOfDeltaCodec;
 import com.arcadedb.engine.codec.DictionaryCodec;
@@ -46,6 +47,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -6391,7 +6393,7 @@ public class TimeSeriesSealedStore implements AutoCloseable {
   }
 
   /**
-   * Closes file handles and deletes the sealed store file from disk, with the temp files of any rewrite.
+   * Closes file handles and deletes the sealed store file from disk, with the temp files of any rewrite, as {@link #deleteFiles} does.
    * <p>
    * Under the directory WRITE lock, which every swap of the sealed file holds (issue #10867): a rewrite that has written its temp
    * file - a merge, a compaction, retention, downsampling, a delete - either swapped it in before the drop, and the drop deletes the
@@ -6400,11 +6402,11 @@ public class TimeSeriesSealedStore implements AutoCloseable {
    * dropped one. The shard's compaction mutex is not the lock for this: the drop runs under the database write lock, and a
    * compaction holding the mutex commits transactions that wait for that lock.
    */
-  public void drop() throws IOException {
+  public void drop(final FileManager fileManager) throws IOException {
     directoryLock.writeLock().lock();
     try {
       close();
-      deleteFiles(basePath);
+      deleteFiles(fileManager, basePath);
     } finally {
       directoryLock.writeLock().unlock();
     }
@@ -6412,19 +6414,18 @@ public class TimeSeriesSealedStore implements AutoCloseable {
 
   /**
    * Deletes the sealed file of the store at {@code basePath} and the temp files a rewrite of it can leave, for a store that is not
-   * open as well (an engine that could not start, issue #6356): what {@link #drop()} deletes, so a type created later under the same
-   * name finds none of them.
+   * open as well (an engine that could not start, issue #6356): what {@link #drop(FileManager)} deletes, so a type created later under
+   * the same name finds none of them. In a schema change the sealed file goes only once the schema without the type is on disk (issue
+   * #14339); the temp files hold nothing a reader needs, and go at once.
    */
-  public static void deleteFiles(final String basePath) throws IOException {
+  public static void deleteFiles(final FileManager fileManager, final String basePath) throws IOException {
     for (final String suffix : new String[] { ".ts.sealed.tmp", MERGE_TEMP_SUFFIX, DOWNSAMPLE_TEMP_SUFFIX, ".ts.sealed.incoming" }) {
       final File temp = new File(basePath + suffix);
       if (temp.exists() && !temp.delete())
         LogManager.instance().log(TimeSeriesSealedStore.class, Level.WARNING, "Could not delete the temp file '%s'", null,
             temp.getAbsolutePath());
     }
-    final File sealed = new File(basePath + FILE_EXTENSION);
-    if (sealed.exists() && !sealed.delete())
-      throw new IOException("Failed to delete sealed store file: " + sealed.getAbsolutePath());
+    fileManager.deleteSideFile(Path.of(basePath + FILE_EXTENSION));
   }
 
   /**

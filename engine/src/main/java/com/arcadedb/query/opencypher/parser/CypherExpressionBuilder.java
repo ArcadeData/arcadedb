@@ -1028,7 +1028,7 @@ class CypherExpressionBuilder {
   private Expression parseOperandPredicate(final CaseOperandExpression operandHolder,
       final Cypher25Parser.ExtendedWhenContext whenCtx) {
     final String text = CaseOperandExpression.PLACEHOLDER + " " + CypherASTBuilder.getOriginalText(whenCtx);
-    final CypherErrorListener errorListener = new CypherErrorListener();
+    final CypherErrorListener errorListener = new CypherErrorListener(text);
     final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(text));
     lexer.removeErrorListeners();
     lexer.addErrorListener(errorListener);

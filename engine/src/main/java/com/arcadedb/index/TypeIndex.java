@@ -392,6 +392,9 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       }
       // nor does a key of a kind the declared type cannot hold (issue #10541), which the key comparison of the map would cast
       final byte[] keyTypes = index.getBinaryKeyTypes();
+      // nor a number no integral key equals, which the conversion truncated (issue #14393)
+      if (IntegralKeyBound.hasInexactNumberItem(keyTypes, keys))
+        return false;
       if (keys != null && convertedKeys != null && keyTypes != null)
         for (int i = 0; i < keys.length && i < convertedKeys.length && i < keyTypes.length; ++i)
           if (!Type.isReadAsIndexKey(keys[i], convertedKeys[i], keyTypes[i]))
