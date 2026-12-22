@@ -31,6 +31,7 @@ import com.arcadedb.exception.PageSnapshotException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.DatabaseIdleCloser.KeepOpen;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
 import com.arcadedb.server.http.HttpServer;
@@ -169,15 +170,18 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(400, "{ \"error\" : \"Invalid database name\"}");
 
     final var server = httpServer.getServer();
-    if (!server.existsDatabase(databaseName))
+    if (!server.isDatabaseOpenOrIdle(databaseName))
       return new ExecutionResponse(404, "{ \"error\" : \"Database '" + databaseName + "' not found\"}");
-
-    final var db = (DatabaseInternal) server.getDatabaseForOperator(databaseName);
 
     // Compute local checksums with file type categorization
     final JSONObject localChecksums = new JSONObject();
     final JSONArray localFiles = new JSONArray();
-    final boolean sealedStoresCovered = computeLocalChecksums(db, localChecksums, localFiles);
+    final boolean sealedStoresCovered;
+    // Reading every file is long and moves no activity count (issue #15621)
+    try (final KeepOpen ignored = server.getDatabaseIdleCloser().keepOpen(databaseName)) {
+      sealedStoresCovered = computeLocalChecksums((DatabaseInternal) server.getDatabaseForOperator(databaseName), localChecksums,
+          localFiles);
+    }
 
     final JSONObject response = new JSONObject();
 

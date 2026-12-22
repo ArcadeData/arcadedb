@@ -817,6 +817,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
   final LeaderSnapshotInstall leaderSnapshotInstall = new LeaderSnapshotInstall(this);
   final SchemaChangeHistory schemaHistory = new SchemaChangeHistory(this);
   final ExclusiveDatabaseWindows exclusiveWindows = new ExclusiveDatabaseWindows(this);
+
+  /** Closes the databases nobody uses, and measures their reopens by the apply thread (issue #15621). */
+  final IdleDatabaseClose idleClose = new IdleDatabaseClose(this);
   final CriticalHaltHandler criticalHalt = new CriticalHaltHandler(this);
   final MaterializedViewRecovery viewRecovery = new MaterializedViewRecovery(this);
 
@@ -3240,7 +3243,12 @@ public class ArcadeStateMachine extends BaseStateMachine {
         throw new DatabaseIsClosedException(
             "Database '" + databaseName + "' is closed and this node is shutting down, so it is not reopened to apply a "
                 + "Raft entry; the entry is left for the replay on restart");
-      return server.getDatabaseForOperator(databaseName);
+      final long startNanos = System.nanoTime();
+      final ServerDatabase reopened = server.getDatabaseForOperator(databaseName);
+      // The apply thread is one for every database of the node, so all of them wait for this open (issue #15621)
+      if (isApplyThread())
+        idleClose.reopenedOnApply(databaseName, System.nanoTime() - startNanos);
+      return reopened;
     }
   }
 
@@ -4280,7 +4288,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
   private boolean createdDatabase(final RaftLogEntryCodec.DecodedEntry decoded) {
     final ArcadeDBServer srv = server;
     return decoded.type() == RaftLogEntryType.INSTALL_DATABASE_ENTRY && !decoded.forceSnapshot() && srv != null
-        && srv.existsDatabase(decoded.databaseName());
+        && srv.isDatabaseOpenOrIdle(decoded.databaseName());
   }
 
   /**
@@ -4490,7 +4498,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
               // #8588) alike: the leader-driven auto-acquire install lifts the quarantine of a registered one too.
               // With no copy on this node (issue #8067) there is nothing to mark as an unverified closed copy.
               try {
-                resync.reportDatabaseTheLeaderDoesNotHold(dbName, presentLocally && !server.existsDatabase(dbName), e);
+                resync.reportDatabaseTheLeaderDoesNotHold(dbName, presentLocally && !server.isDatabaseOpenOrIdle(dbName), e);
               } catch (final IOException markFailure) {
                 // The quarantine stays standing: without the mark it is what keeps the closed copy from being
                 // reopened (issue #8589).
@@ -4695,6 +4703,20 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   void forgetPublication(final PendingPublication pending) {
     pendingPublications.remove(pending);
+  }
+
+  /** Whether a schema publication of {@code databaseName} this node proposed is not settled yet. */
+  boolean isPublicationPending(final String databaseName) {
+    if (!pendingPublications.isEmpty())
+      for (final PendingPublication pending : pendingPublications)
+        if (pending.databaseName.equals(databaseName))
+          return true;
+    return false;
+  }
+
+  /** Whether a transaction of {@code databaseName} this node originated still waits for the apply thread. */
+  boolean hasLocalCommitInFlight(final String databaseName) {
+    return localCommits.hasCommitsOf(databaseName);
   }
 
   /** Settles as truncated every pending publication of a term before {@code entryTerm} (issue #11240). */
