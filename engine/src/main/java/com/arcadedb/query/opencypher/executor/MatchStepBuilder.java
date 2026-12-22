@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -1633,8 +1634,13 @@ final class MatchStepBuilder {
           return -1L;
       items = values;
     }
-    final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
-    return keys != null ? keys.size() : -1L;
+    try {
+      final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
+      return keys != null ? keys.size() : -1L;
+    } catch (final CommandExecutionException e) {
+      // a text read as a RID that no id can encode: the plan keeps the written order, and only a seek of it would fail
+      return -1L;
+    }
   }
 
   private static Object parameterValue(final ParameterExpression parameter, final CommandContext context) {

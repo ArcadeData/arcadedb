@@ -178,6 +178,18 @@ class CypherIndexKeyEstimateIssue15776Test extends TestHelper {
     assertThat(column(query, Map.of(), "uuid")).containsExactlyInAnyOrder("ent1", "ent1", "ent2", "ent2");
   }
 
+  /** A text spelling a RID no id can hold is no reason to fail the planning of a statement. */
+  @Test
+  void aRidTextNoIdCanEncodeDoesNotFailThePlanning() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE PROPERTY N.num LONG");
+    database.command("sql", "CREATE INDEX ON N (num) NOTUNIQUE");
+
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[:MENTIONS]->(n:N) WHERE n.num IN ['#99999999:0'] RETURN n.num AS num";
+
+    assertThat(explain(query, Map.of())).contains("MATCH NODE (e:Episodic)");
+  }
+
   /** An element that is no key leaves the node step scanning, so it is no reason to start from the target. */
   @Test
   void anInListHoldingAListKeepsTheWrittenOrder() {
