@@ -141,7 +141,7 @@ class Issue11739AwaitLeaderCommitAppliedTest {
   }
 
   /**
-   * The ReadIndex round is bounded by the quorum timeout too: the shared Raft client retries up to 60 times, one second apart, when
+   * The ReadIndex round is bounded by the quorum timeout too: the shared Raft client retries up to 60 times, for about a minute, when
    * no leader answers, and a forwarded command must not hold its HTTP worker thread that long.
    */
   @Test

@@ -23,6 +23,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.DroppedFilesManifest;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.PaginatedComponent;
@@ -632,6 +633,8 @@ class DatabaseVerifyAndChecksumsTest {
       Files.writeString(dir.resolve("gav-Routes.csr.cost.Road.cchorder"), "CCHO-payload");
       // NOT EMPTY ON PURPOSE: AN EMPTY FILE CRCS TO 0 ON EVERY NODE, WHICH IS HOW IT HID BEFORE
       Files.writeString(dir.resolve("database.lck"), "x");
+      // #14339: LEFT BY A CRASH, OR BY A FILE ONE NODE COULD NOT DELETE
+      Files.writeString(dir.resolve(DroppedFilesManifest.FILE_NAME), "{\"version\":1,\"files\":[]}");
 
       final Map<String, Long> checksums = SnapshotManager.computeFileChecksums(dir.toFile());
 

@@ -199,6 +199,19 @@ class Issue15556MongoArrayLiteralTest extends BaseMongoServerTest {
     assertThat(refused.getErrorMessage()).contains("$switch");
   }
 
+  @Test
+  void anIterationOverAnArrayLiteralReadsTheTextsOfTheDataAsValues() {
+    // the $map a literal becomes is rewritten as the ones of the client are (issue #15635): a text of the data stays a text
+    collection.insertOne(new Document("_id", 4).append("s", "$t").append("t", 9));
+
+    assertThat(run("{$match: {_id: 4}}", "{$addFields: {w: ['$s']}}",
+        "{$project: {_id: 0, m: {$map: {input: '$w', in: ['$$this', '$t']}}}}")).containsExactly(new Document("m",
+        List.of(List.of("$t", 9))));
+    assertThat(run("{$match: {_id: 4}}",
+        "{$project: {_id: 0, f: {$filter: {input: ['$s', '$t'], cond: {$in: ['$$this', ['$s']]}}}}}")).containsExactly(
+        new Document("f", List.of("$t")));
+  }
+
   private List<Document> run(final String... stages) {
     final List<Document> pipeline = new ArrayList<>();
     pipeline.add(Document.parse("{$sort: {_id: 1}}"));
