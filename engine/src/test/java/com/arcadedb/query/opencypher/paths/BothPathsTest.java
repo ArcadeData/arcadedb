@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.paths;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.graph.MutableVertex;
@@ -29,11 +30,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The both-paths harness (#15724): it must agree where the paths agree, and be able to fail. */
 class BothPathsTest extends TestHelper {
+  /** Divides by zero on the second node, once the first one is written. */
+  private static final String FAILS_MIDWAY = "MATCH (a:A) SET a.x = 1 / (a.id - 2)";
 
   @BeforeEach
   void graph() {
@@ -142,5 +148,122 @@ class BothPathsTest extends TestHelper {
         OpenCypherQueryEngine.getExpressionEvaluator(), other);
     assertThat(BothPaths.compare(db, new Cypher25AntlrParser().parse(query), Map.of(), query, otherPlanner).verdict())
         .isEqualTo(Verdict.MISMATCH);
+  }
+
+  @Test
+  void twoPathsThatWriteTheSameGraphAgree() {
+    BothPaths.assertBothPathsWriteAlike(BothPathsTest::pairs,
+        "MATCH (a:A)-[:R]->(b:B) SET b.x = a.id CREATE (a)-[s:S {n: a.id}]->(c:C {id: a.id}) RETURN a, b, s, c", Map.of());
+    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "MATCH (a:A {id: 1}) DETACH DELETE a RETURN a", Map.of()).verdict())
+        .isEqualTo(Verdict.AGREE);
+  }
+
+  @Test
+  void aWriteOfAnotherPropertyIsAMismatchThoughTheRowsAreTheSame() {
+    assertWritesDiffer("MATCH (a:A) SET a.x = 1 RETURN a.id AS id", "MATCH (a:A) SET a.y = 1 RETURN a.id AS id");
+  }
+
+  /** The LIMIT excuses which rows each path answers, not what it wrote. */
+  @Test
+  void aWriteOfAnotherPropertyIsAMismatchUnderALimitToo() {
+    assertWritesDiffer("MATCH (a:A) SET a.x = 1 RETURN a.id AS id LIMIT 1", "MATCH (a:A) SET a.y = 1 RETURN a.id AS id LIMIT 1");
+  }
+
+  @Test
+  void aNodeCreatedTwiceIsAMismatch() {
+    assertWritesDiffer("MATCH (a:A {id: 1}) CREATE (:C {id: 9})", "MATCH (a:A {id: 1}) CREATE (:C {id: 9}), (:C {id: 9})");
+  }
+
+  /** The two C have the same content, and so do the relationships: only the node each one starts from tells the graphs apart. */
+  @Test
+  void aRelationshipOnAnotherNodeOfTheSameContentIsAMismatch() {
+    final Consumer<Database> fixture = database -> {
+      pairs(database);
+      database.transaction(() -> {
+        database.newVertex("C").save();
+        database.newVertex("C").save();
+      });
+    };
+    final Outcome outcome = compareWrites(fixture, "MATCH (c:C) MATCH (b:B {id: 1}) CREATE (c)-[:S]->(b)", database -> {
+      final String first = database.iterateType("C", false).next().getIdentity().toString();
+      return "MATCH (c:C) WHERE id(c) = '" + first + "' MATCH (b:B {id: 1}) CREATE (c)-[:S]->(b), (c)-[:S]->(b)";
+    });
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.MISMATCH);
+    assertThat(outcome.detail()).contains("graphs differ");
+  }
+
+  /** The record IDs of the nodes a path creates follow the order it creates them in: neither the graph nor the rows depend on it. */
+  @Test
+  void createdNodesCompareByContentAndNotByRecordId() {
+    final String query = "MATCH (a:A {id: 1}) CREATE (x:C {id: 1}), (y:C {id: 2}) RETURN x, y";
+    final Outcome otherOrder = compareWrites(BothPathsTest::pairs, query,
+        database -> "MATCH (a:A {id: 1}) CREATE (y:C {id: 2}), (x:C {id: 1}) RETURN x, y");
+    assertThat(otherOrder.verdict()).as(otherOrder.detail()).isEqualTo(Verdict.AGREE);
+    final Outcome otherRows = compareWrites(BothPathsTest::pairs, query,
+        database -> "MATCH (a:A {id: 1}) CREATE (x:C {id: 1}), (y:C {id: 2}) RETURN y AS x, x AS y");
+    assertThat(otherRows.verdict()).as(otherRows.detail()).isEqualTo(Verdict.MISMATCH);
+  }
+
+  @Test
+  void aWriteTheOptimizerDoesNotPlanIsNotOptimized() {
+    assertThat(BothPaths.compareWrites(BothPathsTest::pairs, "OPTIONAL MATCH (a:A) SET a.x = 1", Map.of()).verdict())
+        .isEqualTo(Verdict.NOT_OPTIMIZED);
+  }
+
+  /** The second node fails after the first one was written: the harness itself checks that nothing of it stayed. */
+  @Test
+  void aWriteBothPathsRefuseLeavesTheGraphsAsTheyWere() {
+    final Outcome outcome = BothPaths.compareWrites(BothPathsTest::pairs, FAILS_MIDWAY, Map.of());
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.BOTH_FAILED);
+  }
+
+  @Test
+  void aRefusedWriteThatLeavesSomethingBehindIsAMismatch() {
+    final Outcome outcome = compareWrites(BothPathsTest::pairs, FAILS_MIDWAY, database -> {
+      database.newVertex("C").save();
+      database.commit();
+      database.begin();
+      return FAILS_MIDWAY;
+    });
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.MISMATCH);
+    assertThat(outcome.detail()).contains("refused");
+  }
+
+  @Test
+  void aFixtureThatBuildsAnotherGraphEachTimeIsRefused() {
+    final int[] built = { 0 };
+    assertThatThrownBy(() -> BothPaths.compareWrites(database -> {
+      pairs(database);
+      database.transaction(() -> database.newVertex("C").set("id", built[0]++).save());
+    }, "MATCH (a:A) SET a.x = 1", Map.of())).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("fixture");
+  }
+
+  /** (A 1)-[R]-&gt;(B 1), (A 2)-[R]-&gt;(B 2), (A 3)-[R]-&gt;(B 3), and the empty types C and S. */
+  private static void pairs(final Database database) {
+    for (final String type : new String[] { "A", "B", "C" })
+      database.getSchema().createVertexType(type);
+    database.getSchema().createEdgeType("R");
+    database.getSchema().createEdgeType("S");
+    database.transaction(() -> {
+      for (int i = 1; i <= 3; i++)
+        database.newVertex("A").set("id", i).save().newEdge("R", database.newVertex("B").set("id", i).save()).save();
+    });
+  }
+
+  /** The optimizer path runs another statement, which returns the same rows and writes something else. */
+  private static void assertWritesDiffer(final String query, final String other) {
+    final Outcome outcome = compareWrites(BothPathsTest::pairs, query, database -> other);
+    assertThat(outcome.verdict()).as(outcome.detail()).isEqualTo(Verdict.MISMATCH);
+    assertThat(outcome.detail()).contains("graphs differ");
+  }
+
+  /** Compares the statement on the legacy path with another one on the optimizer path. */
+  private static Outcome compareWrites(final Consumer<Database> fixture, final String query,
+      final Function<DatabaseInternal, String> other) {
+    return BothPaths.compareWrites(fixture, query, Map.of(), database -> {
+      final String text = other.apply(database);
+      return new CypherExecutionPlanner(database, new Cypher25AntlrParser().parse(text), Map.of(),
+          OpenCypherQueryEngine.getExpressionEvaluator(), text);
+    });
   }
 }
