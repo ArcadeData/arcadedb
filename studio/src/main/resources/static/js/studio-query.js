@@ -1021,7 +1021,8 @@ if (typeof document !== "undefined")
   $(document).on("auxclick", ".query-tab-name", function (event) {
     if (event.button !== 1) return;
     event.preventDefault();
-    closeQueryTab($(this).closest(".query-tab").attr("data-tab-id"));
+    // the id as the tab's own Close button carries it: a number, which closeQueryTab compares strictly
+    closeQueryTab(JSON.parse($(this).closest(".query-tab").find("[data-on-click=closeQueryTab]").attr("data-args"))[0]);
   });
 
 /** Turns the tab's name into a field: Enter or leaving it keeps the typed name (a blank keeps the old one), Escape cancels. */
