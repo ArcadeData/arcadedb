@@ -3566,6 +3566,37 @@ public class GraphEngine {
   }
 
   /**
+   * The edge list of a vertex for a caller that reads every edge of it, deletes the vertex and re-creates the edges on another one
+   * (a label write, issue #15729), or null when the vertex has no list in this direction. Every page of the list is in the
+   * transaction before the caller reads the first entry, as in {@link #deleteVertex}, which reads the list again: a commit that
+   * changes it after this point refuses the transaction, so what the caller read is what the delete removes.
+   */
+  public EdgeLinkedList getEdgeListForRewrite(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    final EdgeLinkedList edges = getEdgeHeadChunkForWrite(vertex, direction);
+    if (edges != null)
+      edges.anchorForFullRemoval();
+    return edges;
+  }
+
+  /**
+   * Reads the record of an edge the transaction is about to delete and re-create, from a page that is in the transaction first
+   * (issue #15729): a commit that changes the record after this read refuses the transaction. A record the transaction wrote is
+   * left as it is.
+   *
+   * @throws RecordNotFoundException when the record is not there
+   */
+  public void readEdgeForRewrite(final Edge edge) {
+    // A lightweight edge has no record, and one the transaction wrote has its page in the transaction already
+    if (!(edge instanceof ImmutableEdge stored) || edge.getIdentity().getPosition() < 0)
+      return;
+    anchorRecordPage(edge.getIdentity());
+    if (stored.getBuffer() == null)
+      stored.loadContent();
+    else
+      stored.reload();
+  }
+
+  /**
    * Returns connected vertex RIDs without loading vertex records from disk.
    * This is significantly faster than {@link #getVertices} when only RIDs are needed
    * (e.g., for hash-join neighbor maps, anti-join set construction, connectivity checks).
