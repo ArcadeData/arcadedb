@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.InputRows;
@@ -37,6 +38,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** How much of its input a run of MATCH clauses the optimizer planned reads, and when it closes it (#15799). */
 class OptimizedSegmentStepInputTest {
@@ -91,6 +93,22 @@ class OptimizedSegmentStepInputTest {
     }
   }
 
+  /** The deadline has passed when the run starts, so no clock is measured: a run that did not ask for it would read every row. */
+  @Test
+  void theCommandDeadlineStopsTheReadToTheEnd() {
+    input.rows = 1_000_000;
+    context.setCommandDeadline(1, "a deadline in the past", false);
+    for (final PhysicalOperator empty : new PhysicalOperator[] { product(0), new NoRowsOperator("WHERE false", List.of()) }) {
+      input.read = 0;
+      input.closed = 0;
+      final ResultSet rows = step(empty, true).syncPull(context, 100);
+      assertThatThrownBy(rows::hasNext).isInstanceOf(TimeoutException.class).hasMessageContaining("a deadline in the past");
+      assertThat(input.read).isLessThan(input.rows);
+      rows.close();
+      assertThat(input.closed).isEqualTo(1);
+    }
+  }
+
   private OptimizedSegmentStep step(final PhysicalOperator root, final boolean writes) {
     final OptimizedSegmentStep step = new OptimizedSegmentStep(new PhysicalPlan(null, null, root, 1, 1), 1, writes, context);
     step.setPrevious(input);
@@ -115,6 +133,7 @@ class OptimizedSegmentStepInputTest {
   }
 
   private static final class CountedInput extends AbstractExecutionStep {
+    private int rows = INPUT_ROWS;
     private int read;
     private int closed;
 
@@ -129,7 +148,7 @@ class OptimizedSegmentStepInputTest {
 
         @Override
         public boolean hasNext() {
-          return next < INPUT_ROWS;
+          return next < rows;
         }
 
         @Override
