@@ -245,8 +245,8 @@ public class CypherOptimizer {
   /**
    * Makes every index range scan of the plan whose key the statement can write read its whole range before the first row,
    * so the statement does not meet the entries its own writes move ahead of the cursor (issue #10251, the Halloween
-   * problem), and every prefix seek of such an index, a leaf or the inner side of an index nested-loop join, serve each
-   * vertex once. A seek of a whole key is answered at once, and the seeks of a label disjunction already serve each vertex
+   * problem), and so every prefix seek of such an index, a leaf or the inner side of an index nested-loop join (issue
+   * #15815). A seek of a whole key is answered at once, and the seeks of a label disjunction already serve each vertex
    * once. Every input of every operator is visited, through {@link PhysicalOperator#getInputs()}.
    */
   private static void readRangesFirstWhereWritten(final PhysicalOperator operator, final CypherEagernessAnalyzer writes) {

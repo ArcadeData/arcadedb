@@ -28,6 +28,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
+import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
@@ -225,23 +226,23 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
   }
 
   /**
-   * The records whose leading key columns equal {@code prefix}, read whole before they are returned like
-   * {@link #lookupByKey}'s, so a later write of the statement cannot move an entry under the walk. The step's row filter checks
-   * the properties the prefix leaves out. Null when a concurrent DDL dropped or rebuilt the index meanwhile, for the scan to
-   * answer.
+   * The records whose leading key columns equal {@code prefix}. The step's row filter checks the properties the prefix leaves out.
+   * Null when a concurrent DDL dropped or rebuilt the index meanwhile, for the scan to answer.
+   *
+   * @param readWhole see {@link #rangeSeek}
    */
-  Iterator<Identifiable> prefixSeek(final TypeIndex index, final String label, final Object[] prefix) {
-    return rangeSeek(index, label, prefix, prefix, false);
+  Iterator<Identifiable> prefixSeek(final TypeIndex index, final String label, final Object[] prefix, final boolean readWhole) {
+    return rangeSeek(index, label, prefix, prefix, readWhole);
   }
 
   /**
    * The records whose key lies between {@code from} and {@code to}, both inclusive, read as {@link #prefixSeek} reads them: the
    * range of a prefix, or the keys around a DOUBLE or FLOAT value that a DECIMAL key is read loosely against (issue #14700).
    *
-   * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: the keys
-   *                  around a value are not a range a statement that writes the key can be left to walk, as an entry it moves could
-   *                  be read again past the entries read first. False for a prefix, which streams what is past
-   *                  {@link ConsistentKeyLookup#MAX_ENTRIES} so that a LIMIT stops the read early
+   * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: a
+   *                  statement that writes a column of the index must not be left to walk the range, as an entry it moves is read
+   *                  again, or never read (issue #15815). False streams what is past {@link ConsistentKeyLookup#MAX_ENTRIES}, so
+   *                  that a LIMIT stops the read early
    */
   Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to,
       final boolean readWhole) {
@@ -255,14 +256,13 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
-        // read whole, a range of any length is bounded by the command deadline too
         final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext()) {
+        while (found.size() < ConsistentKeyLookup.MAX_ENTRIES && cursor.hasNext()) {
           guard.check();
           found.add(cursor.next());
         }
         if (cursor.hasNext())
-          rest = cursor;
+          rest = readWhole ? ReadFirstIndexCursor.of(context, operation, cursor) : cursor;
       } finally {
         if (rest == null)
           cursor.close();
@@ -288,7 +288,7 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
     return Labels.isInheritedIndex(index, label) ? Labels.filterByLabel(result, context.getDatabase(), label) : result;
   }
 
-  /** The entries read whole, then the rest of the same range streamed. */
+  /** The entries read whole, then the rest of the same range, streamed or read first. */
   private static final class HeadThenTail implements Iterator<Identifiable> {
     private final Iterator<Identifiable> head;
     private final Iterator<Identifiable> tail;
