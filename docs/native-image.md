@@ -464,7 +464,7 @@ binary's own command line, passed like the `-D` flags above (trailing arguments 
 |---|---|
 | `-Xmx<size>` | Maximum heap. Default: 80% of the memory the process sees, so the container limit when there is one. |
 | `-XX:MaximumYoungGenerationSizePercent=<n>` | Maximum size of the young generation as a percentage of the maximum heap. This image is built with 16. |
-| `-XX:MaxNewSize=<size>` | Maximum size of the young generation in bytes. When set, it replaces the percentage. It must not be larger than the maximum heap. |
+| `-XX:MaxNewSize=<size>` | Maximum size of the young generation in bytes. When set, the percentage is ignored. A value larger than `-Xmx` is refused at start. |
 | `-XX:+PrintGC -XX:+VerboseGC` | One log line per collection, on standard output. |
 
 GraalVM CE 25.0.x caps the young generation at one third of the maximum heap by default, which
