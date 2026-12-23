@@ -163,7 +163,8 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
         seek = lookupByKey(index, index.getTypeName(), propertyNames, propertyValues);
       }
       if (seek == null)
-        return walkBucketsOf(part); // a concurrent DDL took the index away: the buckets it answered for are walked instead
+        // a concurrent DDL took the index away, or it cannot answer the value: the buckets it answered for are walked instead
+        return walkBucketsOf(part);
 
       recordIndexUsed(index.getTypeName() + "[" + String.join(", ", propertyNames) + "]");
       // an index covers the buckets of its sub types too, and a bucket another index answers for must not be answered twice
@@ -310,18 +311,13 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
   }
 
   /**
-   * Whether {@code key} holds a DOUBLE or FLOAT value in a slot of a DECIMAL key of {@code index}, which reads the keys around it: a
-   * hash index cannot, and keeps the one key the value converts to (issue #14700).
-   */
-  static boolean hasLossyDecimalKey(final TypeIndex index, final Object[] key) {
-    return FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key) && index.supportsOrderedIterations();
-  }
-
-  /**
    * Seeks {@code index} for the given key and, when the index is inherited from a supertype, filters its
    * cursor down to the records that really carry {@code label} - the step's own label check short-circuits a
    * single-label pattern on the grounds that the iterator already selected the type, which a polymorphic
    * index does not do (issue #7021).
+   * <p>
+   * Null when the index cannot answer and the caller has to scan: a concurrent DDL dropped or rebuilt it, or the key holds a DOUBLE or
+   * FLOAT value in a DECIMAL slot of an index with no key order (a hash index), which cannot read the keys around it (issue #15849).
    */
   Iterator<Identifiable> lookupByKey(final TypeIndex index, final String label, final String[] propertyNames,
       final Object[] propertyValues) {
@@ -329,7 +325,9 @@ public final class MultiTypeNodeLookup implements AutoCloseable {
     // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
     final boolean lossyDecimalKey;
     try {
-      lossyDecimalKey = hasLossyDecimalKey(index, propertyValues);
+      lossyDecimalKey = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues);
+      if (lossyDecimalKey && !index.supportsOrderedIterations())
+        return null;
     } catch (final IndexException e) {
       // dropped or rebuilt since the plan named it (a plan kept for every row of an execution, #15778): the caller scans the type
       return null;

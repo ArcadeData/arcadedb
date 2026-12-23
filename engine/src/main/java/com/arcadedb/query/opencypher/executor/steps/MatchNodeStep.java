@@ -1184,13 +1184,16 @@ public class MatchNodeStep extends AbstractExecutionStep {
       final Object[] propertyValues) {
     final TypeIndex index = choice.index();
     if (choice.wholeKey()) {
-      usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
-      return lookup.lookupByKey(index, label, propertyNames, propertyValues);
+      final Iterator<Identifiable> found = lookup.lookupByKey(index, label, propertyNames, propertyValues);
+      // Only a lookup that answered is reported: a null leaves the scan in charge
+      if (found != null)
+        usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
+      return found;
     }
     // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
     // statement writes a column of the index, bound or not
     final boolean readWhole = statementWritesAColumnOf(index);
-    final Iterator<Identifiable> seek = MultiTypeNodeLookup.hasLossyDecimalKey(index, propertyValues) ?
+    final Iterator<Identifiable> seek = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues) ?
         lookup.rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
             FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), readWhole) :
         lookup.prefixSeek(index, label, propertyValues, readWhole);
