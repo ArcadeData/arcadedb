@@ -893,6 +893,13 @@ class CypherWriteVisibilityTest {
           "UNWIND range(0, " + (N - 1) + ") AS i CREATE (:C {k1: 1, k2: i, id: i}), (:C {k1: 2, k2: i, id: -1})").close());
     }
 
+    /** Joins each node of the prefix 1 to the one as far from its other end. */
+    private void createMirrors() {
+      database.transaction(
+          () -> database.command("opencypher", "MATCH (a:C {k1: 1}), (b:C {k1: 1}) WHERE b.id = " + (N - 1) + " - a.id CREATE (a)-[:R]->(b)")
+              .close());
+    }
+
     // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH of most of them
     @ParameterizedTest
     @CsvSource({ "1, ''", "8, ''", "1, 'CALL { RETURN 1 AS one } '", "8, 'CALL { RETURN 1 AS one } '" })
@@ -929,7 +936,14 @@ class CypherWriteVisibilityTest {
     @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
     void aRemoveOfALaterColumnMeetsEachNodeOnce(final String clauseBefore) {
       createNodes(1, Integer.class);
+      database.begin();
       assertThat(rows(clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) REMOVE n.k2 RETURN n.id AS id")).hasSize(N).doesNotHaveDuplicates();
+      database.rollback();
+      // AN ENTRY WITHOUT THE KEY GOES TO THE FRONT OF THE PREFIX: ONLY A NODE THE WALK HAS NOT REACHED CAN BE MISSED
+      createMirrors();
+      assertThat(rows(clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) MATCH (n)-[:R]->(m) REMOVE m.k2 RETURN n.id AS id")).hasSize(N)
+          .doesNotHaveDuplicates();
+      assertThat(rows("MATCH (n:C {k1: 1}) WHERE n.k2 IS NOT NULL RETURN n.id AS id")).isEmpty();
     }
 
     @ParameterizedTest
@@ -947,18 +961,21 @@ class CypherWriteVisibilityTest {
     void aWriteThroughAnotherVariableHidesNoNodeFromTheWalk(final String match) {
       createNodes(1, Integer.class);
       database.transaction(() -> database.command("opencypher", "CREATE (:G {k1: 1})").close());
-      database.transaction(
-          () -> database.command("opencypher", "MATCH (a:C {k1: 1}), (b:C {k1: 1}) WHERE b.id = " + (N - 1) + " - a.id CREATE (a)-[:R]->(b)")
-              .close());
+      createMirrors();
       // EACH NODE MOVES ITS MIRROR TO THE FRONT OF THE PREFIX, BEHIND THE WALK FOR THE ONES NOT YET SERVED
       final List<Object> served = rows(match + " MATCH (n)-[:R]->(m) SET m.k2 = -1 - m.id RETURN n.id AS id");
       assertThat(served).hasSize(N).doesNotHaveDuplicates();
     }
 
+    /** The barrier in front of a CREATE or a MERGE of the label matched keeps the nodes out of the walk, however the prefix is read. */
     @ParameterizedTest
     @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
-    void aCreateOrMergeInThePrefixIsNotMet(final String clauseBefore) {
+    void aCreateOrMergeInThePrefixWaitsForTheWalkToEnd(final String clauseBefore) {
       createNodes(1, Integer.class);
+      for (final String write : List.of("CREATE (:C {k1: 1, k2: n.k2 + 1000})", "MERGE (:C {k1: 1, k2: n.k2 + 1000})"))
+        try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) " + write)) {
+          assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(write).contains("EAGER");
+        }
       database.command("opencypher",
           clauseBefore + "WITH 1 AS k MATCH (n:C {k1: 1}) CREATE (:C {k1: 1, k2: n.k2 + 1000, id: n.id + 1000})").close();
       assertThat(offsets(1)).hasSize(2 * N);
