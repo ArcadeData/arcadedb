@@ -1405,6 +1405,8 @@ public class TimeSeriesShard implements AutoCloseable {
             // the two is repaired by the next sealed change shipped for this shard. Only a pass that rewrote the file ships it: a
             // downsample only rewrites blocks that hold two samples of one (tag values, bucket), so a steady-state pass, which finds
             // nothing to fold, never opens a session at all (issue #11984)
+            if (!sealedStore.isReadByEveryPeer(plan.newDirectory()))
+              return false;
             compactionLock.writeLock().lock();
             try {
               if (!sealedStore.commitDownsample(plan))
@@ -1538,6 +1540,10 @@ public class TimeSeriesShard implements AutoCloseable {
         minBlocksSaved);
     if (plan == null)
       return false;
+    if (!sealedStore.isReadByEveryPeer(plan.newDirectory())) {
+      sealedStore.deleteMergeTempFileIfExists();
+      return false;
+    }
 
     final DatabaseInternal db = database.getWrappedDatabaseInstance();
     // As retention and downsampling do: the local swap lands first and the replication record follows it, so a failure
@@ -1715,6 +1721,11 @@ public class TimeSeriesShard implements AutoCloseable {
         prePhase4bHook.run();
       if (phase4aPageCount - 1 > lastFullPage)
         spill = compactFullPages(db, lastFullPage + 1, phase4aPageCount - 1, spill, newBlockDirectory);
+
+      if (!sealedStore.isReadByEveryPeer(newBlockDirectory))
+        throw new IOException("Compaction of shard " + shardIndex + " of type '" + typeName
+            + "' dropped: a server of the cluster no longer confirms that it can read the file it wrote. The next compaction writes the"
+            + " format every server reads");
 
       readyForPhase4c = true;
     } finally {
