@@ -5326,7 +5326,7 @@ public class SelectExecutionPlanner {
           else
             filterClusterIds = typez.getBucketIds(true);
 
-          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(bestIndex, typez, filterClusters)));
           if (bestIndex.requiresDistinctStep()) {
             subPlan.chain(new DistinctExecutionStep(context));
           }
@@ -7049,8 +7049,9 @@ public class SelectExecutionPlanner {
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
           && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+      final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
-          indexOrderApplied ? null : scanFallbackFor(desc, clazz, filterClusters, info, context),
+          decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
@@ -7088,7 +7089,7 @@ public class SelectExecutionPlanner {
           return null;
 
       result = new ArrayList<>();
-      result.add(createParallelIndexFetch(optimumIndexSearchDescriptors, filterClusters, context));
+      result.add(createParallelIndexFetch(optimumIndexSearchDescriptors, clazz, filterClusters, context));
       if (optimumIndexSearchDescriptors.size() > 1) {
         result.add(new DistinctExecutionStep(context));
       }
@@ -7290,7 +7291,7 @@ public class SelectExecutionPlanner {
   }
 
   private ExecutionStepInternal createParallelIndexFetch(final List<IndexSearchDescriptor> indexSearchDescriptors,
-      final Set<String> filterClusters, final CommandContext context) {
+      final DocumentType type, final Set<String> filterClusters, final CommandContext context) {
     final List<InternalExecutionPlan> subPlans = new ArrayList<>();
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
@@ -7300,7 +7301,7 @@ public class SelectExecutionPlanner {
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
-      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(desc, type, filterClusters)));
       if (desc.requiresMultipleIndexLookups()) {
         subPlan.chain(new DistinctExecutionStep(context));
       }
@@ -7393,7 +7394,24 @@ public class SelectExecutionPlanner {
     if (allEquality && index.isUnique() && desc.getSubBlocks().size() == indexProperties.size())
       return null;
 
-    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter));
+    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter), false);
+  }
+
+  /**
+   * The scan that answers a lookup of a hash index with a DECIMAL key when the value looked up turns out to be a DOUBLE or a FLOAT (issue
+   * #15853), or null for any other index. Such a value is equal to every decimal that narrows to it, and an index with no key order finds
+   * only the one it converts to. The value can be a parameter of a cached plan, so the step decides when it runs. A scan filtered by the
+   * key conditions answers what a key index does, see {@link #withoutKeyIndexes()}, and a hash index serves no order to keep.
+   */
+  private static GetValueFromIndexEntryStep.ScanFallback decimalScanFor(final IndexSearchDescriptor desc, final DocumentType type,
+      final Set<String> filterBuckets) {
+    if (!(desc.getIndex() instanceof IndexInternal index) || index.getType() != Schema.INDEX_TYPE.HASH
+        || !FetchFromIndexStep.holdsDecimal(index.getKeyTypes()))
+      return null;
+    final AndBlock keyFilter = new AndBlock();
+    for (final BooleanExpression block : desc.getSubBlocks())
+      keyFilter.getSubBlocks().add(block.copy());
+    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter), true);
   }
 
   /** The aggregate functions whose value does not depend on the order their rows arrive in. */
