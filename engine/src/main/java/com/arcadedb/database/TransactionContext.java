@@ -2441,14 +2441,6 @@ public class TransactionContext implements Transaction {
     this.replicationBasePosition = replicationBasePosition;
   }
 
-  /**
-   * Whether a property write on a record read in this transaction is refused when a concurrent transaction committed a
-   * change to that record since the read ({@link GlobalConfiguration#TX_STALE_READ_CHECK}, issue #8610).
-   */
-  public boolean isStaleReadCheck() {
-    return staleReadCheck;
-  }
-
   public void assureIsActive() {
     if (!isActive())
       throw new TransactionException("Transaction not begun");
@@ -2522,7 +2514,7 @@ public class TransactionContext implements Transaction {
     // #8610: modify() reloaded this record because a concurrent transaction committed a change to it after this
     // transaction read it; assigning properties now would write values computed from the older read over that change. A
     // change to a vertex edge lists only (edge creation) assigns no property and goes through.
-    if (record instanceof MutableDocument document && document.isBasedOnStaleRead() && document.arePropertiesAssigned())
+    if (staleReadCheck && record instanceof MutableDocument document && document.isBasedOnStaleRead() && document.arePropertiesAssigned())
       throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was "
           + "read in this transaction. Please retry the operation");
 
