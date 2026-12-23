@@ -530,12 +530,13 @@ class DecimalDoubleBoundTest extends TestHelper {
     createHashTypes();
     database.command("sql", "CREATE INDEX ON HN (m) UNIQUE");
     database.command("sql", "CREATE EDGE TYPE E");
+    database.command("sql", "CREATE EDGE TYPE F");
     for (final String type : new String[] { "HN", "HU" }) {
-      database.command("opencypher", "MATCH (n:" + type + ") CREATE (n)-[:E]->(n)").close();
+      database.command("opencypher", "MATCH (n:" + type + ") CREATE (n)-[:E]->(n), (n)-[:F]->(n)").close();
       for (final String pattern : new String[] { "(n:%s {m: 0.3})-[:E]->(o)", "(n:%s)-[:E]->(o) WHERE n.m = 0.3", "(o)-[:E]->(n:%s {m: 0.3})",
-          "(n:%s {m: 0.3})-[:E]->(o)-[:E]->(q)", "(n:%s {m: 0.3})-[:E*0..1]->(o:%s) WHERE o.m IN [0.3]" })
+          "(n:%s {m: 0.3})-[:E]->(o)-[:F]->(q)", "(n:%s {m: 0.3})-[:E*0..1]->(o:%s) WHERE o.m IN [0.3]" })
         assertThat(cypherIds("MATCH " + pattern.replace("%s", type) + " RETURN count(*) AS id")).as(pattern.formatted(type, type))
-            .isEqualTo(List.of(pattern.contains("(q)") ? 0 : pattern.contains("0..1") ? 6 : 3));
+            .isEqualTo(List.of(pattern.contains("0..1") ? 6 : 3));
     }
   }
 
