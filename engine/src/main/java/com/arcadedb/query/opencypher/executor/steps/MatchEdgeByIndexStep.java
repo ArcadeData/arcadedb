@@ -44,6 +44,7 @@ import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
@@ -719,8 +720,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
       // The whole index key, then every column the seek resolves, so a prefix seek or an IN-list on a composite
       // index is recognizable at a glance. A dropped index falls back to the covered columns.
-      final Index index = schema.existsIndex(seek.indexName()) ? schema.getIndexByName(seek.indexName()) : null;
-      final List<String> indexKey = index != null ? index.getPropertyNames() : List.of(seek.propertyNames());
+      final List<String> wholeKey = SchemaIndexes.findPropertyNames(schema, seek.indexName());
+      final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
       builder.append(" [key: ");
       for (int i = 0; i < seek.propertyNames().length; i++) {

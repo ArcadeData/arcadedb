@@ -57,6 +57,7 @@ import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
@@ -1512,8 +1513,9 @@ public class CypherOptimizer {
       boolean wholeKeys = true;
       for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
         keys += seek.keyCount();
-        wholeKeys &= database.getSchema().existsIndex(seek.indexName())
-            && database.getSchema().getIndexByName(seek.indexName()).getPropertyNames().size() == seek.propertyNames().length;
+        // null when a concurrent DDL dropped the index since the seeks were planned
+        final List<String> indexKey = SchemaIndexes.findPropertyNames(database.getSchema(), seek.indexName());
+        wholeKeys &= indexKey != null && indexKey.size() == seek.propertyNames().length;
       }
       if (!wholeKeys && !statement.isReadOnly())
         continue;
