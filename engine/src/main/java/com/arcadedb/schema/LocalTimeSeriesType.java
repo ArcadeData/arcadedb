@@ -501,6 +501,9 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
    */
   void publishDropsInTheWay() {
     publishDropsInTheWayOf(name);
+    // The sealed files are named after the components, so the names of those cover them
+    for (final String componentName : engineComponentNames(name))
+      schema.publishRenamesThatLeft(componentName);
     checkNoSealedFileInTheWay();
   }
 

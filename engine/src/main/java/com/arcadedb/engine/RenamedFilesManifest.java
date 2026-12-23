@@ -35,10 +35,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.logging.Level;
 
 /**
@@ -52,7 +50,9 @@ import java.util.logging.Level;
  * left between that save and its removal: it is removed and nothing moves.
  * <p>
  * The entries are in the order the moves were made, and they are undone last to first: a rename that failed and moved its files
- * back lists those moves too, and a file can be moved more than once by the renames of one schema change.
+ * back lists those moves too, and a file can be moved more than once by the renames of one schema change. A move that was undone
+ * leaves the manifest before the next one is looked at: the names alone do not tell a file that is back from one that has to move
+ * when a later open starts over (two sealed files that swapped their names through a third).
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -149,13 +149,21 @@ public final class RenamedFilesManifest {
       if (file != null)
         registeredFiles.put(Path.of(file.getFilePath()).toAbsolutePath().normalize(), file);
 
-    final Set<Path> directories = new HashSet<>();
+    final String schemaChecksum = manifest.getString("schemaChecksum", "");
     int movedBack = 0;
     for (int i = moves.size() - 1; i >= 0; i--) {
       final Path from = moves.get(i)[0];
       final Path to = moves.get(i)[1];
-      // Only a move known to have been made is undone: the file is under its new name and nothing is under the old one
-      if (Files.notExists(to, LinkOption.NOFOLLOW_LINKS) || !Files.notExists(from, LinkOption.NOFOLLOW_LINKS))
+      // Only a move known to have been made is undone: the file is under its new name and nothing is under the old one. A path that
+      // cannot be checked, or the directory of an external bucket that is not there now, tells neither: the manifest stays
+      final boolean moved = Files.exists(to, LinkOption.NOFOLLOW_LINKS);
+      final boolean oldNameTaken = Files.exists(from, LinkOption.NOFOLLOW_LINKS);
+      if ((!moved && !DroppedFilesManifest.isKnownToBeGone(databasePath, to)) || (!oldNameTaken && !Files.notExists(from,
+          LinkOption.NOFOLLOW_LINKS)))
+        throw new IOException("Cannot tell whether the file '" + from + "' was moved to '" + to.getFileName()
+            + "' by the rename of a type that was interrupted: its directory is not there or cannot be read. The manifest of renamed files "
+            + manifestPath + " is kept for the next open");
+      if (!moved || oldNameTaken)
         continue;
 
       if (!writable)
@@ -163,7 +171,14 @@ public final class RenamedFilesManifest {
             "Database needs recovery but has been open in read only mode: the rename of a type was interrupted after the file '" + from
                 + "' was moved to '" + to.getFileName() + "'");
 
-      final ComponentFile registered = registeredFiles.remove(to);
+      final ComponentFile registered = registeredFiles.get(to);
+      if (registered instanceof PaginatedComponentFile paginated && isOldNameTakenByANewerFile(database, paginated, from))
+        // No schema on disk names the newer file, and no route creates one on a node that saves its own schema: a replica applied an
+        // entry that renames a type and creates one under the name it left. Two files of one component name would fail the open, and
+        // the replay of the entry finds this one moved already
+        continue;
+
+      registeredFiles.remove(to);
       if (registered instanceof PaginatedComponentFile paginated) {
         final String componentName = paginated.getComponentName();
         paginated.rename(from.toString());
@@ -176,13 +191,21 @@ public final class RenamedFilesManifest {
         throw new IOException("Cannot move the file '" + to + "' back to '" + from + "' as the manifest of renamed files " + manifestPath
             + " asks: it is neither a component file of the database nor a file in its directory");
 
-      directories.add(from.getParent());
+      // Before the move leaves the manifest: one the directory lost after a power loss would have nothing left to explain it
+      if (!FileUtils.forceDirectory(from.getParent()) && !FileUtils.directoryForceSkipped())
+        throw new IOException("The file '" + to.getFileName() + "' was moved back to '" + from
+            + "' and its directory could not be forced to disk. The manifest of renamed files " + manifestPath
+            + " is kept for the next open");
+
+      // The move is not looked at again by an open that starts over
+      if (i > 0) {
+        final List<Entry> left = new ArrayList<>(i);
+        for (int j = 0; j < i; j++)
+          left.add(Entry.of(databasePath, moves.get(j)[0], moves.get(j)[1]));
+        write(databasePath, schemaChecksum, left);
+      }
       ++movedBack;
     }
-
-    // Before the manifest goes: a move the directory lost after a power loss would have nothing left to explain it
-    for (final Path directory : directories)
-      FileUtils.forceDirectory(directory);
 
     if (movedBack > 0)
       LogManager.instance().log(database, Level.WARNING,
@@ -191,6 +214,24 @@ public final class RenamedFilesManifest {
 
     if (writable)
       remove(databasePath);
+  }
+
+  /**
+   * Whether another file of the database, created after {@code moved}, carries the component name {@code moved} would take back
+   * under {@code oldPath}. File ids only grow, so the leftover of a type dropped earlier, which can carry the name too, has a lower one.
+   */
+  private static boolean isOldNameTakenByANewerFile(final DatabaseInternal database, final PaginatedComponentFile moved,
+      final Path oldPath) {
+    final String oldFileName = oldPath.getFileName().toString();
+    for (final ComponentFile other : database.getFileManager().getFiles())
+      if (other != null && other != moved && other.getFileId() > moved.getFileId() && other.getComponentName() != null
+          && moved.fileNameOfComponent(other.getComponentName()).equals(oldFileName)) {
+        LogManager.instance().log(database, Level.WARNING,
+            "The file '%s' is left under the name the interrupted rename of a type gave it: the newer file '%s' has taken the old one",
+            null, moved.getFileName(), other.getFileName());
+        return true;
+      }
+    return false;
   }
 
   /** The moves the manifest lists, each as its two absolute and normalized paths, the old one first. */

@@ -142,6 +142,32 @@ class TypeRenameCrashTest extends TestHelper {
     assertThat(Path.of(database.getDatabasePath(), RenamedFilesManifest.FILE_NAME)).doesNotExist();
   }
 
+  /**
+   * A type created under the name a rename just left, in the same schema change: its files would be on disk beside the ones the open
+   * moves back, under one component name. The rename is published before the new type takes the name.
+   */
+  @ParameterizedTest
+  @EnumSource(Kind.class)
+  void aTypeCreatedUnderTheNameARenameLeftOpensAfterACrash(final Kind kind) {
+    create(kind, "Old");
+    final String before = CrashImages.describe(CrashImages.now(database));
+
+    final List<Path> created = new ArrayList<>();
+    database.getSchema().bulkChange(() -> {
+      database.getSchema().getType("Old").rename("Renamed");
+      createEmpty(kind, "Old");
+      created.add(CrashImages.now(database));
+    });
+
+    // The crash image opens, and the renamed type is in it with what it held, under the name it was published with
+    final String image = CrashImages.describe(created.getFirst());
+    final List<String> ofTheType = renamed(before).lines()
+        .filter(line -> line.matches("(type|edges of|samples of|shard \\d+ of) Renamed .*") || line.startsWith("index Renamed[")).toList();
+    assertThat(ofTheType).isNotEmpty();
+    assertThat(image.lines().toList()).containsAll(ofTheType);
+    assertThat(CrashImages.files(created.getFirst())).doesNotContain(RenamedFilesManifest.FILE_NAME);
+  }
+
   /** The rename put back what it had moved: the open that follows a crash must not move anything. */
   @ParameterizedTest
   @EnumSource(Kind.class)
@@ -271,6 +297,17 @@ class TypeRenameCrashTest extends TestHelper {
       // Some in the sealed files, some in the mutable buckets
       insertSamples(typeName, RECORDS, 10);
     }
+    }
+  }
+
+  private void createEmpty(final Kind kind, final String typeName) {
+    final Schema schema = database.getSchema();
+    switch (kind) {
+    case DOCUMENT -> schema.buildDocumentType().withName(typeName).withTotalBuckets(2).create();
+    case VERTEX -> schema.buildVertexType().withName(typeName).withTotalBuckets(2).create();
+    case EDGE -> schema.buildEdgeType().withName(typeName).withTotalBuckets(2).create();
+    case TIMESERIES -> database.command("sql",
+        "CREATE TIMESERIES TYPE " + typeName + " TIMESTAMP ts TAGS (sensor STRING) FIELDS (value DOUBLE) SHARDS 2").close();
     }
   }
 

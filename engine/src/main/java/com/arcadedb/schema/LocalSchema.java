@@ -3176,6 +3176,7 @@ public class LocalSchema implements Schema {
             "Cannot create bucket '" + bucketName + "' because already exists");
 
       publishDropsInTheWayOf(bucketName);
+      publishRenamesThatLeft(bucketName);
 
       try {
         final File parent = new File(dir);
@@ -8788,6 +8789,7 @@ public class LocalSchema implements Schema {
    * <p>
    * Nothing is written for a move that was announced, nor for one that takes a file back where a listed move took it from: the open
    * undoes only a move it finds made, so a file that is back under its old name is left there.
+   * Any other move costs one forced write of the manifest: a rename announces the moves it knows of to pay it once.
    *
    * @throws IOException when the manifest cannot be written: the file must not move
    */
@@ -8826,6 +8828,32 @@ public class LocalSchema implements Schema {
     renamedFiles.clear();
     renamedFiles.addAll(listed);
     renamedFilesSchemaChecksum = schemaOnDisk;
+  }
+
+  /**
+   * Publishes the renames made since the last save before a component is created under a name one of them left (issue #15775):
+   * the schema on disk still knows the renamed file by that name, and the open that follows a crash would move it back beside the
+   * new one, two files for one component. Saved even with a transaction open or inside a multiple update, as a drop in the way is.
+   * A rename onto such a name needs none of it: its files move, and move back, in order.
+   */
+  void publishRenamesThatLeft(final String componentName) {
+    final String prefix = componentName + ".";
+    synchronized (renamedFilesLock) {
+      boolean left = false;
+      for (final RenamedFilesManifest.Entry move : renamedFiles)
+        if (Path.of(move.from()).getFileName().toString().startsWith(prefix)) {
+          left = true;
+          break;
+        }
+      if (!left)
+        return;
+    }
+    try {
+      publishPendingDrops();
+    } catch (final IOException e) {
+      throw new SchemaException(
+          "Cannot create '" + componentName + "': the schema with the rename that left that name could not be saved", e);
+    }
   }
 
   /**

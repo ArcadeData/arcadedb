@@ -18,12 +18,14 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.log.WarningCapture;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -281,6 +283,94 @@ class RenamedFilesManifestTest extends TestHelper {
     assertThat(databasePath.resolve(OLD)).exists();
     assertThat(manifest).doesNotExist();
     Files.delete(databasePath.resolve(OLD));
+  }
+
+  /**
+   * Two sealed files that swapped their names through a third: once they are back, the names alone say that the last move is still
+   * to undo. A move that was undone leaves the manifest, so the open that starts over does not look at it again.
+   */
+  @Test
+  void anOpenThatStartsOverDoesNotUndoAMoveTwice() throws IOException {
+    Files.writeString(createFile("A.ts.sealed"), "of B");
+    Files.writeString(createFile("B.ts.sealed"), "of A");
+    writeManifest(schemaChecksum(), entry("A.ts.sealed", "T.ts.sealed"), entry("B.ts.sealed", "A.ts.sealed"),
+        entry("T.ts.sealed", "B.ts.sealed"));
+
+    // The open dies while it takes the second move it undid out of the manifest. The unit tests run without the sync the hook is on
+    final int[] writes = new int[1];
+    final boolean fileSync = GlobalConfiguration.FILE_SYNC.getValueAsBoolean();
+    GlobalConfiguration.FILE_SYNC.setValue(true);
+    FileUtils.TEST_FILE_SYNC_HOOK = path -> {
+      if (path.equals(manifest) && ++writes[0] == 2)
+        throw new UncheckedIOException(new IOException("No space left on device"));
+    };
+    try {
+      assertThatThrownBy(() -> RenamedFilesManifest.recover((DatabaseInternal) database, ComponentFile.MODE.READ_WRITE))
+          .isInstanceOf(UncheckedIOException.class);
+    } finally {
+      FileUtils.TEST_FILE_SYNC_HOOK = null;
+      GlobalConfiguration.FILE_SYNC.setValue(fileSync);
+    }
+    assertThat(new JSONObject(Files.readString(manifest)).getJSONArray("files").length()).isEqualTo(2);
+
+    recover();
+
+    assertThat(databasePath.resolve("A.ts.sealed")).hasContent("of A");
+    assertThat(databasePath.resolve("B.ts.sealed")).hasContent("of B");
+    assertThat(databasePath.resolve("T.ts.sealed")).doesNotExist();
+    assertThat(manifest).doesNotExist();
+
+    // And with every move undone, what is left of the manifest moves nothing
+    writeManifest(schemaChecksum(), entry("A.ts.sealed", "T.ts.sealed"));
+    assertThat(recover()).isEmpty();
+    assertThat(databasePath.resolve("A.ts.sealed")).hasContent("of A");
+    assertThat(databasePath.resolve("B.ts.sealed")).hasContent("of B");
+
+    Files.delete(databasePath.resolve("A.ts.sealed"));
+    Files.delete(databasePath.resolve("B.ts.sealed"));
+  }
+
+  /** An external bucket path that is not mounted now: its files are out of reach, not gone, and the manifest is what brings them back. */
+  @Test
+  void aDirectoryThatIsNotThereKeepsTheManifest(@TempDir final Path outside) throws IOException {
+    final Path notMounted = outside.resolve("not-mounted");
+    writeManifest(schemaChecksum(), entry(notMounted.resolve(OLD).toString(), notMounted.resolve(NEW).toString()));
+
+    assertThatThrownBy(() -> RenamedFilesManifest.recover((DatabaseInternal) database, ComponentFile.MODE.READ_WRITE))
+        .isInstanceOf(IOException.class).hasMessageContaining(manifest.toString()).hasMessageContaining(OLD);
+
+    assertThat(manifest).exists();
+    Files.delete(manifest);
+  }
+
+  /**
+   * A replica that applied an entry renaming a type and creating one under the name it left, and died before the schema of the entry
+   * was saved: the renamed file stays where it is, as two files of one component name fail the open. The leftover of a type dropped
+   * earlier carries the name too, with a lower file id, and is no reason to leave the file.
+   */
+  @Test
+  void aFileWhoseOldNameANewerFileTookIsLeftAlone() throws IOException {
+    final ComponentFile leftover = register(databasePath, "Old_0");
+    final ComponentFile renamed = register(databasePath, "Renamed_0");
+    final String renamedFileName = renamed.getFileName();
+    final String oldFileName = renamedFileName.replace("Renamed_0", "Old_0");
+    writeManifest(schemaChecksum(), entry(oldFileName, renamedFileName));
+
+    assertThat(String.join("\n", recover())).contains("1 file(s)");
+    assertThat(renamed.getFileName()).isEqualTo(oldFileName);
+    assertThat(fileManager().getFileByComponentName("Old_0")).isSameAs(renamed);
+
+    final ComponentFile again = register(databasePath, "Renamed_0");
+    final ComponentFile newer = register(databasePath, "Old_0");
+    writeManifest(schemaChecksum(), entry(again.getFileName().replace("Renamed_0", "Old_0"), again.getFileName()));
+
+    assertThat(String.join("\n", recover())).contains(newer.getFileName()).doesNotContain("file(s) back");
+    assertThat(again.getComponentName()).isEqualTo("Renamed_0");
+    assertThat(databasePath.resolve(again.getFileName())).exists();
+    assertThat(manifest).doesNotExist();
+
+    for (final ComponentFile file : List.of(leftover, renamed, again, newer))
+      fileManager().dropFile(file.getFileId());
   }
 
   @Test
