@@ -2242,8 +2242,9 @@ public enum GlobalConfiguration {
       Closes a database no client has used for this long, in milliseconds (0 = never). Used means any query, command, \
       transaction or record operation, from any protocol; a database with a transaction open, a statement running or \
       asynchronous work queued is never closed, however long it has been quiet. The files stay where they are and the \
-      next request of any protocol reopens the database, as one not opened at startup is. A replicated (HA) database is \
-      never closed, nor one listed in arcadedb.server.databaseIdleExclude""", Long.class, 0L),
+      next request of any protocol reopens the database, as one not opened at startup is. In a cluster every node closes \
+      its own copy on its own clock: applying a replicated write counts as a use, and the next one reopens a closed \
+      copy. A database listed in arcadedb.server.databaseIdleExclude is never closed""", Long.class, 0L),
 
   SERVER_DATABASE_IDLE_CHECK_INTERVAL("arcadedb.server.databaseIdleCheckInterval", SCOPE.SERVER, """
       How often, in milliseconds, the server looks for databases to close for idleness \
@@ -2262,7 +2263,7 @@ public enum GlobalConfiguration {
       The most databases kept open at once (0 = no cap). Beyond it, each idle check closes the least recently used \
       databases that are not in use, idle timeout or not, until the count is back under the cap. A database in use is \
       never closed, so the cap can be exceeded while more databases than that are busy. The same exclusions as the idle \
-      timeout apply""", Integer.class, 0),
+      timeout apply. In a cluster each node applies the cap to its own copies""", Integer.class, 0),
 
   SERVER_QUERY_WARM_UP("arcadedb.server.queryWarmUp", SCOPE.SERVER, """
       Once the server is online, warms the query stack in the background: parses a SQL statement and runs a trivial \

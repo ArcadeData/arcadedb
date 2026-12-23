@@ -338,7 +338,7 @@ final class AppliedIndexFile {
       ensureAppliedIndexLoaded();
       globalAppliedIndex = index;
       if (sm.server != null)
-        for (final String dbName : sm.server.getDatabaseNames())
+        for (final String dbName : sm.server.getOpenOrIdleDatabaseNames())
           if (!excluded.contains(dbName))
             appliedIndexByDb.put(dbName, index);
       // A resync's position is rare and what the next reinitialize() compares the marker against (issue #11517)

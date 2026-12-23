@@ -45,6 +45,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
@@ -128,10 +129,9 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
   /**
    * Tells the seek that the statement can write a key of its index (issue #10251, the Halloween problem). A key shorter
    * than the index walks the range of the entries sharing that prefix, and a write of a trailing key moves the record's
-   * entry inside that range, ahead of the cursor when the key grows: the seek then serves each vertex once, as it does
-   * across the values of an IN-list, and the entries it moved are passed over. That holds a RID per vertex served, for as
-   * long as the seek runs, only for a prefix seek of a statement that writes a key of the index. A whole key is answered
-   * at once and needs nothing.
+   * entry inside that range, ahead of the cursor when the key grows, or behind it for a vertex the walk has not reached,
+   * written through another variable: the seek then reads the entries of the range before it serves the first
+   * ({@link ReadFirstIndexCursor}, issue #15815). A whole key is answered at once and needs nothing.
    */
   public void setStatementWritesKey(final boolean statementWritesKey) {
     this.statementWritesKey = statementWritesKey;
@@ -213,8 +213,6 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
         // (issue #9236), so there is nothing to read
         if (!seek.readable())
           finished = true;
-        else if (seen == null && statementWritesKey && (!wholeKey || seek.widened()))
-          seen = newSeen();
       }
 
       private RidHashSet newSeen() {
@@ -275,6 +273,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
             }
             final Object[] key = seekKeys.get(seekIndex++);
             cursor = openCursor(index, wholeKey, widened, key);
+            if (statementWritesKey && (!wholeKey || widened))
+              cursor = ReadFirstIndexCursor.of(context, "NodeIndexSeek", cursor);
             continue;
           }
 

@@ -556,6 +556,16 @@ final class PeerCapabilityMonitor {
     return ha.fixedWidthFloatArraysCapability.isCapable();
   }
 
+  /** Drops the cached {@link #canWriteDownsampledGranularity} answer; called when the membership changes. */
+  void invalidateDownsampledGranularityCapability() {
+    ha.downsampledGranularityCapability.invalidate();
+  }
+
+  /** Whether every peer reads a sealed TimeSeries file holding a block that records its downsampling granularity (issue #12669). */
+  public boolean canWriteDownsampledGranularity() {
+    return ha.downsampledGranularityCapability.isCapable();
+  }
+
   /** Substitutes how a capability probe is made, so the fan-out can be driven without a network. */
   // @VisibleForTesting
   void setCapabilityProber(final CapabilityProber prober) {

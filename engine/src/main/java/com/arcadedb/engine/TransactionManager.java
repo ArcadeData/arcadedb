@@ -129,7 +129,8 @@ public class TransactionManager {
   private volatile ReplicatedVertexPages     replicatedVertexPages;
   private final AtomicLong                   vertexPageAppliesStarted = new AtomicLong();
   // Sequence of the bucket indexes bound to their type, and the number each of them took (#10588): what a transaction that began
-  // before an index existed asks at its commit to know which indexes it owes entries to
+  // before an index existed asks at its commit to know which indexes it owes entries to. Moved too by the registration of the
+  // listeners of a materialized view (#15582), which ask the same question of the transactions open across it
   private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
   private final AtomicLong                   logFileCounter      = new AtomicLong();
@@ -480,6 +481,20 @@ public class TransactionManager {
    */
   public void indexRegistered(final String indexName) {
     indexRegisteredAt.put(indexName, indexRegistrationSequence.incrementAndGet());
+  }
+
+  /**
+   * Called once the listeners of a REFRESH INCREMENTAL materialized view are registered on its source types, under the schema's
+   * write lock, AFTER the registration for the reason {@link #indexRegistered} gives (issue #15582). A transaction that wrote to a
+   * source bucket before this call saved those records with no listener of the view to capture them, and owes the view the pass
+   * that reads them, which its commit asks for (see {@code LocalSchema#reconcileMaterializedViewsRegisteredSince}). Shares the
+   * sequence of the index registrations, so a transaction pays no second read of its own at its begin, its first write to a bucket
+   * and its commit.
+   *
+   * @return the sequence the registration took
+   */
+  public long materializedViewListenersRegistered() {
+    return indexRegistrationSequence.incrementAndGet();
   }
 
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */

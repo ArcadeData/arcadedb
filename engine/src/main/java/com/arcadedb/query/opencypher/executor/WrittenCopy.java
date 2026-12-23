@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -40,6 +41,8 @@ import java.util.Map;
  * another row, goes to the transaction's own working copy and leaves the object the row holds as it was. A lookup of the RID
  * is answered from the transaction first; this lines a held object up with that answer without a lookup, and only with a copy
  * the transaction WROTE: a read-only cached copy never replaces what the row holds (issue #11534).
+ * A node bound through a Graph Analytical View ({@link GAVVertex}) is lined up the same way: the view does not hold what the
+ * transaction wrote (issue #15816).
  * <p>
  * Costs two size reads on a transaction that has written nothing, and one hash lookup per record otherwise.
  */
@@ -51,7 +54,9 @@ public final class WrittenCopy {
    * @return the current transaction's written copy of {@code document} when it holds one, otherwise {@code document} itself
    */
   public static Document of(final Document document) {
-    if (!(document instanceof BaseRecord record) || !(record.getDatabase() instanceof DatabaseInternal database))
+    // A GAVVertex is not a BaseRecord, but it is a stored record too, and it answers from the column store of the view
+    if (!(document instanceof BaseRecord || document instanceof GAVVertex)
+        || !(document.getDatabase() instanceof DatabaseInternal database))
       return document;
     final RID rid = document.getIdentity();
     if (rid == null || !rid.isValid())
