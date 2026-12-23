@@ -131,6 +131,21 @@ class TypeModifierTest extends TestHelper {
   }
 
   @Test
+  void theRemedyForAnInheritedBadValueNamesTheTypeThatDeclaresIt() {
+    final DocumentType parent = database.getSchema().createDocumentType("things");
+    final AbstractProperty amount = (AbstractProperty) parent.createProperty("amount", Type.INTEGER);
+    database.getSchema().createDocumentType("gadgets").addSuperType(parent);
+    amount.replaceCustomValue(TypeModifier.CUSTOM_KEY, "3");
+
+    final String remedy = "ALTER PROPERTY `things`.`amount` CUSTOM arcadedb_typeModifier = null";
+    assertThatThrownBy(() -> command("sql", "INSERT INTO gadgets SET amount = 1")).satisfies(
+        error -> assertThat(CauseChain.find(error, ValidationException.class).getMessage()).contains("gadgets.amount").endsWith(remedy));
+
+    command("sql", remedy);
+    command("sql", "INSERT INTO gadgets SET amount = 1");
+  }
+
+  @Test
   void theLimitIsSetAndChangedWithSqlAndTheParsedFormFollowsIt() {
     final DocumentType type = database.getSchema().createDocumentType("labels");
     type.createProperty("name", Type.STRING);

@@ -208,10 +208,13 @@ public record TypeModifier(int size, Integer scale) {
   private static Object assigned(final MutableDocument document, final Property property, final Object value) {
     final String column = "property '" + document.getTypeName() + "." + property.getName() + "'";
     final TypeModifier modifier = of(property);
-    if (modifier == null)
+    if (modifier == null) {
+      // ALTER PROPERTY takes only a property that the type declares itself, so the command names the super type of an inherited one
+      final String declaring = property instanceof AbstractProperty local ? local.owner.getName() : document.getTypeName();
       throw new ValidationException(ValidationException.Kind.TYPE,
           "The custom value " + CUSTOM_KEY + " of " + column + " cannot be applied: remove it with ALTER PROPERTY `"
-              + document.getTypeName() + "`.`" + property.getName() + "` CUSTOM " + CUSTOM_KEY + " = null");
+              + declaring + "`.`" + property.getName() + "` CUSTOM " + CUSTOM_KEY + " = null");
+    }
     try {
       return modifier.assign(value);
     } catch (final ValidationException e) {
