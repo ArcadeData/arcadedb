@@ -327,6 +327,11 @@ public class StripedEdgeList extends EdgeLinkedList {
 
   @Override
   public void add(final RID edgeRID, final RID vertexRID) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: whichever way this append is committed, the vertex must not have been deleted meanwhile
+      tx.noteEdgeListOwner(vertex.getIdentity());
+
     // FAST PATH: use the read-only directory view. A possibly stale stripe head is SAFE - an in-place append
     // into an older chunk lands mid-chain, which is valid for the unordered edge list - and crucially the
     // directory page is neither anchored nor modified, so a plain append never takes the directory file's
