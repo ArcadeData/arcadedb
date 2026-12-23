@@ -647,6 +647,8 @@ final class ParallelTypeScan {
                 return;
             } finally {
               chargeProfile(unit, step, workerContext);
+              // A CANCELLED UNIT GIVES THE READ-AHEAD OF ITS BUCKET SCAN BACK NOW, FROM THE THREAD THAT READ IT
+              step.close();
             }
           }
         } catch (final Throwable e) {
@@ -676,7 +678,8 @@ final class ParallelTypeScan {
       if (Thread.currentThread().isInterrupted())
         return false;
 
-      // ROOM IS ASKED BEFORE THE BATCH IS LOADED, NOT AFTER: A PRODUCER WAITING FOR IT HOLDS NO LOADED ROW (#15491)
+      // ROOM IS ASKED BEFORE THE BATCH IS LOADED, NOT AFTER: A PRODUCER WAITING FOR IT HOLDS NO ROW BUT THOSE
+      // ITS BUCKET SCAN READ AHEAD, WHICH THE SCAN CHARGES TO THE POOL ITSELF (#15491, #15811)
       if (!awaitReadAheadRoom(unitIndex, channel, abandonedTimeoutMs))
         return false;
 
@@ -868,6 +871,7 @@ final class ParallelTypeScan {
           }
         } finally {
           chargeProfile(unit, step, workerContext);
+          step.close();
         }
       }
     }, onWait);

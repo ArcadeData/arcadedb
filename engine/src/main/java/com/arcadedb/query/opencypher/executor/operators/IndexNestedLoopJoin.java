@@ -45,6 +45,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -368,6 +369,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
           cursor.close();
           cursor = null;
         }
+        // A LIMIT CAN STOP THE JOIN IN THE MIDDLE OF THE SCAN
+        ScanPressureReporter.release(scan);
         scan = null;
       }
 
