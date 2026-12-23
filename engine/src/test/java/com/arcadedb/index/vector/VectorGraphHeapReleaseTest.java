@@ -148,14 +148,14 @@ class VectorGraphHeapReleaseTest {
     void aSearcherPooledOnTheOnHeapGraphIsReleasedAtTheSwap() {
       final LSMVectorIndex index = createIndexWithVectors(true);
       final AtomicInteger pooledBeforeSwap = new AtomicInteger(-1);
-      index.setBeforeOnDiskGraphSwapForTest(() -> {
+      index.graphBuilder().setBeforeOnDiskGraphSwapForTest(() -> {
         assertThat(index.findNeighborsFromVector(vector(3), 5)).isNotEmpty();
         pooledBeforeSwap.set(index.searchCaches().getSearcherPool().size());
       });
       try {
         index.buildVectorGraphNow();
       } finally {
-        index.setBeforeOnDiskGraphSwapForTest(null);
+        index.graphBuilder().setBeforeOnDiskGraphSwapForTest(null);
       }
 
       assertThat(pooledBeforeSwap.get()).as("precondition: the search pooled a searcher on the on-heap graph").isPositive();

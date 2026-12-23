@@ -482,13 +482,13 @@ class VectorReplicaApplyOracleTest extends TestHelper {
 
   private void rebuildFollowerWith(final Runnable afterPagesParsed, final Runnable afterLiveSetRead) {
     final LSMVectorIndex f = indexes(follower)[0];
-    f.setAfterPagesParsedForTest(afterPagesParsed);
-    f.setAfterLiveSetReadForTest(afterLiveSetRead);
+    f.graphBuilder().setAfterPagesParsedForTest(afterPagesParsed);
+    f.graphBuilder().setAfterLiveSetReadForTest(afterLiveSetRead);
     try {
       f.buildVectorGraphNow();
     } finally {
-      f.setAfterPagesParsedForTest(null);
-      f.setAfterLiveSetReadForTest(null);
+      f.graphBuilder().setAfterPagesParsedForTest(null);
+      f.graphBuilder().setAfterLiveSetReadForTest(null);
     }
   }
 

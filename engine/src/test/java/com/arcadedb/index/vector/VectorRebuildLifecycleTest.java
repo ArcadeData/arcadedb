@@ -543,7 +543,7 @@ class VectorRebuildLifecycleTest {
 
           // ...and it leaves nothing running. Before the fix this pool was a fresh one, built by the flush AFTER
           // the release had already shut its predecessor down, with 17 live workers and nobody left to stop them.
-          final ForkJoinPool pool = index.getGraphBuildPoolForTest();
+          final ForkJoinPool pool = index.graphBuilder().getGraphBuildPoolForTest();
           if (pool != null) {
             assertThat(pool.isShutdown())
                 .as("close() must not leave a running graph-build pool behind: %d worker threads outliving a "
@@ -585,7 +585,7 @@ class VectorRebuildLifecycleTest {
                   + "resurrect")
               .isEqualTo(rebuildsBefore);
 
-          final ForkJoinPool pool = index.getGraphBuildPoolForTest();
+          final ForkJoinPool pool = index.graphBuilder().getGraphBuildPoolForTest();
           if (pool != null) {
             assertThat(pool.isShutdown())
                 .as("the pool the release shut down must stay shut down: a declined build must not replace it")

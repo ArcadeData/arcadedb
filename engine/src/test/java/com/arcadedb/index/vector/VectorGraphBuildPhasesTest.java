@@ -224,16 +224,16 @@ class VectorGraphBuildPhasesTest extends TestHelper {
     logger.setLevel(Level.ALL);
     logger.addHandler(handler);
 
-    index.setAfterPagesParsedForTest(() -> {
+    index.graphBuilder().setAfterPagesParsedForTest(() -> {
       phases.add(PAGES_READ);
       atHook.run();
     });
-    index.setAfterLiveSetReadForTest(() -> {
+    index.graphBuilder().setAfterLiveSetReadForTest(() -> {
       phases.add(LIVE_SET_READ);
       atHook.run();
     });
-    index.setAfterBuildPoolTakenForTest(() -> phases.add(POOL_TAKEN));
-    index.setBeforeOnDiskGraphSwapForTest(() -> phases.add(DISK_SWAP));
+    index.graphBuilder().setAfterBuildPoolTakenForTest(() -> phases.add(POOL_TAKEN));
+    index.graphBuilder().setBeforeOnDiskGraphSwapForTest(() -> phases.add(DISK_SWAP));
     try {
       build.accept((phase, processedNodes, totalNodes, vectorAccesses) -> {
         final String reported = "progress: " + phase;
@@ -241,10 +241,10 @@ class VectorGraphBuildPhasesTest extends TestHelper {
           phases.add(reported);
       });
     } finally {
-      index.setAfterPagesParsedForTest(null);
-      index.setAfterLiveSetReadForTest(null);
-      index.setAfterBuildPoolTakenForTest(null);
-      index.setBeforeOnDiskGraphSwapForTest(null);
+      index.graphBuilder().setAfterPagesParsedForTest(null);
+      index.graphBuilder().setAfterLiveSetReadForTest(null);
+      index.graphBuilder().setAfterBuildPoolTakenForTest(null);
+      index.graphBuilder().setBeforeOnDiskGraphSwapForTest(null);
       logger.removeHandler(handler);
       logger.setLevel(previousLevel);
     }

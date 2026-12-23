@@ -173,7 +173,7 @@ class LSMVectorIndexCloseCancelsInFlightBuildTest {
         try {
           assertThat(workerStarted.await(5, TimeUnit.SECONDS)).as("the stuck worker must have started").isTrue();
 
-          index.setRunningBuildForTest(pool, stuckTask);
+          index.graphBuilder().setRunningBuildForTest(pool, stuckTask);
 
           final AtomicReference<Throwable> unexpectedFailure = new AtomicReference<>();
           final Thread joiner = new Thread(() -> {

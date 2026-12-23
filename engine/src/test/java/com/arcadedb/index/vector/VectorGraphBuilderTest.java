@@ -55,19 +55,19 @@ class VectorGraphBuilderTest extends TestHelper {
 
   @Test
   void thePoolIsReusedWhileItsWidthHolds() {
-    final ForkJoinPool pool = index.getOrCreateGraphBuildPool();
+    final ForkJoinPool pool = index.graphBuilder().getOrCreateGraphBuildPool();
 
     assertThat(pool.getParallelism()).isEqualTo(2);
-    assertThat(index.getOrCreateGraphBuildPool()).isSameAs(pool);
-    assertThat(index.getGraphBuildPoolForTest()).isSameAs(pool);
+    assertThat(index.graphBuilder().getOrCreateGraphBuildPool()).isSameAs(pool);
+    assertThat(index.graphBuilder().getGraphBuildPoolForTest()).isSameAs(pool);
   }
 
   @Test
   void aNewWidthReplacesThePoolAndShutsTheOldOneDown() {
-    final ForkJoinPool old = index.getOrCreateGraphBuildPool();
+    final ForkJoinPool old = index.graphBuilder().getOrCreateGraphBuildPool();
     parallelism(3);
 
-    final ForkJoinPool pool = index.getOrCreateGraphBuildPool();
+    final ForkJoinPool pool = index.graphBuilder().getOrCreateGraphBuildPool();
     assertThat(pool.getParallelism()).isEqualTo(3);
     assertThat(old.isShutdown()).as("the pool that was replaced").isTrue();
     assertThat(pool.isShutdown()).isFalse();
@@ -75,7 +75,7 @@ class VectorGraphBuilderTest extends TestHelper {
 
   @Test
   void aReleaseShutsThePoolDown() {
-    final ForkJoinPool pool = index.getOrCreateGraphBuildPool();
+    final ForkJoinPool pool = index.graphBuilder().getOrCreateGraphBuildPool();
 
     index.releaseBackgroundResources();
 
@@ -86,7 +86,7 @@ class VectorGraphBuilderTest extends TestHelper {
   @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
   void thePoolIsCreatedUnderTheMonitorOfTheIndex() throws Exception {
     final AtomicReference<ForkJoinPool> created = new AtomicReference<>();
-    final Thread builder = new Thread(() -> created.set(index.getOrCreateGraphBuildPool()), "test-pool-creator");
+    final Thread builder = new Thread(() -> created.set(index.graphBuilder().getOrCreateGraphBuildPool()), "test-pool-creator");
     builder.setDaemon(true);
 
     synchronized (index) {
