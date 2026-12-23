@@ -3827,6 +3827,54 @@ public class TransactionContext implements Transaction {
     releaseMeasuredPages();
   }
 
+  /**
+   * Adds a page a commit-time merge rebuilt to the pages of the commit, unless the replay changed nothing on it, as for a record
+   * this transaction both created and deleted (issue #15843). Such a page leaves the commit, as a page that was never modified
+   * does: the WAL record carries the modified ranges of a page and this one has none, so publishing it would advance its version on
+   * this node only, and the followers would refuse the next commit to the page as a WAL version gap.
+   */
+  private void addRebasedPage(final MutablePage rebased, final List<MutablePage> pages) throws IOException {
+    if (rebased.getModifiedRangeCount() == 0) {
+      // the rebase loaded it through getPageToModify, which registered it again
+      modifiedPages.remove(rebased.getPageId());
+      accountFreeSpaceOfUnchangedPage(rebased);
+      return;
+    }
+    database.getPageManager().checkPageVersion(rebased, false);
+    pages.add(rebased);
+  }
+
+  /**
+   * Settles the measurements {@link #deferFreeSpaceAccounting} kept for a page the commit does not publish because its rebase changed
+   * nothing (issue #15843). The one taken on the image the rebase replaced describes a page nobody will read, and is forgotten. The
+   * one taken on {@code page} describes the committed page, so it is stated now: it takes back what the inserts of this transaction
+   * claimed on the page.
+   */
+  private void accountFreeSpaceOfUnchangedPage(final MutablePage page) {
+    int kept = 0;
+    for (int i = 0; i < measuredPageCount; i++) {
+      if (measuredPages[i] == page)
+        measuredPageBuckets[i].accountPublishedPage(page, measuredPageFreeSpace[i]);
+      else if (!measuredPages[i].getPageId().equals(page.getPageId())) {
+        measuredPageBuckets[kept] = measuredPageBuckets[i];
+        measuredPages[kept] = measuredPages[i];
+        measuredPageFreeSpace[kept++] = measuredPageFreeSpace[i];
+      }
+    }
+    for (int i = kept; i < measuredPageCount; i++) {
+      measuredPageBuckets[i] = null;
+      measuredPages[i] = null;
+    }
+    measuredPageCount = kept;
+  }
+
+  private static boolean everyPageHasChanges(final List<MutablePage> pages) {
+    for (final MutablePage page : pages)
+      if (page.getModifiedRangeCount() == 0)
+        return false;
+    return true;
+  }
+
   /** Forgets the measurements of {@link #deferFreeSpaceAccounting}, stated or not: on every transaction teardown path. */
   private void releaseMeasuredPages() {
     if (measuredPageBuckets == null)
@@ -5389,24 +5437,12 @@ public class TransactionContext implements Transaction {
       // because that re-run is what makes compressPage's COVERAGE_ALL_MERGES declaration true. Do not lift it back up
       // here: see the note on those two methods.
       if (pagesToRebase != null)
-        for (final MutablePage ownPage : pagesToRebase) {
-          final MutablePage rebased = rebaseEdgeAppends(ownPage);
-          pageManager.checkPageVersion(rebased, false);
-          pages.add(rebased);
-        }
+        for (final MutablePage ownPage : pagesToRebase)
+          addRebasedPage(rebaseEdgeAppends(ownPage), pages);
 
       if (slotPagesToRebase != null)
-        for (final MutablePage ownPage : slotPagesToRebase) {
-          final MutablePage rebased = rebaseSlots(ownPage);
-          if (rebased.getModifiedRange()[1] <= 0) {
-            // #15843: the replay changed nothing (e.g. a created-and-deleted record), so do not commit the page:
-            // that would advance its version on the leader only and reach followers as a WAL version gap.
-            modifiedPages.remove(rebased.getPageId());
-            continue;
-          }
-          pageManager.checkPageVersion(rebased, false);
-          pages.add(rebased);
-        }
+        for (final MutablePage ownPage : slotPagesToRebase)
+          addRebasedPage(rebaseSlots(ownPage), pages);
 
       if (newPages != null)
         for (final MutablePage p : newPages.values()) {
@@ -5597,6 +5633,7 @@ public class TransactionContext implements Transaction {
             "Cannot commit: the database is fenced after a failure past the WAL commit point, close and reopen it to run recovery");
 
       final List<MutablePage> pagesToPublish = database.getPageManager().validateAndBumpVersions(newPages, modifiedPages);
+      assert everyPageHasChanges(pagesToPublish) : "the commit publishes a page without changes, which its WAL record does not carry";
 
       // Spec 6.2: one volatile read for a database with no COLUMNAR index and no watched file, which then skips every step below
       final ColumnarIndexManager columnar = columnarMarkTarget();
