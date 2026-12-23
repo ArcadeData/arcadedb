@@ -333,10 +333,11 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    * <p>
    * The export writes an embedded document as the map {@code toMap(true)} answers (issue #13043), {@code @type} included, but
    * GraphSON carries no schema. Set on a vertex or an edge, a map with an {@code @type} entry is turned into an embedded document
-   * of that type, so a type the target lacks failed the whole import with "Type with name '...' was not found". Only the maps the
-   * engine turns into a document are looked at: a property value, and the values of such a map (a nested document). A map in a
-   * list, or the value of a plain map, is stored as it is and left as it is. A type the target has is left alone, so the map still
-   * becomes an embedded document of it. Only the lines that change are written back.
+   * of that type, so a type the target lacks failed the whole import with "Type with name '...' was not found". A map in a list, or
+   * the value of a plain map, is stored as it is instead, so the element of a {@code LIST OF} / {@code MAP OF} document type came
+   * back with the two entries as ordinary keys (issue #15580): there only a map that carries both, as the export writes them, is
+   * taken for a document, and a map the user stored with an {@code @type} key only keeps it (see {@link #plainValue}). A type the
+   * target has is left alone, so the map still becomes an embedded document of it. Only the lines that change are written back.
    */
   static void plainMapsForMissingDocumentTypes(final List<String> lines, final DatabaseInternal database) {
     final Predicate<String> typeExists = database.getSchema()::existsType;
@@ -419,50 +420,92 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     return changed;
   }
 
-  /**
-   * {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a typed {@code g:Map} or, in an
-   * untyped file, a JSON object. Its values sit there too when it has an {@code @type} entry.
-   */
+  /** {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a property value. */
   private static boolean plainDocument(final Object value, final Predicate<String> typeExists) {
+    return plainValue(value, true, typeExists);
+  }
+
+  /**
+   * Drops the {@code @type} and {@code @cat} entries of the embedded documents of a missing type found in {@code value}, at any
+   * depth: a map (a typed {@code g:Map} or, in an untyped file, a JSON object), the elements of a list or a set (a typed
+   * {@code g:List} / {@code g:Set} or an untyped JSON array) and the values of a map.
+   * <p>
+   * {@code asDocument} says whether {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a
+   * property value, or a value of such a map. There an {@code @type} entry is enough. Anywhere else (an element of a list or a set,
+   * a value of a plain map) the engine stores a map as it is, keys included, so a map the user stored with an {@code @type} key
+   * comes back with it: only a map with an {@code @type} entry AND the {@code "@cat": "d"} that {@code toMap(true)} writes next to
+   * it is taken for an exported embedded document (issue #15580).
+   */
+  private static boolean plainValue(final Object value, final boolean asDocument, final Predicate<String> typeExists) {
+    if (value instanceof JSONArray elements)
+      // UNTYPED: THE ARRAY IS THE LIST
+      return plainElements(elements, typeExists);
+
     if (!(value instanceof JSONObject json))
       return false;
 
     if (!json.has("@value")) {
       // UNTYPED: THE OBJECT IS THE MAP
-      if (!(json.opt("@type") instanceof String typeName))
-        return false;
+      final String typeName = documentTypeName(json.opt("@type"), json.opt("@cat"), asDocument);
       boolean changed = false;
-      if (!typeExists.test(typeName)) {
+      if (typeName != null && !typeExists.test(typeName)) {
         json.remove("@type");
         json.remove("@cat");
         changed = true;
       }
+      final boolean valuesAsDocument = asDocument && typeName != null;
       for (final String key : json.keySet())
-        changed |= plainDocument(json.get(key), typeExists);
+        changed |= plainValue(json.get(key), valuesAsDocument, typeExists);
       return changed;
     }
 
-    // TYPED: ONLY A g:Map, WHOSE "@value" IS THE FLAT LIST OF ITS KEYS AND VALUES
-    if (!"g:Map".equals(json.opt("@type")) || !(json.opt("@value") instanceof JSONArray pairs))
+    final Object wrapper = json.opt("@type");
+    final Object wrapped = json.opt("@value");
+    if (("g:List".equals(wrapper) || "g:Set".equals(wrapper)) && wrapped instanceof JSONArray elements)
+      return plainElements(elements, typeExists);
+
+    // TYPED: A g:Map, WHOSE "@value" IS THE FLAT LIST OF ITS KEYS AND VALUES. ANY OTHER TYPED VALUE HOLDS NO MAP
+    if (!"g:Map".equals(wrapper) || !(wrapped instanceof JSONArray pairs))
       return false;
-    String typeName = null;
+    Object type = null;
+    Object category = null;
     for (int i = 0; i + 1 < pairs.length(); i += 2)
-      if ("@type".equals(pairs.get(i)) && pairs.get(i + 1) instanceof String name)
-        typeName = name;
-    if (typeName == null)
-      return false;
+      if ("@type".equals(pairs.get(i)))
+        type = pairs.get(i + 1);
+      else if ("@cat".equals(pairs.get(i)))
+        category = pairs.get(i + 1);
+    final String typeName = documentTypeName(type, category, asDocument);
 
     boolean changed = false;
-    if (!typeExists.test(typeName))
+    if (typeName != null && !typeExists.test(typeName))
       for (int i = (pairs.length() & ~1) - 2; i >= 0; i -= 2)
         if ("@type".equals(pairs.get(i)) || "@cat".equals(pairs.get(i))) {
           pairs.remove(i + 1);
           pairs.remove(i);
           changed = true;
         }
+    final boolean valuesAsDocument = asDocument && typeName != null;
     for (int i = 1; i < pairs.length(); i += 2)
-      changed |= plainDocument(pairs.get(i), typeExists);
+      changed |= plainValue(pairs.get(i), valuesAsDocument, typeExists);
     return changed;
+  }
+
+  /** The elements of a list or a set: the engine stores a map there as it is. */
+  private static boolean plainElements(final JSONArray elements, final Predicate<String> typeExists) {
+    boolean changed = false;
+    for (int i = 0; i < elements.length(); i++)
+      changed |= plainValue(elements.get(i), false, typeExists);
+    return changed;
+  }
+
+  /**
+   * The embedded document type a map names with its {@code @type} and {@code @cat} entries, or null when the map is not taken for
+   * an embedded document: see {@link #plainValue}.
+   */
+  private static String documentTypeName(final Object type, final Object category, final boolean asDocument) {
+    if (!(type instanceof String name))
+      return null;
+    return asDocument || "d".equals(category) ? name : null;
   }
 
   /**
