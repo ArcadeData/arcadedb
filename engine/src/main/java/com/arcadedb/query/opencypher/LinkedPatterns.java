@@ -19,10 +19,15 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.opencypher.ast.WhereClause;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
+import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 
@@ -73,6 +78,22 @@ public final class LinkedPatterns {
     if (storedElsewhere && direction == Direction.OUT)
       return true;
     return (storedElsewhere || edgeTypes == null || edgeTypes.isEmpty()) && unlabelled && hasAnyType(schema, otherLabels);
+  }
+
+  /**
+   * Whether the condition gives the id of the node, so its record is read whatever database it is in. {@code id(n) IN list} does only when the
+   * list is one the caller passed: a list of the input row is compared with the nodes of a scan, which stays in this database.
+   */
+  public static boolean isPinnedById(final BooleanExpression condition, final String variable) {
+    if (condition == null || variable == null)
+      return false;
+    if (IdSeekValues.find(condition, variable) != null)
+      return true;
+    for (final BooleanExpression conjunct : WhereClause.conjuncts(condition))
+      if (conjunct instanceof ComparisonExpression comparison && comparison.getOperator() == ComparisonExpression.Operator.EQUALS
+          && (RowIdLookup.isIdOf(comparison.getLeft(), variable) || RowIdLookup.isIdOf(comparison.getRight(), variable)))
+        return true;
+    return false;
   }
 
   /** Whether the pattern has to be walked from its last node: its first one is in a linked database, and the last one is not. */

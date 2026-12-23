@@ -24,6 +24,8 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -179,6 +181,60 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     security.refreshAllDatabasePermissions();
   }
 
+  /** A plan that asks for the grant on a bucket without reading the record asks the database the bucket is in. */
+  @Test
+  void aBucketOfTheTargetIsCheckedThere() throws Exception {
+    final Database source = getServerDatabase(0, getDatabaseName());
+    final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final ServerSecurity security = getServer(0).getSecurity();
+    final String sourceGroup = "linkSourceReader";
+    try {
+      target.getSchema().createVertexType("Bike");
+      target.getSchema().createEdgeType("SoldBy");
+      source.getSchema().createVertexType("LinkedOrder");
+      source.getSchema().createVertexType("LinkedSecret");
+      source.getSchema().createEdgeType("LinkedSecretEdge");
+      final var holds = source.getSchema().createEdgeType("Holds");
+      holds.createProperty("code", Type.INTEGER);
+      holds.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "code");
+      DatabaseLinks.create(source, "catalog", TARGET);
+      DatabaseLinks.create(target, "orders", getDatabaseName());
+
+      final RID[] records = new RID[2];
+      target.transaction(() -> records[0] = target.newVertex("Bike").set("name", "bike").save().getIdentity());
+      source.transaction(() -> {
+        final MutableVertex order = source.newVertex("LinkedOrder").set("name", "order").save();
+        records[1] = order.getIdentity();
+        for (int i = 0; i < 200; i++)
+          order.newEdge("Holds", DatabaseLinks.newRID(source, "catalog", records[0]), "code", i);
+      });
+      target.transaction(() -> target.lookupByRID(records[0], true).asVertex().modify()
+          .newEdge("SoldBy", DatabaseLinks.newRID(target, "orders", records[1])));
+
+      security.saveGroup(getDatabaseName(), sourceGroup, new JSONObject().put("access", new JSONArray()).put("types", new JSONObject()
+          .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))
+          .put("LinkedSecret", new JSONObject().put("access", new JSONArray()))
+          .put("LinkedSecretEdge", new JSONObject().put("access", new JSONArray()))));
+      saveTargetGroup(security, "readRecord");
+      createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put(sourceGroup)).put(TARGET, new JSONArray().put(GROUP)));
+
+      final String byIndex = "MATCH (o)-[h:Holds {code: 7}]->(p) RETURN p.name AS name";
+      final String byPredicate = "MATCH (o:LinkedOrder) WHERE (:Bike)<-[]-(o) RETURN o.name AS name";
+      assertThat(query("linkboth", PASSWORD, "cypher", byIndex)).startsWith("200").contains("bike");
+      assertThat(query("linkboth", PASSWORD, "cypher", byPredicate)).startsWith("200").contains("order");
+
+      saveTargetGroup(security);
+      assertThat(query("linkboth", PASSWORD, "cypher", byIndex)).startsWith("403").doesNotContain("bike");
+      assertThat(query("linkboth", PASSWORD, "cypher", byPredicate)).startsWith("403");
+    } finally {
+      if (security.existsUser("linkboth"))
+        security.dropUser("linkboth");
+      if (target.isOpen())
+        ((ServerDatabase) target).getEmbedded().drop();
+      getServer(0).removeDatabase(TARGET);
+    }
+  }
+
   /** Creating a link asks for the schema grant, does not tell which databases exist, and a link to one the caller may not access is not listed. */
   @Test
   void linksAreManagedWithTheCallerGrants() throws Exception {
@@ -230,6 +286,10 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
   }
 
   private String query(final String user, final String password, final String sql) throws IOException {
+    return query(user, password, "sql", sql);
+  }
+
+  private String query(final String user, final String password, final String language, final String command) throws IOException {
     final HttpURLConnection connection = (HttpURLConnection) URI.create(
         getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
     connection.setRequestMethod("POST");
@@ -239,7 +299,7 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
     connection.setRequestProperty("X-ArcadeDB-Linked-RIDs", "true");
     connection.setDoOutput(true);
     connection.getOutputStream()
-        .write(new JSONObject().put("language", "sql").put("command", sql).toString().getBytes(StandardCharsets.UTF_8));
+        .write(new JSONObject().put("language", language).put("command", command).toString().getBytes(StandardCharsets.UTF_8));
     try {
       final int status = connection.getResponseCode();
       final var stream = status < 400 ? connection.getInputStream() : connection.getErrorStream();

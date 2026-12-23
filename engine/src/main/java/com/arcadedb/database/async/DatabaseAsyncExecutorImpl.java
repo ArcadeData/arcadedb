@@ -830,7 +830,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     void commitBatch(final boolean currentUseWAL, final WALFile.FlushType currentSync,
         final boolean beginFreshTransaction) {
       final ContextConfiguration configuration = database.getConfiguration();
-      final int maxRetries = configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+      // The retries after the first run, so a negative value is no retry: the commit is always attempted once. Bounded by the raw
+      // value, the loop ran zero times for a negative one and abandoned every batch without trying to commit it (#15574)
+      final int maxRetries = Math.max(0, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES));
       final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
       Throwable lastFailure = null;
 

@@ -60,6 +60,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.http.UnsupportedContentEncodingException;
 import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
@@ -1399,6 +1400,18 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           "Request body too large once decoded (" + GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_DECOMPRESSED_MAX_SIZE.getKey()
               + ")", bodyTooLarge, String.valueOf(bodyTooLarge.getMaxSize()), ErrorLogKind.USER);
     }
+
+    // 415 Unsupported Media Type: the body declared a Content-Encoding the route does not decode (issue #11509),
+    // which is the status RFC 9110 gives it. Independent of every other arm, like the two above. The codings the
+    // route does decode go in the label, and the one that was declared in exceptionArgs: 'detail' - where the full
+    // sentence lives - is concealed in production mode, and a caller told only "unsupported" cannot correct its
+    // client.
+    final UnsupportedContentEncodingException unsupportedEncoding = firstOf(e, cause,
+        UnsupportedContentEncodingException.class);
+    if (unsupportedEncoding != null)
+      return new ErrorClassification(415,
+          "Unsupported Content-Encoding (this endpoint accepts only " + unsupportedEncoding.getSupported() + ")",
+          unsupportedEncoding, unsupportedEncoding.getDeclared(), ErrorLogKind.USER);
 
     // Before the NeedRetryException arm below, which it extends: the refusal names the leader the caller has to
     // dial instead of merely saying "try again", and the forwarding peer rebuilds the typed exception from it

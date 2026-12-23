@@ -117,6 +117,12 @@ class CrossDatabaseLinkEquivalenceTest {
       "MATCH (o:Order)-[:Contains]->(p) MATCH (p)-[r:Has]->(q) WITH r MATCH (a)-[r]->(b) RETURN a.name, b.name",
       "MATCH (o:Order)-[:Contains]->(p) CALL { WITH p MATCH (p)-[:Has]->(q) RETURN q } RETURN p.name, q.name",
       "MATCH (o:Order)-[:Contains]->(p)-[r:Has]->(q) RETURN startNode(r).name, endNode(r).name, labels(q), type(r)",
+      "MATCH (o:Order)-[:Contains]->(p) WITH id(p) AS i MATCH (x) WHERE id(x) = i RETURN x.name",
+      "MATCH (o:Order)-[:Contains]->(p) WITH elementId(p) AS i MATCH (x:Product) WHERE elementId(x) = i RETURN x.name",
+      "MATCH (o:Order)-[:Contains]->(p) WITH id(p) AS i MATCH (x:Product)-[:Has]->(q) WHERE id(x) = i RETURN x.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p) WITH id(p) AS i MATCH path = (x:Product)-[:Has]->(q)-[:Has]->(s) WHERE id(x) = i RETURN x.name, length(path), s.name",
+      "MATCH (o:Order)-[:Contains]->(p) WITH collect(id(p)) AS ids UNWIND ids AS i MATCH (x:Product)-[:Has]->(q) WHERE id(x) = i RETURN x.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p) WITH p.name AS name MATCH (o2:Order)-[:Contains]->(q {name: name}) RETURN o2.name, q.name",
       "MATCH (o:Order)-[:Contains]->(p) RETURN DISTINCT labels(p), p.name ORDER BY p.name",
       "MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q) RETURN DISTINCT q.name",
       "MATCH (o:Order)-[:Contains]->{1,1}(p)-[:Has]->{1,2}(q) RETURN o.name, q.name",
@@ -227,6 +233,8 @@ class CrossDatabaseLinkEquivalenceTest {
       "MATCH (o:Order)-[:Contains]->(p:Product) RETURN o.name, count(p)",
       "MATCH (p:Product)<-[r:Contains]-(o) RETURN startNode(r).name, endNode(r).name, labels(o)",
       "MATCH (p:Product {name: 'bike'}), (q:Product {name: 'car'}), path = shortestPath((p)-[:Contains*]-(q)) RETURN length(path)",
+      "MATCH (p:Product)<-[:Contains]-(o) WITH id(o) AS i MATCH (x) WHERE id(x) = i RETURN x.name",
+      "MATCH (p:Product) WITH p.name AS name MATCH (o:Order)-[:Contains]->(q:Product {name: name}) RETURN o.name, q.name",
       "MATCH (p:Product) RETURN p.name, node.degree(p, '<Contains'), node.degree(p)", };
 
   private static final String[] SQL_FROM_DESTINATION = {

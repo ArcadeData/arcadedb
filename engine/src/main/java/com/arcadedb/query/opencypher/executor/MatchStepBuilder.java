@@ -30,9 +30,12 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
@@ -58,16 +61,20 @@ import com.arcadedb.query.opencypher.executor.steps.UniqueKeyAnchor;
 import com.arcadedb.query.opencypher.executor.steps.UnsatisfiableMatchStep;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -202,7 +209,8 @@ final class MatchStepBuilder {
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
     if (DatabaseLinks.hasLinks(database))
-      pathPatterns = splitWhereBothEndsAreLinked(pathPatterns, boundVariables);
+      pathPatterns = splitWhereBothEndsAreLinked(pathPatterns, matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause(),
+          boundVariables);
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
 
@@ -216,9 +224,10 @@ final class MatchStepBuilder {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
       // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
       // Issue #15819: and one that starts from a node only a linked database has, when it ends on one of this database
-      final boolean reversedChain = startsInLinkedDatabase(pathPatterns.get(patternIndex), boundVariables, matchVariables);
+      final boolean reversedChain = startsInLinkedDatabase(pathPatterns.get(patternIndex), whereClause, boundVariables, matchVariables);
       if (reversedChain || startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
-          || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables)) {
+          || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables,
+          context)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
           pathPatternsCopied = true;
@@ -496,6 +505,7 @@ final class MatchStepBuilder {
         if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null && pathPattern.getRelationshipCount() == 1
             && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)
             && LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
+            && !(whereClause != null && LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), sourceVar))
             && isRowIndependentRelationship(pathPattern.getRelationship(0)) && isRowIndependentPattern(pathPattern.getLastNode())) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() : ("  tgt" + nextAnonymousId());
@@ -1201,7 +1211,7 @@ final class MatchStepBuilder {
       return false;
     final Set<String> inline = node.hasProperties() ? node.getProperties().keySet() : Set.of();
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys == null)
         continue;
       int listedOnly = 0;
@@ -1221,6 +1231,15 @@ final class MatchStepBuilder {
   }
 
   /**
+   * The properties of a UNIQUE index a lookup can seek by, or null when it is not one now. {@link TypeIndex#isUnique()} is asked last:
+   * it fails on an index a concurrent DDL took away, which the last attempt of a read, planned with no key index, must not see.
+   */
+  private static List<String> uniqueKeyPropertiesOf(final TypeIndex index) {
+    final List<String> keys = index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+    return keys != null && index.isUnique() ? keys : null;
+  }
+
+  /**
    * A UNIQUE index of the one label of a node pattern whose every column the pattern's property map pins by an equality, or null
    * when there is none (issues #11699, #11594).
    */
@@ -1232,7 +1251,7 @@ final class MatchStepBuilder {
     if (!schema.existsType(node.getLabels().getFirst()))
       return null;
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && node.getProperties().keySet().containsAll(keys))
         return index;
     }
@@ -1252,7 +1271,7 @@ final class MatchStepBuilder {
     // a document or an edge type holding the key is no vertex: the label walk matches nothing there, as a node pattern must
     if (index != null && !(database.getSchema().getType(node.getLabels().getFirst()) instanceof VertexType))
       return null;
-    final List<String> keys = index != null ? index.getPropertyNamesIfExactKeyLookup() : null;
+    final List<String> keys = index != null ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
     if (keys == null)
       return null;
     final Object[] key = new Object[keys.size()];
@@ -1265,7 +1284,7 @@ final class MatchStepBuilder {
         return null;
       // The = of a WHERE equality reads a RID spelled as text as the id it encodes in a numeric column (issue #11933). The pattern's
       // own map compares through InlineProperties, which does not, so its value is sought as written: the id would find a vertex
-      // the map rejects, and a text no id encodes would refuse the count where the walk answers no row
+      // the map rejects
       final Object indexKey = TemporalUtil.toIndexKey(value);
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
@@ -1425,13 +1444,16 @@ final class MatchStepBuilder {
    * A pattern with both ends in a linked database (issue #15819) becomes the two that go from a node of this one to each end: the node is
    * bound by the first. A pattern with a path variable or a mode is left as it is, because the path is one.
    */
-  private List<PathPattern> splitWhereBothEndsAreLinked(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+  private List<PathPattern> splitWhereBothEndsAreLinked(final List<PathPattern> pathPatterns, final WhereClause whereClause,
+      final Set<String> boundVariables) {
     List<PathPattern> result = null;
     for (int i = 0; i < pathPatterns.size(); i++) {
       final PathPattern pattern = pathPatterns.get(i);
       final int middle = pattern instanceof ShortestPathPattern || pattern.hasPathVariable() || pattern.getPathMode() != null
           || boundVariables.contains(pattern.getFirstNode().getVariable()) || boundVariables.contains(pattern.getLastNode().getVariable())
-          || pattern.getRelationships().stream().anyMatch(QuantifiedPathPattern.class::isInstance) ?
+          || pattern.getRelationships().stream().anyMatch(QuantifiedPathPattern.class::isInstance)
+          || whereClause != null && (LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), pattern.getFirstNode().getVariable())
+          || LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), pattern.getLastNode().getVariable())) ?
           -1 :
           LinkedPatterns.middleToStartFrom(database.getSchema(), pattern);
       if (middle > 0) {
@@ -1451,7 +1473,8 @@ final class MatchStepBuilder {
   }
 
   /** Whether a chain of two hops or more starts from a node only a linked database has (issue #15819), and can be walked back to front. */
-  private boolean startsInLinkedDatabase(final PathPattern pathPattern, final Set<String> boundVariables, final Set<String> matchVariables) {
+  private boolean startsInLinkedDatabase(final PathPattern pathPattern, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
     if (pathPattern.getRelationshipCount() < 2 || !LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
         || pathPattern instanceof ShortestPathPattern || pathPattern.getPathMode() != null)
       return false;
@@ -1460,6 +1483,8 @@ final class MatchStepBuilder {
         return false;
     final NodePattern first = pathPattern.getFirstNode();
     final String firstVar = first.getVariable();
+    if (whereClause != null && LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), firstVar))
+      return false;
     return (firstVar == null || !boundVariables.contains(firstVar) && !matchVariables.contains(firstVar)) && !first.hasWhereExpression()
         && first.getPropertiesParameterName() == null && reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables);
   }
@@ -1552,15 +1577,16 @@ final class MatchStepBuilder {
    * <p>
    * The last node must carry one label of a vertex type, and an equality on every column of an index of it (through its inline
    * map or the {@code WHERE} clause) whose values are literals, parameters or variables an earlier clause bound. The seek is
-   * estimated as the optimizer estimates it (one row of a unique index, a tenth of the label's vertices otherwise), and the
-   * chain is reversed only when that is fewer than the vertices of the first node's labels, which the written order starts
-   * from. Every hop is typed and of a bidirectional type, so the reversed walk reads a stored incoming list. Not for an
+   * estimated as the optimizer estimates it ({@link StatisticsProvider#estimateRowsPerKey}, once per item of an IN-list of a
+   * known size), and the chain is reversed only when that is fewer than
+   * the vertices of the first node's labels, which the written order starts from. Every hop is typed and of a bidirectional
+   * type, so the reversed walk reads a stored incoming list. Not for an
    * OPTIONAL MATCH, a path variable or a path mode, which bind the pattern in the order written, nor for a first node that
    * carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE
    * predicate of its own), nor for a variable-length or quantified hop.
    */
   private boolean startsFromIndexedLastNode(final PathPattern pathPattern, final boolean isOptional, final WhereClause whereClause,
-      final Set<String> boundVariables, final Set<String> matchVariables) {
+      final Set<String> boundVariables, final Set<String> matchVariables, final CommandContext context) {
     if (isOptional || pathPattern instanceof ShortestPathPattern || pathPattern.hasPathVariable() || pathPattern.getPathMode() != null
         || pathPattern.getRelationshipCount() < 1)
       return false;
@@ -1595,45 +1621,108 @@ final class MatchStepBuilder {
     if (!readsOnlyEarlierClauses(last.getProperties(), boundVariables))
       return false;
 
-    final Set<String> pinned = new HashSet<>();
-    if (last.hasProperties())
-      pinned.addAll(last.getProperties().keySet());
-    if (lastVar != null)
-      pinned.addAll(wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables)));
-    if (pinned.isEmpty())
-      return false;
-    // An IN-list seeks once per element, and the size of a parameter's or variable's list is not known when the plan is made: a key it pins
-    // is not the one row a seek of an equality reads, so it does not make the seek cheaper than the scan
-    final Set<String> listed = lastVar != null ? whereListedProperties(lastVar, where) : Set.of();
-    boolean unique = false;
-    boolean seekable = false;
-    for (final TypeIndex index : lastType.getAllIndexes(true)) {
-      final List<String> keys = index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
-      if (keys != null && pinned.containsAll(keys) && keys.stream().noneMatch(listed::contains)) {
-        seekable = true;
-        unique |= index.isUnique();
+    // The index the node step will seek, in its order of preference: the inline map, the equalities of the WHERE, an IN-list
+    TypeIndex sought = longestKeyIndex(lastType, last.hasProperties() ? last.getProperties().keySet() : Set.of());
+    long values = 1;
+    if (sought == null && lastVar != null) {
+      final Set<String> equal = wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables));
+      equal.removeAll(whereListedProperties(lastVar, where));
+      sought = longestKeyIndex(lastType, equal);
+      if (sought == null) {
+        values = Long.MAX_VALUE;
+        for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where)) {
+          if (!(conjunct instanceof InExpression in && in.getExpression() instanceof PropertyAccessExpression property
+              && lastVar.equals(property.getVariableName())))
+            continue;
+          // an IN-list is sought through a single-property index only
+          final TypeIndex index = longestKeyIndex(lastType, Set.of(property.getPropertyName()));
+          if (index == null)
+            continue;
+          final long size = listSize(in, index.getKeyTypes(), context);
+          // the node step takes the list of the fewest keys, so one of a size only a row knows may be the one it takes
+          if (size < 0)
+            return false;
+          if (size < values) {
+            values = size;
+            sought = index;
+          }
+        }
       }
     }
-    if (!seekable || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
+    if (sought == null || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
       return false;
 
     // An unlabelled first node is the case of issue #12149, which seeks only a key a UNIQUE index pins: a seek of any other key may
     // read more vertices than the written order's scan of the labels it narrows
     if (!first.hasLabels())
       return false;
-    final long seekRows;
-    final long scanRows;
     try {
-      seekRows = unique ? 1 : (long) (database.countType(lastLabel, true) * CostModel.SELECTIVITY_EQUALITY);
-      long scanned = 0;
+      final long seekRows = CostModel.saturatingCardinalityProduct(values, new StatisticsProvider(database).estimateRowsPerKey(
+          sought.getName(), sought.getPropertyNames().size(), database.countType(lastLabel, true)));
+      long scanRows = 0;
       for (final DocumentType type : Labels.matchingVertexTypes(database.getSchema(), first.getLabels(), first.isLabelDisjunction()))
-        scanned += database.countType(type.getName(), false);
-      scanRows = scanned;
+        scanRows += database.countType(type.getName(), false);
+      return seekRows < scanRows;
     } catch (final SecurityException e) {
       // a type whose buckets the user may not count gives no estimate to compare, so the chain keeps the order it was written in
       return false;
     }
-    return seekRows < scanRows;
+  }
+
+  /**
+   * The key index of the type the node step seeks for an equality on these properties: the one with the most columns among those
+   * they cover whole, the first of them on a tie ({@code MatchNodeStep.bestKeyIndex}).
+   */
+  private static TypeIndex longestKeyIndex(final DocumentType type, final Set<String> bound) {
+    TypeIndex best = null;
+    int columns = 0;
+    for (final TypeIndex index : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
+      final List<String> keys = WithoutKeyIndexes.keyPropertiesOf(index);
+      if (keys != null && keys.size() > columns && bound.containsAll(keys)) {
+        best = index;
+        columns = keys.size();
+      }
+    }
+    return best;
+  }
+
+  /**
+   * How many keys the node step seeks for an IN-list, its distinct non-null values ({@link DistinctKeySeek#keysOf}), -1 when
+   * only the execution knows (the list is a variable or is computed: {@code range()}, a property of a map) or when an element is
+   * no key (a list or a map), which leaves the node step scanning.
+   */
+  private static long listSize(final InExpression in, final Type[] keyTypes, final CommandContext context) {
+    List<Expression> list = in.getList();
+    Iterable<?> items = null;
+    if (list.size() == 1) {
+      if (list.getFirst() instanceof ListExpression literal)
+        list = literal.getElements();
+      else if (list.getFirst() instanceof ParameterExpression parameter) {
+        final Object bound = parameterValue(parameter, context);
+        items = bound instanceof Collection<?> collection ? collection :
+            MultiValue.isSequenceArray(bound) ? MultiValue.getMultiValueAsList(bound) : null;
+        if (items == null)
+          return -1L;
+      } else
+        return -1L;
+    }
+    if (items == null) {
+      final List<Object> values = new ArrayList<>(list.size());
+      for (final Expression element : list)
+        if (element instanceof LiteralExpression literal)
+          values.add(literal.getValue());
+        else if (element instanceof ParameterExpression parameter)
+          values.add(parameterValue(parameter, context));
+        else
+          return -1L;
+      items = values;
+    }
+    final List<Object[]> keys = DistinctKeySeek.keysOf(items, keyTypes);
+    return keys != null ? keys.size() : -1L;
+  }
+
+  private static Object parameterValue(final ParameterExpression parameter, final CommandContext context) {
+    return context.getInputParameters() != null ? context.getInputParameters().get(parameter.getParameterName()) : null;
   }
 
   /**
@@ -1692,7 +1781,7 @@ final class MatchStepBuilder {
     if (pinned.isEmpty())
       return false;
     for (final TypeIndex index : database.getSchema().getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && pinned.containsAll(keys))
         return true;
     }

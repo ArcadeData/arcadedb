@@ -277,6 +277,15 @@ public final class DatabaseLinks {
     return new DatabaseRID(source, localBucketId, position);
   }
 
+  /** Refuses the user bound on the source when it has no such grant on the bucket of the linked database. */
+  static void checkPermissionsOnBucket(final DatabaseInternal source, final int bucketId, final SecurityDatabaseUser.ACCESS access) {
+    final DatabaseInternal target = target(source, RID.linkOf(bucketId));
+    readAsCaller(source, target, () -> {
+      target.checkPermissionsOnFile(RID.localBucketOf(bucketId), access);
+      return null;
+    });
+  }
+
   /** Loads a record through a link. */
   public static Record lookup(final DatabaseInternal source, final RID rid) {
     final DatabaseInternal target = target(source, RID.linkOf(rid.getBucketId()));

@@ -29,6 +29,8 @@ import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CauseChain;
@@ -93,6 +95,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONObject;
@@ -182,6 +185,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // entry for both (issue #8307)
       final CypherStatement statement = database.getCypherStatementCache().getParameterized(actual).statement().statement();
 
+      // A replica hands the statement over to the leader after this analysis, and the leader cannot tell that a function or a
+      // trigger issued it: refused here, while it is known
+      if (!explain && statement instanceof CypherAdminStatement admin && managesUsers(admin))
+        checkNotInUserCode();
+
       return new AnalyzedQuery() {
         @Override
         public boolean isIdempotent() {
@@ -231,6 +239,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // The procedure a refused subquery body names, which nothing answers: it keeps its kind too, as the execution reports it
       // (issue #13808)
       e.setCompiledStatement(query);
+      throw e;
+    } catch (final SecurityException e) {
       throw e;
     } catch (final Exception e) {
       throw new CommandParsingException("Error analyzing Cypher query: " + query, e);
@@ -888,8 +898,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final CypherExecutionPlan plan;
     // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
     // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
-    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
-    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
+    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not.
+    // And for a statement planned without the key indexes (issue #15397): a cached plan may read one, a plan built now reads none
+    if (!explain && !profile && queryString != null && !WithoutKeyIndexes.isActive() && !GraphTraversalProviderRegistry.isWithheld(execDb)
         && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
       // Only use plan cache for normal execution (not explain/profile)
       final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
@@ -1817,9 +1828,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (security == null)
       throw new CommandExecutionException("User management commands require server mode");
 
-    // All admin commands except SHOW CURRENT USER require updateSecurity permission
-    if (admin.getKind() != CypherAdminStatement.Kind.SHOW_CURRENT_USER)
-      database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    if (managesUsers(admin))
+      checkUserManagement();
 
     final InternalResultSet resultSet = new InternalResultSet();
 
@@ -1868,6 +1878,35 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     return resultSet;
+  }
+
+  /** Whether the statement reads or changes the users of the server: everything but SHOW CURRENT USER and the TRANSACTIONS ones. */
+  private static boolean managesUsers(final CypherAdminStatement admin) {
+    return admin.getKind() != CypherAdminStatement.Kind.SHOW_CURRENT_USER && !admin.isTransactionsCommand();
+  }
+
+  /**
+   * Users belong to the server and not to this database, so managing them takes the server administrator, as it does on the
+   * {@code /api/v1/server/users} routes. An embedded caller, with no user bound, is not restricted.
+   */
+  private void checkUserManagement() {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+
+    final SecurityDatabaseUser user = LocalSourceAccess.currentUser(database);
+    if (user != null && !user.isServerAdministrator())
+      throw new SecurityException("User '" + user.getName() + "' is not allowed to manage users: it takes the server administrator");
+
+    // A callback of an asynchronous operation runs on a worker with no user bound, whoever submitted it
+    if (user == null && Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
+      throw new SecurityException("Users cannot be managed from an asynchronous operation that has no user");
+
+    checkNotInUserCode();
+  }
+
+  /** A function or a trigger runs as whoever calls or fires it, who did not ask for a change of the users. */
+  private static void checkNotInUserCode() {
+    if (UserCodeNesting.current() > 0)
+      throw new SecurityException("Users cannot be managed from a function or a trigger");
   }
 
   /**

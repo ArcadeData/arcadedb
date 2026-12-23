@@ -329,7 +329,7 @@ public class AnchorSelector {
         // narrows the prefix range that has to be scanned (issue #5444).
         final List<Object> keyValues = collectKeyPrefixValues(indexStats, allPredicates, propertyValue);
         final double selectivity = seekSelectivity(indexStats, keyValues.size(), typeCount);
-        final long estimatedRows = resolvesOneRow(indexStats, keyValues.size()) ? 1 : (long) (typeCount * selectivity);
+        final long estimatedRows = resolvesOneRow(indexStats, keyValues.size()) ? 1 : Math.round(typeCount * selectivity);
         final double cost = costModel.estimateIndexSeekCost(label, propertyName, selectivity);
 
         best = cheaper(best, new AnchorSelection(
@@ -361,7 +361,7 @@ public class AnchorSelector {
         final double perSeekSelectivity = seekSelectivity(indexStats, keyValues.size(), typeCount);
         final long estimatedRows = resolvesOneRow(indexStats, keyValues.size())
             ? nValues
-            : Math.min(typeCount, (long) (nValues * typeCount * perSeekSelectivity));
+            : Math.min(typeCount, Math.round(nValues * typeCount * perSeekSelectivity));
         // Cost of nValues independent seeks. Still far below a full scan for any sane list size.
         final double cost = nValues * costModel.estimateIndexSeekCost(label, propertyName, perSeekSelectivity);
 
@@ -388,7 +388,7 @@ public class AnchorSelector {
 
         final Object value = membership.getValue();
         final double selectivity = seekSelectivity(indexStats, 1, typeCount);
-        final long estimatedRows = resolvesOneRow(indexStats, 1) ? 1 : Math.max(1L, (long) (typeCount * selectivity));
+        final long estimatedRows = resolvesOneRow(indexStats, 1) ? 1 : Math.max(1L, Math.round(typeCount * selectivity));
         // The index is named by its own first property ("aliases by item"), which is what the cost model finds it under
         final double cost = costModel.estimateIndexSeekCost(label, indexStats.getPropertyNames().getFirst(), selectivity);
 
@@ -463,14 +463,15 @@ public class AnchorSelector {
   }
 
   /**
-   * The share of the type one seek finds: one row for a unique index resolved by its whole key, 10% per bound key column
-   * otherwise. A prefix of a composite unique key is a range like any other. Every seek of a node is costed with it, so the
-   * cheapest candidate is the one that reads the fewest rows (issue #10775).
+   * The share of the type one seek finds: one row for a unique index resolved by its whole key, otherwise the rows a key holds
+   * in the index ({@link StatisticsProvider#estimateRowsPerKey}). A prefix of a composite unique key is a range like any other.
+   * Every seek of a node is costed with it, so the cheapest candidate is the one that reads the fewest rows (issue #10775).
    */
-  private static double seekSelectivity(final IndexStatistics index, final int keyValueCount, final long typeCount) {
+  private double seekSelectivity(final IndexStatistics index, final int keyValueCount, final long typeCount) {
     if (resolvesOneRow(index, keyValueCount))
       return 1.0 / Math.max(1, typeCount);
-    return Math.max(0.001, Math.pow(0.1, keyValueCount));
+    final long typeRows = Math.max(1, typeCount);
+    return (double) statisticsProvider.estimateRowsPerKey(index.getIndexName(), keyValueCount, typeRows) / typeRows;
   }
 
   /** The candidate with the lower estimated cost; on a tie the one already held, which was written first (issue #10775). */
@@ -1146,7 +1147,7 @@ public class AnchorSelector {
       final double perSeekSelectivity = seekSelectivity(indexStats, 1, typeCount);
       final long nValues = seekValueCount(values, typeCount);
       totalCost += nValues * costModel.estimateIndexSeekCost(label, propertyName, perSeekSelectivity);
-      estimatedRows += resolvesOneRow(indexStats, 1) ? nValues : (long) (nValues * typeCount * perSeekSelectivity);
+      estimatedRows += resolvesOneRow(indexStats, 1) ? nValues : Math.round(nValues * typeCount * perSeekSelectivity);
       seeks.add(new AnchorSelection.UnionIndexSeek(propertyName, value, indexStats, List.of(value)));
     }
 
@@ -1175,7 +1176,7 @@ public class AnchorSelector {
     final double perSeekSelectivity = seekSelectivity(indexStats, keyValues.size(), typeCount);
     final long estimatedRows = resolvesOneRow(indexStats, keyValues.size()) ?
         nValues :
-        Math.min(typeCount, (long) (nValues * typeCount * perSeekSelectivity));
+        Math.min(typeCount, Math.round(nValues * typeCount * perSeekSelectivity));
     final double cost = nValues * costModel.estimateIndexSeekCost(label, propertyName, perSeekSelectivity);
     return new AnchorSelection(node.getVariable(), node, true, indexStats, propertyName, inListValues, keyValues, cost,
         estimatedRows);

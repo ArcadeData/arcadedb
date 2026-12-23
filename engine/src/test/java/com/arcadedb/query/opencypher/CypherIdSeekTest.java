@@ -217,16 +217,16 @@ class CypherIdSeekTest {
 
   @Test
   void aNodeStepLookedUpByIdStillChecksItsSingleLabel() {
-    // after a WITH the step-by-step plan fetches the ids: a vertex of another label is not an N, static or dynamic
+    // after a CALL the step-by-step plan fetches the ids: a vertex of another label is not an N, static or dynamic
     final Map<String, Object> params = Map.of("ids", List.of(nodeIds.get(3), otherId, nodeIds.get(5)), "label", "N");
 
-    final String query = "WITH 1 AS seed MATCH (a:N) WHERE elementId(a) IN $ids RETURN a.i AS i";
+    final String query = "CALL { RETURN 1 AS seed } MATCH (a:N) WHERE elementId(a) IN $ids RETURN a.i AS i";
     assertThat(plan(query, params)).contains("MATCH NODE (a:N) [id: ");
     assertThat(ints(query, params)).containsExactlyInAnyOrder(3, 5);
     assertThat(ints("MATCH (a:N) WHERE elementId(a) IN $ids WITH a MATCH (b:N) WHERE elementId(b) = $other RETURN b.i AS i",
         Map.of("ids", List.of(nodeIds.get(3)), "other", otherId))).isEmpty();
-    assertSameAnswer("WITH 1 AS seed MATCH (a:$($label)) WHERE elementId(a) IN $ids RETURN a.i AS i",
-        "WITH 1 AS seed MATCH (a:$($label)) WHERE (elementId(a) IN $ids) = true RETURN a.i AS i", params);
+    assertSameAnswer("CALL { RETURN 1 AS seed } MATCH (a:$($label)) WHERE elementId(a) IN $ids RETURN a.i AS i",
+        "CALL { RETURN 1 AS seed } MATCH (a:$($label)) WHERE (elementId(a) IN $ids) = true RETURN a.i AS i", params);
   }
 
   @Test

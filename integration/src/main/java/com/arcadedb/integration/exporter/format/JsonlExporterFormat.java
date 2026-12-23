@@ -123,7 +123,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           new JSONObject().put("name", database.getName()).put("executedOn", dateFormat.format(Instant.ofEpochMilli(now)))
               .put("executedOnTimestamp", now));
 
-      writeJsonLine("schema", ((LocalSchema) database.getSchema()).toJSON());
+      writeJsonLine("schema", exportedSchema((LocalSchema) database.getSchema()));
 
       final List<String> vertexTypes = new ArrayList<>();
       final List<String> edgeTypes = new ArrayList<>();
@@ -508,5 +508,20 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   protected void writeJsonLine(final String type, final JSONObject json) throws IOException {
     writer.write(sharedJson.put("t", type).put("c", json).toString() + "\n");
     sharedJson.clear();
+  }
+
+  /**
+   * The schema as the database holds it, without what is internal to it: the definitions of the indexes one of its truncates owes
+   * (issue #14339), which the database the export is imported into does not owe.
+   */
+  static JSONObject exportedSchema(final LocalSchema schema) {
+    final JSONObject json = schema.toJSON();
+    final JSONObject extensions = json.getJSONObject("extensions", null);
+    if (extensions != null) {
+      extensions.remove(LocalSchema.PENDING_INDEX_REBUILD);
+      if (extensions.length() == 0)
+        json.remove("extensions");
+    }
+    return json;
   }
 }

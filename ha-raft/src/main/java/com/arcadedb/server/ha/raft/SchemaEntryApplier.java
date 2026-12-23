@@ -434,6 +434,11 @@ final class SchemaEntryApplier {
     return delivered;
   }
 
+  /** Whether {@code databaseName} has the files of a schema change whose publishing entry was not applied yet. */
+  boolean hasUnpublishedChange(final String databaseName) {
+    return filesCreatedByUnpublishedChunks.containsKey(databaseName);
+  }
+
   /**
    * Forgets the files the delivery-only entries of a change of {@code databaseName} created, for a database being dropped, whose
    * change will never be published (issue #13484). Without it the ids of a dropped database would stay for the life of the

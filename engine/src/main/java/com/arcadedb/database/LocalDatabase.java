@@ -1369,6 +1369,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (user == null)
       return;
 
+    if (RID.linkOf(fileId) != 0) {
+      // THE BUCKET OF A LINKED DATABASE (issue #15819): THE GRANT IS THE ONE THE USER HAS THERE
+      DatabaseLinks.checkPermissionsOnBucket(this, fileId, access);
+      return;
+    }
+
     if (user.requestAccessOnFile(fileId, access))
       return;
 
@@ -2747,7 +2753,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       try {
         if (record instanceof Edge edge) {
-          graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
+          if (!graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection))
+            // THE EDGE RECORD WAS NOT THERE TO REMOVE (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN EDGE A TRANSACTION
+            // THAT COMMITTED SINCE DELETED. The same not-found a vertex or a document answers, and the one this transaction's own second
+            // delete answers above (issue #12253), raised before the delete is counted or reported to the listeners. Normally refused
+            // before any write by storedImageForCleanup: this is the backstop that keeps the counter right whatever reaches here
+            throw new RecordNotFoundException("Record " + record.getIdentity() + " not found", record.getIdentity());
         } else if (record instanceof Vertex) {
           try {
             graphEngine.deleteVertex((VertexInternal) record, forceBrokenChainDelete);
@@ -2899,6 +2910,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean readSlot;
     try {
       final MutablePage page = bucket.pinRecordForDelete(rid);
+      // AN EDGE THAT IS NO LONGER THERE IS REFUSED HERE, BEFORE ITS INDEX ENTRIES, ITS EXTERNAL VALUES AND THE ENTRIES OF ITS
+      // ENDPOINTS ARE CLEANED UP FROM THE IMAGE THE HANDLE CARRIES (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN
+      // EDGE A TRANSACTION THAT COMMITTED SINCE DELETED. A CALLER THAT CATCHES THE NOT-FOUND AND COMMITS KEEPS NONE OF THOSE WRITES,
+      // AND THE EXTERNAL RECORDS THE STALE IMAGE NAMES MAY ALREADY HOLD THE VALUES OF ANOTHER RECORD
+      if (page != null && document instanceof Edge && bucket.holdsNoRecordAt(rid, page))
+        throw asConcurrentDeleteIfReadHere(document, new RecordNotFoundException("Record " + rid + " not found", rid));
       readSlot = page != null && (readImage == null || bucket.hasRecordChangedSinceRead(rid, page, readImage));
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on delete the record " + rid, e);
@@ -5673,6 +5690,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // its pending delta with the crashed process (issue #11550), and a view refreshed as a whole the after-commit refresh not made
         // yet (issue #12220). Handed to the scheduler thread, never run here
         schema.recoverIncrementalMaterializedViewsAfterOpen(recoveryPending);
+
+        // The indexes a truncate dropped and did not create again (issue #14339): after the WAL replay, so over the records it left, and
+        // before the open returns, so no write comes in without their UNIQUE check. Outside any schema frame, and never failing the open
+        schema.rebuildPendingIndexesAfterOpen();
 
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 

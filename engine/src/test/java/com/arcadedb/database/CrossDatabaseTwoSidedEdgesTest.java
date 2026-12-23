@@ -159,6 +159,31 @@ class CrossDatabaseTwoSidedEdgesTest {
     }
   }
 
+  /** A label write deletes the vertex and creates it again with its edges, under other RIDs: the edge is the source's, which does it. */
+  @Test
+  void aLabelWriteOnTheSourceKeepsTheEdgeOnBothSides() {
+    connect("quantity", 3);
+    orders.transaction(() -> orders.command("cypher", "MATCH (n:Order) SET n:Special").close());
+    orders.transaction(() -> {
+      assertThat(values(orders, "cypher", "MATCH (o:Special)-[c:Contains]->(p) RETURN [o.name, c.quantity, p.name] AS v"))
+          .containsExactly(List.of("order", 3, "bike"));
+      assertThat(orders.countType("Contains", true)).isEqualTo(1);
+    });
+    products.transaction(() -> assertThat(values(products, "cypher", "MATCH (o)-[c:Contains]->(p:Product) RETURN [o.name, c.quantity, p.name] AS v"))
+        .containsExactly(List.of("order", 3, "bike")));
+    assertThat(pointers(products)).hasSize(1);
+  }
+
+  /** The target cannot create the edge again in the source: refused with nothing written, even for a caller that commits all the same. */
+  @Test
+  void aLabelWriteOnTheTargetIsRefusedBeforeItWrites() {
+    final RID edge = connect("quantity", 3);
+    products.transaction(() -> assertThatThrownBy(() -> products.command("cypher", "MATCH (n:Product) SET n:Special").close())
+        .hasStackTraceContaining("is stored in a linked database"));
+    assertConnected(orders, products, edge);
+    products.transaction(() -> assertThat(values(products, "cypher", "MATCH (n:Product) RETURN n.name AS v")).containsExactly("bike"));
+  }
+
   /** The async executor writes the two sides of an edge in two tasks, one per vertex: over a link it is one, and both are there at the end. */
   @Test
   void edgesCreatedAsynchronouslyAreOnBothSides() {

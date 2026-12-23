@@ -27,6 +27,7 @@ import java.net.http.HttpClient;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 /**
  * Public interface for the High Availability server plugin. Consumed by HTTP handlers,
@@ -448,6 +449,21 @@ public interface HAServerPlugin extends ServerPlugin {
    */
   default long getLastSnapshotInstallIndex() {
     return -1L;
+  }
+
+  /**
+   * Closes a replicated database nobody uses on this node (issue #15621), by running {@code close}, which closes and deregisters
+   * {@code database} unless it was used meanwhile and answers whether it did. The implementation runs it only while no entry of
+   * the cluster's log is being applied to the database and none can start, and refuses when it needs the database open. It must
+   * not wait for either: the check that asks has other databases to look at, and asks again.
+   * <p>
+   * The close is this node's own: it is not replicated, and an entry applied later reopens the database.
+   *
+   * @return whether the database was closed; {@code false} when this HA implementation has no such support, which keeps every
+   * replicated database open
+   */
+  default boolean closeIdleDatabase(final String databaseName, final ServerDatabase database, final BooleanSupplier close) {
+    return false;
   }
 
   String getClusterName();
