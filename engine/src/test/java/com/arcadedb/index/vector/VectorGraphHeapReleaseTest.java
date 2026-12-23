@@ -20,7 +20,6 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.Type;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
@@ -34,20 +33,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.lang.reflect.Array;
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
-import java.util.ArrayDeque;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -109,72 +98,13 @@ class VectorGraphHeapReleaseTest {
           .as("vectors of %d dimensions reachable from the published graph", DIMENSIONS).isLessThanOrEqualTo(1);
     }
 
-    /**
-     * Counts the vectors of {@link #DIMENSIONS} floats reachable from {@code root}, walking the fields of the engine's and
-     * jvector's objects and the contents of the JDK's containers. The walk stops at the index, the database and the location
-     * map: the graph's reader refers to them legitimately, and they lead to everything else the index holds, the search cache
-     * included.
-     */
+    /** Counts the vectors of {@link #DIMENSIONS} floats reachable from {@code root}. See {@link VectorHeapWalk#reachableFrom}. */
     private static int vectorsReachableFrom(final Object root) {
-      final Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-      final ArrayDeque<Object> pending = new ArrayDeque<>();
-      pending.add(root);
       int vectors = 0;
-      while (!pending.isEmpty()) {
-        final Object current = pending.poll();
-        if (!seen.add(current) || isBoundary(current))
-          continue;
-        if (current instanceof VectorFloat<?> vector) {
-          if (vector.length() == DIMENSIONS)
-            vectors++;
-          continue;
-        }
-        final Class<?> type = current.getClass();
-        if (type.isArray()) {
-          if (!type.getComponentType().isPrimitive())
-            for (int i = 0; i < Array.getLength(current); i++)
-              enqueue(pending, Array.get(current, i));
-        } else if (current instanceof Collection<?> collection)
-          for (final Object element : collection)
-            enqueue(pending, element);
-        else if (current instanceof Map<?, ?> map)
-          for (final Map.Entry<?, ?> entry : map.entrySet()) {
-            enqueue(pending, entry.getKey());
-            enqueue(pending, entry.getValue());
-          }
-        else if (current instanceof AtomicReference<?> reference)
-          enqueue(pending, reference.get());
-        else if (current instanceof AtomicReferenceArray<?> references)
-          for (int i = 0; i < references.length(); i++)
-            enqueue(pending, references.get(i));
-        else if (!isJdk(type))
-          for (Class<?> c = type; c != null && !isJdk(c); c = c.getSuperclass())
-            for (final Field field : c.getDeclaredFields())
-              if (!Modifier.isStatic(field.getModifiers()) && !field.getType().isPrimitive()) {
-                field.setAccessible(true);
-                try {
-                  enqueue(pending, field.get(current));
-                } catch (final IllegalAccessException e) {
-                  throw new IllegalStateException(e);
-                }
-              }
-      }
+      for (final Object object : VectorHeapWalk.reachableFrom(root))
+        if (object instanceof VectorFloat<?> vector && vector.length() == DIMENSIONS)
+          vectors++;
       return vectors;
-    }
-
-    private static void enqueue(final ArrayDeque<Object> pending, final Object value) {
-      if (value != null)
-        pending.add(value);
-    }
-
-    private static boolean isBoundary(final Object object) {
-      return object instanceof LSMVectorIndex || object instanceof DatabaseInternal || object instanceof VectorLocationIndex
-          || object instanceof Thread || object instanceof Class<?> || object instanceof ClassLoader;
-    }
-
-    private static boolean isJdk(final Class<?> type) {
-      final String name = type.getName();
-      return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("jdk.") || name.startsWith("sun.");
     }
   }
 
