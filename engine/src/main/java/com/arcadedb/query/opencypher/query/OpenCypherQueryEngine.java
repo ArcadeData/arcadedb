@@ -1675,8 +1675,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * schema (issue #15506). The declaration check of the retype accepts any value the new type can convert ({@code 86400} for a
    * DURATION, {@code '12'} for an INTEGER), but nothing rewrites the stored value: the record would keep a value its own
    * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher will read it once the
-   * constraint is in place and asked {@code IS :: type}, in one scan of the type. Nothing is scanned when the constraint changes
-   * nothing: every property already declared as it asks (and, for a vector, already bounded), as an IF NOT EXISTS re-run is.
+   * constraint is in place and asked {@code IS :: type}, in one scan of the type. A FLOAT32 or a decimal is a FLOAT to Cypher, but the
+   * DOUBLE the constraint declares would key it unlike a scan compares it, so it is refused as CREATE PROPERTY refuses it (#15826).
+   * Nothing is scanned when the constraint changes nothing: every property already declared as it asks (and, for a vector, already
+   * bounded), as an IF NOT EXISTS re-run is.
    */
   private void requireStoredValuesConform(final DocumentType type, final String[] propertyNames, final CypherTypeName cypherType,
       final DeclaredType target) {
@@ -1684,6 +1686,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final Type[] declaredAfter = new Type[propertyNames.length];
     // the declaration the records of the type resolve now, which the new one shadows or replaces
     final Property[] resolvedNow = new Property[propertyNames.length];
+    final boolean[] redeclared = new boolean[propertyNames.length];
     boolean changes = false;
     for (int i = 0; i < propertyNames.length; i++) {
       final Property existing = type.getPropertyIfExists(propertyNames[i]);
@@ -1691,6 +1694,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (!satisfied || (target.isVector() && existing.getMin() == null && existing.getMax() == null))
         changes = true;
       declaredAfter[i] = satisfied ? existing.getType() : target.type();
+      redeclared[i] = !satisfied;
       resolvedNow[i] = type.getPolymorphicPropertyIfExists(propertyNames[i]);
     }
     if (!changes)
@@ -1705,10 +1709,18 @@ public class OpenCypherQueryEngine implements QueryEngine {
         final String propertyName = propertyNames[i];
         // a record of a sub type that declares the property itself keeps reading it through that declaration
         final Property own = recordType != null ? recordType.getPolymorphicPropertyIfExists(propertyName) : null;
-        final Type declared = own == null || own == resolvedNow[i] ? declaredAfter[i] : own.getType();
+        final boolean governed = own == null || own == resolvedNow[i];
+        final Type declared = governed ? declaredAfter[i] : own.getType();
         final Object value = TemporalUtil.convertFromStorage(document, propertyName, declared);
-        if (value == null || IsTypedExpression.conforms(value, cypherType))
+        if (value == null)
           continue;
+        if (IsTypedExpression.conforms(value, cypherType)) {
+          if (governed && redeclared[i] && DocumentValidator.comparesUnlikeItsKey(declared, value))
+            throw new ValidationException(ValidationException.Kind.TYPE,
+                "Cannot require " + type.getName() + "." + propertyName + " IS :: " + cypherType + ": in record "
+                    + document.getIdentity() + " " + DocumentValidator.describeUnlikeItsKey(document, propertyName, declared, value));
+          continue;
+        }
 
         // A stored record that violates the constraint is refused as CREATE PROPERTY and ALTER PROPERTY refuse one, with the kind
         // of the constraint it violates (#12436, #12809)
