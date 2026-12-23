@@ -35,8 +35,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
 
 /**
@@ -149,6 +151,15 @@ public final class RenamedFilesManifest {
       if (file != null)
         registeredFiles.put(Path.of(file.getFilePath()).toAbsolutePath().normalize(), file);
 
+    // A move an earlier open undid, and could not force to disk, reads here as one that was never made: its directory is forced
+    // before the entry can leave the manifest, with the others
+    if (writable) {
+      final Set<Path> directories = new HashSet<>();
+      for (final Path[] move : moves)
+        if (directories.add(move[0].getParent()) && Files.isDirectory(move[0].getParent()))
+          forceDirectory(move[0].getParent(), manifestPath);
+    }
+
     final String schemaChecksum = manifest.getString("schemaChecksum", "");
     int movedBack = 0;
     for (int i = moves.size() - 1; i >= 0; i--) {
@@ -192,10 +203,7 @@ public final class RenamedFilesManifest {
             + " asks: it is neither a component file of the database nor a file in its directory");
 
       // Before the move leaves the manifest: one the directory lost after a power loss would have nothing left to explain it
-      if (!FileUtils.forceDirectory(from.getParent()) && !FileUtils.directoryForceSkipped())
-        throw new IOException("The file '" + to.getFileName() + "' was moved back to '" + from
-            + "' and its directory could not be forced to disk. The manifest of renamed files " + manifestPath
-            + " is kept for the next open");
+      forceDirectory(from.getParent(), manifestPath);
 
       // The move is not looked at again by an open that starts over
       if (i > 0) {
@@ -214,6 +222,13 @@ public final class RenamedFilesManifest {
 
     if (writable)
       remove(databasePath);
+  }
+
+  /** Fails when the directory could be forced to disk and was not: the moves made in it are not known to survive a power loss. */
+  private static void forceDirectory(final Path directory, final Path manifestPath) throws IOException {
+    if (!FileUtils.forceDirectory(directory) && !FileUtils.directoryForceSkipped())
+      throw new IOException("The directory '" + directory + "' could not be forced to disk after the files of a type whose rename was "
+          + "interrupted were moved back in it. The manifest of renamed files " + manifestPath + " is kept for the next open");
   }
 
   /**

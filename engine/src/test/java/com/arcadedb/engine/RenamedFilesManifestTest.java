@@ -35,11 +35,15 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * What an open does with the files a type rename moved before a crash, from the manifest the rename wrote (issue #15775).
@@ -341,6 +345,48 @@ class RenamedFilesManifestTest extends TestHelper {
 
     assertThat(manifest).exists();
     Files.delete(manifest);
+  }
+
+  /**
+   * A directory that cannot be forced to disk keeps the manifest: a move back in it is not known to survive a power loss. That holds
+   * for a file an earlier open moved back too, which reads as one that never moved: the force is owed before the manifest goes.
+   */
+  @Test
+  void aDirectoryThatCannotBeForcedKeepsTheManifest(@TempDir final Path external) throws IOException {
+    assumeTrue(Files.getFileStore(external).supportsFileAttributeView("posix"));
+    final ComponentFile registered = register(external, "Renamed_0");
+    final Path oldPath = external.resolve(registered.getFileName().replace("Renamed_0", "Old_0"));
+    writeManifest(schemaChecksum(), entry(oldPath.toString(), registered.getFilePath()));
+
+    // Files can be moved in it, and it cannot be opened to be forced. The unit tests run without the sync
+    final Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(external);
+    Files.setPosixFilePermissions(external, PosixFilePermissions.fromString("-wx------"));
+    final boolean fileSync = GlobalConfiguration.FILE_SYNC.getValueAsBoolean();
+    GlobalConfiguration.FILE_SYNC.setValue(true);
+    try {
+      // Not for a user the permissions do not bind
+      assumeTrue(!Files.isReadable(external) && !FileUtils.directoryForceSkipped());
+
+      assertThatThrownBy(() -> RenamedFilesManifest.recover((DatabaseInternal) database, ComponentFile.MODE.READ_WRITE))
+          .isInstanceOf(IOException.class).hasMessageContaining(manifest.toString()).hasMessageContaining(external.toString());
+      assertThat(manifest).exists();
+
+      // What an open that moved the file back, and died on the force, leaves to the next one: an entry that reads as never made
+      Files.move(Path.of(registered.getFilePath()), oldPath);
+      assertThatThrownBy(() -> RenamedFilesManifest.recover((DatabaseInternal) database, ComponentFile.MODE.READ_WRITE))
+          .isInstanceOf(IOException.class).hasMessageContaining(manifest.toString());
+      assertThat(manifest).exists();
+      Files.move(oldPath, Path.of(registered.getFilePath()));
+    } finally {
+      GlobalConfiguration.FILE_SYNC.setValue(fileSync);
+      Files.setPosixFilePermissions(external, permissions);
+    }
+
+    recover();
+
+    assertThat(oldPath).exists();
+    assertThat(manifest).doesNotExist();
+    fileManager().dropFile(registered.getFileId());
   }
 
   /**
