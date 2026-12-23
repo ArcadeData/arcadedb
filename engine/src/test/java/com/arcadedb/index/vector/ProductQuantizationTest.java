@@ -2989,10 +2989,10 @@ class ProductQuantizationTest {
       assertThat((boolean) hasPersistedGraph.invoke(graphFile)).isTrue();
 
       final ReentrantLock graphBuildLock = (ReentrantLock) field("graphBuildLock").get(reopened);
-      final LSMVectorIndex.PersistedGraphCheck check;
+      final VectorGraphLoader.PersistedGraphCheck check;
       graphBuildLock.lock();
       try {
-        check = reopened.loadPersistedGraphOrDecidePrefix();
+        check = reopened.graphLoader().loadPersistedGraphOrDecidePrefix();
       } finally {
         graphBuildLock.unlock();
       }

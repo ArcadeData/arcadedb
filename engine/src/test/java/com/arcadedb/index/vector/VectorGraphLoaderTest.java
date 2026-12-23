@@ -86,8 +86,8 @@ class VectorGraphLoaderTest extends TestHelper {
 
     final ExecutorService writer = Executors.newSingleThreadExecutor();
     try {
-      index().setAfterOrdinalWalkForTest(() -> {
-        index().setAfterOrdinalWalkForTest(null);
+      index().graphLoader().setAfterOrdinalWalkForTest(() -> {
+        index().graphLoader().setAfterOrdinalWalkForTest(null);
         try {
           writer.submit(() -> insert(COUNT, 1, COUNT + 1)).get(60, TimeUnit.SECONDS);
         } catch (final Exception e) {
@@ -122,8 +122,8 @@ class VectorGraphLoaderTest extends TestHelper {
   void aFailureAfterTheWalkRebuildsTheGraph() throws IOException {
     buildAndReopen(COUNT);
     deleteOrdinalMap();
-    index().setAfterOrdinalWalkForTest(() -> {
-      index().setAfterOrdinalWalkForTest(null);
+    index().graphLoader().setAfterOrdinalWalkForTest(() -> {
+      index().graphLoader().setAfterOrdinalWalkForTest(null);
       throw new IllegalStateException("on purpose");
     });
 
@@ -160,13 +160,13 @@ class VectorGraphLoaderTest extends TestHelper {
       }
       return record;
     };
-    index.setAfterOrdinalWalkForTest(() -> walked.set(true));
+    index.graphLoader().setAfterOrdinalWalkForTest(() -> walked.set(true));
     database.getEvents().registerListener(listener);
     try {
       search(0);
     } finally {
       database.getEvents().unregisterListener(listener);
-      index.setAfterOrdinalWalkForTest(null);
+      index.graphLoader().setAfterOrdinalWalkForTest(null);
     }
 
     assertThat(stat("stalePrefixGraphReuses")).as("precondition").isEqualTo(1L);
