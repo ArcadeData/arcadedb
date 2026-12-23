@@ -25,7 +25,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
-import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.StaleIndexException;
@@ -35,6 +34,7 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -331,8 +331,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // The index the planner chose, by name and properties: one dropped and created again with other properties since the plan
       // was made is not it
       private TypeIndex namedIndex() {
-        final Index named = schema.existsIndex(indexName) ? schema.getIndexByName(indexName) : null;
-        return named instanceof TypeIndex typeIndex && typeIndex.getPropertyNames().equals(indexProperties) ? typeIndex : null;
+        return SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex typeIndex
+            && indexProperties.equals(SchemaIndexes.propertyNamesOf(typeIndex)) ? typeIndex : null;
       }
 
       // After the index went stale under the statement: whether an index of that name is ready again, a rebuilt one
