@@ -434,8 +434,11 @@ class QueryBufferHeapBudgetTest extends TestHelper {
       workers[t].start();
       // A QUERY RESERVES ITS SHARE STEP BY STEP AND IS REFUSED WITHOUT WAITING, SO QUERIES THAT ALL GROW TOGETHER CAN ALL BE
       // REFUSED, EACH HOLDING A PART OF THE BUDGET. THE FIRST ONE GETS ITS WHOLE SHARE BEFORE THE OTHERS COMPETE FOR THE REST
-      if (t == 0)
-        assertThat(firstTried.await(30, TimeUnit.SECONDS)).as("the first query filled its buffer").isTrue();
+      if (t == 0) {
+        assertThat(firstTried.await(60, TimeUnit.SECONDS)).as("the first query tried").isTrue();
+        assertThat(unexpected).isEmpty();
+        assertThat(refused.get()).as("the first query, alone, got its whole share").isZero();
+      }
     }
     for (final Thread worker : workers) {
       worker.join(60_000);
