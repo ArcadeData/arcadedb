@@ -68,7 +68,7 @@ class VectorBuildMemoryTest {
    * <p>
    * Regression test for issue #6503: an {@link OutOfMemoryError} raised while a graph rebuild persists is an
    * {@link Error}, not an {@link Exception}, so it used to escape the {@code catch (final Exception e)} guard around
-   * the persist block in {@code LSMVectorIndex.buildGraphFromScratchExclusively()}. That guard is the only place that
+   * the persist block in {@code VectorGraphBuilder.buildGraphFromScratchExclusively()}. That guard is the only place that
    * calls {@code manifest.markUnusable()} on a failed persist - skip it and the manifest is left vouching for
    * whatever the pages happen to hold after a write that died partway through, so the next database open trusts a
    * possibly half-rewritten graph on node-count agreement alone (issue #6106 is exactly the check this exists to

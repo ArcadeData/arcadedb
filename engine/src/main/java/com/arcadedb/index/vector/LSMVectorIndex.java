@@ -3690,7 +3690,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   int[] publishLiveSetLocations(final Map<RID, VectorEntryForGraphBuild> ridToLatestVector, final int[] finalActiveVectorIdsFromPages,
       final boolean locationIndexPublished, final int deltaSnapshotId, final int entriesRead, final IntHashSet mintedIds) {
     // Acquire the write lock only to re-sync vectorIndex with what the pages actually hold. The
-    // validation/preload phase that follows is O(active vectors) - one document read plus one vector copy each -
+    // validation/preload phase of VectorGraphBuilder is O(active vectors) - one document read plus one vector copy each -
     // and used to run under this same lock, freezing every insert and every search on the index for the whole
     // rebuild. On a 200K-vector index that is minutes of blocked commits, surfacing as commit lock timeouts and
     // multi-minute query stalls (issue #5391). It only touches thread-confined structures plus the internally
@@ -3743,7 +3743,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     final Map<Integer, VectorFloat<?>> deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
     lock.readLock().lock();
     try {
-      // Only the entries that still carry a payload: this map exists to save the validation below a record read
+      // Only the entries that still carry a payload: this map exists to save the validation of a build a record read
       // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
       // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
       for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
@@ -3835,8 +3835,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // build simply orphans a fresh set, so the count does not converge downwards. Deriving graphState from
       // both collapses "has unflushed writes" into "has orphans", and flush() - which tests graphState alone,
       // unlike rebuildGraphBeforeSearch() - then rebuilds the whole graph when a session that built or wrote
-      // closes, with nothing to flush. The mutation counter is already guarded against this same loop, see collectUnreachable()
-      // ("would rebuild itself forever"); the state flag was not.
+      // closes, with nothing to flush. The mutation counter is already guarded against this same loop, see
+      // VectorGraphBuilder.collectUnreachable() ("would rebuild itself forever"); the state flag was not.
       final boolean hasPendingWrites = !remaining.isEmpty();
 
       // The survivors are published FIRST, and the orphans queued through the door afterwards, rather than the
@@ -3864,6 +3864,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
   }
 
+  /** Swaps the graph file a build persists to, null to have the next persist register a new one. Called under {@link #graphBuildLock}. */
   void replaceGraphFile(final LSMVectorIndexGraphFile file) {
     graphFile = file;
   }
