@@ -188,6 +188,56 @@ class EdgeListConcurrentCommitTest extends TestHelper {
     });
   }
 
+  /*
+   * Issue #15840 with the edge-append merge off: the append is not tracked, so it is the owner named at append time that the
+   * commit must ask about. Same interleaving as the REPEATABLE_READ case above.
+   */
+  // Regression: #15840
+  @Test
+  void aRelationshipCreatedAfterAConcurrentDeleteWithTheAppendMergeOffIsRefused() throws Exception {
+    final boolean savedEdgeMerge = GlobalConfiguration.GRAPH_EDGE_APPEND_MERGE.getValueAsBoolean();
+    GlobalConfiguration.GRAPH_EDGE_APPEND_MERGE.setValue(false);
+    try {
+      createSingleBucketGraph();
+      final RID a = newVertex("a");
+      final RID b = newVertex("b");
+      final RID c = newVertex("c");
+      final RID d = newVertex("d");
+      database.transaction(() -> vertex(d).newEdge("E", vertex(b)));
+
+      final Throwable failure = interleaveHeldPage(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ,
+          () -> vertex(a).getString("name"), () -> {
+            database.transaction(() -> vertex(b).delete());
+            database.transaction(() -> vertex(d).newEdge("E", vertex(c)));
+          }, () -> vertex(a).newEdge("E", vertex(b)));
+
+      assertThat(failure).isInstanceOf(ConcurrentModificationException.class).isInstanceOf(NeedRetryException.class);
+      database.transaction(() -> {
+        assertThat(neighbours(c, Vertex.DIRECTION.IN)).containsExactly(d);
+        assertThat(neighbours(a, Vertex.DIRECTION.OUT)).isEmpty();
+      });
+    } finally {
+      GlobalConfiguration.GRAPH_EDGE_APPEND_MERGE.setValue(savedEdgeMerge);
+    }
+  }
+
+  // Regression: #15840
+  /** The check refuses only a deleted owner: an append to a vertex still alive commits, merge on or off. */
+  @Test
+  void aRelationshipToALiveVertexStillCommits() throws Exception {
+    createSingleBucketGraph();
+    final RID a = newVertex("a");
+    final RID b = newVertex("b");
+    final RID d = newVertex("d");
+    database.transaction(() -> vertex(d).newEdge("E", vertex(b)));
+
+    final Throwable failure = interleave(() -> vertex(a).newEdge("E", vertex(b)),
+        () -> database.transaction(() -> vertex(d).newEdge("E", vertex(b))));
+
+    assertThat(failure).isNull();
+    database.transaction(() -> assertThat(neighbours(b, Vertex.DIRECTION.IN)).containsExactlyInAnyOrder(a, d));
+  }
+
   private void assertDanglingEdgeRefused(final boolean lightweight) throws Exception {
     final List<RID> k = createGraph(lightweight);
     final RID deletedChunk = compute(() -> ((VertexInternal) vertex(k.get(6))).getInEdgesHeadChunk());
