@@ -50,7 +50,8 @@ public class ComponentFile {
    */
   protected volatile boolean open;
   /**
-   * Set by {@link #drop()} <b>before</b> the file is closed, and never cleared: this file has been deliberately
+   * Set by {@link PageManager#deleteFile} before it purges the pages of the file (issue #15839), and in any case by
+   * {@link #drop()} <b>before</b> the file is closed, and never cleared: this file has been deliberately
    * removed (an index compaction replacing a sub-index, a bucket or index drop), so anything still addressed to it
    * is superseded rather than lost.
    * <p>
@@ -125,7 +126,8 @@ public class ComponentFile {
   /**
    * Says this file is being removed. The one place the "before the close" half of the {@code dropped} invariant
    * lives, so that {@link FileManager#dropFile(int)} - which has to raise it before a DEFERRED drop that never
-   * calls {@link #drop()} - states the same thing by calling this rather than by writing the field itself.
+   * calls {@link #drop()} - and {@link PageManager#deleteFile} - which has to raise it before it purges the pages - state
+   * the same thing by calling this rather than by writing the field itself.
    */
   void markDropped() {
     // BEFORE close(), never after: see the field's note (issue #7363).
@@ -133,7 +135,7 @@ public class ComponentFile {
   }
 
   /**
-   * @return {@code true} once {@link #drop()} has started removing this file. See the {@code dropped} field.
+   * @return {@code true} once the removal of this file has started. See the {@code dropped} field.
    */
   public boolean isDropped() {
     return dropped;
