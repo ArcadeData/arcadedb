@@ -890,19 +890,28 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
   /**
    * Plans a statement, from the plan cache when {@code queryString} is its key and the statement may use the cache (a bulk text
-   * has no key, and nothing is cached for EXPLAIN, PROFILE or while a view is withheld).
+   * has no key, and nothing is cached for EXPLAIN, PROFILE or a user a view is withheld from).
    */
   private CypherExecutionPlan planStatement(final String queryString, final CypherStatement statement,
       final ContextConfiguration configuration, final Map<String, Object> parameters, final DatabaseInternal execDb, final boolean explain,
       final boolean profile) {
     final CypherExecutionPlan plan;
-    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
-    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
-    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
-    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
-        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
-      // Only use plan cache for normal execution (not explain/profile)
-      final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
+    // Only use plan cache for normal execution (not explain/profile). Nor for a statement planned without the key indexes (issue
+    // #15397): a cached plan may read one, a plan built now reads none
+    final boolean cacheable = !explain && !profile && queryString != null && !WithoutKeyIndexes.isActive();
+    // planningEpoch is read before planning begins so put() can detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated
+    // the cache concurrently with this planning and skip caching a plan already built against stale schema/index state (issue
+    // #6671). And before the views are asked for: registering one invalidates the cache too
+    final CypherPlanCache planCache = database.getCypherPlanCache();
+    final long planningEpoch = planCache.getInvalidationEpoch();
+    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would read past those
+    // changes, and a plan built now carries none, whoever the user is. Its plans are cached apart, for such transactions only
+    // (issue #15852)
+    final boolean withoutViews = cacheable && GraphTraversalProviderRegistry.isAnyProviderWithheld(execDb);
+    // Nor is the cache used for a user a view is withheld from because the user may not read all it holds: a cached plan may carry
+    // it, and a plan built now does not
+    if (cacheable && (withoutViews || !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb))) {
+      final PhysicalPlan physicalPlan = withoutViews ? planCache.getWithoutViews(queryString) : planCache.get(queryString);
       // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
       // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache. A
       // plan estimated over the vertex types a user may read is neither reused for nor cached from a user who may not read them all
@@ -914,10 +923,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         plan = new CypherExecutionPlan(
             execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
       } else {
-        // Create new plan from scratch and cache it. planningEpoch is read before planning begins so put() can
-        // detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated the cache concurrently with this
-        // planning and skip caching a plan already built against stale schema/index state (issue #6671).
-        final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
+        // Create new plan from scratch and cache it, unless the cache was invalidated since planningEpoch
         final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
             EXPRESSION_EVALUATOR, queryString);
         try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
@@ -926,12 +932,15 @@ public class OpenCypherQueryEngine implements QueryEngine {
           // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
           if (plan.getPhysicalPlan() != null && plan.getPhysicalPlan().isSharedWithCurrentUser(execDb)) {
             plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
-            database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
+            if (withoutViews)
+              planCache.putWithoutViews(queryString, plan.getPhysicalPlan(), planningEpoch);
+            else
+              planCache.put(queryString, plan.getPhysicalPlan(), planningEpoch);
           }
         }
       }
     } else {
-      // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
+      // explain/profile mode, a bulk text (no key), or a view withheld from the user: always create new plan without caching
       final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
           EXPRESSION_EVALUATOR, queryString);
       plan = planner.createExecutionPlan(configuration);

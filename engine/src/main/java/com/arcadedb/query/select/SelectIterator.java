@@ -24,6 +24,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.Pair;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,8 +88,11 @@ public class SelectIterator<T extends Document> implements Iterator<T>, AutoClos
     // THE LIMIT COUNTS THE RECORDS RETURNED AFTER THE SKIPPED ONES (STANDARD SKIP/LIMIT SEMANTICS). `returned` IS
     // ALREADY AT `skip` WHEN THE STREAMING STARTS BECAUSE THE CONSTRUCTOR CONSUMES THE SKIPPED RECORDS THROUGH
     // hasNext()/next(), SO THE CAP IS skip + limit (THE ORDER BY PATH APPLIES THE SAME CAP ON THE SORTED RESULT SET)
-    if (executor.select.limit > -1 && returned >= (long) executor.select.limit + executor.select.skip)
+    if (executor.select.limit > -1 && returned >= (long) executor.select.limit + executor.select.skip) {
+      // CLOSING IS OPTIONAL: A SCAN THE LIMIT STOPS GIVES ITS READ-AHEAD BACK TO THE POOL HERE
+      ScanPressureReporter.release(iterator);
       return false;
+    }
     if (next != null)
       return true;
 
@@ -155,6 +159,7 @@ public class SelectIterator<T extends Document> implements Iterator<T>, AutoClos
    */
   @Override
   public void close() {
+    ScanPressureReporter.release(iterator);
     if (iterator instanceof AutoCloseable closeable) {
       try {
         closeable.close();

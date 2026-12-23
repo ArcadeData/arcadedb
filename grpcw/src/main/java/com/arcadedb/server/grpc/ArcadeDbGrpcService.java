@@ -6000,17 +6000,39 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      */
     static final int MAX_REPORTED_ERROR_BYTES = 1024 * 1024;
 
-    /** The serialized size of the row errors in {@link #errors}; the transaction-level ones are not charged. */
+    /**
+     * The most transaction-level errors (row index -1) listed. A stream or a session that goes on can record one per chunk,
+     * for as many chunks as the client sends, so they have a bound of their own, apart from the row errors.
+     */
+    static final int MAX_REPORTED_CALL_ERRORS = 100;
+
+    /** The most bytes the listed transaction-level errors take together, besides the latest one of a full list. */
+    static final int MAX_REPORTED_CALL_ERROR_BYTES = 256 * 1024;
+
+    /** The serialized size of the row errors in {@link #errors}. */
     private int rowErrorBytes;
 
     /**
+     * How many of {@link #errors} are transaction-level, and the serialized size of those listed as they came. The list of
+     * them is full once {@link #latestCallError} is set: from then on that one entry is replaced by each new error.
+     */
+    private int callErrors;
+    private int callErrorBytes;
+
+    /** Where the latest transaction-level error sits in {@link #errors} once the list of them is full, otherwise -1. */
+    private int latestCallError = -1;
+
+    /** Whether an entry that stays in {@link #errors} already names the leader to send the load to. */
+    private boolean redirectKept;
+
+    /**
      * Lists {@code error}, its message cut to what an error description takes anywhere else on this transport
-     * ({@link GrpcErrorMapper#boundDescription}). A row error is listed while both bounds hold; a transaction-level one (row
-     * index -1) always, it explains the rows the others cannot and a call has about one of them.
+     * ({@link GrpcErrorMapper#boundDescription}). A row error is listed while both row bounds hold. A transaction-level one
+     * (row index -1) is bounded apart, see {@link #addCallError}.
      */
     void addError(final InsertError error) {
       final boolean rowError = error.getRowIndex() >= 0;
-      if (rowError && (errors.size() >= MAX_REPORTED_ERRORS || rowErrorBytes >= MAX_REPORTED_ERROR_BYTES))
+      if (rowError && (errors.size() - callErrors >= MAX_REPORTED_ERRORS || rowErrorBytes >= MAX_REPORTED_ERROR_BYTES))
         return;
 
       final String message = error.getMessage();
@@ -6025,8 +6047,36 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           return;
         }
         rowErrorBytes += size;
+        errors.add(listed);
+      } else
+        addCallError(listed);
+    }
+
+    /**
+     * The first transaction-level errors are listed as they come. Past their count or their bytes one more entry is kept, for
+     * the latest of them: the error that ended a load (a failed commit, a rollback) is recorded last and is always listed.
+     * One error naming the leader stays listed too, as a client that reads only the summary has no other way to learn it.
+     */
+    private void addCallError(final InsertError error) {
+      if (latestCallError >= 0) {
+        if (redirectKept || errors.get(latestCallError).getLeaderAddress().isEmpty())
+          errors.remove(latestCallError);
+        else {
+          // The only one naming the leader: it stays where it is, and the latest takes an entry after it
+          redirectKept = true;
+          callErrors++;
+        }
+        latestCallError = errors.size();
+      } else {
+        final int size = error.getSerializedSize();
+        if (callErrors < MAX_REPORTED_CALL_ERRORS - 1 && size <= MAX_REPORTED_CALL_ERROR_BYTES - callErrorBytes) {
+          callErrorBytes += size;
+          redirectKept |= !error.getLeaderAddress().isEmpty();
+        } else
+          latestCallError = errors.size();
+        callErrors++;
       }
-      errors.add(listed);
+      errors.add(error);
     }
 
     void add(Counts o) {

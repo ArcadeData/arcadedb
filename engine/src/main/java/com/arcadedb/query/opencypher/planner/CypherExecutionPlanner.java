@@ -21,7 +21,6 @@ package com.arcadedb.query.opencypher.planner;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -30,6 +29,7 @@ import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
 import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
@@ -323,7 +323,7 @@ public class CypherExecutionPlanner {
       return false;
     final DocumentType type = database.getSchema().getTypeOrNull(node.getFirstLabel());
     return type instanceof VertexType
-        && MatchNodeStep.rangeIndexOf(TypeIndex.filterReadyForQueries(type.getAllIndexes(true)), property.getPropertyName()) != null;
+        && MatchNodeStep.rangeIndexOf(WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true)), property.getPropertyName()) != null;
   }
 
   /**

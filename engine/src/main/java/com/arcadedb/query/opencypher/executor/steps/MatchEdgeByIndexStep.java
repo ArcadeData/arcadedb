@@ -42,8 +42,10 @@ import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
@@ -63,9 +65,11 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.ScanPressureReporter;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -108,6 +112,10 @@ import java.util.Set;
  * <p>
  * Since issue #13268 the hop may be undirected, {@code (n:Entity)-[e:T]-(m:Entity)}: each edge found is bound once in each order of
  * its endpoints and a self-loop once, as the expansion of an undirected pattern answers ({@link #bindEdgeRows}).
+ * <p>
+ * Since issue #15858, in a statement that writes a column of an index it seeks, the entries of every key of every type are read
+ * before the first row is passed on, or the statement would meet again the entries it moved ahead of the walk and never meet the ones
+ * it moved behind it.
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** One seek per relationship type of the pattern, walked in order. */
@@ -132,6 +140,18 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   // FetchFromIndexStep). A prefix seek opens a live range cursor over the ordered index, so unlike the
   // full-key lookup (which returns an already-drained collection) it can hold LSM resources across pulls.
   private IndexCursor cursor;
+
+  /** What each type's seek found, read before the first row, see {@link #readsEntriesFirst}: emptied as the walk reaches each type. */
+  private final Deque<ReadFirstSeek>    readFirst = new ArrayDeque<>();
+  private final StatementPropertyWrites propertyWrites;
+
+  /**
+   * The entries of one type's seek, all read; a null {@code entries} for a type read by a scan in place of its seek.
+   *
+   * @param distinct whether two keys could yield the same edge
+   */
+  private record ReadFirstSeek(EdgeIndexSeedPlanner.TypeSeek seek, IndexCursor entries, boolean distinct) {
+  }
 
   /**
    * Whether the last execution read a relationship type in place of its seek, see {@link #resolveSeekKeys}: shown by the plan, so
@@ -172,6 +192,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     this.targetFilter = targetFilter != null ? targetFilter : EdgeIndexSeedPlanner.EndpointFilter.NONE;
     this.relationshipProperties = relationshipProperties == null || relationshipProperties.isEmpty() ? null : relationshipProperties;
     this.evaluator = new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance()));
+    this.propertyWrites = new StatementPropertyWrites(context);
   }
 
   @Override
@@ -194,12 +215,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean        widened;
       private List<Object[]> seekKeys  = Collections.emptyList();
       private int            seekIndex = 0;
-      /** The edges of the type, read in place of the seek when its keys would outnumber them (issue #13966). */
-      private Iterator<? extends Identifiable> scan;
+      /** Whether the edges of the type are read in place of the seek, whose keys would outnumber them (issue #13966). */
+      private boolean                          scanType;
       /** What the current seek reads from: the cursor of its current key, or the scan of its type. */
       private Iterator<? extends Identifiable> source;
       /** RIDs already emitted, kept only when more than one key read could yield the same edge. */
       private Set<RID>       seen;
+      /** Whether the walk serves {@link #readFirst} rather than opening its cursors as it goes. */
+      private boolean        entriesReadFirst;
 
       @Override
       public boolean hasNext() {
@@ -222,16 +245,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean nextTypeSeek() {
         while (++typeIndex < seeks.size()) {
           seek = seeks.get(typeIndex);
-          try {
-            index = context.getDatabase().getSchema().getIndexByName(seek.indexName());
-          } catch (final SchemaException e) {
-            // The planner picked an index that the schema no longer offers (getIndexByName refuses a missing one, it does not answer
-            // null). Returning an empty result set here would silently drop rows the query must return, so fail with the
-            // refusal a re-plan answers (as NodeIndexSeek does).
-            throw new StaleIndexException(
-                "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query", e);
-          }
-
+          index = indexOf(seek);
           keyTypes = index instanceof IndexInternal internal ? internal.getKeyTypes() : null;
           seekKeys = resolveSeekKeys(seek.keyValues(), ridTextKeyTypes(seek, keyTypes), seek.edgeType());
           seekIndex = 0;
@@ -240,13 +254,13 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             // on what the seek finds. An edge has one type, so a scan returns each edge once
             seekKeys = Collections.emptyList();
             seen = null;
-            scan = context.getDatabase().iterateType(seek.edgeType(), true);
+            scanType = true;
             answeredByTypeScan = true;
             if (typeScanListener != null)
               typeScanListener.run();
             return true;
           }
-          scan = null;
+          scanType = false;
           wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
           widened = false;
           for (final Object[] key : seekKeys)
@@ -265,34 +279,83 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       /** Opens the cursor for the next seek key, or returns false when every key of every type has been walked. */
       private boolean openNextCursor() {
         releaseCursor();
+        if (entriesReadFirst)
+          return nextReadFirstSeek();
         // A scan is read to its end, then the next type's seek
         if (seekIndex >= seekKeys.size() && !nextTypeSeek())
           return false;
-        if (scan != null) {
-          source = scan;
-          scan = null;
+        if (scanType) {
+          source = scanOf(seek);
+          scanType = false;
           return true;
         }
 
-        // Read through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no
-        // error otherwise (issue #14062). EdgeIndexSeedPlanner seeks the indexes of the edge type, each a TypeIndex; a name
-        // resolved meanwhile to another kind of index has no sub-index change counter to guard a read with, so it is read
-        // unguarded rather than refused
-        final TypeIndex guardable = index instanceof TypeIndex type ? type : null;
-        if (wholeKey && !widened && seekIndex == 0) {
-          // every key of the seek is read with its records against ONE committed state (#9397)
-          cursor = guardable != null ?
-              ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), guardable, seekKeys) :
-              ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
-          if (cursor != null) {
-            seekIndex = seekKeys.size();
-            source = cursor;
-            return true;
-          }
-        }
-        cursor = openKeyCursor(guardable, seekKeys.get(seekIndex++));
+        final TypeIndex guardable = guardable();
+        cursor = seekIndex == 0 ? openKeysTogether(guardable) : null;
+        if (cursor != null)
+          seekIndex = seekKeys.size();
+        else
+          cursor = openKeyCursor(guardable, seekKeys.get(seekIndex++));
         source = cursor;
         return true;
+      }
+
+      /** Moves to the next type of {@link #readFirst}, or returns false when every one has been walked. */
+      private boolean nextReadFirstSeek() {
+        final ReadFirstSeek next = readFirst.poll();
+        if (next == null)
+          return false;
+        seek = next.seek();
+        seen = next.distinct() ? new HashSet<>() : null;
+        cursor = next.entries();
+        source = cursor != null ? cursor : scanOf(seek);
+        return true;
+      }
+
+      /** Reads the entries of every key of every type, in the order the walk serves them. */
+      private void readEntriesFirst() {
+        try {
+          while (nextTypeSeek()) {
+            guard.check();
+            if (scanType) {
+              // An update never changes the RID of a record, so the scan of a type meets each edge once whatever the statement writes
+              scanType = false;
+              readFirst.add(new ReadFirstSeek(seek, null, false));
+              continue;
+            }
+            final TypeIndex guardable = guardable();
+            // Whole keys read together are in memory already
+            final IndexCursor together = openKeysTogether(guardable);
+            readFirst.add(new ReadFirstSeek(seek, together != null ? together : ReadFirstIndexCursor.ofEach(context,
+                "MatchEdgeByIndex", seekKeys, key -> openKeyCursor(guardable, key)), seen != null));
+          }
+        } catch (final RuntimeException | Error e) {
+          releaseReadFirst();
+          throw e;
+        }
+      }
+
+      /**
+       * The index to read through the guarded readers, null when it is of a kind that has none.
+       * <p>
+       * An index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error otherwise (issue #14062).
+       * EdgeIndexSeedPlanner seeks the indexes of the edge type, each a TypeIndex; a name resolved meanwhile to another kind of index
+       * has no sub-index change counter to guard a read with, so it is read unguarded rather than refused.
+       */
+      private TypeIndex guardable() {
+        return index instanceof TypeIndex type ? type : null;
+      }
+
+      /**
+       * The entries of every key of the current seek with their records, read against ONE committed state (#9397); null when the keys
+       * are not whole, or have too many entries to be held, and each is read by a cursor of its own.
+       */
+      private IndexCursor openKeysTogether(final TypeIndex guardable) {
+        if (!wholeKey || widened)
+          return null;
+        return guardable != null ?
+            ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), guardable, seekKeys) :
+            ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
       }
 
       /**
@@ -320,6 +383,9 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           initialized = true;
           requireReadable();
           answeredByTypeScan = false;
+          entriesReadFirst = readsEntriesFirst();
+          if (entriesReadFirst)
+            readEntriesFirst();
           if (!openNextCursor()) {
             finished = true;
             return;
@@ -393,7 +459,45 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   @Override
   public void close() {
     releaseCursor();
+    releaseReadFirst();
     super.close();
+  }
+
+  /** Gives back the heap of the types read first that the walk has not reached. */
+  private void releaseReadFirst() {
+    for (ReadFirstSeek unread = readFirst.poll(); unread != null; unread = readFirst.poll())
+      if (unread.entries() != null)
+        unread.entries().close();
+  }
+
+  /**
+   * Whether the statement can write a column of an index the step seeks, which moves entries along the walk (issue #15858). One such
+   * index is enough to read the entries of all of them first: a write made while the first type is served must not decide what the
+   * seek of the next one finds.
+   */
+  private boolean readsEntriesFirst() {
+    if (propertyWrites.isReadOnly())
+      return false;
+    for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
+      if (propertyWrites.writesAColumnOf(indexOf(seek)))
+        return true;
+    return false;
+  }
+
+  private Index indexOf(final EdgeIndexSeedPlanner.TypeSeek seek) {
+    try {
+      return context.getDatabase().getSchema().getIndexByName(seek.indexName());
+    } catch (final SchemaException e) {
+      // The planner picked an index that the schema no longer offers (getIndexByName refuses a missing one, it does not answer
+      // null). Returning an empty result set here would silently drop rows the query must return, so fail with the
+      // refusal a re-plan answers (as NodeIndexSeek does).
+      throw new StaleIndexException(
+          "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query", e);
+    }
+  }
+
+  private Iterator<? extends Identifiable> scanOf(final EdgeIndexSeedPlanner.TypeSeek seek) {
+    return context.getDatabase().iterateType(seek.edgeType(), true);
   }
 
   /**
@@ -719,8 +823,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
       // The whole index key, then every column the seek resolves, so a prefix seek or an IN-list on a composite
       // index is recognizable at a glance. A dropped index falls back to the covered columns.
-      final Index index = schema.existsIndex(seek.indexName()) ? schema.getIndexByName(seek.indexName()) : null;
-      final List<String> indexKey = index != null ? index.getPropertyNames() : List.of(seek.propertyNames());
+      final List<String> wholeKey = SchemaIndexes.findPropertyNames(schema, seek.indexName());
+      final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
       builder.append(" [key: ");
       for (int i = 0; i < seek.propertyNames().length; i++) {

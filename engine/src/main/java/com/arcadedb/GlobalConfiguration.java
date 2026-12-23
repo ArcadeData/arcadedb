@@ -1352,18 +1352,20 @@ public enum GlobalConfiguration {
   QUERY_BATCH_MAX_BYTES("arcadedb.queryBatchMaxBytes", SCOPE.DATABASE,
       """
       Maximum bytes the scan of one bucket reads ahead of the query in one batch (issue #9404): the most one scan may hold, \
-      however idle the JVM is. A scan prefetches up to 1,024 records per bucket, which is cheap for small records but holds 1,024 \
-      whole records when they span several pages (a vertex with a big nested document): that memory is no query's buffer, so no \
-      budget accounts for it, and a few dozen concurrent queries exhaust the heap. The batch ends as soon as the bytes it copied \
-      out of the pages reach this size, whatever the record count (the size is reached or exceeded by at most one record, and a \
-      single record larger than the limit is still assembled whole); records that fit their own page are views of the cached \
-      page and are not counted. The limit applies to each bucket scan on its own, so a type with N buckets can read ahead up to N \
-      times this - but never more than arcadedb.queryScanReadAheadMaxRAM allows all the scans together. A scan starts with this \
-      size and reads less as the JVM-wide pool and the query heap budget (arcadedb.queryMaxHeapRAM) fill: at most a \
-      thirty-second of what is left of the pool, a sixty-fourth of what is left of the budget, down to one record at a time. \
-      Those shares are read once per batch and are not reservations, so scans that start together each take their share of the \
-      same remainder. A batch always holds at least one record. A change applies to the scans opened after it. 0 or a negative \
-      value disables the byte bound, and the shrinking with it (record count only)""",
+      however idle the JVM is. A scan prefetches up to 1,024 records per bucket, which is cheap for small records but holds \
+      1,024 whole records when they span several pages (a vertex with a big nested document): that memory is no query's buffer, \
+      so no budget accounts for it, and a few dozen concurrent queries exhaust the heap. The batch ends as soon as the bytes it \
+      copied out of the pages reach this size, whatever the record count (the size is reached or exceeded by at most one record, \
+      and a single record larger than the limit is still assembled whole). A record that fits its own page is a view that keeps \
+      the whole page image in the heap: the image is counted once for all the records of the batch on that page, and ends the \
+      batch only when the scan moves to another page (issue #15811). The limit applies to each bucket scan on its own, so a type \
+      with N buckets can read ahead up to N times this - but never more than arcadedb.queryScanReadAheadMaxRAM allows all the \
+      scans together. A scan starts with this size and reads less as the JVM-wide pool and the query heap budget \
+      (arcadedb.queryMaxHeapRAM) fill: at most a thirty-second of what is left of the pool, a sixty-fourth of what is left of \
+      the budget, down to one record, or the records of one page, at a time. Those shares are read once per batch and are not \
+      reservations, so scans that start together each take their share of the same remainder. A batch always holds at least one \
+      record. A change applies to the scans opened after it. 0 or a negative value disables the byte bound, and the shrinking \
+      with it (record count only)""",
       Long.class, 1024L * 1024),
 
   QUERY_SCAN_READ_AHEAD_MAX_RAM("arcadedb.queryScanReadAheadMaxRAM", SCOPE.JVM,
@@ -1371,14 +1373,15 @@ public enum GlobalConfiguration {
       Maximum memory (in MB) the scans of all the queries running in the JVM may hold read ahead at once, across every bucket of \
       every database (issue #9404). A scan reads its records in batches of up to arcadedb.queryBatchMaxBytes; this limit bounds \
       the sum of those batches, so many concurrent scans cannot hold that many times the bound. Each scan starts with its full \
-      batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record at a time. \
-      The limit is soft: a batch always holds at least one record. The bytes are given back when a batch is handed over, and \
-      by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
-      consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
-      loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
-      a full pool slows a parallel scan down without stopping it. A queued row is charged with the whole page image it keeps in \
-      the heap, not with the size of its record (issue #15315). When left at the default it is an eighth of the JVM max heap, \
-      never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
+      batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record, or the \
+      records of one page, at a time. A record that fits its own page is charged with the page image it keeps in the heap, once \
+      per page of the batch (issue #15811). The limit is soft: a batch always holds at least one record. The bytes are given \
+      back when a batch is handed over, and by the garbage collector for a scan the caller abandoned. The rows the workers of a \
+      parallel type scan queue for its consumer are charged to the same pool until the consumer takes them (issue #15491): a \
+      worker waits for room before it loads a batch, except the worker of the part of the scan the consumer is reading, which \
+      may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
+      the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
+      an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
       Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
@@ -2242,8 +2245,9 @@ public enum GlobalConfiguration {
       Closes a database no client has used for this long, in milliseconds (0 = never). Used means any query, command, \
       transaction or record operation, from any protocol; a database with a transaction open, a statement running or \
       asynchronous work queued is never closed, however long it has been quiet. The files stay where they are and the \
-      next request of any protocol reopens the database, as one not opened at startup is. A replicated (HA) database is \
-      never closed, nor one listed in arcadedb.server.databaseIdleExclude""", Long.class, 0L),
+      next request of any protocol reopens the database, as one not opened at startup is. In a cluster every node closes \
+      its own copy on its own clock: applying a replicated write counts as a use, and the next one reopens a closed \
+      copy. A database listed in arcadedb.server.databaseIdleExclude is never closed""", Long.class, 0L),
 
   SERVER_DATABASE_IDLE_CHECK_INTERVAL("arcadedb.server.databaseIdleCheckInterval", SCOPE.SERVER, """
       How often, in milliseconds, the server looks for databases to close for idleness \
@@ -2262,7 +2266,7 @@ public enum GlobalConfiguration {
       The most databases kept open at once (0 = no cap). Beyond it, each idle check closes the least recently used \
       databases that are not in use, idle timeout or not, until the count is back under the cap. A database in use is \
       never closed, so the cap can be exceeded while more databases than that are busy. The same exclusions as the idle \
-      timeout apply""", Integer.class, 0),
+      timeout apply. In a cluster each node applies the cap to its own copies""", Integer.class, 0),
 
   SERVER_QUERY_WARM_UP("arcadedb.server.queryWarmUp", SCOPE.SERVER, """
       Once the server is online, warms the query stack in the background: parses a SQL statement and runs a trivial \

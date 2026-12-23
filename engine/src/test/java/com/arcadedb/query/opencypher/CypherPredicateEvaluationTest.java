@@ -31,9 +31,11 @@ import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.ast.CorrelatedSubqueryRewriter;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -1122,6 +1124,235 @@ class CypherPredicateEvaluationTest {
     private List<Long> ids(final String query) {
       try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
         return rs.stream().map(row -> row.<Number>getProperty("v").longValue()).toList();
+      }
+    }
+  }
+
+  // Regression: #13967 (#13930, #13931, #13932)
+  /**
+   * Issue #13967: a name that is in scope inside a pattern predicate or a pattern comprehension refers to the outer binding, and
+   * the answer does not depend on what an unrelated outer variable is called.
+   * <ul>
+   * <li>#13930: a relationship variable bound to one edge was not compared with the edge walked, so the pattern matched every
+   * edge of the right shape, and the comprehension rebound the variable to the walked edge (also when it was bound to null)</li>
+   * <li>#13931: an outer relationship whose name occurred in the text of the pattern (a property key, a type, a word of a string)
+   * was pinned as a node, so the predicate was false for every row</li>
+   * <li>#13932: an outer name that needs backticks was spliced bare into the text the predicate was run as, a syntax error</li>
+   * </ul>
+   * Expected answers are Neo4j's.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class PatternOuterBindings extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:P {n: 'A'})-[:K {w: 1}]->(:P {n: 'B'})");
+        database.command("opencypher", "CREATE (:P {n: 'C'})-[:K {w: 2}]->(:P {n: 'D'})");
+        database.command("opencypher",
+            "CREATE (:Q {n: 'A'})-[:J {w: 1}]->(:Q {n: 'B'})-[:J {w: 3}]->(:Q {n: 'E'})-[:J {w: 5}]->(:Q {n: 'F'})");
+      });
+    }
+
+    private static final String BOUND = "MATCH ()-[r:K {w: 1}]->() WITH r MATCH (x:P) ";
+    private static final String NULL  = "OPTIONAL MATCH (:P {n: 'A'})-[r:Nope]->() WITH r MATCH (x:P) ";
+
+    @Test
+    void aBoundRelationshipIsTheOnlyEdgeEveryFormOfThePatternAccepts() {
+      assertThat(names(BOUND + "WHERE (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE exists((x)-[r]->()) RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE EXISTS { (x)-[r]->() } RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE NOT (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("B", "C", "D");
+      assertThat(names(BOUND + "WHERE size([(x)-[r]->(y) | y]) > 0 RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE size([(x)-[r]->() | 1]) > 0 RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE count { (x)-[r]->() } > 0 RETURN x.n AS v ORDER BY v")).containsExactly("A");
+    }
+
+    @Test
+    void aBoundRelationshipIsHonouredInEveryDirectionAndWithItsOwnConstraints() {
+      assertThat(names(BOUND + "WHERE (x)<-[r]-() RETURN x.n AS v ORDER BY v")).containsExactly("B");
+      assertThat(names(BOUND + "WHERE (x)-[r]-() RETURN x.n AS v ORDER BY v")).containsExactly("A", "B");
+      assertThat(names(BOUND + "WHERE (x)-[r:K]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE (x)-[r {w: 1}]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE (x)-[r {w: 2}]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r:J]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:P {n: 'B'}) RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:P {n: 'D'}) RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + ", (y:P) WHERE (x)-[r]->(y) RETURN x.n + y.n AS v ORDER BY v")).containsExactly("AB");
+      assertThat(names(BOUND + ", (y:P) WHERE (y)<-[r]-(x) RETURN x.n + y.n AS v ORDER BY v")).containsExactly("AB");
+      // the same clause chain, with no WITH between the two
+      assertThat(names("MATCH (:P {n: 'A'})-[r]->() MATCH (x:P) WHERE (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+    }
+
+    @Test
+    void aComprehensionKeepsTheBoundRelationship() {
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[r]->(y) | r.w] AS v ORDER BY k"))
+          .containsExactly(List.of(1), List.of(), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)<-[r]-(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of("A"), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[r]-(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of("B"), List.of("A"), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[r {w: 2}]->(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of(), List.of(), List.of());
+      assertThat(lists(BOUND + "RETURN x.n AS k, [p = (x)-[r]->(y) | length(p)] AS v ORDER BY k"))
+          .containsExactly(List.of(1L), List.of(), List.of(), List.of());
+      // an uncorrelated start walks every candidate, and still takes the bound edge only
+      assertThat(lists("MATCH ()-[r:K {w: 1}]->() RETURN 1 AS k, [(s:P)-[r]->(y) | s.n + y.n] AS v")).containsExactly(List.of("AB"));
+    }
+
+    @Test
+    void aRelationshipBoundToNullMatchesNothing() {
+      assertThat(names(NULL + "WHERE (x)-[r]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(NULL + "WHERE exists((x)-[r]->()) RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(NULL + "WHERE EXISTS { (x)-[r]->() } RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(NULL + "WHERE NOT (x)-[r]->() RETURN x.n AS v ORDER BY v")).containsExactly("A", "B", "C", "D");
+      assertThat(lists(NULL + "RETURN x.n AS k, [(x)-[r]->(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of(), List.of(), List.of());
+      assertThat(lists(NULL + "RETURN x.n AS k, [(x)-[r]-(y) | y.n] AS v ORDER BY k"))
+          .containsExactly(List.of(), List.of(), List.of(), List.of());
+    }
+
+    @Test
+    void aFreshRelationshipNameStillMatchesEveryEdge() {
+      assertThat(lists(BOUND + "RETURN x.n AS k, [(x)-[s]->(y) | s.w] AS v ORDER BY k"))
+          .containsExactly(List.of(1), List.of(), List.of(2), List.of());
+      assertThat(names(BOUND + "WHERE (x)-->() RETURN x.n AS v ORDER BY v")).containsExactly("A", "C");
+      assertThat(names(BOUND + "WHERE EXISTS { (x)-[s]->() } RETURN x.n AS v ORDER BY v")).containsExactly("A", "C");
+    }
+
+    @Test
+    void theNameOfAnUnrelatedOuterRelationshipDoesNotChangeThePredicate() {
+      // an unused name, a property key of the pattern, its relationship types, a label, a word of a string literal, quoted names
+      for (final String name : List.of("e", "w", "K", "J", "P", "A", "n", "`a b`", "`a-b`", "`a.b`", "`a``b`", "`w v`")) {
+        final String outer = "MATCH ()-[" + name + ":K {w: 2}]->() WITH " + name + " ";
+        assertThat(names(outer + "MATCH (y:P) WHERE ()-[:K {w: 1}]->(y) RETURN y.n AS v ORDER BY v")).as(name).containsExactly("B");
+        assertThat(names(outer + "MATCH (y:P) WHERE NOT ()-[:K {w: 1}]->(y) RETURN y.n AS v ORDER BY v")).as(name)
+            .containsExactly("A", "C", "D");
+        assertThat(names(outer + "MATCH (y:P) WHERE ()-[:K]->(y) RETURN y.n AS v ORDER BY v")).as(name).containsExactly("B", "D");
+        assertThat(names(outer + "MATCH (y:P) WHERE (:P {n: 'A'})-[:K]->(y) RETURN y.n AS v ORDER BY v")).as(name).containsExactly("B");
+        assertThat(names(outer + "MATCH (x:Q) WHERE (x)-[:J {w: 1}]->()-[:J]->() RETURN x.n AS v ORDER BY v")).as(name)
+            .containsExactly("A");
+        assertThat(names(outer + "MATCH (x:Q) WHERE NOT (x)-[:J {w: 1}]->()-[:J]->() RETURN x.n AS v ORDER BY v")).as(name)
+            .containsExactly("B", "E", "F");
+        // with no WITH: the relationship variable of the MATCH itself
+        assertThat(names("MATCH (a:Q)-[" + name + ":J]->(b) WHERE NOT (b)-[:J {w: 3}]->()-[:J]->() RETURN a.n AS v, " + name
+            + ".w AS ww ORDER BY v")).as(name).containsExactly("B", "E");
+      }
+    }
+
+    @Test
+    void anOuterNameThatNeedsBackticksIsReadByThePredicate() {
+      for (final String name : List.of("y", "`y z`", "`y-z`", "`y.z`", "`y``z`")) {
+        assertThat(names("MATCH (" + name + ":P) WHERE ()-[:K]->(" + name + ") RETURN " + name + ".n AS v ORDER BY v")).as(name)
+            .containsExactly("B", "D");
+        assertThat(names("MATCH (" + name + ":P) WHERE (:P)-[:K]->(" + name + ") RETURN " + name + ".n AS v ORDER BY v")).as(name)
+            .containsExactly("B", "D");
+        assertThat(names("MATCH (" + name + ":Q) WHERE (" + name + ")-[:J]->()-[:J]->() RETURN " + name + ".n AS v ORDER BY v"))
+            .as(name).containsExactly("A", "B");
+        assertThat(names("WITH 1 AS " + name + " MATCH (a:Q) WHERE (a)-[:J {w: " + name + "}]->()-[:J]->() RETURN a.n AS v"))
+            .as(name).containsExactly("A");
+        assertThat(names("WITH 1 AS " + name + " MATCH (a:P) WHERE ()-[:K {w: " + name + "}]->(a) RETURN a.n AS v")).as(name)
+            .containsExactly("B");
+      }
+    }
+
+    /**
+     * The text correlation a subquery body with no parsed form still takes: a spliced name is quoted when it needs to be, a
+     * parameter is never named after a variable, and a relationship comes into scope as a value, never as a node pattern.
+     */
+    @Test
+    void theTextCorrelationQuotesNamesAndKeepsARelationshipARelationship() {
+      final Identifiable a = single("MATCH (x:P {n: 'A'}) RETURN x AS v");
+      final Identifiable b = single("MATCH (x:P {n: 'B'}) RETURN x AS v");
+      final Identifiable heavy = single("MATCH ()-[r:K {w: 2}]->() RETURN r AS v");
+      final Identifiable light = single("MATCH ()-[r:K {w: 1}]->() RETURN r AS v");
+
+      // a node under a name that needs backticks, one of them a backtick
+      for (final String name : List.of("x", "x y", "x`y")) {
+        final String quoted = "`" + name.replace("`", "``") + "`";
+        final String body = "MATCH (" + quoted + ")-[:K]->(t) RETURN t.n AS v";
+        assertThat(correlated(body, name, a)).as(name).containsExactly("B");
+        assertThat(correlated(body, name, b)).as(name).isEmpty();
+      }
+      // a scalar under such a name
+      assertThat(correlated("MATCH (s:P)-[:K {w: `w v`}]->() RETURN s.n AS v", "w v", 2)).containsExactly("C");
+      // a relationship whose name is only a property key, a type or a word of a string in the body
+      assertThat(correlated("MATCH (:P)-[:K {w: 1}]->(t) RETURN t.n AS v", "w", heavy)).containsExactly("B");
+      assertThat(correlated("MATCH (:P {n: 'A'})-[:K]->(t) RETURN t.n AS v", "K", heavy)).containsExactly("B");
+      assertThat(correlated("MATCH (:P {n: 'A'})-[:K]->(t) RETURN t.n AS v", "A", heavy)).containsExactly("B");
+      // a relationship the body reuses as a relationship
+      assertThat(correlated("MATCH (s:P)-[r]->() RETURN s.n AS v", "r", light)).containsExactly("A");
+      assertThat(correlated("MATCH (s:P)-[`r s`]->() RETURN s.n AS v", "r s", heavy)).containsExactly("C");
+    }
+
+    /** A generated parameter never takes the name of one the caller passes: the body reads the caller's value. */
+    @Test
+    void theTextCorrelationLeavesTheParametersOfTheCallerAlone() {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty("x", 1);
+      final Map<String, Object> params = CorrelatedSubqueryRewriter.newParams(null);
+      params.put("__exists_0", 2);
+      final String rewritten = CorrelatedSubqueryRewriter.correlate("WITH x WHERE x = $__exists_0 RETURN 1 AS v", row, "__exists_", params,
+          (patterns, text) -> text);
+      assertThat(params).containsEntry("__exists_0", 2).containsEntry("__exists_1", 1);
+      try (final ResultSet rs = database.query("opencypher", rewritten, params)) {
+        assertThat(rs.hasNext()).isFalse();
+      }
+    }
+
+    /** The inline WHERE of a node filters it wherever the predicate starts from, and so does a label only the statement's run knows. */
+    @Test
+    void anInlineWhereOrADynamicLabelOfANodeFiltersThePredicate() {
+      for (final String pattern : List.of("(WHERE x.n = 'B')-[:K]->(x)", "(:P WHERE x.n = 'B')-[:K]->(x)", "(x)<-[:K]-(WHERE x.n = 'B')",
+          "(:$('P') WHERE x.n = 'B')-[:K]->(x)", "()-[:K]->(x WHERE x.n = 'B')"))
+        assertThat(names("MATCH (x:P) WHERE " + pattern + " RETURN x.n AS v ORDER BY v")).as(pattern).containsExactly("B");
+      for (final String pattern : List.of("(WHERE false)-[:K]->(x)", "(:$('Q'))-[:K]->(x)", "(:$('Q'))-[:K]->(x:P)", "(x)<-[:K]-(:$('Q'))",
+          "()-[:K]->(x WHERE x.n = 'Z')"))
+        assertThat(names("MATCH (x:P) WHERE " + pattern + " RETURN x.n AS v ORDER BY v")).as(pattern).isEmpty();
+      assertThat(names("MATCH (x:P) WHERE (:$('P'))-[:K]->(x) RETURN x.n AS v ORDER BY v")).containsExactly("B", "D");
+      assertThat(names("MATCH (x:Q) WHERE (:Q WHERE x.n = 'E')-[:J]->()-[:J]->(x) RETURN x.n AS v ORDER BY v")).containsExactly("E");
+      assertThat(names("MATCH (x:Q) WHERE (x)-[:J]->(WHERE x.n = 'A')-[:J]->() RETURN x.n AS v ORDER BY v")).containsExactly("A");
+      // a relationship the row binds takes the same path
+      assertThat(names(BOUND + "WHERE (x WHERE x.n = 'C')-[r]->() RETURN x.n AS v ORDER BY v")).isEmpty();
+      assertThat(names(BOUND + "WHERE (x)-[r]->(:$('Q')) RETURN x.n AS v ORDER BY v")).isEmpty();
+    }
+
+    /** Two lightweight edges between the same vertices have one RID and are two relationships: the hop takes the bound one only. */
+    @Test
+    void aComprehensionTellsTheBoundLightweightEdgeFromItsTwin() {
+      database.command("sql", "CREATE EDGE TYPE LT LIGHTWEIGHT");
+      for (int i = 0; i < 2; i++)
+        database.transaction(() -> database.command("opencypher", "MATCH (a:P {n: 'A'}), (b:P {n: 'B'}) CREATE (a)-[:LT]->(b)"));
+      assertThat(lists("MATCH (:P {n: 'A'})-[r:LT]->() WITH r MATCH (x:P {n: 'A'}) RETURN 1 AS k, [(x)-[r]->(y) | y.n] AS v"))
+          .containsExactly(List.of("B"), List.of("B"));
+    }
+
+    private List<String> correlated(final String body, final String name, final Object value) {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty(name, value);
+      final Map<String, Object> params = CorrelatedSubqueryRewriter.newParams(null);
+      final String rewritten = CorrelatedSubqueryRewriter.correlate(body, row, "__exists_", params, (patterns, text) -> text);
+      try (final ResultSet rs = database.query("opencypher", rewritten, params)) {
+        return rs.stream().map(r -> r.<String>getProperty("v")).sorted().toList();
+      }
+    }
+
+    private Identifiable single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.next().<Identifiable>getProperty("v");
+      }
+    }
+
+    private List<String> names(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.stream().map(row -> row.<String>getProperty("v")).toList();
+      }
+    }
+
+    private List<List<Object>> lists(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
+        return rs.stream().map(row -> row.<List<Object>>getProperty("v")).toList();
       }
     }
   }

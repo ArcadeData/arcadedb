@@ -49,6 +49,9 @@ class DecimalDoubleBoundTest extends TestHelper {
       new BigDecimal("0.2999999999999999"), new BigDecimal("0.5"), new BigDecimal("0.1"), new BigDecimal("0.10000000001"),
       new BigDecimal("0.29999999999999999"), new BigDecimal(Math.nextDown(0.3d)), new BigDecimal(Math.nextUp(0.3d)) };
 
+  // the types createHashTypes() creates with a hash index
+  private static final String[] HASH_TYPES = { "HM", "HU", "HMJ", "HJM" };
+
   @BeforeEach
   void setup() {
     database.transaction(() -> {
@@ -457,8 +460,166 @@ class DecimalDoubleBoundTest extends TestHelper {
     assertThat(cypherIds("MATCH (n:W) WHERE n.c = 1 RETURN count(n) AS id")).containsExactly(rows);
   }
 
-  private String cypherProfile(final String query) {
-    try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
+  // Regression: #15849
+  @Test
+  void aHashIndexFindsEveryDecimalADoubleEquals() {
+    createHashTypes();
+    final Object[] parameters = { "p", 0.3d, "q", 0.5d, "l", List.of(0.3d, 0.5d), "mixed", List.of(new BigDecimal("0.5"), 0.3d), "f", 0.1f, "one", 1 };
+    SoftAssertions.assertSoftly(softly -> {
+      // the optimizer, then the steps, which an OPTIONAL MATCH and a CALL subquery in front keep
+      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " })
+        for (final String pattern : new String[] { "(n:%s {m: 0.3})", "(n:%s {m: $p})", "(n:%s) WHERE n.m = 0.3", "(n:%s) WHERE n.m = $p",
+            "(n:%s) WHERE $p = n.m", "(n:%s) WHERE n.m IN [0.3]", "(n:%s) WHERE n.m IN [0.3, 0.5]", "(n:%s) WHERE n.m IN $l",
+            "(n:%s) WHERE n.m IN $mixed", "(n:%s) WHERE n.m = 0.3 OR n.m = $q", "(n:%s) WHERE n.m = 0.3 OR n.id = 3", "(n:%s {m: $f})",
+            "(n:%s) WHERE n.m = $f", "(n:%s {m: 0.3, j: 1})", "(n:%s {m: $p, j: $one})", "(n:%s) WHERE n.m = $p AND n.j = $one",
+            "(n:%s) WHERE n.m IN $l AND n.j = 1", "(n:%s {m: 0.3}) WHERE n.id > 1", "(n:%s {m: 0.7})" }) {
+          final String query = prefix + "MATCH " + pattern + " RETURN coalesce(n.id, -1) AS id ORDER BY id";
+          final List<Integer> expected = cypherIds(query.formatted("HN"), parameters);
+          for (final String type : HASH_TYPES)
+            softly.assertThat(cypherIds(query.formatted(type), parameters)).as(query.formatted(type)).isEqualTo(expected);
+        }
+      for (final String type : HASH_TYPES) {
+        softly.assertThat(cypherIds("MATCH (n:" + type + " {m: 0.3}) RETURN n.id AS id ORDER BY id")).as(type).containsExactly(1, 2, 7);
+        softly.assertThat(cypherIds("MATCH (n:" + type + " {m: 0.3}) RETURN count(*) AS id")).as(type + " count").containsExactly(3);
+      }
+    });
+  }
+
+  // Regression: #15849
+  @Test
+  void aHashIndexDeclaredOnASuperTypeOrReadForSeveralLabelsFindsEveryDecimalADoubleEquals() {
+    createHashTypes();
+    database.command("sql", "CREATE VERTEX TYPE HChild EXTENDS HM");
+    database.transaction(() -> database.newVertex("HChild").set("id", 100, "m", new BigDecimal("0.30000000000000001"), "j", 1).save());
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String prefix : new String[] { "", "OPTIONAL ", "CALL { RETURN 1 AS one } " }) {
+        softly.assertThat(cypherIds(prefix + "MATCH (n:HChild {m: 0.3}) RETURN n.id AS id")).as(prefix + "inherited").containsExactly(100);
+        softly.assertThat(cypherIds(prefix + "MATCH (n:HM {m: 0.3}) RETURN n.id AS id ORDER BY id")).as(prefix + "polymorphic")
+            .containsExactly(1, 2, 7, 100);
+        for (final String where : new String[] { "n.m = 0.3", "n.m = $p", "n.m IN [0.3]" }) {
+          softly.assertThat(cypherIds(prefix + "MATCH (n:HM|HU) WHERE " + where + " RETURN n.id AS id ORDER BY id", "p", 0.3d))
+              .as(prefix + "disjunction, " + where).containsExactly(1, 1, 2, 2, 7, 7, 100);
+          softly.assertThat(cypherIds(prefix + "MATCH (n) WHERE n.id < 200 AND " + where + " RETURN count(n) AS id", "p", 0.3d))
+              // the types of setup() and those of createHashTypes() hold three each, HChild one
+              .as(prefix + "no label, " + where).containsExactly(3 * (2 + 1 + HASH_TYPES.length) + 1);
+        }
+      }
+    });
+  }
+
+  // Regression: #15849
+  @Test
+  void aHashIndexIsStillSoughtByAnExactKeyAndTheProfileSaysWhenTheLabelIsScanned() {
+    createHashTypes();
+    final String scanned = "read by NodeByLabelScan: a hash index cannot find every DECIMAL a DOUBLE or FLOAT equals";
+    final String query = "MATCH (n:HU {m: $p}) RETURN n.id AS id";
+    assertThat(cypherProfile(query, "p", new BigDecimal("0.3"))).contains("NodeIndexSeek(n:HU)").doesNotContain("NodeByLabelScan");
+    assertThat(cypherIds(query, "p", new BigDecimal("0.3"))).containsExactly(2);
+    assertThat(cypherProfile(query, "p", 0.3d)).contains(scanned);
+    // the plan is cached: what one execution read is not what the next one does
+    assertThat(cypherProfile(query, "p", new BigDecimal("0.3"))).doesNotContain("NodeByLabelScan");
+
+    final String steps = "OPTIONAL MATCH (n:HU {m: $p}) RETURN n.id AS id";
+    assertThat(cypherProfile(steps, "p", new BigDecimal("0.3"))).contains("HU[m]");
+    assertThat(cypherProfile(steps, "p", 0.3d)).doesNotContain("HU[m]");
+  }
+
+  // Regression: #15849
+  @Test
+  void aCountOfAChainKeyedByADoubleCountsEveryDecimalItEquals() {
+    createHashTypes();
+    database.command("sql", "CREATE INDEX ON HN (m) UNIQUE");
+    database.command("sql", "CREATE EDGE TYPE E");
+    database.command("sql", "CREATE EDGE TYPE F");
+    for (final String type : new String[] { "HN", "HU" }) {
+      database.command("opencypher", "MATCH (n:" + type + ") CREATE (n)-[:E]->(n), (n)-[:F]->(n)").close();
+      for (final String pattern : new String[] { "(n:%s {m: 0.3})-[:E]->(o)", "(n:%s)-[:E]->(o) WHERE n.m = 0.3", "(o)-[:E]->(n:%s {m: 0.3})",
+          "(n:%s {m: 0.3})-[:E]->(o)-[:F]->(q)", "(n:%s {m: 0.3})-[:E*0..1]->(o:%s) WHERE o.m IN [0.3]" })
+        assertThat(cypherIds("MATCH " + pattern.replace("%s", type) + " RETURN count(*) AS id")).as(pattern.formatted(type, type))
+            .isEqualTo(List.of(pattern.contains("0..1") ? 6 : 3));
+    }
+  }
+
+  // Regression: #15849
+  @Test
+  void aMergeByADoubleMatchesEveryDecimalItEquals() {
+    createHashTypes();
+    database.command("sql", "CREATE VERTEX TYPE ML");
+    database.command("sql", "CREATE PROPERTY ML.m DECIMAL");
+    database.command("sql", "CREATE INDEX ON ML (m) UNIQUE");
+    database.command("sql", "CREATE VERTEX TYPE MP");
+    database.command("sql", "CREATE PROPERTY MP.m DECIMAL");
+    database.command("sql", "CREATE PROPERTY MP.j INTEGER");
+    database.command("sql", "CREATE INDEX ON MP (m, j) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final String type : new String[] { "ML", "MP" })
+        for (int i = 0; i < DECIMALS.length; i++)
+          database.newVertex(type).set("id", i + 1, "m", DECIMALS[i], "j", i % 2).save();
+      // the exact key of 0.3 is gone: only the decimals next to it are left to match
+      for (final String type : new String[] { "HN", "HM", "HU", "ML", "MP" })
+        database.command("sql", "DELETE FROM " + type + " WHERE id = 2");
+    });
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String type : new String[] { "HN", "HM", "HU", "ML", "MP" }) {
+        database.transaction(() -> {
+          final List<Integer> ids = new ArrayList<>();
+          try (final ResultSet rs = database.command("opencypher", "MERGE (n:" + type + " {m: 0.3}) RETURN coalesce(n.id, -1) AS id ORDER BY id")) {
+            while (rs.hasNext())
+              ids.add(rs.next().<Number>getProperty("id").intValue());
+          }
+          softly.assertThat(ids).as(type).containsExactly(1, 7);
+        });
+        softly.assertThat(database.countType(type, true)).as(type + " created nothing").isEqualTo(DECIMALS.length - 1);
+      }
+    });
+  }
+
+  // Regression: #15849
+  @Test
+  void aMergeOfARelationshipByADoubleMatchesEveryDecimalItEquals() {
+    database.command("sql", "CREATE VERTEX TYPE V");
+    for (final String index : new String[] { "", "UNIQUE", "UNIQUE_HASH", "NOTUNIQUE_HASH" }) {
+      final String type = "R" + index;
+      database.command("sql", "CREATE EDGE TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+      if (!index.isEmpty())
+        database.command("sql", "CREATE INDEX ON " + type + " (m) " + index);
+      database.transaction(() -> {
+        database.newVertex("V").set("t", type + "a").save().asVertex()
+            .newEdge(type, database.newVertex("V").set("t", type + "b").save(), "m", new BigDecimal("0.30000000000000001"));
+        database.command("opencypher",
+            "MATCH (a:V {t: '" + type + "a'}), (b:V {t: '" + type + "b'}) MERGE (a)-[r:" + type + " {m: 0.3}]->(b) RETURN r").close();
+      });
+      assertThat(database.countType(type, false)).as(type).isEqualTo(1);
+    }
+  }
+
+  /** The rows of {@link #DECIMALS} in a type with no index (HN) and under hash indexes, of one column and with the DECIMAL first or last. */
+  private void createHashTypes() {
+    final List<String> types = new ArrayList<>(List.of(HASH_TYPES));
+    types.add("HN");
+    for (final String type : types) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".j INTEGER");
+    }
+    database.command("sql", "CREATE INDEX ON HM (m) NOTUNIQUE_HASH");
+    database.command("sql", "CREATE INDEX ON HU (m) UNIQUE_HASH");
+    database.command("sql", "CREATE INDEX ON HMJ (m, j) NOTUNIQUE_HASH");
+    database.command("sql", "CREATE INDEX ON HJM (j, m) UNIQUE_HASH");
+    database.transaction(() -> {
+      for (final String type : types)
+        for (int i = 0; i < DECIMALS.length; i++)
+          database.newVertex(type).set("id", i + 1, "m", DECIMALS[i], "j", i % 2).save();
+    });
+  }
+
+  private String cypherProfile(final String query, final Object... parameters) {
+    final Map<String, Object> params = new HashMap<>();
+    for (int i = 0; i + 1 < parameters.length; i += 2)
+      params.put((String) parameters[i], parameters[i + 1]);
+    try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, params)) {
       while (rs.hasNext())
         rs.next();
       return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);

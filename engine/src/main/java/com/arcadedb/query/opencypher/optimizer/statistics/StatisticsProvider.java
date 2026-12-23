@@ -29,6 +29,8 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -141,7 +143,9 @@ public class StatisticsProvider {
     // child type whose only index lives on its parent (issue #7021). NodeIndexSeek resolves the index it is
     // handed polymorphically and filters the cursor by the queried label, exactly as SQL's
     // FETCH FROM INDEX / FILTER ITEMS BY TYPE plan does.
-    for (final TypeIndex index : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
+    // The last attempt of a statement whose index kept going away is planned without the key indexes (issue #15397): a TEXT index
+    // stays, there is no scan to answer by its trigrams
+    for (final TypeIndex index : WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true))) {
       // Only a key index can anchor a seek or a range scan: a FULL_TEXT, vector or geospatial index handed an
       // equality answers by token or similarity, and misses what it cannot tokenize (issue #8439)
       final List<String> propertyNames = index.getPropertyNamesIfExactKeyLookup();
@@ -306,8 +310,7 @@ public class StatisticsProvider {
 
   private long rowsPerKey(final String indexName, final int boundColumns) {
     final Schema schema = database.getSchema();
-    if (!schema.existsIndex(indexName) || !(schema.getIndexByName(indexName) instanceof TypeIndex index)
-        || !index.isReadyForQueries())
+    if (!(SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex index) || !index.isReadyForQueries())
       return -1L;
     if (index.isUnique() && boundColumns >= index.getPropertyNames().size())
       return 1L;
@@ -527,7 +530,7 @@ public class StatisticsProvider {
       try {
         if (!index.isReadyForQueries())
           continue;
-        final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+        final List<String> properties = WithoutKeyIndexes.keyPropertiesOf(index);
         final Type[] keyTypes = index.getKeyTypes();
         if (properties != null && !properties.isEmpty() && keyTypes != null && keyTypes.length >= properties.size()
             && answers.test(properties, keyTypes) && (best == null || index.isUnique() && !best.isUnique()))

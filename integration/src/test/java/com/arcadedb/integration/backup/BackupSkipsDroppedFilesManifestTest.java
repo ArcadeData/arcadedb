@@ -22,7 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.restore.Restore;
@@ -33,7 +35,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -46,6 +52,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class BackupSkipsDroppedFilesManifestTest {
   private static final String DATABASE_PATH = "target/databases/backup-skips-dropped-files";
   private static final String RESTORED_PATH = "target/databases/backup-skips-dropped-files-restored";
+  private static final String CRASHED_PATH  = "target/databases/backup-skips-dropped-files-crashed";
   private static final String BACKUP_FILE   = "target/backup-skips-dropped-files.zip";
 
   @BeforeEach
@@ -54,6 +61,7 @@ class BackupSkipsDroppedFilesManifestTest {
     GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.reset();
     FileUtils.deleteRecursively(new File(DATABASE_PATH));
     FileUtils.deleteRecursively(new File(RESTORED_PATH));
+    FileUtils.deleteRecursively(new File(CRASHED_PATH));
     new File(BACKUP_FILE).delete();
   }
 
@@ -92,5 +100,48 @@ class BackupSkipsDroppedFilesManifestTest {
       assertThat(restored.getSchema().existsType("Dropped")).isFalse();
     }
     TestHelper.checkActiveDatabases();
+  }
+
+  /** A READ_ONLY open does not delete the files of a published drop a crash left, and has them open as any other (issue #15871). */
+  @ParameterizedTest(name = "pageSnapshot={0}")
+  @ValueSource(booleans = { true, false })
+  void theFilesOfADropACrashInterruptedAreNotArchivedByAReadOnlyOpen(final boolean pageSnapshot) throws Exception {
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      database.getSchema().createDocumentType("Dropped");
+      database.getSchema().createDocumentType("Kept");
+      database.transaction(() -> {
+        database.newDocument("Dropped").set("id", 1).save();
+        database.newDocument("Kept").set("id", 1).save();
+      });
+      assertThat(db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
+      try (final PageSnapshot window = db.getPageManager().openSnapshot(db)) {
+        database.getSchema().dropType("Dropped");
+        copyDirectory(Path.of(DATABASE_PATH), Path.of(CRASHED_PATH));
+      }
+    }
+    // Without the lock a crash leaves, which refuses a READ_ONLY open by itself
+    Files.deleteIfExists(Path.of(CRASHED_PATH, NodeLocalFiles.DATABASE_LOCK_FILE_NAME));
+
+    try (final Database database = new DatabaseFactory(CRASHED_PATH).open(ComponentFile.MODE.READ_ONLY)) {
+      assertThat(((DatabaseInternal) database).getFileManager().getFiles()).as("the leftover is registered")
+          .anyMatch(file -> file != null && file.getFileName().startsWith("Dropped"));
+      GlobalConfiguration.PAGE_SNAPSHOT_ENABLED.setValue(pageSnapshot);
+      new Backup(database, BACKUP_FILE).setVerboseLevel(0).backupDatabase();
+    }
+
+    try (final ZipFile zip = new ZipFile(BACKUP_FILE)) {
+      assertThat(zip.stream().map(ZipEntry::getName).toList()).anyMatch(name -> name.startsWith("Kept"))
+          .noneMatch(name -> name.startsWith("Dropped"));
+    }
+    TestHelper.checkActiveDatabases();
+  }
+
+  private static void copyDirectory(final Path from, final Path to) throws IOException {
+    Files.createDirectories(to);
+    try (final Stream<Path> files = Files.list(from)) {
+      for (final Path file : files.filter(Files::isRegularFile).toList())
+        Files.copy(file, to.resolve(file.getFileName()));
+    }
   }
 }
