@@ -30,7 +30,9 @@ import com.arcadedb.serializer.BinaryComparator;
 
 import java.util.Arrays;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Function;
 
 /**
  * The entries of an index range, all read before the first one is served. A statement that writes a column of the index it walks
@@ -67,9 +69,26 @@ public final class ReadFirstIndexCursor implements IndexCursor {
    * @param operation what holds the addresses, as the heap budget's error message names it
    */
   public static IndexCursor of(final CommandContext context, final String operation, final IndexCursor source) {
+    return ofEach(context, operation, List.of(source), Function.identity());
+  }
+
+  /**
+   * Reads the entries of every key of {@code keys}, one key after the other, into one cursor that serves them in that order: a seek of
+   * several keys (issue #15858). The cursor of a key is opened by {@code open} once the one before it is closed. An entry two keys
+   * reach is served twice.
+   */
+  public static <K> IndexCursor ofEach(final CommandContext context, final String operation, final List<K> keys,
+      final Function<K, IndexCursor> open) {
     final ReadFirstIndexCursor cursor = new ReadFirstIndexCursor(context, operation);
-    try (source) {
-      cursor.readAll(source, WorkGuard.forCommandDeadline(context));
+    try {
+      final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+      cursor.allocate();
+      for (final K key : keys) {
+        guard.check();
+        try (final IndexCursor source = open.apply(key)) {
+          cursor.readAll(source, guard);
+        }
+      }
     } catch (final RuntimeException | Error e) {
       // THE CALLER HOLDS NO CURSOR TO CLOSE YET
       cursor.close();
@@ -78,10 +97,13 @@ public final class ReadFirstIndexCursor implements IndexCursor {
     return cursor;
   }
 
-  private void readAll(final IndexCursor source, final WorkGuard guard) {
+  private void allocate() {
     heapLimit.charge((long) FIRST_ENTRIES * ENTRY_BYTES);
     buckets = new int[FIRST_ENTRIES];
     positions = new long[FIRST_ENTRIES];
+  }
+
+  private void readAll(final IndexCursor source, final WorkGuard guard) {
     while (source.hasNext()) {
       guard.checkPeriodically(entries);
       final Identifiable entry = source.next();
