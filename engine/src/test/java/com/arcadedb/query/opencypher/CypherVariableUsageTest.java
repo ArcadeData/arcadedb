@@ -86,6 +86,31 @@ class CypherVariableUsageTest {
     assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WITH a WHERE r.since > 2000 RETURN a", "r")).isTrue();
   }
 
+  /** Issue #15829: a DISTINCT compares the rows its star forwards; a plain star only hands them on and keeps the adjacency walk. */
+  @Test
+  void withDistinctStarReadsEverythingAndAPlainWithStarNothing() {
+    assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WITH DISTINCT * RETURN count(*)", "r")).isTrue();
+    assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WITH DISTINCT *, 1 AS one RETURN count(*)", "r")).isTrue();
+    assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WITH * WITH DISTINCT * RETURN count(*)", "r")).isTrue();
+    assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WITH * RETURN count(*)", "r")).isFalse();
+    assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WITH DISTINCT a, b RETURN count(*)", "r")).isFalse();
+  }
+
+  /** Issue #15829: a CALL that imports every variable names none in its scope, so the MATCH and the ORDER BY of its body are read. */
+  @Test
+  void aCallImportingEverythingReadsItInTheMatchAndTheOrderByOfItsBody() {
+    for (final String call : List.of("CALL (*) { ", "CALL { WITH * ")) {
+      final String query = "MATCH (a)-[r:KNOWS]->(b) " + call;
+      assertThat(isReferenced(query + "MATCH (x)-[r]->(y) RETURN x } RETURN x", "r")).isTrue();
+      assertThat(isReferenced(query + "MATCH (x {since: r.since}) RETURN x } RETURN x", "r")).isTrue();
+      assertThat(isReferenced(query + "MATCH (x) WHERE x.since = r.since RETURN x } RETURN x", "r")).isTrue();
+      assertThat(isReferenced(query + "MATCH (x) RETURN x ORDER BY x.since - r.since } RETURN x", "r")).isTrue();
+      assertThat(isReferenced(query + "MATCH (x) WHERE x.since = b.since RETURN x } RETURN x", "r")).isFalse();
+    }
+    // The body imports a only: its r is a variable of its own
+    assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) CALL (a) { MATCH (a)-[r:LIKES]->(x) RETURN x } RETURN x", "r")).isFalse();
+  }
+
   @Test
   void whereReadsIt() {
     assertThat(isReferenced("MATCH (a)-[r:KNOWS]->(b) WHERE r.since > 2000 RETURN b", "r")).isTrue();
