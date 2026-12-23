@@ -493,6 +493,9 @@ public class TransactionContext implements Transaction {
   // #15007: vertices this transaction named by a RID it read and wrote a relationship to, which must still be the vertex it read at the
   // commit: a vertex deleted since the transaction began can have left its RID to another one, and the relationship would join that
   private       RidHashSet                           verticesReadByRid;
+  // #15840: the vertices whose edge lists this transaction appended to, whichever way the append is committed: each must still be
+  // the vertex it read. Not in the lock set of the commit, see refuseAppendsToVerticesDeletedSinceBegin
+  private       RidHashSet                           edgeListOwners;
   // #10588: TransactionManager.getIndexRegistrationSequence() when this transaction began. An index bound to a type after it owes
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
@@ -1503,6 +1506,28 @@ public class TransactionContext implements Transaction {
         kept.add(bucketId, offset);
     });
     deletedRecordsInTx = kept;
+  }
+
+  /** The statement that named these vertices was taken back: the commit does not depend on them any more (#15840). */
+  void restoreVerticesReadByRid(final RidHashSet toRemove) {
+    verticesReadByRid = without(verticesReadByRid, toRemove);
+  }
+
+  /** The statement that appended to the edge lists of these vertices was taken back: see {@link #restoreVerticesReadByRid}. */
+  void restoreEdgeListOwners(final RidHashSet toRemove) {
+    edgeListOwners = without(edgeListOwners, toRemove);
+  }
+
+  /** The set has no removal: it is rebuilt without {@code toRemove}, or dropped when nothing is left. */
+  private static RidHashSet without(final RidHashSet set, final RidHashSet toRemove) {
+    if (set == null || set.size() <= toRemove.size())
+      return null;
+    final RidHashSet kept = new RidHashSet(16);
+    set.forEach((bucketId, offset) -> {
+      if (!toRemove.contains(bucketId, offset))
+        kept.add(bucketId, offset);
+    });
+    return kept;
   }
 
   /** The set has no removal: it is rebuilt without the targets the statement added. */
@@ -5208,6 +5233,7 @@ public class TransactionContext implements Transaction {
       vertexPageAppliesAtChecks = database.getTransactionManager().getVertexPageAppliesStarted();
       if (verticesReadByRid != null)
         verticesReadByRid.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
+      refuseAppendsToVerticesDeletedSinceBegin(isLeader);
       if (updatedRecords != null) {
         overflowFilledEdgeChunks(isLeader);
         mergeEdgeListHeads(isLeader);
@@ -5266,8 +5292,11 @@ public class TransactionContext implements Transaction {
       // different index files, so no version check sees it: both committed the key. lockFilesFromChanges names the files the
       // deferred updates write (the EXTERNAL-property buckets), so this re-lock is the exception; the one check made before it that
       // no version check backs is repeated under the new set.
-      if (relockForLateJoiningFiles(explicitLockMode))
+      if (relockForLateJoiningFiles(explicitLockMode)) {
         checkUnidirectionalEdgesAgainstConcurrentDeletes();
+        // #15840: a vertex can have been deleted while no lock was held
+        refuseAppendsToVerticesDeletedSinceBegin(isLeader);
+      }
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
@@ -6277,6 +6306,7 @@ public class TransactionContext implements Transaction {
     inHeadsReadFromOwnImage = null;
     mergedEdgeListBases = null;
     verticesReadByRid = null;
+    edgeListOwners = null;
     vertexDeleteChecked = false;
     edgeListHeadMergeRefused = false;
     newRecords.clear();
@@ -7039,6 +7069,19 @@ public class TransactionContext implements Transaction {
         throw new ConcurrentModificationException(vertexChangedSinceBeginMessage(rid, change));
     } else if (isLeader)
       vertexDeleteChecked = true;
+  }
+
+  /**
+   * #15840: refuses the commit when a vertex this transaction appended a relationship to was deleted since it began. The slot of the
+   * chunk can by then hold the first chunk of another vertex, and neither the version check (the append came after the delete) nor
+   * the slot merge (the two chunks can hold the same bytes) tells them apart.
+   * <p>
+   * Needs no lock on the vertex's bucket, which would serialize the writers of a hub: the append wrote the chunk or the stripe
+   * directory, whose file this commit holds, and the delete frees both and records itself before it releases that same file.
+   */
+  private void refuseAppendsToVerticesDeletedSinceBegin(final boolean isLeader) {
+    if (edgeListOwners != null)
+      edgeListOwners.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
   }
 
   /**
@@ -7954,7 +7997,19 @@ public class TransactionContext implements Transaction {
   public void requireVertexNotDeletedSinceBegin(final RID rid) {
     if (verticesReadByRid == null)
       verticesReadByRid = new RidHashSet(16);
-    verticesReadByRid.add(rid);
+    if (verticesReadByRid.add(rid) && statement != null)
+      statement.vertexReadByRidAdded(rid);
+  }
+
+  /**
+   * #15840: called for every append to an edge list of {@code owner}, so the commit is refused when that vertex was deleted since
+   * this transaction began (see {@link #refuseAppendsToVerticesDeletedSinceBegin}). One probe of a primitive set per append.
+   */
+  public void noteEdgeListOwner(final RID owner) {
+    if (edgeListOwners == null)
+      edgeListOwners = new RidHashSet(16);
+    if (edgeListOwners.add(owner) && statement != null)
+      statement.edgeListOwnerAdded(owner);
   }
 
   /**
