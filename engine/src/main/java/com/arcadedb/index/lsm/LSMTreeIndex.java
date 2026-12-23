@@ -792,10 +792,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return new IndexReplacedException("Index '" + indexName + "' was replaced while it was read: its file is retired", e);
   }
 
-  /** Whether file {@code fileId} has left the database, or is on its way out: a drop closes it before it unlists it. */
+  /** Whether file {@code fileId} has left the database, or is on its way out: a drop purges its pages and closes it before it unlists it. */
   private static boolean isRetired(final LSMTreeIndexMutable read, final int fileId) {
     final ComponentFile file = read.getDatabase().getFileManager().getFileIfExists(fileId);
-    return file == null || file.isDropped();
+    return file == null || file.isRetired();
   }
 
   @Override

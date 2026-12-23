@@ -194,6 +194,8 @@ class RetiredIndexFileReadTest extends TestHelper {
 
       db.getPageManager().deleteFile(db, fileId);
       try {
+        // Its drop can still be refused, so the flush must not discard yet what is written to it
+        assertThat(db.getFileManager().getFile(fileId).isDropped()).isFalse();
         assertReadsMeetARetiredIndex(index);
       } finally {
         db.getFileManager().dropFile(fileId);

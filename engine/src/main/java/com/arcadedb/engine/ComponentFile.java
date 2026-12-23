@@ -50,8 +50,7 @@ public class ComponentFile {
    */
   protected volatile boolean open;
   /**
-   * Set by {@link PageManager#deleteFile} before it purges the pages of the file (issue #15839), and in any case by
-   * {@link #drop()} <b>before</b> the file is closed, and never cleared: this file has been deliberately
+   * Set by {@link #drop()} <b>before</b> the file is closed, and never cleared: this file has been deliberately
    * removed (an index compaction replacing a sub-index, a bucket or index drop), so anything still addressed to it
    * is superseded rather than lost.
    * <p>
@@ -68,6 +67,14 @@ public class ComponentFile {
    * well, which is what lets a writer decide "dropped" and "closed" from one consistent pair of reads.
    */
   protected volatile boolean dropped;
+  /**
+   * What the file holds may no longer be what was committed, so no page may be read from it (issue #15839): set by
+   * {@link PageManager#deleteFile} before it purges the pages not flushed yet, ahead of the drop, and by the drop itself. Never cleared.
+   * <p>
+   * Apart from {@link #dropped}, which also lets the flush discard the pages of the file: between the purge and the drop the file is not
+   * dropped yet, and it stays so when the drop is refused (its fsync failed), so what is written to it then must still reach it.
+   */
+  private volatile boolean retired;
 
   public ComponentFile() {
     this.mode = MODE.READ_ONLY;
@@ -126,16 +133,28 @@ public class ComponentFile {
   /**
    * Says this file is being removed. The one place the "before the close" half of the {@code dropped} invariant
    * lives, so that {@link FileManager#dropFile(int)} - which has to raise it before a DEFERRED drop that never
-   * calls {@link #drop()} - and {@link PageManager#deleteFile} - which has to raise it before it purges the pages - state
-   * the same thing by calling this rather than by writing the field itself.
+   * calls {@link #drop()} - states the same thing by calling this rather than by writing the field itself.
    */
   void markDropped() {
     // BEFORE close(), never after: see the field's note (issue #7363).
+    retired = true;
     dropped = true;
   }
 
+  /** Says the pages of this file are about to be purged: no page may be read from it any more. See the {@code retired} field. */
+  void markRetired() {
+    retired = true;
+  }
+
   /**
-   * @return {@code true} once the removal of this file has started. See the {@code dropped} field.
+   * @return {@code true} once the pages of this file were purged ahead of its drop, or the drop started. See the {@code retired} field.
+   */
+  public boolean isRetired() {
+    return retired;
+  }
+
+  /**
+   * @return {@code true} once {@link #drop()} has started removing this file. See the {@code dropped} field.
    */
   public boolean isDropped() {
     return dropped;
