@@ -45,6 +45,8 @@ import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -854,6 +856,69 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         database.rollback();
       }
     }
+  }
+
+  /**
+   * A label disjunction, and an OR over two indexes, read one seek after the other, each of them the entries of a prefix here. Every
+   * node moves the entry of its mirror to the front of the prefix, behind a walk that has not reached it yet: each node is still met
+   * once, and each one is written.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "MATCH (n:C|D {k1: 7}); NodeByLabelDisjunctionIndexSeek; 1400",
+      "MATCH (n:C|D) WHERE n.k1 = 7; NodeByLabelDisjunctionIndexSeek; 1400",
+      "MATCH (n:C) WHERE n.k1 = 7 OR n.id = -7; NodeIndexUnionSeek; 700" })
+  void everySeekOfADisjunctionReadsItsPrefixBeforeTheStatementWritesIt(final String match, final String operator, final int matched) {
+    final int mirrored = 700;
+    final Consumer<Database> nodes = db -> {
+      db.command("sql", "CREATE VERTEX TYPE D");
+      db.command("sql", "CREATE PROPERTY D.k1 INTEGER");
+      db.command("sql", "CREATE PROPERTY D.k2 INTEGER");
+      db.command("sql", "CREATE INDEX ON D (k1, k2) NOTUNIQUE");
+      db.command("sql", "CREATE PROPERTY C.id INTEGER");
+      db.command("sql", "CREATE INDEX ON C (id) NOTUNIQUE");
+      db.transaction(() -> {
+        for (final String type : new String[] { "C", "D" }) {
+          final MutableVertex[] created = new MutableVertex[mirrored];
+          for (int i = 0; i < mirrored; i++)
+            created[i] = db.newVertex(type).set("k1", 7).set("k2", i).set("id", i).set("name", type + i).save();
+          for (int i = 0; i < mirrored; i++)
+            created[i].newEdge("R", created[mirrored - 1 - i]).save();
+        }
+      });
+    };
+    nodes.accept(database);
+    assertPlan(match, operator);
+
+    final String mirror = " MATCH (n)-[:R]->(m) ";
+    final String set = "SET m.k2 = -1 - m.id RETURN n.name";
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String query : new String[] {
+        // planned whole
+        match + mirror + set,
+        // planned by its segments
+        match + " WITH n" + mirror + set, "UNWIND [7] AS k " + match + mirror + set,
+        "MATCH (q:Q {id: 1}) WITH q " + match + " WITH q, n" + mirror + set,
+        match + " WITH n" + mirror + "REMOVE m.k2 RETURN n.name",
+        match + " WITH n" + mirror + "SET m += {k2: -1 - m.id} RETURN n.name" }) {
+      // a CALL in front keeps the statement on the steps
+      for (final String clauseBefore : new String[] { "", "CALL { RETURN 1 AS one } " }) {
+        database.begin();
+        try {
+          softly.assertThat(run(clauseBefore + query)).as(clauseBefore + query).hasSize(matched).doesNotHaveDuplicates();
+          softly.assertThat(run("MATCH (n:C|D) WHERE n.id >= 0 AND (n.k2 < 0 OR n.k2 IS NULL) RETURN count(n)"))
+              .as("nodes written by " + clauseBefore + query).containsExactly(String.valueOf(matched));
+        } finally {
+          database.rollback();
+        }
+      }
+      final Outcome outcome = BothPaths.compareWrites(db -> {
+        fixture(db);
+        nodes.accept(db);
+      }, query, Map.of());
+      softly.assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(Verdict.AGREE);
+    }
+    softly.assertAll();
   }
 
   /**
