@@ -21,6 +21,7 @@ package com.arcadedb.engine;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -265,7 +266,7 @@ class ConcurrentInsertScanTest extends TestHelper {
           held.addAll(insert(heldId, 1));
           inserted.countDown();
           try {
-            finish.await(60, TimeUnit.SECONDS);
+            assertThat(finish.await(60, TimeUnit.SECONDS)).as("the page has to be held until the claim is over").isTrue();
           } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
           }
@@ -295,7 +296,10 @@ class ConcurrentInsertScanTest extends TestHelper {
 
     assertThat(theirs).as("the commit in the window has to fill the hole, or this tests nothing").containsExactly(hole);
     assertThat(mine).doesNotContain(hole).doesNotContainAnyElementsOf(held);
-    assertThat(database.countType("T", true)).isEqualTo(nextId - 1L);
+    // scanned, not the counter the bucket keeps
+    try (final ResultSet count = database.query("sql", "SELECT count(@rid) AS n FROM T")) {
+      assertThat(count.next().<Long>getProperty("n")).isEqualTo(nextId - 1L);
+    }
     checkDatabaseIntegrity();
   }
 
