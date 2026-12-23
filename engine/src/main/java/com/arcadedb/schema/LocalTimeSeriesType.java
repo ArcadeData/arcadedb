@@ -568,6 +568,10 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
           moved.add(i);
         } else if (i < engineShardCount()) {
           // a shard with no bucket component left can still have a sealed file; the last name, the tag dictionary, has none
+          final File sealedFile = new File(directory + oldNames.get(i) + TimeSeriesSealedStore.FILE_EXTENSION);
+          // listed before it moves, as a component is by its own rename (issue #15775)
+          if (sealedFile.exists())
+            schema.journalFileRename(sealedFile.toPath(), Path.of(directory + newNames.get(i) + TimeSeriesSealedStore.FILE_EXTENSION));
           TimeSeriesSealedStore.renameFile(directory + oldNames.get(i), directory + newNames.get(i));
           moved.add(i);
         }

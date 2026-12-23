@@ -640,13 +640,16 @@ public class FileManager {
    * still carries it takes it over: {@link #syncFiles()} reaches a file through its name only (issue #14339).
    */
   private void unregisterName(final ComponentFile file) {
-    final String name = file.getComponentName();
+    unregisterName(file, file.getComponentName());
+  }
+
+  private void unregisterName(final ComponentFile file, final String name) {
     if (fileNameMap.get(name) != file)
       return;
 
     for (int i = files.size() - 1; i > -1; --i) {
       final ComponentFile other = files.get(i);
-      if (other != null && name.equals(other.getComponentName())) {
+      if (other != null && other != file && name.equals(other.getComponentName())) {
         fileNameMap.replace(name, file, other);
         return;
       }
@@ -1051,6 +1054,17 @@ public class FileManager {
 //
     files.add(RESERVED_SLOT);
     return files.size() - 1;
+  }
+
+  /**
+   * Registers a file under the component name it carries now, after it was moved on disk with no component built on it: the open
+   * that moves the files of an interrupted type rename back (issue #15775). By identity, as two files can carry one name, the
+   * leftover of a dropped type among them: {@link #renameFile(String, String)} would give the new name to whichever of the two
+   * held the former one. A file that still carries the former name takes it over.
+   */
+  public synchronized void renamedFile(final ComponentFile file, final String formerComponentName) {
+    unregisterName(file, formerComponentName);
+    fileNameMap.put(file.getComponentName(), file);
   }
 
   public void renameFile(final String oldName, final String newName) {

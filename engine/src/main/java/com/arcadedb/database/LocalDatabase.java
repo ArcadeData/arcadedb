@@ -32,6 +32,7 @@ import com.arcadedb.engine.RawRecordCallback;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
@@ -5552,7 +5553,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private void deleteInterruptedAtomicWrites() {
     final int deleted = FileUtils.deleteAtomicWriteLeftovers(new File(databasePath), LocalSchema.SCHEMA_FILE_NAME,
-        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME, DroppedFilesManifest.FILE_NAME);
+        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME, DroppedFilesManifest.FILE_NAME, RenamedFilesManifest.FILE_NAME);
     if (deleted > 0)
       LogManager.instance().log(this, Level.INFO, "Deleted %d temporary file(s) of interrupted writes from database '%s'", null,
           deleted, name);
@@ -5606,6 +5607,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // PER OPEN, AND NOT IN THE SCHEMA LOAD: A LOAD ALSO RUNS ON A LIVE DATABASE (HA FULL RELOAD), WHERE A WRITE CAN BE IN FLIGHT
         if (mode == ComponentFile.MODE.READ_WRITE)
           deleteInterruptedAtomicWrites();
+
+        // #15775: A TYPE RENAME A CRASH INTERRUPTED BEFORE ITS SCHEMA WAS SAVED LEFT FILES UNDER NAMES THE SCHEMA ON DISK DOES NOT KNOW.
+        // THEY GO BACK BEFORE THE SCHEMA IS LOADED, SO BEFORE A COMPONENT IS BUILT ON ANY OF THEM. ONCE PER OPEN, NOT IN THE LOAD,
+        // WHICH ALSO RUNS ON A LIVE DATABASE WHERE A RENAME CAN BE IN FLIGHT. A READ_ONLY OPEN MOVES NOTHING: IT IS REFUSED WHEN A
+        // FILE HAS TO MOVE
+        RenamedFilesManifest.recover(wrappedDatabaseInstance, mode);
 
         if (fileManager.getFiles().isEmpty())
           schema.create(mode);

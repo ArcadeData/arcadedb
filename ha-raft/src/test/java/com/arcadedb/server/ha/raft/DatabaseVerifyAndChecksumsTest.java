@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.PaginatedComponent;
@@ -635,6 +636,8 @@ class DatabaseVerifyAndChecksumsTest {
       Files.writeString(dir.resolve("database.lck"), "x");
       // #14339: LEFT BY A CRASH, OR BY A FILE ONE NODE COULD NOT DELETE
       Files.writeString(dir.resolve(DroppedFilesManifest.FILE_NAME), "{\"version\":1,\"files\":[]}");
+      // #15775: LEFT BY A CRASH INSIDE A TYPE RENAME, UNTIL THE NEXT OPEN
+      Files.writeString(dir.resolve(RenamedFilesManifest.FILE_NAME), "{\"version\":1,\"schemaChecksum\":\"\",\"files\":[]}");
 
       final Map<String, Long> checksums = SnapshotManager.computeFileChecksums(dir.toFile());
 

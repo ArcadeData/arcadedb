@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.DroppedFilesManifest;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.exception.NeedRetryException;
@@ -386,10 +387,12 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(images).hasSize(1);
     final Path image = images.getFirst();
     assertThat(sealedContent(image, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
-    // Compared as files: no crash inside a rename of a TIMESERIES type brings its files back under the name schema.json still has
-    CrashImages.describe(image);
-    assertThat(CrashImages.files(image)).contains("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed");
-    assertThat(sealedContent(image, "Doomed")).usingRecursiveComparison().isEqualTo(samples);
+    // The schema on disk still names the type by its old name: the open brings its files back under it, byte for byte (issue #15775)
+    final String description = CrashImages.describe(image);
+    assertThat(description).contains("type Other ").doesNotContain("type Doomed ");
+    assertThat(CrashImages.files(image)).contains("Other_shard_0.ts.sealed", "Other_shard_1.ts.sealed")
+        .doesNotContain("Doomed_shard_0.ts.sealed", "Doomed_shard_1.ts.sealed", RenamedFilesManifest.FILE_NAME);
+    assertThat(sealedContent(image, "Other")).usingRecursiveComparison().isEqualTo(samples);
   }
 
   private static List<byte[]> sealedContent(final Path directory, final String typeName) {
