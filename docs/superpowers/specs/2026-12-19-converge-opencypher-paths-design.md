@@ -127,7 +127,7 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
    When such a segment has no more rows, it reads what its operators left of the input rows to the end, so that an error of one of them refuses the statement as on the steps, also where a join found its other side empty or a `WHERE` is always false. Two errors still differ from the steps. An expression inside the pattern or the `WHERE` of the segment is evaluated only for the pairs a join makes, so its error can be missed (`UNWIND [1, 2] AS k MATCH (m:N {id: 1 / (k - 1)}) WITH count(*) AS c CREATE (:Log {id: c})` with no node `N`), or raised where the steps never got to it. And a `LIMIT` reached before the failing row ends the statement without the error, which the steps may meet in the batch of rows they read ahead.
 
-   The shadow census compares statements that write as well, each path in a transaction that is rolled back. Run with `main` (b7169f322a) merged into the branch: 5961 seen, 2423 compared (2124 agree, 299 refused by both paths), 0 differ, 3538 skipped, mostly because the transaction of the test already held changes.
+   The shadow census compares statements that write as well, each path in a transaction that is rolled back. Run with `main` (b7169f322a) merged into the branch: 6020 seen, 2415 compared (2116 agree, 299 refused by both paths), 0 differ, 3605 skipped, mostly because the transaction of the test already held changes.
 
    Still on the steps in a statement that writes, each under a named route:
    - a segment after a `CREATE`, `MERGE`, `SET`, `REMOVE` or `DELETE` (`MATCH_AFTER_WRITE`);

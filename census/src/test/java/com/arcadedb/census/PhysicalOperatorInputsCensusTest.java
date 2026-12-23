@@ -43,6 +43,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The census ranges over every implementation of {@code PhysicalOperator} in the compiled modules, and over every field of one whose
  * type, array element or type argument is such an implementation: {@code getInputs()} of the class that declares the field reads it, or
  * the field is reviewed here.
+ * <p>
+ * It does not see an operator held through a helper type that is none, such as a record with a seek in it, nor a {@code getInputs()}
+ * that reads the field and does not return it.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
