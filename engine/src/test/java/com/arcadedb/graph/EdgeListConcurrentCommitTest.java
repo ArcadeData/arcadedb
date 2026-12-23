@@ -26,6 +26,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -237,6 +238,145 @@ class EdgeListConcurrentCommitTest extends TestHelper {
     assertThat(failure).isNull();
     // d -> b was committed before the interleaving and again inside it, so d appears twice
     database.transaction(() -> assertThat(neighbours(b, Vertex.DIRECTION.IN)).containsExactlyInAnyOrder(a, d, d));
+  }
+
+  // Regression: #15840
+  /** The batch form of the append (the async API uses it) writes the chunk as a rewrite, so no append is tracked for the commit. */
+  @Test
+  void aBatchOfRelationshipsFromAVertexDeletedConcurrentlyIsRefused() throws Exception {
+    createSingleBucketGraph();
+    final RID a = newVertex("a");
+    final RID b = newVertex("b");
+    final RID c = newVertex("c");
+    final RID d = newVertex("d");
+    final RID chunk = edgeAndOutHead(b, d);
+    final AtomicReference<RID> reusedChunk = new AtomicReference<>();
+
+    final Throwable failure = interleaveHeldPage(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ,
+        () -> vertex(a).getString("name"), () -> {
+          database.transaction(() -> vertex(b).delete());
+          reusedChunk.set(edgeAndOutHead(c, d));
+        }, () -> ((DatabaseInternal) database).getGraphEngine().newEdges((VertexInternal) vertex(b),
+            List.of(new GraphEngine.CreateEdgeOperation("E", a, new Object[0])), true));
+
+    assertThat(reusedChunk.get()).as("the first chunk of c takes the slot of the one of b").isEqualTo(chunk);
+    assertThat(failure).isInstanceOf(ConcurrentModificationException.class).isInstanceOf(NeedRetryException.class);
+    database.transaction(() -> {
+      assertThat(neighbours(c, Vertex.DIRECTION.OUT)).containsExactly(d);
+      assertThat(neighbours(a, Vertex.DIRECTION.IN)).isEmpty();
+    });
+  }
+
+  // Regression: #15840
+  /** What a failed statement appended is taken back with it, so a vertex only that statement named does not refuse the commit. */
+  @Test
+  void aVertexOnlyAFailedStatementAppendedToDoesNotRefuseTheCommit() throws Exception {
+    createSingleBucketGraph();
+    final RID a = newVertex("a");
+    final RID b = newVertex("b");
+    final RID c = newVertex("c");
+    final RID d = newVertex("d");
+    database.transaction(() -> {
+      vertex(a).newEdge("E", vertex(d));
+      vertex(d).newEdge("E", vertex(b));
+    });
+
+    final Throwable failure = interleave(() -> {
+      vertex(c).modify().set("name", "changed").save();
+      // the relationship to b is appended before the target that does not exist fails the statement
+      assertThatThrownBy(
+          () -> database.command("sql", "CREATE EDGE E FROM " + a + " TO [" + b + ", #99:99999]").close()).isInstanceOf(
+          RuntimeException.class);
+    }, () -> database.transaction(() -> vertex(b).delete()));
+
+    assertThat(failure).isNull();
+    database.transaction(() -> {
+      assertThat(vertex(c).getString("name")).isEqualTo("changed");
+      assertThat(neighbours(a, Vertex.DIRECTION.OUT)).containsExactly(d);
+    });
+  }
+
+  // Regression: #15840
+  /** An earlier statement's append still counts after a later statement naming the same vertex is taken back. */
+  @Test
+  void aVertexAppendedToBeforeAFailedStatementStillRefusesTheCommit() throws Exception {
+    createSingleBucketGraph();
+    final RID a = newVertex("a");
+    final RID b = newVertex("b");
+    final RID c = newVertex("c");
+    final RID d = newVertex("d");
+    database.transaction(() -> {
+      vertex(a).newEdge("E", vertex(d));
+      vertex(d).newEdge("E", vertex(b));
+    });
+
+    final Throwable failure = interleave(() -> {
+      database.command("sql", "CREATE EDGE E FROM " + a + " TO " + b).close();
+      assertThatThrownBy(
+          () -> database.command("sql", "CREATE EDGE E FROM " + a + " TO [" + b + ", #99:99999]").close()).isInstanceOf(
+          RuntimeException.class);
+    }, () -> {
+      database.transaction(() -> vertex(b).delete());
+      database.transaction(() -> vertex(d).newEdge("E", vertex(c)));
+    });
+
+    assertThat(failure).isInstanceOf(ConcurrentModificationException.class).isInstanceOf(NeedRetryException.class);
+    database.transaction(() -> {
+      assertThat(neighbours(c, Vertex.DIRECTION.IN)).containsExactly(d);
+      assertThat(neighbours(a, Vertex.DIRECTION.OUT)).containsExactly(d);
+    });
+  }
+
+  // Regression: #15840
+  /**
+   * The check does not widen the locks of the commit: an append that leaves the vertex record alone commits while another
+   * transaction holds the vertex bucket, also on a page that cannot be merged. Locking it would serialize the writers of a hub.
+   */
+  @Test
+  void anAppendOnAPageThatCannotBeMergedDoesNotLockTheVertexBucket() throws Exception {
+    createSingleBucketGraph();
+    final RID a = newVertex("a");
+    final RID b = newVertex("b");
+    final RID d = newVertex("d");
+    final RID e = newVertex("e");
+    // two relationships on each side of the one deleted below, so no chunk is emptied and no vertex is rewritten
+    database.transaction(() -> {
+      vertex(a).newEdge("E", vertex(e));
+      vertex(a).newEdge("E", vertex(d));
+      vertex(d).newEdge("E", vertex(e));
+      vertex(d).newEdge("E", vertex(b));
+    });
+
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread writer = new Thread(() -> {
+      try {
+        database.transaction(() -> {
+          for (final Edge edge : vertex(a).getEdges(Vertex.DIRECTION.OUT, "E"))
+            if (edge.getIn().equals(e))
+              edge.delete();
+          vertex(a).newEdge("E", vertex(b));
+        }, false, 1);
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    }, "writer");
+
+    // the vertex file alone: an explicit lock of the bucket takes its edge-list files too
+    final TransactionManager manager = ((DatabaseInternal) database).getTransactionManager();
+    final List<Integer> vertexFile = List.of(b.getBucketId());
+    final Object holder = new Object();
+    assertThat(manager.tryLockFiles(vertexFile, TimeUnit.SECONDS.toMillis(WAIT_S), holder)).isNotEmpty();
+    try {
+      writer.start();
+      writer.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+      assertThat(writer.isAlive()).as("the writer finished while the vertex file was locked").isFalse();
+    } finally {
+      manager.unlockFilesInOrder(vertexFile, holder);
+      writer.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+    }
+
+    assertThat(failure.get()).isNull();
+    database.transaction(() -> assertThat(neighbours(a, Vertex.DIRECTION.OUT)).containsExactlyInAnyOrder(d, b));
   }
 
   private void assertDanglingEdgeRefused(final boolean lightweight) throws Exception {
