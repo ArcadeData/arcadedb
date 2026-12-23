@@ -3862,331 +3862,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     vectorIndex();
     deriveDimensionsFromData();
 
-    if (releaseResidentGraphFirst) {
-      // See buildGraphFromScratchReleasingResidentGraph() for why this is safe only on that path, and why the
-      // searcher pool has to be emptied too: a pooled searcher holds the graph it was pooled under, so leaving
-      // the pool populated would keep the old graph reachable and release nothing.
-      lock.writeLock().lock();
-      try {
-        this.graphIndex = null;
-        // The fourth reference (issue #12380): a resident on-heap graph whose persist was certified is also held as the
-        // twin of its pages, and kept, that field pinned the whole graph for the build this release makes room for
-        this.persistedGraphSource = null;
-        // Cleared with the graph, for the same reason (issue #7190): the ordinals describe the generation being
-        // released, and a build that then fails would leave getStats() reporting them against no resident graph.
-        // The set on disk is untouched, so a later load reads it back from the manifest.
-        this.graphUnreachableOrdinals = EMPTY_ORDINALS;
-        searchCaches.releaseSearchCaches();
-      } finally {
-        lock.writeLock().unlock();
-      }
-    }
+    if (releaseResidentGraphFirst)
+      releaseResidentGraphBeforeBuild();
 
-    // Snapshot the next vector ID (which delta entries this build includes) and the mutation counter (how much of
-    // it this build is paying off) AS ONE INSTANT (issue #7742).
-    //
-    // Both are written by the same write-locked section of put()/putBatch(): the id is allocated first, the
-    // mutation counted last. Reading them unlocked lets a writer land between the two, and the two answers then
-    // describe different instants in the only direction that strands a vector: the id is read BEFORE the
-    // allocation, so the new entry is at or past the snapshot and survives the trim at the end of the build, while
-    // the mutation counter is read AFTER the increment, so the subtraction below pays that same entry off. The
-    // buffer is then left holding a genuinely pending vector that the counter says is not there - so the chained
-    // rebuild declines (it compares that counter with the threshold) and cancelInactivityRebuildTimer() cancels
-    // the one mechanism that would otherwise still pick it up. Nothing absorbs it for the rest of the session, and
-    // every query scans it, forever.
-    //
-    // The read lock is all it takes: writers mutate both under the write lock, and holding it for two volatile
-    // reads costs a rebuild nothing next to the build it is about to run.
-    int deltaSnapshotId;
-    final int mutationsAtBuildStart;
-    lock.readLock().lock();
-    try {
-      deltaSnapshotId = nextId.get();
-      mutationsAtBuildStart = mutationsSinceSerialize.get();
-    } finally {
-      lock.readLock().unlock();
-    }
-    // Publish that the snapshot has been taken: mutations recorded after this point survive the build.
-    rebuildSnapshotGeneration++;
-
-    // Always have a progress reporter: if caller didn't provide one, log throttled progress every ~5s
-    final GraphBuildCallback effectiveGraphCallback;
-    if (graphCallback != null) {
-      effectiveGraphCallback = graphCallback;
-    } else {
-      final long[] lastLogTimeMs = { System.currentTimeMillis() };
-      final int[] lastLoggedProcessed = { -1 };
-      effectiveGraphCallback = (phase, processedNodes, totalNodes, vectorAccesses) -> {
-        if (totalNodes <= 0)
-          return;
-
-        final long now = System.currentTimeMillis();
-        final boolean progressed = processedNodes != lastLoggedProcessed[0];
-        final boolean timeElapsed = now - lastLogTimeMs[0] >= 5000;
-        final boolean reachedEnd = processedNodes >= totalNodes && lastLoggedProcessed[0] != totalNodes;
-        final boolean shouldLog = progressed && (timeElapsed || reachedEnd);
-
-        if (shouldLog) {
-          if (isGraphBuildDiagnosticsEnabled()) {
-            final GraphBuildDiagnosticsSnapshot diagnostics = captureGraphBuildDiagnostics();
-            LogManager.instance().log(this, Level.INFO,
-                "Graph build %s: %d/%d (vector accesses=%d, heap=%.1f/%.1fMB, offheap=%.1fMB, files=%.1fMB [%s])",
-                phase, processedNodes, totalNodes, vectorAccesses,
-                diagnostics.heapUsedMb(), diagnostics.heapMaxMb(), diagnostics.offHeapMb(),
-                diagnostics.totalFilesMb(), diagnostics.fileBreakdown);
-          } else {
-            LogManager.instance().log(this, Level.INFO,
-                "Graph build %s: %d/%d (vector accesses=%d)", phase, processedNodes, totalNodes, vectorAccesses);
-          }
-          lastLogTimeMs[0] = now;
-          lastLoggedProcessed[0] = processedNodes;
-        }
-      };
-    }
-    // CRITICAL FIX: Collect vectors DIRECTLY from pages instead of from vectorIndex.
-    // This avoids race conditions where concurrent replication adds entries to vectorIndex
-    // that don't yet exist on disk pages. We iterate pages and read what's actually persisted.
-    final LiveSetReplay replay = new LiveSetReplay(Math.max(16, vectorIndex().size() * 4 / 3));
-    final Map<RID, VectorEntryForGraphBuild> ridToLatestVector = replay.byRid;
-    final int[] totalEntriesRead = { 0 };
-    final int[] filteredDeletedVectors = { 0 };
+    final GraphBuildRun run = startGraphBuildRun(graphCallback, compactDataFile, buildCacheCapacityCap);
+    final int[] vectorIds = readAndPublishLiveSet(run);
 
     final DatabaseInternal database = getDatabase();
-
-    // Read from compacted sub-index if it exists, then from the mutable one: pages are parsed in write order, so
-    // merging them with "the entry of highest id wins, ties go to the later one" reproduces the LSM read semantics.
-    // A tombstone carries the SAME id as the entry it kills, which is why ties must go to the later entry: dropping
-    // tombstones here (as this loop used to do) left every deleted RID in the live set, so the next rebuild put the
-    // deleted vectors back into the graph and into the location index.
-    // Strict when compacting (issue #7045): a page the parser cannot read to the end is cut short - every entry from
-    // the failing one to the end of that page silently missing from the result - and a rebuild survives that thanks
-    // to the recovery fallbacks below. A compaction does not: it rewrites the data file from this very set and then
-    // reclaims the source, so a truncated set here would be shipped as the whole live set and the vectors it lacks
-    // would be gone for good. Fail the compaction instead, before any file is created or replaced.
-    if (compactedSubIndex != null) {
-      LSMVectorIndexPageParser.parsePages(database, compactedSubIndex.getFileId(), compactedSubIndex.getTotalPages(),
-          getPageSize(), true, compactDataFile, entry -> {
-            totalEntriesRead[0]++;
-            if (entry.deleted)
-              filteredDeletedVectors[0]++;
-            replay.accept(entry, true);
-          });
-    }
-
-    // Read from mutable index (its entries are newer than the compacted ones)
-    LSMVectorIndexPageParser.parsePages(database, getFileId(), getTotalPages(), getPageSize(), false, compactDataFile,
-        entry -> {
-      totalEntriesRead[0]++;
-      if (entry.deleted)
-        filteredDeletedVectors[0]++;
-      replay.accept(entry, false);
-    });
-
-    // Build ordinal mapping from deduplicated vectors read directly from pages
-    final int[] activeVectorIds = ridToLatestVector.values().stream().mapToInt(v -> v.vectorId).sorted().toArray();
-
-    // Log statistics
-    if (filteredDeletedVectors[0] > 0)
-      LogManager.instance().log(this, Level.INFO,
-          "Graph build from pages: %d total entries, %d deleted, %d active for graph",
-          totalEntriesRead[0], filteredDeletedVectors[0], activeVectorIds.length);
-
-    final Runnable afterPagesParsed = afterPagesParsedForTest;
-    if (afterPagesParsed != null)
-      afterPagesParsed.run();
-
-    // The ids the document scan below minted for records the index knows nothing about. Unlike every other id of the live set they
-    // are known to no location index, so no commit can tombstone them by RID: the publish has to judge them (issue #13148).
-    final IntHashSet mintedIds = new IntHashSet();
-
-    // SECONDARY DEFENSE (issue #3722): Cross-check page-parsed vectors against actual document count.
-    // If pages have corrupted entries (e.g., old-format tombstones), the parser may miss many vectors.
-    // In that case, fall back to scanning documents directly to rebuild the vector list.
-    if (metadata.associatedBucketId != -1) {
-      try {
-        final Bucket bucket = database.getSchema().getBucketById(metadata.associatedBucketId);
-        final long docCount = database.countBucket(bucket.getName());
-        if (!documentScanFoundNothing && ridToLatestVector.size() < docCount * 8 / 10) {
-          // FINE: an index on a property only some records carry gets here too, and the scan finds nothing to recover there
-          // (issue #11938). What it does recover is reported after it, at WARNING.
-          LogManager.instance().log(this, Level.FINE,
-              """
-              Page-parsed vectors (%d) significantly less than document count (%d) for index %s. \
-              Falling back to document scan to recover missing vectors.""",
-              ridToLatestVector.size(), docCount, indexName);
-          final int pageParsed = ridToLatestVector.size();
-
-          // Scan all documents in the associated bucket to find vectors missing from the page-parsed set
-          final String vectorProp =
-              vectorPropertyName();
-          final VectorLocationIndex scanLocations = vectorIndex();
-          database.scanBucket(bucket.getName(), record -> {
-            final Document doc = (Document) record;
-            final RID rid = doc.getIdentity();
-            if (!ridToLatestVector.containsKey(rid)) {
-              // A record the pages lack and the location index holds is a commit that replayed its vector (its location and its
-              // delta entry) before the pages were read and published its pages and record after: not a vector the index lost.
-              // It keeps the id it has. A second, minted id would be one nobody can tombstone (a delete of the record finds
-              // the first and leaves this one live for good) and would count the record twice when the publish carries the first
-              // over as well (issue #13148). The highest id wins, as everywhere else in the live set.
-              final int[] knownIds = scanLocations.getVectorIdsForRid(rid);
-              if (knownIds.length > 0) {
-                final int knownId = knownIds[knownIds.length - 1];
-                final long offsetAndFlag = scanLocations.getOffsetAndFlag(knownId);
-                // Gone since it was listed: a commit is removing the record, and there is nothing to add for it
-                if (offsetAndFlag != VectorLocationIndex.ABSENT)
-                  ridToLatestVector.put(rid, new VectorEntryForGraphBuild(knownId, rid,
-                      VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag)));
-                return true;
-              }
-              // Document exists but was not found in pages nor in the location index - add it with a synthetic vector ID.
-              final Object vectorObj = doc.get(vectorProp);
-              if (vectorObj != null) {
-                try {
-                  final float[] vector = VectorUtils.toFloatArray(vectorObj, metadata.encoding);
-                  // what put() refuses stays out of the graph too: a NaN or Infinity component, left out by the build that met
-                  // it (issue #10938), has a NaN distance to every other vector
-                  if (vector.length == metadata.dimensions && !isUnscorable(vector) && VectorUtils.isFinite(vector)) {
-                    final int syntheticId = allocateVectorId();
-                    mintedIds.add(syntheticId);
-                    ridToLatestVector.put(rid, new VectorEntryForGraphBuild(syntheticId, rid, false, -1));
-                  }
-                } catch (final IllegalArgumentException ignored) {
-                  // unsupported vector type for this index encoding - skip
-                }
-              }
-            }
-            return true;
-          });
-
-          LogManager.instance().log(this, Level.INFO,
-              "After document scan fallback: %d active vectors for graph build (was %d from pages only)",
-              ridToLatestVector.size(), activeVectorIds.length);
-          // Only a minted id is a vector the pages lost: a record taken over from the location index is a commit in flight
-          // (issue #13148), which neither calls for a WARNING nor for the scan to run again on the next build
-          if (mintedIds.isEmpty())
-            documentScanFoundNothing = true;
-          else
-            LogManager.instance().log(this, Level.WARNING,
-                "Document scan of index %s recovered %d vectors missing from its pages (%d parsed, %d records in the bucket)",
-                indexName, mintedIds.size(), pageParsed, docCount);
-        }
-      } catch (final Exception e) {
-        LogManager.instance().log(this, Level.WARNING,
-            "Document count cross-check failed for index %s: %s", indexName, e.getMessage());
-      }
-    }
-
-    // TERTIARY DEFENSE (issue #3722): Cross-check against in-memory vectorIndex.
-    // The vectorIndex contains entries from pages loaded at startup PLUS entries added via put().
-    // If page parsing missed vectors (corruption, stale page count, etc.) but they exist in
-    // the in-memory vectorIndex, recover them. This catches cases where the document scan
-    // fallback could not trigger (e.g., typeName is null, countType failed, or the type has
-    // multiple buckets making the count comparison unreliable).
-    // It runs after a document scan too: a commit still between its replay and its publication has its vector in the
-    // in-memory index only, and neither its pages nor its record are visible to the scan (issue #11962). Left out of the
-    // live set, the publish below would drop its location along with it.
-    final VectorLocationIndex recoveryLocations = vectorIndex();
-    final int inMemorySize = recoveryLocations.size();
-    if (inMemorySize > ridToLatestVector.size()) {
-      final int pageParsedCount = ridToLatestVector.size();
-      // Recover entries from the in-memory vectorIndex that are missing from pages
-      recoveryLocations.getAllVectorIds().forEach(vectorId -> {
-        final long offsetAndFlag = recoveryLocations.getOffsetAndFlag(vectorId);
-        if (offsetAndFlag == VectorLocationIndex.ABSENT)
-          return;
-        final RID rid = recoveryLocations.getRid(vectorId);
-        if (rid != null && !ridToLatestVector.containsKey(rid))
-          ridToLatestVector.put(rid, new VectorEntryForGraphBuild(vectorId, rid,
-              VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag)));
-      });
-      if (ridToLatestVector.size() > pageParsedCount)
-        LogManager.instance().log(this, Level.WARNING,
-            "Recovered %d vectors from in-memory index (page-parsed: %d, in-memory: %d) for index %s",
-            ridToLatestVector.size() - pageParsedCount, pageParsedCount, inMemorySize, indexName);
-    }
-
-    final boolean leftRecordsOut = collapseToWhatALoadKeeps(replay);
-
-    // COMPACTION (issue #5516 follow-up): the live set just computed IS the compacted content of this index, so
-    // when the caller asked for a compaction the data file is rewritten here, from the very same set the graph is
-    // about to be built on. Doing it in the rebuild instead of in a separate compactor is what keeps the two from
-    // disagreeing on what "live" means. Entries are re-pointed at the new file below, so everything downstream
-    // (validation, preload, vectorIndex re-sync, graph build) transparently uses the compacted file.
-    // A completed rewrite already re-published the location index against the new file, inside the critical section
-    // that swapped it - re-publishing an identical copy below would only reopen the window it closed (issue #5568).
-    // Not when records were just left out: rewriting the data file from the collapsed set would erase the losers'
-    // entries from the pages, and with them the only evidence of how two records came to share an id.
-    if (compactDataFile && leftRecordsOut)
-      LogManager.instance().log(this, Level.WARNING,
-          "Compaction of index %s did not rewrite its data file: records were left out for sharing a vector id, and "
-              + "rewriting would erase them from the pages. Run CHECK DATABASE FIX to rebuild the index",
-          indexName);
-    final boolean locationIndexAlreadyPublished = compactDataFile && !leftRecordsOut && rewriteDataFileWithLiveEntries(
-        ridToLatestVector.values());
-    if (locationIndexAlreadyPublished) {
-      // (The file lock is held here: it was taken by this build, or by a caller that holds it for the whole build.)
-      // The rewrite renumbered every vector and reset the id sequence to the dense count, so the snapshot taken above is a
-      // high-water mark of ids that no longer exist: kept, it would trim as "already in the graph" the ids the next commits
-      // hand out below it (issue #9071). Nothing has been committed since the pages were read, so the current sequence is the
-      // first id this build does not cover.
-      lock.readLock().lock();
-      try {
-        deltaSnapshotId = nextId.get();
-      } finally {
-        lock.readLock().unlock();
-      }
-    }
-    // The file is final now, and the commits held off since the pages were read can go on: the ids they hand out continue
-    // the dense sequence the rewrite just set
-    releaseCompactionFileLock();
-
-    // Rebuild ordinal mapping (may have changed after document scan fallback)
-    final int[] finalActiveVectorIdsFromPages = ridToLatestVector.values().stream()
-        .mapToInt(v -> v.vectorId).sorted().toArray();
-
-    final Runnable afterLiveSetRead = afterLiveSetReadForTest;
-    if (afterLiveSetRead != null)
-      afterLiveSetRead.run();
-
-    // Acquire the write lock only to re-sync vectorIndex with what the pages actually hold. The
-    // validation/preload phase that follows is O(active vectors) - one document read plus one vector copy each -
-    // and used to run under this same lock, freezing every insert and every search on the index for the whole
-    // rebuild. On a 200K-vector index that is minutes of blocked commits, surfacing as commit lock timeouts and
-    // multi-minute query stalls (issue #5391). It only touches thread-confined structures plus the internally
-    // synchronized vectorIndex, so it now runs unlocked.
-    lock.writeLock().lock();
-    final int[] vectorIds;
-    try {
-      // CRITICAL: If we couldn't read any live entry from pages, DON'T replace vectorIndex - use what's already
-      // in memory! Publishing an empty location index here would drop entries that only exist in RAM.
-      if (!ridToLatestVector.isEmpty()) {
-        // Update vectorIndex to match what we found on pages (sync it with disk state), keeping the writes committed
-        // since the pages were read (issue #11099)
-        if (!locationIndexAlreadyPublished)
-          publishLocationIndex(ridToLatestVector.values(), vectorIndex(), deltaSnapshotId, mintedIds);
-        vectorIds = finalActiveVectorIdsFromPages; // Use vector IDs from pages (may include doc-scan fallback)
-      } else {
-        // Build vector IDs from existing vectorIndex
-        final VectorLocationIndex liveLocations = vectorIndex();
-        vectorIds = liveLocations.getAllVectorIds().filter(liveLocations::isLive).sorted().toArray();
-
-        // Pages holding no live vector is the ordinary state of a brand new index, and of one whose records have
-        // all been deleted: there the tombstones cancel every entry out. Neither says the database is going away,
-        // and neither is worth a level operators alert on. Only a disagreement between the two sources is: memory
-        // still knows about live vectors the pages did not yield, which is what an interrupted rebuild or an
-        // unreadable data file looks like. Report what was observed, never a cause that was not checked.
-        LogManager.instance().log(this, vectorIds.length > 0 ? Level.WARNING : Level.FINE,
-            "No live vector read from the pages of index %s (%d entries parsed): building the graph from the in-memory index instead (%d live of %d entries)",
-            indexName, totalEntriesRead[0], vectorIds.length, liveLocations.size());
-      }
-      // Published: every commit from here on tombstones through the ids the new location index holds, so the records need no more
-      // watching, and a build that runs on for minutes holds no memory for them
-      discardRemovalTracking();
-    } finally {
-      lock.writeLock().unlock();
-    }
-
     final RandomAccessVectorValues vectors;
     // What jvector's builder reads through. The same reader as `vectors` unless the build keeps quantized rows
     // (issue #10543), whose vectors are shared scratch that the persistence below must not be handed.
@@ -4231,8 +3913,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final int quantizedCapacity;
       synchronized (VectorSearchCaches.SEARCH_CACHE_SIZING_LOCK) {
         final int computedBuildCacheSize = computeGraphBuildCacheCapacity(expectedSize);
-        graphBuildCacheSize = buildCacheCapacityCap > 0 ?
-            Math.min(computedBuildCacheSize, buildCacheCapacityCap) : computedBuildCacheSize;
+        graphBuildCacheSize = run.buildCacheCapacityCap > 0 ?
+            Math.min(computedBuildCacheSize, run.buildCacheCapacityCap) : computedBuildCacheSize;
 
         // Issue #10543: an INT8/BINARY corpus that this budget cannot hold as float vectors is kept as the quantized rows
         // the pages store, which are a quarter (INT8) to a thirty-second (BINARY) of the size, and the build reads the
@@ -4293,7 +3975,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // map build, which is a few tens of bytes a pending vector and no I/O; the per-vector validation that
         // follows stays unlocked, which is the property issue #5391 added.
         //
-        // Deliberately NOT one critical section with the deltaSnapshotId/mutationsAtBuildStart pair taken at the
+        // Deliberately NOT one critical section with the run.deltaSnapshotId/run.mutationsAtBuildStart pair taken at the
         // top of this method, and it does not need to be (PR #8001 review). That pair has to describe ONE instant
         // because the two answers are compared against each other. This map is only a CACHE: it saves the
         // validation below a record read it can perform perfectly well itself. A writer landing between the two
@@ -4459,14 +4141,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         // Report validation progress
         validatedCount++;
-        if (effectiveGraphCallback != null && validatedCount % VALIDATION_PROGRESS_INTERVAL == 0) {
-          effectiveGraphCallback.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
+        if (run.progress != null && validatedCount % VALIDATION_PROGRESS_INTERVAL == 0) {
+          run.progress.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
         }
       }
 
       // Final validation progress report
-      if (effectiveGraphCallback != null && validatedCount > 0) {
-        effectiveGraphCallback.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
+      if (run.progress != null && validatedCount > 0) {
+        run.progress.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
       }
 
       if (skippedDeletedDocs > 0) {
@@ -4509,7 +4191,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // it ever borrows - so nothing would ever drain it, and an index whose vectors were all deleted would
           // keep its last full graph resident for the life of the index object.
           searchCaches.releasePooledSearchers();
-          mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
+          mutationsSinceSerialize.addAndGet(-run.mutationsAtBuildStart);
           this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
         } finally {
           lock.writeLock().unlock();
@@ -4646,17 +4328,17 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // whatever state the callback keeps - the default one below keeps throttling state in plain arrays.
         final Object progressLock = new Object();
         final GraphBuildCallback reportProgress = (phase, processedNodes, total, vectorAccesses) -> {
-          if (effectiveGraphCallback == null)
+          if (run.progress == null)
             return;
           synchronized (progressLock) {
-            effectiveGraphCallback.onGraphBuildProgress(phase, processedNodes, total, vectorAccesses);
+            run.progress.onGraphBuildProgress(phase, processedNodes, total, vectorAccesses);
           }
         };
 
         // Start progress monitoring thread if callback provided
         final Thread progressMonitor;
         final AtomicBoolean buildComplete = new AtomicBoolean(false);
-        if (effectiveGraphCallback != null) {
+        if (run.progress != null) {
           progressMonitor = new Thread(() -> {
             try {
               while (!buildComplete.get()) {
@@ -4835,7 +4517,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         final int vectorId = finalActiveVectorIds[ordinal];
         // Anything at or past the snapshot is already carried over by the trim below; re-adding it here would
         // score the same vector twice in the delta scan.
-        if (vectorId >= deltaSnapshotId)
+        if (vectorId >= run.deltaSnapshotId)
           continue;
         final RID vectorRid = vectorIndex().getRid(vectorId);
         if (vectorRid == null)
@@ -4896,7 +4578,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         final VectorLocationIndex liveLocations = vectorIndex();
         final List<DeltaVectorEntry> remaining = new ArrayList<>();
         for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
-          if (e.vectorId >= deltaSnapshotId || (e.vector != null && Arrays.binarySearch(finalActiveVectorIds, e.vectorId) < 0
+          if (e.vectorId >= run.deltaSnapshotId || (e.vector != null && Arrays.binarySearch(finalActiveVectorIds, e.vectorId) < 0
               && liveLocations.isLive(e.vectorId) && e.vector.length() == metadata.dimensions && !isUnscorable(e.vector)))
             remaining.add(e);
 
@@ -4921,7 +4603,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           deltaBuffer.queueDeltaEntry(unreachable);
 
         // Subtract only mutations present at build start, preserving concurrent ones
-        mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
+        mutationsSinceSerialize.addAndGet(-run.mutationsAtBuildStart);
 
         // Cancel inactivity timer if all mutations were flushed (issue #3737)
         if (mutationsSinceSerialize.get() <= 0)
@@ -4947,7 +4629,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // back an empty file object. A write or commit failure in between restores this reference instead (see
       // the catch block below and the graphCertified check further down), so a failed persist still leaves
       // something usable on disk rather than nothing.
-      final LSMVectorIndexGraphFile staleGraphFileFromCompaction = locationIndexAlreadyPublished ? graphFile : null;
+      final LSMVectorIndexGraphFile staleGraphFileFromCompaction = run.locationIndexPublished ? graphFile : null;
       if (staleGraphFileFromCompaction != null)
         graphFile = null;
 
@@ -4966,8 +4648,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             indexName, totalNodes);
 
         // Report persistence phase start
-        if (effectiveGraphCallback != null)
-          effectiveGraphCallback.onGraphBuildProgress("persisting", 0, totalNodes, 0);
+        if (run.progress != null)
+          run.progress.onGraphBuildProgress("persisting", 0, totalNodes, 0);
 
         // Start a dedicated transaction for graph persistence with chunked commits. ALWAYS one of its own, nested
         // when the calling thread already holds one (issue #7058): the graph is derived state computed from
@@ -5024,8 +4706,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           gf.writeGraph(graphIndex, vectors, chunkSizeMB, chunkCallback, earlyPq, earlyPqVectors);
 
           // Report persistence completion
-          if (effectiveGraphCallback != null) {
-            effectiveGraphCallback.onGraphBuildProgress("persisting", totalNodes, totalNodes, 0);
+          if (run.progress != null) {
+            run.progress.onGraphBuildProgress("persisting", totalNodes, totalNodes, 0);
           }
 
           // Commit the transaction to persist graph pages
@@ -5204,6 +4886,406 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (vectors instanceof final ArcadePageVectorValues buildReader)
         buildReader.releaseBuildVectors();
     }
+  }
+
+  /**
+   * What the phases of one graph build hand to each other. A value only one phase needs stays local to that phase, and the live
+   * set read from the pages is never kept here: it must be garbage before the graph is allocated. Never captured by anything handed
+   * to jvector either, since the published graph keeps its score provider reachable (issue #11747).
+   */
+  private static final class GraphBuildRun {
+    /** Where the build reports its progress: the caller's callback, or the throttled log when there is none. */
+    final GraphBuildCallback progress;
+    final boolean            compactDataFile;
+    /** The most vectors the build cache may hold, or 0 (or less) for no cap (issue #11497). */
+    final int                buildCacheCapacityCap;
+    /** The mutations this build pays off: subtracted from the counter when its graph is published. */
+    final int                mutationsAtBuildStart;
+    /** The first vector id this build does not cover. */
+    int                      deltaSnapshotId;
+    /** Entries parsed from the pages, tombstones included. */
+    int                      entriesRead;
+    /** Whether a compaction rewrote the data file, which publishes the location index with it. */
+    boolean                  locationIndexPublished;
+
+    GraphBuildRun(final GraphBuildCallback progress, final boolean compactDataFile, final int buildCacheCapacityCap,
+        final int deltaSnapshotId, final int mutationsAtBuildStart) {
+      this.progress = progress;
+      this.compactDataFile = compactDataFile;
+      this.buildCacheCapacityCap = buildCacheCapacityCap;
+      this.deltaSnapshotId = deltaSnapshotId;
+      this.mutationsAtBuildStart = mutationsAtBuildStart;
+    }
+  }
+
+  /** Drops everything that holds the resident graph, so a close-time rebuild does not carry it beside its own working set. */
+  private void releaseResidentGraphBeforeBuild() {
+    // See buildGraphFromScratchReleasingResidentGraph() for why this is safe only on that path, and why the
+    // searcher pool has to be emptied too: a pooled searcher holds the graph it was pooled under, so leaving
+    // the pool populated would keep the old graph reachable and release nothing.
+    lock.writeLock().lock();
+    try {
+      this.graphIndex = null;
+      // The fourth reference (issue #12380): a resident on-heap graph whose persist was certified is also held as the
+      // twin of its pages, and kept, that field pinned the whole graph for the build this release makes room for
+      this.persistedGraphSource = null;
+      // Cleared with the graph, for the same reason (issue #7190): the ordinals describe the generation being
+      // released, and a build that then fails would leave getStats() reporting them against no resident graph.
+      // The set on disk is untouched, so a later load reads it back from the manifest.
+      this.graphUnreachableOrdinals = EMPTY_ORDINALS;
+      searchCaches.releaseSearchCaches();
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private GraphBuildRun startGraphBuildRun(final GraphBuildCallback graphCallback, final boolean compactDataFile,
+      final int buildCacheCapacityCap) {
+    // Snapshot the next vector ID (which delta entries this build includes) and the mutation counter (how much of
+    // it this build is paying off) AS ONE INSTANT (issue #7742).
+    //
+    // Both are written by the same write-locked section of put()/putBatch(): the id is allocated first, the
+    // mutation counted last. Reading them unlocked lets a writer land between the two, and the two answers then
+    // describe different instants in the only direction that strands a vector: the id is read BEFORE the
+    // allocation, so the new entry is at or past the snapshot and survives the trim at the end of the build, while
+    // the mutation counter is read AFTER the increment, so the subtraction below pays that same entry off. The
+    // buffer is then left holding a genuinely pending vector that the counter says is not there - so the chained
+    // rebuild declines (it compares that counter with the threshold) and cancelInactivityRebuildTimer() cancels
+    // the one mechanism that would otherwise still pick it up. Nothing absorbs it for the rest of the session, and
+    // every query scans it, forever.
+    //
+    // The read lock is all it takes: writers mutate both under the write lock, and holding it for two volatile
+    // reads costs a rebuild nothing next to the build it is about to run.
+    final int deltaSnapshotId;
+    final int mutationsAtBuildStart;
+    lock.readLock().lock();
+    try {
+      deltaSnapshotId = nextId.get();
+      mutationsAtBuildStart = mutationsSinceSerialize.get();
+    } finally {
+      lock.readLock().unlock();
+    }
+    // Publish that the snapshot has been taken: mutations recorded after this point survive the build.
+    rebuildSnapshotGeneration++;
+
+    // Always have a progress reporter: if caller didn't provide one, log throttled progress every ~5s
+    return new GraphBuildRun(graphCallback != null ? graphCallback : throttledBuildProgressLog(), compactDataFile,
+        buildCacheCapacityCap, deltaSnapshotId, mutationsAtBuildStart);
+  }
+
+  private GraphBuildCallback throttledBuildProgressLog() {
+    final long[] lastLogTimeMs = { System.currentTimeMillis() };
+    final int[] lastLoggedProcessed = { -1 };
+    return (phase, processedNodes, totalNodes, vectorAccesses) -> {
+      if (totalNodes <= 0)
+        return;
+
+      final long now = System.currentTimeMillis();
+      final boolean progressed = processedNodes != lastLoggedProcessed[0];
+      final boolean timeElapsed = now - lastLogTimeMs[0] >= 5000;
+      final boolean reachedEnd = processedNodes >= totalNodes && lastLoggedProcessed[0] != totalNodes;
+      final boolean shouldLog = progressed && (timeElapsed || reachedEnd);
+
+      if (shouldLog) {
+        if (isGraphBuildDiagnosticsEnabled()) {
+          final GraphBuildDiagnosticsSnapshot diagnostics = captureGraphBuildDiagnostics();
+          LogManager.instance().log(this, Level.INFO,
+              "Graph build %s: %d/%d (vector accesses=%d, heap=%.1f/%.1fMB, offheap=%.1fMB, files=%.1fMB [%s])",
+              phase, processedNodes, totalNodes, vectorAccesses,
+              diagnostics.heapUsedMb(), diagnostics.heapMaxMb(), diagnostics.offHeapMb(),
+              diagnostics.totalFilesMb(), diagnostics.fileBreakdown);
+        } else {
+          LogManager.instance().log(this, Level.INFO,
+              "Graph build %s: %d/%d (vector accesses=%d)", phase, processedNodes, totalNodes, vectorAccesses);
+        }
+        lastLogTimeMs[0] = now;
+        lastLoggedProcessed[0] = processedNodes;
+      }
+    };
+  }
+
+  /**
+   * Settles which vectors the build is about: reads them from the pages, recovers the ones the pages lack, rewrites the data file
+   * when compacting, and publishes the location index. The live set does not outlive this method.
+   *
+   * @return the ids of the live vectors, ascending
+   */
+  private int[] readAndPublishLiveSet(final GraphBuildRun run) {
+    final LiveSetReplay replay = readLiveSetFromPages(run);
+    final IntHashSet mintedIds = recoverFromDocuments(replay.byRid);
+    recoverFromLocationIndex(replay.byRid);
+    compactFromLiveSet(run, replay);
+    return publishLiveSet(run, replay.byRid, mintedIds);
+  }
+
+  private LiveSetReplay readLiveSetFromPages(final GraphBuildRun run) {
+    // CRITICAL FIX: Collect vectors DIRECTLY from pages instead of from vectorIndex.
+    // This avoids race conditions where concurrent replication adds entries to vectorIndex
+    // that don't yet exist on disk pages. We iterate pages and read what's actually persisted.
+    final LiveSetReplay replay = new LiveSetReplay(Math.max(16, vectorIndex().size() * 4 / 3));
+    final int[] totalEntriesRead = { 0 };
+    final int[] filteredDeletedVectors = { 0 };
+
+    final DatabaseInternal database = getDatabase();
+
+    // Read from compacted sub-index if it exists, then from the mutable one: pages are parsed in write order, so
+    // merging them with "the entry of highest id wins, ties go to the later one" reproduces the LSM read semantics.
+    // A tombstone carries the SAME id as the entry it kills, which is why ties must go to the later entry: dropping
+    // tombstones here (as this loop used to do) left every deleted RID in the live set, so the next rebuild put the
+    // deleted vectors back into the graph and into the location index.
+    // Strict when compacting (issue #7045): a page the parser cannot read to the end is cut short - every entry from
+    // the failing one to the end of that page silently missing from the result - and a rebuild survives that thanks
+    // to the recovery fallbacks below. A compaction does not: it rewrites the data file from this very set and then
+    // reclaims the source, so a truncated set here would be shipped as the whole live set and the vectors it lacks
+    // would be gone for good. Fail the compaction instead, before any file is created or replaced.
+    if (compactedSubIndex != null) {
+      LSMVectorIndexPageParser.parsePages(database, compactedSubIndex.getFileId(), compactedSubIndex.getTotalPages(),
+          getPageSize(), true, run.compactDataFile, entry -> {
+            totalEntriesRead[0]++;
+            if (entry.deleted)
+              filteredDeletedVectors[0]++;
+            replay.accept(entry, true);
+          });
+    }
+
+    // Read from mutable index (its entries are newer than the compacted ones)
+    LSMVectorIndexPageParser.parsePages(database, getFileId(), getTotalPages(), getPageSize(), false, run.compactDataFile,
+        entry -> {
+      totalEntriesRead[0]++;
+      if (entry.deleted)
+        filteredDeletedVectors[0]++;
+      replay.accept(entry, false);
+    });
+
+    // Build ordinal mapping from deduplicated vectors read directly from pages
+    final int[] activeVectorIds = replay.byRid.values().stream().mapToInt(v -> v.vectorId).sorted().toArray();
+
+    // Log statistics
+    if (filteredDeletedVectors[0] > 0)
+      LogManager.instance().log(this, Level.INFO,
+          "Graph build from pages: %d total entries, %d deleted, %d active for graph",
+          totalEntriesRead[0], filteredDeletedVectors[0], activeVectorIds.length);
+
+    run.entriesRead = totalEntriesRead[0];
+
+    final Runnable afterPagesParsed = afterPagesParsedForTest;
+    if (afterPagesParsed != null)
+      afterPagesParsed.run();
+    return replay;
+  }
+
+  /**
+   * Adds the vectors of the records the pages know nothing about, when the pages yielded far fewer vectors than the bucket has
+   * records.
+   *
+   * @return the ids minted for them, empty when there was nothing to recover
+   */
+  private IntHashSet recoverFromDocuments(final Map<RID, VectorEntryForGraphBuild> ridToLatestVector) {
+    final DatabaseInternal database = getDatabase();
+
+    // The ids the document scan below minted for records the index knows nothing about. Unlike every other id of the live set they
+    // are known to no location index, so no commit can tombstone them by RID: the publish has to judge them (issue #13148).
+    final IntHashSet mintedIds = new IntHashSet();
+
+    // SECONDARY DEFENSE (issue #3722): Cross-check page-parsed vectors against actual document count.
+    // If pages have corrupted entries (e.g., old-format tombstones), the parser may miss many vectors.
+    // In that case, fall back to scanning documents directly to rebuild the vector list.
+    if (metadata.associatedBucketId != -1) {
+      try {
+        final Bucket bucket = database.getSchema().getBucketById(metadata.associatedBucketId);
+        final long docCount = database.countBucket(bucket.getName());
+        if (!documentScanFoundNothing && ridToLatestVector.size() < docCount * 8 / 10) {
+          // FINE: an index on a property only some records carry gets here too, and the scan finds nothing to recover there
+          // (issue #11938). What it does recover is reported after it, at WARNING.
+          LogManager.instance().log(this, Level.FINE,
+              """
+              Page-parsed vectors (%d) significantly less than document count (%d) for index %s. \
+              Falling back to document scan to recover missing vectors.""",
+              ridToLatestVector.size(), docCount, indexName);
+          final int pageParsed = ridToLatestVector.size();
+
+          // Scan all documents in the associated bucket to find vectors missing from the page-parsed set
+          final String vectorProp =
+              vectorPropertyName();
+          final VectorLocationIndex scanLocations = vectorIndex();
+          database.scanBucket(bucket.getName(), record -> {
+            final Document doc = (Document) record;
+            final RID rid = doc.getIdentity();
+            if (!ridToLatestVector.containsKey(rid)) {
+              // A record the pages lack and the location index holds is a commit that replayed its vector (its location and its
+              // delta entry) before the pages were read and published its pages and record after: not a vector the index lost.
+              // It keeps the id it has. A second, minted id would be one nobody can tombstone (a delete of the record finds
+              // the first and leaves this one live for good) and would count the record twice when the publish carries the first
+              // over as well (issue #13148). The highest id wins, as everywhere else in the live set.
+              final int[] knownIds = scanLocations.getVectorIdsForRid(rid);
+              if (knownIds.length > 0) {
+                final int knownId = knownIds[knownIds.length - 1];
+                final long offsetAndFlag = scanLocations.getOffsetAndFlag(knownId);
+                // Gone since it was listed: a commit is removing the record, and there is nothing to add for it
+                if (offsetAndFlag != VectorLocationIndex.ABSENT)
+                  ridToLatestVector.put(rid, new VectorEntryForGraphBuild(knownId, rid,
+                      VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag)));
+                return true;
+              }
+              // Document exists but was not found in pages nor in the location index - add it with a synthetic vector ID.
+              final Object vectorObj = doc.get(vectorProp);
+              if (vectorObj != null) {
+                try {
+                  final float[] vector = VectorUtils.toFloatArray(vectorObj, metadata.encoding);
+                  // what put() refuses stays out of the graph too: a NaN or Infinity component, left out by the build that met
+                  // it (issue #10938), has a NaN distance to every other vector
+                  if (vector.length == metadata.dimensions && !isUnscorable(vector) && VectorUtils.isFinite(vector)) {
+                    final int syntheticId = allocateVectorId();
+                    mintedIds.add(syntheticId);
+                    ridToLatestVector.put(rid, new VectorEntryForGraphBuild(syntheticId, rid, false, -1));
+                  }
+                } catch (final IllegalArgumentException ignored) {
+                  // unsupported vector type for this index encoding - skip
+                }
+              }
+            }
+            return true;
+          });
+
+          LogManager.instance().log(this, Level.INFO,
+              "After document scan fallback: %d active vectors for graph build (was %d from pages only)",
+              ridToLatestVector.size(), pageParsed);
+          // Only a minted id is a vector the pages lost: a record taken over from the location index is a commit in flight
+          // (issue #13148), which neither calls for a WARNING nor for the scan to run again on the next build
+          if (mintedIds.isEmpty())
+            documentScanFoundNothing = true;
+          else
+            LogManager.instance().log(this, Level.WARNING,
+                "Document scan of index %s recovered %d vectors missing from its pages (%d parsed, %d records in the bucket)",
+                indexName, mintedIds.size(), pageParsed, docCount);
+        }
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Document count cross-check failed for index %s: %s", indexName, e.getMessage());
+      }
+    }
+    return mintedIds;
+  }
+
+  /** Adds the vectors the in-memory location index holds and neither the pages nor the document scan yielded. */
+  private void recoverFromLocationIndex(final Map<RID, VectorEntryForGraphBuild> ridToLatestVector) {
+    // TERTIARY DEFENSE (issue #3722): Cross-check against in-memory vectorIndex.
+    // The vectorIndex contains entries from pages loaded at startup PLUS entries added via put().
+    // If page parsing missed vectors (corruption, stale page count, etc.) but they exist in
+    // the in-memory vectorIndex, recover them. This catches cases where the document scan
+    // fallback could not trigger (e.g., typeName is null, countType failed, or the type has
+    // multiple buckets making the count comparison unreliable).
+    // It runs after a document scan too: a commit still between its replay and its publication has its vector in the
+    // in-memory index only, and neither its pages nor its record are visible to the scan (issue #11962). Left out of the
+    // live set, the publish below would drop its location along with it.
+    final VectorLocationIndex recoveryLocations = vectorIndex();
+    final int inMemorySize = recoveryLocations.size();
+    if (inMemorySize > ridToLatestVector.size()) {
+      final int pageParsedCount = ridToLatestVector.size();
+      // Recover entries from the in-memory vectorIndex that are missing from pages
+      recoveryLocations.getAllVectorIds().forEach(vectorId -> {
+        final long offsetAndFlag = recoveryLocations.getOffsetAndFlag(vectorId);
+        if (offsetAndFlag == VectorLocationIndex.ABSENT)
+          return;
+        final RID rid = recoveryLocations.getRid(vectorId);
+        if (rid != null && !ridToLatestVector.containsKey(rid))
+          ridToLatestVector.put(rid, new VectorEntryForGraphBuild(vectorId, rid,
+              VectorLocationIndex.isCompactedOf(offsetAndFlag), VectorLocationIndex.offsetOf(offsetAndFlag)));
+      });
+      if (ridToLatestVector.size() > pageParsedCount)
+        LogManager.instance().log(this, Level.WARNING,
+            "Recovered %d vectors from in-memory index (page-parsed: %d, in-memory: %d) for index %s",
+            ridToLatestVector.size() - pageParsedCount, pageParsedCount, inMemorySize, indexName);
+    }
+  }
+
+  /** Leaves out what a load would not keep and, when compacting, rewrites the data file. Lets the held-off commits go on. */
+  private void compactFromLiveSet(final GraphBuildRun run, final LiveSetReplay replay) {
+    final boolean leftRecordsOut = collapseToWhatALoadKeeps(replay);
+
+    // COMPACTION (issue #5516 follow-up): the live set just computed IS the compacted content of this index, so
+    // when the caller asked for a compaction the data file is rewritten here, from the very same set the graph is
+    // about to be built on. Doing it in the rebuild instead of in a separate compactor is what keeps the two from
+    // disagreeing on what "live" means. Entries are re-pointed at the new file below, so everything downstream
+    // (validation, preload, vectorIndex re-sync, graph build) transparently uses the compacted file.
+    // A completed rewrite already re-published the location index against the new file, inside the critical section
+    // that swapped it - re-publishing an identical copy below would only reopen the window it closed (issue #5568).
+    // Not when records were just left out: rewriting the data file from the collapsed set would erase the losers'
+    // entries from the pages, and with them the only evidence of how two records came to share an id.
+    if (run.compactDataFile && leftRecordsOut)
+      LogManager.instance().log(this, Level.WARNING,
+          "Compaction of index %s did not rewrite its data file: records were left out for sharing a vector id, and "
+              + "rewriting would erase them from the pages. Run CHECK DATABASE FIX to rebuild the index",
+          indexName);
+    run.locationIndexPublished = run.compactDataFile && !leftRecordsOut && rewriteDataFileWithLiveEntries(
+        replay.byRid.values());
+    if (run.locationIndexPublished) {
+      // (The file lock is held here: it was taken by this build, or by a caller that holds it for the whole build.)
+      // The rewrite renumbered every vector and reset the id sequence to the dense count, so the snapshot taken above is a
+      // high-water mark of ids that no longer exist: kept, it would trim as "already in the graph" the ids the next commits
+      // hand out below it (issue #9071). Nothing has been committed since the pages were read, so the current sequence is the
+      // first id this build does not cover.
+      lock.readLock().lock();
+      try {
+        run.deltaSnapshotId = nextId.get();
+      } finally {
+        lock.readLock().unlock();
+      }
+    }
+    // The file is final now, and the commits held off since the pages were read can go on: the ids they hand out continue
+    // the dense sequence the rewrite just set
+    releaseCompactionFileLock();
+  }
+
+  /** Publishes the live set as the location index of this index and answers the ids to build the graph over, ascending. */
+  private int[] publishLiveSet(final GraphBuildRun run, final Map<RID, VectorEntryForGraphBuild> ridToLatestVector,
+      final IntHashSet mintedIds) {
+    // Rebuild ordinal mapping (may have changed after document scan fallback)
+    final int[] finalActiveVectorIdsFromPages = ridToLatestVector.values().stream()
+        .mapToInt(v -> v.vectorId).sorted().toArray();
+
+    final Runnable afterLiveSetRead = afterLiveSetReadForTest;
+    if (afterLiveSetRead != null)
+      afterLiveSetRead.run();
+
+    // Acquire the write lock only to re-sync vectorIndex with what the pages actually hold. The
+    // validation/preload phase that follows is O(active vectors) - one document read plus one vector copy each -
+    // and used to run under this same lock, freezing every insert and every search on the index for the whole
+    // rebuild. On a 200K-vector index that is minutes of blocked commits, surfacing as commit lock timeouts and
+    // multi-minute query stalls (issue #5391). It only touches thread-confined structures plus the internally
+    // synchronized vectorIndex, so it now runs unlocked.
+    lock.writeLock().lock();
+    final int[] vectorIds;
+    try {
+      // CRITICAL: If we couldn't read any live entry from pages, DON'T replace vectorIndex - use what's already
+      // in memory! Publishing an empty location index here would drop entries that only exist in RAM.
+      if (!ridToLatestVector.isEmpty()) {
+        // Update vectorIndex to match what we found on pages (sync it with disk state), keeping the writes committed
+        // since the pages were read (issue #11099)
+        if (!run.locationIndexPublished)
+          publishLocationIndex(ridToLatestVector.values(), vectorIndex(), run.deltaSnapshotId, mintedIds);
+        vectorIds = finalActiveVectorIdsFromPages; // Use vector IDs from pages (may include doc-scan fallback)
+      } else {
+        // Build vector IDs from existing vectorIndex
+        final VectorLocationIndex liveLocations = vectorIndex();
+        vectorIds = liveLocations.getAllVectorIds().filter(liveLocations::isLive).sorted().toArray();
+
+        // Pages holding no live vector is the ordinary state of a brand new index, and of one whose records have
+        // all been deleted: there the tombstones cancel every entry out. Neither says the database is going away,
+        // and neither is worth a level operators alert on. Only a disagreement between the two sources is: memory
+        // still knows about live vectors the pages did not yield, which is what an interrupted rebuild or an
+        // unreadable data file looks like. Report what was observed, never a cause that was not checked.
+        LogManager.instance().log(this, vectorIds.length > 0 ? Level.WARNING : Level.FINE,
+            "No live vector read from the pages of index %s (%d entries parsed): building the graph from the in-memory index instead (%d live of %d entries)",
+            indexName, run.entriesRead, vectorIds.length, liveLocations.size());
+      }
+      // Published: every commit from here on tombstones through the ids the new location index holds, so the records need no more
+      // watching, and a build that runs on for minutes holds no memory for them
+      discardRemovalTracking();
+    } finally {
+      lock.writeLock().unlock();
+    }
+    return vectorIds;
   }
 
   /**
