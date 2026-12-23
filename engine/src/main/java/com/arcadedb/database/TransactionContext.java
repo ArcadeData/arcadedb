@@ -5362,6 +5362,14 @@ public class TransactionContext implements Transaction {
       if (pagesToRebase != null)
         for (final MutablePage ownPage : pagesToRebase) {
           final MutablePage rebased = rebaseEdgeAppends(ownPage);
+          if (rebased.getModifiedRange()[1] <= 0) {
+            // #15843: a replay that changed nothing must not commit the page: committing it advances the page
+            // version on the leader while the followers never receive that version, so the next commit to the page
+            // reaches them as a version gap. Same test as the PAGE NOT MODIFIED removal above, which the rebased
+            // pages bypass because they are produced after that loop.
+            modifiedPages.remove(rebased.getPageId());
+            continue;
+          }
           pageManager.checkPageVersion(rebased, false);
           pages.add(rebased);
         }
@@ -5369,6 +5377,15 @@ public class TransactionContext implements Transaction {
       if (slotPagesToRebase != null)
         for (final MutablePage ownPage : slotPagesToRebase) {
           final MutablePage rebased = rebaseSlots(ownPage);
+          if (rebased.getModifiedRange()[1] <= 0) {
+            // #15843: the replay changed nothing - e.g. the only slot this transaction wrote holds a record it
+            // both created and deleted, which rebaseSlots skips entirely - so the page must not be committed:
+            // committing it advances the page version on the leader while the followers never receive that
+            // version, and the next commit to the page reaches them as a version gap. Same test as the PAGE NOT MODIFIED
+            // removal above, which the rebased pages bypass because they are produced after that loop.
+            modifiedPages.remove(rebased.getPageId());
+            continue;
+          }
           pageManager.checkPageVersion(rebased, false);
           pages.add(rebased);
         }

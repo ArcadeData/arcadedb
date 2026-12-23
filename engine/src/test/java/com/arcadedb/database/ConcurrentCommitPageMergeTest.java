@@ -19,7 +19,9 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.ImmutablePage;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.PageId;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -78,6 +80,30 @@ class ConcurrentCommitPageMergeTest extends TestHelper {
     database.commit();
 
     assertThat(idsOfSku()).containsExactly(0, 1, 2);
+  }
+
+  // Regression: #15843
+  /**
+   * A transaction whose only write to a page is a record it creates and deletes again changes nothing on that page. When a
+   * concurrent commit to the same page forces the disjoint-slot merge, the replay skips the created-and-deleted slot, so the
+   * rebased page is unchanged and must not be committed: committing it advanced the page version on the leader while the
+   * followers never received that version, and the next commit to the page reached them as a WAL version gap.
+   */
+  @Test
+  void aCreatedAndDeletedRecordDoesNotAdvanceThePageVersionWhenMerged() throws Exception {
+    final RID seed = createSkuType();
+
+    database.begin();
+    final MutableVertex own = database.newVertex("Sku").set("id", 1).save();
+    assertThat(pageOf(own.getIdentity())).isEqualTo(pageOf(seed));
+    own.delete();
+    commitFromAnotherThread("MATCH (n:Sku {id: 0}) SET n.id = 10 RETURN n");
+    final int versionAfterConcurrentCommit = pageVersionOf(seed);
+    database.commit();
+
+    assertThat(pageVersionOf(seed)).as("a merge that replayed no change must not advance the page version")
+        .isEqualTo(versionAfterConcurrentCommit);
+    assertThat(idsOfSku()).containsExactly(10);
   }
 
   // Regression: #13572
@@ -221,6 +247,14 @@ class ConcurrentCommitPageMergeTest extends TestHelper {
   private long pageOf(final RID rid) {
     final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
     return rid.getPosition() / bucket.getMaxRecordsInPage();
+  }
+
+  private int pageVersionOf(final RID rid) throws Exception {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final PageId pageId = new PageId(db, rid.getBucketId(), (int) pageOf(rid));
+    final ImmutablePage page = db.getPageManager().getImmutablePage(pageId, bucket.getPageSize(), false, true);
+    return (int) page.getVersion();
   }
 
   private List<Object> idsOfSku() {
