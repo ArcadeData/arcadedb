@@ -603,7 +603,8 @@ class DecimalDoubleBoundTest extends TestHelper {
     final Object[][] lookups = { { "m = 0.3" }, { "0.3 = m" }, { "m = ?", 0.3d }, { "m = ?", 0.1f }, { "m = ?", exact }, { "m = ?", "0.3" },
         { "m = ?", 0.7d }, { "m = ?", (Object) null }, { "m = ?", Double.NaN }, { "m IN [0.3]" }, { "m IN [0.3, 0.5]" },
         { "m IN ?", List.of(0.3d, 0.5d) }, { "m IN ?", List.of(exact, 0.3d, 0.3d) }, { "m IN ?", List.of(exact) },
-        { "m IN (SELECT d FROM N WHERE d IS NOT NULL)" }, { "m = 0.3 AND j = 1" }, { "j = ? AND m = ?", 0, 0.3d },
+        { "m IN (SELECT d FROM N WHERE d IS NOT NULL)" }, { "m IN ? AND j IN ?", List.of(exact, 0.3d), List.of(0, 1) },
+        { "m IN (SELECT m FROM N WHERE id = 2)" }, { "m = 0.3 AND j = 1" }, { "j = ? AND m = ?", 0, 0.3d },
         { "m IN ? AND j IN [0, 1]", List.of(0.3d, 0.1f) }, { "m = 0.3 OR m = 0.5" }, { "m = 0.3 OR m IN [0.3, 0.5]" },
         { "(m = 0.3 AND j = 0) OR (m = 0.3 AND j = 1) OR id = 4" }, { "m = 0.3 AND id > 1" }, { "NOT (m <> 0.3)" } };
     SoftAssertions.assertSoftly(softly -> {

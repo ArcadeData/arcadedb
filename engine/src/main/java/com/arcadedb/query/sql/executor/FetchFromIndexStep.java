@@ -1192,14 +1192,22 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (!holdsDecimal(keyTypes))
       return false;
 
+    // Refused as the search itself is, before the key is evaluated
+    checkReadAccess((DatabaseInternal) context.getDatabase());
     // The key may read the variables a LET before the search sets, as the search itself does before its first entry
     pullPrevious(context, DEFAULT_FETCH_RECORDS_PER_PULL);
-    final boolean[] nullRejectingSlots = nullRejectingSlotMask(true);
-    for (final PCollection keyValues : cartesianProduct(indexKeyFrom(block, additionalRangeCondition),
-        keySlotKinds(block, additionalRangeCondition, true))) {
-      final Object[] key = dateTimesAsEpochMillis(convertToObjectArray(keyValues.execute((Result) null, context)));
-      if (!hasNullInRejectingSlot(key, nullRejectingSlots) && FloatingKeyBound.hasLossyDecimal(keyTypes, key))
-        return true;
+    final List<Expression> slots = indexKeyFrom(block, additionalRangeCondition).getExpressions();
+    final byte[] slotKinds = keySlotKinds(block, additionalRangeCondition, true);
+    // Slot by slot: whether a value is lossy does not depend on the other slots, so their combinations are not built
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      // An Iterator can be read once, and the search has to read it
+      if (keyTypes[i] != Type.DECIMAL || slots.get(i).execute((Result) null, context) instanceof Iterator)
+        continue;
+      final PCollection slot = new PCollection();
+      slot.add(slots.get(i));
+      for (final PCollection keyValue : cartesianProduct(slot, new byte[] { slotKinds[i] }))
+        if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, keyValue.getExpressions().getFirst().execute((Result) null, context)))
+          return true;
     }
     return false;
   }
