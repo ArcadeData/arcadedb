@@ -202,14 +202,23 @@ public abstract class PaginatedComponent extends Component {
     return pages;
   }
 
+  /** Renames the component and moves its file. A failure leaves both under the former name. */
   public void rename(final String newComponentName) throws IOException {
-    moveComponentFile(database, file, componentName, newComponentName);
+    try {
+      moveComponentFile(database, file, componentName, newComponentName);
+    } catch (final IOException | RuntimeException e) {
+      // The former name, unless the file could not go back to it: the component follows its file either way (issue #15871)
+      componentName = file.getComponentName();
+      throw e;
+    }
     componentName = newComponentName;
   }
 
   /**
    * Moves a component file under another component name, as {@link #rename} does. To be called on its own only for a file no
    * component is built on yet: one a replica created from an entry of a schema change still being delivered.
+   * <p>
+   * A failure after the move takes the file back (issue #15871). When it cannot go back, the file manager knows it by the name it has.
    */
   public static void moveComponentFile(final DatabaseInternal database, final PaginatedComponentFile file,
       final String componentName, final String newComponentName) throws IOException {
@@ -227,7 +236,17 @@ public abstract class PaginatedComponent extends Component {
     // The argument is the new component name, not a type name and not a file name: the file layer recomposes the
     // '.fileId.pageSize.vVersion.ext' tail itself, so nothing here has to locate where the name ends.
     file.renameComponent(newComponentName);
-    FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
+    try {
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
+    } catch (final RuntimeException e) {
+      try {
+        file.renameComponent(componentName);
+      } catch (final IOException | RuntimeException moveBack) {
+        e.addSuppressed(moveBack);
+        database.getFileManager().renameFile(componentName, file.getComponentName());
+      }
+      throw e;
+    }
 
     database.getFileManager().renameFile(componentName, newComponentName);
 

@@ -649,41 +649,17 @@ public class PageManager extends LockContext {
     }
   }
 
-  /** @return true when everything reached the disk; false when the bounded wait gave up (see #4928). */
+  /**
+   * Waits until the pages of the database pending at the call are on disk and no copy of them is still being written, one superseded by a
+   * synchronous write included (issue #15871): the caller can move, drop, force or roll back the files.
+   *
+   * @return true when everything reached the disk; false when the bounded wait gave up (see #4928).
+   */
   public boolean waitAllPagesOfDatabaseAreFlushed(final Database database) {
     final PageManagerFlushThread thread = flushThread;
     if (thread != null)
       return thread.waitAllPagesOfDatabaseAreFlushed(database);
     return true;
-  }
-
-  /**
-   * {@link #waitAllPagesOfDatabaseAreFlushed}, and then the end of the flush cycle in progress (issue #14339), for a writer that rolls the
-   * page count of a file back over pages it wrote: a synchronous write of a page takes its pending copies out of the count that waits
-   * for, but not a copy the flush thread is already writing (issue #13441), which raises the page count once it is on disk.
-   *
-   * <p>
-   * Both waits give up after {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT} of no progress, as the setting says. For the second the
-   * only progress is the end of the cycle, which ends the wait, so its bound is a plain deadline of that length from its start, never
-   * shorter than twice the time an idle flush thread takes to end its cycle (a setting below that would fail every wait on an idle
-   * thread); the two together can take twice the setting.
-   *
-   * @return {@code false} when a wait gave up
-   */
-  public boolean waitAllPagesOfDatabaseAreWritten(final DatabaseInternal database) {
-    final boolean flushed = waitAllPagesOfDatabaseAreFlushed(database);
-    final PageManagerFlushThread thread = flushThread;
-    if (thread == null)
-      return flushed;
-    final long timeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
-    try {
-      return thread.waitForTheCycleInProgressUntil(
-          timeout > 0 ? System.currentTimeMillis() + Math.max(timeout, 2 * PageManagerFlushThread.IDLE_POLL_MILLIS) : Long.MAX_VALUE)
-          && flushed;
-    } catch (final InterruptedException e) {
-      Thread.currentThread().interrupt();
-      return false;
-    }
   }
 
   /**

@@ -1098,14 +1098,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * the component alone left both behind for good: neither a later {@code DROP INDEX} (it knows the new graph file only) nor a
    * reopen reads or removes them. They are removed only once the component is gone: a graph file whose drop failed keeps the
    * manifest that vouches for it, or refuses it ({@code markUnusable}), since a load reads a missing manifest as a graph of an
-   * older version and judges its pages by their node count alone.
+   * older version and judges its pages by their node count alone. In a schema change they are queued with the component (issue #15871).
    */
   private void dropReplacedGraphFile(final LSMVectorIndexGraphFile replaced, final LSMVectorIndexGraphFile replacement) {
     final DatabaseInternal database = getDatabase();
     if (database.isOpen())
       ((LocalSchema) database.getSchema()).setMigratedFileId(replaced.getFileId(), replacement.getFileId(), false);
     if (dropReplacedComponent(replaced))
-      replaced.getManifest().invalidate();
+      dropSideFiles(replaced.getManifest()::drop);
   }
 
   private static OrdinalLookup lookupOf(final int[] map) {
@@ -11854,7 +11854,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       // scheduleCompaction() inside async().compact() flips AVAILABLE -> COMPACTION_SCHEDULED, so a second commit
       // arriving while one is still pending is a no-op instead of a queue of redundant rewrites.
-      DatabaseAsyncExecutorImpl.compactUnlessClosing(getDatabase(), this);
+      DatabaseAsyncExecutorImpl.compactOrPostpone(getDatabase(), this);
     } catch (final Exception e) {
       // Scheduling must never fail the commit that just succeeded - the file simply stays as it is and the next
       // commit, or an explicit COMPACT INDEX, picks it up. On a closing database (the async executor is already
@@ -12416,6 +12416,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (database.getPageManager().isPageFlushingSuspended(database)) {
         LogManager.instance().log(this, Level.FINE, "compact() returning false: page flushing suspended");
         // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
+        ((LocalDatabase) database.getEmbedded()).postponeCompaction(this);
         return false;
       }
 
