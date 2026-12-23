@@ -3436,6 +3436,54 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
   }
 
+  /** Cancels the build running on the pool, if any. */
+  private void shutDownGraphBuildPool() {
+    // Shut down the dedicated graph build pool to cancel any in-progress build operations.
+    // This interrupts ForkJoinPool workers inside jvector's GraphIndexBuilder.build(),
+    // which otherwise would not respond to Thread.interrupt() on the parent thread.
+    final ForkJoinTask<?> activeTask = graphBuildActiveTask;
+    final ForkJoinPool    pool       = graphBuildPool;
+    if (pool != null && !pool.isShutdown()) {
+      pool.shutdownNow();
+      boolean terminated = false;
+      try {
+        terminated = pool.awaitTermination(5, TimeUnit.SECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+
+      // In the common case shutdownNow() above drains the pool within the wait above, which means the
+      // insertion task has already reached a terminal state (completed or cancelled) and the caller's
+      // ForkJoinTask.join() is already unblocking on its own - forcing it here would race
+      // GraphIndexBuilder.close() (in the joiner's try-with-resources) against a worker that is still
+      // legitimately finishing its share of the insertion.
+      //
+      // A timeout means shutdownNow() could not drain it: some worker is very likely still executing
+      // JVector compute that does not observe interruption (see getOrCreateGraphBuildPool()'s javadoc), so
+      // the task is not going to reach that terminal state on its own. Only then force it: an external
+      // (non-pool) joiner parked in ForkJoinTask.join() ignores Thread.interrupt() and waits on the task's
+      // own completion status, which a plain shutdownNow() never sets for a task that had already started -
+      // the caller could otherwise wait long after the workers it was waiting on have gone idle (issue
+      // #5872). cancel() sets that status directly and wakes the joiner regardless, at the cost of the same
+      // narrow close()-vs-straggler-worker race shutdownNow() alone could not avoid either, now bounded to
+      // this already-exceptional path instead of every cancelled build.
+      if (!terminated) {
+        if (activeTask != null)
+          // false, not true: ForkJoinTask's own javadoc says mayInterruptIfRunning "has no effect... interrupts
+          // are not used to control cancellation" - true here would imply an interruption that never happens.
+          activeTask.cancel(false);
+        // cancel() above (when it ran) unblocks a joiner parked on activeTask; it does not stop the pool
+        // worker(s) actually executing JVector compute, which is exactly why shutdownNow() alone was not
+        // enough to reach here. Give operators the same visibility the async-rebuild-thread branch below
+        // already gives them: this pool (and whatever it is still running) may keep going in the background
+        // after close() returns.
+        LogManager.instance().log(this, Level.WARNING,
+            "Graph build pool for index %s did not terminate within 5s of close(); a worker may keep running "
+                + "in the background after close() returned", indexName);
+      }
+    }
+  }
+
   /**
    * Returns this index's dedicated graph-build pool, creating it on first use and replacing it when the configured
    * width has changed since it was created.
@@ -3883,7 +3931,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final int[] unreachableOrdinals = findUnreachableOrdinals(builtGraph);
       final List<DeltaVectorEntry> unreachableEntries = collectUnreachable(run, unreachableOrdinals);
 
-      publishBuiltGraph(run, builtGraph, unreachableOrdinals, unreachableEntries);
+      publishBuiltGraph(builtGraph, run.activeVectorIds, run.deltaSnapshotId, run.mutationsAtBuildStart, unreachableOrdinals,
+          unreachableEntries);
       persistBuiltGraph(run, builtGraph);
 
       LogManager.instance().log(this, Level.INFO, "Built graph for index: " + indexName);
@@ -3964,59 +4013,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
   }
 
-  /** Drops everything that holds the resident graph, so a close-time rebuild does not carry it beside its own working set. */
-  private void releaseResidentGraphBeforeBuild() {
-    // See buildGraphFromScratchReleasingResidentGraph() for why this is safe only on that path, and why the
-    // searcher pool has to be emptied too: a pooled searcher holds the graph it was pooled under, so leaving
-    // the pool populated would keep the old graph reachable and release nothing.
-    lock.writeLock().lock();
-    try {
-      this.graphIndex = null;
-      // The fourth reference (issue #12380): a resident on-heap graph whose persist was certified is also held as the
-      // twin of its pages, and kept, that field pinned the whole graph for the build this release makes room for
-      this.persistedGraphSource = null;
-      // Cleared with the graph, for the same reason (issue #7190): the ordinals describe the generation being
-      // released, and a build that then fails would leave getStats() reporting them against no resident graph.
-      // The set on disk is untouched, so a later load reads it back from the manifest.
-      this.graphUnreachableOrdinals = EMPTY_ORDINALS;
-      searchCaches.releaseSearchCaches();
-    } finally {
-      lock.writeLock().unlock();
-    }
-  }
-
   private GraphBuildRun startGraphBuildRun(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final int buildCacheCapacityCap) {
-    // Snapshot the next vector ID (which delta entries this build includes) and the mutation counter (how much of
-    // it this build is paying off) AS ONE INSTANT (issue #7742).
-    //
-    // Both are written by the same write-locked section of put()/putBatch(): the id is allocated first, the
-    // mutation counted last. Reading them unlocked lets a writer land between the two, and the two answers then
-    // describe different instants in the only direction that strands a vector: the id is read BEFORE the
-    // allocation, so the new entry is at or past the snapshot and survives the trim at the end of the build, while
-    // the mutation counter is read AFTER the increment, so the subtraction at the publish pays that same entry off. The
-    // buffer is then left holding a genuinely pending vector that the counter says is not there - so the chained
-    // rebuild declines (it compares that counter with the threshold) and cancelInactivityRebuildTimer() cancels
-    // the one mechanism that would otherwise still pick it up. Nothing absorbs it for the rest of the session, and
-    // every query scans it, forever.
-    //
-    // The read lock is all it takes: writers mutate both under the write lock, and holding it for two volatile
-    // reads costs a rebuild nothing next to the build it is about to run.
-    final int deltaSnapshotId;
-    final int mutationsAtBuildStart;
-    lock.readLock().lock();
-    try {
-      deltaSnapshotId = nextId.get();
-      mutationsAtBuildStart = mutationsSinceSerialize.get();
-    } finally {
-      lock.readLock().unlock();
-    }
-    // Publish that the snapshot has been taken: mutations recorded after this point survive the build.
-    rebuildSnapshotGeneration++;
+    final GraphBuildStart start = snapshotGraphBuildStart();
 
     // Always have a progress reporter: if caller didn't provide one, log throttled progress every ~5s
     return new GraphBuildRun(graphCallback != null ? graphCallback : throttledBuildProgressLog(), compactDataFile,
-        buildCacheCapacityCap, deltaSnapshotId, mutationsAtBuildStart);
+        buildCacheCapacityCap, start.nextVectorId(), start.mutations());
   }
 
   private GraphBuildCallback throttledBuildProgressLog() {
@@ -4140,7 +4143,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       try {
         final Bucket bucket = database.getSchema().getBucketById(metadata.associatedBucketId);
         final long docCount = database.countBucket(bucket.getName());
-        if (!documentScanFoundNothing && ridToLatestVector.size() < docCount * 8 / 10) {
+        if (!documentScanFoundNothing() && ridToLatestVector.size() < docCount * 8 / 10) {
           // FINE: an index on a property only some records carry gets here too, and the scan finds nothing to recover there
           // (issue #11938). What it does recover is reported after it, at WARNING.
           LogManager.instance().log(this, Level.FINE,
@@ -4199,7 +4202,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // Only a minted id is a vector the pages lost: a record taken over from the location index is a commit in flight
           // (issue #13148), which neither calls for a WARNING nor for the scan to run again on the next build
           if (mintedIds.isEmpty())
-            documentScanFoundNothing = true;
+            skipDocumentScanUntilReload();
           else
             LogManager.instance().log(this, Level.WARNING,
                 "Document scan of index %s recovered %d vectors missing from its pages (%d parsed, %d records in the bucket)",
@@ -4271,12 +4274,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // high-water mark of ids that no longer exist: kept, it would trim as "already in the graph" the ids the next commits
       // hand out below it (issue #9071). Nothing has been committed since the pages were read, so the current sequence is the
       // first id this build does not cover.
-      lock.readLock().lock();
-      try {
-        run.deltaSnapshotId = nextId.get();
-      } finally {
-        lock.readLock().unlock();
-      }
+      run.deltaSnapshotId = nextVectorIdUnderReadLock();
     }
     // The file is final now, and the commits held off since the pages were read can go on: the ids they hand out continue
     // the dense sequence the rewrite just set
@@ -4294,44 +4292,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (afterLiveSetRead != null)
       afterLiveSetRead.run();
 
-    // Acquire the write lock only to re-sync vectorIndex with what the pages actually hold. The
-    // validation/preload phase that follows is O(active vectors) - one document read plus one vector copy each -
-    // and used to run under this same lock, freezing every insert and every search on the index for the whole
-    // rebuild. On a 200K-vector index that is minutes of blocked commits, surfacing as commit lock timeouts and
-    // multi-minute query stalls (issue #5391). It only touches thread-confined structures plus the internally
-    // synchronized vectorIndex, so it now runs unlocked.
-    lock.writeLock().lock();
-    final int[] vectorIds;
-    try {
-      // CRITICAL: If we couldn't read any live entry from pages, DON'T replace vectorIndex - use what's already
-      // in memory! Publishing an empty location index here would drop entries that only exist in RAM.
-      if (!ridToLatestVector.isEmpty()) {
-        // Update vectorIndex to match what we found on pages (sync it with disk state), keeping the writes committed
-        // since the pages were read (issue #11099)
-        if (!run.locationIndexPublished)
-          publishLocationIndex(ridToLatestVector.values(), vectorIndex(), run.deltaSnapshotId, mintedIds);
-        vectorIds = finalActiveVectorIdsFromPages; // Use vector IDs from pages (may include doc-scan fallback)
-      } else {
-        // Build vector IDs from existing vectorIndex
-        final VectorLocationIndex liveLocations = vectorIndex();
-        vectorIds = liveLocations.getAllVectorIds().filter(liveLocations::isLive).sorted().toArray();
-
-        // Pages holding no live vector is the ordinary state of a brand new index, and of one whose records have
-        // all been deleted: there the tombstones cancel every entry out. Neither says the database is going away,
-        // and neither is worth a level operators alert on. Only a disagreement between the two sources is: memory
-        // still knows about live vectors the pages did not yield, which is what an interrupted rebuild or an
-        // unreadable data file looks like. Report what was observed, never a cause that was not checked.
-        LogManager.instance().log(this, vectorIds.length > 0 ? Level.WARNING : Level.FINE,
-            "No live vector read from the pages of index %s (%d entries parsed): building the graph from the in-memory index instead (%d live of %d entries)",
-            indexName, run.entriesRead, vectorIds.length, liveLocations.size());
-      }
-      // Published: every commit from here on tombstones through the ids the new location index holds, so the records need no more
-      // watching, and a build that runs on for minutes holds no memory for them
-      discardRemovalTracking();
-    } finally {
-      lock.writeLock().unlock();
-    }
-    return vectorIds;
+    return publishLiveSetLocations(ridToLatestVector, finalActiveVectorIdsFromPages, run.locationIndexPublished,
+        run.deltaSnapshotId, run.entriesRead, mintedIds);
   }
 
   /** The working set of the validation: what it reads into, what it keeps, and how far it got. Gone when the phase ends. */
@@ -4447,7 +4409,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     run.activeVectorIds = filteredVectorIds;
 
     if (filteredVectorIds.length == 0) {
-      publishEmptyGraph(run, filteredVectorIds);
+      publishEmptyGraph(filteredVectorIds, run.mutationsAtBuildStart);
       return false;
     }
 
@@ -4483,12 +4445,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
     // The ordinal map is NOT published here (issue #8862): graphIndex is still the previous graph, and a search
     // walking it would resolve its ordinals through the new map. It goes out with the new graph, in publishBuiltGraph().
-    lock.writeLock().lock();
-    try {
-      this.graphState = GraphState.MUTABLE;
-    } finally {
-      lock.writeLock().unlock();
-    }
+    markGraphMutable();
     return true;
   }
 
@@ -4589,18 +4546,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // sections can append an entry this map misses, and the validation then reads that vector back instead of
       // finding it here; it can delete one, and the validation finds the id tombstoned and skips it. Neither
       // changes what the build produces - only how it got there.
-      deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
-      lock.readLock().lock();
-      try {
-        // Only the entries that still carry a payload: this map exists to save the validation below a record read
-        // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
-        // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
-        for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
-          if (e.vector != null)
-            deltaSnapshotById.put(e.vectorId, e.vector);
-      } finally {
-        lock.readLock().unlock();
-      }
+      deltaSnapshotById = deltaPayloadsById();
     }
 
     return new BuildValidation(vectorPropertyName(), inlineQuantization, graphBuildCacheSize, preloadBudget, vectorLocationSnapshot,
@@ -4713,34 +4659,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         validation.skipped++;
       }
     }
-  }
-
-  /** Publishes an index with no vector left to build a graph over. */
-  private void publishEmptyGraph(final GraphBuildRun run, final int[] vectorIds) {
-    // Re-acquire the write lock only to publish index state (issue #5391).
-    lock.writeLock().lock();
-    try {
-      this.ordinalToVectorId = vectorIds;
-      this.graphIndex = null;
-      // No resident graph, so no twin of one either: kept, the field held the last on-heap graph of an index emptied
-      // of its vectors for the life of the index object (issue #12380)
-      this.persistedGraphSource = null;
-      // Cleared with the graph it describes: this build published none, so the previous generation's orphans
-      // describe nothing that is resident any more, and getStats() would otherwise report unreachable nodes for
-      // an index that has no graph at all (issue #7190).
-      this.graphUnreachableOrdinals = EMPTY_ORDINALS;
-      // Nulling the field is not enough to free the graph: a pooled searcher holds the graph it was pooled
-      // under (issue #6503). Normally borrow() drains the pool when it notices the identity moved, but this
-      // path leaves no graph to search, and findNeighborsFromVector() returns on `graphIndex == null` BEFORE
-      // it ever borrows - so nothing would ever drain it, and an index whose vectors were all deleted would
-      // keep its last full graph resident for the life of the index object.
-      searchCaches.releasePooledSearchers();
-      mutationsSinceSerialize.addAndGet(-run.mutationsAtBuildStart);
-      this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
-    } finally {
-      lock.writeLock().unlock();
-    }
-    LogManager.instance().log(this, Level.INFO, "No vectors to index, graph is null for index: " + indexName);
   }
 
   /** What the build scores with. Trains the product quantization first when the index has one and enough vectors for it. */
@@ -5052,87 +4970,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return unreachableEntries;
   }
 
-  /** Makes the built graph the resident one, together with everything that describes it, in one write-locked section. */
-  private void publishBuiltGraph(final GraphBuildRun run, final ImmutableGraphIndex builtGraph, final int[] unreachableOrdinals,
-      final List<DeltaVectorEntry> unreachableEntries) {
-    // Reacquire write lock to update graph state
-    lock.writeLock().lock();
-    try {
-      // The ordinal map and the graph it describes change together (issue #8862).
-      this.ordinalToVectorId = run.activeVectorIds;
-      this.graphIndex = builtGraph;
-      // Not persisted yet: a failed persist must leave no earlier generation vouching for this one (#7260).
-      this.persistedGraphSource = null;
-      this.graphPublishedAtMs = System.currentTimeMillis();
-      // Published together with the graph they describe, and unconditionally - an empty set is the answer for
-      // almost every build, and leaving a previous build's set in place would make the manifest vouch for
-      // ordinals this graph does not orphan (issue #7190).
-      this.graphUnreachableOrdinals = unreachableOrdinals;
-      // Hand the PREVIOUS generation back now rather than at the next search. borrow() drains the pool when it
-      // sees the identity has moved, so this is not a correctness fix - a stale searcher is never handed out -
-      // but "the next search" is not a promise on an index that has just rebuilt and gone quiet, which is the
-      // ordinary shape after an inactivity-timer rebuild. Until that search arrives the pool keeps the whole
-      // old graph reachable, and this is the exact moment heap is tightest: the new graph is live and the
-      // build's working set has not been collected yet (issue #6503).
-      searchCaches.releasePooledSearchers();
-      // Track graph rebuild metric
-      metrics.incrementGraphRebuildCount();
-      // A build got through, so whatever heap shortage deferred the last online attempt is no longer in the
-      // way: clear the cooldown rather than let a stale deferral keep gating triggers (issue #6503).
-      rebuildPolicy.clearRebuildDeferral();
-      // Reset page tracking since we rebuilt from persisted pages
-      currentInsertPageNum = -1;
-
-      // Keep the delta entries this build did not incorporate: the ones inserted DURING it (vectorId >= snapshot), and
-      // the ones before its snapshot that it could not read but are still live (issue #11962). A commit replays its
-      // vectors into the location index and the delta before its pages and records are published - on a Raft leader for
-      // the whole quorum round trip - so a build in that window finds neither, and validation drops the vector like a
-      // deleted one. Trimmed here as well, it was in neither the graph nor the delta once its commit completed, and no
-      // search found it until a later rebuild. An abort takes such an entry back out of both (undoReplay). A vector the
-      // build leaves out by its value - one this index cannot score, such as an all-zero placeholder under COSINE - is
-      // not kept: the delta scan would score it as NaN, which is why the graph leaves it out in the first place.
-      final VectorLocationIndex liveLocations = vectorIndex();
-      final List<DeltaVectorEntry> remaining = new ArrayList<>();
-      for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
-        if (e.vectorId >= run.deltaSnapshotId || (e.vector != null && Arrays.binarySearch(run.activeVectorIds, e.vectorId) < 0
-            && liveLocations.isLive(e.vectorId) && e.vector.length() == metadata.dimensions && !isUnscorable(e.vector)))
-          remaining.add(e);
-
-      // Entries inserted DURING the rebuild are genuinely pending: a later rebuild incorporates them, so they
-      // must keep the index MUTABLE. Nodes this build left unreachable are not pending work. They are already
-      // in the graph file, the delta scan already serves them, and a rebuild does not remove them - a Vamana
-      // build simply orphans a fresh set, so the count does not converge downwards. Deriving graphState from
-      // both collapses "has unflushed writes" into "has orphans", and flush() - which tests graphState alone,
-      // unlike rebuildGraphBeforeSearch() - then rebuilds the whole graph when a session that built or wrote
-      // closes, with nothing to flush. The mutation counter is already guarded against this same loop, see collectUnreachable()
-      // ("would rebuild itself forever"); the state flag was not.
-      final boolean hasPendingWrites = !remaining.isEmpty();
-
-      // The survivors are published FIRST, and the orphans queued through the door afterwards, rather than the
-      // one addAll() this replaces (PR #7360 review). addAll() went around queueDeltaEntry(), so the payload
-      // budget did not reach these entries - the third site with that shape, after the write path and the
-      // stale-prefix gap. It is also the worst of the three to leave uncapped: a Vamana build orphans a FRESH
-      // set every time, so this count does not converge downwards (issue #7190), and on a corpus that keeps
-      // re-triggering rebuilds it would keep adding full payloads to a buffer nothing else was allowed to grow.
-      deltaBuffer.replaceDeltaEntries(remaining);
-      for (final DeltaVectorEntry unreachable : unreachableEntries)
-        deltaBuffer.queueDeltaEntry(unreachable);
-
-      // Subtract only mutations present at build start, preserving concurrent ones
-      mutationsSinceSerialize.addAndGet(-run.mutationsAtBuildStart);
-
-      // Cancel inactivity timer if all mutations were flushed (issue #3737)
-      if (mutationsSinceSerialize.get() <= 0)
-        rebuildScheduler.cancelInactivityRebuildTimer();
-
-      // Only transition to IMMUTABLE if no new mutations arrived during rebuild. Nodes this build orphaned are
-      // deliberately not consulted here - see hasPendingWrites above.
-      this.graphState = hasPendingWrites ? GraphState.MUTABLE : GraphState.IMMUTABLE;
-    } finally {
-      lock.writeLock().unlock();
-    }
-  }
-
   /**
    * Writes the published graph to its file and certifies it. A failure is logged and swallowed: the index keeps working without a
    * persisted graph.
@@ -5153,9 +4990,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // back an empty file object. A write or commit failure in between restores this reference instead (see
     // the catch block below and the graphCertified check further down), so a failed persist still leaves
     // something usable on disk rather than nothing.
-    final LSMVectorIndexGraphFile staleGraphFileFromCompaction = run.locationIndexPublished ? graphFile : null;
+    final LSMVectorIndexGraphFile staleGraphFileFromCompaction = run.locationIndexPublished ? getGraphFile() : null;
     if (staleGraphFileFromCompaction != null)
-      graphFile = null;
+      replaceGraphFile(null);
 
     // Persist graph to disk IMMEDIATELY in its own transaction
     // This ensures the graph is available on next database open (fast restart)
@@ -5165,9 +5002,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // stale, pre-compaction file rather than losing the graph outright. It stays orphaned under its old
       // name, exactly as before this change, and is picked up again the next time something finds graphFile
       // null.
-      this.graphFile = staleGraphFileFromCompaction;
+      replaceGraphFile(staleGraphFileFromCompaction);
     if (gf != null) {
-      final int totalNodes = graphIndex.getIdUpperBound();
+      final int totalNodes = getGraphIndex().getIdUpperBound();
       LogManager.instance().log(this, Level.FINE, "Writing vector graph to disk for index: %s (nodes=%d)",
           indexName, totalNodes);
 
@@ -5227,7 +5064,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       try {
         productQuantization.dropPersistedProductQuantizationBeforeGraphWrite();
-        gf.writeGraph(graphIndex, run.vectors, chunkSizeMB, chunkCallback, run.pq, run.pqVectors);
+        gf.writeGraph(getGraphIndex(), run.vectors, chunkSizeMB, chunkCallback, run.pq, run.pqVectors);
 
         // Report persistence completion
         if (run.progress != null) {
@@ -5255,7 +5092,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // this reference against the then-resident graph and finds no match. Only a graph the disk holds can be demoted
         // to it and read back later.
         if (graphCertified)
-          persistedGraphSource = builtGraph;
+          certifyPersistedGraphSource(builtGraph);
 
         // The replacement is certified now, so the stale pre-compaction file it supersedes is safe to drop -
         // outside any lock, because a reader that already captured it must be able to finish (see
@@ -5318,7 +5155,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // file stays orphaned under its old (pre-compaction) name; the next build attempt finds graphFile
           // null again and retries under the current one.
           if (staleGraphFileFromCompaction != null) {
-            this.graphFile = staleGraphFileFromCompaction;
+            replaceGraphFile(staleGraphFileFromCompaction);
             dropReplacedGraphFile(gf, staleGraphFileFromCompaction);
           }
         }
@@ -5348,22 +5185,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         final Runnable beforeSwap = beforeOnDiskGraphSwapForTest;
         if (beforeSwap != null)
           beforeSwap.run();
-        lock.writeLock().lock();
-        try {
-          this.graphIndex = diskGraph;
-          // The on-heap graph is no longer resident, so nothing can be demoted to this twin (issue #7260 compares
-          // the resident graph against it): kept, the field held the whole build graph - its neighbour map, and
-          // through the diversity provider the build's reader and vector cache - until the next build (issue #12380)
-          this.persistedGraphSource = null;
-          // A search between the publication and this swap pooled a searcher on the on-heap graph, which
-          // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
-          // generation before it
-          searchCaches.releasePooledSearchers();
-          if (deltaBuffer.isDeltaEmpty())
-            this.graphState = GraphState.IMMUTABLE;
-        } finally {
-          lock.writeLock().unlock();
-        }
+        publishPersistedGraph(diskGraph);
         LogManager.instance().log(this, Level.INFO,
             "Graph reloaded as OnDiskGraphIndex with inline vectors for index: %s", indexName);
       }
@@ -5397,6 +5219,292 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.FINE, "Error closing graph builder for index %s: %s", indexName, e.getMessage());
     }
+  }
+
+  /** Drops everything that holds the resident graph, so a close-time rebuild does not carry it beside its own working set. */
+  void releaseResidentGraphBeforeBuild() {
+    // See buildGraphFromScratchReleasingResidentGraph() for why this is safe only on that path, and why the
+    // searcher pool has to be emptied too: a pooled searcher holds the graph it was pooled under, so leaving
+    // the pool populated would keep the old graph reachable and release nothing.
+    lock.writeLock().lock();
+    try {
+      this.graphIndex = null;
+      // The fourth reference (issue #12380): a resident on-heap graph whose persist was certified is also held as the
+      // twin of its pages, and kept, that field pinned the whole graph for the build this release makes room for
+      this.persistedGraphSource = null;
+      // Cleared with the graph, for the same reason (issue #7190): the ordinals describe the generation being
+      // released, and a build that then fails would leave getStats() reporting them against no resident graph.
+      // The set on disk is untouched, so a later load reads it back from the manifest.
+      this.graphUnreachableOrdinals = EMPTY_ORDINALS;
+      searchCaches.releaseSearchCaches();
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** What a graph build starts from, read as one instant: the first vector id it does not cover and the mutations it pays off. */
+  record GraphBuildStart(int nextVectorId, int mutations) {
+  }
+
+  GraphBuildStart snapshotGraphBuildStart() {
+    // Snapshot the next vector ID (which delta entries this build includes) and the mutation counter (how much of
+    // it this build is paying off) AS ONE INSTANT (issue #7742).
+    //
+    // Both are written by the same write-locked section of put()/putBatch(): the id is allocated first, the
+    // mutation counted last. Reading them unlocked lets a writer land between the two, and the two answers then
+    // describe different instants in the only direction that strands a vector: the id is read BEFORE the
+    // allocation, so the new entry is at or past the snapshot and survives the trim at the end of the build, while
+    // the mutation counter is read AFTER the increment, so the subtraction at the publish pays that same entry off. The
+    // buffer is then left holding a genuinely pending vector that the counter says is not there - so the chained
+    // rebuild declines (it compares that counter with the threshold) and cancelInactivityRebuildTimer() cancels
+    // the one mechanism that would otherwise still pick it up. Nothing absorbs it for the rest of the session, and
+    // every query scans it, forever.
+    //
+    // The read lock is all it takes: writers mutate both under the write lock, and holding it for two volatile
+    // reads costs a rebuild nothing next to the build it is about to run.
+    final GraphBuildStart start;
+    lock.readLock().lock();
+    try {
+      start = new GraphBuildStart(nextId.get(), mutationsSinceSerialize.get());
+    } finally {
+      lock.readLock().unlock();
+    }
+    // Publish that the snapshot has been taken: mutations recorded after this point survive the build.
+    rebuildSnapshotGeneration++;
+    return start;
+  }
+
+  /** The first vector id not handed out yet, read while no write is between its id and its mutation count. */
+  int nextVectorIdUnderReadLock() {
+    lock.readLock().lock();
+    try {
+      return nextId.get();
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /**
+   * Publishes the locations of the live set of a build, or, when the pages yielded no vector, takes the live set from the location
+   * index in memory.
+   *
+   * @param locationIndexPublished whether a compaction published them already, with the data file it rewrote
+   *
+   * @return the ids of the live vectors, ascending
+   */
+  int[] publishLiveSetLocations(final Map<RID, VectorEntryForGraphBuild> ridToLatestVector, final int[] finalActiveVectorIdsFromPages,
+      final boolean locationIndexPublished, final int deltaSnapshotId, final int entriesRead, final IntHashSet mintedIds) {
+    // Acquire the write lock only to re-sync vectorIndex with what the pages actually hold. The
+    // validation/preload phase that follows is O(active vectors) - one document read plus one vector copy each -
+    // and used to run under this same lock, freezing every insert and every search on the index for the whole
+    // rebuild. On a 200K-vector index that is minutes of blocked commits, surfacing as commit lock timeouts and
+    // multi-minute query stalls (issue #5391). It only touches thread-confined structures plus the internally
+    // synchronized vectorIndex, so it now runs unlocked.
+    lock.writeLock().lock();
+    final int[] vectorIds;
+    try {
+      // CRITICAL: If we couldn't read any live entry from pages, DON'T replace vectorIndex - use what's already
+      // in memory! Publishing an empty location index here would drop entries that only exist in RAM.
+      if (!ridToLatestVector.isEmpty()) {
+        // Update vectorIndex to match what we found on pages (sync it with disk state), keeping the writes committed
+        // since the pages were read (issue #11099)
+        if (!locationIndexPublished)
+          publishLocationIndex(ridToLatestVector.values(), vectorIndex(), deltaSnapshotId, mintedIds);
+        vectorIds = finalActiveVectorIdsFromPages; // Use vector IDs from pages (may include doc-scan fallback)
+      } else {
+        // Build vector IDs from existing vectorIndex
+        final VectorLocationIndex liveLocations = vectorIndex();
+        vectorIds = liveLocations.getAllVectorIds().filter(liveLocations::isLive).sorted().toArray();
+
+        // Pages holding no live vector is the ordinary state of a brand new index, and of one whose records have
+        // all been deleted: there the tombstones cancel every entry out. Neither says the database is going away,
+        // and neither is worth a level operators alert on. Only a disagreement between the two sources is: memory
+        // still knows about live vectors the pages did not yield, which is what an interrupted rebuild or an
+        // unreadable data file looks like. Report what was observed, never a cause that was not checked.
+        LogManager.instance().log(this, vectorIds.length > 0 ? Level.WARNING : Level.FINE,
+            "No live vector read from the pages of index %s (%d entries parsed): building the graph from the in-memory index instead (%d live of %d entries)",
+            indexName, entriesRead, vectorIds.length, liveLocations.size());
+      }
+      // Published: every commit from here on tombstones through the ids the new location index holds, so the records need no more
+      // watching, and a build that runs on for minutes holds no memory for them
+      discardRemovalTracking();
+    } finally {
+      lock.writeLock().unlock();
+    }
+    return vectorIds;
+  }
+
+  void markGraphMutable() {
+    lock.writeLock().lock();
+    try {
+      this.graphState = GraphState.MUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /** The vectors the delta buffer holds the payload of, by vector id. */
+  Map<Integer, VectorFloat<?>> deltaPayloadsById() {
+    final Map<Integer, VectorFloat<?>> deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
+    lock.readLock().lock();
+    try {
+      // Only the entries that still carry a payload: this map exists to save the validation below a record read
+      // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
+      // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
+      for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
+        if (e.vector != null)
+          deltaSnapshotById.put(e.vectorId, e.vector);
+    } finally {
+      lock.readLock().unlock();
+    }
+    return deltaSnapshotById;
+  }
+
+  /** Publishes an index with no vector left to build a graph over. */
+  void publishEmptyGraph(final int[] vectorIds, final int mutationsAtBuildStart) {
+    // Re-acquire the write lock only to publish index state (issue #5391).
+    lock.writeLock().lock();
+    try {
+      this.ordinalToVectorId = vectorIds;
+      this.graphIndex = null;
+      // No resident graph, so no twin of one either: kept, the field held the last on-heap graph of an index emptied
+      // of its vectors for the life of the index object (issue #12380)
+      this.persistedGraphSource = null;
+      // Cleared with the graph it describes: this build published none, so the previous generation's orphans
+      // describe nothing that is resident any more, and getStats() would otherwise report unreachable nodes for
+      // an index that has no graph at all (issue #7190).
+      this.graphUnreachableOrdinals = EMPTY_ORDINALS;
+      // Nulling the field is not enough to free the graph: a pooled searcher holds the graph it was pooled
+      // under (issue #6503). Normally borrow() drains the pool when it notices the identity moved, but this
+      // path leaves no graph to search, and findNeighborsFromVector() returns on `graphIndex == null` BEFORE
+      // it ever borrows - so nothing would ever drain it, and an index whose vectors were all deleted would
+      // keep its last full graph resident for the life of the index object.
+      searchCaches.releasePooledSearchers();
+      mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
+      this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+    LogManager.instance().log(this, Level.INFO, "No vectors to index, graph is null for index: " + indexName);
+  }
+
+  /** Makes the built graph the resident one, together with everything that describes it, in one write-locked section. */
+  void publishBuiltGraph(final ImmutableGraphIndex builtGraph, final int[] activeVectorIds, final int deltaSnapshotId,
+      final int mutationsAtBuildStart, final int[] unreachableOrdinals, final List<DeltaVectorEntry> unreachableEntries) {
+    // Reacquire write lock to update graph state
+    lock.writeLock().lock();
+    try {
+      // The ordinal map and the graph it describes change together (issue #8862).
+      this.ordinalToVectorId = activeVectorIds;
+      this.graphIndex = builtGraph;
+      // Not persisted yet: a failed persist must leave no earlier generation vouching for this one (#7260).
+      this.persistedGraphSource = null;
+      this.graphPublishedAtMs = System.currentTimeMillis();
+      // Published together with the graph they describe, and unconditionally - an empty set is the answer for
+      // almost every build, and leaving a previous build's set in place would make the manifest vouch for
+      // ordinals this graph does not orphan (issue #7190).
+      this.graphUnreachableOrdinals = unreachableOrdinals;
+      // Hand the PREVIOUS generation back now rather than at the next search. borrow() drains the pool when it
+      // sees the identity has moved, so this is not a correctness fix - a stale searcher is never handed out -
+      // but "the next search" is not a promise on an index that has just rebuilt and gone quiet, which is the
+      // ordinary shape after an inactivity-timer rebuild. Until that search arrives the pool keeps the whole
+      // old graph reachable, and this is the exact moment heap is tightest: the new graph is live and the
+      // build's working set has not been collected yet (issue #6503).
+      searchCaches.releasePooledSearchers();
+      // Track graph rebuild metric
+      metrics.incrementGraphRebuildCount();
+      // A build got through, so whatever heap shortage deferred the last online attempt is no longer in the
+      // way: clear the cooldown rather than let a stale deferral keep gating triggers (issue #6503).
+      rebuildPolicy.clearRebuildDeferral();
+      // Reset page tracking since we rebuilt from persisted pages
+      currentInsertPageNum = -1;
+
+      // Keep the delta entries this build did not incorporate: the ones inserted DURING it (vectorId >= snapshot), and
+      // the ones before its snapshot that it could not read but are still live (issue #11962). A commit replays its
+      // vectors into the location index and the delta before its pages and records are published - on a Raft leader for
+      // the whole quorum round trip - so a build in that window finds neither, and validation drops the vector like a
+      // deleted one. Trimmed here as well, it was in neither the graph nor the delta once its commit completed, and no
+      // search found it until a later rebuild. An abort takes such an entry back out of both (undoReplay). A vector the
+      // build leaves out by its value - one this index cannot score, such as an all-zero placeholder under COSINE - is
+      // not kept: the delta scan would score it as NaN, which is why the graph leaves it out in the first place.
+      final VectorLocationIndex liveLocations = vectorIndex();
+      final List<DeltaVectorEntry> remaining = new ArrayList<>();
+      for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
+        if (e.vectorId >= deltaSnapshotId || (e.vector != null && Arrays.binarySearch(activeVectorIds, e.vectorId) < 0
+            && liveLocations.isLive(e.vectorId) && e.vector.length() == metadata.dimensions && !isUnscorable(e.vector)))
+          remaining.add(e);
+
+      // Entries inserted DURING the rebuild are genuinely pending: a later rebuild incorporates them, so they
+      // must keep the index MUTABLE. Nodes this build left unreachable are not pending work. They are already
+      // in the graph file, the delta scan already serves them, and a rebuild does not remove them - a Vamana
+      // build simply orphans a fresh set, so the count does not converge downwards. Deriving graphState from
+      // both collapses "has unflushed writes" into "has orphans", and flush() - which tests graphState alone,
+      // unlike rebuildGraphBeforeSearch() - then rebuilds the whole graph when a session that built or wrote
+      // closes, with nothing to flush. The mutation counter is already guarded against this same loop, see collectUnreachable()
+      // ("would rebuild itself forever"); the state flag was not.
+      final boolean hasPendingWrites = !remaining.isEmpty();
+
+      // The survivors are published FIRST, and the orphans queued through the door afterwards, rather than the
+      // one addAll() this replaces (PR #7360 review). addAll() went around queueDeltaEntry(), so the payload
+      // budget did not reach these entries - the third site with that shape, after the write path and the
+      // stale-prefix gap. It is also the worst of the three to leave uncapped: a Vamana build orphans a FRESH
+      // set every time, so this count does not converge downwards (issue #7190), and on a corpus that keeps
+      // re-triggering rebuilds it would keep adding full payloads to a buffer nothing else was allowed to grow.
+      deltaBuffer.replaceDeltaEntries(remaining);
+      for (final DeltaVectorEntry unreachable : unreachableEntries)
+        deltaBuffer.queueDeltaEntry(unreachable);
+
+      // Subtract only mutations present at build start, preserving concurrent ones
+      mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
+
+      // Cancel inactivity timer if all mutations were flushed (issue #3737)
+      if (mutationsSinceSerialize.get() <= 0)
+        rebuildScheduler.cancelInactivityRebuildTimer();
+
+      // Only transition to IMMUTABLE if no new mutations arrived during rebuild. Nodes this build orphaned are
+      // deliberately not consulted here - see hasPendingWrites above.
+      this.graphState = hasPendingWrites ? GraphState.MUTABLE : GraphState.IMMUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  void replaceGraphFile(final LSMVectorIndexGraphFile file) {
+    graphFile = file;
+  }
+
+  /** Records {@code graph} as the one the certified pages hold, see {@link #persistedGraphSource}. */
+  void certifyPersistedGraphSource(final ImmutableGraphIndex graph) {
+    persistedGraphSource = graph;
+  }
+
+  /** Makes the persisted form of the resident graph the resident one. */
+  void publishPersistedGraph(final OnDiskGraphIndex diskGraph) {
+    lock.writeLock().lock();
+    try {
+      this.graphIndex = diskGraph;
+      // The on-heap graph is no longer resident, so nothing can be demoted to this twin (issue #7260 compares
+      // the resident graph against it): kept, the field held the whole build graph - its neighbour map, and
+      // through the diversity provider the build's reader and vector cache - until the next build (issue #12380)
+      this.persistedGraphSource = null;
+      // A search between the publication and this swap pooled a searcher on the on-heap graph, which
+      // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
+      // generation before it
+      searchCaches.releasePooledSearchers();
+      if (deltaBuffer.isDeltaEmpty())
+        this.graphState = GraphState.IMMUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  boolean documentScanFoundNothing() {
+    return documentScanFoundNothing;
+  }
+
+  /** The document scan of a build recovered nothing: no build repeats it until the index is loaded again. */
+  void skipDocumentScanUntilReload() {
+    documentScanFoundNothing = true;
   }
 
   /**
@@ -12942,50 +13050,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // stops counting against the heap share the vector indexes of the database have together (issue #12379)
     deltaBuffer.closeDeltaPayloadAccount();
 
-    // Shut down the dedicated graph build pool to cancel any in-progress build operations.
-    // This interrupts ForkJoinPool workers inside jvector's GraphIndexBuilder.build(),
-    // which otherwise would not respond to Thread.interrupt() on the parent thread.
-    final ForkJoinTask<?> activeTask = graphBuildActiveTask;
-    final ForkJoinPool    pool       = graphBuildPool;
-    if (pool != null && !pool.isShutdown()) {
-      pool.shutdownNow();
-      boolean terminated = false;
-      try {
-        terminated = pool.awaitTermination(5, TimeUnit.SECONDS);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-
-      // In the common case shutdownNow() above drains the pool within the wait above, which means the
-      // insertion task has already reached a terminal state (completed or cancelled) and the caller's
-      // ForkJoinTask.join() is already unblocking on its own - forcing it here would race
-      // GraphIndexBuilder.close() (in the joiner's try-with-resources) against a worker that is still
-      // legitimately finishing its share of the insertion.
-      //
-      // A timeout means shutdownNow() could not drain it: some worker is very likely still executing
-      // JVector compute that does not observe interruption (see getOrCreateGraphBuildPool()'s javadoc), so
-      // the task is not going to reach that terminal state on its own. Only then force it: an external
-      // (non-pool) joiner parked in ForkJoinTask.join() ignores Thread.interrupt() and waits on the task's
-      // own completion status, which a plain shutdownNow() never sets for a task that had already started -
-      // the caller could otherwise wait long after the workers it was waiting on have gone idle (issue
-      // #5872). cancel() sets that status directly and wakes the joiner regardless, at the cost of the same
-      // narrow close()-vs-straggler-worker race shutdownNow() alone could not avoid either, now bounded to
-      // this already-exceptional path instead of every cancelled build.
-      if (!terminated) {
-        if (activeTask != null)
-          // false, not true: ForkJoinTask's own javadoc says mayInterruptIfRunning "has no effect... interrupts
-          // are not used to control cancellation" - true here would imply an interruption that never happens.
-          activeTask.cancel(false);
-        // cancel() above (when it ran) unblocks a joiner parked on activeTask; it does not stop the pool
-        // worker(s) actually executing JVector compute, which is exactly why shutdownNow() alone was not
-        // enough to reach here. Give operators the same visibility the async-rebuild-thread branch below
-        // already gives them: this pool (and whatever it is still running) may keep going in the background
-        // after close() returns.
-        LogManager.instance().log(this, Level.WARNING,
-            "Graph build pool for index %s did not terminate within 5s of close(); a worker may keep running "
-                + "in the background after close() returned", indexName);
-      }
-    }
+    shutDownGraphBuildPool();
 
     rebuildScheduler.stopAsyncRebuildThread();
 
@@ -14112,6 +14177,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** The pool graph builds run on, or null before the first build created it (issue #14000). */
   ForkJoinPool getGraphBuildPoolForTest() {
     return graphBuildPool;
+  }
+
+  void setRunningBuildForTest(final ForkJoinPool pool, final ForkJoinTask<?> task) {
+    graphBuildPool = pool;
+    graphBuildActiveTask = task;
   }
 
   /**
