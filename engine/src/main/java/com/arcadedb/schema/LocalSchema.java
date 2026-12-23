@@ -8931,10 +8931,22 @@ public class LocalSchema implements Schema {
     // What kept it there may be over since
     if (!hasUnpublishedDrops())
       database.getFileManager().deletePendingDrops();
+    deleteLeftoverOfAnEarlierOpen(path.toAbsolutePath().normalize());
     forgetDeletedDrops();
     if (isDroppedFile(path))
       throw new NeedRetryException("Cannot use the file name '" + path.getFileName()
           + "' because the dropped file of that name could not be cleaned up yet. Retry the statement later. Nothing was changed");
+  }
+
+  /** A file an earlier open dropped and could not delete is in the manifest only, no queue retries it (issue #15871). */
+  private void deleteLeftoverOfAnEarlierOpen(final Path path) {
+    if (!publishedDrops.containsKey(path) || database.getFileManager().isPendingDrop(path))
+      return;
+    try {
+      Files.deleteIfExists(path);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot delete the dropped file '%s'", e, path);
+    }
   }
 
   /**
@@ -8993,7 +9005,7 @@ public class LocalSchema implements Schema {
         dropsInManifest.clear();
         LogManager.instance().log(this, Level.WARNING,
             "Removed the manifest of dropped files of database '%s', which could not be updated: a crash before the next schema change "
-                + "leaves the files it listed on disk", e, database.getName());
+                + "leaves the files it listed on disk, to be removed by hand: %s", e, database.getName(), publishedDrops.keySet());
       }
     database.getFileManager().forgetSideFile(absolutePath);
   }
@@ -9074,7 +9086,8 @@ public class LocalSchema implements Schema {
     try {
       publishPendingDrops();
     } catch (final IOException e) {
-      throw new SchemaException("Cannot create '" + name + "': the schema without the dropped component of that name could not be saved", e);
+      throw new SchemaException("Cannot use the name '" + name + "': the schema without the dropped component of that name could not be saved",
+          e);
     }
   }
 

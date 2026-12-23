@@ -241,6 +241,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /** The indexes whose compaction gave up because another thread had the exclusive lock, see {@link #retryCompaction}. */
   private final        Queue<IndexInternal> refusedCompactions = new ConcurrentLinkedQueue<>();
+  /** The indexes a commit found due for a compaction that could not be scheduled, see {@link #postponeCompaction}. */
+  private final        Set<IndexInternal>   postponedCompactions = ConcurrentHashMap.newKeySet();
   /** Set on the thread whose index compaction an HA leader deferred for a recording session in progress, see {@link #deferCompactionToTheSessionEnd}. */
   private final        ThreadLocal<Boolean> compactionDeferredToTheSessionEnd = new ThreadLocal<>();
 
@@ -3981,6 +3983,40 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Keeps an index whose compaction found the queue of the workers full, or the page flushing suspended by a backup (issue #15871): a
+   * worker asks again with {@link #schedulePostponedCompactions()} when it has nothing to do.
+   */
+  public void postponeCompaction(final IndexInternal index) {
+    postponedCompactions.add(index);
+  }
+
+  /**
+   * Schedules the compactions that had no room in the queue of the workers, or met a suspended flush, when that is over. Called by an idle
+   * worker of the asynchronous executor. A postponed index decides again whether it is due, as after a commit: it can have been compacted
+   * meanwhile.
+   */
+  public void schedulePostponedCompactions() {
+    if ((postponedCompactions.isEmpty() && refusedCompactions.isEmpty()) || getPageManager().isPageFlushingSuspended(this))
+      return;
+
+    // Not while a writer has the exclusive lock: the swap would be refused again
+    if (!refusedCompactions.isEmpty() && tryReadLock()) {
+      releaseReadLock();
+      scheduleRefusedCompactions();
+    }
+
+    for (final IndexInternal index : postponedCompactions)
+      if (postponedCompactions.remove(index))
+        try {
+          if (index.isValid())
+            index.getComponent().onAfterCommit();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.FINE, "Cannot schedule the postponed compaction of index '%s': %s", null, index.getName(),
+              e.getMessage());
+        }
+  }
+
+  /**
    * Schedules the compactions that gave up because a thread had the exclusive lock. Called when that lock is released and, by an HA
    * leader, when a recording session ends: a compaction is skipped while another session is open, and the one of a schema change
    * outlives its exclusive lock.
@@ -4001,7 +4037,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       try {
         if (index.isValid() && !DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index))
           // No room in the queue of the worker, or a backup suspends the flush: kept for the next end of an exclusive lock or of a
-          // recording session rather than waited for here, on the thread of the schema change
+          // recording session, or for an idle worker, rather than waited for here, on the thread of the schema change
           refusedCompactions.add(index);
       } catch (final RuntimeException e) {
         // Dropped meanwhile, or the database is closing: never a failure of the schema change that just ended
