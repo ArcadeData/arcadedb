@@ -598,11 +598,11 @@ public class PostgresNetworkExecutor extends Thread {
               switch (type) {
               case 'P' -> parseCommand(length);
               case 'B' -> bindCommand(length);
-              case 'E' -> executeCommand();
-              case 'Q' -> queryCommand();
+              case 'E' -> executeCommand(length);
+              case 'Q' -> queryCommand(length);
               case 'S' -> syncCommand();
-              case 'D' -> describeCommand();
-              case 'C' -> closeCommand();
+              case 'D' -> describeCommand(length);
+              case 'C' -> closeCommand(length);
               case 'H' -> flushCommand();
               // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
               // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
@@ -737,9 +737,15 @@ public class PostgresNetworkExecutor extends Thread {
     channel.flush();
   }
 
-  private void closeCommand() throws IOException {
+  private void closeCommand(final long messageBodyLength) throws IOException {
+    if (messageBodyLength < 1) {
+      refuseMessageAndClose("close message is shorter than its contents");
+      return;
+    }
     final byte closeType = channel.readByte();
-    final String prepStatementOrPortal = readString();
+    final String prepStatementOrPortal = readLastString(messageBodyLength - 1, "close");
+    if (prepStatementOrPortal == null)
+      return;
 
     if (skipUntilSync)
       return;
@@ -762,9 +768,15 @@ public class PostgresNetworkExecutor extends Thread {
     writeMessage("close complete", null, '3', 4);
   }
 
-  private void describeCommand() throws IOException {
+  private void describeCommand(final long messageBodyLength) throws IOException {
+    if (messageBodyLength < 1) {
+      refuseMessageAndClose("describe message is shorter than its contents");
+      return;
+    }
     final byte type = channel.readByte();
-    final String portalName = readString();
+    final String portalName = readLastString(messageBodyLength - 1, "describe");
+    if (portalName == null)
+      return;
 
     if (DEBUG)
       LogManager.instance()
@@ -1148,13 +1160,16 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
-  private void executeCommand() {
+  private void executeCommand(final long messageBodyLength) {
     final QueryProfile profile = new QueryProfile();
     QueryProfile.pushCurrent(profile);
     PostgresPortal portal = null;
     try {
       final long deserStart = System.nanoTime();
-      final String portalName = readString();
+      // The name is held to the message as every other field is (issue #15572): the row limit takes the last 4 bytes
+      final String portalName = readLastString(messageBodyLength - 4, "execute");
+      if (portalName == null)
+        return;
       final int limit = (int) channel.readUnsignedInt();
       profile.addDeserializationNanos(System.nanoTime() - deserStart);
 
@@ -1467,7 +1482,7 @@ public class PostgresNetworkExecutor extends Thread {
     return commandContext;
   }
 
-  private void queryCommand() throws IOException {
+  private void queryCommand(final long messageBodyLength) throws IOException {
     if (skipUntilSync) {
       // A 'Q' interleaved into an extended-protocol pipeline that failed and has not reached its Sync yet (issue
       // #8175). PostgreSQL's backend loop drops every message but Sync and Terminate while ignore_till_sync is set,
@@ -1475,9 +1490,10 @@ public class PostgresNetworkExecutor extends Thread {
       // it here let a COMMIT persist the block the Sync is about to discard, and an ordinary statement execute and
       // be acknowledged inside it. The body is consumed so the next message is read from its own boundary; the
       // Sync that follows rolls the block back and, for an explicit block, leaves errorInTransaction to it.
-      // readUntilTerminator() rather than readString(): nothing reads the text, and a statement longer than the
-      // buffer must be discarded like any other rather than fail with a protocol error that closes the connection.
-      readUntilTerminator(0);
+      // Discarded by its declared length, without looking inside it (issue #15572): nothing reads the text, a
+      // statement longer than the buffer must be discarded like any other, and looking for a terminator would read
+      // into the messages behind a text that has none, or stop short of the end of one that has it early.
+      readBytes(messageBodyLength);
       return;
     }
 
@@ -1485,11 +1501,15 @@ public class PostgresNetworkExecutor extends Thread {
     try {
       final List<String> statements;
       try {
-        final String text = readStatementText(Long.MAX_VALUE);
+        final String text = readSimpleQueryText(messageBodyLength);
         if (text == null) {
-          // Longer than a statement may be: the rest of the text is read off the wire and dropped, so the connection stays usable
-          readUntilTerminator(0);
-          failSimpleQuery("the statement text is " + statementTooLongMessage(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+          // The whole message has been read, so the connection is still in step with the client and stays usable
+          if (statementTextTooLong)
+            // Well formed, and longer than a statement may be
+            failSimpleQuery("the statement text is " + statementTooLongMessage(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+          else
+            // Answered as PostgreSQL answers pq_getmsgstring()/pq_getmsgend(), an ERROR the session survives
+            failSimpleQuery("invalid message format: the query text is not terminated at the end of the message", "08P01");
           return;
         }
         statements = splitSimpleQuery(text);
@@ -4066,6 +4086,26 @@ public class PostgresNetworkExecutor extends Thread {
     shutdown = true;
   }
 
+  /**
+   * Reads a name that must take exactly {@code bytes} bytes of its message, terminator included (issue #15572). A name read up
+   * to its first zero byte, wherever that is, took the messages behind an unterminated one as part of the name, and left what
+   * follows an early terminator to be read as the next message.
+   *
+   * @return the name, or null when it does not fit, in which case the message is refused and the connection is closing
+   */
+  private String readLastString(final long bytes, final String messageName) throws IOException {
+    final String name = readString(bytes);
+    if (name == null) {
+      refuseMessageAndClose(messageName + " message has a name that is too long or not terminated within the message");
+      return null;
+    }
+    if (lastStringBytes != bytes) {
+      refuseMessageAndClose(messageName + " message declares " + (bytes - lastStringBytes) + " bytes more than its contents");
+      return null;
+    }
+    return name;
+  }
+
   /** The first format code of a Bind that is neither text (0) nor binary (1), which PostgreSQL refuses with 22023, or -1. */
   private static int firstUnsupportedFormat(final List<Integer> formats) {
     if (formats != null)
@@ -5576,6 +5616,50 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * Reads the text of a simple Query out of exactly the bytes its message declares (issue #15572): never a byte of the message
+   * that follows, and never a byte less than the whole message, whatever the text looks like. A text read up to its first zero
+   * byte took the messages behind an unterminated one as statement text, and left what follows an early terminator to be read as
+   * the next message.
+   *
+   * <p>
+   * As {@link #readStatementText(long)} does for a Parse, the text is read into the buffer and, once that is full, into an array
+   * that grows with the bytes that actually arrive, up to {@link #statementTextLimit()}: past it the bytes are read and not kept.
+   *
+   * @return the text, or null when its terminator is not the last byte of the message (there is none, or bytes follow it) or
+   * when the text is well formed and longer than the maximum ({@link #statementTextTooLong} tells which). The message is read
+   * whole in every case
+   */
+  private String readSimpleQueryText(final long messageBodyLength) throws IOException {
+    final int maxLength = statementTextLimit();
+    byte[] bytes = buffer;
+    long terminatorAt = -1;
+    int len = 0;
+    statementTextTooLong = false;
+    for (long i = 0; i < messageBodyLength; i++) {
+      final int b = readNextByte();
+      if (terminatorAt < 0) {
+        if (b == 0)
+          terminatorAt = i;
+        else if (len < maxLength) {
+          if (len == bytes.length)
+            bytes = Arrays.copyOf(bytes, (int) Math.min(2L * len, maxLength));
+          bytes[len++] = (byte) b;
+        }
+      }
+    }
+
+    if (terminatorAt < 0 || terminatorAt != messageBodyLength - 1)
+      return null;
+
+    if (terminatorAt > maxLength) {
+      statementTextTooLong = true;
+      return null;
+    }
+
+    return new String(bytes, 0, len, DatabaseFactory.getDefaultCharset());
+  }
+
+  /**
    * Reads the null-terminated text of a statement, the one string of the protocol that is not a name: it may be far longer than the
    * {@link #BUFFER_LENGTH} a name is read into (a generated INSERT, a long IN list, a script), as in PostgreSQL where it can take
    * 1 GB. It is read into the buffer and, once that is full, into an array that grows with the bytes that actually arrive, up to
@@ -5647,6 +5731,11 @@ public class PostgresNetworkExecutor extends Thread {
     for (; readNextByte() != 0; len++) {
     }
     return len;
+  }
+
+  private void readBytes(final long len) throws IOException {
+    for (long i = 0; i < len; i++)
+      readNextByte();
   }
 
   /** A CommandComplete for a statement the server did not parse: tagged from its text, see {@link PostgresCommandTag}. */
