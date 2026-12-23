@@ -320,6 +320,8 @@ public class TimeSeriesShard implements AutoCloseable {
     this.sealedStore = new TimeSeriesSealedStore(shardPath, columns,
         GlobalConfiguration.decodedBlockCacheBytes(database.getConfiguration()), TimeSeriesSealedStore.shardOwner(typeOwner, shardIndex),
         readOnly);
+    this.sealedStore.setDownsampledGranularityWritable(
+        () -> database.getWrappedDatabaseInstance().canWriteDownsampledGranularity());
     mutableBucket.setSealedStore(sealedStore);
 
     // Crash recovery: if a compaction was interrupted, truncate any partial sealed blocks. A READ_ONLY database only hides
@@ -2407,7 +2409,7 @@ public class TimeSeriesShard implements AutoCloseable {
     schema.removeFile(fileId);
 
     // Drop the sealed store file from disk
-    sealedStore.drop();
+    sealedStore.drop(database.getFileManager());
   }
 
   // --- Private helpers ---

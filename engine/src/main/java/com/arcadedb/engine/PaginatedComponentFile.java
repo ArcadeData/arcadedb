@@ -542,7 +542,12 @@ public class PaginatedComponentFile extends ComponentFile {
     if (newComponentName.indexOf(File.separatorChar) > -1 || newComponentName.indexOf('/') > -1)
       throw new IOException("Component name '" + newComponentName + "' cannot contain a path separator");
 
-    rename(newComponentName + "." + fileId + "." + pageSize + ".v" + version + "." + fileExtension);
+    rename(fileNameOfComponent(newComponentName));
+  }
+
+  /** The name this file carries, or would carry, under the component name {@code componentName}: the name with the tail of this file. */
+  public String fileNameOfComponent(final String componentName) {
+    return componentName + "." + fileId + "." + pageSize + ".v" + version + "." + fileExtension;
   }
 
   @Override

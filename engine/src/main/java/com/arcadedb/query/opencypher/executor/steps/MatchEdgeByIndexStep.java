@@ -44,6 +44,7 @@ import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
@@ -597,8 +598,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /**
    * The key types {@link RidTextKeys} reads a RID spelled as text against, column by column: the index's, except for a column the
    * inline property map pins to such a text. The map compares through {@link InlineProperties}, which reads that text as no number,
-   * so the id the text stands for under {@code =} finds only relationships the map rejects, and a text no id encodes would refuse
-   * the statement where the scan answers no row. That column keeps the text as its key, as the scan compares it (issue #11933).
+   * so the id the text stands for under {@code =} finds only relationships the map rejects. That column keeps the text as its key, as
+   * the scan compares it (issue #11933).
    */
   private Type[] ridTextKeyTypes(final EdgeIndexSeedPlanner.TypeSeek seek, final Type[] keyTypes) {
     if (relationshipProperties == null || keyTypes == null)
@@ -719,8 +720,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
       // The whole index key, then every column the seek resolves, so a prefix seek or an IN-list on a composite
       // index is recognizable at a glance. A dropped index falls back to the covered columns.
-      final Index index = schema.existsIndex(seek.indexName()) ? schema.getIndexByName(seek.indexName()) : null;
-      final List<String> indexKey = index != null ? index.getPropertyNames() : List.of(seek.propertyNames());
+      final List<String> wholeKey = SchemaIndexes.findPropertyNames(schema, seek.indexName());
+      final List<String> indexKey = wholeKey != null ? wholeKey : List.of(seek.propertyNames());
       builder.append(" [index: ").append(seek.indexName()).append(" on ").append(String.join(",", indexKey)).append("]");
       builder.append(" [key: ");
       for (int i = 0; i < seek.propertyNames().length; i++) {

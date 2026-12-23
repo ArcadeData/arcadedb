@@ -56,9 +56,9 @@ import java.util.concurrent.Future;
  * the entire path using only {@code int} nodeIds from CSR arrays. No intermediate
  * {@link ResultInternal}, {@link Vertex}, or HashMap allocations.
  * <p>
- * Only variables referenced in downstream expressions (WHERE/WITH/RETURN) are
- * materialized as Vertex objects in the final output. Intermediate variables
- * that are only used for traversal are never loaded from OLTP.
+ * Only the variables a WHERE of the pattern or a later clause may read are materialized as Vertex objects in the final
+ * output. Intermediate variables that are only used for traversal are never loaded from OLTP. The rows are read only, so the
+ * optimizer fuses no chain of a statement that writes.
  * <p>
  * Memory: O(max_fanout) per source vertex for the traversal stack.
  * GC pressure: near-zero (only int[] arrays reused from CSR slices).
@@ -607,7 +607,7 @@ public class GAVFusedChainOperator extends AbstractPhysicalOperator {
       final GAVExpandAll copy = new GAVExpandAll(chain, provider, hop.getSourceVariable(),
           hop.getTargetVariable(), hop.getDirection(), hop.getEdgeTypes(), hop.getEstimatedCost(),
           hop.getEstimatedCardinality());
-      copy.setTargetLabel(hop.getTargetLabel());
+      copy.setTargetLabels(hop.getTargetLabels());
       // Deferred target loading is left off on purpose: it only saves record loads on the fused path, and these rows
       // are the few sources the view does not map, whose targets are GAVVertex proxies loaded lazily anyway
       if (hop.getEdgeTrackingVar() != null)

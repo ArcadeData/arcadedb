@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -385,21 +386,43 @@ public class ImmutableDocument extends BaseDocument {
    * #8610: called after {@code modify()} replaced the content with the latest committed one, with the content read
    * before ({@code null} for a record loaded lazily). When that read was made in the current transaction and the content
    * changed, the record {@code modify()} builds is marked, so a property write computed from the older read is refused at
-   * save ({@code TransactionContext.addUpdatedRecord}) instead of overwriting the concurrent change.
+   * save ({@code TransactionContext.addUpdatedRecord}) instead of overwriting the concurrent change. Marked whether or not
+   * {@link GlobalConfiguration#TX_STALE_READ_CHECK} is on: that setting is about the refusal at save, while the openCypher writes
+   * read the mark to evaluate the predicates that selected the record again (issue #15831).
    */
   protected void onReloadedForModify(final Binary readImage) {
     if (readImage == null || readInTransaction < 0)
       return;
     final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-    if (!tx.isStaleReadCheck() || readTransactionId(tx.getBeginSequence()) != readInTransaction)
+    if (readTransactionId(tx.getBeginSequence()) != readInTransaction)
       return;
     final Binary reloaded = buffer;
     if (reloaded == null)
       return;
-    final int offset = contentChangeOffset();
-    final int length = readImage.size() - offset;
-    if (length != reloaded.size() - offset || !readImage.isSameRegionAs(offset, reloaded, offset, length))
+    if (!hasSameContent(readImage, reloaded))
       readInTransaction = STALE_READ - readInTransaction;
+  }
+
+  /**
+   * Marks {@code copy}, the copy of this record the transaction wrote, as based on a stale read when this instance was read in the
+   * same transaction and holds other content than the one the copy was built from: a concurrent commit changed the record between
+   * the two reads (issue #15831). The mark {@code modify()} leaves tells only about the instance the copy was made of. Nothing to
+   * mark once the transaction assigned a property to the copy: the write that did it looked at the content it built on.
+   */
+  public void markCopyBuiltOnNewerRead(final MutableDocument copy) {
+    if (copy.isBasedOnStaleRead() || copy.arePropertiesAssigned() || !readInCurrentTransaction())
+      return;
+    final Binary read = buffer;
+    final Binary base = copy.getBuffer();
+    if (read != null && base != null && read != base && !hasSameContent(read, base))
+      copy.markBasedOnStaleRead();
+  }
+
+  /** Whether the two images hold the same content a write may be computed from, see {@link #contentChangeOffset()}. */
+  private boolean hasSameContent(final Binary a, final Binary b) {
+    final int offset = contentChangeOffset();
+    final int length = a.size() - offset;
+    return length == b.size() - offset && a.isSameRegionAs(offset, b, offset, length);
   }
 
   /**

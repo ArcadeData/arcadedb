@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.executor;
 
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -52,12 +54,14 @@ import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.CSRCountStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -164,7 +168,7 @@ public class CypherExecutionPlan {
    * for every outer row as before.
    */
   private static final Set<Class<? extends AbstractExecutionStep>> RE_RUNNABLE_STEPS = Set.of(
-      MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class,
+      MatchNodeStep.class, MatchRelationshipStep.class, ZeroLengthPathStep.class, AcyclicPathCheckStep.class,
       OptionalMatchStep.class, FilterPropertiesStep.class, UnwindStep.class, WithStep.class, ProjectReturnStep.class,
       VariableProjectionStep.class, AggregationStep.class, GroupByAggregationStep.class, OrderByStep.class, SkipStep.class,
       LimitStep.class, FinalProjectionStep.class, SeededBindingsStep.class);
@@ -781,6 +785,11 @@ public class CypherExecutionPlan {
     context.setGraphViewPins(pins != null ? pins : new GraphViewPins());
   }
 
+  /** Whether the plan holds the optimizer's plans of runs of MATCH clauses, which steps of the chain run (#15769). */
+  private boolean hasSegmentPlans() {
+    return physicalPlan != null && physicalPlan.hasSegments();
+  }
+
   private boolean canUseOptimizedPhysicalPlan() {
     return physicalPlan != null && physicalPlan.getRootOperator() != null
         && !statement.hasUnwindBeforeMatch() && !statement.hasSubquery()
@@ -852,6 +861,7 @@ public class CypherExecutionPlan {
         for (int i = 0; i < branches.size(); i++) {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branches.get(i), parameters, configuration, null,
               expressionEvaluator).withSeedGlobalToBody(seedGlobalToBody);
+          CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.SEEDED_UNION_BRANCH, branches.get(i));
           branchPlan.setEnclosingSelection(branchEnclosingSelections != null ? branchEnclosingSelections[i] : enclosingSelection);
           plans.add(branchPlan);
         }
@@ -1295,6 +1305,7 @@ public class CypherExecutionPlan {
   private void setupFunctionResolver(final BasicCommandContext context) {
     // A read-only statement cannot change what an unindexed chained MATCH re-reads, so it may answer from a snapshot (issue #8695)
     context.setVariable(MatchNodeStep.READ_ONLY_STATEMENT_KEY, statement.isReadOnly());
+    context.setVariable(MatchNodeStep.STATEMENT_KEY, statement);
     if (expressionEvaluator != null)
       installFunctionResolver(context, expressionEvaluator.getFunctionFactory());
   }
@@ -1388,6 +1399,10 @@ public class CypherExecutionPlan {
           appendPlanBuildFailure(explainOutput, stepsFailure);
         }
       }
+    } else if (countPushDown == null && hasSegmentPlans()) {
+      // The optimizer planned some runs of MATCH clauses on their own (#15769): each is a step of the chain, which shows its plan
+      explainOutput.append("Using Cost-Based Query Optimizer for runs of MATCH clauses\n\n");
+      describedSteps = appendPlanDescription(explainOutput);
     } else if (isUnion()) {
       // A UNION has no plan of its own to be optimized or not: the planner leaves its physicalPlan null and plans
       // each branch on its own, so a branch below can perfectly well be the optimizer's while the union is not.
@@ -1794,7 +1809,8 @@ public class CypherExecutionPlan {
       if (!countPushedDown)
         appendStepsAfterTheOptimizedMatch(profileOutput, executionSteps);
     } else if (!countPushedDown) {
-      profileOutput.append("\nExecution Plan (Traditional):\n");
+      profileOutput.append(hasSegmentPlans() ? "\nExecution Plan (Cost-Based Optimizer for runs of MATCH clauses):\n" :
+          "\nExecution Plan (Traditional):\n");
       if (rootStep != null)
         appendStepChain(profileOutput, rootStep);
       else
@@ -1920,7 +1936,7 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * The step that executes the physical operators of the optimized MATCH. A label scan at the root of the operators can
+   * The step that executes the physical operators of the optimized MATCH. A label scan or a scan of relationship types at the root of the operators can
    * also hand its rows to an aggregation that consumes them in the workers of a parallel scan (issue #8797).
    */
   private final class OptimizedMatchStep extends AbstractExecutionStep implements ParallelRowSource {
@@ -1984,6 +2000,8 @@ public class CypherExecutionPlan {
       final PhysicalOperator root = physicalPlan.getRootOperator();
       if (root instanceof NodeByLabelScan scan)
         return scan.getVariable();
+      if (root instanceof EdgeTypeScan scan)
+        return scan.parallelVariable();
       // An adaptive range scan that may give way to a label scan, which then runs in the workers (issue #11873)
       return root instanceof NodeIndexRangeScan rangeScan && rangeScan.mayServeInParallel() ? rangeScan.getVariable() : null;
     }
@@ -1996,6 +2014,8 @@ public class CypherExecutionPlan {
       final PhysicalOperator root = physicalPlan.getRootOperator();
       if (root instanceof NodeByLabelScan scan)
         return scan.planParallelRows(ctx, filters);
+      if (root instanceof EdgeTypeScan scan)
+        return scan.newStep(ctx).planParallelRows(ctx, filters);
       // A range read to decide and then served sequentially hands this step the rows that serve it, so the range is read
       // once (issue #13761); close() closes them whether or not they were pulled
       return root instanceof NodeIndexRangeScan rangeScan ?
@@ -2363,6 +2383,7 @@ public class CypherExecutionPlan {
       else {
         final CypherExecutionPlan foldedPlan = new CypherExecutionPlan(database, foldedStatement, parameters, configuration, null,
             expressionEvaluator);
+        CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.FOLDED_COUNT, foldedStatement);
         foldedPlan.pipelinePlan = this;
         folded = Optional.of(foldedPlan);
       }
@@ -2408,6 +2429,7 @@ public class CypherExecutionPlan {
     for (final CypherStatement part : parts) {
       final CypherExecutionPlan partPlan = new CypherExecutionPlan(database, part, parameters, configuration, null,
           expressionEvaluator);
+      CypherPlanningObserver.notifyPlannedWithoutGate(GatelessPlan.DISCONNECTED_COUNT_PART, part);
       counted.add(new ProductCountStep.Part() {
         @Override
         public long count(final CommandContext ctx) {
@@ -2725,6 +2747,10 @@ public class CypherExecutionPlan {
     if (anchor.isIdSeek())
       return true;
     final LogicalNode node = anchor.getNode();
+    // the indexes of every type (#15730), weighed against every vertex the user may read: one that walks a type is no seek
+    if (anchor.isMultiTypeSeek())
+      return anchor.getMultiTypeSeek().walked() == 0
+          && Math.max(1L, anchor.getEstimatedCardinality()) * SELECTIVE_ANCHOR_LABEL_SHARE < statistics.getReadableVertexCardinality();
     final long labelVertices = statistics.getMatchingVertexCardinality(node.getLabels(), node.isLabelDisjunction());
     if (!anchor.isRangeScan()) {
       final long rows = Math.max(1L, anchor.getEstimatedCardinality());

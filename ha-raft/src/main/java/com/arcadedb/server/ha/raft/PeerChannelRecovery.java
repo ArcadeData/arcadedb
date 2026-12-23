@@ -154,7 +154,7 @@ final class PeerChannelRecovery {
       // TODO (#4728): this resyncs EVERY non-reserved database on the follower. When a cluster hosts
       // many databases and only one is stuck, this forces unnecessary full snapshots of the others.
       // A per-database stall signal would let us scope the resync; acceptable as a first pass.
-      for (final String dbName : ha.arcadeServer.getDatabaseNames()) {
+      for (final String dbName : ha.arcadeServer.getOpenOrIdleDatabaseNames()) {
         // Re-check leadership on each iteration: the outer guard ran before this task was queued, and
         // leadership may have moved since. A resync request from a non-leader is harmless (the
         // follower rejects it) but would log spurious warnings, so stop early instead.

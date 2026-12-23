@@ -424,12 +424,11 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * {@code delete backup <database> <fileName>}.
+   * {@code delete backup <database> <fileName>}. Both the database name and the file name can hold spaces, see
+   * {@link #endOfBackupDatabaseName}.
    */
   private ExecutionResponse deleteBackup(final String args) {
-    final int space = args.indexOf(' ');
-    if (space <= 0)
-      throw new BackupRefusedException("Usage: delete backup <database> <fileName>");
+    final int space = endOfBackupDatabaseName(args, "Usage: delete backup <database> <fileName>");
 
     final String databaseName = args.substring(0, space).trim();
     final String fileName = args.substring(space + 1).trim();
@@ -532,7 +531,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * choice of progress sink.
    */
   private ExecutionResponse restoreDatabase(final String args, final HttpServerExchange exchange) {
-    final int space = args.indexOf(' ');
+    final int space = endOfNameBeforeUrl(args);
     if (space <= 0)
       throw new BackupRefusedException("Usage: restore database <name> <url>");
 
@@ -569,18 +568,20 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
 
     final String head = args.substring(0, asIdx).trim();
     final String targetDatabase = args.substring(asIdx + 4).trim();
-    final int space = head.indexOf(' ');
-    if (space <= 0 || targetDatabase.isEmpty())
-      throw new BackupRefusedException("Usage: restore backup <database> <fileName> as <targetDatabase>");
-
-    final String databaseName = head.substring(0, space).trim();
-    final String fileName = head.substring(space + 1).trim();
-    if (databaseName.isEmpty() || fileName.isEmpty())
+    if (head.indexOf(' ') <= 0 || targetDatabase.isEmpty())
       throw new BackupRefusedException("Usage: restore backup <database> <fileName> as <targetDatabase>");
 
     final boolean overwrite = payload.getBoolean("overwrite", false);
 
     checkServerIsLeaderIfInHA();
+
+    // After the leader gate: the archives that tell the database name from the file name are the leader's (issue #15762)
+    final int space = endOfBackupDatabaseName(head, "Usage: restore backup <database> <fileName> as <targetDatabase>");
+    final String databaseName = head.substring(0, space).trim();
+    final String fileName = head.substring(space + 1).trim();
+    if (databaseName.isEmpty() || fileName.isEmpty())
+      throw new BackupRefusedException("Usage: restore backup <database> <fileName> as <targetDatabase>");
+
     Metrics.counter("http.restore-backup").increment();
 
     return streamOrRun(exchange, targetDatabase + " restored successfully",
@@ -588,10 +589,88 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
   }
 
   /**
-   * Deletes a single backup file from the configured auto-backup directory. The file name is
-   * validated and resolved server-side to prevent path traversal. Format:
-   * {@code delete backup <database> <fileName>}.
+   * Where the database name of {@code <database> <fileName>} ends, for {@code delete backup} and {@code restore backup}
+   * (issue #15762).
+   * <p>
+   * The command grammar has no quoting and both parts can hold a space: {@code create database} accepts one, {@code trigger
+   * backup} names its archive {@code <database>-backup-<timestamp>.zip}, and the SQL {@code BACKUP DATABASE} statement lets the
+   * caller choose the name. No position of the split is right for every command, so the archives decide: the name ends at the
+   * space where what follows is an archive of what precedes, as {@link ServerControlPlane#resolveBackupFile} resolves it, with
+   * its checks of both names.
+   * <p>
+   * With one space there is nothing to decide. When no split names an archive the first space is returned, so the command is
+   * refused with the message it always had. When more than one does, the command is refused: {@code delete backup} must not
+   * guess which archive to remove, and {@code restore backup} which one to restore. The gRPC RPCs take the two names apart
+   * and reach either.
+   *
+   * @return the index of the space that ends the database name
+   *
+   * @throws BackupRefusedException with {@code usage} when there is no space, or when the command is ambiguous
    */
+  private int endOfBackupDatabaseName(final String args, final String usage) {
+    final int first = args.indexOf(' ');
+    if (first <= 0)
+      throw new BackupRefusedException(usage);
+
+    if (args.indexOf(' ', first + 1) == -1)
+      return first;
+
+    // A run of spaces is one place to split at: the names are trimmed
+    int found = -1;
+    for (int space = first; space > -1; space = args.indexOf(' ', space + 1))
+      if (args.charAt(space - 1) != ' ' && isBackupOf(args, space)) {
+        if (found > -1)
+          throw new BackupRefusedException("Ambiguous database and backup file names: both '" + args.substring(0, found).trim()
+              + "' and '" + args.substring(0, space).trim() + "' have such a backup file");
+        found = space;
+      }
+
+    return found > -1 ? found : first;
+  }
+
+  /** Whether what follows the space at {@code space} is a backup archive of the database named by what precedes it. */
+  private boolean isBackupOf(final String args, final int space) {
+    final String databaseName = args.substring(0, space).trim();
+    final String fileName = args.substring(space + 1).trim();
+    if (databaseName.isEmpty() || fileName.isEmpty())
+      return false;
+
+    try {
+      controlPlane.resolveBackupFile(databaseName, fileName);
+      return true;
+    } catch (final IllegalArgumentException e) {
+      // Not a database name, not an archive name, or no such archive: not the split
+      return false;
+    }
+  }
+
+  /**
+   * Where the database name of {@code <name> <url>} ends, for {@code restore database} and {@code import database}
+   * (issue #15762).
+   * <p>
+   * The command grammar has no quoting, and {@code create database} accepts a name with a space, so the first space is not
+   * the end of the name. A database name holds no {@code /} and no {@code \}, and a URL or a path nearly always does: the
+   * name ends at the last space before the first of them, which is the space before the URL scheme or the path. What follows
+   * it can hold spaces too, as a local path may when the server allows local URLs. Without any separator the name ends at
+   * the last space.
+   * <p>
+   * When no space precedes the first separator, the name is taken up to the first space as it always was, so a name that
+   * holds a separator is still refused as an invalid name by {@link ServerControlPlane}.
+   *
+   * @return the index of the space that ends the name, or -1 when there is none
+   */
+  static int endOfNameBeforeUrl(final String args) {
+    int separator = -1;
+    for (int i = 0; i < args.length() && separator == -1; i++) {
+      final char c = args.charAt(i);
+      if (c == '/' || c == '\\')
+        separator = i;
+    }
+
+    final int space = separator == -1 ? args.lastIndexOf(' ') : args.lastIndexOf(' ', separator);
+    return space > 0 ? space : args.indexOf(' ');
+  }
+
   /**
    * Returns true when {@code host} resolves to (or is) an address in a range that must not be reached
    * from a client-supplied restore/import URL.
@@ -612,7 +691,7 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * {@code ImportDatabase} RPC (issue #7308).
    */
   private ExecutionResponse importDatabase(final String args, final HttpServerExchange exchange) {
-    final int space = args.indexOf(' ');
+    final int space = endOfNameBeforeUrl(args);
     if (space <= 0)
       throw new IllegalArgumentException("Usage: import database <name> <url>");
 
@@ -723,10 +802,13 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
    * The bounded {@code exception} class name is emitted in EVERY mode, exactly as
    * {@code AbstractServerHttpHandler.buildErrorBody} emits it: it is what tells a client WHICH failure this was,
    * and it carries no free-form text.
+   * <p>
+   * WHICH failure is {@link #reportedFailure}'s to say, so the event names the one the JSON error body names for the
+   * same failure (issue #15761).
    */
-  private JSONObject errorEvent(final RuntimeException e) {
+  JSONObject errorEvent(final RuntimeException e) {
     final JSONObject event = new JSONObject().put("status", "error");
-    final Throwable reported = e.getCause() != null ? e.getCause() : e;
+    final Throwable reported = reportedFailure(e);
     event.put("exception", reported.getClass().getName());
     final boolean conceal = isProductionMode();
     if (conceal)
@@ -740,19 +822,40 @@ public class PostServerCommandHandler extends AbstractServerHttpHandler {
       LogManager.instance().log(this, getInternalErrorLogLevel(),
           "Error on a control-plane operation, concealed from the client in production mode", e);
 
-    event.put("message", conceal ? ArcadeDBServer.CONCEALED_ERROR_MESSAGE : failureMessage(e));
+    event.put("message", conceal ? ArcadeDBServer.CONCEALED_ERROR_MESSAGE : failureMessage(e, reported));
     return event;
   }
 
   /**
-   * The message an SSE {@code error} frame carries outside production mode. The control plane wraps a failure
-   * raised inside the restore or import machinery in a {@link CommandExecutionException}, so the cause is the one
-   * that names what actually went wrong - the same message the pre-#7308 handler read straight off
-   * the {@code InvocationTargetException}.
+   * The throwable an SSE {@code error} frame names for a failure of a streamed restore or import.
+   * <p>
+   * It is the one {@link #classifyError} reports for the same failure answered with a status code, whenever a mapping
+   * recognises the failure. The frame used to name the CAUSE of whatever was raised, which is wrong when the raised
+   * exception is the one that carries the meaning: a restore the majority committed, whose last member did not confirm
+   * in time, is a {@code TransactionCommittedRemotelyException} subtype caused by a {@code TimeoutException}. The
+   * buffered request was answered 409 "committed cluster-wide - do not retry" and the streamed one read as a timeout,
+   * with nothing else to go by in production mode, where the message is concealed (issue #15761).
+   * <p>
+   * A failure no mapping recognises - the generic 500 - keeps naming its cause. The control plane wraps what the
+   * restore or import machinery raised in a {@link CommandExecutionException} that says only "Error restoring
+   * database", so the cause is the one that names what actually went wrong - the same failure the pre-#7308 handler
+   * read straight off the {@code InvocationTargetException}. The status is the test because it is what
+   * {@code classifyError} itself looks through a wrapper for.
    */
-  private static String failureMessage(final RuntimeException e) {
-    final Throwable cause = e.getCause();
-    return cause != null && cause.getMessage() != null ? cause.getMessage() : e.getMessage();
+  private Throwable reportedFailure(final RuntimeException e) {
+    final ErrorClassification classification = classifyError(e);
+    if (classification.status() != 500 && classification.reported() != null)
+      return classification.reported();
+    return e.getCause() != null ? e.getCause() : e;
+  }
+
+  /**
+   * The message an SSE {@code error} frame carries outside production mode: the one of the failure the frame names
+   * ({@link #reportedFailure}), so the two fields describe the same failure, or the raised exception's own when that
+   * one has none.
+   */
+  private static String failureMessage(final RuntimeException e, final Throwable reported) {
+    return reported.getMessage() != null ? reported.getMessage() : e.getMessage();
   }
 
   /**

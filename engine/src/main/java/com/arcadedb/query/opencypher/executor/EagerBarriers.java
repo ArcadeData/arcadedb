@@ -229,14 +229,15 @@ final class EagerBarriers {
    * @param segmentMatchClauses the MATCH clause(s) of the segment feeding the DELETE (the ones since the last WITH)
    * @param segmentRowSources   the UNWIND, LOAD CSV, CALL and CALL subquery clauses of that segment
    * @param rowsMayRepeatBefore see {@link #rowsMayRepeatAfter}
+   * @param readAgainBefore     see {@link #relationshipsMayBeReadAgainAfter}
    */
   static boolean deleteNeedsEagerReRead(final DeleteClause deleteClause, final List<MatchClause> segmentMatchClauses,
-      final List<ClauseEntry> segmentRowSources, final boolean rowsMayRepeatBefore) {
+      final List<ClauseEntry> segmentRowSources, final boolean rowsMayRepeatBefore, final boolean readAgainBefore) {
     if (deleteClause.isEmpty())
       return false;
     if (!deleteClause.isDetach() && deletesOnlyMatchedNodes(deleteClause, segmentMatchClauses))
       return false;
-    return relationshipsMayBeReadAgain(segmentMatchClauses, segmentRowSources, rowsMayRepeatBefore);
+    return relationshipsMayBeReadAgain(segmentMatchClauses, segmentRowSources, rowsMayRepeatBefore, readAgainBefore);
   }
 
   /**
@@ -257,6 +258,9 @@ final class EagerBarriers {
    *   <li>an UNWIND, LOAD CSV, CALL or CALL subquery in the segment, or rows of an earlier segment that may repeat
    *       ({@link #rowsMayRepeatAfter}): the expansion starts again for each of their rows.</li>
    * </ul>
+   * An earlier segment that meets one of them, and that no WITH has read to the end since, is still producing the rows this one
+   * hands over, so it holds as well when the segment itself has no relationship pattern (issue #15817).
+   * <p>
    * What stays streaming is the segment that is one relationship pattern of one direction, fed by the scan the MATCH starts from
    * and by nothing else: it reaches each relationship once, so it holds no row in memory, which is what a bulk
    * {@code MATCH ()-[r:T]->() DELETE r} is. The rows an eager read holds are bounded by the operation heap limit, as for the
@@ -270,9 +274,12 @@ final class EagerBarriers {
    * @param segmentMatchClauses the MATCH clause(s) of the segment feeding the write clause (the ones since the last WITH)
    * @param segmentRowSources   the UNWIND, LOAD CSV, CALL and CALL subquery clauses of that segment
    * @param rowsMayRepeatBefore see {@link #rowsMayRepeatAfter}
+   * @param readAgainBefore     see {@link #relationshipsMayBeReadAgainAfter}
    */
   static boolean relationshipsMayBeReadAgain(final List<MatchClause> segmentMatchClauses, final List<ClauseEntry> segmentRowSources,
-      final boolean rowsMayRepeatBefore) {
+      final boolean rowsMayRepeatBefore, final boolean readAgainBefore) {
+    if (readAgainBefore)
+      return true;
     if (!MatchClause.hasRelationshipPatterns(segmentMatchClauses))
       return false;
     return rowsMayRepeatBefore || !segmentRowSources.isEmpty() || MatchClause.countRelationshipPatterns(segmentMatchClauses) > 1
@@ -285,21 +292,52 @@ final class EagerBarriers {
    * #13673, the node form of #12521): {@code UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x}
    * answered 100 rows, one pull batch, instead of 200. It holds when the MATCH runs again for each row of something ahead of it:
    * an UNWIND, LOAD CSV, CALL or CALL subquery of the segment, rows of an earlier segment that may repeat
-   * ({@link #rowsMayRepeatAfter}), or an earlier MATCH clause of the segment.
+   * ({@link #rowsMayRepeatAfter}), or an earlier MATCH clause of the segment. It holds as well when that MATCH is in an earlier
+   * segment whose rows still reach this one as they are produced (issue #15817): {@code UNWIND range(1, 250) AS k MATCH (n:T {id:
+   * k % 7}) WITH n, k DELETE n RETURN k} answered 200 rows, since the WITH does not wait for the MATCH of the rows after them.
    * <p>
    * A DELETE fed by such a MATCH deletes its nodes once its input is used up ({@code DeleteStep.delayDelete}), which holds one
    * primitive entry per node rather than every row. A single MATCH fed by nothing but its own scan reaches each node once and
-   * stays on the plain streaming path.
+   * stays on the plain streaming path. A FOREACH and a CALL subquery that delete per row read their rows first instead.
    *
-   * @param segmentMatchClauses the MATCH clause(s) of the segment feeding the DELETE (the ones since the last WITH)
+   * @param segmentMatchClauses the MATCH clause(s) of the segment feeding the write clause (the ones since the last WITH)
    * @param segmentRowSources   the UNWIND, LOAD CSV, CALL and CALL subquery clauses of that segment
    * @param rowsMayRepeatBefore see {@link #rowsMayRepeatAfter}
+   * @param readAgainBefore     see {@link #nodesMayBeReadAgainAfter}
    */
-  static boolean nodesMayBeReadAgain(final DeleteClause deleteClause, final List<MatchClause> segmentMatchClauses,
-      final List<ClauseEntry> segmentRowSources, final boolean rowsMayRepeatBefore) {
-    if (deleteClause.isEmpty() || segmentMatchClauses.isEmpty())
+  static boolean nodesMayBeReadAgain(final List<MatchClause> segmentMatchClauses, final List<ClauseEntry> segmentRowSources,
+      final boolean rowsMayRepeatBefore, final boolean readAgainBefore) {
+    if (readAgainBefore)
+      return true;
+    if (segmentMatchClauses.isEmpty())
       return false;
     return rowsMayRepeatBefore || !segmentRowSources.isEmpty() || segmentMatchClauses.size() > 1;
+  }
+
+  /**
+   * Carries {@link #nodesMayBeReadAgain} across a WITH that closes the segment {@code closingSegment} (issue #15817): a WITH that
+   * forwards rows one at a time leaves the MATCH behind it still to run for the rows after them, so a delete in a later segment
+   * takes the node away from it, under whatever name the WITH gives the node. A WITH that aggregates or sorts reads it to the end
+   * first ({@link #readsInputToTheEnd}). What makes the rows of a segment repeat is not enough on its own: a {@code MATCH (n)
+   * WITH n DELETE n} binds each node once and keeps streaming. Call it with the {@code rowsMayRepeatBefore} of the closing
+   * segment, before {@link #rowsMayRepeatAfter} updates it and {@link #closeMatchSegment} clears the segment.
+   */
+  static boolean nodesMayBeReadAgainAfter(final WithClause withClause, final List<MatchClause> closingSegment,
+      final List<ClauseEntry> closingRowSources, final boolean rowsMayRepeatBefore, final boolean readAgainBefore) {
+    return !readsInputToTheEnd(withClause)
+        && nodesMayBeReadAgain(closingSegment, closingRowSources, rowsMayRepeatBefore, readAgainBefore);
+  }
+
+  /** Carries {@link #relationshipsMayBeReadAgain} across a WITH, on the terms of {@link #nodesMayBeReadAgainAfter}. */
+  static boolean relationshipsMayBeReadAgainAfter(final WithClause withClause, final List<MatchClause> closingSegment,
+      final List<ClauseEntry> closingRowSources, final boolean rowsMayRepeatBefore, final boolean readAgainBefore) {
+    return !readsInputToTheEnd(withClause)
+        && relationshipsMayBeReadAgain(closingSegment, closingRowSources, rowsMayRepeatBefore, readAgainBefore);
+  }
+
+  /** True when the WITH aggregates or sorts, and so reads every row before it emits its first one. */
+  private static boolean readsInputToTheEnd(final WithClause withClause) {
+    return withClause.hasAggregations() || withClause.getOrderByClause() != null;
   }
 
   /**
@@ -335,8 +373,7 @@ final class EagerBarriers {
    */
   static boolean relationshipsWalkedAfter(final WithClause withClause, final List<MatchClause> closingSegment,
       final boolean walkedBefore) {
-    return !withClause.hasAggregations() && withClause.getOrderByClause() == null
-        && relationshipsWalked(closingSegment, walkedBefore);
+    return !readsInputToTheEnd(withClause) && relationshipsWalked(closingSegment, walkedBefore);
   }
 
   /**
@@ -365,7 +402,7 @@ final class EagerBarriers {
    * {@link #relationshipsWalkedAfter}).
    */
   static boolean subqueryReadsGraphPerRowAfter(final WithClause withClause, final boolean readsBefore) {
-    return readsBefore && !withClause.hasAggregations() && withClause.getOrderByClause() == null;
+    return readsBefore && !readsInputToTheEnd(withClause);
   }
 
   /** Whether every target of the DELETE is, by its plain name, a relationship variable bound by the given MATCH clause(s). */

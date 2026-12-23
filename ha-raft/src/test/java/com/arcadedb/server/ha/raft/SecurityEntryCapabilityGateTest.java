@@ -98,7 +98,7 @@ class SecurityEntryCapabilityGateTest {
         PeerCapabilities.SECURITY_PRECONDITION, PeerCapabilities.TX_PREPARED_AT_INDEX,
         PeerCapabilities.SCHEMA_FILE_RENAMES, PeerCapabilities.DATABASE_CONFIGURATION_ENTRY,
         PeerCapabilities.TX_FULLTEXT_CORPUS_DELTAS, PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, PeerCapabilities.RESTORE_FENCE,
-        PeerCapabilities.TYPE_MODIFIER);
+        PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, PeerCapabilities.TYPE_MODIFIER);
   }
 
   // -------------------------------------------------------------------------------------------------------

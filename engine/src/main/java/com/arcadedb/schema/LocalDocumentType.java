@@ -56,6 +56,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
@@ -1114,16 +1115,62 @@ public class LocalDocumentType implements DocumentType {
    */
   private void moveFilesAndPublish(final DatabaseInternal database, final String oldName, final String newName) {
     PageManager.INSTANCE.waitAllPagesOfDatabaseAreFlushed(database);
+    FailPoints.hit(FailPoints.TYPE_RENAME_BEFORE_FRAME);
 
     schema.recordFileChanges(() -> {
+      // AGAIN UNDER THE WRITE LOCK, BEFORE A FILE MOVES: A TRUNCATE MAY HAVE CLAIMED AND DROPPED SINCE THE CHECK BEFORE THE FRAME (#14339)
+      schema.checkNoTruncateRunningOn(this, newName);
       final FileManager fileManager = database.getFileManager();
       final Map<Integer, String> componentNamesBefore = componentNamesOfFiles(fileManager);
+      publishDropsInTheWayOfRename(oldName, newName, componentNamesBefore.values());
       // the files move under the new name, the stripe pool with them, found by name: the bucket maps are rebuilt (issue #10247)
       schema.bucketMembershipChanged();
-      renameFiles(newName);
+      // THE MOVES ARE LISTED ON DISK BEFORE THE FIRST OF THEM, AND NO SCHEMA IS SAVED BEFORE THE LAST (ISSUE #15775): A CRASH IN BETWEEN
+      // LEFT THE SCHEMA NAMING FILES THAT HAD MOVED, OR, SAVED ONCE THE DOCUMENT PART HAD MOVED, FILES THAT HAD NOT MOVED YET
+      announceFileMoves(oldName, newName, componentNamesBefore);
+      try {
+        schema.runPostponingSaves(() -> renameFiles(newName));
+      } finally {
+        schema.endAnnouncedRenames();
+      }
+      FailPoints.hit(FailPoints.TYPE_RENAME_BEFORE_SAVE);
+      // THE SAVE THE DOCUMENT PART ASKED FOR, NOW THAT EVERY FILE CARRIES ITS NEW NAME
+      schema.saveConfiguration();
       publishRename(fileManager, oldName, newName, componentNamesBefore);
       return null;
     });
+  }
+
+  /**
+   * Publishes the drop of a type of the new name made earlier in the same schema change, before a file takes the name of one of its
+   * files (issue #14339): the schema on disk still describes the dropped type, and a crash would open it on the files of this one, or
+   * find two files for one component and not open at all. {@link LocalTimeSeriesType} does it for the files of its engine.
+   */
+  private void publishDropsInTheWayOfRename(final String oldName, final String newName, final Collection<String> componentNames) {
+    for (final String componentName : componentNames) {
+      final String target = LocalSchema.rebaseComponentName(componentName, oldName, newName, schema.getEncoding());
+      if (target != null)
+        schema.publishDropsInTheWayOf(target);
+    }
+  }
+
+  /**
+   * Lists the moves the rename is about to make in the manifest of renamed files, in one write (issue #15775): every file whose
+   * component name is built from the name of the type. A file the rename moves that is not among them is listed by its own move.
+   */
+  private void announceFileMoves(final String oldName, final String newName, final Map<Integer, String> componentNames) {
+    final Map<Integer, String> newComponentNames = new LinkedHashMap<>();
+    for (final Map.Entry<Integer, String> component : componentNames.entrySet()) {
+      final String target = LocalSchema.rebaseComponentName(component.getValue(), oldName, newName, schema.getEncoding());
+      if (target != null)
+        newComponentNames.put(component.getKey(), target);
+    }
+    try {
+      schema.announceComponentRenames(newComponentNames);
+    } catch (final IOException e) {
+      throw new SchemaException("Cannot rename type '" + oldName + "' to '" + newName
+          + "': the manifest of the files to move could not be written. Nothing was changed", e);
+    }
   }
 
   /**

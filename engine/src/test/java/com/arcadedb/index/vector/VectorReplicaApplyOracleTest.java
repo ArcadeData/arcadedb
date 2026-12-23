@@ -44,9 +44,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -58,6 +60,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 /**
@@ -247,6 +250,45 @@ class VectorReplicaApplyOracleTest extends TestHelper {
     return answer;
   }
 
+  /**
+   * The vector ids the build of the current graph left unreachable. The index re-queues them into its delta buffer on purpose (issue
+   * #7190), and which ones they are is up to each build: the graph is built in parallel, so two nodes that hold the same vectors may
+   * leave out different ones.
+   */
+  private static Set<Integer> unreachableIdsOf(final LSMVectorIndex index) {
+    final Set<Integer> ids = new HashSet<>();
+    final int[] unreachable = index.graphUnreachableOrdinalsForTest();
+    if (unreachable != null) {
+      final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
+      for (final int ordinal : unreachable)
+        ids.add(ordinalToVectorId[ordinal]);
+    }
+    return ids;
+  }
+
+  /** the entries of the delta buffer as "id=record", ordered by id, without those of {@code excludedIds} */
+  private static List<String> bufferedEntriesWithout(final LSMVectorIndex index, final Set<Integer> excludedIds) {
+    return index.deltaBuffer().deltaEntries().stream().filter(e -> !excludedIds.contains(e.vectorId))
+        .sorted(Comparator.comparingInt(e -> e.vectorId)).map(e -> e.vectorId + "=" + e.rid).toList();
+  }
+
+  /** puts the index in the state of a build that left the node of {@code rid} unreachable, which no data set can ask of a build */
+  private static void orphan(final LSMVectorIndex index, final RID rid) throws Exception {
+    final int[] unreachable = index.graphUnreachableOrdinalsForTest();
+    final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
+    for (final int ordinal : unreachable)
+      if (rid.equals(index.residentLocationsForTest().getRid(ordinalToVectorId[ordinal])))
+        return; // the build did it already
+
+    final int ordinal = index.requeueIntoDeltaBufferForTest(rid);
+    assertThat(ordinal).as("%s is in the graph", rid).isNotNegative();
+    final int[] extended = Arrays.copyOf(unreachable, unreachable.length + 1);
+    extended[unreachable.length] = ordinal;
+    final Field field = LSMVectorIndex.class.getDeclaredField("graphUnreachableOrdinals");
+    field.setAccessible(true);
+    field.set(index, extended);
+  }
+
   /** the follower holds what the leader holds: counters, id allocator, and the location of every id and every record */
   private void assertFollowerHoldsWhatTheLeaderHolds(final String where, final boolean counters) {
     final LSMVectorIndex[] leaders = indexes(database);
@@ -258,9 +300,14 @@ class VectorReplicaApplyOracleTest extends TestHelper {
       if (counters) {
         final Map<String, Long> ls = l.getStats();
         final Map<String, Long> fs = f.getStats();
-        for (final String counter : List.of("activeVectors", "deletedVectors", "totalVectors", "deltaVectorsCount", "mutationsSinceRebuild",
-            "graphState"))
+        for (final String counter : List.of("activeVectors", "deletedVectors", "totalVectors", "mutationsSinceRebuild", "graphState"))
           assertThat(fs.get(counter)).as("%s: %s of bucket index %d", where, counter, b).isEqualTo(ls.get(counter));
+
+        // Not deltaVectorsCount: it counts the nodes the build of each node left unreachable too, and the two builds differ (#15847)
+        final Set<Integer> orphans = unreachableIdsOf(l);
+        orphans.addAll(unreachableIdsOf(f));
+        assertThat(bufferedEntriesWithout(f, orphans)).as("%s: written vectors in the delta buffer of bucket index %d", where, b)
+            .isEqualTo(bufferedEntriesWithout(l, orphans));
       }
       final VectorLocationIndex ll = l.residentLocationsForTest();
       final VectorLocationIndex fl = f.residentLocationsForTest();
@@ -389,6 +436,35 @@ class VectorReplicaApplyOracleTest extends TestHelper {
     assertFollowerAnswersLikeTheModel("after the follower restarted");
   }
 
+  /**
+   * Issue #15847: the leader and the follower each build their own graph, and a build may leave nodes unreachable, which wait in the
+   * delta buffer of that node only. That is no difference in what was replicated, also once such a record is deleted or rewritten,
+   * while a written vector missing from the follower's buffer still is.
+   */
+  @Test
+  void theNodesEachBuildLeavesUnreachableAreNoDifferenceButAMissingWriteIs() throws Exception {
+    start("NONE", 1);
+    final LSMVectorIndex f = indexes(follower)[0];
+    for (final int row : new int[] { 0, 10, 100 })
+      orphan(indexes(database)[0], graphRids.get(row));
+    orphan(f, graphRids.get(200));
+    assertFollower("after builds that left different nodes unreachable");
+
+    commitAndReplicate(() -> {
+      for (int i = 0; i < 12; i++)
+        buffered.add(insert());
+      delete(graphRids.get(0));
+      rewrite(graphRids.get(10));
+      rewrite(graphRids.get(200));
+    });
+    assertFollower("after writes on the unreachable nodes");
+
+    final int written = f.residentLocationsForTest().getVectorIdsForRid(buffered.get(5))[0];
+    assertThat(f.deltaBuffer().takeDeltaEntry(written)).as("precondition: the replicated row waits in the buffer").isNotNull();
+    assertThatThrownBy(() -> assertFollowerHoldsWhatTheLeaderHolds("after a lost entry", true)).isInstanceOf(AssertionError.class)
+        .hasMessageContaining("after a lost entry: written vectors in the delta buffer").hasMessageContaining(written + "=");
+  }
+
   /** records of which every second one carries a vector, so a rebuild finds fewer vectors in the pages than records in the bucket and scans them */
   private void loadHalfVectors() {
     commitAndReplicate(() -> {
@@ -450,6 +526,9 @@ class VectorReplicaApplyOracleTest extends TestHelper {
     final LSMVectorIndex f = indexes(follower)[0];
     assertThat(f.getStats().get("graphState")).as("precondition: the graph is IMMUTABLE (1)").isEqualTo(1L);
     assertThat(f.getStats().get("mutationsSinceRebuild")).as("precondition: the build paid every write off").isZero();
+    // the nodes the build left unreachable, if any (#15847)
+    final List<String> bufferedByTheBuild = bufferedEntriesWithout(f, Set.of());
+    assertThat(PendingDeltaVectors.of(f)).as("precondition: no write waits in the delta buffer").isZero();
 
     for (int page = 0; page < f.getTotalPages(); page++) {
       final ImmutablePage image = follower.getPageManager().getImmutablePage(new PageId(follower, f.getFileId(), page), f.getPageSize(),
@@ -459,7 +538,7 @@ class VectorReplicaApplyOracleTest extends TestHelper {
 
     assertThat(f.getStats().get("graphState")).as("nothing changed, the graph stays IMMUTABLE").isEqualTo(1L);
     assertThat(f.getStats().get("mutationsSinceRebuild")).as("and nothing is charged").isZero();
-    assertThat(f.getStats().get("deltaVectorsCount")).isZero();
+    assertThat(bufferedEntriesWithout(f, Set.of())).as("and nothing is buffered").isEqualTo(bufferedByTheBuild);
     assertFollowerHoldsWhatTheLeaderHolds("after the pages were applied twice", true);
     assertFollowerAnswersLikeTheModel("after the pages were applied twice");
   }
@@ -487,16 +566,16 @@ class VectorReplicaApplyOracleTest extends TestHelper {
         for (int i = 0; i < 50; i++)
           buffered.add(insert());
       });
-      assertThat(f.getStats().get("deltaVectorsCount")).as("the replicated rows wait in the delta buffer").isEqualTo(50L);
+      assertThat(PendingDeltaVectors.of(f)).as("the replicated rows wait in the delta buffer").isEqualTo(50L);
     } finally {
       permits.release(held);
     }
 
     final long deadline = System.currentTimeMillis() + 60_000;
-    while (f.getStats().get("deltaVectorsCount") != 0L && System.currentTimeMillis() < deadline)
+    while ((PendingDeltaVectors.of(f) != 0L || f.getStats().get("mutationsSinceRebuild") != 0L) && System.currentTimeMillis() < deadline)
       Thread.sleep(100);
 
-    assertThat(f.getStats().get("deltaVectorsCount")).as("the quiet period folded the rows into the graph").isZero();
+    assertThat(PendingDeltaVectors.of(f)).as("the quiet period folded the rows into the graph").isZero();
     assertThat(f.getStats().get("mutationsSinceRebuild")).isZero();
     assertFollowerAnswersLikeTheModel("after the follower rebuilt on its own");
   }

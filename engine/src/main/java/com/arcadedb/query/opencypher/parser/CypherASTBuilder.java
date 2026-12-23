@@ -440,7 +440,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    * issue #5656 made that AST the thing that runs, a node inline {@code WHERE} inside it stopped being applied. One
    * factory, so a new normalization cannot reach one caller and miss the other.
    */
-  static MatchClause newMatchClause(final List<PathPattern> pathPatterns, final boolean optional,
+  public static MatchClause newMatchClause(final List<PathPattern> pathPatterns, final boolean optional,
       final WhereClause whereClause) {
     // Normalize a node inline "(n WHERE ...)" predicate into the clause WHERE so that every planner
     // path enforces it, exactly like the equivalent "MATCH (n) WHERE ..." spelling (issue #5464)
@@ -1265,8 +1265,13 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         return new ShortestPathPattern(basePath.getNodes(), basePath.getRelationships(),
             pathVariable != null ? pathVariable : basePath.getPathVariable(), shortestBase.isAllPaths());
       }
-      return new PathPattern(basePath.getNodes(), basePath.getRelationships(),
+      final PathPattern path = new PathPattern(basePath.getNodes(), basePath.getRelationships(),
           pathVariable != null ? pathVariable : basePath.getPathVariable(), pathMode);
+      // ACYCLIC is checked over the assembled path, so an unnamed one gets a name of its own: the steps then build the path, and
+      // every shortcut planner, which passes a named path by, leaves the pattern to them (issue #14826)
+      if (!path.hasPathVariable() && path.needsAcyclicPathCheck())
+        return new PathPattern(path.getNodes(), path.getRelationships(), ParserUtils.newPathVariable(), pathMode);
+      return path;
     }
 
     return basePath;

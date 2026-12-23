@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
@@ -48,13 +49,13 @@ import java.util.stream.Stream;
  * <p>
  * <b>This is now the fallback, not the path.</b> A body that has an AST is run from it, with the outer row handed in
  * as a seed row and nothing rewritten - see {@link CorrelatedSubqueryRunner}, which is where the list above stops
- * growing. What still arrives here is a body the statement builder declined (the best-effort build of issue #5626)
- * and the existential subquery {@link PatternPredicateExpression} synthesizes at runtime from a pattern it holds.
- * Fixing a correlation bug means asking first whether the shape can reach this class at all.
+ * growing. What still arrives here is a body the statement builder declined (the best-effort build of issue #5626).
+ * The existential subquery {@link PatternPredicateExpression} stands for used to arrive here too, and runs from its
+ * pattern since issue #13967. Fixing a correlation bug means asking first whether the shape can reach this class at all.
  * <p>
- * One thing it cannot do, and could not be taught to: correlate a <b>relationship</b> variable. An outer binding is
- * pinned by an injected {@code MATCH (v)}, which is node syntax, so a relationship-valued outer variable produced a
- * body that did not parse. That never surfaced while a failed body was absorbed into the expression's neutral value.
+ * A <b>relationship</b> variable is not pinned the way a node is: {@code MATCH (v)} is node syntax, so a relationship
+ * pinned with it produced a body that matched nothing or did not parse. It is brought into scope as a value, through
+ * the leading {@code WITH}, and the hop of the body that reuses the variable then takes that edge only (issue #13931).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -234,6 +235,10 @@ public final class CorrelatedSubqueryRewriter {
     final List<String> matchPatterns = new ArrayList<>();
     final List<String> withItems = new ArrayList<>();
 
+    // A parameter is named by a counter, never after the variable it carries: a variable name can be any text between
+    // backticks, a parameter name cannot (issue #13932)
+    int generated = 0;
+
     for (final String propertyName : row.getPropertyNames()) {
       // Skip internal variables (space-prefixed)
       if (propertyName.startsWith(" "))
@@ -241,21 +246,30 @@ public final class CorrelatedSubqueryRewriter {
       final Object value = row.getProperty(propertyName);
       params.put(propertyName, value);
 
-      if (value instanceof Identifiable) {
-        final String paramName = paramPrefix + propertyName;
-        params.put(paramName, ((Identifiable) value).getIdentity().toString());
+      if (value == null)
+        continue;
+      // A name that needs backticks is in the body only as it is written there, between them
+      final String variable = quoteIdentifier(propertyName);
+      if (variable.equals(propertyName) ? !variableUsedInSubquery(subquery, propertyName) : !subquery.contains(variable))
+        continue;
 
-        // Check if this variable appears in the subquery
-        if (variableUsedInSubquery(subquery, propertyName)) {
-          whereConditions.add("id(" + propertyName + ") = $" + paramName);
-          // Add as extra MATCH pattern so the variable is in scope
-          matchPatterns.add("(" + propertyName + ")");
-        }
-      } else if (value != null && variableUsedInSubquery(subquery, propertyName)) {
-        // Scalar outer variable referenced in subquery: bring into scope via WITH.
-        final String paramName = paramPrefix + propertyName;
+      // Nor over a parameter the caller passes under the same name, which the body may read
+      String paramName = paramPrefix + generated++;
+      while (params.containsKey(paramName))
+        paramName = paramPrefix + generated++;
+
+      if (value instanceof Identifiable identifiable && !(value instanceof Edge)) {
+        params.put(paramName, identifiable.getIdentity().toString());
+        whereConditions.add("id(" + variable + ") = $" + paramName);
+        // Add as extra MATCH pattern so the variable is in scope
+        matchPatterns.add("(" + variable + ")");
+      } else {
+        // A scalar, or a relationship, comes into scope as a value through WITH. A relationship is never pinned with a node
+        // pattern: no node has its id, so a body that only spells its name (a property key, a type, a word of a string
+        // literal) matched nothing, and a body that reuses it as a relationship did not parse (issue #13931). As a value, the
+        // hop that reuses the variable takes that edge only, as the hop of a MATCH after a WITH does
         params.put(paramName, value);
-        withItems.add("$" + paramName + " AS " + propertyName);
+        withItems.add("$" + paramName + " AS " + variable);
       }
     }
 
@@ -267,6 +281,18 @@ public final class CorrelatedSubqueryRewriter {
     if (!withItems.isEmpty())
       rewritten = "WITH " + String.join(", ", withItems) + " " + rewritten;
     return rewritten;
+  }
+
+  /**
+   * A variable name as it is written in a query: as it is when it is a plain identifier, between backticks otherwise, a
+   * backtick of the name doubled. The name of a row property is the variable without its quotes, so splicing it bare into the
+   * rewritten text produced a body that did not parse for a name with a space, a dash or a dot (issue #13932).
+   */
+  static String quoteIdentifier(final String name) {
+    boolean plain = !name.isEmpty() && !Character.isDigit(name.charAt(0));
+    for (int i = 0; plain && i < name.length(); i++)
+      plain = isCypherIdentifierChar(name.charAt(i));
+    return plain ? name : "`" + name.replace("`", "``") + "`";
   }
 
   /**

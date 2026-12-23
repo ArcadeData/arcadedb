@@ -20,6 +20,7 @@ package com.arcadedb.index.lsm;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -96,6 +97,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   // Test seam (issue #14462): answers true for a file a compaction publishes whose force must fail, as an fsync the disk refused
   private static final ThreadLocal<Predicate<PaginatedComponent>> FORCE_FAILURE_TEST_HOOK = new ThreadLocal<>();
   protected final      AtomicReference<INDEX_STATUS> status       = new AtomicReference<>(INDEX_STATUS.AVAILABLE);
+  /** Whether the compaction in progress gave up at its swap, see {@link #setSwapRefused()}. Its thread only. */
+  private              boolean                       swapRefused;
   /**
    * Set on a bucket index {@code REBUILD INDEX} created for a bucket its type index lacked, from its creation until it is filled,
    * and persisted in its schema entry: a type index does not count it as present meanwhile, and a schema load that finds the flag
@@ -564,13 +567,22 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
         return false;
       }
+      // A mark left on this thread by a compaction that did not take it
+      ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
       return database.getWrappedDatabaseInstance().runWithCompactionReplication(
           () -> new LSMTreeIndexCompactor().compact(this));
     } catch (final TimeoutException e) {
       // IGNORE IT, WILL RETRY LATER
+      LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: %s", null, getName(), e.getMessage());
       return false;
     } finally {
+      final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+      // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+      final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
+      swapRefused = false;
       status.set(INDEX_STATUS.AVAILABLE);
+      if (retry)
+        local.retryCompaction(this);
     }
   }
 
@@ -588,6 +600,11 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     if (!mayHoldLegacyKeys)
       json.put(CANONICAL_KEYS, true);
     return json;
+  }
+
+  /** Called by the compaction in progress when a schema change of another thread kept it from swapping its result in (issue #14339). */
+  void setSwapRefused() {
+    swapRefused = true;
   }
 
   @Override
@@ -753,7 +770,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
    * it again (issue #13728).
    */
-  private IndexCursor readLive(final Callable<IndexCursor> read) {
+  private <T> T readLive(final Callable<T> read) {
     try {
       return lock.executeInReadLock(read);
     } catch (final IllegalArgumentException | ConcurrentModificationException e) {
@@ -775,10 +792,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return new IndexReplacedException("Index '" + indexName + "' was replaced while it was read: its file is retired", e);
   }
 
-  /** Whether file {@code fileId} has left the database, or is on its way out: a drop closes it before it unlists it. */
+  /** Whether file {@code fileId} has left the database, or is on its way out: a drop purges its pages and closes it before it unlists it. */
   private static boolean isRetired(final LSMTreeIndexMutable read, final int fileId) {
     final ComponentFile file = read.getDatabase().getFileManager().getFileIfExists(fileId);
-    return file == null || file.isDropped();
+    return file == null || file.isRetired();
   }
 
   @Override
@@ -1121,7 +1138,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       }
     }
 
-    return lock.executeInReadLock(() -> mutable.getPostings(convertedKeys));
+    return readLive(() -> mutable.getPostings(convertedKeys));
   }
 
   /**
@@ -1456,7 +1473,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         ((LocalSchema) database.getSchema()).setMigratedFileId(fileId, newMutableIndex.getFileId(), false);
         if (saveSchema)
           // Persisted only once an HA compaction is published (issue #11240), at once otherwise. A failure is reported, not
-          // logged and passed over: the old file is dropped only once the schema on disk no longer names it
+          // logged and passed over: the old file is dropped only once the schema on disk no longer names it.
+          // The deferred save takes no lock of the database (issue #14339): it runs inside the recording session of the compaction, and
+          // a schema change on the leader needs that session, so none can be open then. Waiting for the lock would deadlock with a
+          // schema change that already has it and waits for the session
           database.getWrappedDatabaseInstance().runOnceCompactionIsPublished(-1, () -> {
             try {
               database.getSchema().getEmbedded().saveConfigurationOrThrow();

@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Direction;
@@ -38,7 +39,6 @@ import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
-import com.arcadedb.schema.DocumentType;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -174,7 +174,7 @@ final class HopEdgeTrackingAnalyzer {
   private boolean edgeTypesAreDisjoint(final List<String> typesI, final List<String> typesJ) {
     for (final String typeI : typesI)
       for (final String typeJ : typesJ)
-        if (!labelsAreTypeDisjoint(typeI, typeJ))
+        if (!Labels.areTypesDisjoint(database.getSchema(), typeI, typeJ))
           return false;
     return true;
   }
@@ -416,86 +416,9 @@ final class HopEdgeTrackingAnalyzer {
     return maxHops == null || maxHops > 1;
   }
 
-  /**
-   * Checks whether two node patterns have labels that are type-disjoint in the schema,
-   * meaning no vertex can match both patterns simultaneously.
-   * <p>
-   * Two labels are disjoint if neither is a supertype/subtype of the other AND no type
-   * in the schema is a subtype of both (which would allow a vertex to match both labels).
-   * <p>
-   * A node can write more than one label, and this is the one place where reading only the first of
-   * them can go wrong in <em>either</em> direction, because the answer is a proof rather than a
-   * filter: the caller uses it to conclude that two hops cannot be the same edge, so a wrong "yes"
-   * drops matches (issue #6322). The two spellings are therefore taken apart:
-   * <ul>
-   *   <li>{@code (a:A:B)} requires both, so proving <em>any</em> of its labels disjoint from any of
-   *   the other node's requirements proves the nodes disjoint;</li>
-   *   <li>{@code (a:A|B)} requires either, so the pattern is only disjoint when <em>every</em>
-   *   alternative is.</li>
-   * </ul>
-   * Reading the first label alone answers the conjunction too narrowly, which merely misses an
-   * opportunity, and the disjunction too widely, which is the wrong answer.
-   */
+  /** Whether no vertex can match both node patterns, see {@link Labels#areDisjoint}. Without labels nothing is proven. */
   private boolean nodeLabelsAreTypeDisjoint(final NodePattern node1, final NodePattern node2) {
-    if (!node1.hasLabels() || !node2.hasLabels())
-      return false; // Without labels, can't prove disjointness
-
-    // Every alternative of node1 must be disjoint from every alternative of node2. A conjunction is
-    // a single alternative listing all its labels; a disjunction is one alternative per label.
-    for (final List<String> alternative1 : labelAlternatives(node1))
-      for (final List<String> alternative2 : labelAlternatives(node2))
-        if (!alternativesAreTypeDisjoint(alternative1, alternative2))
-          return false;
-
-    return true;
-  }
-
-  /**
-   * The label sets a node pattern accepts: one set holding every label for a conjunction, one
-   * single-label set per alternative for a disjunction.
-   */
-  private static List<List<String>> labelAlternatives(final NodePattern node) {
-    if (!node.isLabelDisjunction())
-      return List.of(node.getLabels());
-
-    final List<List<String>> alternatives = new ArrayList<>(node.getLabels().size());
-    for (final String label : node.getLabels())
-      alternatives.add(List.of(label));
-    return alternatives;
-  }
-
-  /**
-   * Whether two conjunctions of labels cannot be satisfied by the same vertex, which holds as soon as
-   * one label of the first is type-disjoint from one label of the second.
-   */
-  private boolean alternativesAreTypeDisjoint(final List<String> labels1, final List<String> labels2) {
-    for (final String label1 : labels1)
-      for (final String label2 : labels2)
-        if (labelsAreTypeDisjoint(label1, label2))
-          return true;
-    return false;
-  }
-
-  /** Whether no vertex in the schema can carry both labels. */
-  private boolean labelsAreTypeDisjoint(final String label1, final String label2) {
-    if (label1.equals(label2))
-      return false; // Same label → not disjoint
-
-    if (!database.getSchema().existsType(label1) || !database.getSchema().existsType(label2))
-      return false; // Unknown type → conservative
-
-    final DocumentType type1 = database.getSchema().getType(label1);
-    final DocumentType type2 = database.getSchema().getType(label2);
-
-    // Direct hierarchy check: if one extends the other, not disjoint
-    if (type1.instanceOf(label2) || type2.instanceOf(label1))
-      return false;
-
-    // Check for common subtypes: if any type extends both, a vertex could match both labels
-    for (final DocumentType schemaType : database.getSchema().getTypes())
-      if (schemaType.instanceOf(label1) && schemaType.instanceOf(label2))
-        return false;
-
-    return true;
+    return node1.hasLabels() && node2.hasLabels() && Labels.areDisjoint(database.getSchema(), node1.getLabels(),
+        node1.isLabelDisjunction(), node2.getLabels(), node2.isLabelDisjunction());
   }
 }

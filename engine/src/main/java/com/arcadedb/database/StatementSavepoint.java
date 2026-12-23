@@ -80,6 +80,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private static final byte OP_PAGE_COUNTER    = 9;
   private static final byte OP_CALLBACK_KEY    = 10;
   private static final byte OP_CORPUS          = 11;
+  private static final byte OP_VERTEX_READ     = 12;
+  private static final byte OP_EDGE_LIST_OWNER = 13;
 
   /** Larger log buffers are not kept for the next statement. */
   static final         int  MAX_RETAINED_JOURNAL = 4096;
@@ -401,6 +403,14 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     add(OP_UNIDIR_TARGET, null, null, null, target, 0);
   }
 
+  void vertexReadByRidAdded(final RID rid) {
+    add(OP_VERTEX_READ, rid, null, null, 0, 0);
+  }
+
+  void edgeListOwnerAdded(final RID rid) {
+    add(OP_EDGE_LIST_OWNER, rid, null, null, 0, 0);
+  }
+
   void callbackKeyAdded(final String key) {
     add(OP_CALLBACK_KEY, key, null, null, 0, 0);
   }
@@ -513,6 +523,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     // THE JOURNAL, newest first, so a key changed twice ends with the value it had before the statement
     final List<Record> mutatedInPlace = new ArrayList<>();
     RidHashSet deleted = null;
+    RidHashSet verticesRead = null;
+    RidHashSet edgeListOwners = null;
     List<Long> unidirectional = null;
     for (int i = size - 1; i >= 0; i--) {
       switch (ops[i]) {
@@ -543,6 +555,16 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         tx.poisonPageMerges(pageId);
       }
       case OP_PAGE_COUNTER -> tx.restorePageCounter((int) n[i], m[i] < 0 ? null : (int) m[i]);
+      case OP_VERTEX_READ -> {
+        if (verticesRead == null)
+          verticesRead = new RidHashSet(16);
+        verticesRead.add((RID) a[i]);
+      }
+      case OP_EDGE_LIST_OWNER -> {
+        if (edgeListOwners == null)
+          edgeListOwners = new RidHashSet(16);
+        edgeListOwners.add((RID) a[i]);
+      }
       case OP_CALLBACK_KEY -> tx.restoreCallbackKey((String) a[i]);
       case OP_CORPUS -> ((FullTextCorpusDeltas) a[i]).retract((FullTextIndexMetadata) b[i], (String) c[i], (int) n[i], m[i]);
       default -> throw new IllegalStateException("Unknown savepoint operation " + ops[i]);
@@ -550,6 +572,10 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
     if (deleted != null)
       tx.restoreDeletedRecords(deleted);
+    if (verticesRead != null)
+      tx.restoreVerticesReadByRid(verticesRead);
+    if (edgeListOwners != null)
+      tx.restoreEdgeListOwners(edgeListOwners);
     if (unidirectional != null)
       tx.restoreUnidirectionalTargets(unidirectional);
 
