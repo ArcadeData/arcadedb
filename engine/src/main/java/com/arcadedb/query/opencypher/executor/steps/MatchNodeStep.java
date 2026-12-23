@@ -996,7 +996,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       @SuppressWarnings("unchecked") final Iterator<Identifiable> labelled =
           (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels,
               pattern.isLabelDisjunction());
-      return labelled;
+      return lookup.trackScan(labelled);
     }
 
     // No label specified - iterate ALL vertex types, which is the same rule with nothing to satisfy.
@@ -1011,7 +1011,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
     @SuppressWarnings("unchecked") final Iterator<Identifiable> everyVertex =
         (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, false);
-    return everyVertex;
+    return lookup.trackScan(everyVertex);
   }
 
   /**
@@ -1097,7 +1097,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     usedPartitionBucket = bucketName;
     @SuppressWarnings("unchecked")
     final Iterator<Identifiable> iter = (Iterator<Identifiable>) (Object) context.getDatabase().iterateBucket(bucketName);
-    return iter;
+    return lookup.trackScan(iter);
   }
 
   private Iterator<Identifiable> tryFindAndUseIndex(final DocumentType type, final String label,
