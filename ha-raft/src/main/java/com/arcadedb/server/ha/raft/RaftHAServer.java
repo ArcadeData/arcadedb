@@ -2281,6 +2281,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
 
+  /**
+   * How long the shutdown hand-off waits for the index this leader is creating again after a truncate (issue #15797), so its schema
+   * entry is published while this node still leads. Taken out of the hand-off budget, at most a quarter of it.
+   */
+  static final long SHUTDOWN_INDEX_BUILD_GRACE_MS = 2_000L;
+
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
     return shutdownHandOff;
@@ -2370,11 +2376,14 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   }
 
   /**
-   * The body of {@link #handOffLeadershipOnShutdown()}: waits for an eligible follower when this leader is too fresh to
-   * have one, then runs the targeted transfer with what is left of the budget.
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for the index this leader is creating again, if any (issue #15797), and
+   * for an eligible follower when this leader is too fresh to have one, then runs the targeted transfer with what is left of the budget.
    */
   private boolean handOffToEligibleFollower(final long budgetMs) {
     final long start = System.nanoTime();
+    final ArcadeStateMachine sm = stateMachine;
+    if (sm != null)
+      sm.indexRecovery.awaitRunningBuild(Math.min(budgetMs / 4, SHUTDOWN_INDEX_BUILD_GRACE_MS));
     if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
       // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
       return !isLeader() && leadershipMovedAway();
