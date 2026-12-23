@@ -64,7 +64,7 @@ class VectorGraphLoaderTest extends TestHelper {
 
     assertThat(stat("graphLoadsFromOrdinalMap")).as("precondition: the walk decided").isZero();
     assertThat(stat("graphRebuildCount")).isZero();
-    assertThat(stat("unreachableGraphNodes")).isEqualTo(unreachable);
+    assertThat(index().graphUnreachableOrdinalsForTest()).hasSize((int) unreachable);
     assertThat(stat("deltaVectorsCount")).as("queued into the delta scan").isEqualTo(unreachable);
   }
 
@@ -76,7 +76,7 @@ class VectorGraphLoaderTest extends TestHelper {
     search(0);
 
     assertThat(stat("stalePrefixGraphReuses")).as("precondition").isEqualTo(1L);
-    assertThat(stat("unreachableGraphNodes")).isEqualTo(unreachable);
+    assertThat(index().graphUnreachableOrdinalsForTest()).hasSize((int) unreachable);
   }
 
   @Test

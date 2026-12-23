@@ -2190,12 +2190,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final VectorLocationIndex locationsBeforeWalk, final long removalGenerationBeforeWalk, final boolean certifiedByManifest) {
     lock.writeLock().lock();
     try {
-      // ISSUE #13343: the walk above ran without this lock, and the only guard against a tombstone sliding the ordinals down - the
-      // deleted count read at the top of loadPersistedGraphOrDecidePrefix() - was read before it. A re-embed (a tombstone for the old id and a new id, so
-      // the count does not move) that landed in between leaves an array that lost that id and gained the new one at its end: the
-      // length of the graph, with every ordinal after the removed id paired with the id of the next record. Asked again here,
+      // ISSUE #13343: the walk of VectorGraphLoader ran without this lock, and the only guard against a tombstone sliding
+      // the ordinals down - the deleted count read at the top of loadPersistedGraphOrDecidePrefix() - was read before it. A
+      // re-embed (a tombstone for the old id and a new id, so the count does not move) that landed in between leaves an array that
+      // lost that id and gained the new one at its end: the length of the graph, with every ordinal after the removed id paired with the id of the next record. Asked again here,
       // where no writer can move it. A location index replaced meanwhile (a compaction, issue #5568) is another generation of ids
-      // altogether. A graph with a manifest is judged by the fingerprint above, which covers the ids of the walked array, so a
+      // altogether. A graph with a manifest was judged by its fingerprint there, which covers the ids of the walked array, so a
       // shifted array cannot pass it. A graph without one has nothing else to stand on: it is rebuilt when any id left the live
       // set or came back into it since the deleted count was read. The removal generation, not the deleted count, because a
       // replicated re-embed whose transaction aborted after the walk is undone by forgetting the new id and lifting the old
@@ -2220,7 +2220,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       this.persistedGraphSource = null;
       this.graphUnreachableOrdinals = graph.unreachableOrdinals();
       this.ordinalToVectorId = graph.ordinalToVectorId();
-      // Appended, never counted as mutations and never promoting graphState - see readUnreachableEntries().
+      // Appended, never counted as mutations and never promoting graphState - see VectorGraphLoader.readUnreachableEntries().
       final int queuedUnreachable = deltaBuffer.appendToDeltaBuffer(graph.unreachableEntries());
       if (graphState == GraphState.LOADING)
         this.graphState = GraphState.IMMUTABLE;
@@ -2246,7 +2246,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   int publishGraphThroughOrdinalMap(final GraphToPublish graph, final int deadOrdinals) {
     lock.writeLock().lock();
     try {
-      // The codes checked above against the fingerprint the manifest certifies for this map are the ones bound to it
+      // The codes the loader checked against the fingerprint the manifest certifies for this map are the ones bound to it
       // (issue #10786); without PRODUCT quantization there are none
       if (graph.productQuantized())
         productQuantization.adoptPQCodesFor(graph.checkedCodes(), graph.ordinalToVectorId());
@@ -2262,7 +2262,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // would publish the count and then hide it, so the tombstones would sit in the graph until an unrelated
         // write happened to reopen the question. MUTABLE is also what reuseStalePrefixGraph() publishes for the
         // same situation - a graph that is correct to search but behind the live set. addAndGet, not set: a write
-        // that landed while the validation above ran unlocked has already counted itself here.
+        // that landed while the validation of the map ran unlocked has already counted itself here.
         //
         // deadOrdinals itself is a count taken over a set that was not frozen, and deliberately so. The one
         // mutation that could make an unfrozen walk WRONG rather than merely approximate - a compaction renumbering
@@ -2270,7 +2270,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // numbering and some against the new - cannot interleave with it at all: the renumbering happens inside
         // buildGraphFromScratchExclusively, which runs under graphBuildLock, and this walk is called by
         // loadPersistedGraphOrDecidePrefix() while holding that same mutex. Ordinary deletes are what remains, and
-        // they are approximate by design. A delete committed DURING the walk above may have been read as live, in
+        // they are approximate by design. A delete committed DURING that walk may have been read as live, in
         // which case this misses it - but that
         // delete added itself to this very counter under its own write lock, so the total still moves; or it may
         // have been read as dead, in which case both it and this count it and the total is one high. Neither
