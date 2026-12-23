@@ -69,7 +69,16 @@ public final class ReadFirstIndexCursor implements IndexCursor {
    * @param operation what holds the addresses, as the heap budget's error message names it
    */
   public static IndexCursor of(final CommandContext context, final String operation, final IndexCursor source) {
-    return ofEach(context, operation, List.of(source), Function.identity());
+    final ReadFirstIndexCursor cursor = new ReadFirstIndexCursor(context, operation);
+    try (source) {
+      cursor.allocate();
+      cursor.readAll(source, WorkGuard.forCommandDeadline(context));
+    } catch (final RuntimeException | Error e) {
+      // THE CALLER HOLDS NO CURSOR TO CLOSE YET
+      cursor.close();
+      throw e;
+    }
+    return cursor;
   }
 
   /**
@@ -89,6 +98,8 @@ public final class ReadFirstIndexCursor implements IndexCursor {
           cursor.readAll(source, guard);
         }
       }
+      // A caller holds one of these per type it seeks: the budget must see each, however small
+      cursor.heapLimit.settle();
     } catch (final RuntimeException | Error e) {
       // THE CALLER HOLDS NO CURSOR TO CLOSE YET
       cursor.close();

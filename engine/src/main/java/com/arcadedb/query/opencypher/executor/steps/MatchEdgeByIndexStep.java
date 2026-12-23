@@ -316,6 +316,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private void readEntriesFirst() {
         try {
           while (nextTypeSeek()) {
+            guard.check();
             if (scanType) {
               // An update never changes the RID of a record, so the scan of a type meets each edge once whatever the statement writes
               scanType = false;
