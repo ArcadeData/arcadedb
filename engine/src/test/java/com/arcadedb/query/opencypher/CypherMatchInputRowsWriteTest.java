@@ -831,6 +831,31 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     assertPathsAgree(manyKeys, "UNWIND [{k1: 1}, {k1: 1}, {k1: 2}] AS r MATCH (n:C {k1: r.k1}) SET n = r");
   }
 
+  /** More nodes under the prefix than the steps read at once: each of the two input rows meets every one of them, on both paths. */
+  @Test
+  void everyInputRowMeetsEveryNodeOfAPrefixTheStatementWrites() {
+    final Consumer<Database> nodes = db -> db.transaction(() -> {
+      for (int i = 0; i < 301; i++)
+        db.newVertex("C").set("k1", 7).set("k2", i).save();
+    });
+    final String query = "UNWIND [7, 7] AS k MATCH (n:C {k1: k}) SET n.k2 = 5 RETURN count(*)";
+    assertPathsAgree(db -> {
+      fixture(db);
+      nodes.accept(db);
+    }, query);
+
+    nodes.accept(database);
+    // a CALL in front keeps the statement on the steps
+    for (final String clauseBefore : new String[] { "", "CALL { RETURN 1 AS one } " }) {
+      database.begin();
+      try {
+        assertThat(run(clauseBefore + query)).as(clauseBefore + query).containsExactly("602");
+      } finally {
+        database.rollback();
+      }
+    }
+  }
+
   /**
    * A DOUBLE of the row equals every decimal that narrows to it, so a whole key is a walk of the keys around it as well: the entry of a
    * node moves ahead of that walk when the statement writes the key.
@@ -845,9 +870,9 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
       db.command("sql", "CREATE INDEX ON D (d) NOTUNIQUE");
       db.command("sql", "CREATE INDEX ON D (e, k) NOTUNIQUE");
       db.transaction(() -> {
-        // 0.1 and the decimals around it, all of which narrow to the double 0.1, then one that does not. Fewer than 256: past that the
-        // steps walk the rest of a range as they serve it, and serve twice, or not at all, a node whose entry moves (#15815)
-        for (int i = -100; i <= 100; i++) {
+        // 0.1 and the decimals around it, all of which narrow to the double 0.1, then one that does not. More than the 256 entries of a
+        // range the steps read before they serve the first (#15815)
+        for (int i = -150; i <= 150; i++) {
           final BigDecimal around = new BigDecimal("0.1").add(BigDecimal.valueOf(i, 20));
           db.newVertex("D").set("d", around).set("e", around).set("k", i).set("name", "d" + i).save();
         }
@@ -1026,7 +1051,7 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, read + "SET b.x = k RETURN b.name");
   }
 
-  /** Nothing keeps a DELETE behind a WITH from the reads of the rows after it: such a statement keeps its steps. */
+  /** A statement with a DELETE behind a WITH that hands its rows on one at a time keeps its steps. */
   @Test
   void aDeleteBehindAWithKeepsTheSteps() {
     for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})", "MATCH (n:U) WHERE n.id = k % 4" })

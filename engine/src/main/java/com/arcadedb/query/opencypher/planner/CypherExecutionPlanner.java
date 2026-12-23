@@ -280,10 +280,10 @@ public class CypherExecutionPlanner {
   }
 
   /**
-   * Whether a DELETE after the segment may remove, for one row, what the segment reads for a later one, with nothing that keeps the two
-   * apart. A DELETE waits for the rows, or reads them first, by the MATCH clauses since the last WITH ({@code EagerBarriers}), so one
-   * with none of them there streams behind the reads of the clauses before that WITH, and so does the DELETE of a relationship an
-   * earlier run bound, which no delete is delayed for.
+   * Whether a DELETE after the segment, behind a WITH that hands its rows on one at a time, may remove for one row what the segment
+   * reads for a later one: a DELETE with no MATCH clause since that WITH, or one of a relationship bound before it. Such a DELETE
+   * waits for the rows, or reads them first ({@code EagerBarriers}), since #15817, so what this answers is a route kept out of
+   * caution, see {@link LegacyRoute#DELETE_BEHIND_A_WITH}.
    * <p>
    * Not so when the rows do not meet a node or a relationship twice (one MATCH clause that starts the statement, with one directed
    * relationship at most), when a WITH that aggregates or sorts reads every row before the DELETE, and for a DETACH DELETE of a row

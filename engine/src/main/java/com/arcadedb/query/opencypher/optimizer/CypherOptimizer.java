@@ -222,8 +222,8 @@ public class CypherOptimizer {
    * (the statement's every MATCH clause, from its first clause) is planned exactly as {@link #CypherOptimizer(DatabaseInternal,
    * CypherStatement, Map)} plans the statement.
    * <p>
-   * In a statement that writes (#15799) every hop of the segment walks the edge records: a node read from an analytical view keeps the
-   * values the view holds, whatever the statement writes to it.
+   * In a statement that writes (#15799) every hop of the segment walks the edge records. An analytical view holds the values from before
+   * the statement, and a node bound through one reads what the statement wrote since #15816 only: kept out of caution.
    */
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters) {
