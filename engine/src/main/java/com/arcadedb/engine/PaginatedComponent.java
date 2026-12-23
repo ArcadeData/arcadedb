@@ -22,12 +22,14 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.FailPoints;
 
 import java.util.logging.Level;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -218,9 +220,14 @@ public abstract class PaginatedComponent extends Component {
       throw new IOException("Cannot rename component '" + componentName
           + "': pages are still pending flush after the no-progress timeout (see arcadedb.flushAllPagesTimeout)");
     final String formerFileName = file.getFileName();
+    // LISTED BEFORE IT MOVES (ISSUE #15775): THE SCHEMA ON DISK NAMES THE FILE BY ITS OLD NAME UNTIL THE RENAME IS SAVED, AND THE OPEN
+    // THAT FOLLOWS A CRASH IN BETWEEN MOVES IT BACK
+    final Path formerPath = Path.of(file.getFilePath());
+    database.getSchema().getEmbedded().journalFileRename(formerPath, formerPath.resolveSibling(file.fileNameOfComponent(newComponentName)));
     // The argument is the new component name, not a type name and not a file name: the file layer recomposes the
     // '.fileId.pageSize.vVersion.ext' tail itself, so nothing here has to locate where the name ends.
     file.renameComponent(newComponentName);
+    FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
 
     database.getFileManager().renameFile(componentName, newComponentName);
 
