@@ -76,7 +76,10 @@ public class PostResyncDatabaseHandler extends AbstractServerHttpHandler {
 
     // Extract database name from path: /api/v1/cluster/resync/{database}
     final String path = exchange.getRelativePath();
-    final String databaseName = (path.startsWith("/") ? path.substring(1) : path).trim();
+    // The name as it was sent, never trimmed (issue #15630): the leader's order names one database exactly, and a peer writes
+    // a space as %20, so trimming ' a' would replace this node's copy of 'a' and report the order for ' a' carried out. A name
+    // with a space in it is refused by the check below
+    final String databaseName = path.startsWith("/") ? path.substring(1) : path;
 
     if (databaseName.isEmpty())
       return new ExecutionResponse(400, new JSONObject().put("error", "Database name is required in path").toString());

@@ -857,9 +857,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // check, such as an analyzer class that cannot be instantiated) or of a stored key (a null one under NULL_STRATEGY ERROR) is
       // not a failed build. Both are dedicated types, so they are looked for in the whole cause chain: a wrapper added between the
       // factory and this catch cannot turn the refusal back into a server fault. Any other IllegalArgumentException under the
-      // build may be an invariant of the build and keeps the plain IndexException
+      // build may be an invariant of the build and keeps the plain IndexException. A refusal a factory raises as such (a key type
+      // the index kind cannot hold, issue #15439) stays one too
       final boolean refused = CauseChain.find(e, InvalidIndexDefinitionException.class) != null
-          || CauseChain.find(e, NullIndexKeyException.class) != null;
+          || CauseChain.find(e, NullIndexKeyException.class) != null || CauseChain.find(e, IndexBuildRefusedException.class) != null;
       throw refused ? new IndexBuildRefusedException(failure, e) : new IndexException(failure, e);
     } finally {
       // A build that failed holds the deferral still (a finished one gave it back under the lock): the index it was filling is

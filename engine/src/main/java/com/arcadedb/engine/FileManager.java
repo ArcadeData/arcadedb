@@ -561,6 +561,9 @@ public class FileManager {
    * On a thread that defers its drops ({@link #beginDeferringDrops()}) everything happens as usual but the deletion: the file
    * is forced to disk, since no later {@link #syncFiles()} reaches it, and queued for {@link #deletePendingDrops()}. A file
    * that cannot be forced is not dropped: it would be left incomplete if the drop is never published.
+   * <p>
+   * So the file can still be on disk when this returns, and also when an open snapshot window took it over. {@link #isPendingDrop(Path)}
+   * tells the first case.
    *
    * @return {@code true} if a file was there and this call removed it; {@code false} if the id already did not
    * resolve to anything, in which case this call did nothing
@@ -640,13 +643,16 @@ public class FileManager {
    * still carries it takes it over: {@link #syncFiles()} reaches a file through its name only (issue #14339).
    */
   private void unregisterName(final ComponentFile file) {
-    final String name = file.getComponentName();
+    unregisterName(file, file.getComponentName());
+  }
+
+  private void unregisterName(final ComponentFile file, final String name) {
     if (fileNameMap.get(name) != file)
       return;
 
     for (int i = files.size() - 1; i > -1; --i) {
       final ComponentFile other = files.get(i);
-      if (other != null && name.equals(other.getComponentName())) {
+      if (other != null && other != file && name.equals(other.getComponentName())) {
         fileNameMap.replace(name, file, other);
         return;
       }
@@ -676,7 +682,9 @@ public class FileManager {
 
   /**
    * Deletes a file that belongs to a component but was never registered here, or queues it when the calling thread defers its
-   * drops. A file that does not exist is neither an error nor queued.
+   * drops: {@link #isPendingDrop(Path)} tells whether it is. A file that does not exist is neither an error nor queued.
+   *
+   * @throws IOException when the file cannot be deleted now. A queued one that cannot be deleted later is only logged and kept queued
    */
   public void deleteSideFile(final Path path) throws IOException {
     if (!isDeferringDrops())
@@ -729,9 +737,9 @@ public class FileManager {
 
   /**
    * Deletes the queued files. One that cannot be deleted stays queued for the next call, and so does one an open snapshot window
-   * took over, until the window has deleted it.
+   * took over, until the window has deleted it: {@link #isPendingDrop(Path)} tells which ones are left.
    *
-   * @return true when nothing is queued any more
+   * @return true when nothing is queued any more, whatever other threads queued meanwhile included
    */
   public boolean deletePendingDrops() {
     // One file per hold of the monitor, as dropFile() does, so a long queue does not block the other users of this manager
@@ -1051,6 +1059,17 @@ public class FileManager {
 //
     files.add(RESERVED_SLOT);
     return files.size() - 1;
+  }
+
+  /**
+   * Registers a file under the component name it carries now, after it was moved on disk with no component built on it: the open
+   * that moves the files of an interrupted type rename back (issue #15775). By identity, as two files can carry one name, the
+   * leftover of a dropped type among them: {@link #renameFile(String, String)} would give the new name to whichever of the two
+   * held the former one. A file that still carries the former name takes it over.
+   */
+  public synchronized void renamedFile(final ComponentFile file, final String formerComponentName) {
+    unregisterName(file, formerComponentName);
+    fileNameMap.put(file.getComponentName(), file);
   }
 
   public void renameFile(final String oldName, final String newName) {

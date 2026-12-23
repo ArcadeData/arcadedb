@@ -6665,9 +6665,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
     // truststore problem (PR #7554 review).
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader apply the write to another database.
     final String leaderUrl = (leaderHttpsAddress != null
         ? "https://" + leaderHttpsAddress
-        : "http://" + leaderHttpAddress) + "/api/v1/command/" + getName();
+        : "http://" + leaderHttpAddress) + "/api/v1/command/" + PeerRequest.pathSegment(getName());
 
     // Captured once, ahead of the deadline that depends on it, so the headroom below and the catch blocks further
     // down both use the connect timeout THIS forward actually dials with, not necessarily this instance's own

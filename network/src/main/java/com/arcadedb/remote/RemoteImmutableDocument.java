@@ -24,6 +24,8 @@ import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -132,6 +134,15 @@ public class RemoteImmutableDocument extends ImmutableDocument {
   @Override
   public String getTypeName() {
     return type.getName();
+  }
+
+  /**
+   * A document the server sent with no {@code @rid} is an embedded document of the result: it has no identity and is equal by
+   * content to another embedded document, as it is in the embedded API (issue #15280). A vertex or an edge is never embedded.
+   */
+  @Override
+  protected boolean isEmbeddedContent() {
+    return rid == null && !(this instanceof Vertex) && !(this instanceof Edge);
   }
 
   @Override
