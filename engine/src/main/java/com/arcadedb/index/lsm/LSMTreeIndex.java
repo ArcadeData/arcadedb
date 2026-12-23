@@ -770,7 +770,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
    * it again (issue #13728).
    */
-  private IndexCursor readLive(final Callable<IndexCursor> read) {
+  private <T> T readLive(final Callable<T> read) {
     try {
       return lock.executeInReadLock(read);
     } catch (final IllegalArgumentException | ConcurrentModificationException e) {
@@ -1138,7 +1138,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       }
     }
 
-    return lock.executeInReadLock(() -> mutable.getPostings(convertedKeys));
+    return readLive(() -> mutable.getPostings(convertedKeys));
   }
 
   /**

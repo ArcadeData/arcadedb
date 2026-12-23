@@ -295,6 +295,8 @@ class RetiredIndexFileReadTest extends TestHelper {
       while (cursor.hasNext())
         cursor.next();
     }).isInstanceOf(IndexReplacedException.class);
+    // The read of a full-text search
+    assertThatThrownBy(() -> index.getPostings(new Object[] { "name-7" })).isInstanceOf(IndexReplacedException.class);
   }
 
   /**
