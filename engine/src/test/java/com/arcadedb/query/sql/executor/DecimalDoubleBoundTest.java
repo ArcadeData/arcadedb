@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -591,6 +592,167 @@ class DecimalDoubleBoundTest extends TestHelper {
             "MATCH (a:V {t: '" + type + "a'}), (b:V {t: '" + type + "b'}) MERGE (a)-[r:" + type + " {m: 0.3}]->(b) RETURN r").close();
       });
       assertThat(database.countType(type, false)).as(type).isEqualTo(1);
+    }
+  }
+
+  // Regression: #15853
+  @Test
+  void aSqlLookupOfAHashIndexFindsEveryDecimalADoubleEquals() {
+    createHashTypes();
+    final BigDecimal exact = new BigDecimal("0.3");
+    final Object[][] lookups = { { "m = 0.3" }, { "0.3 = m" }, { "m = ?", 0.3d }, { "m = ?", 0.1f }, { "m = ?", exact }, { "m = ?", "0.3" },
+        { "m = ?", 0.7d }, { "m = ?", (Object) null }, { "m = ?", Double.NaN }, { "m IN [0.3]" }, { "m IN [0.3, 0.5]" },
+        { "m IN ?", List.of(0.3d, 0.5d) }, { "m IN ?", List.of(exact, 0.3d, 0.3d) }, { "m IN ?", List.of(exact) },
+        { "m IN (SELECT d FROM N WHERE d IS NOT NULL)" }, { "m IN ? AND j IN ?", List.of(exact, 0.3d), List.of(0, 1) },
+        { "m IN (SELECT m FROM N WHERE id = 2)" }, { "m = 0.3 AND j = 1" }, { "j = ? AND m = ?", 0, 0.3d },
+        { "m IN ? AND j IN [0, 1]", List.of(0.3d, 0.1f) }, { "m = 0.3 OR m = 0.5" }, { "m = 0.3 OR m IN [0.3, 0.5]" },
+        { "(m = 0.3 AND j = 0) OR (m = 0.3 AND j = 1) OR id = 4" }, { "m = 0.3 AND id > 1" }, { "NOT (m <> 0.3)" } };
+    SoftAssertions.assertSoftly(softly -> {
+      for (final Object[] lookup : lookups) {
+        final String where = (String) lookup[0];
+        final Object[] parameters = Arrays.copyOfRange(lookup, 1, lookup.length);
+        final List<Integer> expected = ids("HN", where, parameters);
+        for (final String type : HASH_TYPES) {
+          softly.assertThat(ids(type, where, parameters)).as("%s: %s %s", type, where, Arrays.toString(parameters)).isEqualTo(expected);
+          try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM " + type + " WHERE " + where, parameters)) {
+            softly.assertThat(rs.next().<Number>getProperty("c").intValue()).as("count, %s: %s", type, where).isEqualTo(expected.size());
+          }
+        }
+      }
+      for (final String type : HASH_TYPES) {
+        softly.assertThat(ids(type, "m = 0.3")).as(type).containsExactly(1, 2, 7);
+        softly.assertThat(ids(type, "m = 0.3 AND j = 0")).as(type).containsExactly(1, 7);
+      }
+    });
+  }
+
+  // Regression: #15853
+  @Test
+  void aSqlHashLookupByAnExactKeyStillReadsTheIndexAndTheProfileSaysWhenTheTypeIsScanned() {
+    createHashTypes();
+    final String query = "SELECT id FROM HU WHERE m = ?";
+    // the plan is cached: what one execution read is not what the next one does
+    for (int i = 0; i < 2; i++) {
+      assertThat(sqlProfile(query, new BigDecimal("0.3"))).contains("FETCH FROM INDEX").contains("served by the index")
+          .doesNotContain("FETCH FROM TYPE");
+      assertThat(ids("HU", "m = ?", new BigDecimal("0.3"))).containsExactly(2);
+      assertThat(sqlProfile(query, 0.3d)).contains("served by full scan");
+      assertThat(ids("HU", "m = ?", 0.3d)).containsExactly(1, 2, 7);
+      assertThat(sqlProfile(query, 5)).contains("served by the index");
+    }
+    // a composite key with its double in the slot of another type is an exact key
+    assertThat(sqlProfile("SELECT id FROM HJM WHERE j = ? AND m = ?", 1d, new BigDecimal("0.3"))).contains("served by the index");
+  }
+
+  // Regression: #15853
+  @Test
+  void aSqlHashLookupKeepsToTheTypeItReads() {
+    createHashTypes();
+    database.command("sql", "CREATE VERTEX TYPE HChild EXTENDS HM");
+    database.transaction(() -> {
+      database.newVertex("HChild").set("id", 100, "m", new BigDecimal("0.30000000000000001"), "j", 1).save();
+      // a record of the transaction that reads
+      assertThat(ids("HChild", "m = 0.3")).containsExactly(100);
+    });
+    assertThat(ids("HChild", "m = ?", 0.3d)).containsExactly(100);
+    assertThat(ids("HM", "m = ?", 0.3d)).containsExactly(1, 2, 7, 100);
+    assertThat(ids("HM", "m IN [0.3] AND @type = 'HM'")).containsExactly(1, 2, 7);
+    final String bucket = database.getSchema().getType("HChild").getBuckets(false).getFirst().getName();
+    assertThat(ids("BUCKET:" + bucket, "m = 0.3").size()).isLessThanOrEqualTo(1);
+    try (final ResultSet rs = database.query("sql", "SELECT id FROM HM WHERE m = 0.3 LIMIT 2")) {
+      assertThat(rs.stream().count()).isEqualTo(2);
+    }
+  }
+
+  // Regression: #15853
+  @Test
+  void aHashIndexThatWouldMissEqualDecimalsDropsNoRowOfTheIndexItIntersects() {
+    createHashTypes();
+    for (final String type : new String[] { "HN", "HM" })
+      database.command("sql", "CREATE INDEX ON " + type + " (id) NOTUNIQUE");
+    for (final Object value : new Object[] { 0.3d, new BigDecimal("0.3") })
+      for (final String where : new String[] { "id > 0 AND m = ?", "id IN [1, 2, 3, 7] AND m = ?", "m = ? AND id >= 1" })
+        assertThat(ids("HM", where, value)).as(where + " " + value).isEqualTo(ids("HN", where, value));
+  }
+
+  // Regression: #15853
+  @Test
+  void aMatchByADoubleFindsTheDecimalsNextToAKeyThatIsNotThere() {
+    createHashTypes();
+    database.command("sql", "CREATE INDEX ON HN (m) NOTUNIQUE");
+    database.command("sql", "CREATE EDGE TYPE E");
+    for (final String type : new String[] { "HN", "HM", "HU" }) {
+      // the exact key of 0.3 is gone: the estimate of its entries, 0, said nothing matches
+      database.transaction(() -> database.command("sql", "DELETE FROM " + type + " WHERE id = 2"));
+      database.command("opencypher", "MATCH (n:" + type + ") CREATE (n)-[:E]->(n)").close();
+      for (final String query : new String[] { "MATCH {type: %s, as: a, where: (m = 0.3)} RETURN a.id AS id",
+          "MATCH {type: %s, as: a, where: (m = 0.3)}.out('E') {as: b} RETURN b.id AS id",
+          "MATCH {type: %s, as: a}.out('E') {as: b, where: (m IN [0.3])} RETURN b.id AS id" }) {
+        final List<Integer> ids = new ArrayList<>();
+        try (final ResultSet rs = database.query("sql", query.formatted(type))) {
+          while (rs.hasNext())
+            ids.add(rs.next().getProperty("id"));
+        }
+        assertThat(ids).as(query.formatted(type)).containsExactlyInAnyOrder(1, 7);
+      }
+    }
+  }
+
+  // Regression: #15853
+  @Test
+  void aSqlWriteByADoubleReachesEveryDecimalItEquals() {
+    createHashTypes();
+    for (final String type : HASH_TYPES)
+      database.transaction(() -> {
+        assertThat(affected("UPDATE " + type + " SET hit = true WHERE m = 0.3")).as(type).isEqualTo(3);
+        // the key the lookup reads is the one the statement moves
+        assertThat(affected("UPDATE " + type + " SET m = 7 WHERE m = ? AND id = 1", 0.3d)).as(type).isEqualTo(1);
+        assertThat(affected("DELETE FROM " + type + " WHERE m IN [0.3]")).as(type).isEqualTo(2);
+        assertThat(ids(type, "hit = true")).as(type).containsExactly(1);
+      });
+    database.transaction(() -> {
+      // 0.5 is not a key any more once its record is moved to a decimal next to it: an UPSERT updates that record
+      database.command("sql", "UPDATE HU SET m = ? WHERE id = 4", new BigDecimal("0.50000000000000001"));
+      assertThat(affected("UPDATE HU SET hit = 1 UPSERT WHERE m = 0.5")).isEqualTo(1);
+      assertThat(ids("HU", "hit = 1 AND id = 4")).containsExactly(4);
+      assertThat(affected("UPDATE HU SET hit = 2 UPSERT WHERE m = 0.9")).isEqualTo(1);
+      assertThat(database.countType("HU", false)).isEqualTo(DECIMALS.length - 2 + 1);
+    });
+  }
+
+  // Regression: #15853
+  @Test
+  void aHashIndexByItemFindsEveryDecimalItemADoubleEquals() {
+    for (final String type : new String[] { "LN", "LH" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".l LIST OF DECIMAL");
+    }
+    database.command("sql", "CREATE INDEX ON LH (l BY ITEM) NOTUNIQUE_HASH");
+    database.transaction(() -> {
+      for (final String type : new String[] { "LN", "LH" })
+        for (int i = 0; i < DECIMALS.length; i++)
+          // the first item is the same everywhere, so that a record has more than one entry
+          database.newVertex(type).set("id", i + 1, "l", List.of(new BigDecimal("8"), DECIMALS[i])).save();
+    });
+    for (final String type : new String[] { "LN", "LH" }) {
+      assertThat(ids(type, "l CONTAINS 0.3")).as(type).containsExactly(1, 2, 7);
+      assertThat(ids(type, "l CONTAINS ?", new BigDecimal("0.3"))).as(type).containsExactly(2);
+      assertThat(ids(type, "l CONTAINSANY [0.3, 0.5]")).as(type).containsExactly(1, 2, 4, 7);
+      assertThat(ids(type, "l CONTAINSALL [0.3, 8]")).as(type).containsExactly(1, 2, 7);
+    }
+  }
+
+  private int affected(final String command, final Object... parameters) {
+    try (final ResultSet rs = database.command("sql", command, parameters)) {
+      return rs.next().<Number>getProperty("count").intValue();
+    }
+  }
+
+  private String sqlProfile(final String query, final Object... parameters) {
+    try (final ResultSet rs = database.command("sql", "PROFILE " + query, parameters)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
     }
   }
 
