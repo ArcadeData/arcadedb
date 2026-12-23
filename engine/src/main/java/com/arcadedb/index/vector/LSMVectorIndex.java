@@ -4001,12 +4001,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       int validatedCount = 0;
       final long VALIDATION_PROGRESS_INTERVAL = 1000;
 
-      int validationAttempts = 0;
-      int validationSuccesses = 0;
-      int validationNullVectors = 0;
-      int validationWrongDimensions = 0;
-      int validationAllZeros = 0;
-
       final VectorLocationIndex buildLocations = vectorIndex();
       for (int vectorId : vectorIds) {
         final long offsetAndFlag = buildLocations.getOffsetAndFlag(vectorId);
@@ -4016,7 +4010,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           final long locationOffset = VectorLocationIndex.offsetOf(offsetAndFlag);
           if (vectorRid == null)
             continue;
-          validationAttempts++;
 
           // CRITICAL FIX: When INT8/BINARY quantization is enabled, vectors are stored in index pages, not documents
           // Skip expensive document validation and trust the page data we already read
@@ -4032,22 +4025,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               final int targetOffset = keep ? quantizedBuildStore.writableOffset() : 0;
               final int status = readQuantizedRowFromOffset(locationOffset, locationIsCompacted, target, targetOffset,
                   rowScales);
-              if (status != ROW_OK) {
-                if (status == ROW_WRONG_DIMENSIONS)
-                  validationWrongDimensions++;
-                else
-                  validationNullVectors++;
+              if (status != ROW_OK || isUnscorableRow(target, targetOffset, rowScales, validationFloats))
                 skippedDeletedDocs++;
-              } else if (isUnscorableRow(target, targetOffset, rowScales, validationFloats)) {
-                validationAllZeros++;
-                skippedDeletedDocs++;
-              } else {
+              else {
                 vectorLocationSnapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
                 validVectorIds[validVectorCount++] = vectorId;
                 // Committed in the order of the ids, which is the order of the ordinals the graph is built over
                 if (keep)
                   quantizedBuildStore.commit(rowScales[0], rowScales[1]);
-                validationSuccesses++;
               }
             } catch (final Exception e) {
               // Error reading quantized vector - skip. The reader logs its own failures; this keeps whatever else got here
@@ -4070,20 +4055,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
                     buildCache.put(vectorId, vts.createFloatVector(vector));
                     preloadedVectorCount++;
                   }
-                  validationSuccesses++;
-                } else {
-                  validationAllZeros++;
+                } else
                   skippedDeletedDocs++;
-                }
-              } else {
+              } else
                 // Could not read quantized vector - skip
-                if (vector == null) {
-                  validationNullVectors++;
-                } else {
-                  validationWrongDimensions++;
-                }
                 skippedDeletedDocs++;
-              }
             } catch (final Exception e) {
               // Error reading quantized vector - skip
               skippedDeletedDocs++;
