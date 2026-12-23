@@ -814,9 +814,10 @@ final class ParallelTypeScan {
     if (readAhead != null)
       readAhead.release();
 
-    // A UNIT THE CONSUMER WAS SCANNING ITSELF: A COPY IS THIS SCAN'S TO CLOSE, A WHOLE TEMPLATE IS ITS OWNING STEP'S
+    // A UNIT THE CONSUMER WAS SCANNING ITSELF, A WHOLE TEMPLATE TOO: NOT EVERY TEMPLATE HAS A STEP THAT CLOSES IT (A SLICE OF AN INDEX
+    // RANGE, A BUCKET OF A ParallelRecordScan), AND THE ONES THAT HAVE ARE CLOSED TWICE WITH NO HARM (#15811)
     final AbstractExecutionStep step = consumerStep;
-    if (step != null && step != units.get(consumerUnit).template())
+    if (step != null)
       step.close();
     consumerStep = null;
     consumerCursor = null;

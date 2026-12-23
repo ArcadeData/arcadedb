@@ -462,6 +462,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
             nullKeyCursor.close();
             nullKeyCursor = null;
           }
+          // A pass that failed half way still holds what the scan read ahead
+          ScanPressureReporter.release(nullKeyScan);
           nullKeyScan = null;
         }
         finished = false;

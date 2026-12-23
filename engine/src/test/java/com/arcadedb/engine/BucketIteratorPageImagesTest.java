@@ -20,10 +20,15 @@ package com.arcadedb.engine;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.query.ParallelScanProducerPool;
 import com.arcadedb.query.select.SelectIterator;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.AfterEach;
@@ -34,6 +39,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -223,6 +231,7 @@ class BucketIteratorPageImagesTest extends TestHelper {
   @Test
   void aScanALimitStopsGivesItsPagesBack() {
     database.command("sql", "CREATE VERTEX TYPE Node BUCKETS 1").close();
+    database.command("sql", "CREATE VERTEX TYPE Other BUCKETS 1").close();
     database.command("sql", "CREATE EDGE TYPE Link BUCKETS 1").close();
     database.transaction(() -> {
       for (int i = 0; i < 50; i++)
@@ -238,6 +247,11 @@ class BucketIteratorPageImagesTest extends TestHelper {
       assertGivesBack("opencypher", "MATCH (n:Node) RETURN n.id AS id LIMIT 1");
       assertGivesBack("opencypher", "MATCH (n:Node) WHERE n.id >= 0 RETURN n.id AS id LIMIT 1");
       assertGivesBack("opencypher", "MATCH ()-[r:Link]->() RETURN r LIMIT 1");
+      assertGivesBack("opencypher", "MATCH (n) RETURN n.id AS id LIMIT 1");
+      // A CLAUSE ORDER THE OPTIMIZER DECLINES, WHICH TAKES THE STEP-BY-STEP PATH: ONE LABEL, TWO AND NONE
+      assertGivesBack("opencypher", "CALL { RETURN 1 AS x } MATCH (n:Node) RETURN n.id AS id LIMIT 1");
+      assertGivesBack("opencypher", "CALL { RETURN 1 AS x } MATCH (n:Node|Other) RETURN n.id AS id LIMIT 1");
+      assertGivesBack("opencypher", "CALL { RETURN 1 AS x } MATCH (n) RETURN n.id AS id LIMIT 1");
     }
 
     final SelectIterator<Document> limited = database.select().fromType("Wide").limit(1).documents();
@@ -255,6 +269,63 @@ class BucketIteratorPageImagesTest extends TestHelper {
 
     assertThat(database.select().fromType("Wide").exists()).isTrue();
     assertThat(held()).as("a select stopped at the first match").isLessThanOrEqualTo(0L);
+  }
+
+  /** The workers of a parallel select read on for a while after the caller closed it: they give back what they read last. */
+  @Test
+  void aParallelSelectClosedEarlyGivesItsPagesBack() {
+    database.getSchema().createDocumentType("Spread", 4, PAGE_BYTES);
+    final String text = "x".repeat(WIDE_PAYLOAD);
+    database.transaction(() -> {
+      for (int i = 0; i < 4 * WIDE_RECORDS; i++)
+        database.newDocument("Spread").set("id", i, "payload", text).save();
+    });
+    // KEPT REACHABLE, SO THAT THE GARBAGE COLLECTOR GIVES NOTHING BACK FOR THEM
+    final List<SelectIterator<Document>> closed = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      final SelectIterator<Document> select = database.select().fromType("Spread").limit(1).compile().parallel().documents();
+      closed.add(select);
+      if (i % 2 == 0)
+        assertThat(select.hasNext()).isTrue();
+      select.close();
+    }
+    await().atMost(Duration.ofSeconds(20)).until(() -> held() <= 0L);
+    assertThat(closed).hasSize(20);
+  }
+
+  /** With no worker free the consumer scans the units itself, whole buckets included: a limit must give those back too. */
+  @Test
+  void aUnitTheConsumerScansItselfGivesItsPagesBack() {
+    // THE CONSUMER TAKES ONE ROW AT A TIME, SO THE LIMIT STOPS IT IN THE MIDDLE OF THE FIRST BUCKET
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES, 1L);
+    database.command("sql", "CREATE VERTEX TYPE Spread BUCKETS 4").close();
+    final String text = "x".repeat(WIDE_PAYLOAD);
+    database.transaction(() -> {
+      for (int i = 0; i < 40; i++)
+        database.newVertex("Spread").set("id", i, "payload", text).save();
+    });
+    final CountDownLatch free = new CountDownLatch(1);
+    final ParallelScanProducerPool pool = ParallelScanProducerPool.getInstance();
+    final List<Future<?>> busy = new ArrayList<>();
+    try {
+      for (int i = 0; i < pool.getMaxParallelism(); i++)
+        busy.add(pool.getExecutorService().submit(() -> free.await(60, TimeUnit.SECONDS)));
+
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase((DatabaseInternal) database);
+      final ParallelRecordScan scan = ParallelRecordScan.plan(context, "Spread",
+          () -> (record, workerContext) -> new ResultInternal(record.asDocument()));
+      assertThat(scan).as("a parallel scan").isNotNull();
+      final ResultSet rs = scan.pull(context);
+      assertThat(rs.hasNext()).isTrue();
+      assertThat(held()).isGreaterThan(0L);
+      rs.close();
+      assertThat(held()).isLessThanOrEqualTo(0L);
+    } finally {
+      free.countDown();
+      for (final Future<?> task : busy)
+        task.cancel(true);
+    }
   }
 
   private void assertGivesBack(final String language, final String query) {
@@ -334,7 +405,7 @@ class BucketIteratorPageImagesTest extends TestHelper {
         return ScanReadAheadBudget.getReservedBytes() == 0L;
       });
     } catch (final ConditionTimeoutException e) {
-      // SOMETHING ELSE IN THE JVM HOLDS READ-AHEAD: MEASURE FROM WHAT IT HOLDS
+      // SOMETHING ELSE IN THE JVM HOLDS READ-AHEAD: held() MEASURES FROM WHAT IT HOLDS
     }
     return ScanReadAheadBudget.getReservedBytes();
   }

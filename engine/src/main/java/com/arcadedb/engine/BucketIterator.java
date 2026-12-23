@@ -444,7 +444,8 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
    * record at a time would pay a batch for each of them and give no memory back.
    */
   private boolean endsBeforeNextPage(final long batchLimit) {
-    return endedAtPage = pageBytes > 0 && copiedBytes + pageBytes >= batchLimit;
+    endedAtPage = pageBytes > 0 && copiedBytes + pageBytes >= batchLimit;
+    return endedAtPage;
   }
 
   /**
