@@ -3033,6 +3033,15 @@ public class TransactionContext implements Transaction {
    * filled the segment meanwhile (issue #11498). A {@code null} owner is an append whose list is not known.
    */
   public void trackEdgeAppend(final RID segmentRID, final RID edgeRID, final RID vertexRID, final RID owner, final boolean out) {
+    // #15840: an append that is not tracked below - the merge is off, or its page is poisoned - leaves no buffer for the
+    // commit to ask about, and the owner vertex itself is not rewritten when its chunk has room, so no other check asks
+    // whether it was deleted since this transaction began: the slot merge can then write the chunk over the first chunk of
+    // another vertex that took its slot with the same bytes, and the relationship points at the deleted vertex. Naming the
+    // owner here makes the commit refuse that, as it does for a vertex named by a RID it read (#15007)
+    if (owner != null && (!edgeAppendMerge
+        || (edgeAppendPoisonedPages != null && edgeAppendPoisonedPages.contains(edgeSegmentPageKey(segmentRID)))))
+      requireVertexNotDeletedSinceBegin(owner);
+
     if (!edgeAppendMerge)
       return;
 
@@ -5208,6 +5217,16 @@ public class TransactionContext implements Transaction {
       vertexPageAppliesAtChecks = database.getTransactionManager().getVertexPageAppliesStarted();
       if (verticesReadByRid != null)
         verticesReadByRid.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
+      // #15840: the owner of every tracked append is asked too, whichever way its page is committed. The rebase and the
+      // overflow ask only when the chunk page conflicts, and the head merge only for a vertex this transaction writes: an
+      // append made after the owner was deleted, to a chunk whose page is then current, meets none of them, and the
+      // relationship commits pointing at the deleted vertex, listed in the edge list of the vertex whose first chunk took
+      // the freed slot. The chunk file is locked here, and freeing the chunk writes it, so a delete that committed before
+      // this lock was taken is recorded by now and one still in flight waits for it
+      if (edgeAppendsBySegment != null)
+        for (final EdgeAppendBuffer appends : edgeAppendsBySegment.values())
+          if (appends.owner != null)
+            refuseVertexChangedSinceBegin(appends.owner, isLeader);
       if (updatedRecords != null) {
         overflowFilledEdgeChunks(isLeader);
         mergeEdgeListHeads(isLeader);
