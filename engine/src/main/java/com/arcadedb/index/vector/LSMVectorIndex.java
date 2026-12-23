@@ -3994,7 +3994,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // mutation counted last. Reading them unlocked lets a writer land between the two, and the two answers then
     // describe different instants in the only direction that strands a vector: the id is read BEFORE the
     // allocation, so the new entry is at or past the snapshot and survives the trim at the end of the build, while
-    // the mutation counter is read AFTER the increment, so the subtraction below pays that same entry off. The
+    // the mutation counter is read AFTER the increment, so the subtraction at the publish pays that same entry off. The
     // buffer is then left holding a genuinely pending vector that the counter says is not there - so the chained
     // rebuild declines (it compares that counter with the threshold) and cancelInactivityRebuildTimer() cancels
     // the one mechanism that would otherwise still pick it up. Nothing absorbs it for the rest of the session, and
@@ -4081,7 +4081,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // deleted vectors back into the graph and into the location index.
     // Strict when compacting (issue #7045): a page the parser cannot read to the end is cut short - every entry from
     // the failing one to the end of that page silently missing from the result - and a rebuild survives that thanks
-    // to the recovery fallbacks below. A compaction does not: it rewrites the data file from this very set and then
+    // to the recovery phases that follow. A compaction does not: it rewrites the data file from this very set and then
     // reclaims the source, so a truncated set here would be shipped as the whole live set and the vectors it lacks
     // would be gone for good. Fail the compaction instead, before any file is created or replaced.
     if (compactedSubIndex != null) {
@@ -4223,7 +4223,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // multiple buckets making the count comparison unreliable).
     // It runs after a document scan too: a commit still between its replay and its publication has its vector in the
     // in-memory index only, and neither its pages nor its record are visible to the scan (issue #11962). Left out of the
-    // live set, the publish below would drop its location along with it.
+    // live set, publishLiveSet() would drop its location along with it.
     final VectorLocationIndex recoveryLocations = vectorIndex();
     final int inMemorySize = recoveryLocations.size();
     if (inMemorySize > ridToLatestVector.size()) {
@@ -4252,10 +4252,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // COMPACTION (issue #5516 follow-up): the live set just computed IS the compacted content of this index, so
     // when the caller asked for a compaction the data file is rewritten here, from the very same set the graph is
     // about to be built on. Doing it in the rebuild instead of in a separate compactor is what keeps the two from
-    // disagreeing on what "live" means. Entries are re-pointed at the new file below, so everything downstream
+    // disagreeing on what "live" means. Entries are re-pointed at the new file by it, so everything downstream
     // (validation, preload, vectorIndex re-sync, graph build) transparently uses the compacted file.
     // A completed rewrite already re-published the location index against the new file, inside the critical section
-    // that swapped it - re-publishing an identical copy below would only reopen the window it closed (issue #5568).
+    // that swapped it - re-publishing an identical copy after it would only reopen the window it closed (issue #5568).
     // Not when records were just left out: rewriting the data file from the collapsed set would erase the losers'
     // entries from the pages, and with them the only evidence of how two records came to share an id.
     if (run.compactDataFile && leftRecordsOut)
@@ -4267,7 +4267,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         replay.byRid.values());
     if (run.locationIndexPublished) {
       // (The file lock is held here: it was taken by this build, or by a caller that holds it for the whole build.)
-      // The rewrite renumbered every vector and reset the id sequence to the dense count, so the snapshot taken above is a
+      // The rewrite renumbered every vector and reset the id sequence to the dense count, so the snapshot the build started with is a
       // high-water mark of ids that no longer exist: kept, it would trim as "already in the graph" the ids the next commits
       // hand out below it (issue #9071). Nothing has been committed since the pages were read, so the current sequence is the
       // first id this build does not cover.
@@ -4829,9 +4829,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
     closeGraphBuilderQuietly(builder);
 
-    // Nothing reads the quantized rows again - the unreachable-node scan and the persistence below go through the
-    // page reader - and they can be most of the heap, so they go back before the graph is written, not with this
-    // method's frame. Only on this path: a cancelled build leaves them to the collector, since a worker that has
+    // Nothing reads the quantized rows again - the unreachable-node scan and the persistence go through the
+    // page reader - and they can be most of the heap, so they go back before the graph is written, not at the
+    // end of the build. Only on this path: a cancelled build leaves them to the collector, since a worker that has
     // not noticed yet may still be reading. Here the insertion and the cleanup have both returned and the builder is
     // closed, so no reader can still be live.
     if (run.quantizedRows != null)
@@ -5002,7 +5002,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private List<DeltaVectorEntry> collectUnreachable(final GraphBuildRun run, final int[] unreachableOrdinals) {
     // The build occasionally leaves a node with a full out-degree and no in-edges, which no beam search can reach
     // at any efSearch (issue #5615). Collect those vectors here, before the write lock, so neither the O(V+E)
-    // walk nor the vector reads stall concurrent searches; they are re-queued into the delta buffer below and
+    // walk nor the vector reads stall concurrent searches; they are re-queued into the delta buffer at the publish and
     // stay searchable through the delta scan until the next rebuild wires them into the graph.
     //
     // Only the from-scratch build needs this. Vectors ingested through the live builder are already in the
@@ -5019,14 +5019,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     //    holds the orphan and reports the same node count as the ordinal map, so the staleness check on load sees
     //    an up-to-date graph and nothing rebuilds. Those vectors were then gone from every search at any
     //    efSearch while totalVectors still counted them, silently (issue #7190). The ordinals are therefore
-    //    recorded in the graph manifest below and re-queued by the load path, which is what makes a reopened
+    //    recorded in the graph manifest and re-queued by the load path, which is what makes a reopened
     //    session serve them exactly the way this one does.
     final List<DeltaVectorEntry> unreachableEntries = new ArrayList<>();
     for (final int ordinal : unreachableOrdinals) {
       if (ordinal >= run.activeVectorIds.length)
         continue;
       final int vectorId = run.activeVectorIds[ordinal];
-      // Anything at or past the snapshot is already carried over by the trim below; re-adding it here would
+      // Anything at or past the snapshot is already carried over by the trim at the publish; re-adding it here would
       // score the same vector twice in the delta scan.
       if (vectorId >= run.deltaSnapshotId)
         continue;
@@ -5061,11 +5061,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // The ordinal map and the graph it describes change together (issue #8862).
       this.ordinalToVectorId = run.activeVectorIds;
       this.graphIndex = builtGraph;
-      // Not persisted yet: a failed persist below must leave no earlier generation vouching for this one (#7260).
+      // Not persisted yet: a failed persist must leave no earlier generation vouching for this one (#7260).
       this.persistedGraphSource = null;
       this.graphPublishedAtMs = System.currentTimeMillis();
       // Published together with the graph they describe, and unconditionally - an empty set is the answer for
-      // almost every build, and leaving a previous build's set in place would make the manifest below vouch for
+      // almost every build, and leaving a previous build's set in place would make the manifest vouch for
       // ordinals this graph does not orphan (issue #7190).
       this.graphUnreachableOrdinals = unreachableOrdinals;
       // Hand the PREVIOUS generation back now rather than at the next search. borrow() drains the pool when it
@@ -5104,7 +5104,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // build simply orphans a fresh set, so the count does not converge downwards. Deriving graphState from
       // both collapses "has unflushed writes" into "has orphans", and flush() - which tests graphState alone,
       // unlike rebuildGraphBeforeSearch() - then rebuilds the whole graph when a session that built or wrote
-      // closes, with nothing to flush. The mutation counter is already guarded against this same loop above
+      // closes, with nothing to flush. The mutation counter is already guarded against this same loop, see collectUnreachable()
       // ("would rebuild itself forever"); the state flag was not.
       final boolean hasPendingWrites = !remaining.isEmpty();
 
@@ -5140,14 +5140,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private void persistBuiltGraph(final GraphBuildRun run, final ImmutableGraphIndex builtGraph) {
     final DatabaseInternal database = getDatabase();
 
-    // COMPACT INDEX just renamed this index above (rewriteDataFileWithLiveEntries sets indexName to the new
+    // COMPACT INDEX just renamed this index (rewriteDataFileWithLiveEntries sets indexName to the new
     // mutable's name), but getOrCreateGraphFile() only derives a fresh path when graphFile is null: left
     // alone, it would silently overwrite the pre-compaction graph file in place, still registered under a
     // name discoverAndLoadGraphFile() can no longer find on the next open - the one orphan and one avoidable
     // rebuild issue #6495's fix otherwise still leaves behind. Dropping the reference here, immediately
     // before it is read, makes the persist step below register a fresh file under the CURRENT name instead,
     // so the very next open finds it - zero rebuilds, zero orphans - exactly like the mutable/compacted
-    // components a compaction replaces just above. Unlike those two, the stale file is NOT torn down here:
+    // components a compaction replaces. Unlike those two, the stale file is NOT torn down here:
     // it stays the only usable persisted graph until the replacement is CERTIFIED (graphCertified, set once
     // writeGraphManifest() has vouched for committed pages), not merely once getOrCreateGraphFile() hands
     // back an empty file object. A write or commit failure in between restores this reference instead (see
@@ -5355,7 +5355,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // the resident graph against it): kept, the field held the whole build graph - its neighbour map, and
           // through the diversity provider the build's reader and vector cache - until the next build (issue #12380)
           this.persistedGraphSource = null;
-          // A search between the publication above and this swap pooled a searcher on the on-heap graph, which
+          // A search between the publication and this swap pooled a searcher on the on-heap graph, which
           // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
           // generation before it
           searchCaches.releasePooledSearchers();

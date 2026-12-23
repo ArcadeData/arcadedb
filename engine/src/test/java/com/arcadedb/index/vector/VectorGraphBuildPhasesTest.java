@@ -31,6 +31,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -178,7 +179,9 @@ class VectorGraphBuildPhasesTest extends TestHelper {
     final LSMVectorIndex index = index(", \"quantization\": \"" + quantization + "\", \"pqClusters\": 32");
     index.buildVectorGraphNow();
 
-    assertThat(VectorHeapWalk.reachableFrom(index.getGraphIndex())).as("precondition: the walk enters the graph").hasSizeGreaterThan(VECTORS)
+    final Set<Object> reachable = VectorHeapWalk.reachableFrom(index.getGraphIndex());
+    assertThat(reachable).as("precondition: the walk enters the graph").hasSizeGreaterThan(VECTORS);
+    assertThat(reachable).as("what the graph keeps of its build")
         .noneMatch(object -> object.getClass().getName().contains("GraphBuildRun")
             || object.getClass().getName().contains("BuildValidation"));
   }
