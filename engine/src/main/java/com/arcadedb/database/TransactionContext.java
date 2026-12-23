@@ -5223,10 +5223,13 @@ public class TransactionContext implements Transaction {
       // relationship commits pointing at the deleted vertex, listed in the edge list of the vertex whose first chunk took
       // the freed slot. The chunk file is locked here, and freeing the chunk writes it, so a delete that committed before
       // this lock was taken is recorded by now and one still in flight waits for it
-      if (edgeAppendsBySegment != null)
+      if (edgeAppendsBySegment != null) {
+        // Several segments can share an owner; ask about each owner once
+        final Set<RID> appendOwnersChecked = new HashSet<>();
         for (final EdgeAppendBuffer appends : edgeAppendsBySegment.values())
-          if (appends.owner != null)
+          if (appends.owner != null && appendOwnersChecked.add(appends.owner))
             refuseVertexChangedSinceBegin(appends.owner, isLeader);
+      }
       if (updatedRecords != null) {
         overflowFilledEdgeChunks(isLeader);
         mergeEdgeListHeads(isLeader);

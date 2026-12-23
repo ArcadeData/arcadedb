@@ -222,7 +222,7 @@ class EdgeListConcurrentCommitTest extends TestHelper {
   }
 
   // Regression: #15840
-  /** The check refuses only a deleted owner: an append to a vertex still alive commits, merge on or off. */
+  /** The check refuses only a deleted owner: an append to a vertex still alive commits (default merge setting). */
   @Test
   void aRelationshipToALiveVertexStillCommits() throws Exception {
     createSingleBucketGraph();
@@ -235,7 +235,8 @@ class EdgeListConcurrentCommitTest extends TestHelper {
         () -> database.transaction(() -> vertex(d).newEdge("E", vertex(b))));
 
     assertThat(failure).isNull();
-    database.transaction(() -> assertThat(neighbours(b, Vertex.DIRECTION.IN)).containsExactlyInAnyOrder(a, d));
+    // d -> b was committed before the interleaving and again inside it, so d appears twice
+    database.transaction(() -> assertThat(neighbours(b, Vertex.DIRECTION.IN)).containsExactlyInAnyOrder(a, d, d));
   }
 
   private void assertDanglingEdgeRefused(final boolean lightweight) throws Exception {
