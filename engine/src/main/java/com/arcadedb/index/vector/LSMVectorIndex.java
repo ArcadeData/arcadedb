@@ -1173,7 +1173,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param source    the location index to copy from
    * @param vectorIds the ids the build will walk
    */
-  private static VectorLocationIndex snapshotOf(final VectorLocationIndex source, final int[] vectorIds) {
+  static VectorLocationIndex snapshotOf(final VectorLocationIndex source, final int[] vectorIds) {
     final VectorLocationIndex snapshot = new VectorLocationIndex(Math.max(16, vectorIds.length));
     for (final int vectorId : vectorIds) {
       final long offsetAndFlag = source.getOffsetAndFlag(vectorId);
@@ -1920,9 +1920,27 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param graphFingerprint         the fingerprint the manifest certifies for the graph's own ordinals, which is the
    *                                 identity the PQ codes paired with it must record (issue #10698)
    */
-  private record ReuseCandidate(ImmutableGraphIndex loadedGraph, int[] ordinalToVectorId, int graphSize,
+  record ReuseCandidate(ImmutableGraphIndex loadedGraph, int[] ordinalToVectorId, int graphSize,
                                  String vectorProp, int[] unreachableOrdinals, int tombstonedOrdinals,
                                  long graphFingerprint) {
+  }
+
+  /**
+   * A graph read from the pages, ready to be published together with what completes it.
+   *
+   * @param ordinalToVectorId  the ids the graph's ordinals resolve to
+   * @param unreachableOrdinals ordinals its own build could not link (issue #7190)
+   * @param unreachableEntries the vectors of those ordinals, to be queued into the delta buffer
+   * @param checkedCodes       the PQ codes that were compared with the graph; adopted when {@code pqMismatch} is {@code null}
+   * @param pqMismatch         why those codes are not the graph's, or {@code null} when they are or there is no PQ
+   */
+  record GraphToPublish(ImmutableGraphIndex loadedGraph, int[] ordinalToVectorId, int[] unreachableOrdinals,
+                        List<DeltaVectorEntry> unreachableEntries, boolean productQuantized,
+                        VectorProductQuantization.PQCodes checkedCodes, String pqMismatch) {
+  }
+
+  /** How many entries a prefix publish appended to the delta buffer: the gap, and what the graph leaves unreachable. */
+  record QueuedEntries(int gap, int unreachable) {
   }
 
   /**
@@ -2107,7 +2125,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * available for the caller to reuse via {@link #reuseStalePrefixGraph}, or neither and the caller must
    * build from scratch.
    */
-  private record PersistedGraphCheck(boolean fullyLoaded, ReuseCandidate prefix) {
+  record PersistedGraphCheck(boolean fullyLoaded, ReuseCandidate prefix) {
     private static final PersistedGraphCheck LOADED   = new PersistedGraphCheck(true, null);
     private static final PersistedGraphCheck UNUSABLE = new PersistedGraphCheck(false, null);
   }
@@ -2123,7 +2141,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * reason. Does no I/O beyond the graph load and the live-set validation scan; the prefix reuse's own gap read
    * happens later, unlocked, in {@link #reuseStalePrefixGraph}.
    */
-  private PersistedGraphCheck loadPersistedGraphOrDecidePrefix() {
+  PersistedGraphCheck loadPersistedGraphOrDecidePrefix() {
     // Try to load persisted graph from disk
     // IMPORTANT: If PRODUCT quantization is enabled but there is no PQ data to use, we need to rebuild
     // the graph from scratch so that ordinalToVectorId is consistent between graph and PQ.
@@ -2394,51 +2412,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           productQuantization.pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, rebuiltOrdinalToVectorId.length,
               graphFingerprint) : null;
 
-      final int queuedUnreachable;
-      lock.writeLock().lock();
-      try {
-        // ISSUE #13343: the walk above ran without this lock, and the only guard against a tombstone sliding the ordinals down - the
-        // deleted count read at the top of this method - was read before it. A re-embed (a tombstone for the old id and a new id, so
-        // the count does not move) that landed in between leaves an array that lost that id and gained the new one at its end: the
-        // length of the graph, with every ordinal after the removed id paired with the id of the next record. Asked again here,
-        // where no writer can move it. A location index replaced meanwhile (a compaction, issue #5568) is another generation of ids
-        // altogether. A graph with a manifest is judged by the fingerprint above, which covers the ids of the walked array, so a
-        // shifted array cannot pass it. A graph without one has nothing else to stand on: it is rebuilt when any id left the live
-        // set or came back into it since the deleted count was read. The removal generation, not the deleted count, because a
-        // replicated re-embed whose transaction aborted after the walk is undone by forgetting the new id and lifting the old
-        // tombstone, which brings the count back to zero on the same instance while the walked array still holds the shift.
-        final boolean renumbered = validationLocations != vectorIndex();
-        final boolean removedDuringWalk = !renumbered && persistedManifest == null && (validationLocations != locationsBeforeWalk
-            || validationLocations.getRemovalGeneration() != removalGenerationBeforeWalk);
-        if (renumbered || removedDuringWalk) {
-          LogManager.instance().log(this, Level.INFO,
-              "Persisted graph is not usable for index %s: %s while its ordinal map was being derived - rebuilding from scratch "
-                  + "(issue #13343)", indexName, renumbered ? "the vector ids were renumbered" : "a vector left the live set");
-          return PersistedGraphCheck.UNUSABLE;
-        }
-        // In the same lock as the graph, so no search walks the new graph through codes built for another one, and the
-        // codes that were built for it are bound to its map in the same step (issue #10786)
-        if (pqMismatch != null)
-          productQuantization.dropProductQuantizationCodes();
-        else if (productQuantized)
-          productQuantization.adoptPQCodesFor(checkedCodes, rebuiltOrdinalToVectorId);
-        this.graphIndex = loadedGraph;
-        // A graph read from the pages has no on-heap twin (issue #12380)
-        this.persistedGraphSource = null;
-        this.graphUnreachableOrdinals = unreachableOrdinals;
-        this.ordinalToVectorId = rebuiltOrdinalToVectorId;
-        // Appended, never counted as mutations and never promoting graphState - see readUnreachableEntries().
-        queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
-        if (graphState == GraphState.LOADING)
-          this.graphState = GraphState.IMMUTABLE;
-        // else: a concurrent put()/putBatch()/remove() already advanced graphState to MUTABLE while
-        // this validation ran unlocked. The freshly loaded graph is still a correct base for
-        // mergeWithDeltaScan() to merge against - it was built from a vectorIndex snapshot taken during
-        // that validation, and whatever changed since then is already in deltaVectors - but overwriting
-        // MUTABLE back to IMMUTABLE here would hide those pending deltas from search.
-      } finally {
-        lock.writeLock().unlock();
-      }
+      final int queuedUnreachable = publishGraphAfterWalk(
+          new GraphToPublish(loadedGraph, rebuiltOrdinalToVectorId, unreachableOrdinals, unreachableEntries, productQuantized, checkedCodes,
+              pqMismatch), validationLocations, locationsBeforeWalk, removalGenerationBeforeWalk, persistedManifest != null);
+      if (queuedUnreachable == NOT_PUBLISHED)
+        return PersistedGraphCheck.UNUSABLE;
 
       if (queuedUnreachable > 0)
         LogManager.instance().log(this, Level.INFO,
@@ -2453,7 +2431,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             "PQ codes of index %s %s: building PQ for the persisted graph (issue #10698)", indexName, pqMismatch);
         // One read of the array: the codes are laid out by it, and they are recorded as built for the persisted graph
         // only while it is still the very array that graph was validated against above (issue #10584)
-        final int[] pqOrdinals = ordinalToVectorId;
+        final int[] pqOrdinals = ordinalToVectorId();
         rebuildProductQuantizationFor(pqOrdinals, vectorProp,
             pqOrdinals == rebuiltOrdinalToVectorId ? Long.valueOf(graphFingerprint) : null);
       }
@@ -2688,51 +2666,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     final List<DeltaVectorEntry> unreachableEntries = readUnreachableEntries(unreachableOrdinals, mapVectorIds,
         mapVectorIds.length, vectorProp);
 
-    final int queuedUnreachable;
-    lock.writeLock().lock();
-    try {
-      // The codes checked above against the fingerprint the manifest certifies for this map are the ones bound to it
-      // (issue #10786); without PRODUCT quantization there are none
-      if (productQuantized)
-        productQuantization.adoptPQCodesFor(checkedCodes, mapVectorIds);
-      this.graphIndex = loadedGraph;
-      // A graph read from the pages has no on-heap twin (issue #12380)
-      this.persistedGraphSource = null;
-      this.graphUnreachableOrdinals = unreachableOrdinals;
-      this.ordinalToVectorId = mapVectorIds;
-      queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
-      if (deadOrdinals > 0) {
-        // What the graph owes, made visible to the policies that already decide when to pay it - which all read
-        // mutationsSinceSerialize, and all of which rebuildGraphBeforeSearch() gates on MUTABLE. IMMUTABLE here
-        // would publish the count and then hide it, so the tombstones would sit in the graph until an unrelated
-        // write happened to reopen the question. MUTABLE is also what reuseStalePrefixGraph() publishes for the
-        // same situation - a graph that is correct to search but behind the live set. addAndGet, not set: a write
-        // that landed while the validation above ran unlocked has already counted itself here.
-        //
-        // deadOrdinals itself is a count taken over a set that was not frozen, and deliberately so. The one
-        // mutation that could make an unfrozen walk WRONG rather than merely approximate - a compaction renumbering
-        // the id space underneath it (issue #5870), which would let some ordinals be validated against the old
-        // numbering and some against the new - cannot interleave with it at all: the renumbering happens inside
-        // buildGraphFromScratchExclusively, which runs under graphBuildLock, and this walk is called by
-        // loadPersistedGraphOrDecidePrefix() while holding that same mutex. Ordinary deletes are what remains, and
-        // they are approximate by design. A delete committed DURING the walk above may have been read as live, in
-        // which case this misses it - but that
-        // delete added itself to this very counter under its own write lock, so the total still moves; or it may
-        // have been read as dead, in which case both it and this count it and the total is one high. Neither
-        // direction can be wrong in the way that would matter: this number decides only WHEN the compaction runs,
-        // never what the graph answers. Which vectors a search may return is not read from here at all - it is
-        // re-read live, per traversed ordinal, by LiveVectorBitsFilter (issue #5558), which is why the walk can
-        // run unlocked in the first place. Freezing the live set across an O(N) walk would stall every reader and
-        // writer of this index to make a scheduling hint exact.
-        mutationsSinceSerialize.addAndGet(deadOrdinals);
-        this.graphState = GraphState.MUTABLE;
-      } else if (graphState == GraphState.LOADING)
-        this.graphState = GraphState.IMMUTABLE;
-      // else: a concurrent write already promoted it to MUTABLE while this validation ran - see the identical
-      // branch in loadPersistedGraphOrDecidePrefix() for why that must not be overwritten back.
-    } finally {
-      lock.writeLock().unlock();
-    }
+    final int queuedUnreachable = publishGraphThroughOrdinalMap(
+        new GraphToPublish(loadedGraph, mapVectorIds, unreachableOrdinals, unreachableEntries, productQuantized, checkedCodes, null),
+        deadOrdinals);
 
     if (deadOrdinals == 0 && exactCoverOnly) {
       metrics.incrementGraphLoadsFromOrdinalMap();
@@ -2837,11 +2773,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param candidate the eligibility decision {@link #ensureGraphAvailable()} made under its write lock
    */
   private void reuseStalePrefixGraph(final ReuseCandidate candidate, final WorkGuard guard) {
-    final ImmutableGraphIndex loadedGraph = candidate.loadedGraph();
-    final int[] rebuiltOrdinalToVectorId = candidate.ordinalToVectorId();
-    final int graphSize = candidate.graphSize();
-    final String vectorProp = candidate.vectorProp();
-
     // Declared out here rather than beside the publish below because the rebuild decision at the tail of this
     // method - past graphBuildLock - is made on it (issue #7183).
     int queuedIntoDelta = 0;
@@ -2859,110 +2790,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (graphIndex != null || graphState == GraphState.IMMUTABLE)
         return;
 
-      // Vector ids the caller's own session already queued into the delta buffer (issue #6772). The ordinary
-      // ingest-then-query shape reaches this method with its own writes sitting in deltaVectors AND, because
-      // those writes went into the location index too, sitting inside the gap past graphSize - so queuing the
-      // gap wholesale would duplicate every one of them in the delta scan and double-count them in
-      // mutationsSinceSerialize. Excluded BEFORE the read rather than filtered after it, because skipping the
-      // read is most of the point: a session that inserted a million vectors before its first query would
-      // otherwise pay a page lookup per vector to fetch back what is already in memory beside it.
-      final IntHashSet alreadyQueued;
-      lock.readLock().lock();
-      try {
-        alreadyQueued = deltaBuffer.queuedDeltaVectorIds();
-      } finally {
-        lock.readLock().unlock();
-      }
-
-      // Trimmed to the gap before it is handed anywhere else: snapshotOf() and computeGraphBuildCacheCapacity()
-      // both size their work off whatever array they are given, and only ordinals [graphSize, length) are ever
-      // read below. Handing them the full live-vector array (as an earlier version of this fix did) made the
-      // snapshot and the build reader's cache scale with the WHOLE index - exactly the O(index size) cost this
-      // fix exists to avoid - rather than with how much is actually missing from the graph (PR #6712 review).
-      // Ascending order is preserved by the filter, which is what snapshotOf() and the ordinal mapping below
-      // both assume.
-      int gapCount = 0;
-      final int[] gapCandidates = new int[rebuiltOrdinalToVectorId.length - graphSize];
-      for (int i = graphSize; i < rebuiltOrdinalToVectorId.length; i++) {
-        final int vectorId = rebuiltOrdinalToVectorId[i];
-        if (!alreadyQueued.contains(vectorId))
-          gapCandidates[gapCount++] = vectorId;
-      }
-      final int[] gapOrdinalToVectorId = gapCount == gapCandidates.length ? gapCandidates :
-          Arrays.copyOf(gapCandidates, gapCount);
-
-      // Collected into a local list first, exactly the way buildGraphFromScratchExclusively collects its own
-      // unreachable-node re-queue before its publish step: appended into the shared deltaVectors only once this
-      // method holds lock.writeLock() below, never while unlocked.
-      final List<DeltaVectorEntry> gapEntries = readDeltaEntriesFor(gapOrdinalToVectorId, vectorProp);
-
-      // The graph being reused is a prefix of the live set, so the nodes ITS build could not link are ordinals
-      // below graphSize and are covered by neither the gap above nor anything in memory (issue #7190). Read them
-      // here, with the gap, so one reopen produces one complete delta buffer.
-      final List<DeltaVectorEntry> unreachableEntries = readDeltaEntriesFor(
-          unreachableVectorIdsOf(candidate.unreachableOrdinals(), rebuiltOrdinalToVectorId, graphSize, alreadyQueued),
-          vectorProp);
-
-      // ISSUE #10698: the PQ codes are adopted for this graph here, the way the up-to-date branch of
-      // loadPersistedGraphOrDecidePrefix() adopts them for its own: only if they are one per ordinal of the prefix and
-      // record the graph the manifest certifies for it. Otherwise they are dropped in the publish below and rebuilt
-      // for the prefix right after it.
-      final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.pqFile() != null;
-      final VectorProductQuantization.PQCodes checkedCodes = productQuantization.heldCodes();
-      final String pqMismatch = productQuantized ?
-          productQuantization.pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, graphSize, candidate.graphFingerprint()) : null;
-      final int[] graphOrdinalToVectorId = Arrays.copyOf(rebuiltOrdinalToVectorId, graphSize);
-
-      // Publish. The graph is not published for the whole unlocked read above - insert() does not wait on it -
-      // so a concurrent write could have landed on this index in the meantime and already appended its own
-      // entries to deltaVectors and its own count to mutationsSinceSerialize. Appending to the buffer rather
-      // than replacing it, and addAndGet() rather than a plain set(), is what keeps those instead of silently
-      // dropping them.
-      final int queuedUnreachable;
-      lock.writeLock().lock();
-      try {
-        if (pqMismatch != null)
-          productQuantization.dropProductQuantizationCodes();
-        else if (productQuantized)
-          productQuantization.adoptPQCodesFor(checkedCodes, graphOrdinalToVectorId);
-        this.graphIndex = loadedGraph;
-        // A graph read from the pages has no on-heap twin (issue #12380)
-        this.persistedGraphSource = null;
-        this.graphUnreachableOrdinals = candidate.unreachableOrdinals();
-        this.ordinalToVectorId = graphOrdinalToVectorId;
-        queuedIntoDelta = deltaBuffer.appendToDeltaBuffer(gapEntries);
-        queuedUnreachable = deltaBuffer.appendToDeltaBuffer(unreachableEntries);
-        this.graphState = GraphState.MUTABLE;
-        // Only the gap counts as pending work. A node the persisted graph leaves unreachable is not a mutation -
-        // it is already in that graph, a rebuild does not remove it, and counting it would let an index whose last
-        // build orphaned a node rebuild itself on every reopen. Same reasoning, and same consequences, as the
-        // re-queue buildGraphFromScratchExclusively does at the end of a build.
-        // A node that answers for a DELETED vector, on the other hand, IS pending work: it is in the graph, a
-        // rebuild is what removes it, and counting it is what puts it on the ordinary threshold's schedule rather
-        // than on a second one of its own (issue #7842).
-        this.mutationsSinceSerialize.addAndGet(queuedIntoDelta + candidate.tombstonedOrdinals());
-      } finally {
-        lock.writeLock().unlock();
-      }
-
-      metrics.incrementStalePrefixGraphReuses();
-      if (candidate.tombstonedOrdinals() > 0)
-        metrics.incrementGraphReusesWithTombstonedNodes();
-      LogManager.instance().log(this, Level.INFO,
-          "Reusing persisted graph for index %s as a stale prefix: %d of %d live vectors are already in the "
-              + "graph, %d queued into the delta buffer pending an async rebuild (issues #6655, #6772)%s",
-          indexName, graphSize, rebuiltOrdinalToVectorId.length, queuedIntoDelta,
-          queuedUnreachable > 0 ?
-              ", plus %d its build left unreachable and which the delta scan has to serve (issue #7190)".formatted(
-                  queuedUnreachable) : "");
-
-      // Still under graphBuildLock, which every writer of the PQ file holds. The gap is served by the delta scan and
-      // needs no code: the codes cover exactly the ordinals of the graph just published.
-      if (pqMismatch != null) {
-        LogManager.instance().log(this, Level.INFO,
-            "PQ codes of index %s %s: building PQ for the reused graph prefix (issue #10698)", indexName, pqMismatch);
-        rebuildProductQuantizationFor(graphOrdinalToVectorId, vectorProp, candidate.graphFingerprint());
-      }
+      queuedIntoDelta = reusePrefix(candidate);
     } finally {
       // ensureGraphAvailable() handed the latch over rather than clearing it at decision time, so this is where it
       // is released - after the publish above and, crucially, still under graphBuildLock, so the next thread to
@@ -2998,6 +2826,257 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         && (mutationsSinceSerialize.get() >= rebuildPolicy.getEffectiveMutationsBeforeRebuild() || rebuildPolicy.deltaScanOverBudget()))
       rebuildScheduler.startAsyncGraphRebuild();
     rebuildScheduler.scheduleInactivityRebuild();
+  }
+
+  /**
+   * The unlocked half of {@link #reuseStalePrefixGraph}: reads what the prefix does not cover, checks the PQ codes against it, has it
+   * published and rebuilds the codes when they were not its own. Called under {@link #graphBuildLock}, without {@link #lock}.
+   *
+   * @return how many vectors of the gap were queued into the delta buffer
+   */
+  private int reusePrefix(final ReuseCandidate candidate) {
+    final ImmutableGraphIndex loadedGraph = candidate.loadedGraph();
+    final int[] rebuiltOrdinalToVectorId = candidate.ordinalToVectorId();
+    final int graphSize = candidate.graphSize();
+    final String vectorProp = candidate.vectorProp();
+
+    // Vector ids the caller's own session already queued into the delta buffer (issue #6772). The ordinary
+    // ingest-then-query shape reaches this method with its own writes sitting in deltaVectors AND, because
+    // those writes went into the location index too, sitting inside the gap past graphSize - so queuing the
+    // gap wholesale would duplicate every one of them in the delta scan and double-count them in
+    // mutationsSinceSerialize. Excluded BEFORE the read rather than filtered after it, because skipping the
+    // read is most of the point: a session that inserted a million vectors before its first query would
+    // otherwise pay a page lookup per vector to fetch back what is already in memory beside it.
+    final IntHashSet alreadyQueued = queuedDeltaVectorIds();
+
+    // Trimmed to the gap before it is handed anywhere else: snapshotOf() and computeGraphBuildCacheCapacity()
+    // both size their work off whatever array they are given, and only ordinals [graphSize, length) are ever
+    // read below. Handing them the full live-vector array (as an earlier version of this fix did) made the
+    // snapshot and the build reader's cache scale with the WHOLE index - exactly the O(index size) cost this
+    // fix exists to avoid - rather than with how much is actually missing from the graph (PR #6712 review).
+    // Ascending order is preserved by the filter, which is what snapshotOf() and the ordinal mapping below
+    // both assume.
+    int gapCount = 0;
+    final int[] gapCandidates = new int[rebuiltOrdinalToVectorId.length - graphSize];
+    for (int i = graphSize; i < rebuiltOrdinalToVectorId.length; i++) {
+      final int vectorId = rebuiltOrdinalToVectorId[i];
+      if (!alreadyQueued.contains(vectorId))
+        gapCandidates[gapCount++] = vectorId;
+    }
+    final int[] gapOrdinalToVectorId = gapCount == gapCandidates.length ? gapCandidates :
+        Arrays.copyOf(gapCandidates, gapCount);
+
+    // Collected into a local list first, exactly the way buildGraphFromScratchExclusively collects its own
+    // unreachable-node re-queue before its publish step: appended into the shared deltaVectors only once this
+    // method holds lock.writeLock() below, never while unlocked.
+    final List<DeltaVectorEntry> gapEntries = readDeltaEntriesFor(gapOrdinalToVectorId, vectorProp);
+
+    // The graph being reused is a prefix of the live set, so the nodes ITS build could not link are ordinals
+    // below graphSize and are covered by neither the gap above nor anything in memory (issue #7190). Read them
+    // here, with the gap, so one reopen produces one complete delta buffer.
+    final List<DeltaVectorEntry> unreachableEntries = readDeltaEntriesFor(
+        unreachableVectorIdsOf(candidate.unreachableOrdinals(), rebuiltOrdinalToVectorId, graphSize, alreadyQueued),
+        vectorProp);
+
+    // ISSUE #10698: the PQ codes are adopted for this graph here, the way the up-to-date branch of
+    // loadPersistedGraphOrDecidePrefix() adopts them for its own: only if they are one per ordinal of the prefix and
+    // record the graph the manifest certifies for it. Otherwise they are dropped in the publish below and rebuilt
+    // for the prefix right after it.
+    final boolean productQuantized = metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.pqFile() != null;
+    final VectorProductQuantization.PQCodes checkedCodes = productQuantization.heldCodes();
+    final String pqMismatch = productQuantized ?
+        productQuantization.pqCodesMismatch(checkedCodes != null ? checkedCodes.codes() : null, graphSize, candidate.graphFingerprint()) : null;
+    final int[] graphOrdinalToVectorId = Arrays.copyOf(rebuiltOrdinalToVectorId, graphSize);
+
+    // Publish. The graph is not published for the whole unlocked read above - insert() does not wait on it -
+    // so a concurrent write could have landed on this index in the meantime and already appended its own
+    // entries to deltaVectors and its own count to mutationsSinceSerialize. Appending to the buffer rather
+    // than replacing it, and addAndGet() rather than a plain set(), is what keeps those instead of silently
+    // dropping them.
+    final QueuedEntries queued = publishGraphAsPrefix(
+        new GraphToPublish(loadedGraph, graphOrdinalToVectorId, candidate.unreachableOrdinals(), unreachableEntries, productQuantized,
+            checkedCodes, pqMismatch), gapEntries, candidate.tombstonedOrdinals());
+
+    metrics.incrementStalePrefixGraphReuses();
+    if (candidate.tombstonedOrdinals() > 0)
+      metrics.incrementGraphReusesWithTombstonedNodes();
+    LogManager.instance().log(this, Level.INFO,
+        "Reusing persisted graph for index %s as a stale prefix: %d of %d live vectors are already in the "
+            + "graph, %d queued into the delta buffer pending an async rebuild (issues #6655, #6772)%s",
+        indexName, graphSize, rebuiltOrdinalToVectorId.length, queued.gap(),
+        queued.unreachable() > 0 ?
+            ", plus %d its build left unreachable and which the delta scan has to serve (issue #7190)".formatted(
+                queued.unreachable()) : "");
+
+    // Still under graphBuildLock, which every writer of the PQ file holds. The gap is served by the delta scan and
+    // needs no code: the codes cover exactly the ordinals of the graph just published.
+    if (pqMismatch != null) {
+      LogManager.instance().log(this, Level.INFO,
+          "PQ codes of index %s %s: building PQ for the reused graph prefix (issue #10698)", indexName, pqMismatch);
+      rebuildProductQuantizationFor(graphOrdinalToVectorId, vectorProp, candidate.graphFingerprint());
+    }
+    return queued.gap();
+  }
+
+  /** The vector ids the delta buffer holds, read under the read lock. */
+  IntHashSet queuedDeltaVectorIds() {
+    lock.readLock().lock();
+    try {
+      return deltaBuffer.queuedDeltaVectorIds();
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /**
+   * Publishes a persisted graph whose ordinal map was derived by the walk over the live vectors. The caller holds
+   * {@link #graphBuildLock}.
+   *
+   * @param certifiedByManifest whether a manifest fingerprint vouches for the walked array
+   *
+   * @return how many unreachable vectors were queued into the delta buffer, or {@link #NOT_PUBLISHED} when the live set moved under
+   * the walk and the graph has to be rebuilt
+   */
+  int publishGraphAfterWalk(final GraphToPublish graph, final VectorLocationIndex validationLocations,
+      final VectorLocationIndex locationsBeforeWalk, final long removalGenerationBeforeWalk, final boolean certifiedByManifest) {
+    lock.writeLock().lock();
+    try {
+      // ISSUE #13343: the walk above ran without this lock, and the only guard against a tombstone sliding the ordinals down - the
+      // deleted count read at the top of loadPersistedGraphOrDecidePrefix() - was read before it. A re-embed (a tombstone for the old id and a new id, so
+      // the count does not move) that landed in between leaves an array that lost that id and gained the new one at its end: the
+      // length of the graph, with every ordinal after the removed id paired with the id of the next record. Asked again here,
+      // where no writer can move it. A location index replaced meanwhile (a compaction, issue #5568) is another generation of ids
+      // altogether. A graph with a manifest is judged by the fingerprint above, which covers the ids of the walked array, so a
+      // shifted array cannot pass it. A graph without one has nothing else to stand on: it is rebuilt when any id left the live
+      // set or came back into it since the deleted count was read. The removal generation, not the deleted count, because a
+      // replicated re-embed whose transaction aborted after the walk is undone by forgetting the new id and lifting the old
+      // tombstone, which brings the count back to zero on the same instance while the walked array still holds the shift.
+      final boolean renumbered = validationLocations != vectorIndex();
+      final boolean removedDuringWalk = !renumbered && !certifiedByManifest && (validationLocations != locationsBeforeWalk
+          || validationLocations.getRemovalGeneration() != removalGenerationBeforeWalk);
+      if (renumbered || removedDuringWalk) {
+        LogManager.instance().log(this, Level.INFO,
+            "Persisted graph is not usable for index %s: %s while its ordinal map was being derived - rebuilding from scratch "
+                + "(issue #13343)", indexName, renumbered ? "the vector ids were renumbered" : "a vector left the live set");
+        return NOT_PUBLISHED;
+      }
+      // In the same lock as the graph, so no search walks the new graph through codes built for another one, and the
+      // codes that were built for it are bound to its map in the same step (issue #10786)
+      if (graph.pqMismatch() != null)
+        productQuantization.dropProductQuantizationCodes();
+      else if (graph.productQuantized())
+        productQuantization.adoptPQCodesFor(graph.checkedCodes(), graph.ordinalToVectorId());
+      this.graphIndex = graph.loadedGraph();
+      // A graph read from the pages has no on-heap twin (issue #12380)
+      this.persistedGraphSource = null;
+      this.graphUnreachableOrdinals = graph.unreachableOrdinals();
+      this.ordinalToVectorId = graph.ordinalToVectorId();
+      // Appended, never counted as mutations and never promoting graphState - see readUnreachableEntries().
+      final int queuedUnreachable = deltaBuffer.appendToDeltaBuffer(graph.unreachableEntries());
+      if (graphState == GraphState.LOADING)
+        this.graphState = GraphState.IMMUTABLE;
+      // else: a concurrent put()/putBatch()/remove() already advanced graphState to MUTABLE while
+      // this validation ran unlocked. The freshly loaded graph is still a correct base for
+      // mergeWithDeltaScan() to merge against - it was built from a vectorIndex snapshot taken during
+      // that validation, and whatever changed since then is already in deltaVectors - but overwriting
+      // MUTABLE back to IMMUTABLE here would hide those pending deltas from search.
+      return queuedUnreachable;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * Publishes a persisted graph that covers every live vector through the ordinal map recorded next to it. The caller holds
+   * {@link #graphBuildLock}.
+   *
+   * @param deadOrdinals how many ordinals of the map answer for a tombstoned vector
+   *
+   * @return how many unreachable vectors were queued into the delta buffer
+   */
+  int publishGraphThroughOrdinalMap(final GraphToPublish graph, final int deadOrdinals) {
+    lock.writeLock().lock();
+    try {
+      // The codes checked above against the fingerprint the manifest certifies for this map are the ones bound to it
+      // (issue #10786); without PRODUCT quantization there are none
+      if (graph.productQuantized())
+        productQuantization.adoptPQCodesFor(graph.checkedCodes(), graph.ordinalToVectorId());
+      this.graphIndex = graph.loadedGraph();
+      // A graph read from the pages has no on-heap twin (issue #12380)
+      this.persistedGraphSource = null;
+      this.graphUnreachableOrdinals = graph.unreachableOrdinals();
+      this.ordinalToVectorId = graph.ordinalToVectorId();
+      final int queuedUnreachable = deltaBuffer.appendToDeltaBuffer(graph.unreachableEntries());
+      if (deadOrdinals > 0) {
+        // What the graph owes, made visible to the policies that already decide when to pay it - which all read
+        // mutationsSinceSerialize, and all of which rebuildGraphBeforeSearch() gates on MUTABLE. IMMUTABLE here
+        // would publish the count and then hide it, so the tombstones would sit in the graph until an unrelated
+        // write happened to reopen the question. MUTABLE is also what reuseStalePrefixGraph() publishes for the
+        // same situation - a graph that is correct to search but behind the live set. addAndGet, not set: a write
+        // that landed while the validation above ran unlocked has already counted itself here.
+        //
+        // deadOrdinals itself is a count taken over a set that was not frozen, and deliberately so. The one
+        // mutation that could make an unfrozen walk WRONG rather than merely approximate - a compaction renumbering
+        // the id space underneath it (issue #5870), which would let some ordinals be validated against the old
+        // numbering and some against the new - cannot interleave with it at all: the renumbering happens inside
+        // buildGraphFromScratchExclusively, which runs under graphBuildLock, and this walk is called by
+        // loadPersistedGraphOrDecidePrefix() while holding that same mutex. Ordinary deletes are what remains, and
+        // they are approximate by design. A delete committed DURING the walk above may have been read as live, in
+        // which case this misses it - but that
+        // delete added itself to this very counter under its own write lock, so the total still moves; or it may
+        // have been read as dead, in which case both it and this count it and the total is one high. Neither
+        // direction can be wrong in the way that would matter: this number decides only WHEN the compaction runs,
+        // never what the graph answers. Which vectors a search may return is not read from here at all - it is
+        // re-read live, per traversed ordinal, by LiveVectorBitsFilter (issue #5558), which is why the walk can
+        // run unlocked in the first place. Freezing the live set across an O(N) walk would stall every reader and
+        // writer of this index to make a scheduling hint exact.
+        mutationsSinceSerialize.addAndGet(deadOrdinals);
+        this.graphState = GraphState.MUTABLE;
+      } else if (graphState == GraphState.LOADING)
+        this.graphState = GraphState.IMMUTABLE;
+      // else: a concurrent write already promoted it to MUTABLE while this validation ran - see the identical
+      // branch in loadPersistedGraphOrDecidePrefix() for why that must not be overwritten back.
+      return queuedUnreachable;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * Publishes a persisted graph as a prefix of the live set, with the vectors it does not cover. The caller holds
+   * {@link #graphBuildLock}.
+   *
+   * @param gapEntries         the vectors past the end of the graph
+   * @param tombstonedOrdinals how many ordinals of the graph answer for a tombstoned vector
+   */
+  QueuedEntries publishGraphAsPrefix(final GraphToPublish graph, final List<DeltaVectorEntry> gapEntries,
+      final int tombstonedOrdinals) {
+    lock.writeLock().lock();
+    try {
+      if (graph.pqMismatch() != null)
+        productQuantization.dropProductQuantizationCodes();
+      else if (graph.productQuantized())
+        productQuantization.adoptPQCodesFor(graph.checkedCodes(), graph.ordinalToVectorId());
+      this.graphIndex = graph.loadedGraph();
+      // A graph read from the pages has no on-heap twin (issue #12380)
+      this.persistedGraphSource = null;
+      this.graphUnreachableOrdinals = graph.unreachableOrdinals();
+      this.ordinalToVectorId = graph.ordinalToVectorId();
+      final int queuedIntoDelta = deltaBuffer.appendToDeltaBuffer(gapEntries);
+      final int queuedUnreachable = deltaBuffer.appendToDeltaBuffer(graph.unreachableEntries());
+      this.graphState = GraphState.MUTABLE;
+      // Only the gap counts as pending work. A node the persisted graph leaves unreachable is not a mutation -
+      // it is already in that graph, a rebuild does not remove it, and counting it would let an index whose last
+      // build orphaned a node rebuild itself on every reopen. Same reasoning, and same consequences, as the
+      // re-queue buildGraphFromScratchExclusively does at the end of a build.
+      // A node that answers for a DELETED vector, on the other hand, IS pending work: it is in the graph, a
+      // rebuild is what removes it, and counting it is what puts it on the ordinary threshold's schedule rather
+      // than on a second one of its own (issue #7842).
+      this.mutationsSinceSerialize.addAndGet(queuedIntoDelta + tombstonedOrdinals);
+      return new QueuedEntries(queuedIntoDelta, queuedUnreachable);
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   /**
@@ -3075,13 +3154,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (unreachableOrdinals == null || unreachableOrdinals.length == 0)
       return List.of();
 
-    final IntHashSet alreadyQueued;
-    lock.readLock().lock();
-    try {
-      alreadyQueued = deltaBuffer.queuedDeltaVectorIds();
-    } finally {
-      lock.readLock().unlock();
-    }
+    final IntHashSet alreadyQueued = queuedDeltaVectorIds();
 
     return readDeltaEntriesFor(
         unreachableVectorIdsOf(unreachableOrdinals, ordinalToVectorId, graphNodes, alreadyQueued), vectorProp);
@@ -4154,7 +4227,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * reopen paths that publish a persisted graph without codes for it; under {@link #graphBuildLock}, like every writer of
    * the PQ file. A failure leaves the index on exact scoring, which is correct, and is logged, never thrown.
    */
-  private void rebuildProductQuantizationFor(final int[] ordinals, final String vectorProp, final Long graphFingerprint) {
+  void rebuildProductQuantizationFor(final int[] ordinals, final String vectorProp, final Long graphFingerprint) {
     if (isDatabaseReadOnly())
       return; // Training a codebook reads every vector: a read-only database walks the graph on the stored vectors instead
     try {
@@ -4203,7 +4276,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private static final long       SMALL_REBUILD_BUDGET_VECTORS = (long) ASYNC_REBUILD_MIN_GRAPH_SIZE
       * Math.max(MAX_CONCURRENT_REBUILDS, 1);
   private static final AtomicLong SMALL_REBUILD_VECTORS_IN_FLIGHT = new AtomicLong();
-  private static final int[] EMPTY_ORDINALS             = new int[0];
+  static final int[] EMPTY_ORDINALS = new int[0];
+  /** Answer of {@link #publishGraphAfterWalk} when it refused the graph. */
+  static final int NOT_PUBLISHED = -1;
 
   /**
    * The build step of an async graph rebuild (issue #6859). {@link VectorRebuildScheduler#startAsyncGraphRebuild}'s daemon thread
@@ -12421,6 +12496,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** The delta buffer, the count of its resident payloads and their share of the heap (#15592). */
   VectorDeltaBuffer deltaBuffer() {
     return deltaBuffer;
+  }
+
+  /** The vector id behind each ordinal of the resident graph, as one read of the field. */
+  int[] ordinalToVectorId() {
+    return ordinalToVectorId;
   }
 
   VectorGraphBuilder graphBuilder() {

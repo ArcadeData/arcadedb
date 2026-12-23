@@ -2989,24 +2989,18 @@ class ProductQuantizationTest {
       assertThat((boolean) hasPersistedGraph.invoke(graphFile)).isTrue();
 
       final ReentrantLock graphBuildLock = (ReentrantLock) field("graphBuildLock").get(reopened);
-      final Method decide = LSMVectorIndex.class.getDeclaredMethod("loadPersistedGraphOrDecidePrefix");
-      decide.setAccessible(true);
-      final Object check;
+      final LSMVectorIndex.PersistedGraphCheck check;
       graphBuildLock.lock();
       try {
-        check = decide.invoke(reopened);
+        check = reopened.loadPersistedGraphOrDecidePrefix();
       } finally {
         graphBuildLock.unlock();
       }
 
-      final Method fullyLoaded = check.getClass().getDeclaredMethod("fullyLoaded");
-      fullyLoaded.setAccessible(true);
-      final Method prefix = check.getClass().getDeclaredMethod("prefix");
-      prefix.setAccessible(true);
-      assertThat((boolean) fullyLoaded.invoke(check))
+      assertThat(check.fullyLoaded())
           .as("PRODUCT quantization without PQ data to use must rebuild the graph from scratch, not load it")
           .isFalse();
-      assertThat(prefix.invoke(check)).isNull();
+      assertThat(check.prefix()).isNull();
       assertThat(fragment.hasUsableData()).as("the decision tried the load, and the fragment failed it").isFalse();
     }
 
