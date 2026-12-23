@@ -3867,359 +3867,15 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
     final GraphBuildRun run = startGraphBuildRun(graphCallback, compactDataFile, buildCacheCapacityCap);
     final int[] vectorIds = readAndPublishLiveSet(run);
+    if (!validateAndPreload(run, vectorIds))
+      return;
 
     final DatabaseInternal database = getDatabase();
-    final RandomAccessVectorValues vectors;
-    // What jvector's builder reads through. The same reader as `vectors` unless the build keeps quantized rows
-    // (issue #10543), whose vectors are shared scratch that the persistence below must not be handed.
-    final RandomAccessVectorValues buildVectors;
-    QuantizedBuildVectors quantizedBuildStore = null;
-    final int[] finalActiveVectorIds;
-    {
-      // Create a SNAPSHOT of vectorIndex for JVector to use safely
-      final String vectorProp =
-          vectorPropertyName();
-
-      // CRITICAL FIX: Validate vectors before building graph to filter out deleted documents
-      // When a document is deleted, getVector() returns null which breaks JVector index building
-      final int expectedSize = vectorIds.length;
-      // The snapshot is a location index of its own, not a Map of location objects: it used to cost the same ~90
-      // bytes per vector the live index used to cost, allocated in full for the whole duration of the build and on
-      // top of the live index (issue #5588).
-      final VectorLocationIndex vectorLocationSnapshot = new VectorLocationIndex(Math.max(16, expectedSize));
-
-      // Issue #3144: for inline-quantized indexes (INT8/BINARY) the graph builder reads vectors
-      // straight from index pages on any thread (getImmutablePage needs no DatabaseContext). Document-based
-      // indexes (NONE/PRODUCT) still need a full preload because JVector's worker threads cannot lookupByRID
-      // without a transaction context bound to the thread. Both kinds of index now share the same heap-percent
-      // cache budget (issue #7146); this flag only changes how a miss is resolved, not how large the cache is.
-      final boolean inlineQuantization = metadata.quantizationType == VectorQuantizationType.INT8
-          || metadata.quantizationType == VectorQuantizationType.BINARY;
-      // ORDERING: the budget is a share of the heap ceiling, then capped at currently AVAILABLE heap
-      // (issues #6503 / #7146), so this must stay AFTER the releaseResidentGraphFirst block at the top of this
-      // method. On the close path that block has already dropped the old graph, the search cache and the pooled
-      // searchers, so the available-heap cap no longer counts them. Move this call above that block - or that
-      // block below this call - and the close-path rebuild would shrink its own build cache to make room for
-      // memory it is in the act of freeing.
-      //
-      // A cap is the heap gate's answer for a search-decided build that does not fit with the full cache (issue #11497).
-      // Applied as a ceiling on the size computed here, never as the size itself: the corpus can have shrunk since the
-      // gate measured it, and the cap is the most the heap allowed, not an amount the build has to claim.
-      //
-      // Sized and charged in one step, under the lock every search cache sizes itself under (issue #12544): a search cache
-      // published between the reading this size is taken of and the charge would plan on the same heap as the build. The
-      // allocations and the preload stay outside, so a search waits for arithmetic only.
-      final int graphBuildCacheSize;
-      final int quantizedCapacity;
-      synchronized (VectorSearchCaches.SEARCH_CACHE_SIZING_LOCK) {
-        final int computedBuildCacheSize = computeGraphBuildCacheCapacity(expectedSize);
-        graphBuildCacheSize = run.buildCacheCapacityCap > 0 ?
-            Math.min(computedBuildCacheSize, run.buildCacheCapacityCap) : computedBuildCacheSize;
-
-        // Issue #10543: an INT8/BINARY corpus that this budget cannot hold as float vectors is kept as the quantized rows
-        // the pages store, which are a quarter (INT8) to a thirty-second (BINARY) of the size, and the build reads the
-        // rest from the pages into a scratch vector. Floats are the worse use of the same budget for a corpus that does
-        // not fit: a miss dequantized into a new array that was published into the cache, evicting another, and at
-        // 13.8M x 768 that churn pinned the heap at 17-24 GB and slowed the build to one vector every five seconds.
-        // A corpus the float cache does hold is left alone: its vectors are read with no dequantization at all.
-        quantizedCapacity = inlineQuantization && graphBuildCacheSize < expectedSize
-            ? quantizedBuildCapacity(graphBuildCacheSize, expectedSize) : 0;
-
-        // Published before the preload below fills the cache, so a search cache sized or grown on another index of the
-        // database from now on is charged what this build is about to take
-        chargeGraphBuildCache(graphBuildCachePlannedBytes(graphBuildCacheSize, quantizedCapacity, expectedSize));
-      }
-      lastGraphBuildCacheSize = graphBuildCacheSize;
-      // Never preload more than the cache can hold: the surplus used to be read, boxed and then dropped.
-      final int preloadBudget = Math.min(expectedSize, graphBuildCacheSize);
-
-      if (quantizedCapacity > 0)
-        quantizedBuildStore = QuantizedBuildVectors.create(metadata.quantizationType, metadata.dimensions, quantizedCapacity);
-      // Reused by every candidate that does not end up in the store, and for the reconstruction that checks one
-      final byte[] validationRow = quantizedBuildStore != null ?
-          new byte[QuantizedBuildVectors.rowBytes(metadata.quantizationType, metadata.dimensions)] : null;
-      final float[] validationFloats = quantizedBuildStore != null ? new float[metadata.dimensions] : null;
-      final float[] rowScales = new float[2];
-
-      // Warm the build cache in place rather than through an intermediate map. The validation loop below reads
-      // every vector anyway; collecting them into a HashMap first and copying that into the cache afterwards held
-      // both at once at the peak of the build, for a boxed key, a map node and a table slot per vector that
-      // VectorHeapBudget.bytesPerCachedVector() does not account for. Sizing the cache from the heap ceiling
-      // (issue #7146) makes that intermediate copy scale with the corpus, so it is the wrong moment to be paying
-      // ~50 extra bytes a vector immediately before the graph itself is allocated.
-      // Same fallback forGraphBuild() applied when it allocated the cache itself, so a non-positive capacity still
-      // yields the flat default rather than a one-slot cache. A build that keeps quantized rows has no use for the
-      // float cache beyond the few vectors the persistence reads by name.
-      final VectorCache buildCache = new VectorCache(quantizedBuildStore != null ?
-          SMALL_BUILD_CACHE_SIZE :
-          graphBuildCacheSize <= 0 ? ArcadePageVectorValues.DEFAULT_CACHE_SIZE : graphBuildCacheSize);
-      int preloadedVectorCount = 0;
-      // Ids of the vectors the build keeps, in the order of vectorIds, which is ascending. A primitive array: this used
-      // to be a List<Integer> that was then sorted into a second boxed copy, about a gigabyte of garbage at the 13.8M
-      // vectors of issue #10543, allocated at the moment the build is about to claim the heap for its graph.
-      final int[] validVectorIds = new int[expectedSize];
-      int validVectorCount = 0;
-      int skippedDeletedDocs = 0;
-
-      // Index the delta buffer by vector id so the document-based validation below can reuse the vectors it
-      // already holds in RAM (issue #5391). Only references are stored, so this costs a few tens of bytes per
-      // pending vector and saves a record read plus a full vector copy for each of them.
-      final Map<Integer, VectorFloat<?>> deltaSnapshotById;
-      if (inlineQuantization)
-        deltaSnapshotById = Collections.emptyMap();
-      else {
-        // Under the read lock, like every other walk of this buffer outside the write lock (issue #7742): writers
-        // APPEND to the list in place, so iterating it unlocked threw ConcurrentModificationException and killed
-        // the whole build - which then neither chained into another rebuild nor paid off the mutations it had
-        // snapshotted, so an index under sustained ingestion stopped absorbing anything at all. Held only for the
-        // map build, which is a few tens of bytes a pending vector and no I/O; the per-vector validation that
-        // follows stays unlocked, which is the property issue #5391 added.
-        //
-        // Deliberately NOT one critical section with the run.deltaSnapshotId/run.mutationsAtBuildStart pair taken at the
-        // top of this method, and it does not need to be (PR #8001 review). That pair has to describe ONE instant
-        // because the two answers are compared against each other. This map is only a CACHE: it saves the
-        // validation below a record read it can perform perfectly well itself. A writer landing between the two
-        // sections can append an entry this map misses, and the validation then reads that vector back instead of
-        // finding it here; it can delete one, and the validation finds the id tombstoned and skips it. Neither
-        // changes what the build produces - only how it got there.
-        deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
-        lock.readLock().lock();
-        try {
-          // Only the entries that still carry a payload: this map exists to save the validation below a record read
-          // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
-          // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
-          for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
-            if (e.vector != null)
-              deltaSnapshotById.put(e.vectorId, e.vector);
-        } finally {
-          lock.readLock().unlock();
-        }
-      }
-
-      // Progress tracking for validation phase
-      final int totalVectorsToValidate = vectorIds.length;
-      int validatedCount = 0;
-      final long VALIDATION_PROGRESS_INTERVAL = 1000;
-
-      final VectorLocationIndex buildLocations = vectorIndex();
-      for (int vectorId : vectorIds) {
-        final long offsetAndFlag = buildLocations.getOffsetAndFlag(vectorId);
-        if (offsetAndFlag != VectorLocationIndex.ABSENT) {
-          final RID vectorRid = buildLocations.getRid(vectorId);
-          final boolean locationIsCompacted = VectorLocationIndex.isCompactedOf(offsetAndFlag);
-          final long locationOffset = VectorLocationIndex.offsetOf(offsetAndFlag);
-          if (vectorRid == null)
-            continue;
-
-          // CRITICAL FIX: When INT8/BINARY quantization is enabled, vectors are stored in index pages, not documents
-          // Skip expensive document validation and trust the page data we already read
-          // NOTE: PRODUCT quantization does NOT store vectors in pages - it uses a separate PQ file built AFTER
-          // graph construction
-          // So for PRODUCT, we must read from documents just like NONE
-          if (quantizedBuildStore != null) {
-            // The row is copied from the page straight into the store (or, once the store is full, into a row that
-            // only serves to validate it), so a vector costs no allocation however many the corpus holds.
-            try {
-              final boolean keep = quantizedBuildStore.hasRoom();
-              final byte[] target = keep ? quantizedBuildStore.writableChunk() : validationRow;
-              final int targetOffset = keep ? quantizedBuildStore.writableOffset() : 0;
-              final int status = readQuantizedRowFromOffset(locationOffset, locationIsCompacted, target, targetOffset,
-                  rowScales);
-              if (status != ROW_OK || isUnscorableRow(target, targetOffset, rowScales, validationFloats))
-                skippedDeletedDocs++;
-              else {
-                vectorLocationSnapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
-                validVectorIds[validVectorCount++] = vectorId;
-                // Committed in the order of the ids, which is the order of the ordinals the graph is built over
-                if (keep)
-                  quantizedBuildStore.commit(rowScales[0], rowScales[1]);
-              }
-            } catch (final Exception e) {
-              // Error reading quantized vector - skip. The reader logs its own failures; this keeps whatever else got here
-              LogManager.instance().log(this, Level.FINE, "Skipping vector %d of index %s during the graph build: %s", vectorId,
-                  indexName, e.getMessage());
-              skippedDeletedDocs++;
-            }
-          } else if (inlineQuantization) {
-            // With INT8/BINARY quantization: vectors are in index pages, document validation not needed
-            // Just validate that we can read the quantized vector
-            try {
-              final float[] vector = readVectorFromOffset(locationOffset, locationIsCompacted);
-              if (vector != null && vector.length == metadata.dimensions) {
-                if (!isUnscorable(vector)) {
-                  vectorLocationSnapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
-                  validVectorIds[validVectorCount++] = vectorId;
-                  // Only warm the cache up to the budget; the rest are re-read from index pages
-                  // lazily during the build (issue #3144).
-                  if (preloadedVectorCount < preloadBudget) {
-                    buildCache.put(vectorId, vts.createFloatVector(vector));
-                    preloadedVectorCount++;
-                  }
-                } else
-                  skippedDeletedDocs++;
-              } else
-                // Could not read quantized vector - skip
-                skippedDeletedDocs++;
-            } catch (final Exception e) {
-              // Error reading quantized vector - skip
-              skippedDeletedDocs++;
-            }
-          } else {
-            // Without quantization the vector only lives in the document, so every vector costs one record
-            // read plus one on-heap copy. The delta buffer already holds the converted vector for everything
-            // ingested since the last rebuild - which under sustained ingestion is most of what this rebuild is
-            // absorbing - so reuse those instances instead of re-reading and re-copying them (issue #5391).
-            // Delta entries are keyed by the same monotonic vector id the pages carry, and an update removes
-            // the old entry and adds a new id, so a hit here can never be a stale version of the vector.
-            final VectorFloat<?> fromDelta = deltaSnapshotById.get(vectorId);
-            if (fromDelta != null) {
-              if (fromDelta.length() == metadata.dimensions && !isUnscorable(fromDelta)) {
-                vectorLocationSnapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
-                validVectorIds[validVectorCount++] = vectorId;
-                if (preloadedVectorCount < preloadBudget) {
-                  buildCache.put(vectorId, fromDelta);
-                  preloadedVectorCount++;
-                }
-              }
-            } else {
-              // Without quantization: validate by reading from document.
-              try {
-                final Record record = database.lookupByRID(vectorRid, false);
-
-                final Document doc = (Document) record;
-                final Object vectorObj = doc.get(vectorProp);
-
-                if (vectorObj != null) {
-                  final float[] vector = VectorUtils.toFloatArray(vectorObj, metadata.encoding);
-
-                  // what put() refuses stays out of the graph too: a NaN or Infinity component, left out by the build that met
-                  // it (issue #10938), has a NaN distance to every other vector
-                  if (vector.length == metadata.dimensions && !isUnscorable(vector) && VectorUtils.isFinite(vector)) {
-                    vectorLocationSnapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
-                    validVectorIds[validVectorCount++] = vectorId;
-                    if (preloadedVectorCount < preloadBudget) {
-                      buildCache.put(vectorId, vts.createFloatVector(vector));
-                      preloadedVectorCount++;
-                    }
-                  }
-                }
-
-              } catch (final RecordNotFoundException e) {
-                // Document was deleted - skip this vector
-                skippedDeletedDocs++;
-              } catch (final Exception e) {
-                // Other errors - skip this vector
-                skippedDeletedDocs++;
-              }
-            }
-          }
-        }
-
-        // Report validation progress
-        validatedCount++;
-        if (run.progress != null && validatedCount % VALIDATION_PROGRESS_INTERVAL == 0) {
-          run.progress.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
-        }
-      }
-
-      // Final validation progress report
-      if (run.progress != null && validatedCount > 0) {
-        run.progress.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
-      }
-
-      if (skippedDeletedDocs > 0) {
-        LogManager.instance()
-            .log(this, Level.INFO, "Filtered out %d vectors with deleted/invalid documents during graph build",
-                skippedDeletedDocs);
-      }
-
-      // Use validated vector IDs instead of unfiltered ones
-      // IMPORTANT: Must be sorted to match the ordinal order used when loading from disk. They are already: vectorIds is
-      // ascending and the loop above keeps its order. The quantized rows were committed in that order, so for them a
-      // different one would be a different graph, and sorting the ids afterwards would not move the rows with them.
-      final int[] filteredVectorIds =
-          validVectorCount == validVectorIds.length ? validVectorIds : Arrays.copyOf(validVectorIds, validVectorCount);
-      for (int i = 1; i < filteredVectorIds.length; i++)
-        if (filteredVectorIds[i - 1] > filteredVectorIds[i]) {
-          if (quantizedBuildStore != null)
-            throw new IllegalStateException("The vector ids of index " + indexName + " are not ascending at ordinal " + i);
-          Arrays.sort(filteredVectorIds);
-          break;
-        }
-      finalActiveVectorIds = filteredVectorIds;
-
-      if (filteredVectorIds.length == 0) {
-        // Re-acquire the write lock only to publish index state (issue #5391).
-        lock.writeLock().lock();
-        try {
-          this.ordinalToVectorId = filteredVectorIds;
-          this.graphIndex = null;
-          // No resident graph, so no twin of one either: kept, the field held the last on-heap graph of an index emptied
-          // of its vectors for the life of the index object (issue #12380)
-          this.persistedGraphSource = null;
-          // Cleared with the graph it describes: this build published none, so the previous generation's orphans
-          // describe nothing that is resident any more, and getStats() would otherwise report unreachable nodes for
-          // an index that has no graph at all (issue #7190).
-          this.graphUnreachableOrdinals = EMPTY_ORDINALS;
-          // Nulling the field is not enough to free the graph: a pooled searcher holds the graph it was pooled
-          // under (issue #6503). Normally borrow() drains the pool when it notices the identity moved, but this
-          // path leaves no graph to search, and findNeighborsFromVector() returns on `graphIndex == null` BEFORE
-          // it ever borrows - so nothing would ever drain it, and an index whose vectors were all deleted would
-          // keep its last full graph resident for the life of the index object.
-          searchCaches.releasePooledSearchers();
-          mutationsSinceSerialize.addAndGet(-run.mutationsAtBuildStart);
-          this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
-        } finally {
-          lock.writeLock().unlock();
-        }
-        LogManager.instance().log(this, Level.INFO, "No vectors to index, graph is null for index: " + indexName);
-        return;
-      }
-
-      if (quantizedBuildStore != null)
-        logQuantizedBuildStore(quantizedBuildStore, filteredVectorIds.length, vectorProp);
-      else
-        LogManager.instance().log(this, Level.INFO,
-            "Building graph with %d vectors using property '%s' (cache enabled: size=%d of %d)",
-            filteredVectorIds.length, vectorProp, graphBuildCacheSize, filteredVectorIds.length);
-
-      // Create lazy-loading vector values that reads vectors from documents or index pages (if quantized), over
-      // the cache the validation phase above already warmed in place. That is what lets JVector's parallel
-      // ForkJoinPool threads resolve a vector without a DatabaseContext of their own for lookupByRID.
-      final ArcadePageVectorValues pageVectors = ArcadePageVectorValues.forGraphBuild(database, metadata.dimensions,
-          vectorProp,
-          vectorLocationSnapshot,  // Use immutable snapshot
-          finalActiveVectorIds, this,  // Pass LSM index reference for quantization support
-          buildCache  // already holds the preloadBudget vectors read during validation
-      );
-
-      vectors = pageVectors;
-      if (quantizedBuildStore != null) {
-        buildVectors = QuantizedBuildVectorValues.create(quantizedBuildStore, metadata.quantizationType,
-            finalActiveVectorIds.length, metadata.dimensions, nonResidentRows(vectorLocationSnapshot, finalActiveVectorIds));
-        metrics.setGraphBuildQuantizedResident(quantizedBuildStore.size());
-      } else {
-        buildVectors = pageVectors;
-        metrics.setGraphBuildQuantizedResident(0L);
-      }
-
-      reportNonUnitVectorsOnDotProduct(pageVectors, finalActiveVectorIds.length);
-
-      // The ordinal map is NOT published here (issue #8862): graphIndex is still the previous graph, and a search
-      // walking it would resolve its ordinals through the new map. It goes out with the new graph below.
-      lock.writeLock().lock();
-      try {
-        this.graphState = GraphState.MUTABLE;
-      } finally {
-        lock.writeLock().unlock();
-      }
-    }
-
     try {
       // Build the graph index using JVector 4.0 API (WITHOUT holding our lock - JVector uses parallel threads)
       LogManager.instance()
           .log(this, Level.INFO,
-              "Building JVector graph index with " + vectors.size() + " vectors for index: " + indexName);
+              "Building JVector graph index with " + run.vectors.size() + " vectors for index: " + indexName);
 
       // Create BuildScoreProvider for index construction.
       // When PRODUCT quantization is enabled, use PQ-accelerated build: compute PQ first, then build graph
@@ -4229,7 +3885,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       ProductQuantization earlyPq = null;
       LSMVectorIndexPQFile.CodebookStats earlyPqStats = null;
 
-      if (metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.isPQTrainable(vectors.size())) {
+      if (metadata.quantizationType == VectorQuantizationType.PRODUCT && productQuantization.isPQTrainable(run.vectors.size())) {
         LogManager.instance().log(this, Level.INFO,
             "PQ-accelerated graph build: computing PQ codebooks before graph construction for index: %s", indexName);
         final long pqStart = System.currentTimeMillis();
@@ -4238,7 +3894,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // #10847). An ordinal whose vector cannot be read yields the placeholder, not null, and encoding that would put a
         // PQ code carrying the placeholder's own direction into the table: it gets the all-zero code, "no information
         // here", which keeps the code array dense (issue #5558).
-        final VectorProductQuantization.PQEncoding encoding = productQuantization.encodeProductQuantization(vectors, finalActiveVectorIds);
+        final VectorProductQuantization.PQEncoding encoding = productQuantization.encodeProductQuantization(run.vectors, run.activeVectorIds);
         earlyPq = encoding.quantization();
         earlyPqVectors = encoding.codes();
         earlyPqStats = encoding.stats();
@@ -4254,9 +3910,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           LogManager.instance().log(this, Level.INFO,
               "Index %s holds %d vectors, fewer than the %d configured PQ clusters: building the graph with exact scores and "
                   + "without PQ. A later rebuild will enable PQ once the index is large enough (issue #5417)",
-              indexName, vectors.size(), metadata.pqClusters);
+              indexName, run.vectors.size(), metadata.pqClusters);
 
-        scoreProvider = buildScoreProvider(buildVectors);
+        scoreProvider = buildScoreProvider(run.buildVectors);
       }
 
       // Build the graph index (parallel operation - no lock held)
@@ -4284,7 +3940,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           buildPool);      // parallelExecutor
       try {
 
-        final int totalNodes = vectors.size();
+        final int totalNodes = run.vectors.size();
 
         // Nodes whose insertion has returned. This is the only honest progress signal available.
         //
@@ -4362,7 +4018,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // Nothing here detects it if a future jvector.version adds a step around those two, so re-read build()
           // when bumping the dependency. The alternative - calling build() and keeping the broken meter - is worse:
           // it is what hid a phase worth half the wall clock of a large build.
-          final Supplier<RandomAccessVectorValues> vectorSupplier = buildVectors.threadLocalSupplier();
+          final Supplier<RandomAccessVectorValues> vectorSupplier = run.buildVectors.threadLocalSupplier();
 
           // One shared atomic per node is affordable here in a way the vector cache counters were not: a node costs
           // a whole beam search over the graph built so far, thousands of distance evaluations, so the increment is
@@ -4447,7 +4103,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         throw e;
       } catch (final AssertionError e) {
         LogManager.instance().log(this, Level.SEVERE, "JVector assertion failed during graph build (dimensions=%d, vectors=%d): %s",
-            metadata.dimensions, vectors.size(), e.getMessage());
+            metadata.dimensions, run.vectors.size(), e.getMessage());
         closeGraphBuilderQuietly(builder);
         throw e;
       } catch (final Throwable t) {
@@ -4461,8 +4117,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // method's frame. Only on this path: a cancelled build leaves them to the collector, since a worker that has
       // not noticed yet may still be reading. Here the insertion and the cleanup have both returned and the builder is
       // closed, so no reader can still be live.
-      if (quantizedBuildStore != null)
-        quantizedBuildStore.release();
+      if (run.quantizedRows != null)
+        run.quantizedRows.release();
 
       // The build occasionally leaves a node with a full out-degree and no in-edges, which no beam search can reach
       // at any efSearch (issue #5615). Collect those vectors here, before the write lock, so neither the O(V+E)
@@ -4488,9 +4144,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final int[] unreachableOrdinals = findUnreachableOrdinals(builtGraph);
       final List<DeltaVectorEntry> unreachableEntries = new ArrayList<>();
       for (final int ordinal : unreachableOrdinals) {
-        if (ordinal >= finalActiveVectorIds.length)
+        if (ordinal >= run.activeVectorIds.length)
           continue;
-        final int vectorId = finalActiveVectorIds[ordinal];
+        final int vectorId = run.activeVectorIds[ordinal];
         // Anything at or past the snapshot is already carried over by the trim below; re-adding it here would
         // score the same vector twice in the delta scan.
         if (vectorId >= run.deltaSnapshotId)
@@ -4502,8 +4158,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // ordinal comes back as the sentinel, which would pair a real RID with a meaningless distance in the
         // delta scan. The location check above cannot stand in for this - it reads the live index, not the
         // snapshot, and says nothing about the six document-read failures that also yield the sentinel.
-        final VectorFloat<?> vector = vectors.getVector(ordinal);
-        if (vector == null || (vectors instanceof final ArcadePageVectorValues pageValues
+        final VectorFloat<?> vector = run.vectors.getVector(ordinal);
+        if (vector == null || (run.vectors instanceof final ArcadePageVectorValues pageValues
             && pageValues.isDeletedSentinel(vector)))
           continue;
         unreachableEntries.add(new DeltaVectorEntry(vectorId, vectorRid, vector));
@@ -4513,13 +4169,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             "Graph build left %d of %d vectors unreachable for index %s: serving them from the delta scan, and "
                 + "recording them in the graph manifest so a reopened session serves them the same way (issue "
                 + "#7190). A later rebuild does not repair this - a Vamana build orphans a fresh set - so the count "
-                + "does not converge downwards", unreachableEntries.size(), finalActiveVectorIds.length, indexName);
+                + "does not converge downwards", unreachableEntries.size(), run.activeVectorIds.length, indexName);
 
       // Reacquire write lock to update graph state
       lock.writeLock().lock();
       try {
         // The ordinal map and the graph it describes change together (issue #8862).
-        this.ordinalToVectorId = finalActiveVectorIds;
+        this.ordinalToVectorId = run.activeVectorIds;
         this.graphIndex = builtGraph;
         // Not persisted yet: a failed persist below must leave no earlier generation vouching for this one (#7260).
         this.persistedGraphSource = null;
@@ -4554,7 +4210,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         final VectorLocationIndex liveLocations = vectorIndex();
         final List<DeltaVectorEntry> remaining = new ArrayList<>();
         for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
-          if (e.vectorId >= run.deltaSnapshotId || (e.vector != null && Arrays.binarySearch(finalActiveVectorIds, e.vectorId) < 0
+          if (e.vectorId >= run.deltaSnapshotId || (e.vector != null && Arrays.binarySearch(run.activeVectorIds, e.vectorId) < 0
               && liveLocations.isLive(e.vectorId) && e.vector.length() == metadata.dimensions && !isUnscorable(e.vector)))
             remaining.add(e);
 
@@ -4679,7 +4335,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         try {
           productQuantization.dropPersistedProductQuantizationBeforeGraphWrite();
-          gf.writeGraph(graphIndex, vectors, chunkSizeMB, chunkCallback, earlyPq, earlyPqVectors);
+          gf.writeGraph(graphIndex, run.vectors, chunkSizeMB, chunkCallback, earlyPq, earlyPqVectors);
 
           // Report persistence completion
           if (run.progress != null) {
@@ -4699,7 +4355,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // pages that are not there (issue #11238). Uncertified, the manifest refuses the pages, rather than leaving none
           // (which the next open would read as "unverifiable" and judge by node count), and the graph is rebuilt.
           final boolean graphOnDisk = isOnDisk(gf);
-          final Long certifiedFingerprint = graphOnDisk ? writeGraphManifest(gf, finalActiveVectorIds) : null;
+          final Long certifiedFingerprint = graphOnDisk ? writeGraphManifest(gf, run.activeVectorIds) : null;
           if (!graphOnDisk)
             gf.getManifest().markUnusable("graph pages not on the disk yet");
           graphCertified = graphOnDisk;
@@ -4759,10 +4415,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               // PQ was already computed for accelerated graph build — just persist it
               LogManager.instance().log(this, Level.INFO,
                   "Persisting PQ computed during accelerated graph build for index: %s", indexName);
-              persistProductQuantization(earlyPq, earlyPqVectors, finalActiveVectorIds, certifiedFingerprint, earlyPqStats);
+              persistProductQuantization(earlyPq, earlyPqVectors, run.activeVectorIds, certifiedFingerprint, earlyPqStats);
             } else {
-              productQuantization.buildAndPersistPQ(vectors, finalActiveVectorIds,
-                  vectors.size() == finalActiveVectorIds.length ? certifiedFingerprint : null);
+              productQuantization.buildAndPersistPQ(run.vectors, run.activeVectorIds,
+                  run.vectors.size() == run.activeVectorIds.length ? certifiedFingerprint : null);
             }
           }
         } catch (final Throwable e) {
@@ -4859,7 +4515,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       // The published graph keeps the build reader reachable through jvector's score provider (issue #11747): its vectors go
       // now, after the persistence above read through it, rather than staying beside the search cache with the graph
-      if (vectors instanceof final ArcadePageVectorValues buildReader)
+      if (run.vectors instanceof final ArcadePageVectorValues buildReader)
         buildReader.releaseBuildVectors();
     }
   }
@@ -4883,6 +4539,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     int                      entriesRead;
     /** Whether a compaction rewrote the data file, which publishes the location index with it. */
     boolean                  locationIndexPublished;
+    /** The vector id of every ordinal of the graph, ascending. */
+    int[]                    activeVectorIds;
+    RandomAccessVectorValues vectors;
+    /**
+     * What jvector's builder reads through. The same reader as {@link #vectors} unless the build keeps quantized rows
+     * (issue #10543), whose vectors are shared scratch that the persistence must not be handed.
+     */
+    RandomAccessVectorValues buildVectors;
+    /** The rows {@link #buildVectors} reads, or null when it reads float vectors. */
+    QuantizedBuildVectors    quantizedRows;
 
     GraphBuildRun(final GraphBuildCallback progress, final boolean compactDataFile, final int buildCacheCapacityCap,
         final int deltaSnapshotId, final int mutationsAtBuildStart) {
@@ -5262,6 +4928,415 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       lock.writeLock().unlock();
     }
     return vectorIds;
+  }
+
+  /** The working set of the validation: what it reads into, what it keeps, and how far it got. Gone when the phase ends. */
+  private static final class BuildValidation {
+    final String                       vectorProperty;
+    final boolean                      inlineQuantization;
+    final int                          cacheSize;
+    /** The most vectors to put in {@link #cache}. */
+    final int                          preloadBudget;
+    /** The locations the build reads through, a location index of its own. */
+    final VectorLocationIndex          snapshot;
+    final VectorCache                  cache;
+    /** Where the quantized rows are kept, or null when the build reads float vectors. */
+    final QuantizedBuildVectors        quantizedRows;
+    /** Scratch for a row that does not end up in {@link #quantizedRows}, null without it. */
+    final byte[]                       row;
+    final float[]                      floats;
+    final float[]                      scales = new float[2];
+    final Map<Integer, VectorFloat<?>> deltaById;
+    /** The ids kept so far, the first {@link #validCount} of them. */
+    final int[]                        validIds;
+    int                                validCount;
+    int                                preloaded;
+    int                                skipped;
+
+    BuildValidation(final String vectorProperty, final boolean inlineQuantization, final int cacheSize, final int preloadBudget,
+        final VectorLocationIndex snapshot, final VectorCache cache, final QuantizedBuildVectors quantizedRows, final byte[] row,
+        final float[] floats, final Map<Integer, VectorFloat<?>> deltaById, final int[] validIds) {
+      this.vectorProperty = vectorProperty;
+      this.inlineQuantization = inlineQuantization;
+      this.cacheSize = cacheSize;
+      this.preloadBudget = preloadBudget;
+      this.snapshot = snapshot;
+      this.cache = cache;
+      this.quantizedRows = quantizedRows;
+      this.row = row;
+      this.floats = floats;
+      this.deltaById = deltaById;
+      this.validIds = validIds;
+    }
+  }
+
+  /**
+   * Keeps the vectors that can be read and scored, warms the build cache with them, and opens the readers the build goes through.
+   *
+   * @return false when no vector is left: the index is published without a graph and the build is over
+   */
+  private boolean validateAndPreload(final GraphBuildRun run, final int[] vectorIds) {
+    // CRITICAL FIX: Validate vectors before building graph to filter out deleted documents
+    // When a document is deleted, getVector() returns null which breaks JVector index building
+    final BuildValidation validation = planBuildValidation(run, vectorIds.length);
+
+    // Progress tracking for validation phase
+    final int totalVectorsToValidate = vectorIds.length;
+    int validatedCount = 0;
+    final long VALIDATION_PROGRESS_INTERVAL = 1000;
+
+    final VectorLocationIndex buildLocations = vectorIndex();
+    for (int vectorId : vectorIds) {
+      final long offsetAndFlag = buildLocations.getOffsetAndFlag(vectorId);
+      if (offsetAndFlag != VectorLocationIndex.ABSENT) {
+        final RID vectorRid = buildLocations.getRid(vectorId);
+        final boolean locationIsCompacted = VectorLocationIndex.isCompactedOf(offsetAndFlag);
+        final long locationOffset = VectorLocationIndex.offsetOf(offsetAndFlag);
+        if (vectorRid == null)
+          continue;
+
+        // CRITICAL FIX: When INT8/BINARY quantization is enabled, vectors are stored in index pages, not documents
+        // Skip expensive document validation and trust the page data we already read
+        // NOTE: PRODUCT quantization does NOT store vectors in pages - it uses a separate PQ file built AFTER
+        // graph construction
+        // So for PRODUCT, we must read from documents just like NONE
+        if (validation.quantizedRows != null)
+          validateQuantizedRow(validation, vectorId, vectorRid, locationIsCompacted, locationOffset);
+        else if (validation.inlineQuantization)
+          validateInlineVector(validation, vectorId, vectorRid, locationIsCompacted, locationOffset);
+        else
+          validateDocumentVector(validation, vectorId, vectorRid, locationIsCompacted, locationOffset);
+      }
+
+      // Report validation progress
+      validatedCount++;
+      if (run.progress != null && validatedCount % VALIDATION_PROGRESS_INTERVAL == 0) {
+        run.progress.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
+      }
+    }
+
+    // Final validation progress report
+    if (run.progress != null && validatedCount > 0) {
+      run.progress.onGraphBuildProgress("validating", validatedCount, totalVectorsToValidate, 0);
+    }
+
+    if (validation.skipped > 0) {
+      LogManager.instance()
+          .log(this, Level.INFO, "Filtered out %d vectors with deleted/invalid documents during graph build",
+              validation.skipped);
+    }
+
+    // Use validated vector IDs instead of unfiltered ones
+    // IMPORTANT: Must be sorted to match the ordinal order used when loading from disk. They are already: vectorIds is
+    // ascending and the loop above keeps its order. The quantized rows were committed in that order, so for them a
+    // different one would be a different graph, and sorting the ids afterwards would not move the rows with them.
+    final int[] filteredVectorIds =
+        validation.validCount == validation.validIds.length ? validation.validIds :
+            Arrays.copyOf(validation.validIds, validation.validCount);
+    for (int i = 1; i < filteredVectorIds.length; i++)
+      if (filteredVectorIds[i - 1] > filteredVectorIds[i]) {
+        if (validation.quantizedRows != null)
+          throw new IllegalStateException("The vector ids of index " + indexName + " are not ascending at ordinal " + i);
+        Arrays.sort(filteredVectorIds);
+        break;
+      }
+    run.activeVectorIds = filteredVectorIds;
+
+    if (filteredVectorIds.length == 0) {
+      publishEmptyGraph(run, filteredVectorIds);
+      return false;
+    }
+
+    if (validation.quantizedRows != null)
+      logQuantizedBuildStore(validation.quantizedRows, filteredVectorIds.length, validation.vectorProperty);
+    else
+      LogManager.instance().log(this, Level.INFO,
+          "Building graph with %d vectors using property '%s' (cache enabled: size=%d of %d)",
+          filteredVectorIds.length, validation.vectorProperty, validation.cacheSize, filteredVectorIds.length);
+
+    // Create lazy-loading vector values that reads vectors from documents or index pages (if quantized), over
+    // the cache the validation phase above already warmed in place. That is what lets JVector's parallel
+    // ForkJoinPool threads resolve a vector without a DatabaseContext of their own for lookupByRID.
+    final ArcadePageVectorValues pageVectors = ArcadePageVectorValues.forGraphBuild(getDatabase(), metadata.dimensions,
+        validation.vectorProperty,
+        validation.snapshot,  // Use immutable snapshot
+        run.activeVectorIds, this,  // Pass LSM index reference for quantization support
+        validation.cache  // already holds the preloadBudget vectors read during validation
+    );
+
+    run.vectors = pageVectors;
+    run.quantizedRows = validation.quantizedRows;
+    if (validation.quantizedRows != null) {
+      run.buildVectors = QuantizedBuildVectorValues.create(validation.quantizedRows, metadata.quantizationType,
+          run.activeVectorIds.length, metadata.dimensions, nonResidentRows(validation.snapshot, run.activeVectorIds));
+      metrics.setGraphBuildQuantizedResident(validation.quantizedRows.size());
+    } else {
+      run.buildVectors = pageVectors;
+      metrics.setGraphBuildQuantizedResident(0L);
+    }
+
+    reportNonUnitVectorsOnDotProduct(pageVectors, run.activeVectorIds.length);
+
+    // The ordinal map is NOT published here (issue #8862): graphIndex is still the previous graph, and a search
+    // walking it would resolve its ordinals through the new map. It goes out with the new graph, in publishBuiltGraph().
+    lock.writeLock().lock();
+    try {
+      this.graphState = GraphState.MUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+    return true;
+  }
+
+  /** Sizes the build cache, charges it, and allocates what the validation works on. */
+  private BuildValidation planBuildValidation(final GraphBuildRun run, final int expectedSize) {
+    // Create a SNAPSHOT of vectorIndex for JVector to use safely
+    // The snapshot is a location index of its own, not a Map of location objects: it used to cost the same ~90
+    // bytes per vector the live index used to cost, allocated in full for the whole duration of the build and on
+    // top of the live index (issue #5588).
+    final VectorLocationIndex vectorLocationSnapshot = new VectorLocationIndex(Math.max(16, expectedSize));
+
+    // Issue #3144: for inline-quantized indexes (INT8/BINARY) the graph builder reads vectors
+    // straight from index pages on any thread (getImmutablePage needs no DatabaseContext). Document-based
+    // indexes (NONE/PRODUCT) still need a full preload because JVector's worker threads cannot lookupByRID
+    // without a transaction context bound to the thread. Both kinds of index now share the same heap-percent
+    // cache budget (issue #7146); this flag only changes how a miss is resolved, not how large the cache is.
+    final boolean inlineQuantization = metadata.quantizationType == VectorQuantizationType.INT8
+        || metadata.quantizationType == VectorQuantizationType.BINARY;
+    // ORDERING: the budget is a share of the heap ceiling, then capped at currently AVAILABLE heap
+    // (issues #6503 / #7146), so this must stay AFTER releaseResidentGraphBeforeBuild(), the first
+    // phase of the build. On the close path that phase has already dropped the old graph, the search cache and the pooled
+    // searchers, so the available-heap cap no longer counts them. Run before it,
+    // this would shrink the build cache of a close-path rebuild to make room for memory it is in the act of freeing.
+    //
+    // A cap is the heap gate's answer for a search-decided build that does not fit with the full cache (issue #11497).
+    // Applied as a ceiling on the size computed here, never as the size itself: the corpus can have shrunk since the
+    // gate measured it, and the cap is the most the heap allowed, not an amount the build has to claim.
+    //
+    // Sized and charged in one step, under the lock every search cache sizes itself under (issue #12544): a search cache
+    // published between the reading this size is taken of and the charge would plan on the same heap as the build. The
+    // allocations and the preload stay outside, so a search waits for arithmetic only.
+    final int graphBuildCacheSize;
+    final int quantizedCapacity;
+    synchronized (VectorSearchCaches.SEARCH_CACHE_SIZING_LOCK) {
+      final int computedBuildCacheSize = computeGraphBuildCacheCapacity(expectedSize);
+      graphBuildCacheSize = run.buildCacheCapacityCap > 0 ?
+          Math.min(computedBuildCacheSize, run.buildCacheCapacityCap) : computedBuildCacheSize;
+
+      // Issue #10543: an INT8/BINARY corpus that this budget cannot hold as float vectors is kept as the quantized rows
+      // the pages store, which are a quarter (INT8) to a thirty-second (BINARY) of the size, and the build reads the
+      // rest from the pages into a scratch vector. Floats are the worse use of the same budget for a corpus that does
+      // not fit: a miss dequantized into a new array that was published into the cache, evicting another, and at
+      // 13.8M x 768 that churn pinned the heap at 17-24 GB and slowed the build to one vector every five seconds.
+      // A corpus the float cache does hold is left alone: its vectors are read with no dequantization at all.
+      quantizedCapacity = inlineQuantization && graphBuildCacheSize < expectedSize
+          ? quantizedBuildCapacity(graphBuildCacheSize, expectedSize) : 0;
+
+      // Published before the validation fills the cache, so a search cache sized or grown on another index of the
+      // database from now on is charged what this build is about to take
+      chargeGraphBuildCache(graphBuildCachePlannedBytes(graphBuildCacheSize, quantizedCapacity, expectedSize));
+    }
+    lastGraphBuildCacheSize = graphBuildCacheSize;
+    // Never preload more than the cache can hold: the surplus used to be read, boxed and then dropped.
+    final int preloadBudget = Math.min(expectedSize, graphBuildCacheSize);
+
+    final QuantizedBuildVectors quantizedBuildStore = quantizedCapacity > 0 ?
+        QuantizedBuildVectors.create(metadata.quantizationType, metadata.dimensions, quantizedCapacity) : null;
+    // Reused by every candidate that does not end up in the store, and for the reconstruction that checks one
+    final byte[] validationRow = quantizedBuildStore != null ?
+        new byte[QuantizedBuildVectors.rowBytes(metadata.quantizationType, metadata.dimensions)] : null;
+    final float[] validationFloats = quantizedBuildStore != null ? new float[metadata.dimensions] : null;
+
+    // Warm the build cache in place rather than through an intermediate map. The validation loop reads
+    // every vector anyway; collecting them into a HashMap first and copying that into the cache afterwards held
+    // both at once at the peak of the build, for a boxed key, a map node and a table slot per vector that
+    // VectorHeapBudget.bytesPerCachedVector() does not account for. Sizing the cache from the heap ceiling
+    // (issue #7146) makes that intermediate copy scale with the corpus, so it is the wrong moment to be paying
+    // ~50 extra bytes a vector immediately before the graph itself is allocated.
+    // Same fallback forGraphBuild() applied when it allocated the cache itself, so a non-positive capacity still
+    // yields the flat default rather than a one-slot cache. A build that keeps quantized rows has no use for the
+    // float cache beyond the few vectors the persistence reads by name.
+    final VectorCache buildCache = new VectorCache(quantizedBuildStore != null ?
+        SMALL_BUILD_CACHE_SIZE :
+        graphBuildCacheSize <= 0 ? ArcadePageVectorValues.DEFAULT_CACHE_SIZE : graphBuildCacheSize);
+    // Ids of the vectors the build keeps, in the order of vectorIds, which is ascending. A primitive array: this used
+    // to be a List<Integer> that was then sorted into a second boxed copy, about a gigabyte of garbage at the 13.8M
+    // vectors of issue #10543, allocated at the moment the build is about to claim the heap for its graph.
+    final int[] validVectorIds = new int[expectedSize];
+
+    // Index the delta buffer by vector id so the document-based validation can reuse the vectors it
+    // already holds in RAM (issue #5391). Only references are stored, so this costs a few tens of bytes per
+    // pending vector and saves a record read plus a full vector copy for each of them.
+    final Map<Integer, VectorFloat<?>> deltaSnapshotById;
+    if (inlineQuantization)
+      deltaSnapshotById = Collections.emptyMap();
+    else {
+      // Under the read lock, like every other walk of this buffer outside the write lock (issue #7742): writers
+      // APPEND to the list in place, so iterating it unlocked threw ConcurrentModificationException and killed
+      // the whole build - which then neither chained into another rebuild nor paid off the mutations it had
+      // snapshotted, so an index under sustained ingestion stopped absorbing anything at all. Held only for the
+      // map build, which is a few tens of bytes a pending vector and no I/O; the per-vector validation that
+      // follows stays unlocked, which is the property issue #5391 added.
+      //
+      // Deliberately NOT one critical section with the deltaSnapshotId/mutationsAtBuildStart pair taken
+      // when the build starts, and it does not need to be (PR #8001 review). That pair has to describe ONE instant
+      // because the two answers are compared against each other. This map is only a CACHE: it saves the
+      // validation below a record read it can perform perfectly well itself. A writer landing between the two
+      // sections can append an entry this map misses, and the validation then reads that vector back instead of
+      // finding it here; it can delete one, and the validation finds the id tombstoned and skips it. Neither
+      // changes what the build produces - only how it got there.
+      deltaSnapshotById = new HashMap<>(deltaBuffer.deltaSize() * 4 / 3 + 1);
+      lock.readLock().lock();
+      try {
+        // Only the entries that still carry a payload: this map exists to save the validation below a record read
+        // it can perform perfectly well itself, so reading a declined payload back from the pages here would move
+        // the read rather than avoid it, and would do it for every buffered vector instead of on demand.
+        for (final DeltaVectorEntry e : deltaBuffer.deltaEntries())
+          if (e.vector != null)
+            deltaSnapshotById.put(e.vectorId, e.vector);
+      } finally {
+        lock.readLock().unlock();
+      }
+    }
+
+    return new BuildValidation(vectorPropertyName(), inlineQuantization, graphBuildCacheSize, preloadBudget, vectorLocationSnapshot,
+        buildCache, quantizedBuildStore, validationRow, validationFloats, deltaSnapshotById, validVectorIds);
+  }
+
+  /** An INT8/BINARY vector of a corpus kept as quantized rows. */
+  private void validateQuantizedRow(final BuildValidation validation, final int vectorId, final RID vectorRid,
+      final boolean locationIsCompacted, final long locationOffset) {
+    // The row is copied from the page straight into the store (or, once the store is full, into a row that
+    // only serves to validate it), so a vector costs no allocation however many the corpus holds.
+    try {
+      final boolean keep = validation.quantizedRows.hasRoom();
+      final byte[] target = keep ? validation.quantizedRows.writableChunk() : validation.row;
+      final int targetOffset = keep ? validation.quantizedRows.writableOffset() : 0;
+      final int status = readQuantizedRowFromOffset(locationOffset, locationIsCompacted, target, targetOffset,
+          validation.scales);
+      if (status != ROW_OK || isUnscorableRow(target, targetOffset, validation.scales, validation.floats))
+        validation.skipped++;
+      else {
+        validation.snapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
+        validation.validIds[validation.validCount++] = vectorId;
+        // Committed in the order of the ids, which is the order of the ordinals the graph is built over
+        if (keep)
+          validation.quantizedRows.commit(validation.scales[0], validation.scales[1]);
+      }
+    } catch (final Exception e) {
+      // Error reading quantized vector - skip. The reader logs its own failures; this keeps whatever else got here
+      LogManager.instance().log(this, Level.FINE, "Skipping vector %d of index %s during the graph build: %s", vectorId,
+          indexName, e.getMessage());
+      validation.skipped++;
+    }
+  }
+
+  /** An INT8/BINARY vector of a corpus the float cache holds. */
+  private void validateInlineVector(final BuildValidation validation, final int vectorId, final RID vectorRid,
+      final boolean locationIsCompacted, final long locationOffset) {
+    // With INT8/BINARY quantization: vectors are in index pages, document validation not needed
+    // Just validate that we can read the quantized vector
+    try {
+      final float[] vector = readVectorFromOffset(locationOffset, locationIsCompacted);
+      if (vector != null && vector.length == metadata.dimensions) {
+        if (!isUnscorable(vector)) {
+          validation.snapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
+          validation.validIds[validation.validCount++] = vectorId;
+          // Only warm the cache up to the budget; the rest are re-read from index pages
+          // lazily during the build (issue #3144).
+          if (validation.preloaded < validation.preloadBudget) {
+            validation.cache.put(vectorId, vts.createFloatVector(vector));
+            validation.preloaded++;
+          }
+        } else
+          validation.skipped++;
+      } else
+        // Could not read quantized vector - skip
+        validation.skipped++;
+    } catch (final Exception e) {
+      // Error reading quantized vector - skip
+      validation.skipped++;
+    }
+  }
+
+  /** A vector that lives in its record only. */
+  private void validateDocumentVector(final BuildValidation validation, final int vectorId, final RID vectorRid,
+      final boolean locationIsCompacted, final long locationOffset) {
+    // Without quantization the vector only lives in the document, so every vector costs one record
+    // read plus one on-heap copy. The delta buffer already holds the converted vector for everything
+    // ingested since the last rebuild - which under sustained ingestion is most of what this rebuild is
+    // absorbing - so reuse those instances instead of re-reading and re-copying them (issue #5391).
+    // Delta entries are keyed by the same monotonic vector id the pages carry, and an update removes
+    // the old entry and adds a new id, so a hit here can never be a stale version of the vector.
+    final VectorFloat<?> fromDelta = validation.deltaById.get(vectorId);
+    if (fromDelta != null) {
+      if (fromDelta.length() == metadata.dimensions && !isUnscorable(fromDelta)) {
+        validation.snapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
+        validation.validIds[validation.validCount++] = vectorId;
+        if (validation.preloaded < validation.preloadBudget) {
+          validation.cache.put(vectorId, fromDelta);
+          validation.preloaded++;
+        }
+      }
+    } else {
+      // Without quantization: validate by reading from document.
+      try {
+        final Record record = getDatabase().lookupByRID(vectorRid, false);
+
+        final Document doc = (Document) record;
+        final Object vectorObj = doc.get(validation.vectorProperty);
+
+        if (vectorObj != null) {
+          final float[] vector = VectorUtils.toFloatArray(vectorObj, metadata.encoding);
+
+          // what put() refuses stays out of the graph too: a NaN or Infinity component, left out by the build that met
+          // it (issue #10938), has a NaN distance to every other vector
+          if (vector.length == metadata.dimensions && !isUnscorable(vector) && VectorUtils.isFinite(vector)) {
+            validation.snapshot.addOrUpdate(vectorId, locationIsCompacted, locationOffset, vectorRid, false);
+            validation.validIds[validation.validCount++] = vectorId;
+            if (validation.preloaded < validation.preloadBudget) {
+              validation.cache.put(vectorId, vts.createFloatVector(vector));
+              validation.preloaded++;
+            }
+          }
+        }
+
+      } catch (final RecordNotFoundException e) {
+        // Document was deleted - skip this vector
+        validation.skipped++;
+      } catch (final Exception e) {
+        // Other errors - skip this vector
+        validation.skipped++;
+      }
+    }
+  }
+
+  /** Publishes an index with no vector left to build a graph over. */
+  private void publishEmptyGraph(final GraphBuildRun run, final int[] vectorIds) {
+    // Re-acquire the write lock only to publish index state (issue #5391).
+    lock.writeLock().lock();
+    try {
+      this.ordinalToVectorId = vectorIds;
+      this.graphIndex = null;
+      // No resident graph, so no twin of one either: kept, the field held the last on-heap graph of an index emptied
+      // of its vectors for the life of the index object (issue #12380)
+      this.persistedGraphSource = null;
+      // Cleared with the graph it describes: this build published none, so the previous generation's orphans
+      // describe nothing that is resident any more, and getStats() would otherwise report unreachable nodes for
+      // an index that has no graph at all (issue #7190).
+      this.graphUnreachableOrdinals = EMPTY_ORDINALS;
+      // Nulling the field is not enough to free the graph: a pooled searcher holds the graph it was pooled
+      // under (issue #6503). Normally borrow() drains the pool when it notices the identity moved, but this
+      // path leaves no graph to search, and findNeighborsFromVector() returns on `graphIndex == null` BEFORE
+      // it ever borrows - so nothing would ever drain it, and an index whose vectors were all deleted would
+      // keep its last full graph resident for the life of the index object.
+      searchCaches.releasePooledSearchers();
+      mutationsSinceSerialize.addAndGet(-run.mutationsAtBuildStart);
+      this.graphState = deltaBuffer.isDeltaEmpty() ? GraphState.IMMUTABLE : GraphState.MUTABLE;
+    } finally {
+      lock.writeLock().unlock();
+    }
+    LogManager.instance().log(this, Level.INFO, "No vectors to index, graph is null for index: " + indexName);
   }
 
   /**
