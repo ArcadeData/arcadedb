@@ -21,7 +21,10 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TypeModifier;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.TestServerHelper;
@@ -29,9 +32,12 @@ import org.apache.ratis.protocol.ClientId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -89,6 +95,30 @@ class TypeModifierCapabilityTest {
     oldPeerPresent.getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, null);
 
     assertThat(db.getSchema().getType("P").getProperty("name").getCustomValue(TypeModifier.CUSTOM_KEY)).isNull();
+  }
+
+  /**
+   * A follower takes the schema the leader published, through the incremental refresh or the full load. Neither asks for the capabilities
+   * again: a peer that stopped answering after the declaration must not make a follower refuse, or lose, what the cluster agreed on.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aFollowerAppliesAReplicatedDeclarationWithoutAskingThePeersAgain(final boolean incremental) throws Exception {
+    replicated(List.of()).getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, "5");
+    final JSONObject published = db.getSchema().getEmbedded().toJSON();
+    replicated(List.of()).getSchema().getType("P").getProperty("name").setCustomValue(TypeModifier.CUSTOM_KEY, null);
+
+    replicated(List.of("peer-old"));
+    final LocalSchema schema = db.getSchema().getEmbedded();
+    schema.update(published);
+    if (incremental)
+      assertThat(schema.tryLoadIncremental(ComponentFile.MODE.READ_WRITE, null, Set.of())).isNull();
+    else
+      schema.load(ComponentFile.MODE.READ_WRITE, true);
+
+    assertThat(db.getSchema().getType("P").getProperty("name").getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("5");
+    assertThatThrownBy(() -> db.transaction(() -> db.newDocument("P").set("name", "longer than five").save()))
+        .hasMessageContaining("too long");
   }
 
   private RaftReplicatedDatabase replicated(final List<String> peersMissingTheCapability) {

@@ -128,6 +128,10 @@ public final class PeerCapabilities {
    * string and applies nothing: were it the leader, it would store values the declaration forbids. Nothing on the wire changes, so the
    * consumer REFUSES the declaration rather than degrades it, as {@link #SCHEMA_FILE_RENAMES} does, while any peer has not advertised
    * this token. Removing a declaration is not refused.
+   * <p>
+   * The peers are asked when the declaration is made, not afterwards: a node of an older version that joins a cluster which already
+   * has a declaration is not stopped from becoming the leader, and would then store values without the limit. Upgrade a node before
+   * it joins such a cluster.
    */
   public static final String TYPE_MODIFIER = "type-modifier";
 
