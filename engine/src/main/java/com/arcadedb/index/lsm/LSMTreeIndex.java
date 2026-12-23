@@ -38,6 +38,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.EmptyIndexCursor;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -166,15 +167,19 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * Called by the factory handler, before any file is created, as {@code HashIndexBucket.checkSupportedKeyTypes} is for HASH.
    * The load path deliberately does not call it: an index already on disk keeps opening, so it can still be dropped. Every
    * NEW sub-index of such an index (a bucket added to its type, a rebuild) is refused by the same check.
+   * <p>
+   * The refusal is an {@link IndexBuildRefusedException}, an {@link IndexException}: the definition is the caller's to correct
+   * (HTTP 400), not a server fault (issue #15439).
    */
   static void checkSupportedKeyTypes(final String indexName, final Type[] keyTypes) {
     if (keyTypes == null)
       return;
     for (final Type keyType : keyTypes)
       if (keyType == Type.EMBEDDED)
-        throw new IndexException("Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
-            + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
-            + " such as 'p.x') instead");
+        throw new IndexBuildRefusedException(
+            "Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
+                + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
+                + " such as 'p.x') instead");
   }
 
   /**
