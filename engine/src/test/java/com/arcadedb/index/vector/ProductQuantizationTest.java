@@ -781,17 +781,7 @@ class ProductQuantizationTest {
     void codesOfAnotherGraphAreRebuiltByTheStalePrefixReuse() throws IOException {
       build(NUM_VECTORS);
 
-      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
-        final Database db = factory.open();
-        try {
-          insert(db, NUM_VECTORS, NUM_VECTORS + 50);
-          ((DatabaseInternal) db).kill();
-          db.close();
-        } finally {
-          if (db.isOpen())
-            db.close();
-        }
-      }
+      insertFiftyAndCrash();
 
       final LSMVectorIndexPQFile pqFile = pqFile();
       assertThat(pqFile.loadPQ()).isTrue();
@@ -826,6 +816,45 @@ class ProductQuantizationTest {
           }
         } finally {
           db.drop();
+        }
+      }
+    }
+
+    /** Codes that are the graph's are bound to the prefix, or an approximate search has none until the next build. */
+    @Test
+    void codesOfThePersistedGraphAreKeptByTheStalePrefixReuse() {
+      build(NUM_VECTORS);
+      insertFiftyAndCrash();
+
+      final List<String> logs = new ArrayList<>();
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        LSMVectorIndex.acquireAllRebuildPermitsForTest();
+        try {
+          final LSMVectorIndex index = vectorIndex(db);
+          capturingLogs(logs, () -> index.findNeighborsFromVector(embedding(1), 5, 64));
+
+          assertThat(index.getStats().get("stalePrefixGraphReuses")).as("precondition: the prefix reuse ran").isEqualTo(1L);
+          assertThat(index.getPQVectorCount()).isEqualTo(NUM_VECTORS);
+          assertThat(index.pqCodesForPublishedGraphForTest()).as("bound to the prefix it published (issue #10786)").isNotNull();
+          assertThat(logs).as("and kept the codes").noneMatch(m -> m.contains("Building Product Quantization"));
+        } finally {
+          LSMVectorIndex.releaseAllRebuildPermitsForTest();
+          db.drop();
+        }
+      }
+    }
+
+    private void insertFiftyAndCrash() {
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        try {
+          insert(db, NUM_VECTORS, NUM_VECTORS + 50);
+          ((DatabaseInternal) db).kill();
+          db.close();
+        } finally {
+          if (db.isOpen())
+            db.close();
         }
       }
     }
