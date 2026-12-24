@@ -22,6 +22,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
@@ -44,6 +45,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -864,6 +866,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       throw e;
     } catch (final RuntimeException e) {
       // THE STORED RECORD CANNOT BE READ EITHER: THAT IS THE DAMAGE THE CALLER REPORTS
+      LogManager.instance().log(this, Level.FINE, "Cannot read the committed record %s", e, rid);
       return false;
     }
     if (committed == null)

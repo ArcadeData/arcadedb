@@ -48,6 +48,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Field;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -612,6 +615,55 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
       if (frame.getMethodName().equals("awaitNoPublication"))
         return true;
     return false;
+  }
+
+  /**
+   * A peer that does not know the fingerprint, during a rolling upgrade, reads the record by the offsets of its header, as every
+   * version since 26.5.1 does: it finds every property, also the ones after the EXTERNAL one, and never looks at what follows a pointer.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "none", "fast", "max", "auto" })
+  void aDecoderThatDoesNotKnowTheFingerprintFindsEveryProperty(final String compression) {
+    createType(compression);
+    final String value = "x".repeat(4096);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("n", 7).set("v", value).set("inline", "after").save()
+        .getIdentity());
+
+    database.transaction(() -> {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final Binary main = ((BaseRecord) read(rid[0])).getBuffer().copyOfContent();
+      main.position(Byte.BYTES);
+      final int contentStart = main.getInt();
+      final int properties = (int) main.getUnsignedNumber();
+      final Map<String, Object> found = new HashMap<>();
+      for (int i = 0; i < properties; i++) {
+        final String name = db.getSchema().getDictionary().getNameById((int) main.getUnsignedNumber());
+        final int offset = (int) main.getUnsignedNumber();
+        final int nextEntry = main.position();
+        main.position(contentStart + offset);
+        final byte type = main.getByte();
+        if (type >= BinaryTypes.TYPE_EXTERNAL && type <= BinaryTypes.TYPE_EXTERNAL_COMPRESSED_MAX)
+          found.put(name, db.getSerializer().readExternalValue(db, (int) main.getNumber(), main.getNumber(), null,
+              type != BinaryTypes.TYPE_EXTERNAL));
+        else
+          found.put(name, db.getSerializer().deserializeValue(db, main, type, null));
+        main.position(nextEntry);
+      }
+      assertThat(found).containsOnly(Map.entry("n", 7), Map.entry("v", value), Map.entry("inline", "after"));
+    });
+  }
+
+  /** The marker follows a pointer where a record without fingerprint has the type of its next property. */
+  @Test
+  void theMarkerIsNoType() throws Exception {
+    int types = 0;
+    for (final Field field : BinaryTypes.class.getFields())
+      if (field.getName().startsWith("TYPE_")) {
+        assertThat(field.getByte(null)).as(field.getName()).isNotEqualTo(BinaryTypes.EXTERNAL_FINGERPRINT_MARKER);
+        types++;
+      }
+    assertThat(types).as("the scan still reaches the types").isGreaterThan(30);
   }
 
   private void createType(final String compression) {

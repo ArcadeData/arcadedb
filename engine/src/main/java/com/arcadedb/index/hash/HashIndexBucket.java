@@ -1786,6 +1786,10 @@ public class HashIndexBucket extends PaginatedComponent {
     return murmurHash64(data, 0, data.length);
   }
 
+  /**
+   * The hash is part of the stored format, of the hash indexes and of the fingerprint of an EXTERNAL value (issue #15897): it must
+   * never change.
+   */
   public static long murmurHash64(final byte[] data, final int offset, final int length) {
     long h = 0xcafebabe_deadbeefL;
     final int nblocks = length / 8;

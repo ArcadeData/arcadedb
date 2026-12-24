@@ -1942,7 +1942,7 @@ public class BinarySerializer {
     final boolean repeatableRead = tx != null && tx.isRepeatableRead();
     final boolean publishing = (database.getPageManager().getPublicationSequence() & 1) != 0;
     // UNDER READ_COMMITTED TOO, WHEN THE TRANSACTION WROTE ANOTHER VALUE ON THE PAGE AND READS IT FROM ITS OWN COPY SINCE
-    final boolean canBeHeld = repeatableRead || tx != null && isBlobPageHeld(database, tx, externalBucketId, position);
+    final boolean canBeHeld = repeatableRead || tx != null && tx.holdsPages() && isBlobPageHeld(database, tx, externalBucketId, position);
     if (!publishing && !canBeHeld)
       return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
 
@@ -2016,7 +2016,7 @@ public class BinarySerializer {
   private static boolean isBlobPageHeld(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
       final long position) {
     final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
-    return externalBucket != null && externalBucket.isPageHeldInTransaction(tx, RID.create(database, externalBucketId, position));
+    return externalBucket != null && externalBucket.isPageHeldInTransaction(tx, position);
   }
 
   private static boolean isBlobOf(final Binary blob, final long fingerprint) {

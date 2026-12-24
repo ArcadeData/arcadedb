@@ -2674,6 +2674,11 @@ public class TransactionContext implements Transaction {
     return getPageHeldByTransaction(pageId);
   }
 
+  /** Whether {@link #getPinnedPage} can answer a page at all: spares a caller the page id when the transaction holds none. */
+  public boolean holdsPages() {
+    return !immutablePages.isEmpty() || modifiedPages != null && !modifiedPages.isEmpty() || newPages != null && !newPages.isEmpty();
+  }
+
   /**
    * Releases an immutable page pinned by {@code REPEATABLE_READ} so the next {@link #getPage} pins the newest committed
    * copy. Only for a page no earlier read of this transaction relied on: a multi-page record read that pinned it itself

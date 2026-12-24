@@ -3098,8 +3098,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /** Whether the transaction reads the record from a page of its own: one it modified, or pinned under {@code REPEATABLE_READ}. */
-  public boolean isPageHeldInTransaction(final TransactionContext tx, final RID rid) {
-    return tx.getPinnedPage(new PageId(database, file.getFileId(), (int) (rid.getPosition() / maxRecordsInPage))) != null;
+  public boolean isPageHeldInTransaction(final TransactionContext tx, final long position) {
+    return tx.getPinnedPage(new PageId(database, file.getFileId(), (int) (position / maxRecordsInPage))) != null;
   }
 
   /**
