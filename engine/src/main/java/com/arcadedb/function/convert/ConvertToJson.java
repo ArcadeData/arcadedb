@@ -27,6 +27,7 @@ import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit.TextGrowth;
 import com.arcadedb.query.sql.executor.MultiValue;
 
 import java.util.List;
@@ -70,14 +71,14 @@ public class ConvertToJson extends AbstractConvertFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     final StringBuilder json = new StringBuilder();
-    final ExpressionHeapLimit.TextGrowth growth = new ExpressionHeapLimit.TextGrowth(context, getName() + "()");
+    final TextGrowth growth = new TextGrowth(context, getName() + "()");
     write(args[0], json, growth);
     // The answer is a copy of what was written
     ExpressionHeapLimit.checkText(context, getName() + "()", json.length());
     return json.toString();
   }
 
-  private static void write(final Object value, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void write(final Object value, final StringBuilder json, final TextGrowth growth) {
     switch (value) {
     case null -> json.append("null");
     case String string -> writeString(string, json, growth);
@@ -113,7 +114,7 @@ public class ConvertToJson extends AbstractConvertFunction {
     }
   }
 
-  private static void writeArray(final Iterable<?> values, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeArray(final Iterable<?> values, final StringBuilder json, final TextGrowth growth) {
     json.append('[');
     boolean first = true;
     for (final Object element : values) {
@@ -126,7 +127,7 @@ public class ConvertToJson extends AbstractConvertFunction {
     json.append(']');
   }
 
-  private static void writeMap(final Map<?, ?> map, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeMap(final Map<?, ?> map, final StringBuilder json, final TextGrowth growth) {
     json.append('{');
     boolean first = true;
     for (final Map.Entry<?, ?> entry : map.entrySet()) {
@@ -141,7 +142,7 @@ public class ConvertToJson extends AbstractConvertFunction {
     json.append('}');
   }
 
-  private static void writeProperties(final Document document, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeProperties(final Document document, final StringBuilder json, final TextGrowth growth) {
     json.append('{');
     boolean first = true;
     for (final String name : document.getPropertyNames()) {
@@ -159,7 +160,7 @@ public class ConvertToJson extends AbstractConvertFunction {
    * APOC writes a node standing alone (or in a map or list) as {@code id, type, labels, properties} and a node inside a path
    * as {@code id, type, properties, labels}: the key order of each is kept so the text is the same as APOC's.
    */
-  private static void writeNode(final Vertex vertex, final boolean inPath, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeNode(final Vertex vertex, final boolean inPath, final StringBuilder json, final TextGrowth growth) {
     json.append("{\"id\":");
     writeString(vertex.getIdentity().toString(), json, growth);
     json.append(",\"type\":\"node\"");
@@ -173,7 +174,7 @@ public class ConvertToJson extends AbstractConvertFunction {
     json.append('}');
   }
 
-  private static void writeLabels(final Vertex vertex, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeLabels(final Vertex vertex, final StringBuilder json, final TextGrowth growth) {
     final List<String> labels = Labels.getLabels(vertex);
     if (labels.isEmpty())
       return;
@@ -181,7 +182,7 @@ public class ConvertToJson extends AbstractConvertFunction {
     writeArray(labels, json, growth);
   }
 
-  private static void writeNodeProperties(final Document document, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeNodeProperties(final Document document, final StringBuilder json, final TextGrowth growth) {
     final Set<String> names = document.getPropertyNames();
     if (names.isEmpty())
       return;
@@ -193,7 +194,8 @@ public class ConvertToJson extends AbstractConvertFunction {
    * A relationship standing alone is {@code id, type, label, start, end, properties}; inside a path it is
    * {@code start, end, id, label, type, properties}, each end node in the matching layout.
    */
-  private static void writeRelationship(final Edge edge, final boolean inPath, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeRelationship(final Edge edge, final boolean inPath, final StringBuilder json,
+      final TextGrowth growth) {
     if (inPath) {
       json.append('{');
       writeEnds(edge, true, json, growth);
@@ -214,14 +216,14 @@ public class ConvertToJson extends AbstractConvertFunction {
     json.append('}');
   }
 
-  private static void writeEnds(final Edge edge, final boolean inPath, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeEnds(final Edge edge, final boolean inPath, final StringBuilder json, final TextGrowth growth) {
     json.append("\"start\":");
     writeNode(edge.getOutVertex(), inPath, json, growth);
     json.append(",\"end\":");
     writeNode(edge.getInVertex(), inPath, json, growth);
   }
 
-  private static void writePath(final TraversalPath path, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writePath(final TraversalPath path, final StringBuilder json, final TextGrowth growth) {
     json.append('[');
     boolean first = true;
     for (final Object element : path.toAlternatingList()) {
@@ -241,7 +243,7 @@ public class ConvertToJson extends AbstractConvertFunction {
    * where JSON has one, else the six-character unicode escape with upper-case hex digits), every other character is written as
    * it is.
    */
-  private static void writeString(final String text, final StringBuilder json, final ExpressionHeapLimit.TextGrowth growth) {
+  private static void writeString(final String text, final StringBuilder json, final TextGrowth growth) {
     growth.check((long) json.length() + text.length());
     json.append('"');
     for (int i = 0; i < text.length(); i++) {

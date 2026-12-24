@@ -103,7 +103,11 @@ public final class ExpressionHeapLimit {
     reserve(context, operation, elements, elements * HeapEstimator.REFERENCE_BYTES);
   }
 
-  /** Refuses the values a list or map literal holds together, when the query heap budget has no room for them. */
+  /**
+   * Refuses the values a list or map literal holds together, when the query heap budget has no room for them. Only the texts and
+   * lists it holds directly are counted, without walking them: a literal is evaluated for every row, and what is nested deeper
+   * was checked when it was built.
+   */
   public static void checkLiteral(final CommandContext context, final String operation, final Collection<?> values) {
     long bytes = 0L;
     for (final Object value : values)

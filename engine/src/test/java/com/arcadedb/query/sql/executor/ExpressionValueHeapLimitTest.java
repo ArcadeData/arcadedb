@@ -23,7 +23,6 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.HeapLimitExceededException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -41,7 +40,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-@Tag("slow")
 class ExpressionValueHeapLimitTest extends TestHelper {
   // 'a' doubled 16 times: 64K characters
   private static final String TEXT_64K = "reduce(s = 'a', j IN range(1, 16) | s + s)";
@@ -196,6 +194,37 @@ class ExpressionValueHeapLimitTest extends TestHelper {
     for (int i = 0; i < 4; i++)
       database.transaction(() -> database.command("sql", "UPDATE Holder SET text += text"));
     assertRefused("sql", "UPDATE Holder SET text += text + text");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "RETURN size(text.replace(text.lpad('', 100000, 'a'), '(a{1000})', text.join([i IN range(1, 1000) | '$1'], ''))) AS n",
+      "RETURN size(text.regexReplace(text.lpad('', 10000000, 'a'), '(a+)', '$1$1$1$1$1$1$1$1$1$1$1')) AS n",
+      "WITH text.lpad('', 10000000, 'a') AS s RETURN size(convert.toJson({a: s, b: s, c: s, d: s})) AS n",
+      "RETURN size(coll.unionAll(range(1, 60000), range(1, 60000))) AS n"
+  })
+  void openCypherRefusesAReplacementOrListLargerThanTheLimits(final String query) {
+    assertRefused("opencypher", query);
+  }
+
+  @Test
+  void replacementsKeepTheirMeaning() {
+    assertThat(text("RETURN text.replace('abc', '(?<middle>b)', '[${middle}]') AS n")).isEqualTo("a[b]c");
+    assertThat(text("RETURN text.regexReplace('abc', '(?<middle>b)', '${middle}${middle}') AS n")).isEqualTo("abbc");
+    // an empty match is never placed between the two halves of a surrogate pair
+    assertThat(text("RETURN text.replace('a\uD83D\uDE00', '', '-') AS n")).isEqualTo("-a-\uD83D\uDE00-");
+    for (final String replacement : new String[] { "$", "\\\\" }) {
+      assertThatThrownBy(() -> text("RETURN text.replace('abc', 'b', '" + replacement + "') AS n"))
+          .hasStackTraceContaining("text.replace() cannot apply the replacement");
+      assertThatThrownBy(() -> text("RETURN text.regexReplace('abc', 'b', '" + replacement + "') AS n"))
+          .hasStackTraceContaining("text.regexReplace() cannot apply the replacement");
+    }
+  }
+
+  private String text(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      return rs.next().getProperty("n");
+    }
   }
 
   @Test
