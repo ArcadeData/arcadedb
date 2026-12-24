@@ -23,8 +23,10 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.DateUtils;
 
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.time.Period;
 import java.util.Arrays;
 import java.util.Collection;
@@ -85,7 +87,13 @@ public class SQLMethodConvert extends AbstractSQLMethod {
     // read a number as epoch milliseconds, so the result never equalled a DATE property written the same value (issue #14884)
     if (arcadeType == Type.DATE)
       return Type.convertToDateValueOrNull(context != null ? context.getDatabase() : null, value);
-    return convertOrNull(context, value, arcadeType.getDefaultJavaType());
+    final Object converted = convertOrNull(context, value, arcadeType.getDefaultJavaType());
+    // the conversion is asked with no property, so it keeps every fractional digit of the value: DATETIME_SECOND and
+    // DATETIME_MICROS answer the value a property of the type holds, as for DATE above (issue #15445). LocalDateTime.truncatedTo
+    // works on the fields, so a value before 1970 is floored as the serializer floors the stored one
+    if ((arcadeType == Type.DATETIME_SECOND || arcadeType == Type.DATETIME_MICROS) && converted instanceof LocalDateTime dateTime)
+      return dateTime.truncatedTo(DateUtils.getPrecisionFromType(arcadeType));
+    return converted;
   }
 
   /**

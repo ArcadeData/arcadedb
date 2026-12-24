@@ -153,11 +153,9 @@ class ProductQuantizationTest {
       assertThat(pqVectors).isNotNull();
       final VectorSimilarityFunction similarity = VectorSimilarityFunction.EUCLIDEAN;
       // The graph numbers its nodes by ordinal; the vid of an ordinal is found by the vector it holds
-      final java.lang.reflect.Method searchVectorValues = LSMVectorIndex.class.getDeclaredMethod("searchVectorValues", int[].class);
-      searchVectorValues.setAccessible(true);
       final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
       assertThat(ordinalToVectorId).hasSize(VECTORS);
-      final RandomAccessVectorValues stored = (RandomAccessVectorValues) searchVectorValues.invoke(index, (Object) ordinalToVectorId);
+      final RandomAccessVectorValues stored = index.scorers().searchVectorValues(ordinalToVectorId);
       final java.util.Map<Integer, Integer> vidOfHash = new java.util.HashMap<>();
       for (int vid = 0; vid < VECTORS; vid++)
         vidOfHash.put(java.util.Arrays.hashCode(base[vid]), vid);
@@ -781,17 +779,7 @@ class ProductQuantizationTest {
     void codesOfAnotherGraphAreRebuiltByTheStalePrefixReuse() throws IOException {
       build(NUM_VECTORS);
 
-      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
-        final Database db = factory.open();
-        try {
-          insert(db, NUM_VECTORS, NUM_VECTORS + 50);
-          ((DatabaseInternal) db).kill();
-          db.close();
-        } finally {
-          if (db.isOpen())
-            db.close();
-        }
-      }
+      insertFiftyAndCrash();
 
       final LSMVectorIndexPQFile pqFile = pqFile();
       assertThat(pqFile.loadPQ()).isTrue();
@@ -826,6 +814,45 @@ class ProductQuantizationTest {
           }
         } finally {
           db.drop();
+        }
+      }
+    }
+
+    /** Codes that are the graph's are bound to the prefix, or an approximate search has none until the next build. */
+    @Test
+    void codesOfThePersistedGraphAreKeptByTheStalePrefixReuse() {
+      build(NUM_VECTORS);
+      insertFiftyAndCrash();
+
+      final List<String> logs = new ArrayList<>();
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        LSMVectorIndex.acquireAllRebuildPermitsForTest();
+        try {
+          final LSMVectorIndex index = vectorIndex(db);
+          capturingLogs(logs, () -> index.findNeighborsFromVector(embedding(1), 5, 64));
+
+          assertThat(index.getStats().get("stalePrefixGraphReuses")).as("precondition: the prefix reuse ran").isEqualTo(1L);
+          assertThat(index.getPQVectorCount()).isEqualTo(NUM_VECTORS);
+          assertThat(index.pqCodesForPublishedGraphForTest()).as("bound to the prefix it published (issue #10786)").isNotNull();
+          assertThat(logs).as("and kept the codes").noneMatch(m -> m.contains("Building Product Quantization"));
+        } finally {
+          LSMVectorIndex.releaseAllRebuildPermitsForTest();
+          db.drop();
+        }
+      }
+    }
+
+    private void insertFiftyAndCrash() {
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        try {
+          insert(db, NUM_VECTORS, NUM_VECTORS + 50);
+          ((DatabaseInternal) db).kill();
+          db.close();
+        } finally {
+          if (db.isOpen())
+            db.close();
         }
       }
     }
@@ -2960,24 +2987,18 @@ class ProductQuantizationTest {
       assertThat((boolean) hasPersistedGraph.invoke(graphFile)).isTrue();
 
       final ReentrantLock graphBuildLock = (ReentrantLock) field("graphBuildLock").get(reopened);
-      final Method decide = LSMVectorIndex.class.getDeclaredMethod("loadPersistedGraphOrDecidePrefix");
-      decide.setAccessible(true);
-      final Object check;
+      final VectorGraphLoader.PersistedGraphCheck check;
       graphBuildLock.lock();
       try {
-        check = decide.invoke(reopened);
+        check = reopened.graphLoader().loadPersistedGraphOrDecidePrefix();
       } finally {
         graphBuildLock.unlock();
       }
 
-      final Method fullyLoaded = check.getClass().getDeclaredMethod("fullyLoaded");
-      fullyLoaded.setAccessible(true);
-      final Method prefix = check.getClass().getDeclaredMethod("prefix");
-      prefix.setAccessible(true);
-      assertThat((boolean) fullyLoaded.invoke(check))
+      assertThat(check.fullyLoaded())
           .as("PRODUCT quantization without PQ data to use must rebuild the graph from scratch, not load it")
           .isFalse();
-      assertThat(prefix.invoke(check)).isNull();
+      assertThat(check.prefix()).isNull();
       assertThat(fragment.hasUsableData()).as("the decision tried the load, and the fragment failed it").isFalse();
     }
 

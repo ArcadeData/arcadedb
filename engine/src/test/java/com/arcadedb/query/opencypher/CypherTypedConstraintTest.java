@@ -1372,6 +1372,21 @@ class CypherTypedConstraintTest {
       assertThat(names("SHOW CONSTRAINTS WHERE 'Retyped' IN labelsOrTypes")).isEqualTo(before);
     }
 
+    // Regression: #15826
+    @Test
+    void aFloatConstraintOverAStoredFloat32IsRefusedUntilConverted() {
+      database.command("sql", "CREATE VERTEX TYPE T");
+      database.transaction(() -> database.newVertex("T").set("p", 0.1f).save());
+      // FLOAT in Cypher is a DOUBLE property
+      assertThatThrownBy(() -> command("CREATE CONSTRAINT FOR (n:T) REQUIRE n.p IS :: FLOAT")).hasStackTraceContaining("T.p")
+          .hasStackTraceContaining("convert('DOUBLE')");
+      assertThat(database.getSchema().getType("T").getPropertyIfExists("p")).isNull();
+
+      database.transaction(() -> database.command("sql", "UPDATE T SET p = p.convert('DOUBLE')").close());
+      command("CREATE CONSTRAINT FOR (n:T) REQUIRE n.p IS :: FLOAT");
+      assertThat(property("T", "p").getType()).isEqualTo(Type.DOUBLE);
+    }
+
     @Test
     void aLocalDatetimeConstraintKeepsADatetimePropertyAtItsPrecision() {
       database.command("sql", "CREATE VERTEX TYPE T");

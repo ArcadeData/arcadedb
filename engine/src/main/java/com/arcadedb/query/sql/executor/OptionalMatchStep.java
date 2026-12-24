@@ -22,17 +22,26 @@ package com.arcadedb.query.sql.executor;
  * Created by luigidellaquila on 17/10/16.
  */
 public class OptionalMatchStep extends MatchStep {
-  /** The other hops into the same optional node, built once for every row (issue #14947). */
+  /** The other hops into the same optional node, the same for every row (issues #14947, #15446). */
   private final EdgeTraversal[] otherHops;
+  /** The hops from the same optional node to itself. */
+  private final EdgeTraversal[] loops;
 
-  public OptionalMatchStep(final CommandContext context, final EdgeTraversal edge) {
+  /**
+   * @param edge      a hop the plan walks to bind an optional node, forward or backwards
+   * @param otherHops the other hops the plan walks to bind the same node from another node
+   * @param loops     the hops from the same node to itself
+   */
+  public OptionalMatchStep(final CommandContext context, final EdgeTraversal edge, final EdgeTraversal[] otherHops,
+      final EdgeTraversal[] loops) {
     super(context, edge);
-    this.otherHops = OptionalMatchEdgeTraverser.otherHopsInto(edge);
+    this.otherHops = otherHops;
+    this.loops = loops;
   }
 
   @Override
   protected MatchEdgeTraverser createTraverser(final Result lastUpstreamRecord) {
-    return new OptionalMatchEdgeTraverser(lastUpstreamRecord, edge, otherHops);
+    return new OptionalMatchEdgeTraverser(lastUpstreamRecord, edge, otherHops, loops);
   }
 
   @Override
