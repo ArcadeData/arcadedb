@@ -367,8 +367,8 @@ class VectorSearchPlansTest {
     create("NONE", ", \"efSearch\": 2500", ROWS);
 
     index().findNeighborsFromVector(query(), 5);
-    // A moving average that takes at least a quarter of the sample, and a walk visits its whole beam
-    assertThat(stat("graphWalkVisitedAvg")).isGreaterThanOrEqualTo(2_500 / 4);
+    // The first walk of an index is its whole average, and a walk visits its whole beam
+    assertThat(stat("graphWalkVisitedAvg")).isGreaterThanOrEqualTo(2_500);
   }
 
   @Test
@@ -436,8 +436,9 @@ class VectorSearchPlansTest {
   void aProductSearchRefusesAQueryTheSimilarityCannotScore() {
     create("PRODUCT", ", \"pqSubspaces\": 4, \"pqClusters\": 64", 300, "COSINE");
 
+    assertThat(index().isPQSearchAvailable()).as("the PQ search itself refuses it").isTrue();
     assertThatThrownBy(() -> index().findNeighborsFromVectorApproximate(new float[dimensions], 5, null)).isInstanceOf(
-        IllegalArgumentException.class);
+        IllegalArgumentException.class).hasMessageContaining("zero vector");
   }
 
   @Test

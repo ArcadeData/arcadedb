@@ -413,7 +413,7 @@ final class VectorSearch {
         // punching a hole in its id space (loadPersistedGraphOrDecidePrefix refuses a persisted graph outright once
         // getDeletedCount() is non-zero, issue #3135) - but a graph that ever did carry a hole would pass a
         // size() check and still walk an ordinal past the codes' end, which is the exception this whole guard
-        // exists to prevent. The rest of the file already asks the question this way: findUnreachableOrdinals sizes
+        // exists to prevent. The index already asks the question this way: findUnreachableOrdinals sizes
         // its BFS arrays off getIdUpperBound(), and getStats reports it as graphNodeCount.
         //
         // Any state where this fires is a state the PQ path cannot serve at all, so nothing that works today is
@@ -522,7 +522,7 @@ final class VectorSearch {
                   // With a reranker the node score is the exact engine score; without one it is the PQ approximate score,
                   // on the engine's scale as well (issue #15216)
                   results.add(index.scoredNeighbor(rid, vectorId, locations,
-                  LSMVectorIndex.scoreToDistance(index.getMetadata().similarityFunction, nodeScore.score)));
+                      LSMVectorIndex.scoreToDistance(index.getMetadata().similarityFunction, nodeScore.score)));
                 } else {
                   skippedDeletedOrNull++;
                 }
