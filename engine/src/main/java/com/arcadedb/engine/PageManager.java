@@ -672,18 +672,16 @@ public class PageManager extends LockContext {
    * made so far but must not be held hostage by a database under sustained writes (issue #8843): waits at most
    * {@code maxWaitMillis} for the pages pending at the call to reach the disk, and is not extended by later commits.
    *
-   * @return {@code true} when that backlog reached the disk, {@code false} when the bound expired first, a page could not be
-   *     written and its retry did not succeed in time either (issue #15918), or the calling thread was interrupted (its interrupt
-   *     flag is restored).
+   * @return {@code true} when that backlog reached the disk, {@code false} when the bound expired first or the
+   *     calling thread was interrupted (its interrupt flag is restored). A page whose write failed is not part of the backlog
+   *     (see {@link PageManagerFlushThread#registerFailedFlush}).
    */
   public boolean waitPagesPendingNowOfDatabaseAreFlushed(final Database database, final long maxWaitMillis) {
     final PageManagerFlushThread thread = flushThread;
     if (thread == null)
       return true;
     try {
-      final long deadline = System.currentTimeMillis() + maxWaitMillis;
-      return thread.waitPagesPendingNowOfDatabaseAreFlushedUntil(database, deadline)
-          && thread.waitFailedFlushesOfDatabaseUntil(database, deadline);
+      return thread.waitPagesPendingNowOfDatabaseAreFlushedUntil(database, System.currentTimeMillis() + maxWaitMillis);
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;
@@ -766,12 +764,23 @@ public class PageManager extends LockContext {
    * deferred until it ends, so the wait is not attempted and the call fails at once when any is pending.
    *
    * @return {@code true} when the pages committed before the call are on disk, {@code false} when some were still
-   *     pending at the deadline or an fsync failed
+   *     pending at the deadline, one could not be written, or an fsync failed
    */
   public boolean flushAndSyncDatabase(final DatabaseInternal database, final long maxWaitMillis) {
     final PageManagerFlushThread thread = flushThread;
-    if (thread != null && !waitPagesPendingNowOfDatabaseAreFlushed(database, thread.isSuspended(database) ? 0L : maxWaitMillis))
-      return false;
+    if (thread != null) {
+      final long deadline = System.currentTimeMillis() + (thread.isSuspended(database) ? 0L : maxWaitMillis);
+      if (!waitPagesPendingNowOfDatabaseAreFlushed(database, Math.max(0L, deadline - System.currentTimeMillis())))
+        return false;
+      try {
+        // A page whose write failed is not pending any more, and not in its file either (issue #15918)
+        if (!thread.waitFailedFlushesOfDatabaseUntil(database, deadline))
+          return false;
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
     if (!database.getFileManager().syncFiles())
       return false;
     // #12025: an earlier instance of this path that closed without forcing its pages is answered for now: this instance
@@ -955,8 +964,10 @@ public class PageManager extends LockContext {
    * closed the last open database and shut the page manager down (#9927).
    */
   private static void runAlreadySuspended(final PageManagerFlushThread thread, final Database database,
-      final CallableNoReturn callback) throws IOException {
+      final CallableNoReturn callback) throws IOException, InterruptedException {
     try {
+      // The batch in flight when the first suspender came can still fail: its outcome is part of the answer
+      thread.waitForCurrentFlushToComplete(database);
       checkNoPageIsMissingFromTheFiles(thread, database);
       CodeUtils.executeIgnoringExceptions(callback, "Error during suspend flush", true);
     } finally {

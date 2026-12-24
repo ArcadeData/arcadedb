@@ -26,6 +26,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -95,11 +97,55 @@ class FailedFlushIsNotLeftOutOfACopyTest extends TestHelper {
     assertThat(pageManager.isPageFlushingSuspended(db)).isFalse();
   }
 
+  /** The second reader joins while the write that is going to fail is still in flight: it must wait for its outcome. */
+  @Test
+  void aReaderJoiningAFreezeWaitsForTheWriteInFlight() throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final PageManager pageManager = db.getPageManager();
+    final RID rid = createDocument(db);
+    final int fileId = ((LocalBucket) db.getSchema().getBucketById(rid.getBucketId())).getFileId();
+    final CountDownLatch writing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    PageManager.setPageWriteFaultInjector(id -> {
+      if (id.getFileId() != fileId || !db.equals(id.getDatabase()))
+        return;
+      writing.countDown();
+      try {
+        release.await(30, TimeUnit.SECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      throw new IOException("simulated disk failure");
+    });
+
+    final AtomicBoolean executed = new AtomicBoolean();
+    db.transaction(() -> rid.asDocument(true).modify().set("v", 1).save());
+    assertThat(writing.await(30, TimeUnit.SECONDS)).isTrue();
+    pageManager.getFlushThread().setSuspended(db, true);
+    final Thread releaser = new Thread(() -> {
+      try {
+        // Only gives a reader that does not wait the time to go ahead: the assertions hold whatever the delay
+        Thread.sleep(300);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      release.countDown();
+    });
+    releaser.start();
+    try {
+      assertThatThrownBy(() -> pageManager.suspendFlushAndExecute(db, () -> executed.set(true))).isInstanceOf(IOException.class);
+      assertThat(executed).isFalse();
+    } finally {
+      release.countDown();
+      releaser.join();
+      pageManager.getFlushThread().setSuspended(db, false);
+    }
+  }
+
   @Test
   void pagesAreNotDeclaredDurableWhileOneCannotBeWritten() {
     final DatabaseInternal db = commitAPageTheDiskRefuses();
 
-    assertThat(db.getPageManager().waitPagesPendingNowOfDatabaseAreFlushed(db, 100)).isFalse();
     assertThat(db.getPageManager().flushAndSyncDatabase(db, 100)).isFalse();
   }
 
