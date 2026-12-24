@@ -27,11 +27,12 @@ import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.StatementSavepoint;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.BeforeRecordReadListener;
-import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.SerializationException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.hash.HashIndexBucket;
@@ -63,6 +64,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Timeout(60)
 class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
   private static final int FINGERPRINT_SIZE = Byte.BYTES + Long.BYTES;
+
+  /** Set by a test that leaves a damaged record behind: the integrity check at its end would report it. */
+  private boolean damagedOnPurpose;
+
+  @Override
+  protected boolean isCheckingDatabaseIntegrity() {
+    return !damagedOnPurpose;
+  }
 
   @Override
   protected void endTest() {
@@ -471,6 +480,59 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
   void aReadThatCannotWaitForThePublicationIsAConflict() throws Exception {
     assertThat(readWhileHalfPublished(true, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED, true)).isEqualTo(
         ConcurrentModificationException.class.getSimpleName());
+  }
+
+  /**
+   * A transaction that wrote another record of the page reads this one from its own, older image of it. The value that image points to
+   * is gone once another transaction deleted the record or removed the value: a conflict to retry, not a damaged record.
+   */
+  @ParameterizedTest
+  @CsvSource({ "1,change", "1,remove", "1,delete", "30000,change", "30000,remove", "30000,delete", "204800,change", "204800,remove",
+      "204800,delete" })
+  void aRecordOnAPageTheTransactionHoldsIsAConflict(final int inlineSize, final String action) throws Exception {
+    createType("none");
+    final RID rid = insert("old", "i");
+    final RID neighbour = insert("other", "i");
+    database.transaction(() -> {
+      for (int i = 0; i < 40; i++)
+        database.newDocument("Doc").set("v", "fill").set("inline", "z".repeat(1500)).save();
+    });
+    // in its slot, moved to another page, or a chain of chunks
+    if (inlineSize > 1)
+      update(rid, "inline", "y".repeat(inlineSize));
+
+    database.begin();
+    read(neighbour).modify().set("n", 2).save();
+    final Document doc = read(rid);
+    doc.getInteger("n");
+    inOtherThread(() -> {
+      if (action.equals("delete"))
+        database.transaction(() -> read(rid).delete());
+      else
+        update(rid, "v", action.equals("remove") ? null : "new");
+    });
+    assertRefused(doc);
+  }
+
+  /** The value is gone and no transaction touched the record: that is damage, and a retry would never end. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aLostValueOfAnUnchangedRecordIsStillReportedAsDamage(final boolean pageHeld) {
+    damagedOnPurpose = true;
+    createType("none");
+    final RID rid = insert("old", "i");
+    final RID neighbour = insert("other", "i");
+    database.transaction(() -> {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      final RID external = db.getSerializer().findExistingExternalRids(db, read(rid)).get("v");
+      db.getSchema().getBucketById(external.getBucketId()).deleteRecord(external);
+    });
+
+    database.begin();
+    if (pageHeld)
+      read(neighbour).modify().set("n", 2).save();
+    assertThatThrownBy(() -> read(rid).modify().set("n", 2).save()).isInstanceOf(SerializationException.class);
+    database.rollback();
   }
 
   /**
