@@ -115,16 +115,21 @@ final class IndexBuildCallerChanges {
         final Document before = committed[i - from];
         final Document pending = readDocument(database, tx, rid);
 
-        if (before == null) {
-          if (pending != null) {
-            indexer.addToIndex(index, rid, pending);
-            if (callback != null)
-              callback.onDocumentIndexed(pending, ++indexed);
-          }
-        } else if (pending == null)
-          indexer.removeFromIndex(index, rid, before);
-        else
-          indexer.updateDocument(before, pending, thisIndex);
+        try {
+          if (before == null) {
+            if (pending != null)
+              indexer.addToIndex(index, rid, pending);
+          } else if (pending == null)
+            indexer.removeFromIndex(index, rid, before);
+          else
+            indexer.updateDocument(before, pending, thisIndex);
+        } catch (final IllegalArgumentException e) {
+          // A value the caller's transaction wrote that the key type cannot read is refused as the one of a committed record is,
+          // naming the record (issue #15035): the indexer hands the keys to the index, whose conversion raised it
+          throw IndexInternal.unreadableStoredKey(index, rid, e);
+        }
+        if (before == null && pending != null && callback != null)
+          callback.onDocumentIndexed(pending, ++indexed);
 
         // A record the caller wrote is updated again from here on against what the indexes hold for it now, not against what the
         // committed buffer says: the next update must remove the entry queued above, not the one the buffer implies

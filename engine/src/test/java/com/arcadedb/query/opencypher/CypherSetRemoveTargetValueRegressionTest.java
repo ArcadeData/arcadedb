@@ -880,11 +880,13 @@ class CypherSetRemoveTargetValueRegressionTest {
     }
 
     // Regression: #6328
-    @Test
-    void theSameNodeReachedAgainOnALaterRowObservesTheRemovalToo() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void theSameNodeReachedAgainOnALaterRowObservesTheRemovalToo(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       // UNWIND fans the same node out over two rows: the second one must not read the pre-removal snapshot.
       final List<Result> rows = rows(
-          "MATCH (n {name:'a'}) UNWIND [1,2] AS i MATCH (m {name:'a'}) REMOVE n.p RETURN i, m.p AS throughM ORDER BY i");
+          clauseBefore + "MATCH (n {name:'a'}) UNWIND [1,2] AS i MATCH (m {name:'a'}) REMOVE n.p RETURN i, m.p AS throughM ORDER BY i");
       assertThat(rows).hasSize(2);
       for (final Result row : rows)
         assertThat((Object) row.getProperty("throughM")).isNull();

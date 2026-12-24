@@ -348,7 +348,7 @@ public class PostVerifyDatabaseHandler extends AbstractServerHttpHandler {
       }
 
       final String url = (https ? "https" : "http") + "://" + endpoint
-          + "/api/v1/cluster/verify/" + databaseName;
+          + "/api/v1/cluster/verify/" + PeerRequest.pathSegment(databaseName);
       // The initiating user's identity is forwarded so that authorization on the peer evaluates against the actual
       // caller (the same substitution LeaderCommandForwarder makes for a session token), together with the token or not
       // at all; and a plain dial on an SSL cluster is said, like every other peer dial (issue #9999).

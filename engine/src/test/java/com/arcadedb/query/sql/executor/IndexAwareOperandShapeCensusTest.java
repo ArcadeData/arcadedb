@@ -64,12 +64,11 @@ class IndexAwareOperandShapeCensusTest extends TestHelper {
     STATEMENTS.put(ContainsAllCondition.class, List.of("SELECT name FROM %s WHERE tags CONTAINSALL :p"));
     STATEMENTS.put(ContainsAnyCondition.class, List.of("SELECT name FROM %s WHERE tags CONTAINSANY :p"));
     STATEMENTS.put(ContainsCondition.class, List.of("SELECT name FROM %s WHERE tags CONTAINS :p"));
-    // `tags = :p` and `tags IN :p` over a BY ITEM index are left out: the index answers them by item and the scan by whole value,
-    // and which of the two meanings both should share is a decision of its own (issue #10784): add them back with it
-    STATEMENTS.put(InCondition.class, List.of("SELECT name FROM %s WHERE n IN :p"));
+    // `tags = :p` and `tags IN :p` compare the WHOLE list over a BY ITEM index too, as the scan does (issues #10784, #15219)
+    STATEMENTS.put(InCondition.class, List.of("SELECT name FROM %s WHERE n IN :p", "SELECT name FROM %s WHERE tags IN :p"));
     STATEMENTS.put(BinaryCondition.class,
-        List.of("SELECT name FROM %s WHERE n = :p", "SELECT name FROM %s WHERE n >= :p", "SELECT name FROM %s WHERE m = :p",
-            "SELECT name FROM %s WHERE m CONTAINSKEY :p"));
+        List.of("SELECT name FROM %s WHERE n = :p", "SELECT name FROM %s WHERE n >= :p", "SELECT name FROM %s WHERE tags = :p",
+            "SELECT name FROM %s WHERE m = :p", "SELECT name FROM %s WHERE m CONTAINSKEY :p"));
     STATEMENTS.put(ContainsValueCondition.class, List.of("SELECT name FROM %s WHERE m CONTAINSVALUE :p"));
     STATEMENTS.put(BetweenCondition.class, List.of("SELECT name FROM %s WHERE n BETWEEN :p AND 3"));
     STATEMENTS.put(IsNullCondition.class, List.of("SELECT name FROM %s WHERE n IS NULL AND :p IS NOT NULL"));
@@ -150,6 +149,25 @@ class IndexAwareOperandShapeCensusTest extends TestHelper {
           assertThat(names(statement, "Indexed", withNull)).as("%s with %s", statement,
               withNull instanceof Object[] a ? Arrays.toString(a) : withNull).isEqualTo(names(statement, "Plain", withNull));
       }
+  }
+
+  /**
+   * Issue #10784: the whole-list comparisons are in the census because the BY ITEM index serves them (narrowing the candidates,
+   * the comparison checked on what it returns). Were it to stop serving them, the census would compare two scans and prove
+   * nothing about the index: this keeps the rows of {@code tags = :p} and {@code tags IN :p} meaningful.
+   */
+  @Test
+  void theWholeListComparisonsStillReachTheByItemIndex() {
+    createTypes();
+    for (final String statement : List.of("SELECT name FROM %s WHERE tags = :p", "SELECT name FROM %s WHERE tags IN :p")) {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("p", 1);
+      try (final ResultSet rs = database.query("sql", "EXPLAIN " + statement.formatted("Indexed"), params)) {
+        assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).as("the BY ITEM index serves %s", statement)
+            .contains("FETCH FROM INDEX Indexed[tagsbyitem]");
+      }
+      assertThat(names(statement, "Indexed", 1)).as(statement).containsExactly("r0").isEqualTo(names(statement, "Plain", 1));
+    }
   }
 
   @Test

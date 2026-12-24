@@ -629,6 +629,19 @@ final class SchemaEntryApplier {
     if (filesToRename == null || filesToRename.isEmpty())
       return;
 
+    // Listed on disk in one write before the first file moves (issue #15775): the schema of this node names the files by their old
+    // names until the entry's own is saved, and a restart in between moves them back before it loads that schema. The replay of the
+    // entry then moves them again
+    db.getSchema().getEmbedded().announceComponentRenames(filesToRename);
+    try {
+      moveFiles(db, filesToRename, createdByTheChange);
+    } finally {
+      db.getSchema().getEmbedded().endAnnouncedRenames();
+    }
+  }
+
+  private static void moveFiles(final DatabaseInternal db, final Map<Integer, String> filesToRename,
+      final Set<Integer> createdByTheChange) throws IOException {
     for (final Map.Entry<Integer, String> rename : filesToRename.entrySet()) {
       final int fileId = rename.getKey();
       final String newComponentName = rename.getValue();

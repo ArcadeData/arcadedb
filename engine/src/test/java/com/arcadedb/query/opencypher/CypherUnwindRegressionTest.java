@@ -34,6 +34,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -312,6 +314,8 @@ class CypherUnwindRegressionTest {
    * <p>
    * Bug: With type constraint (a:CHUNK), only 1 result returned instead of expected 2.
    * Workaround: Removing type constraint makes the query work correctly.
+   * <p>
+   * Each statement runs as it is, planned by the optimizer, and behind a CALL, which keeps it on the steps the issue is about.
    *
    * @see <a href="https://github.com/ArcadeData/arcadedb/issues/1948">Issue #1948</a>
    */
@@ -377,8 +381,9 @@ class CypherUnwindRegressionTest {
      * With batch containing 2 entries with the same source_id but different target_ids,
      * only 1 result is returned instead of 2.
      */
-    @Test
-    void unwindMatchWithTypeConstraintSameSource() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void unwindMatchWithTypeConstraintSameSource(final String clauseBefore) {
       // Create test vertices
       RID chunkRid = null;
       RID target1Rid = null;
@@ -428,7 +433,7 @@ class CypherUnwindRegressionTest {
             MERGE (a)-[r:TEST_EDGE]->(b) \
             RETURN a, b, r""";
 
-        try (ResultSet rs = database.command("opencypher", queryWithType, Map.of("batch", batch))) {
+        try (ResultSet rs = database.command("opencypher", clauseBefore + queryWithType, Map.of("batch", batch))) {
           while (rs.hasNext()) {
             var row = rs.next();
             resultsWithType.add(Map.of(
@@ -448,8 +453,9 @@ class CypherUnwindRegressionTest {
     /**
      * This test verifies that removing the type constraint works correctly (workaround).
      */
-    @Test
-    void unwindMatchWithoutTypeConstraintSameSource() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void unwindMatchWithoutTypeConstraintSameSource(final String clauseBefore) {
       // Create test vertices
       RID chunkRid = null;
       RID target1Rid = null;
@@ -499,7 +505,7 @@ class CypherUnwindRegressionTest {
             MERGE (a)-[r:TEST_EDGE]->(b) \
             RETURN a, b, r""";
 
-        try (ResultSet rs = database.command("opencypher", queryWithoutType, Map.of("batch", batch))) {
+        try (ResultSet rs = database.command("opencypher", clauseBefore + queryWithoutType, Map.of("batch", batch))) {
           while (rs.hasNext()) {
             var row = rs.next();
             resultsWithoutType.add(Map.of(
@@ -518,8 +524,9 @@ class CypherUnwindRegressionTest {
     /**
      * Simpler test: UNWIND + MATCH with type constraint, verifying the step chain works correctly.
      */
-    @Test
-    void unwindMatchWithTypeConstraintSimple() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void unwindMatchWithTypeConstraintSimple(final String clauseBefore) {
       // Create test vertices
       database.transaction(() ->
         database.command("opencypher", "CREATE (c:CHUNK {name: 'simple_chunk'})"));
@@ -544,7 +551,7 @@ class CypherUnwindRegressionTest {
           RETURN a, row""";
 
       final List<Object> results = new ArrayList<>();
-      try (ResultSet rs = database.query("opencypher", query, Map.of("batch", batch))) {
+      try (ResultSet rs = database.query("opencypher", clauseBefore + query, Map.of("batch", batch))) {
         while (rs.hasNext()) {
           var row = rs.next();
           results.add(row.getProperty("a"));
@@ -559,8 +566,9 @@ class CypherUnwindRegressionTest {
     /**
      * Test with different source IDs to verify basic UNWIND + MATCH + type constraint works.
      */
-    @Test
-    void unwindMatchWithTypeConstraintDifferentSources() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void unwindMatchWithTypeConstraintDifferentSources(final String clauseBefore) {
       // Create multiple CHUNK vertices
       database.transaction(() -> {
         database.command("opencypher", "CREATE (c1:CHUNK {name: 'diff_chunk1'})");
@@ -592,7 +600,7 @@ class CypherUnwindRegressionTest {
           RETURN a""";
 
       final List<Object> results = new ArrayList<>();
-      try (ResultSet rs = database.query("opencypher", query, Map.of("batch", batch))) {
+      try (ResultSet rs = database.query("opencypher", clauseBefore + query, Map.of("batch", batch))) {
         while (rs.hasNext()) {
           var row = rs.next();
           results.add(row.getProperty("a"));
