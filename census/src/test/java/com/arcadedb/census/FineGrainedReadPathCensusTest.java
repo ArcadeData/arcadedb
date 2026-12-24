@@ -68,6 +68,8 @@ class FineGrainedReadPathCensusTest {
   private static final String PLAN_GATE = "planned only for a user with no read rule: AggregationShortcutPlanner and CypherExecutionPlan decline the shortcut "
       + "otherwise (FineGrainedGraphAdjacencyTest counts the same patterns through the read path)";
   private static final String ENGINE    = "GraphEngine applies the rules itself here (SecurityHelper.hasFineGrainedReadRules, FineGrainedGraphAdjacencyTest)";
+  private static final String REWRITE   = "the label write reads the stored lists to re-create every edge, and runs only after requireEveryEdgeReadable refused "
+      + "a vertex with an edge the user cannot read, so every edge it meets is one the user may read (FineGrainedGraphAdjacencyTest.setLabelIsRefused...)";
 
   /** {@code Bucket.getRecord / scan / iterator / inverseIterator}, by {@code class#method}, with why the rules still apply or do not matter. */
   private static final Map<String, String> RAW_READS = new TreeMap<>(Map.ofEntries(
@@ -179,6 +181,8 @@ class FineGrainedReadPathCensusTest {
       Map.entry("query/opencypher/executor/steps/DegreeProductOp$EdgeListDegreeCounter#countNextHop", PLAN_GATE),
       Map.entry("query/opencypher/executor/steps/DegreeProductOp$EdgeListDegreeCounter#countPath", PLAN_GATE),
       Map.entry("query/opencypher/executor/steps/EdgeCountOp#executeOLTP", PLAN_GATE),
+      Map.entry("query/opencypher/executor/LabelReplacements#edgeListForRewrite", REWRITE),
+      Map.entry("query/opencypher/executor/LabelReplacements#readListedEdge", REWRITE),
       Map.entry("query/opencypher/executor/steps/MatchRelationshipStep#getEdges", ENGINE),
       Map.entry("query/opencypher/executor/steps/MergeStep#edgesBetween", ENGINE),
       Map.entry("query/opencypher/ast/PatternPredicateExpression#checkUntypedRelationshipsReadable",
@@ -281,7 +285,8 @@ class FineGrainedReadPathCensusTest {
   void everyPointerLevelReadOfTheAdjacencyListsFromOutsideTheGraphPackageIsAReviewedOne() throws Exception {
     final Map<String, byte[]> classes = CompiledClasses.ofEveryModule();
     final Set<String> pointerMethods = Set.of("getConnectedVertexEntries", "getConnectedVertexRIDs", "getEdgeHeadChunk", "countUndirectedEdges",
-        "hasMoreEdgeEntriesThan", "getEdgesKnowingEndpoints", "getEdgesConnectedTo", "neighborRid", "buildAdjacencyList", "getAllVertices");
+        "hasMoreEdgeEntriesThan", "getEdgesKnowingEndpoints", "getEdgesConnectedTo", "neighborRid", "buildAdjacencyList", "getAllVertices",
+        "getEdgeListForRewrite", "readEdgeForRewrite");
     final Set<String> listMethods = Set.of("countInto", "containsLightEdge");
     final Map<String, Set<String>> all = CompiledClasses.callSitesOf(classes, (owner, name, desc) -> GRAPH.equals(owner)
         && pointerMethods.contains(name) || EDGE_LIST.equals(owner) && listMethods.contains(name) || EDGE_ITER.equals(owner));
@@ -291,7 +296,8 @@ class FineGrainedReadPathCensusTest {
         sites.put(key, called);
     });
     assertThat(sites).as("the census must reach the call sites of the adjacency readers it is known to cover")
-        .containsKeys("query/opencypher/traversal/GraphTraverser$Neighbours#open", "query/opencypher/executor/steps/EdgeCountOp#executeOLTP");
+        .containsKeys("query/opencypher/traversal/GraphTraverser$Neighbours#open", "query/opencypher/executor/steps/EdgeCountOp#executeOLTP",
+            "query/opencypher/executor/LabelReplacements#edgeListForRewrite");
 
     assertThat(CompiledClasses.unreviewed(sites, ADJACENCY)).as(
         "the stored adjacency lists name hidden neighbours and edges: read them through the iterators (which apply the rules), or list the "

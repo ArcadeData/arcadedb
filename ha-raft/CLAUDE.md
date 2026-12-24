@@ -326,8 +326,10 @@ Two things that are specific to a refusal and do not apply to a withheld section
 **A capability can guard CONTENT of an entry the peer decodes fine.** `fine-grained-privileges` is not about bytes: a build that
 predates the `privileges` array of a group's `types.<T>` entry (and of an API token's `permissions.types.<T>`) decodes the document
 and enforces the `access` arrays only, so one node would show a user what the others hide. `SecurityEntryCapabilityGate.requireEveryPeerCanEnforcePrivileges`
-refuses a write that INTRODUCES a non-empty `privileges` array (one the document in force, `RaftHAPlugin.groupsInForce` /
-`apiTokensInForce`, does not already hold, matched by content and count at any depth) while any peer lacks the token. It is asked with
+refuses a write that INTRODUCES a privilege (one the document in force, `RaftHAPlugin.groupsInForce` / `apiTokensInForce`, does not
+already hold at the same place, matched one rule at a time by the keys down to its `privileges` array, a token by its `tokenHash`, and by
+its content, so a rule moved to another type, group or token is new there and a rule dropped from an array is a removal) while any peer
+lacks the token. It is asked with
 `peersMissingCapabilityNow` like the entry-type gate and has **no override**: `arcadedb.ha.securityEntryCapabilityGate` is for a peer that
 cannot be probed, and what it would unlock here is a silent loosening of access, not a halt.
 

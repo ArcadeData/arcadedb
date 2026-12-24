@@ -242,12 +242,14 @@ final class SecurityEntryCapabilityGate {
   }
 
   /**
-   * Whether {@code documentJson} holds a non-empty {@code privileges} array, under any key at any depth, that {@code inForceJson}
-   * does not hold. Not tied to the two documents' layouts: the question is whether a peer that ignores the key would be given a rule
-   * it did not have, so an array found anywhere counts, and a false positive only refuses on a mixed cluster. An empty array is no
-   * rule. Arrays are matched by content and by count, not by where they sit: a token revoked from the document shifts the others, and
-   * the same rules copied to a second group are a second occurrence that no peer has yet. What is not found in force is introduced,
-   * the safe direction.
+   * Whether {@code documentJson} holds a privilege, under any {@code privileges} array at any depth, that {@code inForceJson} does
+   * not hold AT THE SAME PLACE. Not tied to the two documents' layouts: the question is whether a peer that ignores the key would be
+   * given a rule it did not have, so one found anywhere counts, and a false positive only refuses on a mixed cluster.
+   * <p>
+   * Matched one privilege at a time, by where it sits (the keys down to its array, a token by its {@code tokenHash}, else its
+   * {@code name}, else its position) and by its content: removing one rule of an array is a removal and passes, while the same rule
+   * moved to another type, group or token is a rule that place did not have and is introduced. A token revoked from the document does
+   * not shift the others, being identified and not counted. What is not found in force is introduced, the safe direction.
    */
   // @VisibleForTesting
   static boolean introducesPrivileges(final String documentJson, final String inForceJson) {
@@ -256,50 +258,48 @@ final class SecurityEntryCapabilityGate {
 
     final Map<String, Integer> held = new HashMap<>();
     if (inForceJson != null && inForceJson.contains("\"privileges\""))
-      countPrivileges(parse(inForceJson), held);
-    return introduces(parse(documentJson), held);
+      countPrivileges(parse(inForceJson), "", held);
+
+    final Map<String, Integer> given = new HashMap<>();
+    countPrivileges(parse(documentJson), "", given);
+    for (final Map.Entry<String, Integer> privilege : given.entrySet())
+      if (privilege.getValue() > held.getOrDefault(privilege.getKey(), 0))
+        return true;
+    return false;
   }
 
   private static Object parse(final String json) {
     return json.startsWith("[") ? new JSONArray(json) : new JSONObject(json);
   }
 
-  /** Counts the non-empty {@code privileges} arrays of {@code node}, by their text. */
-  private static void countPrivileges(final Object node, final Map<String, Integer> counts) {
+  /** Counts the privileges of {@code node} by {@code place + privilege text}, the place being the keys and element identities above them. */
+  private static void countPrivileges(final Object node, final String path, final Map<String, Integer> counts) {
     if (node instanceof final JSONObject object) {
       for (final String key : object.keySet()) {
         final Object value = object.get(key);
-        if ("privileges".equals(key) && value instanceof final JSONArray array && array.length() > 0)
-          counts.merge(array.toString(), 1, Integer::sum);
-        else
-          countPrivileges(value, counts);
+        if ("privileges".equals(key) && value instanceof final JSONArray array) {
+          for (int i = 0; i < array.length(); i++)
+            counts.merge(path + "/privileges:" + array.get(i), 1, Integer::sum);
+        } else
+          countPrivileges(value, path + "/" + key, counts);
       }
     } else if (node instanceof final JSONArray array) {
-      for (int i = 0; i < array.length(); i++)
-        countPrivileges(array.get(i), counts);
+      for (int i = 0; i < array.length(); i++) {
+        final Object element = array.get(i);
+        countPrivileges(element, path + "[" + identityOf(element, i) + "]", counts);
+      }
     }
   }
 
-  /** Whether {@code node} holds a non-empty {@code privileges} array that {@code held} does not: each one found uses up an occurrence. */
-  private static boolean introduces(final Object node, final Map<String, Integer> held) {
-    if (node instanceof final JSONObject object) {
-      for (final String key : object.keySet()) {
-        final Object value = object.get(key);
-        if ("privileges".equals(key) && value instanceof final JSONArray array && array.length() > 0) {
-          final String text = array.toString();
-          final int left = held.getOrDefault(text, 0);
-          if (left == 0)
-            return true;
-          held.put(text, left - 1);
-        } else if (introduces(value, held))
-          return true;
-      }
-    } else if (node instanceof final JSONArray array) {
-      for (int i = 0; i < array.length(); i++)
-        if (introduces(array.get(i), held))
-          return true;
+  /** What identifies an element of an array across two versions of a document: an API token by its hash, else its name, else its position. */
+  private static String identityOf(final Object element, final int position) {
+    if (element instanceof final JSONObject object) {
+      if (object.has("tokenHash"))
+        return String.valueOf(object.get("tokenHash"));
+      if (object.has("name"))
+        return String.valueOf(object.get("name"));
     }
-    return false;
+    return String.valueOf(position);
   }
 
   /**

@@ -710,6 +710,29 @@ class SecurityEntryCapabilityGateTest {
     assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
   }
 
+  /** The same rule on another type or group is a rule that place did not have; one rule fewer in an array is only a removal. */
+  @Test
+  void aPrivilegeIsMatchedByWhereItSitsAndNotByTheArrayItIsIn() {
+    final String twoTypes = "{\"databases\":{\"db\":{\"groups\":{\"g\":{\"types\":{\"T\":{\"access\":[\"readRecord\"],\"privileges\":"
+        + "[{\"effect\":\"deny\",\"action\":\"readRecord\"},{\"effect\":\"deny\",\"action\":\"deleteRecord\"}]},\"U\":{\"access\":[\"readRecord\"]}}}}}}}";
+    final String movedToU = "{\"databases\":{\"db\":{\"groups\":{\"g\":{\"types\":{\"T\":{\"access\":[\"readRecord\"],\"privileges\":"
+        + "[{\"effect\":\"deny\",\"action\":\"readRecord\"}]},\"U\":{\"access\":[\"readRecord\"],\"privileges\":"
+        + "[{\"effect\":\"deny\",\"action\":\"deleteRecord\"}]}}}}}}}";
+    final String oneDropped = "{\"databases\":{\"db\":{\"groups\":{\"g\":{\"types\":{\"T\":{\"access\":[\"readRecord\"],\"privileges\":"
+        + "[{\"effect\":\"deny\",\"action\":\"readRecord\"}]},\"U\":{\"access\":[\"readRecord\"]}}}}}}}";
+
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(movedToU, twoTypes)).isTrue();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(oneDropped, twoTypes)).isFalse();
+    // the rule given to a second group, or a second token, is new there
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(groupsDoc(10, "g1", DENY_READ, "g2", DENY_READ), groupsDoc(10, "g1", DENY_READ)))
+        .isTrue();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(tokensDoc("a", DENY_READ, "b", DENY_READ), tokensDoc("a", DENY_READ)))
+        .isTrue();
+    // a revoked token does not move the others
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(tokensDoc("b", DENY_READ), tokensDoc("a", DENY_SSN, "b", DENY_READ)))
+        .isFalse();
+  }
+
   @Test
   void aPrivilegeIsIntroducedOnlyWhenTheDocumentInForceDoesNotHoldIt() {
     final String inForce = groupsDoc(10, "g1", DENY_READ, "g2", DENY_SSN);

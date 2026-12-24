@@ -122,10 +122,11 @@ names one property and compares it with a literal, with the comparison rules of 
   record: an `INSERT`, `MERGE`, `UPSERT` or `ON DUPLICATE KEY SKIP` therefore tells the user the key exists (Neo4j behaves the same).
   This holds for a key made of properties the user may write: a key that includes a property the user may not read or update is
   refused before the index is consulted, so it answers nothing about the hidden value.
-* A user who may not read an edge type is refused when a walk meets an edge of it, as without rules (a pattern predicate over an
-  untyped relationship is one). The refusal does not depend on whether the neighbour at the other end is hidden by a rule: the edge
-  type is judged before the endpoints are, so it tells the user that the vertex has an edge of that type. Grant `readRecord` on an edge
-  type whose edges users may meet, and hide edges with a rule on the type instead of by denying the type.
+* A user who may not read an edge type is refused when a walk meets an edge of it (a pattern predicate over an untyped relationship is
+  one). Without read rules only an edge whose other end the pattern accepts counts; with a read rule every edge of the type the walk
+  meets does, because the edge is loaded and its type judged before the endpoints are. So the refusal does not depend on whether the
+  neighbour at the other end is hidden by a rule, and it tells the user that the vertex has an edge of that type. Grant `readRecord` on
+  an edge type whose edges users may meet, and hide edges with a rule on the type instead of by denying the type.
 * A rule whose condition reads a property the user may update can be lifted by the user (`deny readProperty [ssn] where vip = true`
   lets the user set `vip = false`): pair it with `deny updateProperty` on the condition property.
 * Materialized views and graph analytical views are built without a user and hold what their sources hold: grant the view type
@@ -143,8 +144,8 @@ names one property and compares it with a literal, with the comparison rules of 
   was acknowledged before the leader failed is kept by the new leader and by the restarted node.
 * **Rolling upgrade.** A node older than this feature decodes a group or API-token document and ignores `privileges`: it would enforce
   the `access` arrays only and show its users what every other node hides. Each node therefore advertises the `fine-grained-privileges`
-  capability, and a write that INTRODUCES a privilege (a rule the document in force does not already hold: a new rule, a changed one, or
-  the same rules given to another group or token) is refused (`409` `ClusterCapabilityNotReadyException`, nothing submitted) while any
+  capability, and a write that INTRODUCES a privilege (a rule the document in force does not already hold at that place: a new rule, a
+  changed one, or an existing rule given to or moved to another type, group or token) is refused (`409` `ClusterCapabilityNotReadyException`, nothing submitted) while any
   peer has not advertised the capability, a peer that is down included. Everything that brings no privilege goes through whatever the
   peers are: revoking a token, deleting a group, removing a privilege, narrowing an `access` array, or editing anything else, so an
   incident never waits for a peer. When it is urgent to restrict access while a peer is away, do it through those. Unlike the
