@@ -108,6 +108,7 @@ import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -2593,6 +2594,10 @@ public class CypherExecutionPlan {
    */
   private AbstractExecutionStep tryOptimizeCountStar(final CommandContext context, final boolean countRowsMode,
       final SeedCorrelation correlation) {
+    // EVERY OPERATOR BELOW COUNTS OVER ADJACENCY LISTS AND TOTALS WITHOUT READING THE RECORDS A READ RULE MAY HIDE. THE PLAN IS
+    // CACHED APART FOR SUCH A USER, SO THE STATEMENT TAKES THE ROW PIPELINE, WHICH READS THEM
+    if (SecurityHelper.hasFineGrainedReadRules(context.getDatabase()))
+      return null;
     final String alias = countPushDownAlias(countRowsMode);
     if (alias == null || !isMatchReturnOnlyStatement())
       return null;

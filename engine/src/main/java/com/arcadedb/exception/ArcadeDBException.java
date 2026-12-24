@@ -34,6 +34,14 @@ public class ArcadeDBException extends RuntimeException {
   }
 
   /**
+   * An exception that is control flow for the engine's own walks and never reaches a caller as a failure: it carries no stack trace,
+   * which is most of what throwing it costs (filling it in was a quarter of the CPU of a scan over hidden records).
+   */
+  protected ArcadeDBException(final String message, final boolean writableStackTrace) {
+    super(message, null, false, writableStackTrace);
+  }
+
+  /**
    * Records that this failure is the refusal of {@code statement} at COMPILATION: the statement did not parse, failed the
    * checks made before it runs (an undefined variable, a function or a procedure nothing answers), and nothing of it ran
    * (issue #15765). {@code statement} is the text exactly as the engine was given it by the caller.

@@ -19,9 +19,11 @@
 package com.arcadedb.server.security;
 
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.TypeAccessPolicy;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -169,6 +171,38 @@ public final class SecurityDefinitionCheck {
         if (!(value instanceof String) || !RECORD_ACCESS_NAMES.contains(value))
           return "Invalid access value '" + value + "' in " + where + "." + typeName + ". Valid values: " + RECORD_ACCESS_NAMES;
       }
+
+      // the fine-grained privileges of the entry (an API token's permissions are its one group, so they take the same format)
+      if (type.has("privileges") && !type.isNull("privileges")) {
+        final String problem = privilegesProblem(type.get("privileges"), where + "." + typeName + ".privileges");
+        if (problem != null)
+          return problem;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The {@code privileges} of one type entry: an array of objects each of which the policy compiler accepts. A malformed privilege
+   * that reached the group file would make its type entry grant nothing, so it is refused here with a message naming it, the way an
+   * unknown access name is.
+   */
+  private static String privilegesProblem(final Object privileges, final String where) {
+    if (!(privileges instanceof final JSONArray array))
+      return "'" + where + "' must be a JSON array";
+
+    final List<JSONObject> list = new ArrayList<>(array.length());
+    for (int i = 0; i < array.length(); i++) {
+      if (!(array.get(i) instanceof final JSONObject privilege))
+        return "'" + where + "[" + i + "]' must be a JSON object";
+      list.add(privilege);
+    }
+
+    try {
+      TypeAccessPolicy.of(true, list);
+    } catch (final RuntimeException e) {
+      // whatever the compiler cannot read, as the evaluator treats it (ServerSecurityDatabaseUser.privilegesOf)
+      return "'" + where + "': " + e.getMessage();
     }
     return null;
   }

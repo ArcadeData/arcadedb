@@ -323,6 +323,30 @@ Two things that are specific to a refusal and do not apply to a withheld section
   entry. `SecurityEntryCapabilityGate.isOverridable` enforces it: only the two security entry types honour the
   setting, and `DATABASE_CONFIGURATION_ENTRY` (ALTER DATABASE) is refused whatever it says (#11195).
 
+**A capability can guard CONTENT of an entry the peer decodes fine.** `fine-grained-privileges` is not about bytes: a build that
+predates the `privileges` array of a group's `types.<T>` entry (and of an API token's `permissions.types.<T>`) decodes the document
+and enforces the `access` arrays only, so one node would show a user what the others hide. `SecurityEntryCapabilityGate.requireEveryPeerCanEnforcePrivileges`
+refuses a write that INTRODUCES a privilege (one the document in force, `RaftHAPlugin.groupsInForce` / `apiTokensInForce`, does not
+already hold at the same place, matched one rule at a time by the keys down to its `privileges` array, a token by its `tokenHash`, and by
+its content, so a rule moved to another type, group or token is new there and a rule dropped from an array is a removal) while any peer
+lacks the token. It is asked with
+`peersMissingCapabilityNow` like the entry-type gate and has **no override**: `arcadedb.ha.securityEntryCapabilityGate` is for a peer that
+cannot be probed, and what it would unlock here is a silent loosening of access, not a halt.
+
+Two decisions in it that a later change must not undo:
+
+- **It gates what a write BRINGS, not the document it travels in.** The documents replicate whole, so a gate on "the document carries a
+  privilege" refused a token revocation, the one operation the escape hatch above exists for, as soon as any token held a rule. A write that
+  brings none (a revocation, a group deletion, a removed privilege, an unrelated edit, a narrower `access` array) leaves a peer that
+  ignores privileges exactly as it was, and is never refused; so urgent tightening never waits for a peer. Introducing a rule waits for
+  the peer, as `ALTER TYPE ... NAME` does. The seed (no fingerprint) is compared with an empty document: it gives everything to a peer
+  that has nothing.
+- **It reads the strict `peersMissingCapabilityNow`, not `peersMissingFramedSection`.** The hold of a peer's last answer through an
+  outage is safe for a framed section, where a build that no longer knows it halts. `PeerCapabilityRegistry.peersMissingFramedSection`
+  says the security entry types keep the strict read, and so does this: a peer replaced by an older build while it was down would
+  enforce less without a sound. `peersWithholdingSecurityEntries` names these peers for the seed while this node's own documents carry
+  a privilege. The same applies to any future setting whose absence on a peer makes it enforce LESS than the others.
+
 ### Negotiation governs what is written next, never what is already committed
 
 This is the boundary of the mechanism, and it is a **downgrade boundary rather than a code one** (#7255). The Raft log is durable: a delta entry committed while every peer was capable stays in it. A node restarted onto a build that predates #7211 replays it through the old `applySchemaEntry`, sees an empty `schemaJson`, applies nothing, logs nothing, and diverges - exactly the failure #6989 and #7219 exist to prevent, arriving from the one direction neither can reach. A node *joining* on an older build installs a snapshot rather than replaying the whole log, so its exposure is narrower: only the entries committed between that snapshot and the leader's next capability round.

@@ -26,6 +26,7 @@ import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.HiddenProperties;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
@@ -73,6 +74,12 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // #10955: set when the properties were loaded from stored content that did not fully decode, so the map lacks what could not be
   // read. Saving such a record would rewrite it without that data: the update is refused instead. Null when nothing was lost
   private   String              undecodableContent;
+  // THE ID (see HiddenProperties) OF THE SET OF PROPERTIES A READ PRIVILEGE HIDES FROM THE USER THIS RECORD WAS MODIFIED FOR, 0 WHEN NONE
+  private   char                hiddenSet;
+  private   boolean             writtenWithRulesLifted;
+
+  /** The mask of the record an {@link #unmasked()} copy stands for: used by {@link #toString()} only, so a message never prints it. */
+  private   char                printMask;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -191,11 +198,23 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
+    if (hiddenSet != 0) {
+      // refused whatever the record holds, so the answer tells nothing about the hidden properties
+      for (final String name : map.keySet())
+        requireNotHidden(name);
+      checkForLazyLoadingProperties();
+    }
+    final Map<String, Object> kept = hiddenSet != 0 ? this.map : null;
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
     this.undecodableContent = null;
     for (final Map.Entry<String, Object> entry : map.entrySet())
       putFromMap(entry.getKey(), entry.getValue());
+    // what the user may not read is not theirs to replace: it stays as it is stored
+    if (kept != null)
+      for (final Map.Entry<String, Object> entry : kept.entrySet())
+        if (HiddenProperties.hides(hiddenSet, entry.getKey()))
+          this.map.put(entry.getKey(), entry.getValue());
 
     dirty = true;
     propertiesAssigned = assignedAfterSave = true;
@@ -205,7 +224,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   @Override
   public Map<String, Object> propertiesAsMap() {
     checkForLazyLoadingProperties();
-    return Collections.unmodifiableMap(map);
+    return Collections.unmodifiableMap(visibleMap());
   }
 
   @Override
@@ -215,7 +234,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     // insertion order — SQL methods keys()/values() rely on this to stay index-aligned, and
     // ImmutableDocument.toMap() already gives this ordering guarantee (#6472).
     final Map<String, Object> result = new LinkedHashMap<>(map.size() + (includeMetadata ? 3 : 0));
-    result.putAll(map);
+    result.putAll(visibleMap());
     if (includeMetadata) {
       result.put(CAT_PROPERTY, "d");
       result.put(TYPE_PROPERTY, type.getName());
@@ -232,7 +251,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   @Override
   public JSONObject toJSON(final boolean includeMetadata) {
     checkForLazyLoadingProperties();
-    final JSONObject result = new JsonSerializer(database).map2json(map, type, includeMetadata);
+    final JSONObject result = new JsonSerializer(database).map2json(visibleMap(), type, includeMetadata);
     if (includeMetadata) {
       result.put(CAT_PROPERTY, "d");
       result.put(TYPE_PROPERTY, type.getName());
@@ -240,6 +259,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
         result.put(RID_PROPERTY, getIdentity().toString());
     }
     return result;
+  }
+
+  /** The map as the user may see it: the whole one unless a mask hides some of it. */
+  private Map<String, Object> visibleMap() {
+    if (hiddenSet == 0)
+      return map;
+    final Map<String, Object> visible = new LinkedHashMap<>(map);
+    HiddenProperties.removeFrom(hiddenSet, visible);
+    return visible;
   }
 
   /**
@@ -252,23 +280,43 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * @see LocalProperty
    */
   public void validate() throws ValidationException {
-    DocumentValidator.validate(this);
+    if (hiddenSet == 0) {
+      DocumentValidator.validate(this);
+      return;
+    }
+    // THE CONSTRAINTS ARE CHECKED ON THE WHOLE CONTENT, NOT ON WHAT THE MASK LEAVES OF IT: the mask is lifted from this very instance
+    // for the check, and not replaced by a copy, because the validator reads what only this instance holds - whether it is dirty, the
+    // buffer it was read with (READONLY compares with it) and the deferral scope opened for it. The messages still keep the hidden
+    // values out, see hidesFromValidationMessage
+    final char mask = hiddenSet;
+    hiddenSet = 0;
+    printMask = mask;
+    try {
+      DocumentValidator.validate(this);
+    } finally {
+      hiddenSet = mask;
+      printMask = 0;
+    }
   }
 
   @Override
   public boolean has(final String propertyName) {
     checkForLazyLoadingProperties();
-    return map.containsKey(propertyName);
+    return map.containsKey(propertyName) && (hiddenSet == 0 || !HiddenProperties.hides(hiddenSet, propertyName));
   }
 
   public Object get(final String propertyName) {
     checkForLazyLoadingProperties();
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, propertyName))
+      return null;
     return map.get(propertyName);
   }
 
   @Override
   public Object getIfPresent(final String propertyName, final Object absentValue) {
     checkForLazyLoadingProperties();
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, propertyName))
+      return absentValue;
     final Object value = map.get(propertyName);
     return value != null || map.containsKey(propertyName) ? value : absentValue;
   }
@@ -544,6 +592,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * {@link #checkPropertyName}, map keys by {@link #putFromMap}.
    */
   private void putProperty(final String name, final Object value) {
+    requireNotHidden(name);
     if (isReservedName(name))
       setMetadata(name, value);
     else
@@ -566,7 +615,17 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       putProperty(name, value);
   }
 
+  /**
+   * A property the mask hides can be neither set nor removed, whether or not the record holds it: accepting a write that leaves the
+   * stored value as it is would tell the user whether a guess was right.
+   */
+  private void requireNotHidden(final String name) {
+    if (hiddenSet != 0 && HiddenProperties.hides(hiddenSet, name))
+      throw new SecurityException("The current user may not change property '" + getTypeName() + "." + name + "'");
+  }
+
   public Object remove(final String name) {
+    requireNotHidden(name);
     checkForLazyLoadingProperties();
     dirty = true;
     propertiesAssigned = assignedAfterSave = true;
@@ -635,6 +694,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     } else {
       int i = 0;
       for (final Map.Entry<String, Object> entry : map.entrySet()) {
+        if (hidesFromValidationMessage(entry.getKey()))
+          continue;
         if (i > 0)
           result.append(',');
 
@@ -713,7 +774,80 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   @Override
   public Set<String> getPropertyNames() {
     checkForLazyLoadingProperties();
-    return Collections.unmodifiableSet(new LinkedHashSet<>(map.keySet()));
+    final Set<String> names = new LinkedHashSet<>(map.keySet());
+    if (hiddenSet != 0)
+      names.removeIf(name -> HiddenProperties.hides(hiddenSet, name));
+    return Collections.unmodifiableSet(names);
+  }
+
+  /**
+   * Installs the {@link HiddenProperties} id of the mask of the properties the user this record was read for may not read (0 for
+   * none), see {@code ImmutableDocument.setHiddenSet}. The properties stay in the record, which is saved with them, and are hidden
+   * from every accessor, so a hidden value is neither returned by a statement that updates the record nor copied by one into a
+   * property the user can read. The engine's own consumers of the content (serialization, indexes, validation) read it through
+   * {@link #propertiesAsMapForStorage()} and {@link #unmasked()}.
+   */
+  void setHiddenSet(final char hiddenSet) {
+    this.hiddenSet = hiddenSet;
+  }
+
+  /**
+   * Whether the engine wrote this record, as it sits in the transaction's cache, with the read rules of the bound user lifted (see
+   * {@code SecurityHelper.suspendReadPolicy}): a rewrite of something the user may not be allowed to read, which the read path must
+   * judge when it serves the record back, where the rules judge a record the user wrote itself when it was written.
+   */
+  boolean isWrittenWithRulesLifted() {
+    return writtenWithRulesLifted;
+  }
+
+  void setWrittenWithRulesLifted(final boolean writtenWithRulesLifted) {
+    this.writtenWithRulesLifted = writtenWithRulesLifted;
+  }
+
+  public boolean hasHiddenProperties() {
+    return hiddenSet != 0;
+  }
+
+  /** The whole content, hidden properties included: for the engine's own writers, never for a caller on behalf of a user. */
+  public Map<String, Object> propertiesAsMapForStorage() {
+    checkForLazyLoadingProperties();
+    return Collections.unmodifiableMap(map);
+  }
+
+  /** {@code propertyName} of the whole content, whatever the mask hides. */
+  boolean storedHas(final String propertyName) {
+    checkForLazyLoadingProperties();
+    return map.containsKey(propertyName);
+  }
+
+  /** The value of {@code propertyName} in the whole content, whatever the mask hides. */
+  Object storedGet(final String propertyName) {
+    checkForLazyLoadingProperties();
+    return map.get(propertyName);
+  }
+
+  /**
+   * This record when no mask hides any of its properties, otherwise a copy that holds the whole content and answers every property:
+   * what the engine's own consumers of the content (indexes, validation) are given in place of a masked record.
+   */
+  public MutableDocument unmasked() {
+    if (hiddenSet == 0)
+      return this;
+    checkForLazyLoadingProperties();
+    final MutableDocument copy = newUnmaskedShell();
+    copy.map = new LinkedHashMap<>(map);
+    copy.printMask = hiddenSet;
+    return copy;
+  }
+
+  /** True when a mask hides the property from the user this record (or the record an {@link #unmasked()} copy stands for) was read for. */
+  boolean hidesFromValidationMessage(final String name) {
+    return hiddenSet != 0 && HiddenProperties.hides(hiddenSet, name) || printMask != 0 && HiddenProperties.hides(printMask, name);
+  }
+
+  /** An empty record of this kind, with the identity {@link #unmasked()} gives its copy; an edge keeps its endpoints, which key indexes. */
+  protected MutableDocument newUnmaskedShell() {
+    return new MutableDocument(database, type, rid);
   }
 
   public MutableDocument modify() {

@@ -31,6 +31,7 @@ import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -196,6 +197,8 @@ public class RefactorCloneNodesWithRelationships implements CypherProcedure {
     final Vertex newOutVertex = cloneOf.containsKey(originalOut) ? cloneOf.get(originalOut) : originalOut.asVertex(true);
     final Identifiable newInTarget = cloneOf.containsKey(originalIn) ? cloneOf.get(originalIn) : originalIn;
 
+    // A COPY WOULD DROP THE PROPERTIES THE USER MAY NOT READ: REFUSED BEFORE ANYTHING IS CREATED
+    SecurityHelper.requireFullyReadable(edge, "clone an edge");
     // CREATED WITH ITS PROPERTIES IN ONE SAVE: A SAVE WITHOUT THEM REFUSED A MANDATORY ONE (issue #15443)
     newOutVertex.newEdge(edge.getTypeName(), newInTarget, edge.propertiesAsMap());
   }

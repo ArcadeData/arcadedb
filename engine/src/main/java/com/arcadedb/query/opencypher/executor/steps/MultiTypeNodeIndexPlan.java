@@ -296,6 +296,10 @@ public final class MultiTypeNodeIndexPlan {
   public void checkReadable(final DatabaseInternal database) {
     for (final DocumentType type : seekedTypes)
       SecurityHelper.checkAccessOnType(database, type, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    // A SEEK ANSWERS FROM THE STORED KEYS: IT IS REFUSED OVER A PROPERTY A READ RULE MAY HIDE
+    for (final Part part : parts)
+      if (part.index() != null)
+        SecurityHelper.checkIndexKeysReadable(database, part.index());
   }
 
   /**

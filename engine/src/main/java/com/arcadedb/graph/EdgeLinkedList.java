@@ -280,7 +280,15 @@ public class EdgeLinkedList {
    * chunk of it that cannot be loaded escapes as it does from every walk.
    */
   Iterator<RID> wholeEntryRidIterator() {
-    return entryRidIterator();
+    return rawEntryRidIterator();
+  }
+
+  /**
+   * {@link #entryRidIterator} over every entry of the stored list, whatever a read rule hides from the user: for the engine's own
+   * bookkeeping (the length of a list, which end of a pair is the shorter), never for an answer a user sees.
+   */
+  EdgeEntryRIDIterator rawEntryRidIterator() {
+    return new RIDIterator(lastSegment, false);
   }
 
   /**

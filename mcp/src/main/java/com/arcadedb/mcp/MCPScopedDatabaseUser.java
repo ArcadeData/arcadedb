@@ -19,6 +19,7 @@
 package com.arcadedb.mcp;
 
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.TypeAccessPolicy;
 
 /**
  * The database principal an MCP tool runs as: the caller's own, narrowed by the MCP configuration of the database. The
@@ -69,6 +70,21 @@ public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
   @Override
   public boolean requestAccessOnType(final String typeName, final ACCESS access) {
     return delegate.requestAccessOnType(typeName, access);
+  }
+
+  @Override
+  public TypeAccessPolicy getAccessPolicy(final int fileId) {
+    return delegate.getAccessPolicy(fileId);
+  }
+
+  @Override
+  public boolean hasRecordReadPolicies() {
+    return delegate.hasRecordReadPolicies();
+  }
+
+  @Override
+  public boolean hasRecordReadRules() {
+    return delegate.hasRecordReadRules();
   }
 
   @Override

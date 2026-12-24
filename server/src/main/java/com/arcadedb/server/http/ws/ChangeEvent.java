@@ -19,8 +19,10 @@
 package com.arcadedb.server.http.ws;
 
 import com.arcadedb.database.Record;
+import com.arcadedb.security.PropertyMask;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.Locale;
 
 public class ChangeEvent {
@@ -46,6 +48,19 @@ public class ChangeEvent {
     final var jsonObject = new JSONObject();
     jsonObject.put("changeType", this.type.toString().toLowerCase(Locale.ENGLISH));
     jsonObject.put("record", this.record.toJSON(true));
+    jsonObject.put("database", this.record.getDatabase().getName());
+    return jsonObject.toString();
+  }
+
+  /** The event as {@link #toJSON()} serializes it, without the properties {@code mask} hides. */
+  public String toJSON(final PropertyMask mask) {
+    final JSONObject content = this.record.toJSON(true);
+    for (final String name : new ArrayList<>(content.keySet()))
+      if (!name.startsWith("@") && mask.hides(name))
+        content.remove(name);
+    final var jsonObject = new JSONObject();
+    jsonObject.put("changeType", this.type.toString().toLowerCase(Locale.ENGLISH));
+    jsonObject.put("record", content);
     jsonObject.put("database", this.record.getDatabase().getName());
     return jsonObject.toString();
   }

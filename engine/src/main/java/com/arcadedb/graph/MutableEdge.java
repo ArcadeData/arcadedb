@@ -75,6 +75,12 @@ public class MutableEdge extends MutableDocument implements Edge {
     init();
   }
 
+  @Override
+  protected MutableDocument newUnmaskedShell() {
+    return new MutableEdge(database, (EdgeType) type, rid, out, in);
+  }
+
+  @Override
   public MutableEdge modify() {
     return this;
   }

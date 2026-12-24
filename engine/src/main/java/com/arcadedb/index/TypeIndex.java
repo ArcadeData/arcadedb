@@ -648,6 +648,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     return getFirstUnderlyingIndex().getMostRecentFileName();
   }
 
+  /** The database the index belongs to. */
+  public DatabaseInternal getDatabase() {
+    return (DatabaseInternal) type.getSchema().getEmbedded().getDatabase();
+  }
+
   @Override
   public Schema.INDEX_TYPE getType() {
     checkIsValid();

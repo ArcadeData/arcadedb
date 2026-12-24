@@ -154,9 +154,18 @@ public class DocumentIndexer {
   }
 
   /**
+   * The record an index is maintained from: all of its content. A record modified for a user who may not read some of its properties
+   * answers them as absent, which would take their entries out of the indexes on the next save.
+   */
+  private static Document wholeContent(final Document document) {
+    return document instanceof MutableDocument mutable ? mutable.unmasked() : document;
+  }
+
+  /**
    * Expands a document into the same logical keys used by normal index maintenance without mutating the index.
    */
-  public void forEachIndexKey(final Index entry, final Document record, final Consumer<Object[]> keyConsumer) {
+  public void forEachIndexKey(final Index entry, final Document masked, final Consumer<Object[]> keyConsumer) {
+    final Document record = wholeContent(masked);
     final List<String> keyNames = entry.getPropertyNames();
 
     // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
@@ -656,7 +665,8 @@ public class DocumentIndexer {
    * or the buffer, since the reconciliation did not touch them. Nothing is recorded for a record the transaction did not
    * write: its buffer is its pending state.
    */
-  public void snapshotAfterBuild(final TransactionContext tx, final Document pending, final IndexInternal built) {
+  public void snapshotAfterBuild(final TransactionContext tx, final Document maskedPending, final IndexInternal built) {
+    final Document pending = wholeContent(maskedPending);
     final RID rid = pending.getIdentity();
     if (rid == null || tx.getWrittenRecord(rid) == null || !isMaintainedInTransaction(built))
       return;
@@ -815,7 +825,9 @@ public class DocumentIndexer {
    *     the root property read directly by the list delta logic. Container values are shallow-copied (embedded
    *     documents detached) so the snapshot cannot alias state the caller later mutates in place.
    */
-  public Document updateDocument(final Document originalRecord, final Document modifiedRecord, final List<IndexInternal> involved) {
+  public Document updateDocument(final Document maskedOriginal, final Document maskedModified, final List<IndexInternal> involved) {
+    final Document originalRecord = wholeContent(maskedOriginal);
+    final Document modifiedRecord = wholeContent(maskedModified);
     if (involved == null || involved.isEmpty())
       return null;
     final List<IndexInternal> indexes = maintainedInTransaction(involved);
@@ -1051,7 +1063,8 @@ public class DocumentIndexer {
       updateDocumentInTransaction(tx, document, indexes);
   }
 
-  public void deleteDocument(final Document record) {
+  public void deleteDocument(final Document masked) {
+    final Document record = wholeContent(masked);
     if (record.getIdentity() == null)
       // RECORD IS NOT PERSISTENT
       return;

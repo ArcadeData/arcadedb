@@ -59,6 +59,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -518,11 +519,18 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     final DatabaseInternal database = context.getDatabase();
     final Schema schema = database.getSchema();
     for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks)
-      SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(seek.edgeType()));
+      checkSeekReadable(database, schema, seek);
     for (final String label : sourceFilter.labels())
       SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(label));
     for (final String label : targetFilter.labels())
       SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(label));
+  }
+
+  /** The seek of one edge type reads its index from the stored keys: see {@link SecurityHelper#checkPropertiesReadable}. */
+  private static void checkSeekReadable(final DatabaseInternal database, final Schema schema, final EdgeIndexSeedPlanner.TypeSeek seek) {
+    final DocumentType type = schema.getTypeOrNull(seek.edgeType());
+    SecurityHelper.checkReadOnTypeAndSubTypes(database, type);
+    SecurityHelper.checkPropertiesReadable(database, type, List.of(seek.propertyNames()));
   }
 
   /**

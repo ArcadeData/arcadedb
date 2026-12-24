@@ -30,6 +30,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.IntHashSet;
 
@@ -603,6 +604,7 @@ public abstract class IndexBuilder<T extends Index> {
    */
   static void buildCreatedIndex(final DatabaseInternal database, final Index index, final int batchSize,
       final boolean sharesCallerTransaction, final Index.BuildIndexCallback callback) {
+    SecurityHelper.requireUnfilteredIndexBuild(database);
     final IndexInternal internal = (IndexInternal) index;
     if (!internal.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.UNAVAILABLE },
         IndexInternal.INDEX_STATUS.AVAILABLE))

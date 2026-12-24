@@ -531,7 +531,7 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
    */
   private static LSMVectorIndex[] deferredRecordReads(final BasicDatabase db, final List<LSMVectorIndex> vectorIndexes) {
     if (!(db instanceof DatabaseInternal database) || !(database.getEvents() instanceof RecordEventsRegistry events)
-        || events.hasBeforeReadListeners() || events.hasAfterReadListeners())
+        || events.hasBeforeReadListeners() || events.hasAfterReadListeners() || SecurityHelper.hasFineGrainedReadRules(database))
       return null;
 
     LSMVectorIndex[] deferring = null;

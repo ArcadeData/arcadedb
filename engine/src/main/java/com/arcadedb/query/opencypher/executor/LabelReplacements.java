@@ -49,6 +49,7 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
@@ -712,6 +713,11 @@ public final class LabelReplacements {
     final RID originalRid = vertex.getIdentity();
     final String originalTypeName = vertex.getTypeName();
 
+    // THE ORIGINAL IS DELETED WITH ALL ITS RELATIONSHIPS AND REBUILT FROM WHAT THE USER READS: A HIDDEN PROPERTY OR RELATIONSHIP
+    // WOULD BE LOST
+    SecurityHelper.requireFullyReadable(vertex, "change the label of a vertex");
+    ((DatabaseInternal) database).getGraphEngine().requireEveryEdgeReadable(vertex, "change the label of a vertex");
+
     final int limit = database.getConfiguration().getValueAsInteger(GlobalConfiguration.OPENCYPHER_LABEL_WRITE_DEGREE_LIMIT);
     if (limit > 0) {
       final long degree = countEdgesToMigrate(vertex, originalRid);
@@ -1029,6 +1035,8 @@ public final class LabelReplacements {
    * record names (issue #12247) instead of the one it is re-attached to.
    */
   private static Object[] propertiesOf(final Edge edge) {
+    // THE EDGE IS RE-CREATED FROM THIS COPY AND THE ORIGINAL DELETED: A HIDDEN PROPERTY WOULD BE LOST
+    SecurityHelper.requireFullyReadable(edge, "change the label of a vertex");
     final Set<String> names = edge.getPropertyNames();
     if (names.isEmpty())
       return NO_PROPERTIES;

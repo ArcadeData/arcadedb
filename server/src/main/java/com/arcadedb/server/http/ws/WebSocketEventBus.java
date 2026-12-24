@@ -20,10 +20,15 @@ package com.arcadedb.server.http.ws;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Record;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.security.PropertyMask;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.TypeAccessPolicy;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.security.ServerSecurity;
@@ -39,6 +44,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.IntFunction;
 import java.util.logging.Level;
 
 public class WebSocketEventBus {
@@ -226,8 +232,9 @@ public class WebSocketEventBus {
         GlobalConfiguration.SERVER_WS_EVENT_BUS_MAX_PENDING_BYTES.getValueAsLong();
 
     // A single callback shared by every subscriber of this event: onError reads the failing channel from its argument,
-    // so there is no need to allocate a new callback per subscriber per event.
-    final WebSocketCallback<Void> callback = new WebSocketCallback<>() {
+    // so there is no need to allocate a new callback per subscriber per event. A subscriber whose rules change the payload
+    // gets one of its own, as the frame it releases is another size.
+    final IntFunction<WebSocketCallback<Void>> callbackFor = size -> new WebSocketCallback<>() {
       @Override
       public void complete(final WebSocketChannel webSocketChannel, final Void unused) {
         releasePending(webSocketChannel);
@@ -256,9 +263,10 @@ public class WebSocketEventBus {
         // outstanding bytes die with it.
         final var subscription = databaseSubscribers.get((UUID) webSocketChannel.getAttribute(CHANNEL_ID));
         if (subscription != null)
-          subscription.releasePending(messageSize);
+          subscription.releasePending(size);
       }
     };
+    final WebSocketCallback<Void> callback = callbackFor.apply(messageSize);
 
     databaseSubscribers.forEach((channelId, subscription) -> {
       try {
@@ -282,7 +290,22 @@ public class WebSocketEventBus {
         if (delivery == Delivery.SKIP)
           return;
 
-        if (!subscription.reservePending(messageSize, maxPendingBytes)) {
+        // A subscriber with record or property read rules is sent what its rules let it read, not the shared serialization
+        String payload = json;
+        int payloadSize = messageSize;
+        WebSocketCallback<Void> payloadCallback = callback;
+        if (delivery == Delivery.RESTRICTED) {
+          payload = restrictedPayload(subscription, event, recordDatabase, bucketId, json);
+          if (payload == null)
+            return;
+          // String.equals answers the shared instance by identity, so this costs nothing when no rule applied
+          if (!payload.equals(json)) {
+            payloadSize = WebSocketFrameSender.utf8Length(payload);
+            payloadCallback = callbackFor.apply(payloadSize);
+          }
+        }
+
+        if (!subscription.reservePending(payloadSize, maxPendingBytes)) {
           LogManager.instance().log(this, Level.WARNING,
               "Evicting slow change-stream subscriber %s on database '%s': more than %d bytes are still outstanding "
                   + "towards it. Raise " + GlobalConfiguration.SERVER_WS_EVENT_BUS_MAX_PENDING_BYTES.getKey()
@@ -293,11 +316,11 @@ public class WebSocketEventBus {
         }
 
         try {
-          WebSocketFrameSender.send(subscription.getChannel(), json, callback);
+          WebSocketFrameSender.send(subscription.getChannel(), payload, payloadCallback);
         } catch (final Exception e) {
           // The frame never reached Undertow, so nothing is outstanding: give the reservation back rather than let
           // a channel that fails synchronously look like a slow consumer.
-          subscription.releasePending(messageSize);
+          subscription.releasePending(payloadSize);
           throw e;
         }
       } catch (final Exception e) {
@@ -340,8 +363,10 @@ public class WebSocketEventBus {
 
   /** What one change is to do for one subscriber. */
   private enum Delivery {
-    /** The change is sent. */
+    /** The change is sent as serialized once for every subscriber. */
     SEND,
+    /** The subscriber holds record or property read rules: the change is sent, or not, and reshaped, by what they let it read. */
+    RESTRICTED,
     /** The change is passed over, the subscription stays: the subscriber may not read the type of the record. */
     SKIP,
     /** The subscription is closed: the subscriber may no longer read the database at all. */
@@ -380,12 +405,71 @@ public class WebSocketEventBus {
 
     // A negative bucket id is a record with no identity, so no bucket to look a grant up for: it is passed over, not sent
     try {
-      return bucketId >= 0 && current.getDatabaseUser(database).requestAccessOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD) ?
-          Delivery.SEND :
-          Delivery.SKIP;
+      if (bucketId < 0)
+        return Delivery.SKIP;
+      final SecurityDatabaseUser user = current.getDatabaseUser(database);
+      if (!user.requestAccessOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return Delivery.SKIP;
+      return user.hasRecordReadPolicies() ? Delivery.RESTRICTED : Delivery.SEND;
     } catch (final ServerSecurityException e) {
       // The grants are being rebuilt: this change is passed over rather than sent on a map that is not complete
       return Delivery.SKIP;
+    }
+  }
+
+  /**
+   * What the subscriber of {@code subscription} may be sent of {@code event}, given the record and property read rules of its
+   * group: {@code shared} (the serialization every subscriber without rules gets) when none applies to this record, a
+   * serialization without the properties its mask hides, or null when the change is to be passed over.
+   * <p>
+   * Passed over: a record the rules do not let the subscriber read, and an edge with an endpoint of a type that carries a record
+   * read rule for it. Whether the far vertex is readable is a question about a record this thread does not load (the watcher
+   * thread has no user bound and must not read the database), so the edge is withheld whenever it could be hidden.
+   * <p>
+   * The record of the event carries its own content, so the rules are evaluated on it without a database read.
+   */
+  private String restrictedPayload(final EventWatcherSubscription subscription, final ChangeEvent event, final Database database,
+      final int bucketId, final String shared) {
+    try {
+      final ServerSecurityUser current = revalidatedUser(subscription.getChannel());
+      // RESTRICTED WAS DECIDED FOR A PRINCIPAL: ONE THAT CANNOT BE RESOLVED NOW GETS NOTHING, NOT THE UNFILTERED PAYLOAD
+      if (current == null)
+        return null;
+      final SecurityDatabaseUser user = current.getDatabaseUser(database);
+
+      final Record record = event.getRecord();
+      if (record instanceof Edge edge)
+        for (final RID endpoint : new RID[] { edge.getOut(), edge.getIn() }) {
+          final TypeAccessPolicy endpointPolicy = endpoint != null ? user.getAccessPolicy(endpoint.getBucketId()) : null;
+          if (endpointPolicy != null && endpointPolicy.hasRecordReadRules())
+            return null;
+        }
+
+      final TypeAccessPolicy policy = user.getAccessPolicy(bucketId);
+      if (policy == null || !(record instanceof Document document))
+        return shared;
+      if (!policy.canRead(document))
+        return null;
+
+      final PropertyMask mask = policy.maskOf(document);
+      if (mask == null)
+        return shared;
+      boolean hidesAny = false;
+      for (final String name : document.getPropertyNames())
+        if (mask.hides(name)) {
+          hidesAny = true;
+          break;
+        }
+      if (!hidesAny)
+        return shared;
+      return event.toJSON(mask);
+    } catch (final ServerSecurityException e) {
+      // The grants are being rebuilt: this change is passed over rather than sent on a state that is not complete
+      return null;
+    } catch (final RuntimeException e) {
+      // A rule that cannot be evaluated on this record fails closed
+      LogManager.instance().log(this, Level.WARNING, "Error while applying the read rules to a change event, it is not sent", e);
+      return null;
     }
   }
 

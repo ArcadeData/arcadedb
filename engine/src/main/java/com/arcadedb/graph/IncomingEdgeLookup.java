@@ -349,6 +349,10 @@ public final class IncomingEdgeLookup {
       return Collections.emptyList();
 
     final String[] names = types.toArray(new String[0]);
+    // A FILTERED VIEW NEVER POPULATES NOR READS THE TRANSACTION'S DELETE LOOKUP: THE SNAPSHOTS IT HOLDS ARE REUSED BY WHATEVER VIEW
+    // ASKS NEXT, AND A STORED-GRAPH CHECK READING A RESTRICTED USER'S SNAPSHOT WOULD MISS THE VERY EDGE IT LOOKS FOR
+    if (SecurityHelper.hasFineGrainedReadRules(database))
+      return Snapshot.scanEdgesInto(database, names, target);
     final UnidirectionalEdgeChanges changes = tx != null ? tx.getUnidirectionalEdgeChanges() : null;
     if (changes != null && !changes.isDeleteLookupTooLarge()) {
       try {

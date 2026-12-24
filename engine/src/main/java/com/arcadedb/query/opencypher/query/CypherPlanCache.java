@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.query;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.MostUsedCache;
 
 import java.util.Collections;
@@ -87,7 +88,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan get(final String query) {
-    return cache.get(query);
+    return cache.get(SecurityHelper.planCacheKey(database, query));
   }
 
   /**
@@ -97,7 +98,7 @@ public class CypherPlanCache {
    * @return the cached PhysicalPlan, or null if not in cache
    */
   public PhysicalPlan getWithoutViews(final String query) {
-    return cache.get(new WithoutViews(query));
+    return cache.get(new WithoutViews(SecurityHelper.planCacheKey(database, query)));
   }
 
   /**
@@ -114,7 +115,8 @@ public class CypherPlanCache {
    * @param planningEpoch the {@link #getInvalidationEpoch()} read before planning began
    */
   public void put(final String query, final PhysicalPlan plan, final long planningEpoch) {
-    putPlan(query, plan, planningEpoch);
+    // the key first, outside the monitor: it reads the user's permissions, which a DDL holding the database lock can be rebuilding
+    putPlan(SecurityHelper.planCacheKey(database, query), plan, planningEpoch);
   }
 
   /**
@@ -122,7 +124,7 @@ public class CypherPlanCache {
    * {@link #getWithoutViews} returns it. It counts towards the size of the cache as any other plan.
    */
   public void putWithoutViews(final String query, final PhysicalPlan plan, final long planningEpoch) {
-    putPlan(new WithoutViews(query), plan, planningEpoch);
+    putPlan(new WithoutViews(SecurityHelper.planCacheKey(database, query)), plan, planningEpoch);
   }
 
   private synchronized void putPlan(final Object key, final PhysicalPlan plan, final long planningEpoch) {
@@ -138,7 +140,7 @@ public class CypherPlanCache {
    * @return true if a plan for this query is cached
    */
   public boolean contains(final String query) {
-    return cache.containsKey(query);
+    return cache.containsKey(SecurityHelper.planCacheKey(database, query));
   }
 
   /**

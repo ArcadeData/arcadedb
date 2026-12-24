@@ -95,6 +95,36 @@ class SecurityDefinitionCheckTest {
   }
 
   @Test
+  void wellFormedPrivilegesAreAcceptedInAGroupAndInATokenAlike() {
+    final String privileges = "[{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"secret\",\"operator\":\"=\","
+        + "\"value\":true}},{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\"]}]";
+
+    assertThat(SecurityDefinitionCheck.groupProblem(
+        new JSONObject("{\"types\":{\"D\":{\"access\":[\"readRecord\"],\"privileges\":" + privileges + "}}}"))).isNull();
+    assertThat(SecurityDefinitionCheck.tokenPermissionsProblem(
+        new JSONObject("{\"types\":{\"D\":{\"access\":[\"readRecord\"],\"privileges\":" + privileges + "}}}"))).isNull();
+    // none at all, and null, are the plain access entry
+    assertThat(SecurityDefinitionCheck.groupProblem(
+        new JSONObject("{\"types\":{\"D\":{\"access\":[\"readRecord\"],\"privileges\":[]}}}"))).isNull();
+    assertThat(SecurityDefinitionCheck.groupProblem(
+        new JSONObject("{\"types\":{\"D\":{\"access\":[\"readRecord\"],\"privileges\":null}}}"))).isNull();
+  }
+
+  /** A privilege the policy compiler cannot read would make its type entry grant nothing once stored, so it is refused where it is stored. */
+  @Test
+  void malformedPrivilegesAreRefusedInAGroupAndInATokenAlike() {
+    for (final String privileges : new String[] { "\"deny\"", "[\"deny\"]", "[{\"effect\":\"deny\",\"action\":\"explode\"}]",
+        "[{\"effect\":\"maybe\",\"action\":\"readRecord\"}]", "[{\"effect\":\"grant\",\"action\":\"deleteRecord\"}]",
+        "[{\"effect\":\"deny\",\"action\":\"readProperty\"}]",
+        "[{\"effect\":\"deny\",\"action\":\"readRecord\",\"where\":{\"property\":\"a\",\"operator\":\"~\",\"value\":1}}]" }) {
+      final String entry = "{\"types\":{\"D\":{\"access\":[\"readRecord\"],\"privileges\":" + privileges + "}}}";
+      assertThat(SecurityDefinitionCheck.groupProblem(new JSONObject(entry))).as("group %s", privileges).contains("types.D.privileges");
+      assertThat(SecurityDefinitionCheck.tokenPermissionsProblem(new JSONObject(entry))).as("token %s", privileges)
+          .contains("permissions.types.D.privileges");
+    }
+  }
+
+  @Test
   void readableTokenPermissionsAreAccepted() {
     for (final String permissions : new String[] { "{}", "{\"types\":{},\"database\":[]}",
         "{\"types\":{\"*\":{\"access\":[\"readRecord\"]}},\"database\":[\"updateSchema\",\"updateSecurity\","
