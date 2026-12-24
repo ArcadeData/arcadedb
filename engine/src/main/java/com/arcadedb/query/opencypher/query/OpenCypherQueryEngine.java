@@ -890,20 +890,28 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
   /**
    * Plans a statement, from the plan cache when {@code queryString} is its key and the statement may use the cache (a bulk text
-   * has no key, and nothing is cached for EXPLAIN, PROFILE or while a view is withheld).
+   * has no key, and nothing is cached for EXPLAIN, PROFILE or a user a view is withheld from).
    */
   private CypherExecutionPlan planStatement(final String queryString, final CypherStatement statement,
       final ContextConfiguration configuration, final Map<String, Object> parameters, final DatabaseInternal execDb, final boolean explain,
       final boolean profile) {
     final CypherExecutionPlan plan;
-    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
-    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
-    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not.
-    // And for a statement planned without the key indexes (issue #15397): a cached plan may read one, a plan built now reads none
-    if (!explain && !profile && queryString != null && !WithoutKeyIndexes.isActive() && !GraphTraversalProviderRegistry.isWithheld(execDb)
-        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
-      // Only use plan cache for normal execution (not explain/profile)
-      final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
+    // Only use plan cache for normal execution (not explain/profile). Nor for a statement planned without the key indexes (issue
+    // #15397): a cached plan may read one, a plan built now reads none
+    final boolean cacheable = !explain && !profile && queryString != null && !WithoutKeyIndexes.isActive();
+    // planningEpoch is read before planning begins so put() can detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated
+    // the cache concurrently with this planning and skip caching a plan already built against stale schema/index state (issue
+    // #6671). And before the views are asked for: registering one invalidates the cache too
+    final CypherPlanCache planCache = database.getCypherPlanCache();
+    final long planningEpoch = planCache.getInvalidationEpoch();
+    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would read past those
+    // changes, and a plan built now carries none, whoever the user is. Its plans are cached apart, for such transactions only
+    // (issue #15852)
+    final boolean withoutViews = cacheable && GraphTraversalProviderRegistry.isAnyProviderWithheld(execDb);
+    // Nor is the cache used for a user a view is withheld from because the user may not read all it holds: a cached plan may carry
+    // it, and a plan built now does not
+    if (cacheable && (withoutViews || !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb))) {
+      final PhysicalPlan physicalPlan = withoutViews ? planCache.getWithoutViews(queryString) : planCache.get(queryString);
       // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
       // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache. A
       // plan estimated over the vertex types a user may read is neither reused for nor cached from a user who may not read them all
@@ -915,10 +923,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         plan = new CypherExecutionPlan(
             execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
       } else {
-        // Create new plan from scratch and cache it. planningEpoch is read before planning begins so put() can
-        // detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated the cache concurrently with this
-        // planning and skip caching a plan already built against stale schema/index state (issue #6671).
-        final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
+        // Create new plan from scratch and cache it, unless the cache was invalidated since planningEpoch
         final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
             EXPRESSION_EVALUATOR, queryString);
         try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
@@ -927,12 +932,15 @@ public class OpenCypherQueryEngine implements QueryEngine {
           // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
           if (plan.getPhysicalPlan() != null && plan.getPhysicalPlan().isSharedWithCurrentUser(execDb)) {
             plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
-            database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
+            if (withoutViews)
+              planCache.putWithoutViews(queryString, plan.getPhysicalPlan(), planningEpoch);
+            else
+              planCache.put(queryString, plan.getPhysicalPlan(), planningEpoch);
           }
         }
       }
     } else {
-      // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
+      // explain/profile mode, a bulk text (no key), or a view withheld from the user: always create new plan without caching
       final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
           EXPRESSION_EVALUATOR, queryString);
       plan = planner.createExecutionPlan(configuration);
@@ -1667,8 +1675,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * schema (issue #15506). The declaration check of the retype accepts any value the new type can convert ({@code 86400} for a
    * DURATION, {@code '12'} for an INTEGER), but nothing rewrites the stored value: the record would keep a value its own
    * constraint answers false for ({@code n.d IS :: DURATION}). So every stored value is read as Cypher will read it once the
-   * constraint is in place and asked {@code IS :: type}, in one scan of the type. Nothing is scanned when the constraint changes
-   * nothing: every property already declared as it asks (and, for a vector, already bounded), as an IF NOT EXISTS re-run is.
+   * constraint is in place and asked {@code IS :: type}, in one scan of the type. A FLOAT32 or a decimal is a FLOAT to Cypher, but the
+   * DOUBLE the constraint declares would key it unlike a scan compares it, so it is refused as CREATE PROPERTY refuses it (#15826).
+   * Nothing is scanned when the constraint changes nothing: every property already declared as it asks (and, for a vector, already
+   * bounded), as an IF NOT EXISTS re-run is.
    */
   private void requireStoredValuesConform(final DocumentType type, final String[] propertyNames, final CypherTypeName cypherType,
       final DeclaredType target) {
@@ -1676,6 +1686,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final Type[] declaredAfter = new Type[propertyNames.length];
     // the declaration the records of the type resolve now, which the new one shadows or replaces
     final Property[] resolvedNow = new Property[propertyNames.length];
+    final boolean[] redeclared = new boolean[propertyNames.length];
     boolean changes = false;
     for (int i = 0; i < propertyNames.length; i++) {
       final Property existing = type.getPropertyIfExists(propertyNames[i]);
@@ -1683,6 +1694,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (!satisfied || (target.isVector() && existing.getMin() == null && existing.getMax() == null))
         changes = true;
       declaredAfter[i] = satisfied ? existing.getType() : target.type();
+      redeclared[i] = !satisfied;
       resolvedNow[i] = type.getPolymorphicPropertyIfExists(propertyNames[i]);
     }
     if (!changes)
@@ -1697,10 +1709,18 @@ public class OpenCypherQueryEngine implements QueryEngine {
         final String propertyName = propertyNames[i];
         // a record of a sub type that declares the property itself keeps reading it through that declaration
         final Property own = recordType != null ? recordType.getPolymorphicPropertyIfExists(propertyName) : null;
-        final Type declared = own == null || own == resolvedNow[i] ? declaredAfter[i] : own.getType();
+        final boolean governed = own == null || own == resolvedNow[i];
+        final Type declared = governed ? declaredAfter[i] : own.getType();
         final Object value = TemporalUtil.convertFromStorage(document, propertyName, declared);
-        if (value == null || IsTypedExpression.conforms(value, cypherType))
+        if (value == null)
           continue;
+        if (IsTypedExpression.conforms(value, cypherType)) {
+          if (governed && redeclared[i] && DocumentValidator.comparesUnlikeItsKey(declared, value))
+            throw new ValidationException(ValidationException.Kind.TYPE,
+                "Cannot require " + type.getName() + "." + propertyName + " IS :: " + cypherType + ": in record "
+                    + document.getIdentity() + " " + DocumentValidator.describeUnlikeItsKey(document, propertyName, declared, value));
+          continue;
+        }
 
         // A stored record that violates the constraint is refused as CREATE PROPERTY and ALTER PROPERTY refuse one, with the kind
         // of the constraint it violates (#12436, #12809)

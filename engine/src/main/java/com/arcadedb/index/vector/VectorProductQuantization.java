@@ -266,7 +266,7 @@ final class VectorProductQuantization {
    *                   code can be carried over
    */
   PQEncoding encodeProductQuantization(final RandomAccessVectorValues vectors, final int[] ordinalMap) {
-    final ForkJoinPool pool = index.getOrCreateGraphBuildPool();
+    final ForkJoinPool pool = index.graphBuilder().getOrCreateGraphBuildPool();
     final int pqSubspaces = resolvePQSubspaces();
     final int count = vectors.size();
 

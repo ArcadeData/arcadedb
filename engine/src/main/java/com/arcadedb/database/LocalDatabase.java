@@ -41,6 +41,7 @@ import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PageVersionReservations;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.WALFileFactory;
@@ -240,6 +241,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /** The indexes whose compaction gave up because another thread had the exclusive lock, see {@link #retryCompaction}. */
   private final        Queue<IndexInternal> refusedCompactions = new ConcurrentLinkedQueue<>();
+  /** The indexes a commit found due for a compaction that could not be scheduled, see {@link #postponeCompaction}. */
+  private final        Set<IndexInternal>   postponedCompactions = ConcurrentHashMap.newKeySet();
   /** Set on the thread whose index compaction an HA leader deferred for a recording session in progress, see {@link #deferCompactionToTheSessionEnd}. */
   private final        ThreadLocal<Boolean> compactionDeferredToTheSessionEnd = new ThreadLocal<>();
 
@@ -4014,6 +4017,40 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Keeps an index whose compaction found the queue of the workers full, or the page flushing suspended by a backup (issue #15871): a
+   * worker asks again with {@link #schedulePostponedCompactions()} when it has nothing to do.
+   */
+  public void postponeCompaction(final IndexInternal index) {
+    postponedCompactions.add(index);
+  }
+
+  /**
+   * Schedules the compactions that had no room in the queue of the workers, or met a suspended flush, when that is over. Called by an idle
+   * worker of the asynchronous executor. A postponed index decides again whether it is due, as after a commit: it can have been compacted
+   * meanwhile.
+   */
+  public void schedulePostponedCompactions() {
+    if ((postponedCompactions.isEmpty() && refusedCompactions.isEmpty()) || getPageManager().isPageFlushingSuspended(this))
+      return;
+
+    // Not while a writer has the exclusive lock: the swap would be refused again
+    if (!refusedCompactions.isEmpty() && tryReadLock()) {
+      releaseReadLock();
+      scheduleRefusedCompactions();
+    }
+
+    for (final IndexInternal index : postponedCompactions)
+      if (postponedCompactions.remove(index))
+        try {
+          if (index.isValid())
+            index.getComponent().onAfterCommit();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.FINE, "Cannot schedule the postponed compaction of index '%s': %s", null, index.getName(),
+              e.getMessage());
+        }
+  }
+
+  /**
    * Schedules the compactions that gave up because a thread had the exclusive lock. Called when that lock is released and, by an HA
    * leader, when a recording session ends: a compaction is skipped while another session is open, and the one of a schema change
    * outlives its exclusive lock.
@@ -4034,7 +4071,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       try {
         if (index.isValid() && !DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index))
           // No room in the queue of the worker, or a backup suspends the flush: kept for the next end of an exclusive lock or of a
-          // recording session rather than waited for here, on the thread of the schema change
+          // recording session, or for an idle worker, rather than waited for here, on the thread of the schema change
           refusedCompactions.add(index);
       } catch (final RuntimeException e) {
         // Dropped meanwhile, or the database is closing: never a failure of the schema change that just ended
@@ -5586,7 +5623,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private void deleteInterruptedAtomicWrites() {
     final int deleted = FileUtils.deleteAtomicWriteLeftovers(new File(databasePath), LocalSchema.SCHEMA_FILE_NAME,
-        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME, DroppedFilesManifest.FILE_NAME);
+        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME, DroppedFilesManifest.FILE_NAME, RenamedFilesManifest.FILE_NAME);
     if (deleted > 0)
       LogManager.instance().log(this, Level.INFO, "Deleted %d temporary file(s) of interrupted writes from database '%s'", null,
           deleted, name);
@@ -5640,6 +5677,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // PER OPEN, AND NOT IN THE SCHEMA LOAD: A LOAD ALSO RUNS ON A LIVE DATABASE (HA FULL RELOAD), WHERE A WRITE CAN BE IN FLIGHT
         if (mode == ComponentFile.MODE.READ_WRITE)
           deleteInterruptedAtomicWrites();
+
+        // #15775: A TYPE RENAME A CRASH INTERRUPTED BEFORE ITS SCHEMA WAS SAVED LEFT FILES UNDER NAMES THE SCHEMA ON DISK DOES NOT KNOW.
+        // THEY GO BACK BEFORE THE SCHEMA IS LOADED, SO BEFORE A COMPONENT IS BUILT ON ANY OF THEM. ONCE PER OPEN, NOT IN THE LOAD,
+        // WHICH ALSO RUNS ON A LIVE DATABASE WHERE A RENAME CAN BE IN FLIGHT. A READ_ONLY OPEN MOVES NOTHING: IT IS REFUSED WHEN A
+        // FILE HAS TO MOVE
+        RenamedFilesManifest.recover(wrappedDatabaseInstance, mode);
 
         if (fileManager.getFiles().isEmpty())
           schema.create(mode);

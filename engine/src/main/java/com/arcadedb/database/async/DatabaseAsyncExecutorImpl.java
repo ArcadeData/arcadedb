@@ -564,8 +564,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             executeTask(message);
           } else if (shutdown)
             break;
-          else
+          else {
             commitIdleBatch();
+            ((LocalDatabase) database.getEmbedded()).schedulePostponedCompactions();
+          }
 
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();
@@ -1399,6 +1401,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   }
 
   /**
+   * As {@link #compactUnlessClosing}, for the commit hook of an index: a compaction that is not going to run is asked again once a worker
+   * has nothing to do (issue #15871), since the next commit past the threshold may never come.
+   */
+  public static void compactOrPostpone(final DatabaseInternal database, final IndexInternal index) {
+    if (!compactUnlessClosing(database, index) && database.getEmbedded() instanceof final LocalDatabase local)
+      local.postponeCompaction(index);
+  }
+
+  /**
    * @return {@code false} when the compaction of the index is not going to run and asking again later can change that: the queue of
    * the worker is full, the executor is shut down, or the index refused (a backup suspends the flush, or a compaction is scheduled but
    * not running yet). {@code true} when it is queued now, or when one is already running, which is the compaction asked for
@@ -1421,7 +1432,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       // index onAfterCommit hooks, so the thread that would be slowed down is a committer whose work is already
       // durable: sleeping it throttles nothing that is filling the queue, it only adds latency to a commit that is
       // finished. A full queue instead makes the offer below give up, the finally hands the slot back, and the next
-      // commit past the threshold schedules again - both gates are level-triggered, so no compaction is lost.
+      // commit past the threshold, or an idle worker (compactOrPostpone), schedules again - both gates are
+      // level-triggered, so no compaction is lost.
       scheduled = scheduleTask(getBestSlot(), new DatabaseAsyncIndexCompaction(index), false, 0);
     } catch (final DatabaseOperationException e) {
       // #6505: getBestSlot()/scheduleTask throw a "shut down" exception, and this onAfterCommit hook runs AFTER

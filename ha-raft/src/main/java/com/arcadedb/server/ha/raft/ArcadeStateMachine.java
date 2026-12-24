@@ -4668,12 +4668,19 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * tell which, because they are applied in log order. The proposer's entry is bound to the term it was proposed in (issue
    * #9547), so it is committed when this node applies it, and truncated when this node applies an entry of a later term
    * first: every entry ahead of that one in the log is settled, and the proposal is not among them.
+   * <p>
+   * A compaction waits for the outcome before it persists its swap; a schema session registers one too, and when its entry
+   * timed out once dispatched leaves it behind, so the DDL statements that follow on the leader wait for the outcome instead of
+   * being answered from a change the log may not hold (issue #15257).
    */
   static final class PendingPublication {
     final         String                     databaseName;
     final         long                       term;
     private final CompletableFuture<Boolean> outcome = new CompletableFuture<>();
     private volatile String                  schemaJson;
+    // The schema delta the publishing entry carries instead of a document (issue #6989), which identifies it when set: the
+    // document slot of such an entry is empty (issue #15257)
+    private volatile SchemaDelta.Payload     schemaDelta;
     // The log index this node applied the entry at, once it did: the checkpoint stays below it until the proposer has
     // persisted what the entry publishes and forgets the publication (see takeSnapshot)
     private volatile long                    appliedAtIndex = -1L;
@@ -4686,6 +4693,40 @@ public class ArcadeStateMachine extends BaseStateMachine {
     /** The schema document the publishing entry carries, which tells it apart from another entry of the same term. */
     void identify(final String schemaJson) {
       this.schemaJson = schemaJson;
+    }
+
+    /** The schema delta the publishing entry carries in place of a document (issue #15257): it tells the entry apart instead. */
+    void identify(final SchemaDelta.Payload schemaDelta) {
+      this.schemaDelta = schemaDelta;
+    }
+
+    /** Whether the log has told what became of the entry, or the publication was {@link #abandon abandoned}. */
+    boolean isSettled() {
+      return outcome.isDone();
+    }
+
+    /**
+     * Settles the publication as unknown, for good (issue #15257): the state machine that was to settle it is gone (an in-place
+     * restart builds a new one), so nothing will tell any more. No-op once settled.
+     */
+    void abandon() {
+      outcome.complete(null);
+    }
+
+    /**
+     * Runs {@code action} with the outcome once the log tells it ({@code TRUE} committed, {@code FALSE} truncated, {@code null}
+     * {@link #abandon abandoned}), on a thread of its own (issue #15257): the outcome is settled on the apply thread, which must
+     * not run what the proposer does about it.
+     */
+    void whenSettled(final Consumer<Boolean> action) {
+      outcome.whenCompleteAsync((committed, error) -> action.accept(error == null ? committed : null), task -> {
+        try {
+          Thread.ofVirtual().name("arcadedb-schema-publication-outcome").start(task);
+        } catch (final Throwable t) {
+          // A thread that cannot be started must neither fail the apply that settled the outcome nor leave the outcome unheard
+          task.run();
+        }
+      });
     }
 
     /**
@@ -4706,6 +4747,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
     private boolean matches(final RaftLogEntryCodec.DecodedEntry decoded, final long entryTerm) {
       if (entryTerm != term || decoded.moreChunksFollow() || !databaseName.equals(decoded.databaseName()))
         return false;
+      final SchemaDelta.Payload expectedDelta = schemaDelta;
+      if (expectedDelta != null)
+        return expectedDelta.equals(decoded.schemaDelta());
       final String expected = schemaJson;
       return expected == null || decoded.schemaJson() == null || expected.equals(decoded.schemaJson());
     }
@@ -4723,6 +4767,14 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   void forgetPublication(final PendingPublication pending) {
     pendingPublications.remove(pending);
+  }
+
+  /**
+   * Whether this state machine settles {@code pending} (issue #15257): {@code false} for a publication registered with a state
+   * machine an in-place restart has replaced since, which no apply will ever settle.
+   */
+  boolean expectsPublication(final PendingPublication pending) {
+    return pendingPublications.contains(pending);
   }
 
   /** Whether a schema publication of {@code databaseName} this node proposed is not settled yet. */
