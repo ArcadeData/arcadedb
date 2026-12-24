@@ -1212,6 +1212,13 @@ public class PageManager extends LockContext {
                   null, database.getName());
             }
 
+            if (thread.pageIndex.hasMissingFromFileOf(database))
+              // FATAL (#15919), UNLIKE A BATCH STILL QUEUED: NOTHING WILL WRITE THIS PAGE, AND THE REST OF ITS TRANSACTION IS ON
+              // DISK, SO THE WINDOW WOULD HOLD HALF OF IT
+              throw new PageSnapshotException("Cannot open a snapshot of database '" + database.getName()
+                  + "': a committed page could be neither written nor kept for a retry (see the errors logged before)",
+                  PageSnapshotException.Reason.FLUSH_TIMEOUT);
+
             // LIST THE FILES AND PUBLISH THE WINDOW AS ONE ATOMIC STEP AGAINST FileManager.dropFile. Without this a
             // file dropped in the gap - which index compaction can do at any moment, taking no database lock - would
             // be physically deleted, because deferFileDrop only protects windows that are already published, and the
@@ -2406,11 +2413,12 @@ public class PageManager extends LockContext {
 
     try {
       flushPage(mostRecent);
-    } catch (final IOException | RuntimeException e) {
+    } catch (final IOException | RuntimeException | Error e) {
       // Detached, the copy is in neither the queue nor the file: kept readable as a failed flush (and retried from there), or once the
       // read cache evicts it a reader and the next version probe get the older file image. Its WAL ack, and those of the older
       // copies, stay withheld, so the WAL still replays them
-      thread.registerFailedFlush(mostRecent);
+      if (!thread.tryRegisterFailedFlush(mostRecent))
+        thread.pageIndex.put(mostRecent);
       throw e;
     }
 

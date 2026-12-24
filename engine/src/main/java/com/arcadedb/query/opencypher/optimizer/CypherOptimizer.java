@@ -186,17 +186,20 @@ public class CypherOptimizer {
    * not applied: another clause reads the rows of the segment.
    */
   private final MatchSegment segment;
+  /** Whether a hop may be served by a Graph Analytical View: not in a segment of a statement that writes, see {@link #forSegment}. */
+  private final boolean      readsViews;
   /** The conjuncts of the WHERE of the segment its input rows are filtered with before the walk, null when there is none. */
   private       Set<BooleanExpression> decidedOnInput;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
       final Map<String, Object> parameters) {
-    this(database, statement, parameters, null);
+    this(database, statement, parameters, null, true);
   }
 
   private CypherOptimizer(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
-      final MatchSegment segment) {
+      final MatchSegment segment, final boolean readsViews) {
+    this.readsViews = readsViews;
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
@@ -219,12 +222,15 @@ public class CypherOptimizer {
    * The optimizer of one run of consecutive MATCH clauses of {@code statement} (#15769). A segment that is the whole statement
    * (the statement's every MATCH clause, from its first clause) is planned exactly as {@link #CypherOptimizer(DatabaseInternal,
    * CypherStatement, Map)} plans the statement.
+   * <p>
+   * In a statement that writes (#15799) every hop of the segment walks the edge records. An analytical view holds the values from before
+   * the statement, and a node bound through one reads what the statement wrote since #15816 only: kept out of caution.
    */
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters) {
     final List<MatchClause> matches = statement.getMatchClauses();
     final boolean whole = segment.firstClause() == 0 && matches != null && segment.matches().size() == matches.size();
-    return new CypherOptimizer(database, statement, parameters, whole ? null : segment);
+    return new CypherOptimizer(database, statement, parameters, whole ? null : segment, statement.isReadOnly());
   }
 
   /**
@@ -247,8 +253,9 @@ public class CypherOptimizer {
    * Makes every index range scan of the plan whose key the statement can write read its whole range before the first row,
    * so the statement does not meet the entries its own writes move ahead of the cursor (issue #10251, the Halloween
    * problem), and so every prefix seek of such an index, a leaf or the inner side of an index nested-loop join (issue
-   * #15815). A seek of a whole key is answered at once, and the seeks of a label disjunction already serve each vertex
-   * once. Every input of every operator is visited, through {@link PhysicalOperator#getInputs()}.
+   * #15815). A seek of a whole key is answered at once. The seeks of a label disjunction, or of an OR, are marked one by
+   * one: together they serve a vertex at most once, but one whose entry moved behind the cursor would never be served.
+   * Every input of every operator is visited, through {@link PhysicalOperator#getInputs()}.
    */
   private static void readRangesFirstWhereWritten(final PhysicalOperator operator, final CypherEagernessAnalyzer writes) {
     if (operator == null)
@@ -1228,6 +1235,11 @@ public class CypherOptimizer {
     return conditions;
   }
 
+  /** The view that serves a hop over the edge types given, null when there is none or the plan is not to read one. */
+  private GraphTraversalProvider viewOf(final String... edgeTypes) {
+    return readsViews ? GraphTraversalProviderRegistry.findProvider(database, edgeTypes) : null;
+  }
+
   /**
    * Picks the MATCH clauses whose colliding relationships are all walked through a Graph Analytical View, and the
    * view serving each of them (issue #8394).
@@ -1263,7 +1275,7 @@ public class CypherOptimizer {
           break;
         }
         final String[] edgeTypes = rel.getTypes().toArray(new String[0]);
-        final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+        final GraphTraversalProvider provider = viewOf(edgeTypes);
         if (provider == null) {
           eligible = false;
           break;
@@ -1907,9 +1919,10 @@ public class CypherOptimizer {
       // executor has always made that call; both branches below have to make the same one, or the
       // same query treats an unread variable as anonymous on one branch and as edge-carrying on the
       // other depending only on whether the hop happened to land on ExpandAll or ExpandInto (#5691).
+      // readLater() counts every name as read once a clause writes: a segment of such a statement asks what the steps ask (#15799).
       final boolean edgeIsMaterialized = rel.getVariable() != null && !rel.getVariable().isEmpty()
           && (needsEdgeTracking.contains(rel)
-              || (segment != null && segment.readLater().contains(rel.getVariable()))
+              || (segment != null && statement.isReadOnly() && segment.readLater().contains(rel.getVariable()))
               || CypherVariableUsage.isEdgeVariableReferenced(statement, rel.getVariable()));
 
       final boolean anonymousTracked = (rel.getVariable() == null || rel.getVariable().isEmpty()) && needsEdgeTracking.contains(rel);
@@ -2106,8 +2119,7 @@ public class CypherOptimizer {
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)
     if (distinctEndpoints && GAVVarLengthExpand.isAnswerableByView(relationship.getPattern())) {
-      final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database,
-          relationship.getTypes().toArray(new String[0]));
+      final GraphTraversalProvider provider = viewOf(relationship.getTypes().toArray(new String[0]));
       if (provider != null) {
         final double gavCost = CostModel.saturatingAdd(input.getEstimatedCost(), expansionCost * 0.1);
         final GAVVarLengthExpand expand = new GAVVarLengthExpand(input, provider, variables, traversal, gavCost,
@@ -2175,8 +2187,7 @@ public class CypherOptimizer {
     // Check for GAV provider: use CSR-backed expand when edge variable is not captured. A hop that may collide with
     // another one of its clause is walked through a view only when the whole clause binds labels (#8394).
     if (edgeVariable == null && (allowGav || trackedGavView != null)) {
-      final GraphTraversalProvider provider = trackedGavView != null ? trackedGavView :
-          GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+      final GraphTraversalProvider provider = trackedGavView != null ? trackedGavView : viewOf(edgeTypes);
       if (provider != null) {
         // GAV expand: ~10x cheaper (array access vs linked list traversal)
         final double gavCost =
@@ -2265,7 +2276,7 @@ public class CypherOptimizer {
     }
     if (edgeVariable == null && !needsEdgeTracking
         && (sameClausePrecedingRelVars == null || sameClausePrecedingRelVars.isEmpty())) {
-      final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+      final GraphTraversalProvider provider = viewOf(edgeTypes);
       if (provider != null) {
         // GAV expand-into: binary search on CSR arrays, no edge loading
         final double gavCost = input.getEstimatedCost() + inputCardinality * 0.1;
