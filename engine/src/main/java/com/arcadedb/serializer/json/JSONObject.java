@@ -294,20 +294,24 @@ public class JSONObject implements Map<String, Object> {
   /**
    * The int a number stands for. A number outside the int range is refused: {@code Number.intValue()} keeps its low 32 bits, so
    * {@code 4294967297} would be read as {@code 1} and {@code 3000000000} as a negative number, and a caller that bounds the value it
-   * read (a {@code limit} of 1 to 100000) would take the wrapped value for one that is in range. A fraction is truncated, as before.
+   * read (a {@code limit} of 1 to 100000) would take the wrapped value for one that is in range. A fraction is truncated toward
+   * zero, as before.
+   * <p>
+   * Shared by {@link #getInt(String)}, {@link JSONArray#getInt(int)} and {@link JSONArray#toListOfIntegers()}, and built on
+   * {@link #toLong(Number)} so that the three decide on the digits as the long accessors do, not through a double: next to a bound
+   * a double is too coarse ({@code 2147483647.9999999} rounds to 2^31 and still truncates to {@code Integer.MAX_VALUE}). A number
+   * token without a fraction or an exponent is parsed once.
    *
-   * @throws NumberFormatException when the number is NaN or outside the int range
+   * @throws NumberFormatException when the number is NaN, infinite, outside the int range or not a number at all
    */
   static int toInt(final Number number) {
     if (number instanceof Integer || number instanceof Short || number instanceof Byte)
       return number.intValue();
 
-    // The bounds are open and one past the range: a fraction that truncates to a bound (2147483647.5) is still an int, as it was
-    // before the range check. A double holds every whole number around the range exactly, so nothing outside it gets through
-    final double magnitude = number.doubleValue();
-    if (!(magnitude > Integer.MIN_VALUE - 1.0 && magnitude < Integer.MAX_VALUE + 1.0))
+    final long value = toLong(number);
+    if (value != (int) value)
       throw new NumberFormatException("The number is outside the int range");
-    return number.intValue();
+    return (int) value;
   }
 
   /**

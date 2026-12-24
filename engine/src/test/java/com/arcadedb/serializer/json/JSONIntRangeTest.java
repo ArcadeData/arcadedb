@@ -88,6 +88,48 @@ class JSONIntRangeTest {
     assertThatThrownBy(() -> json.getInt("below")).isInstanceOf(JSONException.class);
   }
 
+  /**
+   * The range is decided on the digits, not through a double: next to a bound a double is too coarse, 2147483647.9999999 rounds to
+   * 2^31 and would be refused although it truncates to Integer.MAX_VALUE. The object, the array and the list agree on it.
+   */
+  @Test
+  void aFractionJustInsideABoundIsNotRoundedOutOfTheRange() {
+    final JSONObject json = new JSONObject("{\"max\":2147483647.9999999,\"min\":-2147483648.9999999,\"text\":\"2147483647.9999999\"}");
+    assertThat(json.getInt("max")).isEqualTo(Integer.MAX_VALUE);
+    assertThat(json.getInt("min")).isEqualTo(Integer.MIN_VALUE);
+    assertThat(json.getInt("text")).isEqualTo(Integer.MAX_VALUE);
+
+    final JSONArray array = new JSONArray("[2147483647.9999999,-2147483648.9999999,2147483648.0000001,-2147483649.0000001]");
+    assertThat(array.getInt(0)).isEqualTo(Integer.MAX_VALUE);
+    assertThat(array.getInt(1)).isEqualTo(Integer.MIN_VALUE);
+    assertThatThrownBy(() -> array.getInt(2)).isInstanceOf(JSONException.class);
+    assertThatThrownBy(() -> array.getInt(3)).isInstanceOf(JSONException.class);
+
+    assertThat(new JSONArray("[2147483647.9999999,-2147483648.9999999]").toListOfIntegers())
+        .containsExactly(array.getInt(0), array.getInt(1));
+  }
+
+  /**
+   * An array of one element is read as that element, so the number inside is held to the same range: [[4294967297]] used to be
+   * read as 1, past the check made on a number element.
+   */
+  @Test
+  void aNumberInANestedArrayOfOneElementIsHeldToTheSameRange() {
+    final JSONArray array = new JSONArray("[[7],[[2147483647]],[4294967297],[[3000000000]],[-2147483649],[1e20],[1,2],[\"8\"]]");
+
+    assertThat(array.getInt(0)).isEqualTo(7);
+    assertThat(array.getInt(1)).isEqualTo(Integer.MAX_VALUE);
+    for (final int index : new int[] { 2, 3, 4, 5, 6 })
+      assertThatThrownBy(() -> array.getInt(index)).as("element " + index).isInstanceOf(JSONException.class);
+    // a string in such an array is read as before
+    assertThat(array.getInt(7)).isEqualTo(8);
+
+    final JSONObject json = new JSONObject("{\"one\":[7],\"wraps\":[4294967297],\"nested\":[[3000000000]]}");
+    assertThat(json.getInt("one")).isEqualTo(7);
+    assertThatThrownBy(() -> json.getInt("wraps")).isInstanceOf(JSONException.class).hasMessageContaining("wraps");
+    assertThatThrownBy(() -> json.getInt("nested")).isInstanceOf(JSONException.class).hasMessageContaining("nested");
+  }
+
   /** A few bytes of exponent must not be expanded into the digits they stand for, in either direction. */
   @Test
   @Timeout(600) // a hang detector, not a latency bound: expanding 10^999999999 does not end
