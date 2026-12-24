@@ -218,6 +218,7 @@ public class CoreApiSpec implements OpenApiContributor {
   @Override
   public void contribute(final OpenAPI openAPI) {
     openAPI.getPaths().addPathItem("/api/v1/server", createServerPath());
+    openAPI.getPaths().addPathItem("/api/v1/server/backups/{database}/{archive}", createBackupArchivePath());
     openAPI.getPaths().addPathItem("/api/v1/ready", createReadyPath());
     openAPI.getPaths().addPathItem("/api/v1/health", createHealthPath());
     openAPI.getPaths().addPathItem("/api/v1/databases", createDatabasesPath());
@@ -256,6 +257,81 @@ public class CoreApiSpec implements OpenApiContributor {
     openAPI.getComponents().addSchemas("BatchLine", createBatchLineSchema());
     openAPI.getComponents().addSchemas("BatchVertexLine", createBatchVertexLineSchema());
     openAPI.getComponents().addSchemas("BatchEdgeLine", createBatchEdgeLineSchema());
+  }
+
+  /** GET and DELETE of BackupArchiveHandler (issue #15629). */
+  private PathItem createBackupArchivePath() {
+    final String where = """
+        Root only. The node that is asked serves its own archives and never forwards the request to the leader: an \
+        archive is on the node that wrote it, which the answer of the 'trigger backup' command names in 'server'. \
+        The archive is addressed by the database name and the file name that 'trigger backup' and 'list backups' \
+        report. A name that is not a plain '.zip' file name, an archive that does not exist, and an archive that is a \
+        symbolic link are all answered 404 the same way. """;
+    final Parameter database = SpecBuilders.pathParam("database", "Database name");
+    final Parameter archive = SpecBuilders.pathParam("archive", "File name of the archive, as 'trigger backup' and 'list backups' report it");
+
+    final Operation getOp = SpecBuilders.operation("downloadBackupArchive", "Server", "Download a backup archive", where + """
+        The body is the zip file, streamed without being held in memory. Its length is announced before the first \
+        byte, so a transfer that stops early is a broken connection, never a short answer that looks complete. One \
+        byte range is supported for a client that resumes a download ('Range', optionally with 'If-Range'); several \
+        ranges, a malformed 'Range' and an 'If-Range' that is not the 'ETag' of this archive answer 200 with the whole \
+        archive. A range that selects no byte of the archive answers 416. 'ETag' is the SHA-256 of the archive in double \
+        quotes, present only when the backup recorded one (an archive written by an older server has none). Clients \
+        should verify the SHA-256 of what they downloaded against it.""");
+    getOp.addParametersItem(database);
+    getOp.addParametersItem(archive);
+    getOp.addParametersItem(SpecBuilders.headerParam("Range", """
+        One byte range of the archive: 'bytes=first-last', 'bytes=first-' or 'bytes=-suffixLength'""", false));
+    getOp.addParametersItem(SpecBuilders.headerParam("If-Range", """
+        The 'ETag' of the archive the first part of the download came from. The range is honored only if it is the \
+        'ETag' of this archive, otherwise the whole archive is answered""", false));
+
+    final ApiResponses getResponses = new ApiResponses();
+    getResponses.addApiResponse("200", zipResponse("The whole archive", false));
+    getResponses.addApiResponse("206", zipResponse("The requested byte range of the archive", true));
+    getResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
+    getResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
+    getResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
+    final ApiResponse unsatisfiable = SpecBuilders.errorResponse("The range selects no byte of the archive");
+    unsatisfiable.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes */<size of the archive>'"));
+    getResponses.addApiResponse("416", unsatisfiable);
+    getResponses.addApiResponse("500", SpecBuilders.errorResponse("""
+        The archive cannot be read before the transfer starts. The message is 'Cannot read the backup archive'; \
+        the cause is in the log of the server"""));
+    getOp.setResponses(getResponses);
+
+    final Operation deleteOp = SpecBuilders.operation("deleteBackupArchive", "Server", "Delete a backup archive", where + """
+        Removes the archive and its SHA-256 file. The archive decides the answer: if only the SHA-256 file cannot be \
+        removed, the answer is still 200 and the log of the server says so.""");
+    deleteOp.addParametersItem(database);
+    deleteOp.addParametersItem(archive);
+    final ApiResponses deleteResponses = new ApiResponses();
+    deleteResponses.addApiResponse("200", SpecBuilders.jsonResponse("Deleted: {\"result\":\"ok\"}", "ServerCommandResponse"));
+    deleteResponses.addApiResponse("401", SpecBuilders.errorResponse("Unauthorized"));
+    deleteResponses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: not the root user"));
+    deleteResponses.addApiResponse("404", SpecBuilders.errorResponse("Backup archive not found on this node"));
+    deleteResponses.addApiResponse("500", SpecBuilders.errorResponse("""
+        The archive cannot be deleted. The message is 'Cannot delete the backup archive'; the cause is in the \
+        log of the server"""));
+    deleteOp.setResponses(deleteResponses);
+
+    final PathItem pathItem = new PathItem();
+    pathItem.setGet(getOp);
+    pathItem.setDelete(deleteOp);
+    return pathItem;
+  }
+
+  private static ApiResponse zipResponse(final String description, final boolean partial) {
+    final ApiResponse response = new ApiResponse();
+    response.setDescription(description);
+    response.setContent(new Content().addMediaType("application/zip", new MediaType().schema(new Schema<>().type("string").format("binary"))));
+    response.addHeaderObject("ETag", SpecBuilders.stringHeader("""
+        The SHA-256 of the archive in double quotes. Present only when the backup recorded one"""));
+    response.addHeaderObject("Accept-Ranges", SpecBuilders.stringHeader("Always 'bytes'"));
+    response.addHeaderObject("Content-Disposition", SpecBuilders.stringHeader("'attachment' with the file name of the archive"));
+    if (partial)
+      response.addHeaderObject("Content-Range", SpecBuilders.stringHeader("'bytes <first>-<last>/<size of the archive>'"));
+    return response;
   }
 
   private PathItem createServerPath() {
@@ -953,7 +1029,7 @@ public class CoreApiSpec implements OpenApiContributor {
         What the command answered. "ok" for the commands that only act; the names of the databases for 'list \
         databases'; RunningQuery rows for 'list queries'; TransactionSession rows for 'list transactions'; one \
         TerminationStatus for 'terminate query' and 'terminate transaction'; an array of them for 'terminate \
-        queries tag'; an object for the commands that report one, such as 'get server events'.""");
+        queries tag'; an object for the commands that report one, such as 'get server events'""");
     result.setAnyOf(List.of(//
         SpecBuilders.string("\"ok\""),//
         SpecBuilders.arrayOf(SpecBuilders.string("Database name"), "list databases"),//
@@ -963,6 +1039,17 @@ public class CoreApiSpec implements OpenApiContributor {
         SpecBuilders.arrayOf(SpecBuilders.ref("TerminationStatus"), "terminate queries tag"),//
         SpecBuilders.freeFormObject("The report of a command that answers one, such as 'get server events'")));
     schema.addProperty("result", result);
+
+    // The answer of 'trigger backup' carries these beside the result (issue #15629)
+    schema.addProperty("backupFile", SpecBuilders.string("'trigger backup' only: the path of the archive on the node that wrote it"));
+    schema.addProperty("server", SpecBuilders.string("""
+        'trigger backup' only: the name of the node that wrote the archive. The archive is downloaded from that node with \
+        GET /api/v1/server/backups/{database}/{archive}. During a rolling upgrade a leader of an older version answers \
+        none of 'server', 'fileName', 'size' and 'sha256': a client that gets no 'server' must not guess the node"""));
+    schema.addProperty("fileName", SpecBuilders.string("'trigger backup' only: the name of the archive"));
+    schema.addProperty("size", SpecBuilders.integer("'trigger backup' only: the size of the archive in bytes, when known"));
+    schema.addProperty("sha256", SpecBuilders.string("""
+        'trigger backup' only: the SHA-256 of the archive, 64 lowercase hex characters, when the backup recorded one"""));
     schema.setRequired(List.of("result"));
     return schema;
   }

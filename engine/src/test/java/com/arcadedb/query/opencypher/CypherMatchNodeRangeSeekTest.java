@@ -147,17 +147,19 @@ class CypherMatchNodeRangeSeekTest {
     final Map<String, Object> parameters = Map.of("lo", ROWS - 9, "hi", 5, "p", "c19");
     for (final String statement : new String[] {
         "WITH $lo AS lo MATCH (n:P) WHERE n.id > lo RETURN n.id AS id",
-        "UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id",
         "UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id <= x RETURN n.id AS id",
         "MATCH (a:P {id: 5}) OPTIONAL MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE n.id >= lo AND n.id < lo + 3 RETURN n.id AS id",
         "WITH $lo AS lo MATCH (n:P) WHERE lo < n.id RETURN n.id AS id" })
       assertThat(profile(statement, parameters)).as(statement).contains("MATCH NODE (n:P) [index: P[id], range");
 
-    for (final String statement : new String[] {
-        "UNWIND ['c19'] AS p MATCH (n:P) WHERE n.city STARTS WITH p RETURN n.id AS id",
-        "WITH 1 AS one MATCH (n:P) WHERE n.city STARTS WITH $p RETURN n.id AS id" })
-      assertThat(profile(statement, parameters)).as(statement).contains("MATCH NODE (n:P) [index: P[city], range");
+    assertThat(profile("UNWIND ['c19'] AS p MATCH (n:P) WHERE n.city STARTS WITH p RETURN n.id AS id", parameters))
+        .contains("MATCH NODE (n:P) [index: P[city], range");
+    // a bound every input row shares is read once by the optimizer's range scan, then joined onto the rows (#15778)
+    assertThat(profile("UNWIND [1, 2, 3] AS x MATCH (n:P) WHERE n.id > $lo RETURN n.id AS id", parameters))
+        .contains("NodeIndexRangeScan(n:P) [index=P[id], id > $lo");
+    assertThat(profile("WITH 1 AS one MATCH (n:P) WHERE n.city STARTS WITH $p RETURN n.id AS id", parameters))
+        .contains("NodeIndexRangeScan(n:P) [index=P[city]");
 
     // the leading column of a composite key, and an index declared on a supertype
     assertThat(profile("WITH $hi AS hi MATCH (n:Pair) WHERE n.a < hi RETURN n.id AS id", parameters))
@@ -173,8 +175,9 @@ class CypherMatchNodeRangeSeekTest {
         .contains("MATCH NODE (n:P) [filter:");
     // a hash index has no order to read a range in
     database.command("sql", "CREATE INDEX ON N (id) UNIQUE_HASH").close();
+    // ...so the bound the row gives is a filter of the optimizer's join (#15778)
     assertThat(profile("WITH $lo AS lo MATCH (n:N) WHERE n.id > lo RETURN n.id AS id", parameters))
-        .contains("MATCH NODE (n:N) [filter:");
+        .contains("Filter [predicate=n.id > lo").contains("NodeByLabelScan(n:N)");
   }
 
   @Test

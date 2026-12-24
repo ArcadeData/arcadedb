@@ -19,7 +19,10 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -29,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@code optional: true} nodes of SQL MATCH reached by something other than one plain hop. Each nested class holds its own graph.
@@ -242,21 +246,173 @@ class MatchOptionalNodeTest {
 
     /** The rows of {@code query}, each the values of {@code columns} joined by ':', sorted. */
     private List<String> rows(final String query, final String... columns) {
-      final List<String> out = new ArrayList<>();
-      try (final ResultSet rs = database.query("sql", query)) {
-        while (rs.hasNext()) {
-          final Result r = rs.next();
-          final StringBuilder row = new StringBuilder();
-          for (final String column : columns) {
-            if (!row.isEmpty())
-              row.append(':');
-            row.append((Object) r.getProperty(column));
-          }
-          out.add(row.toString());
-        }
-      }
-      out.sort(null);
-      return out;
+      return sortedRows(database, query, columns);
     }
+  }
+
+  /**
+   * A hop written FROM the optional node ({@code {as: f, optional: true}.in('Colleague'){as: p}}) is walked backwards, from the bound
+   * {@code p} into {@code f}, since an optional node is never a root. That walk got a plain MATCH step: it dropped the row when it
+   * found nothing, bound {@code f} again where an earlier optional hop had left it null, and was not one of the hops the node has
+   * to be reached by. It answers what the same pattern written forward answers.
+   */
+  // Regression: #15446
+  @Nested
+  class HopWrittenFromTheOptionalNode extends TestHelper {
+    private static final List<String> COLLEAGUE = List.of("ann:bob", "bob:dan", "cid:ann", "dan:null", "eve:x", "gus:z");
+    private static final List<String> BOTH_HOPS = List.of("ann:bob", "bob:null", "cid:null", "dan:null", "eve:x", "gus:null");
+
+    @BeforeEach
+    void graph() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE VERTEX TYPE Person");
+        database.command("sql", "CREATE EDGE TYPE Friend");
+        database.command("sql", "CREATE EDGE TYPE Colleague");
+        database.command("sql", "CREATE VERTEX TYPE Thing");
+        database.command("opencypher", """
+            CREATE (ann:Person {name: 'ann'}), (bob:Person {name: 'bob'}), (cid:Person {name: 'cid'}), (dan:Person {name: 'dan'}),
+            (ann)-[:Friend]->(bob), (ann)-[:Colleague]->(bob), (bob)-[:Friend]->(cid), (bob)-[:Colleague]->(dan),
+            (cid)-[:Colleague]->(ann),
+            (eve:Person {name: 'eve'}), (gus:Person {name: 'gus'}), (x:Thing {name: 'x'}), (y:Thing {name: 'y'}), (z:Thing {name: 'z'}),
+            (eve)-[:Friend]->(x), (eve)-[:Friend]->(y), (eve)-[:Colleague]->(x),
+            (gus)-[:Friend]->(x), (gus)-[:Friend]->(y), (gus)-[:Colleague]->(z)""");
+      });
+    }
+
+    @Test
+    void oneHopKeepsTheRowWithNoMatch() {
+      assertThat(rows("MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true} RETURN p.name AS p, f.name AS f"))
+          .isEqualTo(COLLEAGUE);
+      assertThat(rows("MATCH {type: Person, as: p}, {as: f, optional: true}.in('Colleague'){as: p} RETURN p.name AS p, f.name AS f"))
+          .isEqualTo(COLLEAGUE);
+    }
+
+    @Test
+    void oneHopCountsTheRowWithNoMatch() {
+      assertThat(rows("MATCH {type: Person, as: p}, {as: f, optional: true}.in('Colleague'){as: p} RETURN count(*) AS p, 0 AS f"))
+          .containsExactly("6:0");
+    }
+
+    @Test
+    void forwardHopThenHopWrittenFromTheNode() {
+      assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: f, optional: true}.in('Colleague'){as: p} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(BOTH_HOPS);
+    }
+
+    @Test
+    void hopWrittenFromTheNodeThenForwardHop() {
+      assertThat(rows("MATCH {type: Person, as: p}, {as: f, optional: true}.in('Colleague'){as: p}, {as: p}.out('Friend'){as: f, optional: true} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(BOTH_HOPS);
+      assertThat(rows("MATCH {as: f, optional: true}.in('Friend'){type: Person, as: p}, {as: p}.out('Colleague'){as: f, optional: true} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(BOTH_HOPS);
+    }
+
+    @Test
+    void bothHopsWrittenFromTheNode() {
+      assertThat(rows("MATCH {type: Person, as: p}, {as: f, optional: true}.in('Friend'){as: p}, {as: f, optional: true}.in('Colleague'){as: p} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(BOTH_HOPS);
+    }
+
+    /** The type and the {@code where:} written on the optional node where the hop starts reject a vertex the walk back reaches. */
+    @Test
+    void typeAndWhereOnTheOptionalNode() {
+      assertThat(rows("MATCH {type: Person, as: p}, {type: Thing, as: f, optional: true}.in('Colleague'){as: p} RETURN p.name AS p, f.name AS f"))
+          .isEqualTo(List.of("ann:null", "bob:null", "cid:null", "dan:null", "eve:x", "gus:z"));
+      assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, "
+          + "{as: f, optional: true, where: (name <> 'x')}.in('Colleague'){as: p} RETURN p.name AS p, f.name AS f"))
+          .isEqualTo(List.of("ann:bob", "bob:null", "cid:null", "dan:null", "eve:null", "gus:null"));
+    }
+
+    /**
+     * A hop walked backwards into an optional node from the end of a chain of plain hops is not fused into that chain's CSR walk, which
+     * drops a row with no match: cid, the friend of bob, is nobody's colleague.
+     */
+    @Test
+    void notFusedIntoACsrChain() {
+      final GraphAnalyticalView gav = GraphAnalyticalView.builder(database).withVertexTypes("Person", "Thing")
+          .withEdgeTypes("Friend", "Colleague").build();
+      try {
+        final List<String> expected = List.of("ann:bob:cid:null", "cid:ann:bob:ann");
+        assertThat(sortedRows(database, "MATCH {type: Person, as: a}.out('Colleague'){as: b}.out('Friend'){as: c}, "
+            + "{as: c}.in('Colleague'){as: f, optional: true} RETURN a.name AS a, b.name AS b, c.name AS c, f.name AS f", "a", "b", "c", "f"))
+            .isEqualTo(expected);
+        final String reversed = "MATCH {type: Person, as: a}.out('Colleague'){as: b}.out('Friend'){as: c}, "
+            + "{as: f, optional: true}.out('Colleague'){as: c} RETURN a.name AS a, b.name AS b, c.name AS c, f.name AS f";
+        assertThat(sortedRows(database, reversed, "a", "b", "c", "f")).isEqualTo(expected);
+        try (final ResultSet rs = database.query("sql", reversed)) {
+          final String plan = rs.getExecutionPlan().get().prettyPrint(0, 2);
+          assertThat(plan).contains("OPTIONAL MATCH");
+        }
+      } finally {
+        gav.drop();
+      }
+    }
+
+    /** A {@code maxDepth:} hop keeps the depth and the path it reached the optional node with, in both spellings. */
+    @Test
+    void depthAndPathAliases() {
+      final List<String> expected = List.of("ann:ann:0:0", "ann:bob:1:1", "bob:bob:0:0", "bob:dan:1:1", "cid:ann:1:1",
+          "cid:cid:0:0", "dan:dan:0:0", "eve:eve:0:0", "eve:x:1:1", "gus:gus:0:0", "gus:z:1:1");
+      assertThat(sortedRows(database, "MATCH {type: Person, as: p}.out('Colleague'){as: f, optional: true, maxDepth: 1, depthAlias: d, "
+          + "pathAlias: pth} RETURN p.name AS p, f.name AS f, d AS d, pth.size() AS pathLength", "p", "f", "d", "pathLength")).isEqualTo(expected);
+      assertThat(sortedRows(database, "MATCH {type: Person, as: p}, {as: f, optional: true}.in('Colleague'){as: p, maxDepth: 1, depthAlias: d, "
+          + "pathAlias: pth} RETURN p.name AS p, f.name AS f, d AS d, pth.size() AS pathLength", "p", "f", "d", "pathLength")).isEqualTo(expected);
+    }
+
+    /**
+     * A hop from the optional node to itself does not bind it from another node: it is checked on every vertex the other hops reach,
+     * which it has to reach from that vertex. Only bob, the friend of ann, is his own colleague.
+     */
+    @Test
+    void loopOnTheOptionalNode() {
+      database.transaction(() -> database.command("opencypher", "MATCH (bob:Person {name: 'bob'}) CREATE (bob)-[:Colleague]->(bob)"));
+      final List<String> expected = List.of("ann:bob", "bob:null", "cid:null", "dan:null", "eve:null", "gus:null");
+      assertThat(rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: f}.out('Colleague'){as: f} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(expected);
+      assertThat(rows("MATCH {type: Person, as: p}, {as: f, optional: true}.in('Friend'){as: p}, {as: f}.out('Colleague'){as: f} "
+          + "RETURN p.name AS p, f.name AS f")).isEqualTo(expected);
+    }
+
+    /**
+     * A nested path or a field hop has no backward walk: written from the optional node, it is refused rather than answered from
+     * a walk that starts at the unbound node.
+     */
+    @Test
+    void nestedPathWrittenFromTheNodeIsRefused() {
+      assertThatThrownBy(() -> rows("MATCH {type: Person, as: p}, {as: f, optional: true}.(in('Colleague')){as: p} RETURN p.name AS p, f.name AS f"))
+          .isInstanceOf(CommandSQLParsingException.class);
+      assertThatThrownBy(() -> rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: f, optional: true}.(in('Colleague')){as: p} "
+          + "RETURN p.name AS p, f.name AS f")).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("optional node 'f'");
+    }
+
+    @Test
+    void fieldHopWrittenFromTheNodeIsRefused() {
+      database.transaction(() -> database.command("sql", "CREATE PROPERTY Person.boss LINK"));
+      assertThatThrownBy(() -> rows("MATCH {type: Person, as: p}.out('Friend'){as: f, optional: true}, {as: f, optional: true}.boss{as: p} "
+          + "RETURN p.name AS p, f.name AS f")).isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("optional node 'f'");
+    }
+
+    private List<String> rows(final String query) {
+      return sortedRows(database, query, "p", "f");
+    }
+  }
+
+  /** The rows of {@code query}, each the values of {@code columns} joined by ':', sorted. */
+  private static List<String> sortedRows(final Database database, final String query, final String... columns) {
+    final List<String> out = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext()) {
+        final Result r = rs.next();
+        final StringBuilder row = new StringBuilder();
+        for (final String column : columns) {
+          if (!row.isEmpty())
+            row.append(':');
+          row.append((Object) r.getProperty(column));
+        }
+        out.add(row.toString());
+      }
+    }
+    out.sort(null);
+    return out;
   }
 }

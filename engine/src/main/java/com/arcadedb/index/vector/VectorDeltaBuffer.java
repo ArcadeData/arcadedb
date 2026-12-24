@@ -123,7 +123,7 @@ final class VectorDeltaBuffer {
    * <p>
    * The single door in, and the single place the budget is applied. It was briefly two - a {@code
    * retainDeltaPayload()} consulted by {@code put()}/{@code putBatch()} before constructing the entry, plus this
-   * counting the result - and the split had a hole in it (PR #7360 review): {@link LSMVectorIndex#readDeltaEntriesFor} builds
+   * counting the result - and the split had a hole in it (PR #7360 review): {@link VectorGraphLoader#readDeltaEntriesFor} builds
    * entries with full payloads for the two paths that RE-QUEUE vectors rather than write them, the stale prefix's
    * gap ({@link LSMVectorIndex#reuseStalePrefixGraph}) and the unreachable-ordinal re-queue, and neither went past the gate. The
    * gap is "everything written since the persisted graph was built", which on a session reopened after an

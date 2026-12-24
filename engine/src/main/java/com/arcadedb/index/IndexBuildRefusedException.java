@@ -22,7 +22,9 @@ package com.arcadedb.index;
  * An index build refused for what the caller asked or what the stored records hold, as opposed to one that failed: a definition
  * the index factory does not accept (an {@link InvalidIndexDefinitionException}: a full-text analyzer class that does not exist),
  * or a record whose key a {@code NULL_STRATEGY ERROR} index refuses (a {@link NullIndexKeyException}). The refusal is in the
- * build's cause chain, under this exception, which says which index was being built.
+ * build's cause chain, under this exception, which says which index was being built. A key type the index kind cannot hold (an
+ * EMBEDDED property under LSM_TREE, a LIST under HASH) is refused by the index factory with this type itself, so a caller that
+ * creates the sub-index directly gets the refusal too (issue #15439).
  * <p>
  * An {@link IndexException}, so every caller that catches the build's failure keeps catching it, and the cause chain is the build's
  * own. It exists because a build that failed (a tokenizer, a page that cannot be written) is a server fault and a build that was

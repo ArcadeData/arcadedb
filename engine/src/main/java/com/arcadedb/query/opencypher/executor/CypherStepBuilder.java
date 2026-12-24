@@ -53,6 +53,8 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.steps.OptimizedSegmentStep;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -387,12 +389,12 @@ final class CypherStepBuilder {
             if (currentStep != null && eagerness.needsBarrierAfterMerge(deleteClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
-            // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
+            // CypherExecutionPlanner.legacyRoute()), so neither the walk of an earlier segment (issue #12254) nor a row
             // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
             final DeleteStep deleteStep = new DeleteStep(deleteClause, context,
                 EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
                     || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, false)
-                    || EagerBarriers.deleteNeedsEagerReRead(deleteClause, currentSegmentMatchClauses, List.of(), false));
+                    || EagerBarriers.deleteNeedsEagerReRead(deleteClause, currentSegmentMatchClauses, List.of(), false, false));
             deleteStep.setPrevious(currentStep);
             currentStep = deleteStep;
             eagerness.observeWriteClause();
@@ -464,7 +466,7 @@ final class CypherStepBuilder {
           // A WITH boundary starts a new segment: MATCH clauses before it no longer feed a DELETE
           // that comes after it (issue #6631). Unlike buildExecutionStepsWithOrder()'s WITH case, a
           // plain clear() here (no taint tracking for a DELETE that plainly forwards a disconnected
-          // variable through this WITH) is safe: CypherExecutionPlanner.shouldUseOptimizer() already
+          // variable through this WITH) is safe: CypherExecutionPlanner.legacyRoute() already
           // refuses to build a physical plan at all when a mutating clause (DELETE included) follows any
           // WITH, so this method never builds a DELETE fed by an already-cleared segment.
           currentSegmentMatchClauses.clear();
@@ -649,6 +651,30 @@ final class CypherStepBuilder {
     return false;
   }
 
+  /** The last clause of the run of MATCH clauses that starts at {@code first}: the run a {@code MatchSegment} is. */
+  private static int segmentEnd(final List<ClauseEntry> clausesInOrder, final int first) {
+    int last = first;
+    while (last + 1 < clausesInOrder.size() && clausesInOrder.get(last + 1).getType() == ClauseEntry.ClauseType.MATCH)
+      last++;
+    return last;
+  }
+
+  /** Adds every name the patterns of {@code match} bind, as the steps of the clause would have bound them. */
+  private static void addPatternVariables(final MatchClause match, final Set<String> boundVariables) {
+    if (!match.hasPathPatterns())
+      return;
+    for (final PathPattern path : match.getPathPatterns()) {
+      if (path.hasPathVariable())
+        boundVariables.add(path.getPathVariable());
+      for (final NodePattern node : path.getNodes())
+        if (node.getVariable() != null)
+          boundVariables.add(node.getVariable());
+      for (final RelationshipPattern relationship : path.getRelationships())
+        if (relationship.getVariable() != null)
+          boundVariables.add(relationship.getVariable());
+    }
+  }
+
   /**
    * Builds the execution step chain from the parsed statement.
    */
@@ -737,6 +763,11 @@ final class CypherStepBuilder {
     // list for more than one of them and a delete of a relationship can take it away from the next expansion (issue #12521).
     // Set where a WITH closes a segment, see EagerBarriers.rowsMayRepeatAfter()
     boolean rowsMayRepeatBefore = false;
+    // True when an earlier segment binds the same node, or expands the same relationship, for more than one row and its rows
+    // still reach the open one as they are produced: a delete here takes it away from the rows not produced yet (issue #15817).
+    // Set where a WITH closes a segment, see EagerBarriers.nodesMayBeReadAgainAfter()
+    boolean nodesReadAgainBefore = false;
+    boolean relationshipsReadAgainBefore = false;
     // The UNWIND, LOAD CSV, CALL and CALL subquery clauses of the open segment: the row sources behind the MATCH clauses (issue
     // #12521). The names an UNWIND and a CALL subquery bind take the taint of the segment's own MATCH variables only when it
     // closes (issue #12323): see EagerBarriers.closeMatchSegment()
@@ -825,6 +856,11 @@ final class CypherStepBuilder {
     AbstractExecutionStep semiJoinOuter = null;
     SemiJoinStep.ChainInputStep semiJoinInput = null;
 
+    // The plans of the runs of MATCH clauses the optimizer planned on their own, for the clauses of the statement itself, never for
+    // a seeded body, whose seed binds names the plans do not know of (#15769)
+    final boolean segmentPlans = physicalPlan != null && initialStep == null && clausesInOrder == statement.getClausesInOrder();
+    // The last clause of the planned run of MATCH clauses the chain is in, -1 when there is none
+    int plannedSegmentEnd = -1;
     // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
     AbstractExecutionStep rowOrderWrite = null;
     // Process clauses in order (indexed loop to support look-ahead for optimizations)
@@ -905,6 +941,11 @@ final class CypherStepBuilder {
             // the skipped WITH starts a new segment (issue #6631)
             relationshipsWalkedBefore =
                 EagerBarriers.relationshipsWalkedAfter(nextWith, currentSegmentMatchClauses, relationshipsWalkedBefore);
+            // both weigh the segment with the rowsMayRepeatBefore it ran with, so they come before its update
+            nodesReadAgainBefore = EagerBarriers.nodesMayBeReadAgainAfter(nextWith, currentSegmentMatchClauses, currentSegmentBindings,
+                rowsMayRepeatBefore, nodesReadAgainBefore);
+            relationshipsReadAgainBefore = EagerBarriers.relationshipsMayBeReadAgainAfter(nextWith, currentSegmentMatchClauses,
+                currentSegmentBindings, rowsMayRepeatBefore, relationshipsReadAgainBefore);
             rowsMayRepeatBefore =
                 EagerBarriers.rowsMayRepeatAfter(nextWith, currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore);
             subqueryReadsPerRow = EagerBarriers.subqueryReadsGraphPerRowAfter(nextWith, subqueryReadsPerRow);
@@ -927,6 +968,11 @@ final class CypherStepBuilder {
             // the skipped WITH starts a new segment (issue #6631)
             relationshipsWalkedBefore =
                 EagerBarriers.relationshipsWalkedAfter(nextWith, currentSegmentMatchClauses, relationshipsWalkedBefore);
+            // both weigh the segment with the rowsMayRepeatBefore it ran with, so they come before its update
+            nodesReadAgainBefore = EagerBarriers.nodesMayBeReadAgainAfter(nextWith, currentSegmentMatchClauses, currentSegmentBindings,
+                rowsMayRepeatBefore, nodesReadAgainBefore);
+            relationshipsReadAgainBefore = EagerBarriers.relationshipsMayBeReadAgainAfter(nextWith, currentSegmentMatchClauses,
+                currentSegmentBindings, rowsMayRepeatBefore, relationshipsReadAgainBefore);
             rowsMayRepeatBefore =
                 EagerBarriers.rowsMayRepeatAfter(nextWith, currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore);
             subqueryReadsPerRow = EagerBarriers.subqueryReadsGraphPerRowAfter(nextWith, subqueryReadsPerRow);
@@ -935,7 +981,19 @@ final class CypherStepBuilder {
             break;
           }
         }
-        currentStep = matchSteps.buildMatchStep(matchClause, currentStep, context, boundVariables);
+        // A run of MATCH clauses the optimizer planned on its own (#15769) is one step, put in the place of its first clause's steps
+        final PhysicalPlan segmentPlan = segmentPlans ? physicalPlan.getSegment(entryIndex) : null;
+        if (segmentPlan != null) {
+          final OptimizedSegmentStep segmentStep = new OptimizedSegmentStep(segmentPlan, entryIndex, context);
+          if (currentStep != null)
+            segmentStep.setPrevious(currentStep);
+          currentStep = segmentStep;
+          plannedSegmentEnd = segmentEnd(clausesInOrder, entryIndex);
+        }
+        if (entryIndex <= plannedSegmentEnd)
+          addPatternVariables(matchClause, boundVariables);
+        else
+          currentStep = matchSteps.buildMatchStep(matchClause, currentStep, context, boundVariables);
         break;
 
       case WITH:
@@ -954,6 +1012,11 @@ final class CypherStepBuilder {
         // the walk of a relationship pattern (issue #12254): only an aggregating WITH ends it
         relationshipsWalkedBefore =
             EagerBarriers.relationshipsWalkedAfter(withClause, currentSegmentMatchClauses, relationshipsWalkedBefore);
+        // both weigh the segment with the rowsMayRepeatBefore it ran with, so they come before its update
+        nodesReadAgainBefore = EagerBarriers.nodesMayBeReadAgainAfter(withClause, currentSegmentMatchClauses, currentSegmentBindings,
+            rowsMayRepeatBefore, nodesReadAgainBefore);
+        relationshipsReadAgainBefore = EagerBarriers.relationshipsMayBeReadAgainAfter(withClause, currentSegmentMatchClauses,
+            currentSegmentBindings, rowsMayRepeatBefore, relationshipsReadAgainBefore);
         rowsMayRepeatBefore =
             EagerBarriers.rowsMayRepeatAfter(withClause, currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore);
         subqueryReadsPerRow = EagerBarriers.subqueryReadsGraphPerRowAfter(withClause, subqueryReadsPerRow);
@@ -1075,15 +1138,15 @@ final class CypherStepBuilder {
               || EagerBarriers.deleteMayTargetTaintedVariable(deleteClause, disconnectedTaintedVariables)
               || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, relationshipsWalkedBefore)
               || EagerBarriers.deleteNeedsEagerReRead(deleteClause, currentSegmentMatchClauses, currentSegmentBindings,
-                  rowsMayRepeatBefore)
+                  rowsMayRepeatBefore, relationshipsReadAgainBefore)
               // a subquery before it reads the graph again for the rows that follow (issue #13653)
               || subqueryReadsPerRow;
           // The MATCH binds the same node again for a row not read yet (issue #13673): the nodes are deleted once the input is
           // used up. Not when a clause after the DELETE reads the graph, which must not find them still there, nor in a subquery
           // body, whose rows the outer clauses read while it streams: the rows are read first there
           final boolean nodesReadAgain = !readFirst
-              && EagerBarriers.nodesMayBeReadAgain(deleteClause, currentSegmentMatchClauses, currentSegmentBindings,
-              rowsMayRepeatBefore);
+              && EagerBarriers.nodesMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore,
+              nodesReadAgainBefore);
           final boolean delayDelete = nodesReadAgain && initialStep == null
               && !GraphReadAnalysis.graphReadFollows(clausesInOrder, entryIndex);
           final boolean eagerMaterialize = readFirst || (nodesReadAgain && !delayDelete);
@@ -1153,7 +1216,11 @@ final class CypherStepBuilder {
                 || (foreachClause.containsDetachDelete()
                     && EagerBarriers.relationshipsWalked(currentSegmentMatchClauses, relationshipsWalkedBefore))
                 // a relationship the body deletes can be read again by an expansion that starts after it (issue #12521)
-                || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore)
+                || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore,
+                    relationshipsReadAgainBefore)
+                // and a node the body deletes can be bound again by the MATCH of a row not read yet (issue #15817)
+                || EagerBarriers.nodesMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore,
+                    nodesReadAgainBefore)
                 // a subquery before it reads the graph again for the rows that follow (issue #13653)
                 || subqueryReadsPerRow);
         // The body runs for every row before a clause after it reads one: a later read of the graph (issue #6922), but also a
@@ -1190,7 +1257,11 @@ final class CypherStepBuilder {
         // A relationship it deletes can be read again by an expansion that starts after it (issue #12521)
         if (currentStep != null && ((EagerBarriers.subqueryBodyDeletes(subqueryBody)
             && (EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses) || !disconnectedTaintedVariables.isEmpty()
-            || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore)
+            || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore,
+                relationshipsReadAgainBefore)
+            // and a node it deletes can be bound again by the MATCH of a row not read yet (issue #15817)
+            || EagerBarriers.nodesMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore,
+                nodesReadAgainBefore)
             // a subquery before it reads the graph again for the rows that follow (issue #13653)
             || subqueryReadsPerRow))
             || (EagerBarriers.subqueryBodyDetachDeletes(subqueryBody)
@@ -1982,7 +2053,7 @@ final class CypherStepBuilder {
                         matchVariables.add(hidden);
                   nextStep = new QuantifiedPathStep(currentSourceVar, targetVar, pathVariable,
                       quantified, targetNode, uniquenessScope, clauseRelVariables,
-                      anonymousRelationships, context);
+                      anonymousRelationships, pathPattern.getEffectivePathMode(), context);
                 } else if (relPattern.isVariableLength()) {
                   // Variable-length path - pass path variable, relationship variable, and target node for label
                   // filtering.
@@ -2020,6 +2091,9 @@ final class CypherStepBuilder {
                   currentStep = nextStep;
                 }
               }
+
+              // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+              currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
             }
           }
 
@@ -2212,10 +2286,11 @@ final class CypherStepBuilder {
       final DeleteStep deleteStep = new DeleteStep(statement.getDeleteClause(), context,
           EagerBarriers.matchClausesNeedEagerDelete(statement.getMatchClauses())
               || EagerBarriers.detachDeleteNeedsEagerRead(statement.getDeleteClause(), statement.getMatchClauses(), false)
-              || EagerBarriers.deleteNeedsEagerReRead(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources)
+              || EagerBarriers.deleteNeedsEagerReRead(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources,
+                  false)
               // a MATCH that binds a node again for a row not read yet (issue #13673): with no clause order to tell whether a
               // later clause reads the graph, the rows are read first rather than the nodes deleted once the input is used up
-              || EagerBarriers.nodesMayBeReadAgain(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources));
+              || EagerBarriers.nodesMayBeReadAgain(statement.getMatchClauses(), List.of(), rowSources, false));
       deleteStep.setPrevious(currentStep);
       currentStep = deleteStep;
       eagerness.observeWriteClause();

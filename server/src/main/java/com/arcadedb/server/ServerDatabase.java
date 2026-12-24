@@ -223,6 +223,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean canWriteDownsampledGranularity() {
+    return current().canWriteDownsampledGranularity();
+  }
+
+  @Override
   public boolean isReplicated() {
     return current().isReplicated();
   }
@@ -246,6 +251,18 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public boolean isLeader() {
     return current().isLeader();
+  }
+
+  /** Delegated with {@link #isLeader()}, for the same reason (issue #14339). */
+  @Override
+  public long getLeadershipTerm() {
+    return current().getLeadershipTerm();
+  }
+
+  /** Delegated with {@link #getLeadershipTerm()} (issue #14339). */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    current().pendingIndexRebuildsLeftByATruncate();
   }
 
   @Override
