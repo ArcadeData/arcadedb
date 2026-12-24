@@ -519,8 +519,9 @@ class TimeSeriesDownsampleBoundedHeapTest {
 
   /**
    * Issue #11984, on the sealed store itself: a block is downsampled when that reduces it, that is when two of its samples share a
-   * (tag values, bucket), and for no other reason. What the marker of a downsampled block cannot say - it lives in memory, so a restart
-   * resets it - the samples do, and that is what these tests pin: a store that was closed and opened again does not rewrite a block that
+   * (tag values, bucket), and for no other reason. The marker of a downsampled block is persisted since issue #12669
+   * ({@link TimeSeriesDownsampleMarkerPersistenceTest}), but a block of an older record has none, and what it cannot say the samples
+   * do. These tests pin the outcome: a store that was closed and opened again does not rewrite a block that
    * was downsampled before (and does not move its timestamps onto a bucket of the next finer tier), a block that has one sample per
    * group is left as it is whatever its average spacing, a block that is not sorted is judged by its groups like any other, and every
    * rewrite leaves fewer samples than it found, which is what the replication reads to know the file changed.

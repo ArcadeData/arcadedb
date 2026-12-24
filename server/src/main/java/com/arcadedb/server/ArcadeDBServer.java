@@ -2344,15 +2344,21 @@ public class ArcadeDBServer {
   }
 
   public void removeDatabase(final String databaseName) {
-    removeDatabase(databaseName, false);
+    removeDatabase(databaseName, null);
   }
 
   /**
-   * Deregisters a database a {@code close database} command has closed, and keeps its mark: the registry and the mark change
-   * together under {@link #databasesLock}, so no request can reopen it between the two (issue #10234).
+   * Deregisters {@code closed}, the instance a {@code close database} command has closed, and keeps its mark: the registry and
+   * the mark change together under {@link #databasesLock}, so no request can reopen it between the two (issue #10234).
+   * <p>
+   * Only that instance (issue #15060). The command closes it outside the lock, so an operator's step that resolved the name once
+   * the close had released the files opened them again and registered a new instance before this runs. That one is open and
+   * serves the name, as it would had the step come after the command, and it is left registered and unmarked: deregistering it
+   * left it open and holding the files with nothing serving it, and the name refused to every client as closed. Another handle
+   * that is not open is deregistered like {@code closed}: {@link #rewrapDatabases()} replaces the handle of the same instance.
    */
-  public void removeClosedDatabase(final String databaseName) {
-    removeDatabase(databaseName, true);
+  public void removeClosedDatabase(final String databaseName, final ServerDatabase closed) {
+    removeDatabase(databaseName, closed);
   }
 
   /**
@@ -2419,9 +2425,22 @@ public class ArcadeDBServer {
     }
   }
 
-  private void removeDatabase(final String databaseName, final boolean keepClosedByCommandMark) {
+  /**
+   * @param closedInstance the instance a {@code close database} command closed, whose mark is kept and which is deregistered
+   *                       unless another one that is open has taken its place, or {@code null} for a drop or a deregistration,
+   *                       which ends the mark and removes whatever is registered
+   */
+  private void removeDatabase(final String databaseName, final ServerDatabase closedInstance) {
+    final boolean keepClosedByCommandMark = closedInstance != null;
     final ServerDatabase removed;
     synchronized (databasesLock) {
+      if (keepClosedByCommandMark) {
+        final ServerDatabase registered = databases.get(databaseName);
+        // Reopened since the close (#15060): the open cleared the mark when it registered its instance, and both stay
+        if (registered != null && registered != closedInstance && registered.isOpen())
+          return;
+      }
+
       // The mark goes up BEFORE the entry leaves the registry: isDatabaseHeld() is read without this lock, after existsDatabase(), and a
       // reader that finds the entry gone then finds the mark. In the other order there was an instant where a database a close command
       // is closing was neither registered nor held (issue #10553)

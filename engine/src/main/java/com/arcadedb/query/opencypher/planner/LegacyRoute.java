@@ -57,19 +57,37 @@ public enum LegacyRoute {
   NODE_PROPERTIES_PARAMETER,
   /** An inline property map on an anonymous node no relationship binds. */
   ANONYMOUS_NODE_PROPERTIES,
-  /** A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). */
+  /**
+   * A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). Planned by its runs of MATCH clauses, as
+   * {@link #MATCH_AFTER_NON_MATCH} is (#15799).
+   */
   WRITE_AFTER_ROW_SOURCE,
   /**
-   * A MATCH after any clause that is not a MATCH, in a statement that writes. A statement that only reads is planned by its runs of
-   * MATCH clauses instead (#15769), each run routed on its own: it keeps this route only when the optimizer plans none of them.
+   * A MATCH after any clause that is not a MATCH. The statement is planned by its runs of MATCH clauses instead (#15769, #15799), each
+   * run routed on its own: it keeps this route only when the optimizer plans none of them.
    */
   MATCH_AFTER_NON_MATCH,
   /** A CALL or FOREACH clause. */
   CALL_OR_FOREACH,
   /** More than one MERGE, or a MERGE together with a DELETE. */
   SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
-  /** A run of MATCH clauses of a statement that writes (#15769, a later PR). */
-  STATEMENT_WRITES,
+  /**
+   * A run of MATCH clauses after a CREATE, MERGE, SET, REMOVE or DELETE (#15799): the steps read for each of its input rows what the
+   * write left for that row.
+   */
+  MATCH_AFTER_WRITE,
+  /**
+   * A run of MATCH clauses of a statement that writes in a body: a FOREACH or a CALL { } that writes after the run, or a function that
+   * may run a body of its own anywhere (#15799). No read/write barrier holds back every write of such a body, so the rows the steps
+   * read after it, a pull batch at a time, depend on what it wrote for the rows before.
+   */
+  WRITES_IN_A_BODY,
+  /**
+   * A run of MATCH clauses whose nodes or relationships a DELETE behind a later WITH may remove before every row of the run is read
+   * (#15799). The route dates from before such a DELETE waited for the rows after it (#15817). It waits now, whichever path reads the
+   * run, so the route is kept out of caution and not for the answer.
+   */
+  DELETE_BEHIND_A_WITH,
   /** A run of MATCH clauses whose pattern names a relationship or a path an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**

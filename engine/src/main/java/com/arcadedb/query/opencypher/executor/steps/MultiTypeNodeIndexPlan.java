@@ -26,6 +26,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -320,7 +321,7 @@ public final class MultiTypeNodeIndexPlan {
     try {
       if (!index.isReadyForQueries())
         return null; // an index a concurrent DDL is rebuilding answers nothing yet
-      final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+      final List<String> properties = WithoutKeyIndexes.keyPropertiesOf(index);
       if (properties == null || properties.isEmpty())
         return null; // not a key index (a FULL_TEXT index answers by token, issue #8439) or dropped meanwhile
       final Type[] keyTypes = index.getKeyTypes();
@@ -355,7 +356,7 @@ public final class MultiTypeNodeIndexPlan {
     try {
       if (!index.isReadyForQueries())
         return null; // an index a concurrent DDL is rebuilding answers nothing yet
-      final List<String> properties = index.getPropertyNamesIfExactKeyLookup();
+      final List<String> properties = WithoutKeyIndexes.keyPropertiesOf(index);
       // not a key index (a FULL_TEXT index answers by token, issue #8439), dropped meanwhile, or a key that is more than the
       // property: a list is no equality on the whole key of an index on more columns
       if (properties == null || properties.size() != 1 || !properties.getFirst().equals(property))

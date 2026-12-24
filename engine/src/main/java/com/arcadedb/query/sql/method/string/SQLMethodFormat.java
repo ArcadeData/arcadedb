@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
@@ -76,6 +77,7 @@ public class SQLMethodFormat extends AbstractSQLMethod {
       return null;
     // An array has no text of its own to format: its toString() is the JVM identity, so it is read as asString() reads it
     // (issue #14950). Any other value stays typed, so %d and %f still see the number.
+    ExpressionHeapLimit.checkText(context, "format()", ExpressionHeapLimit.textLength(context, value));
     return StringUtils.format(NAME, format, value.getClass().isArray() ? SQLMethodAsString.toText(value) : value);
   }
 
