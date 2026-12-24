@@ -417,7 +417,10 @@ class VectorSearchPlansTest {
       final long scans = stat("bruteForceScans");
       final List<Pair<RID, Float>> answer = index().findNeighborsFromVectorApproximate(query(), 600, 600, rerankOversample);
       assertThat(answer).extracting(Pair::getFirst).containsExactlyInAnyOrderElementsOf(rids);
-      assertThat(answer.stream().map(Pair::getSecond).distinct().count()).as("one distance for each vector").isLessThanOrEqualTo(3);
+      final Map<Float, Set<Float>> distances = new HashMap<>();
+      for (final Pair<RID, Float> row : answer)
+        distances.computeIfAbsent(at.get(row.getFirst()), position -> new HashSet<>()).add(row.getSecond());
+      assertThat(distances.values()).as("one distance for each vector").hasSize(3).allSatisfy(each -> assertThat(each).hasSize(1));
       assertThat(stat("bruteForceScans")).as("the walk came up short").isEqualTo(scans + 1);
     }
   }
