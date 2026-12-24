@@ -3136,8 +3136,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       final Binary committed = getRecordFromCommittedPage(rid);
       if (committed != null)
         return contentEquals(committed, content);
-      // no committed image: a record this transaction created and has not committed yet is judged by its own
-      // image, the only one there is
+      if (rid.getPosition() / maxRecordsInPage < pageCount.get())
+        // the page is committed and holds no such record: a concurrent commit deleted it, so the
+        // content read earlier is no longer what is stored. Falling back to this transaction's
+        // page copy would still match and misclassify the conflict as corruption. A record this
+        // transaction created in an already-committed page also lands here and gets false: its
+        // content was written by this transaction, so it cannot be the undecodable stale image
+        // this classification is asked about
+        return false;
+      // no committed page yet: a record this transaction created in a new page is judged by its
+      // own image, the only one there is
       return hasStoredContent(rid, content, true);
     } catch (final RecordNotFoundException e) {
       // the record itself is gone: it does not hold the content it was read as
