@@ -238,7 +238,7 @@ public class JsonSerializer {
       final Type propertyType = declaredType(type, p);
       value = formatTemporalForPrecision(value, propertyType, schemaDateTimeFormat, schemaDateFormat);
       if (linkedTypes != null)
-        appendLinkedTypeHint(linkedTypes, p, propertyType, documentEntry.getValue());
+        appendLinkedTypeHint(linkedTypes, p, propertyType, declaredElementType(type, p), documentEntry.getValue());
 
       object.put(p, value);
     }
@@ -257,13 +257,20 @@ public class JsonSerializer {
   }
 
   /** The hint of a property of such a record: its declared type, or the one of the value, unless JSON gives the value back as it is. */
-  private static void appendLinkedTypeHint(final StringBuilder hints, final String propertyName, final Type declared, final Object value) {
+  private static void appendLinkedTypeHint(final StringBuilder hints, final String propertyName, final Type declared,
+      final Type declaredElement, final Object value) {
     if (value == null)
       return;
     // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
     final Type type = declared != null ? declared : value instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(value.getClass());
     if (type != null && (!JSON_ROUND_TRIP_FAITHFUL_TYPES.contains(type) || isNonFiniteDouble(value)))
-      appendTypeHint(hints, propertyName, type, value);
+      appendTypeHint(hints, propertyName, type, declaredElement, value);
+  }
+
+  /** The type the schema declares for the items of a LIST or MAP property, null when it says nothing of them or names an embedded type. */
+  private static Type declaredElementType(final DocumentType type, final String propertyName) {
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    return property != null && property.getOfType() != null ? Type.getTypeByName(property.getOfType()) : null;
   }
 
   public JSONObject serializeResult(final Database database, final Result result) {
@@ -299,7 +306,7 @@ public class JsonSerializer {
           // list or map of links, which the client reads back as its "#12:0" text. Issue #12598: and so does a LIST or MAP
           // declared with no element type
           if (linked)
-            appendLinkedTypeHint(projectionTypes, entry.getKey(), propertyType, entry.getValue());
+            appendLinkedTypeHint(projectionTypes, entry.getKey(), propertyType, declaredElementType(type, entry.getKey()), entry.getValue());
           else if (projectionTypes != null && schemaSaysNothingOfTheItems(type, entry.getKey(), propertyType)
               && (carriesNonFinite(entry.getValue()) || carriesLinks(entry.getValue()))) {
             // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
@@ -342,7 +349,8 @@ public class JsonSerializer {
       final Type schemaPropertyType = result.getPropertyType(propertyName);
 
       if (linked)
-        appendLinkedTypeHint(propertyTypes, propertyName, schemaPropertyType, value);
+        appendLinkedTypeHint(propertyTypes, propertyName, schemaPropertyType,
+            schemaPropertyType != null ? declaredElementType(type, propertyName) : null, value);
       else if (includeTypeHints) {
         final Type propertyType;
         if (schemaPropertyType != null)
@@ -394,6 +402,11 @@ public class JsonSerializer {
 
   private static void appendTypeHint(final StringBuilder propertyTypes, final String propertyName, final Type propertyType,
       final Object value) {
+    appendTypeHint(propertyTypes, propertyName, propertyType, null, value);
+  }
+
+  private static void appendTypeHint(final StringBuilder propertyTypes, final String propertyName, final Type propertyType,
+      final Type declaredElementType, final Object value) {
     if (!propertyTypes.isEmpty())
       propertyTypes.append(",");
     propertyTypes.append(propertyName).append(":").append(propertyType.getId());
@@ -412,7 +425,9 @@ public class JsonSerializer {
     else
       elements = null;
     if (elements != null) {
-      Type elementType = detectHomogeneousTemporalElementType(elements);
+      Type elementType = declaredElementType;
+      if (elementType == null)
+        elementType = detectHomogeneousTemporalElementType(elements);
       if (elementType == null)
         elementType = detectNonFiniteFloatingElementType(elements);
       if (elementType == null)

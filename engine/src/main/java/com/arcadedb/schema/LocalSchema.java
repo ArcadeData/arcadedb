@@ -24,6 +24,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinkTable;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
@@ -531,6 +532,8 @@ public class LocalSchema implements Schema {
    */
   private volatile    Map<String, BackingTypeOwner>         backingTypeOwners             = Map.of();
   protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
+  // THE EXTENSION OF THE DATABASE LINKS, READ (ISSUE #15819)
+  private volatile    ReadDatabaseLinks                     databaseLinks;
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
   private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
   /**
@@ -2331,9 +2334,30 @@ public class LocalSchema implements Schema {
     return ext != null ? ext.copy() : null;
   }
 
-  /** The extension itself and not a copy, for a caller that only reads it. A change replaces it, see {@link #setExtension}. */
-  public JSONObject getExtensionForRead(final String name) {
-    return extensions.get(name);
+  /** The links of this database to other ones (issue #15819), null when it never had any. */
+  public DatabaseLinkTable getDatabaseLinks() {
+    // A CHANGE REPLACES THE EXTENSION, SEE setExtension()
+    final JSONObject extension = extensions.get(DatabaseLinkTable.EXTENSION);
+    if (extension == null)
+      return null;
+    final ReadDatabaseLinks read = databaseLinks;
+    if (read != null && read.extension == extension)
+      return read.table;
+    final DatabaseLinkTable table = DatabaseLinkTable.of(extension);
+    databaseLinks = new ReadDatabaseLinks(extension, table);
+    return table;
+  }
+
+  private record ReadDatabaseLinks(JSONObject extension, DatabaseLinkTable table) {
+  }
+
+  /**
+   * Runs {@code change}, which reads the links and then writes them, in one schema frame: with locking off
+   * ({@code arcadedb.backup.enabled=false}) the write lock of the database lets another one in between, the frame does not.
+   */
+  public <T> T changeDatabaseLinks(final Callable<Object> change) {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    return recordFileChanges(change);
   }
 
   @Override

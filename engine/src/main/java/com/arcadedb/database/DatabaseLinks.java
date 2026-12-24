@@ -29,6 +29,7 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.LinkedEdge;
 import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
@@ -39,10 +40,12 @@ import com.arcadedb.serializer.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -72,12 +75,6 @@ import java.util.function.Supplier;
  * vertices.
  */
 public final class DatabaseLinks {
-  private static final String EXTENSION = "databaseLinks";
-  private static final String LINKS     = "links";
-  private static final String LAST_ID   = "lastId";
-  /** The numbers of the dropped links, with the database each one was of. */
-  private static final String DROPPED   = "dropped";
-
   private DatabaseLinks() {
   }
 
@@ -123,7 +120,7 @@ public final class DatabaseLinks {
       throw new IllegalArgumentException("Database '" + targetDatabaseName + "' cannot have a link to itself");
 
     // ONE SCHEMA CHANGE: ANOTHER ONE OF THIS DATABASE CANNOT COME BETWEEN THE CHECKS AND THE WRITE
-    return served.recordFileChanges(() -> {
+    return database.getSchema().getEmbedded().changeDatabaseLinks(() -> {
       if (ifNotExists) {
         final DatabaseLink existing = existing(database, name, targetDatabaseName);
         if (existing != null)
@@ -138,19 +135,23 @@ public final class DatabaseLinks {
    * database, but not before the caller is told, in the words of {@link #create}, that it may not access the one it names.
    */
   private static DatabaseLink existing(final DatabaseInternal source, final String name, final String targetDatabaseName) {
-    for (final DatabaseLink link : list(source))
-      if (link.name().equals(name)) {
-        final boolean same = link.database().equals(targetDatabaseName);
-        final Database target = targetOrNull(source, targetDatabaseName);
-        if (target == null ? !same : !canCurrentUserAccess(source, target))
-          throw notAvailableToLink(targetDatabaseName);
-        if (!same)
-          // SAYING NOTHING WOULD LEAVE THE CALLER WITH A LINK TO ANOTHER DATABASE THAN THE ONE IT NAMED
-          throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
-              "Database link '" + name + "' already exists, and links to another database");
-        return link;
-      }
-    return null;
+    final DatabaseLinkTable links = tableOf(source);
+    final DatabaseLink link = links != null ? links.byName(name) : null;
+    if (link == null)
+      return null;
+    final boolean same = link.database().equals(targetDatabaseName);
+    final Database target = targetOrNull(source, targetDatabaseName);
+    if (target == null ? !same : !canCurrentUserAccess(source, target))
+      throw notAvailableToLink(targetDatabaseName);
+    if (!same)
+      // SAYING NOTHING WOULD LEAVE THE CALLER WITH A LINK TO ANOTHER DATABASE THAN THE ONE IT NAMED. OF A LINK THAT IS HIDDEN FROM IT, IT
+      // IS TOLD ONLY WHAT ANY CREATE SAYS: THE NAME IS TAKEN
+      throw nameTaken(name, isVisible(source, link) ? ", and links to another database" : "");
+    return link;
+  }
+
+  private static AlreadyExistsException nameTaken(final String name, final String detail) {
+    return new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK, "Database link '" + name + "' already exists" + detail);
   }
 
   /** One answer for a database that is not there and for one the caller may not access. */
@@ -159,35 +160,38 @@ public final class DatabaseLinks {
   }
 
   private static DatabaseLink addLink(final DatabaseInternal source, final String name, final String targetDatabaseName) {
-    final JSONObject current = source.getSchema().getExtension(EXTENSION);
-    final JSONObject links = current != null ? current.getJSONObject(LINKS) : new JSONObject();
-    if (links.has(name))
-      throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK, "Database link '" + name + "' already exists");
+    final DatabaseLinkTable current = tableOf(source);
+    if (current != null && current.byName(name) != null)
+      throw nameTaken(name, "");
 
     final Database target = targetOrNull(source, targetDatabaseName);
     if (target == null || !canCurrentUserAccess(source, target))
       throw notAvailableToLink(targetDatabaseName);
 
     // A SECOND LINK WOULD GIVE EVERY RECORD OF THAT DATABASE A SECOND RID, AND A QUERY WOULD TAKE IT FOR TWO RECORDS
-    for (final String existing : links.keySet())
-      if (links.getJSONObject(existing).getString("database").equals(targetDatabaseName))
-        throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
-            "Database '" + targetDatabaseName + "' is already linked, by the database link '" + existing + "'");
+    final DatabaseLink existing = current != null ? current.toDatabase(targetDatabaseName) : null;
+    if (existing != null)
+      throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
+          "Database '" + targetDatabaseName + "' is already linked, by the database link '" + existing.name() + "'");
 
     // THE NUMBER OF A DROPPED LINK IS THE ONE OF ITS DATABASE FOR EVER: THE EDGES LEFT BEHIND, ON BOTH SIDES, ARE FOUND AGAIN
-    final JSONObject dropped = current != null ? current.getJSONObject(DROPPED, new JSONObject()) : new JSONObject();
-    final int previous = droppedLinkTo(dropped, targetDatabaseName);
-    final int lastId = current != null ? current.getInt(LAST_ID) : 0;
+    final int previous = current != null ? current.droppedLinkTo(targetDatabaseName) : 0;
+    final int lastId = current != null ? current.lastId() : 0;
     final int id = previous > 0 ? previous : lastId + 1;
     if (id > RID.MAX_LINK)
       throw new IllegalStateException("Database '" + source.getName() + "' used all its " + RID.MAX_LINK
           + " link numbers: the number of a dropped link is not given to another database");
-    dropped.remove(String.valueOf(id));
 
-    links.put(name, new JSONObject().put("id", id).put("database", targetDatabaseName));
     // THE COMMITS OVER THE TWO DATABASES WRITE IT
     LinkedCommit.createPendingType(source);
-    source.getSchema().setExtension(EXTENSION, new JSONObject().put(LAST_ID, Math.max(lastId, id)).put(LINKS, links).put(DROPPED, dropped));
+    final JSONObject extension = current != null ?
+        source.getSchema().getExtension(DatabaseLinkTable.EXTENSION) :
+        new JSONObject().put(DatabaseLinkTable.LINKS, new JSONObject()).put(DatabaseLinkTable.DROPPED, new JSONObject());
+    extension.put(DatabaseLinkTable.LAST_ID, Math.max(lastId, id));
+    extension.getJSONObject(DatabaseLinkTable.LINKS)
+        .put(name, new JSONObject().put(DatabaseLinkTable.ID, id).put(DatabaseLinkTable.DATABASE, targetDatabaseName));
+    extension.getJSONObject(DatabaseLinkTable.DROPPED, new JSONObject()).remove(String.valueOf(id));
+    source.getSchema().setExtension(DatabaseLinkTable.EXTENSION, extension);
     return new DatabaseLink(name, id, targetDatabaseName);
   }
 
@@ -200,32 +204,30 @@ public final class DatabaseLinks {
   public static boolean drop(final Database source, final String name) {
     final DatabaseInternal database = (DatabaseInternal) source;
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    if (list(source).stream().noneMatch(link -> link.name().equals(name)))
+    if (linkNamed(source, name) == null)
       return false;
-    return database.getEmbedded().getWrappedDatabaseInstance().recordFileChanges(() -> {
-      final JSONObject current = source.getSchema().getExtension(EXTENSION);
-      if (current == null || !current.getJSONObject(LINKS).has(name))
+    return database.getSchema().getEmbedded().changeDatabaseLinks(() -> {
+      final DatabaseLink link = linkNamed(source, name);
+      if (link == null)
         return false;
-      final JSONObject link = current.getJSONObject(LINKS).getJSONObject(name);
-      current.getJSONObject(LINKS).remove(name);
-      current.put(DROPPED, current.getJSONObject(DROPPED, new JSONObject()).put(String.valueOf(link.getInt("id")), link.getString("database")));
-      source.getSchema().setExtension(EXTENSION, current);
+      final JSONObject extension = source.getSchema().getExtension(DatabaseLinkTable.EXTENSION);
+      extension.getJSONObject(DatabaseLinkTable.LINKS).remove(name);
+      extension.put(DatabaseLinkTable.DROPPED,
+          extension.getJSONObject(DatabaseLinkTable.DROPPED, new JSONObject()).put(String.valueOf(link.id()), link.database()));
+      source.getSchema().setExtension(DatabaseLinkTable.EXTENSION, extension);
       return true;
     });
   }
 
   /** The links of {@code source}, in the order they were created. */
   public static List<DatabaseLink> list(final Database source) {
-    final JSONObject links = linksOf(source);
-    if (links == null)
-      return List.of();
-    final List<DatabaseLink> result = new ArrayList<>();
-    for (final String name : links.keySet()) {
-      final JSONObject link = links.getJSONObject(name);
-      result.add(new DatabaseLink(name, link.getInt("id"), link.getString("database")));
-    }
-    result.sort(Comparator.comparingInt(DatabaseLink::id));
-    return result;
+    final DatabaseLinkTable links = tableOf(source);
+    return links != null ? links.links() : List.of();
+  }
+
+  private static DatabaseLink linkNamed(final Database source, final String name) {
+    final DatabaseLinkTable links = tableOf(source);
+    return links != null ? links.byName(name) : null;
   }
 
   /** Whether the database a link points to is open, so the link can be followed. */
@@ -249,10 +251,8 @@ public final class DatabaseLinks {
     return context != null ? context.getCurrentUser() : null;
   }
 
-  private static JSONObject linksOf(final Database source) {
-    // NOT getExtension(), WHICH COPIES THE JSON: THIS IS ASKED FOR EVERY RECORD READ THROUGH A LINK
-    final JSONObject extension = source.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
-    return extension != null ? extension.getJSONObject(LINKS) : null;
+  private static DatabaseLinkTable tableOf(final Database source) {
+    return source.getSchema().getEmbedded().getDatabaseLinks();
   }
 
   public static boolean hasLinks(final Database database) {
@@ -265,7 +265,7 @@ public final class DatabaseLinks {
    */
   public static boolean hasLinks(final Schema schema) {
     final LocalSchema embedded = schema.getEmbedded();
-    return (embedded != null ? embedded.getExtensionForRead(EXTENSION) : schema.getExtension(EXTENSION)) != null;
+    return embedded != null ? embedded.getDatabaseLinks() != null : schema.getExtension(DatabaseLinkTable.EXTENSION) != null;
   }
 
   /** Whether {@code database} has the link number {@code link}. */
@@ -321,33 +321,56 @@ public final class DatabaseLinks {
    * whatever is in a collection, a map or an array. A text never does, whatever it looks like.
    */
   public static boolean holdsLinkedRID(final Object value) {
+    return holdsLinkedRID(value, null);
+  }
+
+  /** @param entered the containers {@code value} was reached through, null for none: one can hold itself */
+  private static boolean holdsLinkedRID(final Object value, final Set<Object> entered) {
+    if (value instanceof Document || value instanceof Result || value instanceof Map<?, ?> || value instanceof Collection<?>
+        || value instanceof Object[]) {
+      final Set<Object> inside = entered != null ? entered : Collections.newSetFromMap(new IdentityHashMap<>());
+      return inside.add(value) && containerHoldsLinkedRID(value, inside);
+    }
+    return value instanceof Identifiable identifiable && isLinked(identifiable.getIdentity());
+  }
+
+  private static boolean isLinked(final RID rid) {
+    return rid != null && RID.linkOf(rid.getBucketId()) > 0;
+  }
+
+  private static boolean containerHoldsLinkedRID(final Object value, final Set<Object> entered) {
     return switch (value) {
-      case null -> false;
       case Document document -> {
-        if (holdsLinkedRID(document.getIdentity()) || document instanceof Edge edge && (holdsLinkedRID(edge.getOut()) || holdsLinkedRID(
-            edge.getIn())))
+        if (isLinked(document.getIdentity()) || document instanceof Edge edge && (isLinked(edge.getOut()) || isLinked(edge.getIn())))
           yield true;
         for (final String name : document.getPropertyNames())
-          if (holdsLinkedRID(document.get(name)))
+          if (holdsLinkedRID(document.get(name), entered))
             yield true;
         yield false;
       }
-      case Identifiable identifiable -> identifiable.getIdentity() != null && RID.linkOf(identifiable.getIdentity().getBucketId()) > 0;
+      case Result result -> {
+        if (result.isElement() && holdsLinkedRID(result.toElement(), entered))
+          yield true;
+        for (final String name : result.getPropertyNames())
+          if (holdsLinkedRID(result.getProperty(name), entered))
+            yield true;
+        yield false;
+      }
       case Map<?, ?> map -> {
         for (final Object item : map.values())
-          if (holdsLinkedRID(item))
+          if (holdsLinkedRID(item, entered))
             yield true;
         yield false;
       }
       case Collection<?> collection -> {
         for (final Object item : collection)
-          if (holdsLinkedRID(item))
+          if (holdsLinkedRID(item, entered))
             yield true;
         yield false;
       }
       case Object[] array -> {
         for (final Object item : array)
-          if (holdsLinkedRID(item))
+          if (holdsLinkedRID(item, entered))
             yield true;
         yield false;
       }
@@ -382,11 +405,10 @@ public final class DatabaseLinks {
 
   /** The RID, seen from {@code source}, of a record of the database behind the link. */
   public static RID newRID(final Database source, final String name, final RID targetRID) {
-    final JSONObject links = linksOf(source);
-    if (links == null || !links.has(name))
+    final DatabaseLink link = linkNamed(source, name);
+    if (link == null)
       throw new SchemaException("Database link '" + name + "' does not exist");
-    return new DatabaseRID((DatabaseInternal) source,
-        RID.linkedBucketId(links.getJSONObject(name).getInt("id"), targetRID.getBucketId()), targetRID.getPosition());
+    return new DatabaseRID((DatabaseInternal) source, RID.linkedBucketId(link.id(), targetRID.getBucketId()), targetRID.getPosition());
   }
 
   /**
@@ -516,12 +538,9 @@ public final class DatabaseLinks {
 
   /** The number of the link of {@code database} to the database {@code name}, 0 when there is none. */
   static int linkTo(final Database database, final String name) {
-    final JSONObject links = linksOf(database);
-    if (links != null)
-      for (final String existing : links.keySet())
-        if (links.getJSONObject(existing).getString("database").equals(name))
-          return links.getJSONObject(existing).getInt("id");
-    return 0;
+    final DatabaseLinkTable links = tableOf(database);
+    final DatabaseLink link = links != null ? links.toDatabase(name) : null;
+    return link != null ? link.id() : 0;
   }
 
   /** As {@link #linkTo}, but a dropped link counts too: the pointers and the edges stored through it carry its number. */
@@ -529,16 +548,8 @@ public final class DatabaseLinks {
     final int link = linkTo(database, name);
     if (link > 0)
       return link;
-    final JSONObject extension = database.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
-    return extension != null ? droppedLinkTo(extension.getJSONObject(DROPPED, null), name) : 0;
-  }
-
-  private static int droppedLinkTo(final JSONObject dropped, final String name) {
-    if (dropped != null)
-      for (final String id : dropped.keySet())
-        if (dropped.getString(id).equals(name))
-          return Integer.parseInt(id);
-    return 0;
+    final DatabaseLinkTable links = tableOf(database);
+    return links != null ? links.droppedLinkTo(name) : 0;
   }
 
   /**
@@ -548,9 +559,8 @@ public final class DatabaseLinks {
   static DatabaseInternal targetOfDelete(final DatabaseInternal source, final int link) {
     if (exists(source, link))
       return target(source, link);
-    final JSONObject extension = source.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
-    final JSONObject dropped = extension != null ? extension.getJSONObject(DROPPED, null) : null;
-    final String name = dropped != null ? dropped.getString(String.valueOf(link), null) : null;
+    final DatabaseLinkTable links = tableOf(source);
+    final String name = links != null ? links.droppedDatabase(link) : null;
     if (name == null || !(targetOrNull(source, name) instanceof DatabaseInternal target))
       return null;
     LinkedCommit.settle(source, target);
@@ -593,12 +603,9 @@ public final class DatabaseLinks {
   }
 
   private static String databaseNameOrNull(final Database database, final int link) {
-    final JSONObject links = linksOf(database);
-    if (links != null)
-      for (final String existing : links.keySet())
-        if (links.getJSONObject(existing).getInt("id") == link)
-          return links.getJSONObject(existing).getString("database");
-    return null;
+    final DatabaseLinkTable links = tableOf(database);
+    final DatabaseLink existing = links != null ? links.byId(link) : null;
+    return existing != null ? existing.database() : null;
   }
 
   static DatabaseInternal target(final DatabaseInternal source, final int link) {

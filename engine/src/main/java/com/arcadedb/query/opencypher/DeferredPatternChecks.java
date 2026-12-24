@@ -18,16 +18,17 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
-import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.PathPattern;
-import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -147,9 +148,22 @@ public record DeferredPatternChecks(PathPattern pattern, BooleanExpression predi
   private static BooleanExpression equalities(final String variable, final Map<String, Object> properties) {
     BooleanExpression result = null;
     for (final Map.Entry<String, Object> entry : properties.entrySet())
-      result = and(result, new ComparisonExpression(new PropertyAccessExpression(variable, entry.getKey(), true),
-          ComparisonExpression.Operator.EQUALS, (Expression) entry.getValue()));
+      result = and(result, new InlinePropertyCheck(variable, entry.getKey(), (Expression) entry.getValue()));
     return result;
+  }
+
+  /** The check the pattern makes, and not a comparison: {@code =} looks at the declarations of both sides, an inline property at its own. */
+  public record InlinePropertyCheck(String variable, String key, Expression expected) implements BooleanExpression {
+    @Override
+    public boolean evaluate(final Result row, final CommandContext context) {
+      final Document record = InlineProperties.boundRecord(row.getProperty(variable));
+      return record != null && InlineProperties.matchesProperty(record, key, InlineProperties.resolve(expected, row, context));
+    }
+
+    @Override
+    public String getText() {
+      return variable + " {" + key + ": " + expected.getText() + "}";
+    }
   }
 
   private static BooleanExpression and(final BooleanExpression left, final BooleanExpression right) {

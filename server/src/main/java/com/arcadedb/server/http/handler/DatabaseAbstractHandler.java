@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
@@ -128,23 +129,40 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     super(httpServer);
   }
 
-  /** Whether an answer with a RID of a linked database must be refused: the database has links and the client cannot read them. */
-  protected static boolean refusesLinkedRIDs(final HttpServerExchange exchange, final Database database) {
-    return database != null && DatabaseLinks.hasLinks(database)
-        && !"true".equalsIgnoreCase(exchange.getRequestHeaders().getFirst(LINKED_RIDS_HEADER));
+  /**
+   * Whether {@code json}, part of an answer, must be refused: the client did not declare that it reads the RIDs of linked databases, and it
+   * holds one. Asked after the command ran, which can be the one that created the first link. The rows for a client with typed values are
+   * checked one by one before they become JSON, see {@link UndeclaredLinkedRIDs#checked}.
+   */
+  protected static boolean refusesLinkedRIDs(final Database database, final Object json) {
+    return UndeclaredLinkedRIDs.isSet() && !UndeclaredLinkedRIDs.isTyped() && hasLinks(database) && DatabaseLinks.containsLinkedRID(json.toString());
+  }
+
+  private static boolean hasLinks(final Database database) {
+    try {
+      return DatabaseLinks.hasLinks(database);
+    } catch (final DatabaseIsClosedException e) {
+      // THIS COPY IS BEING REPLACED, AND THE ANSWER CAN BE THE ONE OF THE LEADER
+      return true;
+    }
   }
 
   /** Checks the answer inside the transaction of the request, so a refused command writes nothing. A streamed one checks each row. */
   private ExecutionResponse executeForClient(final HttpServerExchange exchange, final ServerSecurityUser user, final Database database,
       final JSONObject payload) throws Exception {
-    if (!refusesLinkedRIDs(exchange, database))
+    final String declared = exchange.getRequestHeaders().getFirst(LINKED_RIDS_HEADER);
+    if (database == null || "true".equalsIgnoreCase(declared))
       return execute(exchange, user, database, payload);
+    if (UndeclaredLinkedRIDs.REFUSE_TYPED.equals(declared))
+      return UndeclaredLinkedRIDs.callTyped(() -> execute(exchange, user, database, payload));
 
-    final ExecutionResponse response = UndeclaredLinkedRIDs.call(() -> execute(exchange, user, database, payload));
-    if (response != null && response.getResponse() != null
-        && DatabaseLinks.containsLinkedRID(response.getResponse()))
-      throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
-    return response;
+    // WHETHER THE DATABASE HAS LINKS OR NOT: THE COMMAND CAN CREATE THE FIRST ONE, AND A REPLICA MAY NOT HAVE APPLIED IT YET
+    return UndeclaredLinkedRIDs.call(() -> {
+      final ExecutionResponse response = execute(exchange, user, database, payload);
+      if (response != null && response.getResponse() != null && refusesLinkedRIDs(database, response.getResponse()))
+        throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
+      return response;
+    });
   }
 
   protected abstract ExecutionResponse execute(HttpServerExchange exchange, ServerSecurityUser user, Database database,

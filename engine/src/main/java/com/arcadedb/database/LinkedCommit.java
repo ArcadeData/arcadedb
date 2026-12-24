@@ -134,8 +134,9 @@ public final class LinkedCommit {
    * @param edge   the edge, as this database sees it
    * @param vertex the destination of the edge, as this database sees it
    * @param source the source of the edge, only for {@link Operation#ADD}
+   * @param target the linked database, as it was opened when the grants of the caller were checked there
    */
-  public record Change(Operation operation, RID edge, RID vertex, RID source) {
+  public record Change(Operation operation, RID edge, RID vertex, RID source, DatabaseInternal target) {
     int link() {
       return RID.linkOf((operation == Operation.DELETE_EDGE ? edge : vertex).getBucketId());
     }
@@ -186,15 +187,19 @@ public final class LinkedCommit {
 
   /** Refuses an edge of a bidirectional type whose linked destination cannot hold a pointer to it. To ask before anything is stored. */
   public static void checkDestination(final DatabaseInternal source, final RID vertex) {
+    checkedDestination(source, vertex);
+  }
+
+  private static DatabaseInternal checkedDestination(final DatabaseInternal source, final RID vertex) {
     final DatabaseInternal target = DatabaseLinks.target(source, RID.linkOf(vertex.getBucketId()));
     if (DatabaseLinks.linkTo(target, source.getName()) == 0)
       throw DatabaseLinks.noLinkBack(source, target);
     checkAccess(source, target, RID.localBucketOf(vertex.getBucketId()), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    return target;
   }
 
   public static void edgeCreated(final DatabaseInternal database, final RID edge, final RID vertex, final RID source) {
-    checkDestination(database, vertex);
-    register(database, new Change(Operation.ADD, edge, vertex, source));
+    register(database, new Change(Operation.ADD, edge, vertex, source, checkedDestination(database, vertex).getEmbedded()));
   }
 
   public static void edgeDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
@@ -204,7 +209,7 @@ public final class LinkedCommit {
     if (target == null)
       return;
     checkAccess(database, target, RID.localBucketOf(vertex.getBucketId()), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
-    register(database, new Change(Operation.REMOVE, edge, vertex, null));
+    register(database, new Change(Operation.REMOVE, edge, vertex, null, target.getEmbedded()));
   }
 
   /** {@code vertex} is being deleted, and {@code edge}, stored in a linked database, ends in it. */
@@ -213,7 +218,7 @@ public final class LinkedCommit {
     if (target == null)
       return;
     checkAccess(database, target, RID.localBucketOf(edge.getBucketId()), SecurityDatabaseUser.ACCESS.DELETE_RECORD);
-    register(database, new Change(Operation.DELETE_EDGE, edge, vertex, null));
+    register(database, new Change(Operation.DELETE_EDGE, edge, vertex, null, target.getEmbedded()));
   }
 
   private static void checkAccess(final DatabaseInternal source, final DatabaseInternal target, final int bucketId,
@@ -329,6 +334,10 @@ public final class LinkedCommit {
       if (target == null)
         throw new DatabaseLinkException("The database of the link " + change.link() + " of '" + database.getName()
             + "' was closed while the transaction was changing its edges");
+      if (target.getEmbedded() != change.target())
+        // THE RIGHTS OF THE CALLER, AND THE VERTICES, WERE THE ONES OF THE OTHER COPY: THE STATEMENT ASKS AGAIN
+        throw new ConcurrentModificationException("The database '" + target.getName() + "', linked from '" + database.getName()
+            + "', was opened again while the transaction was changing its edges. Please retry the operation");
       result.computeIfAbsent(target, k -> new ArrayList<>()).add(change);
     }
     return result;
@@ -577,9 +586,26 @@ public final class LinkedCommit {
       final Runnable callbacks = owed != null && tx.isDeferringCallbacks() ? tx.takeDeferredCallbacks() : null;
       if (callbacks != null)
         owed.add(() -> asEngine(database, () -> {
-          callbacks.run();
+          runCallbacks(database, tx, callbacks);
           return null;
         }));
+    }
+  }
+
+  /**
+   * Runs what the ended {@code tx} owes with it on top of the transactions of the thread, as any commit does: with one of the caller there,
+   * the work would join it and be lost when it rolls back.
+   */
+  private static void runCallbacks(final DatabaseInternal database, final TransactionContext tx, final Runnable callbacks) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    final boolean nested = context.getLastTransaction() != tx;
+    if (nested)
+      context.pushTransaction(tx);
+    try {
+      callbacks.run();
+    } finally {
+      if (nested && context.getLastTransaction() == tx)
+        context.popIfNotLastTransaction();
     }
   }
 

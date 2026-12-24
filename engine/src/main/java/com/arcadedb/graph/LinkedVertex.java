@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import java.util.function.UnaryOperator;
 
 /**
@@ -90,6 +91,11 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     return new LinkedIterator<>(source, (DatabaseInternal) database, () -> walk.apply(origin), edge -> LinkedEdge.of(source, (DatabaseInternal) database, this::linked, edge));
   }
 
+  /** What {@code count} counts on this vertex in the linked database, read as the caller. */
+  long count(final ToLongFunction<Vertex> count) {
+    return read(() -> count.applyAsLong(origin));
+  }
+
   /**
    * {@code edges}, read from this vertex in {@code direction}, with the ones the open transaction of the source database added to it and without
    * the ones it deleted: the commit writes them in the linked database.
@@ -131,7 +137,7 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     return false;
   }
 
-  private boolean hasPending(final DIRECTION direction) {
+  boolean hasPending(final DIRECTION direction) {
     return direction != DIRECTION.OUT && LinkedCommit.pendingOf(source, rid) != null;
   }
 

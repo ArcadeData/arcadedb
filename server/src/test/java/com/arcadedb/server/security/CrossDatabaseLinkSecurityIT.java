@@ -45,6 +45,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
   private static final String TARGET   = "linktarget";
+  private static final String THIRD = "linksecuritythird";
   private static final String GROUP    = "linkReader";
   private static final String PASSWORD = "linkpassword1";
 
@@ -239,12 +240,13 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
   @Test
   void linksAreManagedWithTheCallerGrants() throws Exception {
     final Database target = getServer(0).createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
+    final Database third = getServer(0).createDatabase(THIRD, ComponentFile.MODE.READ_WRITE);
     final ServerSecurity security = getServer(0).getSecurity();
     try {
       security.saveGroup(getDatabaseName(), GROUP, new JSONObject().put("access", new JSONArray()).put("types", new JSONObject()
           .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))));
       createUser("linkboth", new JSONObject().put(getDatabaseName(), new JSONArray().put(GROUP)).put(TARGET, new JSONArray().put("admin")));
-      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")));
+      createUser("linksource", new JSONObject().put(getDatabaseName(), new JSONArray().put("admin")).put(THIRD, new JSONArray().put("admin")));
 
       // no schema grant: the same refusal whether the database exists or not
       for (final String name : new String[] { TARGET, "nope" })
@@ -265,6 +267,11 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET).doesNotContain("catalog");
       assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS catalog TO " + TARGET))).as(
           "nor by the answer for the one that exists").isEqualTo(withoutRequestId(missing).replace("nope", TARGET));
+      // nor by the refusal of the same name for a database the caller may access
+      final String another = "CREATE DATABASE LINK IF NOT EXISTS catalog TO " + THIRD;
+      assertThat(query("linksource", PASSWORD, another)).startsWith("4").contains("already exists").doesNotContain("another database")
+          .doesNotContain(TARGET);
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, another)).startsWith("4").contains("another database");
       assertThat(query("linkboth", PASSWORD, "DROP DATABASE LINK catalog")).startsWith("403");
 
       // the notes the engine completes the commits with are written by the engine only, whatever the grants
@@ -287,9 +294,11 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       for (final String user : new String[] { "linkboth", "linksource" })
         if (security.existsUser(user))
           security.dropUser(user);
-      if (target.isOpen())
-        ((ServerDatabase) target).getEmbedded().drop();
+      for (final Database database : new Database[] { target, third })
+        if (database.isOpen())
+          ((ServerDatabase) database).getEmbedded().drop();
       getServer(0).removeDatabase(TARGET);
+      getServer(0).removeDatabase(THIRD);
     }
   }
 

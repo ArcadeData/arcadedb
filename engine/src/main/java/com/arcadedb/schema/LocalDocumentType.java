@@ -2702,6 +2702,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType removeBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     // A BUCKET OF NO TYPE IS GOVERNED BY NO TYPE'S PERMISSIONS: DETACHING ONE THAT HOLDS RECORDS MUST NOT OPEN THEM. A DROP OF
     // THE TYPE DETACHES ITS BUCKETS TO DROP THEM, RECORDS AND ALL, SO IT OPENS NOTHING
     recordFileChanges(() -> {

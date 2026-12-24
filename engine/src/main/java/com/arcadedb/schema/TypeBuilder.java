@@ -286,6 +286,9 @@ public class TypeBuilder<T> {
         checkPageSizeOfNewBuckets(schema, t.buckets.size(), t.hasExternalProperties() || anyHasExternalProperties(toLink));
       }
 
+      if (!toLink.isEmpty() || t.buckets.size() < buckets)
+        LinkedCommit.checkNotPendingType(database, typeName);
+
       // ONE FRAME for the growth and the links, as for a type made from nothing (issue #10537): every bucket created and every super
       // type linked used to publish a schema entry of its own
       return schema.recordFileChanges(() -> {

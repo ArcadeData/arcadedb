@@ -6846,6 +6846,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // commits, as this node does with a command it runs itself (issue #15819)
     if (!clientRequest || !UndeclaredLinkedRIDs.isSet())
       builder.header(DatabaseAbstractHandler.LINKED_RIDS_HEADER, "true");
+    else if (UndeclaredLinkedRIDs.isTyped())
+      builder.header(DatabaseAbstractHandler.LINKED_RIDS_HEADER, UndeclaredLinkedRIDs.REFUSE_TYPED);
 
     if (ordinalTrusted) {
       // One hop, and the receiving node knows it: if this address does not identify the leader, the node it

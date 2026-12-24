@@ -137,7 +137,7 @@ class ForwardRetryIdempotencyTest {
               : null);
 
       final AtomicReference<ExecutionResponse> response = new AtomicReference<>();
-      handler.executeInTransaction(null, null, database, null, response, 5);
+      handler.executeInTransaction(new HttpServerExchange(null), null, database, null, response, 5);
 
       assertThat(attempts.get())
           .as("the engine retries a NeedRetryException raised inside the transaction block, so the command runs "
@@ -159,7 +159,7 @@ class ForwardRetryIdempotencyTest {
           attempt -> new DuplicatedKeyException("Idx", "[1]", new RID(1, 1)));
 
       assertThatThrownBy(
-          () -> handler.executeInTransaction(null, null, database, null, new AtomicReference<>(), 5))
+          () -> handler.executeInTransaction(new HttpServerExchange(null), null, database, null, new AtomicReference<>(), 5))
           .isInstanceOf(DuplicatedKeyException.class);
 
       assertThat(attempts.get()).isEqualTo(2);
@@ -177,7 +177,7 @@ class ForwardRetryIdempotencyTest {
           attempt -> new ConcurrentModificationException("Record #1:1 modified by another transaction"));
 
       assertThatThrownBy(
-          () -> handler.executeInTransaction(null, null, database, null, new AtomicReference<>(), 3))
+          () -> handler.executeInTransaction(new HttpServerExchange(null), null, database, null, new AtomicReference<>(), 3))
           .isInstanceOf(ConcurrentModificationException.class);
 
       assertThat(attempts.get()).isEqualTo(3);
@@ -198,7 +198,7 @@ class ForwardRetryIdempotencyTest {
       };
 
       assertThatThrownBy(
-          () -> handler.executeInTransaction(null, null, database, null, new AtomicReference<>(), 1))
+          () -> handler.executeInTransaction(new HttpServerExchange(null), null, database, null, new AtomicReference<>(), 1))
           .isInstanceOf(TransactionException.class)
           .hasMessage("Error on executing command")
           .hasCauseInstanceOf(IOException.class);
@@ -281,7 +281,7 @@ class ForwardRetryIdempotencyTest {
         }
       };
 
-      handler.executeInTransaction(null, null, database, null, new AtomicReference<>(), 3);
+      handler.executeInTransaction(new HttpServerExchange(null), null, database, null, new AtomicReference<>(), 3);
 
       assertThat(attempts.get()).isEqualTo(2);
       assertThat(ordinalsPerAttempt).containsExactly(List.of(1, 2), List.of(1, 2));

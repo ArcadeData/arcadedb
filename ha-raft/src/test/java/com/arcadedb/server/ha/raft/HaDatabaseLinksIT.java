@@ -172,6 +172,30 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
   }
 
+  /** Nor is it part of the transaction the caller has open in the linked database. */
+  @Test
+  void aCallbackDoesNotJoinTheTransactionOfTheCaller() {
+    final Database products = on(leaderIndex(), PRODUCTS);
+    products.command("sql", "CREATE DOCUMENT TYPE Refreshed").close();
+    final AtomicInteger runs = new AtomicInteger();
+    final AfterRecordUpdateListener listener = record -> ((DatabaseInternal) products).getTransaction()
+        .addAfterCommitCallbackIfAbsent("issue15819", () -> {
+          products.transaction(() -> products.newDocument("Refreshed").save());
+          runs.incrementAndGet();
+        });
+    products.begin();
+    products.getEvents().registerListener(listener);
+    try {
+      connect();
+    } finally {
+      products.getEvents().unregisterListener(listener);
+      products.rollback();
+    }
+    assertThat(runs.get()).isEqualTo(1);
+    assertThat(products.countType("Refreshed", false)).isEqualTo(1);
+    awaitEdges(1);
+  }
+
   /** What the transaction of the linked database owes after its commit can commit in turn: it runs when the locks and the gates are left. */
   @Test
   void aCallbackOfTheLinkedTransactionCanChangeTheSchema() {

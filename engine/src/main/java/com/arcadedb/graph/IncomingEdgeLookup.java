@@ -229,6 +229,17 @@ public final class IncomingEdgeLookup {
   /** The edges into {@code vertex}, of {@code vertexDatabase}, that the linked databases of {@code source} other than that one store. */
   private void addEdgesHeldElsewhere(final MultiIterator<Edge> result, final CommandContext context, final DatabaseInternal source,
       final DatabaseInternal vertexDatabase, final RID vertex, final Vertex.DIRECTION direction, final String[] edgeTypes) {
+    visitHeldElsewhere(context, source, vertexDatabase, vertex, direction, edgeTypes,
+        (holder, snapshot, target) -> result.addIterator(LinkedVertex.edgesHeldBy(source, holder, () -> snapshot.edgesInto(target))));
+  }
+
+  /** The unidirectional edges a linked database holds into {@code vertex}, which it knows as {@code target}. */
+  private interface HeldElsewhere {
+    void visit(EdgeHolder holder, Snapshot snapshot, RID target);
+  }
+
+  private void visitHeldElsewhere(final CommandContext context, final DatabaseInternal source, final DatabaseInternal vertexDatabase,
+      final RID vertex, final Vertex.DIRECTION direction, final String[] edgeTypes, final HeldElsewhere visitor) {
     for (final EdgeHolder holder : edgeHoldersInto(source, vertexDatabase, vertex)) {
       final DatabaseInternal database = holder.database();
       final String[] types = LinkedVertex.typesOf(database, edgeTypes);
@@ -240,7 +251,7 @@ public final class IncomingEdgeLookup {
         continue;
       final RID target = new RID(RID.linkedBucketId(holder.linkToVertex(), RID.localBucketOf(vertex.getBucketId())), vertex.getPosition());
       for (final Snapshot snapshot : held.snapshots)
-        result.addIterator(LinkedVertex.edgesHeldBy(source, holder, () -> snapshot.edgesInto(target)));
+        visitor.visit(holder, snapshot, target);
     }
   }
 
@@ -338,7 +349,10 @@ public final class IncomingEdgeLookup {
       final String... edgeTypes) {
     if (vertex instanceof LinkedVertex linked)
       return countEdgesOfLinked(context, linked, direction, false, edgeTypes);
-    final Involved involved = involved(context, vertex, direction, edgeTypes);
+    return countEdges(involved(context, vertex, direction, edgeTypes), vertex, direction, edgeTypes);
+  }
+
+  private static long countEdges(final Involved involved, final Vertex vertex, final Vertex.DIRECTION direction, final String[] edgeTypes) {
     if (involved == null)
       return vertex.countEdges(direction, edgeTypes);
 
@@ -365,8 +379,10 @@ public final class IncomingEdgeLookup {
       return countEdges(context, vertex, direction, edgeTypes);
     if (vertex instanceof LinkedVertex linked)
       return countEdgesOfLinked(context, linked, direction, true, edgeTypes);
+    return countPatternEdges(involved(context, vertex, direction, edgeTypes), vertex, edgeTypes);
+  }
 
-    final Involved involved = involved(context, vertex, direction, edgeTypes);
+  private static long countPatternEdges(final Involved involved, final Vertex vertex, final String[] edgeTypes) {
     if (involved == null)
       return countUndirectedEdges(vertex, edgeTypes);
 
@@ -388,12 +404,36 @@ public final class IncomingEdgeLookup {
     return count;
   }
 
-  /** @param selfLoopOnce under {@link Vertex.DIRECTION#BOTH}, counts a self loop once although it is in both lists */
+  /**
+   * The entries of the lists, as for a vertex of this database: no edge is loaded to be counted. Only the ones the open transaction changed
+   * need the edges.
+   *
+   * @param selfLoopOnce under {@link Vertex.DIRECTION#BOTH}, counts a self loop once although it is in both lists
+   */
   private static long countEdgesOfLinked(final CommandContext context, final LinkedVertex vertex, final Vertex.DIRECTION direction,
       final boolean selfLoopOnce, final String... edgeTypes) {
     if (direction == Vertex.DIRECTION.OUT)
       return vertex.countEdges(direction, edgeTypes);
     final RID identity = vertex.getIdentity();
+    final IncomingEdgeLookup lookup = context != null ? context.getIncomingEdgeLookup() : null;
+    if (lookup != null && !vertex.hasPending(direction)) {
+      final String[] types = vertex.typesOfTheTarget(direction, edgeTypes);
+      final long[] total = new long[1];
+      if (types != null)
+        total[0] = vertex.count(origin -> {
+          final Involved held = involved(context, lookup.ofLinkedDatabase(origin.getDatabase()), origin.getDatabase(), direction, types);
+          return selfLoopOnce ? countPatternEdges(held, origin, types) : countEdges(held, origin, direction, types);
+        });
+      final Involved involved = involved(context, lookup, vertex.getDatabase(), direction, edgeTypes);
+      if (involved != null)
+        for (final Snapshot snapshot : involved.snapshots)
+          total[0] += snapshot.count(identity, false);
+      final DatabaseInternal source = (DatabaseInternal) vertex.getDatabase();
+      lookup.visitHeldElsewhere(context, source, vertex.getLinkedDatabase(), identity, direction, edgeTypes, (holder, snapshot, target) ->
+          total[0] += DatabaseLinks.readAsCaller(source, holder.database(), () -> snapshot.count(target, false)));
+      return total[0];
+    }
+
     long count = direction == Vertex.DIRECTION.BOTH ? vertex.countEdges(Vertex.DIRECTION.OUT, edgeTypes) : 0L;
     for (final Iterator<Edge> it = getEdgesOfLinked(context, vertex, Vertex.DIRECTION.IN, edgeTypes); it.hasNext(); )
       if (!identity.equals(it.next().getOut()) || !selfLoopOnce)

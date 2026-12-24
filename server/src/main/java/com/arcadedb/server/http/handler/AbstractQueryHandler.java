@@ -20,7 +20,6 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
@@ -49,6 +48,7 @@ import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import io.undertow.server.HttpServerExchange;
@@ -412,7 +412,6 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     // here would have made the two encodings disagree about the same query.
     final int effectiveLimit = applyMaxResultRows(statedLimit, maxResultRows);
     final boolean ceilingLowered = effectiveLimit != statedLimit;
-    final boolean refusesLinkedRIDs = refusesLinkedRIDs(exchange, database);
 
     exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, NdJsonResultStream.CONTENT_TYPE);
     // Proxies that buffer a response would defeat the encoding without saying so; the same header the SSE paths
@@ -434,7 +433,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         while (qResult != null && qResult.hasNext()) {
           final JSONObject row = serializerImpl.serializeResult(database, qResult.next());
           rowHeap.add(row);
-          if (refusesLinkedRIDs && DatabaseLinks.containsLinkedRID(row.toString()))
+          if (refusesLinkedRIDs(database, row))
             throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
           stream.writeRecord(row);
           rowHeap.close();
@@ -464,7 +463,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       try {
         final FacetResults facets = qResult != null ? qResult.getFacets() : null;
         facetsJson = facets != null ? facetsJson(database, facets, includeTypeHints) : null;
-        if (refusesLinkedRIDs && facetsJson != null && DatabaseLinks.containsLinkedRID(facetsJson.toString()))
+        if (facetsJson != null && refusesLinkedRIDs(database, facetsJson))
           throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
       } catch (final RuntimeException e) {
         return streamFailed(exchange, database, stream, e, returned);
@@ -548,7 +547,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       boolean expansionCut = false;
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(qResult.next());
 
         if (row.isVertex()) {
           final Vertex v = row.getVertex().get();
@@ -592,7 +591,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       boolean expansionCut = false;
 
       while (qResult.hasNext()) {
-        final Result row = qResult.next();
+        final Result row = UndeclaredLinkedRIDs.checked(qResult.next());
 
         try {
           // Always add to records without deduplication - UNWIND queries can legitimately
@@ -705,7 +704,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final JSONObject response, final JsonSerializer serializerImpl, final ResponseHeap heap) {
     final JSONArray result = new JSONArray();
     while (qResult.hasNext()) {
-      final Result r = qResult.next();
+      final Result r = UndeclaredLinkedRIDs.checked(qResult.next());
       final JSONObject row = serializerImpl.serializeResult(database, r);
       heap.add(row);
       result.put(row);

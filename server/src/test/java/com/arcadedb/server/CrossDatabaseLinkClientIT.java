@@ -115,6 +115,16 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     assertThat(response.body()).contains("#1:2:3");
   }
 
+  /** The database has its first link only once the command runs: the answer is checked against what it has then. */
+  @Test
+  void theFirstLinkIsCreatedByTheCommandThatAnswersIt() throws Exception {
+    final String script = "CREATE DATABASE LINK back TO " + getDatabaseName() + "; SELECT @rid AS local, #1:" + bike.getBucketId() + ":0 AS item FROM Bike;";
+    final HttpResponse<String> refused = HttpClient.newHttpClient().send(
+        request(TARGET, new JSONObject().put("language", "sqlscript").put("command", script), null).build(), HttpResponse.BodyHandlers.ofString());
+    assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+    assertThat(refused.body()).contains(HEADER);
+  }
+
   @Test
   void aRefusedCommandWritesNothing() throws Exception {
     final String sql = "INSERT INTO Audit SET item = " + linked;
@@ -167,9 +177,10 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     type.createProperty("serial", Type.LONG);
     type.createProperty("price", Type.DECIMAL);
     type.createProperty("services", Type.LIST, "DATE");
+    type.createProperty("counts", Type.LIST, "LONG");
     final LocalDateTime sold = LocalDateTime.of(2026, 3, 4, 5, 6, 7);
     target.transaction(() -> bike.asVertex().modify().set("built", LocalDate.of(2026, 1, 2)).set("sold", sold).set("spare", bike).set("serial", 7L)
-        .set("price", new BigDecimal("12.50")).set("services", List.of(LocalDate.of(2026, 2, 3))).save());
+        .set("price", new BigDecimal("12.50")).set("services", List.of(LocalDate.of(2026, 2, 3))).set("counts", List.of(1L, 2L)).save());
 
     try (final RemoteDatabase remote = new RemoteDatabase("127.0.0.1", getServerHttpPort(), getDatabaseName(), "root",
         DEFAULT_PASSWORD_FOR_TESTS)) {
@@ -179,7 +190,7 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
         expected = direct.query("sql", "SELECT FROM " + bike).next().getVertex().get();
         for (final String query : new String[] { "SELECT FROM " + linked, "SELECT expand(out('Contains')) FROM Order" }) {
           final Vertex actual = remote.query("sql", query).next().getVertex().get();
-          for (final String property : new String[] { "name", "built", "sold", "serial", "price", "services" })
+          for (final String property : new String[] { "name", "built", "sold", "serial", "price", "services", "counts" })
             assertThat(actual.<Object>get(property)).as(query + ": " + property).isEqualTo(expected.get(property));
           assertThat(actual.<Object>get("spare")).as(query).isEqualTo(linked).isInstanceOf(RID.class);
         }

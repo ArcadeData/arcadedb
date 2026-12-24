@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -120,6 +121,33 @@ class CrossDatabaseLinkEdgesTest {
       assertThat(linkedWheel.isConnectedTo(spoke)).as("the RID as the target sees it").isFalse();
       assertThat(linkedWheel.getVertices(Vertex.DIRECTION.OUT).size()).isEqualTo(1);
     });
+  }
+
+  /** The count is the length of the list, as in the database of the vertex, also when an entry has lost its edge. */
+  @Test
+  void theCountOfALinkedVertexIsTheOneOfItsDatabase() {
+    products.transaction(() -> {
+      final RID edge = wheel.asVertex().getEdges(Vertex.DIRECTION.OUT, "Has").iterator().next().getIdentity();
+      products.getSchema().getBucketById(edge.getBucketId()).deleteRecord(edge);
+    });
+    orders.transaction(() -> products.transaction(() -> {
+      for (final Vertex.DIRECTION direction : Vertex.DIRECTION.values()) {
+        assertThat(linked(wheel).asVertex().countEdges(direction)).as(direction.name()).isEqualTo(wheel.asVertex().countEdges(direction));
+        assertThat(linked(wheel).asVertex().countEdges(direction, "Has")).as(direction.name())
+            .isEqualTo(wheel.asVertex().countEdges(direction, "Has"));
+      }
+      assertThat(linked(wheel).asVertex().countEdges(Vertex.DIRECTION.OUT)).isEqualTo(1);
+    }));
+  }
+
+  @Test
+  void aValueThatContainsItselfIsSearchedOnce() {
+    final Map<String, Object> value = new HashMap<>();
+    value.put("self", value);
+    value.put("list", List.of(value, "#1:2:3"));
+    assertThat(DatabaseLinks.holdsLinkedRID(value)).isFalse();
+    value.put("rid", linked(bike));
+    assertThat(DatabaseLinks.holdsLinkedRID(value)).isTrue();
   }
 
   @Test

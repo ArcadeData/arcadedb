@@ -824,9 +824,8 @@ public class GraphDatabaseChecker {
     if (report.salvagedLightEdges > 0)
       report.warn("carried over " + report.salvagedLightEdges + " lightweight edges from the edge lists that were rebuilt");
 
-    final long salvagedLinkedEdges = applyPendingLinks(plan.salvagedLinkedInLinks, Vertex.DIRECTION.IN, null, report);
-    if (salvagedLinkedEdges > 0)
-      report.warn("carried over " + salvagedLinkedEdges + " edges stored in linked databases from the edge lists that were rebuilt");
+    if (plan.carriedOverLinkedEdges > 0)
+      report.warn("carried over " + plan.carriedOverLinkedEdges + " edges stored in linked databases from the edge lists that were rebuilt");
 
     // #10406: THE LIGHTWEIGHT EDGES OF THE UNREADABLE PARTS, REBUILT FROM THEIR COPIES IN THE FAR ENDPOINTS' LISTS
     report.recoveredLightEdges = applyPendingLinks(plan.recoveredOutLinks, Vertex.DIRECTION.OUT, null, report)
@@ -957,6 +956,12 @@ public class GraphDatabaseChecker {
    */
   private long applyPendingLinks(final PendingLinks pending, final Vertex.DIRECTION direction,
       final Set<RID> skipVertices, final CheckReport report) {
+    return applyPendingLinks(pending, direction, skipVertices, true, report);
+  }
+
+  /** @param inBatches false for entries that must be committed together with what the caller wrote before them */
+  private long applyPendingLinks(final PendingLinks pending, final Vertex.DIRECTION direction,
+      final Set<RID> skipVertices, final boolean inBatches, final CheckReport report) {
     long applied = 0;
     for (int i = 0; i < pending.size(); i++) {
       final RID vertexRID = pending.vertex(i);
@@ -982,7 +987,8 @@ public class GraphDatabaseChecker {
       } catch (final Exception e) {
         report.warn("vertex " + vertexRID + " could not be re-linked to edge " + edgeRID + " (error: " + describe(e) + ")");
       }
-      commitRepairBatchIfFull();
+      if (inBatches)
+        commitRepairBatchIfFull();
     }
     return applied;
   }
@@ -1657,9 +1663,10 @@ public class GraphDatabaseChecker {
     try {
       final Vertex vertex = database.lookupByRID(vertexRID, true).asVertex(true);
       final boolean out = direction == Vertex.DIRECTION.OUT;
+      final PendingLinks linkedInLinks = new PendingLinks(database);
       if (!(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID))
         salvageLightEdges((VertexInternal) vertex, direction, out ? plan.salvagedOutLinks : plan.salvagedInLinks,
-            plan.salvagedLinkedInLinks, report);
+            linkedInLinks, report);
 
       final MutableVertex mutable = vertex.modify();
       if (direction == Vertex.DIRECTION.OUT)
@@ -1667,6 +1674,8 @@ public class GraphDatabaseChecker {
       else
         mutable.setInEdgesHeadChunk(null);
       mutable.save();
+      // #15819: IN THE BATCH THAT DROPS THE LIST. NOTHING ELSE IN THIS DATABASE HAS THEM, SO A CHECK STOPPED IN BETWEEN WOULD LOSE THEM
+      plan.carriedOverLinkedEdges += applyPendingLinks(linkedInLinks, Vertex.DIRECTION.IN, null, false, report);
     } catch (final RecordNotFoundException e) {
       // The vertex is gone - another arm of this same run deleted it - so there is no chain left to drop.
     } catch (final Exception e) {
@@ -2382,7 +2391,8 @@ public class GraphDatabaseChecker {
     /** #10377: LIGHTWEIGHT edges read out of the IN lists about to be dropped. */
     final PendingLinks salvagedInLinks;
     /** The entries of the dropped incoming lists whose edge is stored in a linked database (#15819) */
-    final PendingLinks salvagedLinkedInLinks;
+    /** #15819: edges of linked databases carried over from a dropped list, written back as it is dropped. */
+    long               carriedOverLinkedEdges;
     /**
      * #10406: LIGHTWEIGHT edges of the dropped OUT lists that the readable part could not carry over, rebuilt from their
      * copies in the far endpoints' IN lists.
@@ -2405,7 +2415,6 @@ public class GraphDatabaseChecker {
       backRefInLinks = new PendingLinks(database);
       salvagedOutLinks = new PendingLinks(database);
       salvagedInLinks = new PendingLinks(database);
-      salvagedLinkedInLinks = new PendingLinks(database);
       recoveredOutLinks = new PendingLinks(database);
       recoveredInLinks = new PendingLinks(database);
     }

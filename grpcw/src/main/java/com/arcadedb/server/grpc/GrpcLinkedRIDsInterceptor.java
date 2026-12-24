@@ -69,12 +69,12 @@ class GrpcLinkedRIDsInterceptor implements ServerInterceptor {
   }
 
   static <T> T callWith(final boolean linkedRIDs, final Callable<T> task) throws Exception {
-    return linkedRIDs ? Context.current().withValue(LINKED_RIDS_KEY, Boolean.TRUE).call(task) : UndeclaredLinkedRIDs.call(task);
+    return linkedRIDs ? Context.current().withValue(LINKED_RIDS_KEY, Boolean.TRUE).call(task) : UndeclaredLinkedRIDs.callTyped(task);
   }
 
   private static void undeclared(final Runnable callback) {
     try {
-      UndeclaredLinkedRIDs.call(() -> {
+      UndeclaredLinkedRIDs.callTyped(() -> {
         callback.run();
         return null;
       });

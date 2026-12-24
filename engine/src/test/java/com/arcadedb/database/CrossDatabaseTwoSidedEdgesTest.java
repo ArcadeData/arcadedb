@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -32,7 +33,9 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import org.awaitility.Awaitility;
@@ -46,7 +49,9 @@ import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -597,6 +602,137 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(orders.lookupByRID(edge, true)).isNotNull();
   }
 
+  /** Nor through the bucket of the type, or the creation of the type that exists. */
+  @Test
+  void aUserCannotChangeTheTypeOfTheNotes() {
+    connect();
+    orders.command("sql", "CREATE DOCUMENT TYPE Notes").close();
+    final String bucket = orders.getSchema().getType(LinkedCommit.PENDING_TYPE).getBuckets(false).getFirst().getName();
+    final int buckets = orders.getSchema().getType(LinkedCommit.PENDING_TYPE).getBuckets(false).size();
+    final DatabaseContext.DatabaseContextTL onOrders = DatabaseContext.INSTANCE.getContext(orders.getDatabasePath());
+    onOrders.setCurrentUser(new OwnDatabaseOnly());
+    try {
+      for (final String sql : new String[] { "ALTER TYPE `DatabaseLinkPending` BUCKET -`" + bucket + "`",
+          "CREATE DOCUMENT TYPE `DatabaseLinkPending` IF NOT EXISTS EXTENDS Notes",
+          "CREATE DOCUMENT TYPE `DatabaseLinkPending` IF NOT EXISTS BUCKETS " + (buckets + 3) })
+        try {
+          orders.command("sql", sql).close();
+        } catch (final Exception e) {
+          assertThat(e).as(sql).hasStackTraceContaining("is reserved");
+        }
+    } finally {
+      onOrders.setCurrentUser(null);
+    }
+    final var type = orders.getSchema().getType(LinkedCommit.PENDING_TYPE);
+    assertThat(type.getBuckets(false)).hasSize(buckets).extracting(b -> b.getName()).contains(bucket);
+    assertThat(type.getSuperTypes()).isEmpty();
+  }
+
+  /** The number of a link is taken under the lock of the schema, also when the database takes no lock for its other operations. */
+  @Test
+  void concurrentLinksTakeDifferentNumbers() throws Exception {
+    final int threads = 8;
+    final Database[] targets = new Database[threads];
+    GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+    try {
+      for (int i = 0; i < threads; i++)
+        targets[i] = new DatabaseFactory(ROOT + "/live/target" + i).create();
+      try (final Database source = new DatabaseFactory(ROOT + "/live/unlocked").create()) {
+        final CyclicBarrier start = new CyclicBarrier(threads);
+        final List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+        final Thread[] workers = new Thread[threads];
+        for (int i = 0; i < threads; i++) {
+          final int index = i;
+          workers[i] = new Thread(() -> {
+            try {
+              start.await();
+              DatabaseLinks.create(source, "link" + index, "target" + index);
+            } catch (final Throwable e) {
+              failures.add(e);
+            }
+          });
+          workers[i].start();
+        }
+        for (final Thread worker : workers)
+          worker.join();
+        assertThat(failures).isEmpty();
+        assertThat(DatabaseLinks.list(source)).hasSize(threads).extracting(link -> link.id()).doesNotHaveDuplicates();
+      }
+    } finally {
+      GlobalConfiguration.BACKUP_ENABLED.reset();
+      for (final Database target : targets)
+        if (target != null && target.isOpen())
+          target.close();
+    }
+  }
+
+  /** The links are changed with the permission to do so, not through what the schema answers. */
+  @Test
+  void theLinksOfTheSchemaCannotBeChangedByWhoReadsThem() {
+    assertThatThrownBy(() -> DatabaseLinks.list(orders).clear()).isInstanceOf(UnsupportedOperationException.class);
+    final LocalSchema schema = ((DatabaseInternal) orders).getSchema().getEmbedded();
+    schema.getExtension(DatabaseLinkTable.EXTENSION).put(DatabaseLinkTable.LINKS, new JSONObject());
+    assertThat(DatabaseLinks.list(orders)).hasSize(1);
+    assertThat(schema.getDatabaseLinks()).as("read once").isSameAs(schema.getDatabaseLinks());
+  }
+
+  /** The vertices and the rights of the caller were the ones of the copy that was open when the statement ran. */
+  @Test
+  void aDatabaseReopenedBeforeTheCommitAsksForARetry() {
+    orders.begin();
+    order.asVertex().newEdge("Contains", linkedBike());
+    products.close();
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertThatThrownBy(() -> orders.commit()).isInstanceOf(ConcurrentModificationException.class).hasMessageContaining("opened again");
+    if (orders.isTransactionActive())
+      orders.rollback();
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(pointers(products)).isEmpty();
+    assertConnected(orders, products, connect());
+  }
+
+  /** What the transaction of the linked database owes after its commit is not part of the one the caller has open there. */
+  @Test
+  void aCallbackDoesNotJoinTheTransactionOfTheCaller() {
+    products.getSchema().createDocumentType("Refreshed");
+    final AtomicInteger runs = new AtomicInteger();
+    final AfterRecordUpdateListener listener = record -> ((DatabaseInternal) products).getTransaction()
+        .addAfterCommitCallbackIfAbsent("issue15819", () -> {
+          products.transaction(() -> products.newDocument("Refreshed").save());
+          runs.incrementAndGet();
+        });
+    products.begin();
+    products.getEvents().registerListener(listener);
+    try {
+      connect();
+    } finally {
+      products.getEvents().unregisterListener(listener);
+    }
+    assertThat(products.isTransactionActive()).isTrue();
+    products.rollback();
+    assertThat(runs.get()).isEqualTo(1);
+    assertThat(products.countType("Refreshed", false)).isEqualTo(1);
+  }
+
+  /** An inline property is compared the same way whether its value is known before the pattern or only once the linked vertex is read. */
+  @Test
+  void anInlinePropertyOfTheOtherEndIsComparedAsOverOneDatabase() {
+    products.transaction(() -> bike.asVertex().modify().set("code", "1").set("size", 2L).save());
+    orders.transaction(() -> order.asVertex().modify().set("code", 1).set("size", 2).save());
+    connect();
+    try (final Database one = new DatabaseFactory(ROOT + "/live/one").create()) {
+      one.getSchema().createVertexType("Product");
+      one.getSchema().createVertexType("Order");
+      one.getSchema().createEdgeType("Contains");
+      one.transaction(() -> one.newVertex("Order").set("name", "order", "code", 1, "size", 2).save()
+          .newEdge("Contains", one.newVertex("Product").set("name", "bike", "code", "1", "size", 2L).save()));
+      for (final String property : new String[] { "code", "size" }) {
+        final String query = "MATCH (p:Product) RETURN [(o:Order)-[:Contains]->(p {" + property + ": o." + property + "}) | o.name] AS v";
+        assertThat(values(products, "cypher", query)).as(property).isEqualTo(values(one, "cypher", query));
+      }
+    }
+  }
+
   /** A type made a subtype of the notes is not one of them. */
   @Test
   void aSubtypeOfTheNotesIsNotRead() {
@@ -664,8 +800,11 @@ class CrossDatabaseTwoSidedEdgesTest {
   }
 
   /** The incoming list is rebuilt from the edges of this database, which do not include the ones a linked database stores. */
-  @Test
-  void theRebuildOfAnIncomingListKeepsTheLinkedEdges() {
+  @ParameterizedTest
+  @CsvSource({ "false", "true" })
+  void theRebuildOfAnIncomingListKeepsTheLinkedEdges(final boolean onePagePerBatch) {
+    if (onePagePerBatch)
+      ((DatabaseInternal) products).getConfiguration().setValue(GlobalConfiguration.CHECK_DATABASE_REPAIR_BATCH_PAGES, 1);
     products.transaction(() -> {
       final MutableVertex other = products.newVertex("Product").set("name", "other").save();
       for (int i = 0; i < 500; i++)
