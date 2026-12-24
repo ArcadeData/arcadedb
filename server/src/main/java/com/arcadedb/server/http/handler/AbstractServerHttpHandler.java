@@ -91,6 +91,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
@@ -507,6 +508,14 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       throw new RequestRefusedBeforeExecutionException("Field '" + field + "' must be an integer");
     final double magnitude = n.doubleValue();
     if (Double.isNaN(magnitude) || magnitude > Integer.MAX_VALUE || magnitude < Integer.MIN_VALUE)
+      throw unusableLimit(field, null);
+    // A limit with a fraction is not an integer either: intValue() cut 5.5 to 5 and answered the page of a limit nobody wrote, while
+    // the same value in the query string of GET /query ("?limit=5.5") is refused. 5.0 is the integer 5 and stays accepted.
+    // A token with more digits than a double holds (5.00000000000000001) arrives as a BigDecimal, whose double value is the integral
+    // 5.0: its fraction is read from the decimal itself. Stripping its zeros is bounded by the JSON decoder, which builds a decimal
+    // only from a token of at most 1000 characters (JSONObject.isSafeBigNumber). A fraction in a token of up to 17 significant digits
+    // (5.0000000000000001) is rounded away by the decoder, which hands over the double 5.0: nothing is left to refuse here.
+    if (n instanceof BigDecimal decimal ? decimal.stripTrailingZeros().scale() > 0 : magnitude != Math.rint(magnitude))
       throw unusableLimit(field, null);
     return n.intValue();
   }
