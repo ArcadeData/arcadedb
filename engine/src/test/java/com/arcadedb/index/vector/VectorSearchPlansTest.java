@@ -590,7 +590,7 @@ class VectorSearchPlansTest {
 
     assertThatThrownBy(() -> terminating((guard, terminate) -> {
       terminate.run();
-      return index().countDeltaOnlyRows(index().mergedDelta(null), index().getOrdinalToVectorIdForTest(), guard);
+      return index().search().countDeltaOnlyRows(index().mergedDelta(null), index().getOrdinalToVectorIdForTest(), guard);
     })).isInstanceOf(QueryTerminatedException.class);
   }
 

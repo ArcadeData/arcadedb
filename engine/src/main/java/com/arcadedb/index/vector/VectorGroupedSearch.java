@@ -70,11 +70,14 @@ final class VectorGroupedSearch {
   private final LSMVectorIndex  index;
   private final VectorScorers   scorers;
   private final VectorExactScan exactScan;
+  private final VectorSearch    search;
 
-  VectorGroupedSearch(final LSMVectorIndex index, final VectorScorers scorers, final VectorExactScan exactScan) {
+  VectorGroupedSearch(final LSMVectorIndex index, final VectorScorers scorers, final VectorExactScan exactScan,
+      final VectorSearch search) {
     this.index = index;
     this.scorers = scorers;
     this.exactScan = exactScan;
+    this.search = search;
   }
 
   /**
@@ -263,7 +266,7 @@ final class VectorGroupedSearch {
       final int maxRows = (int) Math.min((long) limit * groupSize,
           Math.max(index.vectorIndex().size(), 0) + (long) index.deltaBuffer().deltaSize() + LSMVectorIndex.pendingCount(overlay));
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors
-      final Set<RID> allowedRIDs = index.allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+      final Set<RID> allowedRIDs = search.allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
           guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
@@ -352,7 +355,7 @@ final class VectorGroupedSearch {
         // (issue #5761). The group cap is applied to the score-ordered output below instead.
         // The first pass of a predicate an index can list is given up for the listing once it proves the predicate selective,
         // as on the ungrouped path (issue #10921)
-        LiveVectorBitsFilter bitsFilter = index.walkFilter(allowedRIDs, ordinalMap, overlay, guard, effectiveEfSearch,
+        LiveVectorBitsFilter bitsFilter = search.walkFilter(allowedRIDs, ordinalMap, overlay, guard, effectiveEfSearch,
             GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY);
 
         final ScoreFunction.ExactScoreFunction exactScoreFunction = scorer instanceof final BinaryQueryScorer binary ?
