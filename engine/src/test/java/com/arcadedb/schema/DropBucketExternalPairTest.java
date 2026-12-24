@@ -19,9 +19,13 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.DatabaseChecker;
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageId;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -29,6 +33,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -262,6 +267,43 @@ class DropBucketExternalPairTest extends TestHelper {
 
     assertThat(database.getSchema().existsBucket("Doc_1_ext")).isTrue();
     assertThat(database.countBucket("Doc_1_ext")).isEqualTo(externalValues + 1);
+  }
+
+  /** A record that cannot be read may be a document of the user: the scan skips it, so the bucket is kept. */
+  @Test
+  void aBucketHoldingARecordThatCannotBeReadStays() {
+    for (final String name : List.of("eb_ext", "eb_out_edges")) {
+      if (!database.getSchema().existsBucket("eb"))
+        database.command("sql", "CREATE BUCKET eb").close();
+      database.command("sql", "CREATE BUCKET " + name).close();
+      database.command("sql", "CREATE DOCUMENT TYPE D BUCKET " + name).close();
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketByName(name);
+      database.transaction(() -> database.newDocument("D").set("text", "x".repeat(bucket.getPageSize() * 2)).save());
+      breakTheChunkChainOfTheFirstRecord(bucket);
+      database.command("sql", "ALTER TYPE D BUCKET -" + name).close();
+
+      database.command("sql", "DROP BUCKET eb").close();
+
+      assertThat(database.getSchema().existsBucket(name)).as(name).isTrue();
+      // not left to the integrity check at the end
+      database.command("sql", "DROP TYPE D").close();
+      database.command("sql", "DROP BUCKET " + name).close();
+    }
+  }
+
+  /** Points the next chunk of the multi-page record in the first slot of {@code bucket} to a page that does not exist. */
+  private void breakTheChunkChainOfTheFirstRecord(final LocalBucket bucket) {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    db.transaction(() -> {
+      try {
+        final MutablePage page = db.getTransaction().getPageToModify(new PageId(db, bucket.getFileId(), 0), bucket.getPageSize(), false);
+        final int recordOffset = (int) page.readUnsignedInt(Binary.SHORT_SERIALIZED_SIZE);
+        assertThat(page.readByte(recordOffset)).as("the first chunk of a multi-page record").isEqualTo((byte) 3);
+        page.writeLong(recordOffset + 1 + Binary.INT_SERIALIZED_SIZE, 1_000_000L * bucket.getMaxRecordsInPage());
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    });
   }
 
   /** The same for the edge-list bucket of a vertex bucket, which goes with it too (#14693). */

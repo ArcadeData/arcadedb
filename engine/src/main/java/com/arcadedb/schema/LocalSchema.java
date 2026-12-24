@@ -5779,7 +5779,11 @@ public class LocalSchema implements Schema {
       final byte recordType = view.size() > 0 ? view.getByte(0) : -1;
       holdsOtherRecords[0] = recordType != EdgeSegment.RECORD_TYPE && recordType != StripeDirectory.RECORD_TYPE;
       return !holdsOtherRecords[0];
-    }, null);
+    }, (rid, exception) -> {
+      // A record that cannot be read may be the user's
+      holdsOtherRecords[0] = true;
+      return false;
+    });
 
     if (!holdsOtherRecords[0])
       result.add(edgeList);
@@ -5824,7 +5828,11 @@ public class LocalSchema implements Schema {
     external.scan((rid, view) -> {
       holdsOtherRecords[0] = view.size() == 0 || view.getByte(0) != ExternalValueRecord.RECORD_TYPE;
       return !holdsOtherRecords[0];
-    }, null);
+    }, (rid, exception) -> {
+      // A record that cannot be read may be the user's
+      holdsOtherRecords[0] = true;
+      return false;
+    });
 
     if (!holdsOtherRecords[0])
       result.add(external);
