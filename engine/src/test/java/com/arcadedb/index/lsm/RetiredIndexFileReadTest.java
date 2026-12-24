@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
@@ -29,11 +30,13 @@ import com.arcadedb.index.IndexReplacedException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -132,29 +135,73 @@ class RetiredIndexFileReadTest extends TestHelper {
    */
   @Test
   void aReadThatMeetsTheFileOfItsIndexMidDropIsAnIndexException() throws IOException {
-    database.transaction(() -> {
-      database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create().createProperty("name", Type.STRING);
-      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Doc", "name");
-      for (int i = 0; i < 1_000; i++)
-        database.newDocument("Doc").set("name", "name-" + (i % 50)).save();
-    });
-
-    final LSMTreeIndex index = (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Doc[name]")).getIndexesOnBuckets()[0];
+    final LSMTreeIndex index = createIndexedDocuments();
     final int fileId = index.getFileId();
 
     final DatabaseInternal db = (DatabaseInternal) database;
+    // The pages are in the file, so the read goes to the closed channel. The case of the pages that are not is the next test
+    assertThat(db.getPageManager().waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+    assertThat(totalPagesInFile(db, fileId)).isPositive();
+
     final ComponentFile file = dropButKeepRegistered(db, fileId);
     try {
-      assertThatThrownBy(() -> index.get(new Object[] { "name-7" })).isInstanceOf(IndexReplacedException.class)
-          .hasMessageContaining("retired").satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.RETRY));
-      assertThatThrownBy(() -> {
-        final IndexCursor cursor = index.iterator(true);
-        while (cursor.hasNext())
-          cursor.next();
-      }).isInstanceOf(IndexReplacedException.class);
+      assertReadsMeetARetiredIndex(index);
     } finally {
       unregister(db, file, fileId);
     }
+  }
+
+  /**
+   * Regression for #15839: the drop takes the pages not flushed yet out of the flush pipeline, so they never reach the file. A read
+   * then found the page past the end of the file, took it for a new one and got it blank: the lookup answered no row, instead
+   * of the {@link IndexReplacedException} that plans the statement again.
+   */
+  @Test
+  void aReadMidDropOfAnIndexWhosePagesWereNeverFlushedIsAnIndexException() throws Throwable {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    withFlushSuspended(() -> {
+      final LSMTreeIndex index = createIndexedDocuments();
+      final int fileId = index.getFileId();
+      assertThat(totalPagesInFile(db, fileId)).as("no page of the index may have been flushed").isZero();
+
+      final ComponentFile file = dropButKeepRegistered(db, fileId);
+      try {
+        assertReadsMeetARetiredIndex(index);
+      } finally {
+        unregister(db, file, fileId);
+      }
+    });
+  }
+
+  /**
+   * The step before, #15839: the pages of the file are purged and the file is not closed yet. What the file holds is then not what was
+   * committed (here an older version of the page, without the keys), so a read must not be served from it.
+   */
+  @Test
+  void aReadBetweenThePurgeOfThePagesAndTheDropOfTheFileIsAnIndexException() throws Throwable {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create().createProperty("name", Type.STRING);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Doc", "name");
+    });
+    final LSMTreeIndex index = indexOnTheOnlyBucket();
+    final int fileId = index.getFileId();
+
+    // Drains the flush queue first, so the file holds the empty index
+    withFlushSuspended(() -> {
+      assertThat(totalPagesInFile(db, fileId)).as("the empty index must be in the file").isPositive();
+      insertDocuments();
+
+      db.getPageManager().deleteFile(db, fileId);
+      try {
+        // Its drop can still be refused, so the flush must not discard yet what is written to it
+        assertThat(db.getFileManager().getFile(fileId).isDropped()).isFalse();
+        assertReadsMeetARetiredIndex(index);
+      } finally {
+        db.getFileManager().dropFile(fileId);
+        database.getSchema().getEmbedded().removeFile(fileId);
+      }
+    });
   }
 
   /**
@@ -199,6 +246,57 @@ class RetiredIndexFileReadTest extends TestHelper {
     } finally {
       unregister(db, file, fileId);
     }
+  }
+
+  /** Runs {@code body} while no page is flushed. {@code suspendFlushAndExecute} only logs what its callback throws, so it is kept here. */
+  private void withFlushSuspended(final ThrowingCallable body) throws Throwable {
+    final AtomicReference<Throwable> outcome = new AtomicReference<>(new AssertionError("the callback did not run"));
+    ((DatabaseInternal) database).getPageManager().suspendFlushAndExecute(database, () -> {
+      try {
+        body.call();
+        outcome.set(null);
+      } catch (final Throwable e) {
+        outcome.set(e);
+      }
+    });
+    if (outcome.get() != null)
+      throw outcome.get();
+  }
+
+  private LSMTreeIndex createIndexedDocuments() {
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create().createProperty("name", Type.STRING);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Doc", "name");
+    });
+    insertDocuments();
+    return indexOnTheOnlyBucket();
+  }
+
+  private void insertDocuments() {
+    database.transaction(() -> {
+      for (int i = 0; i < 1_000; i++)
+        database.newDocument("Doc").set("name", "name-" + (i % 50)).save();
+    });
+  }
+
+  private LSMTreeIndex indexOnTheOnlyBucket() {
+    return (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Doc[name]")).getIndexesOnBuckets()[0];
+  }
+
+  private static long totalPagesInFile(final DatabaseInternal db, final int fileId) {
+    return ((PaginatedComponentFile) db.getFileManager().getFile(fileId)).getTotalPages();
+  }
+
+  private static void assertReadsMeetARetiredIndex(final LSMTreeIndex index) {
+    assertThatThrownBy(() -> index.get(new Object[] { "name-7" })).isInstanceOf(IndexReplacedException.class)
+        .hasMessageContaining("retired").satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.RETRY));
+    assertThatThrownBy(() -> {
+      final IndexCursor cursor = index.iterator(true);
+      while (cursor.hasNext())
+        cursor.next();
+    }).isInstanceOf(IndexReplacedException.class);
+    // The read of a full-text search
+    assertThatThrownBy(() -> index.getPostings(new Object[] { "name-7" })).isInstanceOf(IndexReplacedException.class);
   }
 
   /**

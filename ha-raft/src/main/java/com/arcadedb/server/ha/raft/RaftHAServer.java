@@ -318,6 +318,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // catches the RejectedExecutionException and decides what a drop means for it) instead of running on the caller,
   // so it can never stall replica classification - the invariant the off-thread move buys.
   final ThreadPoolExecutor        channelRecoveryExecutor = createChannelRecoveryExecutor();
+  /** Which outbound channels point at an address their peer no longer has (issue #15637). */
+  private final StalePeerChannelDetector stalePeerChannels = new StalePeerChannelDetector();
+  /** Whether a look at the outbound channels is queued or running on {@link #channelRecoveryExecutor}. */
+  private final AtomicBoolean            outboundChannelRefreshInFlight = new AtomicBoolean();
   // Issue #10299: runs the self-dial probes. Deliberately NOT the channel-recovery worker: a probe blocks for up to the Raft
   // request timeout (10 s) when the member does not answer, and any sender can cause one per member and interval by
   // writing this node's id, so on the shared worker a black-holed member plus a flood of claims would hold back every
@@ -2281,6 +2285,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   static final long SHUTDOWN_HAND_OFF_TARGET_GRACE_MS = 2_000L;
 
+  /**
+   * How long the shutdown hand-off waits for the index this leader is creating again after a truncate (issue #15797), so its schema
+   * entry is published while this node still leads. Taken out of the hand-off budget, at most a quarter of it.
+   */
+  static final long SHUTDOWN_INDEX_BUILD_GRACE_MS = 2_000L;
+
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
     return shutdownHandOff;
@@ -2370,11 +2380,14 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   }
 
   /**
-   * The body of {@link #handOffLeadershipOnShutdown()}: waits for an eligible follower when this leader is too fresh to
-   * have one, then runs the targeted transfer with what is left of the budget.
+   * The body of {@link #handOffLeadershipOnShutdown()}: waits for the index this leader is creating again, if any (issue #15797), and
+   * for an eligible follower when this leader is too fresh to have one, then runs the targeted transfer with what is left of the budget.
    */
   private boolean handOffToEligibleFollower(final long budgetMs) {
     final long start = System.nanoTime();
+    final ArcadeStateMachine sm = stateMachine;
+    if (sm != null)
+      sm.indexRecovery.awaitRunningBuild(Math.min(budgetMs / 4, SHUTDOWN_INDEX_BUILD_GRACE_MS));
     if (!clusterManager.awaitStepDownTarget(Math.min(budgetMs / 2, SHUTDOWN_HAND_OFF_TARGET_GRACE_MS)))
       // Leadership can also have moved on its own meanwhile, which is all the hand-off is for once it settled
       return !isLeader() && leadershipMovedAway();
@@ -3977,8 +3990,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return builder.build();
   }
 
+  /**
+   * Transfers leadership to {@code targetPeerId}, which must be a follower this leader has proof it reaches (issue
+   * #15637): see {@link RaftClusterManager#transferLeadershipToNamedPeer(String, long)}.
+   */
   public void transferLeadership(final String targetPeerId, final long timeoutMs) {
-    clusterManager.transferLeadership(targetPeerId, timeoutMs);
+    clusterManager.transferLeadershipToNamedPeer(targetPeerId, timeoutMs);
   }
 
   /**
@@ -4950,5 +4967,59 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     transport.reconcileAllowlistMembership(getCommittedPeersOrNull());
 
     filter.proactiveRefresh();
+  }
+
+  /**
+   * Rebuilds this node's outbound Raft channel to every peer whose host stopped resolving to any address it had (issue
+   * #15637). Invoked from the health monitor tick on every node; see {@link StalePeerChannelDetector} for why a node
+   * that does not lead needs it, and why a leader is left to {@link PeerChannelRecovery#resetPeerReplicationChannel}.
+   * <p>
+   * The membership is read here and the rest runs on {@link #channelRecoveryExecutor}: a name lookup and the close of a
+   * channel both block, and the caller is the health tick. One look at a time, so a name server that does not answer
+   * holds one queued task rather than one per tick; a saturated worker drops the look, and the next tick asks again.
+   */
+  @Override
+  public void refreshOutboundPeerChannels() {
+    if (raftServer == null || shutdownRequested)
+      return;
+    // Below WARNING: refreshPeerAllowlist() has just reported, on this same tick, a configuration that cannot be read.
+    final Collection<RaftPeer> peers = readCommittedPeers(Level.FINE);
+    if (peers == null || peers.size() < 2 || !outboundChannelRefreshInFlight.compareAndSet(false, true))
+      return;
+    try {
+      channelRecoveryExecutor.execute(() -> {
+        try {
+          rebuildChannelsToReplacedPeers(peers, stalePeerChannels);
+        } finally {
+          outboundChannelRefreshInFlight.set(false);
+        }
+      });
+    } catch (final RejectedExecutionException e) {
+      outboundChannelRefreshInFlight.set(false);
+    }
+  }
+
+  /**
+   * Rebuilds the channel to every peer {@code detector} reports. Package-private, and the detector a parameter, so a
+   * test can drive it on a live cluster with a resolver of its own.
+   *
+   * @return how many channels were rebuilt
+   */
+  int rebuildChannelsToReplacedPeers(final Collection<RaftPeer> peers, final StalePeerChannelDetector detector) {
+    int rebuilt = 0;
+    for (final RaftPeerId peerId : detector.peersWithReplacedAddress(peers, localPeerId, isLeader())) {
+      final RaftServer server = raftServer;
+      if (server == null || shutdownRequested)
+        break;
+      final boolean reset = resetPeerAppenderChannel(server.getServerRpc(), peerId);
+      if (reset)
+        rebuilt++;
+      LogManager.instance().log(this, Level.INFO,
+          "The address of peer '%s' changed (it now resolves to %s): %s (issue #15637)", peerId,
+          detector.addressesOf(peerId),
+          reset ? "rebuilt this node's Raft channel to it, so a request to it does not wait on the address it had"
+              : "the Raft server RPC is not proxy-based, so this node's channel to it could not be rebuilt");
+    }
+    return rebuilt;
   }
 }

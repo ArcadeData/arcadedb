@@ -57,6 +57,7 @@ import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
@@ -245,8 +246,8 @@ public class CypherOptimizer {
   /**
    * Makes every index range scan of the plan whose key the statement can write read its whole range before the first row,
    * so the statement does not meet the entries its own writes move ahead of the cursor (issue #10251, the Halloween
-   * problem), and every prefix seek of such an index, a leaf or the inner side of an index nested-loop join, serve each
-   * vertex once. A seek of a whole key is answered at once, and the seeks of a label disjunction already serve each vertex
+   * problem), and so every prefix seek of such an index, a leaf or the inner side of an index nested-loop join (issue
+   * #15815). A seek of a whole key is answered at once, and the seeks of a label disjunction already serve each vertex
    * once. Every input of every operator is visited, through {@link PhysicalOperator#getInputs()}.
    */
   private static void readRangesFirstWhereWritten(final PhysicalOperator operator, final CypherEagernessAnalyzer writes) {
@@ -1512,8 +1513,9 @@ public class CypherOptimizer {
       boolean wholeKeys = true;
       for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
         keys += seek.keyCount();
-        wholeKeys &= database.getSchema().existsIndex(seek.indexName())
-            && database.getSchema().getIndexByName(seek.indexName()).getPropertyNames().size() == seek.propertyNames().length;
+        // null when a concurrent DDL dropped the index since the seeks were planned
+        final List<String> indexKey = SchemaIndexes.findPropertyNames(database.getSchema(), seek.indexName());
+        wholeKeys &= indexKey != null && indexKey.size() == seek.propertyNames().length;
       }
       if (!wholeKeys && !statement.isReadOnly())
         continue;
