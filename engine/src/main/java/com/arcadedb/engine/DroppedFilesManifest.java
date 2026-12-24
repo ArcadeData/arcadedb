@@ -29,6 +29,7 @@ import com.arcadedb.utility.FileUtils;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -116,8 +117,9 @@ public final class DroppedFilesManifest {
   public static List<Entry> recover(final DatabaseInternal database, final ComponentFile.MODE mode) throws IOException {
     final Path databasePath = Path.of(database.getDatabasePath()).toAbsolutePath().normalize();
     final Path manifestPath = databasePath.resolve(FILE_NAME);
-    // A load also runs on a live database (HA full reload), where the files in the queue belong to the save that will delete them
-    if (!Files.exists(manifestPath) || database.getFileManager().hasPendingDrops())
+    // A load also runs on a live database (HA full reload), where the files in the queue belong to the save that will delete them.
+    // Not Files.exists, which answers false too for a path it cannot check: the read below then says why (issue #15775)
+    if (Files.notExists(manifestPath) || database.getFileManager().hasPendingDrops())
       return List.of();
 
     if (mode != ComponentFile.MODE.READ_WRITE)
@@ -148,7 +150,7 @@ public final class DroppedFilesManifest {
         throw new IOException("Unsupported version of the manifest of dropped files " + manifestPath);
       final String schemaChecksum = schemaChecksum(databasePath);
       final List<Entry> left = new ArrayList<>();
-      for (final Entry entry : entriesOf(manifest))
+      for (final Entry entry : entriesOf(manifest, databasePath, manifestPath))
         if (entry.schemaChecksums().contains(schemaChecksum) && !Files.notExists(entry.resolve(databasePath), LinkOption.NOFOLLOW_LINKS))
           left.add(entry);
       return left;
@@ -158,9 +160,16 @@ public final class DroppedFilesManifest {
     }
   }
 
-  private static String schemaChecksum(final Path databasePath) throws IOException {
+  /**
+   * The {@link #checksumOf} of the schema on disk, or an empty string when there is none.
+   *
+   * @throws IOException when the schema is there, or cannot be told to be absent, and cannot be read
+   */
+  public static String schemaChecksum(final Path databasePath) throws IOException {
     final Path schemaPath = databasePath.resolve(LocalSchema.SCHEMA_FILE_NAME);
-    return Files.exists(schemaPath) ? checksumOf(Files.readAllBytes(schemaPath)) : "";
+    // Not Files.exists, which answers false too for a path it cannot check: a schema taken for absent would publish no drop, and the
+    // manifest would be rewritten without the files it could not tell apart (issue #15775)
+    return Files.notExists(schemaPath) ? "" : checksumOf(Files.readAllBytes(schemaPath));
   }
 
   /** @return {@code null} when the manifest was cut short */
@@ -180,17 +189,29 @@ public final class DroppedFilesManifest {
     if (manifest.getInt("version", 0) != VERSION)
       throw new IOException("Unsupported version of the manifest of dropped files " + manifestPath);
 
-    return entriesOf(manifest);
+    return entriesOf(manifest, Path.of(database.getDatabasePath()).toAbsolutePath().normalize(), manifestPath);
   }
 
-  private static List<Entry> entriesOf(final JSONObject manifest) {
-    final JSONArray files = manifest.getJSONArray("files");
-    final List<Entry> entries = new ArrayList<>(files.length());
-    for (int i = 0; i < files.length(); i++) {
-      final JSONObject file = files.getJSONObject(i);
-      entries.add(new Entry(file.getString("path"), file.getJSONArray("schemaChecksums").toListOfStrings()));
+  /**
+   * The entries of a manifest that parsed. One that is whole and does not say what a manifest says (no list of files, an entry with
+   * no path, a path the file system cannot hold) was not cut short by a crash: it is refused with an error that names it, instead of
+   * the bare error of the field (issue #15775).
+   */
+  private static List<Entry> entriesOf(final JSONObject manifest, final Path databasePath, final Path manifestPath) throws IOException {
+    try {
+      final JSONArray files = manifest.getJSONArray("files");
+      final List<Entry> entries = new ArrayList<>(files.length());
+      for (int i = 0; i < files.length(); i++) {
+        final JSONObject file = files.getJSONObject(i);
+        final Entry entry = new Entry(file.getString("path"), file.getJSONArray("schemaChecksums").toListOfStrings());
+        // Here, so that no later use of the entry can fail on it
+        entry.resolve(databasePath);
+        entries.add(entry);
+      }
+      return entries;
+    } catch (final JSONException | InvalidPathException e) {
+      throw new IOException("Cannot read the manifest of dropped files " + manifestPath + ": " + e.getMessage(), e);
     }
-    return entries;
   }
 
   /** @return the entries whose drop is published and whose file is still on disk */
@@ -216,7 +237,7 @@ public final class DroppedFilesManifest {
       delete(database, databasePath, path, registeredFiles.get(path));
       // Not the outcome of the deletion: a snapshot window can have taken it over. And not Files.exists, which answers false too when
       // the directory denies access: only a file known to be gone leaves the manifest
-      if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS))
+      if (!isKnownToBeGone(databasePath, path))
         remaining.add(entry);
       else
         directories.add(path.getParent());
@@ -231,6 +252,21 @@ public final class DroppedFilesManifest {
     for (final Path directory : directories)
       FileUtils.forceDirectory(directory);
     return remaining;
+  }
+
+  /**
+   * Whether the file at {@code path} is known to be deleted. Not {@code Files.exists}, which answers false too when the directory
+   * denies access. And for a file outside the database directory, not while its directory is not there either (issue #15775): an
+   * external bucket path that is not mounted now holds the file out of reach, and an entry taken for deleted would leave it there
+   * for good once the path is back. Inside the database directory a directory that is gone took its files with it.
+   *
+   * @param databasePath absolute and normalized, as {@code path} is
+   */
+  public static boolean isKnownToBeGone(final Path databasePath, final Path path) {
+    if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS))
+      return false;
+    final Path directory = path.getParent();
+    return directory == null || path.startsWith(databasePath) || !Files.notExists(directory);
   }
 
   private static void delete(final DatabaseInternal database, final Path databasePath, final Path path, final ComponentFile registered) {

@@ -26,6 +26,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -35,12 +36,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -1166,6 +1170,121 @@ class CypherReturnStarTest {
         assertThat(rs.hasNext()).isTrue();
         return new HashSet<>(rs.next().getPropertyNames());
       }
+    }
+  }
+
+  // Regression: #15829
+  /**
+   * Issue #15829: {@code WITH DISTINCT *} compares whole rows, so it reads every relationship variable in scope. It was not counted as
+   * a read, a relationship nothing else named was left out of the row, and the rows of parallel relationships collapsed into one.
+   * The same check missed a relationship that only a {@code MATCH} or the {@code ORDER BY} of a {@code CALL (*)} body reads.
+   * <p>
+   * The graph: {@code (3)-[:R]->(4)}, {@code (4)-[:S {w: 1}]->(5)}, {@code (4)-[:S {w: 2}]->(5)}, {@code (4)-[:S {w: 3}]->(6)} and
+   * {@code (5)-[:T]->(6)}. Every statement answers the same with and without a Graph Analytical View.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class WithDistinctStarOverParallelRelationships extends TestHelper {
+    @BeforeEach
+    void load() {
+      database.command("sqlscript", """
+          CREATE VERTEX TYPE A;
+          CREATE PROPERTY A.id INTEGER;
+          CREATE INDEX ON A (id) UNIQUE;
+          CREATE EDGE TYPE R;
+          CREATE EDGE TYPE S;
+          CREATE EDGE TYPE T;
+          """).close();
+      database.transaction(() -> database.command("opencypher", """
+          CREATE (n3:A {id: 3})-[:R]->(n4:A {id: 4}), (n5:A {id: 5})-[:T]->(n6:A {id: 6}),
+                 (n4)-[:S {w: 1}]->(n5), (n4)-[:S {w: 2}]->(n5), (n4)-[:S {w: 3}]->(n6)
+          """).close());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        // planned as a whole statement
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN a.id AS c | [5, 5, 6]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT *, 1 AS one RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * WHERE a.id = 5 RETURN count(*) AS c | [2]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * ORDER BY a.id LIMIT 2 RETURN a.id AS c | [5, 5]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * SKIP 1 RETURN count(*) AS c | [2]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH * WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WHERE a.id = 5 WITH DISTINCT * RETURN count(*) AS c | [2]",
+        "MATCH (n:A)-[s:S]->(a:A) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH (n)-[s]->(a) WITH DISTINCT * RETURN count(*) AS c | [5]",
+        "MATCH (a:A {id: 5})<-[s:S]-(n) WITH DISTINCT * RETURN count(*) AS c | [2]",
+        "MATCH (a:A {id: 5})-[s:S]-(n) WITH DISTINCT * RETURN count(*) AS c | [2]",
+        "MATCH (n:A {id: 4})-[s:S]->(a:A {id: 5}) WITH DISTINCT * RETURN count(*) AS c | [2]",
+        "MATCH (z:A {id: 3})-[r:R]->(n)-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH (z:A {id: 3})-[r:R]->(n)-[s:S]->(a)-[t:T]->(e) WITH DISTINCT * RETURN count(*) AS c | [2]",
+        "MATCH (n:A {id: 4})-[s:S]->(a), (n)-[t:S]->(b) WITH DISTINCT * RETURN count(*) AS c | [6]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * MATCH (n)-[t:S]->(b) RETURN count(*) AS c | [9]",
+        "MATCH (n:A {id: 4})-[s:S*1..1]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH p = (n:A {id: 4})-[:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        // planned by segments or by steps
+        "UNWIND [1] AS u MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "OPTIONAL MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4}) OPTIONAL MATCH (n)-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4}) WITH n MATCH (n)-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [3]",
+        // a nested scope
+        "CALL { MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN a.id AS i } RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4}) CALL (n) { MATCH (n)-[s:S]->(a) WITH DISTINCT * RETURN a.id AS i } RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4}) RETURN COUNT { MATCH (n)-[s:S]->(a) WITH DISTINCT * RETURN a } AS c | [3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN count(*) AS c UNION ALL MATCH (n:A {id: 5})<-[s:S]-(a) WITH DISTINCT * RETURN count(*) AS c | [2, 3]",
+        // an anonymous relationship is no variable, so the rows of the parallel ones are equal
+        "MATCH (n:A {id: 4})-[:S]->(a) WITH DISTINCT * RETURN count(*) AS c | [2]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT n, a RETURN count(*) AS c | [2]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH * RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) WITH *, count(*) AS k RETURN count(*) AS c | [3]",
+        // a CALL that imports every variable without naming one
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { RETURN s.w AS w } RETURN w AS c | [1, 2, 3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { MATCH (x)-[s]->(y) RETURN y.id AS i } RETURN i AS c | [5, 5, 6]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { MATCH (x:A) WHERE x.id = s.w + 2 RETURN x.id AS i } RETURN i AS c | [3, 4, 5]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { MATCH (x:A {id: s.w + 2}) RETURN x.id AS i } RETURN i AS c | [3, 4, 5]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL { WITH * MATCH (x:A) WHERE x.id = s.w + 2 RETURN x.id AS i } RETURN i AS c | [3, 4, 5]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { MATCH (x:A) RETURN x.id AS i ORDER BY abs(x.id - s.w - 2) LIMIT 1 } RETURN i AS c | [3, 4, 5]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { UNWIND [1, 1] AS u WITH DISTINCT * RETURN u } RETURN count(*) AS c | [3]",
+        "MATCH (n:A {id: 4})-[s:S]->(a) CALL (*) { WITH * RETURN COUNT { MATCH ()-[s]->() } AS i } RETURN i AS c | [1, 1, 1]",
+    })
+    void answersTheSameRowsWithAndWithoutAView(final String statement, final String expected) {
+      assertThat(values(statement)).as("without a view").isEqualTo(expected);
+      createView();
+      assertThat(values(statement)).as("with a view").isEqualTo(expected);
+    }
+
+    /** A plain {@code WITH *} hands the row on without comparing it: the unread relationship is still walked by adjacency. */
+    @Test
+    void aPlainWithStarStillWalksTheView() {
+      createView();
+      assertThat(plan("MATCH (n:A {id: 4})-[s:S]->(a) WITH * RETURN a.id AS c")).contains("GAVExpandAll");
+      assertThat(plan("MATCH (n:A {id: 4})-[s:S]->(a) WITH DISTINCT * RETURN a.id AS c")).doesNotContain("GAV");
+    }
+
+    private void createView() {
+      database.command("sql", "CREATE GRAPH ANALYTICAL VIEW gv VERTEX TYPES (A) EDGE TYPES (R, S, T) PROPERTIES (id) "
+          + "UPDATE MODE SYNCHRONOUS").close();
+      assertThat(GraphAnalyticalViewRegistry.get(database, "gv").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    }
+
+    private String plan(final String statement) {
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + statement)) {
+        return rs.getExecutionPlan().get().prettyPrint(0, 2);
+      }
+    }
+
+    private String values(final String statement) {
+      final List<Long> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", statement)) {
+        while (rs.hasNext()) {
+          final Number value = rs.next().getProperty("c");
+          values.add(value == null ? null : value.longValue());
+        }
+      }
+      values.sort(Comparator.nullsFirst(Comparator.naturalOrder()));
+      return values.toString();
     }
   }
 }

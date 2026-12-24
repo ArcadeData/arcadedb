@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.executor.steps.DeleteStep;
+import com.arcadedb.query.opencypher.executor.steps.EagerStep;
 import com.arcadedb.query.opencypher.executor.steps.ForeachStep;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
@@ -928,7 +929,8 @@ class CypherDeleteEagerMaterializationRegressionTest {
 
       database.transaction(() -> {
         try (ResultSet result = database.command("opencypher",
-            "PROFILE MATCH (a:Tag {name: 'x'}), (b:Tag {name: 'y'}) WITH a, b "
+            // one row reaches the second MATCH: with more than one it binds the nodes again for each, and is read first (#15817)
+            "PROFILE MATCH (a:Tag {name: 'x'}), (b:Tag {name: 'y'}) WITH count(*) AS c "
                 + "MATCH (n:Big) FOREACH (x IN [1] | DETACH DELETE n)")) {
           while (result.hasNext())
             result.next();
@@ -1480,6 +1482,272 @@ class CypherDeleteEagerMaterializationRegressionTest {
 
     private long countNodes(final String label) {
       try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM " + label)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  /**
+   * Regression test for issue #15817: the hazards of #13673 (a node a later row binds again) and #12521 (a relationship a later
+   * row expands again) were weighed on the MATCH clauses of the open segment only, and a WITH closes the segment. A DELETE behind
+   * a WITH that hands its rows on one at a time therefore deleted per pull batch while the MATCH behind the WITH was still to run
+   * for the rows after them: {@code UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k} answered 200
+   * rows, and every clause after the DELETE ran for those only. A FOREACH and a CALL subquery that delete a node lost the rows
+   * the same way, with a WITH or without. Neo4j reads the rows of the MATCH to completion first (its Eager operator).
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class DeleteBehindAWith extends TestHelper {
+    private static final int ROWS          = 250;
+    private static final int NODES         = 20;
+    private static final int MATCHED_NODES = 7;
+
+    @BeforeEach
+    void createGraph() {
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, 19) AS i CREATE (:T {id: i})");
+        database.command("opencypher", "UNWIND range(0, 19) AS i CREATE (:S {id: i})-[:R {id: i}]->(:E {id: i})");
+      });
+    }
+
+    // Regression: #15817
+    @Test
+    void deleteOfANodeAnswersEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k DETACH DELETE n RETURN k AS x");
+      assertEveryRow("MATCH (n:T) WHERE n.id = k % 7 WITH * DELETE n RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void deleteOfANodeFoundThroughAnIndexAnswersEveryRow() {
+      database.command("sql", "CREATE PROPERTY T.id LONG");
+      database.command("sql", "CREATE INDEX ON T (id) UNIQUE");
+
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k DETACH DELETE n RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void everyFormOfAForwardingWithAnswersEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k WHERE k > 0 DELETE n RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n AS m, k DELETE m RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH [n] AS l, k DELETE l[0] RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH DISTINCT n, k DELETE n RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k WITH n AS m, k WITH m, k DELETE m RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k LIMIT 1000 DELETE n RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k UNWIND [n] AS m DELETE m RETURN k AS x");
+      assertEveryRow("WITH k, k % 7 AS g MATCH (n:T {id: g}) WITH n, k DELETE n RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void aSortBeforeTheMatchDoesNotDrainIt() {
+      assertEveryRow("WITH k ORDER BY k MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k AS x");
+      assertEveryRow("WITH k, count(*) AS c MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void clausesAfterTheDeleteRunForEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k DELETE n CREATE (:N {k: k}) RETURN k AS x");
+      // a read of the graph after the DELETE sees none of the nodes any row deleted
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k, COUNT { MATCH (m:T) } AS left")) {
+          int rows = 0;
+          while (rs.hasNext()) {
+            assertThat(rs.next().<Number>getProperty("left").intValue()).isEqualTo(NODES - MATCHED_NODES);
+            rows++;
+          }
+          assertThat(rows).isEqualTo(ROWS);
+        }
+        database.command("opencypher", "UNWIND range(1, 250) AS k MATCH (n:T {id: 7 + k % 7}) WITH n, k DELETE n CREATE (:N {k: k})");
+      });
+      assertThat(count("N")).isEqualTo(ROWS);
+      assertThat(ids("T")).containsExactlyInAnyOrder(14, 15, 16, 17, 18, 19);
+    }
+
+    // Regression: #15817
+    @Test
+    void deleteOfARelationshipAnswersEveryRow() {
+      assertEveryRow("MATCH (:S {id: k % 7})-[r:R]->() WITH r, k DELETE r RETURN k AS x");
+      assertEveryRow("MATCH (:S {id: k % 7})-[r:R]->() WITH r, k DETACH DELETE r RETURN k AS x");
+      assertEveryRow("MATCH (:S)-[r:R {id: k % 7}]->() WITH r AS q, k WITH q, k DELETE q RETURN k AS x");
+      assertEveryRow("MATCH (s:S {id: k % 7})-[r:R]->(e) WITH s, r, e, k DETACH DELETE s, e RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void foreachThatDeletesAnswersEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k FOREACH (m IN [n] | DELETE m) RETURN k AS x");
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k FOREACH (m IN [n] | DETACH DELETE m) RETURN k AS x");
+      assertEveryRow("MATCH (:S {id: k % 7})-[r:R]->() WITH r, k FOREACH (q IN [r] | DELETE q) RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void foreachThatDeletesInTheSegmentOfTheMatchAnswersEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) FOREACH (m IN [n] | DELETE m) RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void foreachBehindAMatchThatRunsForEveryRowOfAnEarlierSegment() {
+      // the second MATCH reads no value of the row, but an index answers it, and the entry of a deleted node finds nothing
+      database.command("sql", "CREATE PROPERTY T.id LONG");
+      database.command("sql", "CREATE INDEX ON T (id) UNIQUE");
+      database.transaction(() -> database.command("opencypher", "UNWIND range(1, 250) AS k CREATE (:K {k: k})"));
+
+      database.begin();
+      try (final ResultSet rs = database.command("opencypher",
+          "MATCH (s:K) WITH s MATCH (n:T {id: 3}) FOREACH (x IN [1] | DETACH DELETE n) RETURN s.k AS x")) {
+        int rows = 0;
+        while (rs.hasNext()) {
+          rs.next();
+          rows++;
+        }
+        assertThat(rows).isEqualTo(ROWS);
+        assertThat(ids("T")).hasSize(NODES - 1).doesNotContain(3);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    // Regression: #15817
+    @Test
+    void subqueryThatDeletesAnswersEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k CALL (n) { DELETE n } RETURN k AS x");
+      assertEveryRow("MATCH (:S {id: k % 7})-[r:R]->() WITH r, k CALL (r) { DELETE r } RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void subqueryThatDeletesInTheSegmentOfTheMatchAnswersEveryRow() {
+      assertEveryRow("MATCH (n:T {id: k % 7}) CALL (n) { DELETE n } RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void deleteBehindAWithInASubqueryBodyAnswersEveryRow() {
+      assertRows("CALL () { UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k } RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void aNodeIsDeletedBehindAWithOnTheTermsOfTheSegmentOfTheMatch() {
+      // the rows keep streaming and the nodes are deleted once the input is used up, as without the WITH (issue #13673)
+      assertThat(planOf("UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k")).containsExactly(false, true);
+      // a clause after the DELETE reads the graph: the rows are read first
+      assertThat(planOf("UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k DELETE n WITH k MATCH (m:E) RETURN k"))
+          .containsExactly(true, false);
+      // a relationship is not delayed: the rows are read first
+      assertThat(planOf("UNWIND range(1, 250) AS k MATCH (:S {id: k % 7})-[r:R]->() WITH r, k DELETE r RETURN k"))
+          .containsExactly(true, false);
+    }
+
+    // Regression: #15817
+    @Test
+    void aWithThatReadsItsInputToTheEndNeedsNothingMore() {
+      assertThat(planOf("UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k ORDER BY k DELETE n RETURN k"))
+          .containsExactly(false, false);
+      assertThat(planOf("UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, count(*) AS c DELETE n RETURN c"))
+          .containsExactly(false, false);
+      assertThat(planOf("UNWIND range(1, 250) AS k MATCH (:S {id: k % 7})-[r:R]->() WITH r, k ORDER BY k DELETE r RETURN k"))
+          .containsExactly(false, false);
+      assertEveryRow("MATCH (n:T {id: k % 7}) WITH n, k ORDER BY k DELETE n RETURN k AS x");
+    }
+
+    // Regression: #15817
+    @Test
+    void aBulkDeleteBehindAWithKeepsStreaming() {
+      // one scan binds each entity once: no row is held and no node is noted
+      assertThat(planOf("MATCH (n:T) WITH n DELETE n")).containsExactly(false, false);
+      assertThat(planOf("MATCH (n:T) WITH n AS m WHERE m.id > 3 DETACH DELETE m")).containsExactly(false, false);
+      assertThat(planOf("MATCH ()-[r:R]->() WITH r DELETE r")).containsExactly(false, false);
+      assertThat(barriersOf("MATCH (n:T) CALL (n) { DELETE n }")).isZero();
+      assertThat(barriersOf("MATCH (n:T) WITH n CALL (n) { DELETE n }")).isZero();
+      assertThat(barriersOf("UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k CALL (n) { DELETE n }")).isEqualTo(1);
+    }
+
+    /** The {@code eagerMaterialize} and {@code delayDelete} flags of the DELETE the statement is planned with. */
+    private List<Boolean> planOf(final String cypher) {
+      final List<Boolean> flags = new ArrayList<>();
+      for (final ExecutionStep step : stepsOf(cypher))
+        if (step instanceof DeleteStep deleteStep) {
+          flags.add(DelayedNodeDelete.flag(deleteStep, "eagerMaterialize"));
+          flags.add(DelayedNodeDelete.flag(deleteStep, "delayDelete"));
+        }
+      return flags;
+    }
+
+    private int barriersOf(final String cypher) {
+      int barriers = 0;
+      for (final ExecutionStep step : stepsOf(cypher))
+        if (step instanceof EagerStep)
+          barriers++;
+      return barriers;
+    }
+
+    private List<ExecutionStep> stepsOf(final String cypher) {
+      database.begin();
+      try (final ResultSet rs = database.command("opencypher", "PROFILE " + cypher)) {
+        while (rs.hasNext())
+          rs.next();
+        return rs.getExecutionPlan().orElseThrow().getSteps();
+      } finally {
+        database.rollback();
+      }
+    }
+
+    /** Runs {@code query} for the rows k = 1..250 and checks it answers all of them, then puts the graph back. */
+    private void assertEveryRow(final String query) {
+      assertRows("UNWIND range(1, 250) AS k " + query);
+    }
+
+    /** Every query here matches the entities 0..6 of the type it deletes from: the others stay, and so does every other type. */
+    private void assertSurvivors(final String query, final String type, final boolean matchedDeleted) {
+      final List<Integer> expected = new ArrayList<>(NODES);
+      for (int id = matchedDeleted ? MATCHED_NODES : 0; id < NODES; id++)
+        expected.add(id);
+      assertThat(ids(type)).as("%s left by %s", type, query).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    private List<Integer> ids(final String type) {
+      final List<Integer> ids = new ArrayList<>(NODES);
+      try (final ResultSet rs = database.query("sql", "SELECT id FROM " + type)) {
+        while (rs.hasNext())
+          ids.add(rs.next().<Number>getProperty("id").intValue());
+      }
+      return ids;
+    }
+
+    private void assertRows(final String query) {
+      final List<Integer> rows = new ArrayList<>(ROWS);
+      database.begin();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          rows.add(rs.next().<Number>getProperty("x").intValue());
+        final List<Integer> expected = new ArrayList<>(ROWS);
+        for (int k = 1; k <= ROWS; k++)
+          expected.add(k);
+        assertThat(rows).as(query).containsExactlyInAnyOrderElementsOf(expected);
+        // every entity a row names is gone once the statement ends, and nothing else is
+        final boolean deletesNodes = query.contains("(n:T");
+        final boolean deletesEnds = query.contains("DELETE s, e");
+        assertSurvivors(query, "T", deletesNodes);
+        assertSurvivors(query, "R", !deletesNodes);
+        assertSurvivors(query, "S", deletesEnds);
+        assertSurvivors(query, "E", deletesEnds);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    private long count(final String type) {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM " + type)) {
         return rs.next().<Number>getProperty("c").longValue();
       }
     }

@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -36,6 +37,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -149,6 +151,46 @@ class FollowerRenameFilesTest {
 
     try (final ResultSet rs = database.query("sql", "SELECT count() AS c FROM Measure")) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(7);
+    }
+  }
+
+  /**
+   * Issue #15775: the files move before the schema of the entry is saved, so a node that dies in between restarts on the schema that
+   * names them by their old names. They are back under those names before that schema is loaded, where a type used to open without
+   * its bucket, and the replay of the entry moves them again.
+   */
+  @Test
+  void aRestartBeforeTheSchemaOfTheEntryIsSavedFindsTheFilesUnderTheirOldNames() throws Exception {
+    final Bucket bucket = database.getSchema().getType("R").getBuckets(false).getFirst();
+    final String oldName = bucket.getName();
+    final String newName = "R2" + oldName.substring(1);
+    final Map<Integer, String> renames = Map.of(bucket.getFileId(), newName);
+
+    SchemaEntryApplier.renameFiles(database, renames);
+
+    final Path live = Path.of(database.getDatabasePath());
+    assertThat(live.resolve(RenamedFilesManifest.FILE_NAME)).exists();
+    // What a process killed here leaves: nothing is flushed or closed for the copy
+    final Path crashed = dir.resolve("crashed");
+    Files.createDirectory(crashed);
+    try (final Stream<Path> files = Files.list(live)) {
+      for (final Path file : files.toList())
+        Files.copy(file, crashed.resolve(file.getFileName()));
+    }
+
+    try (final DatabaseFactory restarted = new DatabaseFactory(crashed.toString())) {
+      final DatabaseInternal db = (DatabaseInternal) restarted.open();
+      try {
+        assertThat(crashed.resolve(RenamedFilesManifest.FILE_NAME)).doesNotExist();
+        assertThat(db.getSchema().getType("R").getBuckets(false)).extracting(Bucket::getName).contains(oldName);
+        assertThat(db.countType("R", false)).isEqualTo(1);
+
+        SchemaEntryApplier.renameFiles(db, renames);
+
+        assertThat(db.getFileManager().getFile(bucket.getFileId()).getComponentName()).isEqualTo(newName);
+      } finally {
+        db.drop();
+      }
     }
   }
 

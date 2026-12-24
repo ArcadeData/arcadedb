@@ -94,6 +94,24 @@ class PaginatedComponentFileSyncStateTest {
     assertThat(file.forceIfModified()).isEqualTo(PaginatedComponentFile.SYNC_CLEAN);
   }
 
+  /** The name is parsed once the file moved: one that does not parse left the file there, or closed (issue #15871). */
+  @Test
+  void aRenameThatFailsAfterTheMovePutsTheFileBack() throws IOException {
+    final String path = filePath("moved");
+    final PaginatedComponentFile file = open(path);
+    writePage(file, 0);
+
+    assertThatThrownBy(() -> file.rename("notAComponentFileName")).isInstanceOf(IOException.class).hasMessageContaining(path);
+
+    assertThat(tempDir.resolve("notAComponentFileName")).doesNotExist();
+    assertThat(Path.of(path)).exists();
+    assertThat(file.getFilePath()).isEqualTo(path);
+    assertThat(file.getComponentName()).isEqualTo("moved");
+    assertThat(file.isOpen()).isTrue();
+    writePage(file, 1);
+    assertThat(file.getTotalPages()).isEqualTo(2);
+  }
+
   @Test
   void existingFileOpensClean() throws IOException {
     final String path = filePath("existing");

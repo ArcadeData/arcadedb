@@ -53,6 +53,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigInteger;
 import java.time.temporal.TemporalAmount;
@@ -461,6 +462,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
             nullKeyCursor.close();
             nullKeyCursor = null;
           }
+          // A pass that failed half way still holds what the scan read ahead
+          ScanPressureReporter.release(nullKeyScan);
           nullKeyScan = null;
         }
         finished = false;
@@ -838,6 +841,9 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           parallelRows.close();
           parallelRows = null;
         }
+        // A label scan stopped before its end gives its read-ahead back to the pool now, not when it is collected
+        ScanPressureReporter.release(labelScan);
+        ScanPressureReporter.release(nullKeyScan);
         rows.forgetRejected();
         releaseEntries();
       }
