@@ -170,7 +170,8 @@ class MaterializedViewTransactionAcrossIncrementalSwitchTest extends TestHelper 
 
     commitAcross(() -> database.command("sql", "INSERT INTO Other SET x = 1"),
         () -> database.command("sql", "ALTER MATERIALIZED VIEW V REFRESH INCREMENTAL"));
-    assertThat(view().getRefreshCount()).as("no source written, no pass").isZero();
+    // The ALTER registers a new instance, whose counter starts at zero, and makes one full pass of it (#15043)
+    assertThat(view().getRefreshCount()).as("the pass of the ALTER only: no source written, no pass at the commit").isEqualTo(1L);
 
     createView(Shape.PER_RECORD, MaterializedViewRefreshMode.MANUAL, "W");
     final CountDownLatch begun = new CountDownLatch(1);
