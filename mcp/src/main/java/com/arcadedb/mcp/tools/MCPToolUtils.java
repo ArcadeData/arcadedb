@@ -18,7 +18,6 @@
  */
 package com.arcadedb.mcp.tools;
 
-import com.arcadedb.server.http.handler.ResponseHeap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -26,6 +25,12 @@ import java.util.function.Consumer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -35,6 +40,7 @@ import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.mcp.MCPPermissions;
@@ -412,15 +418,32 @@ public class MCPToolUtils {
   public static JSONArray collectInTransaction(final Database database, final ResponseHeap heap, final Consumer<JSONArray> collector) {
     final JSONArray[] committed = new JSONArray[1];
     final long heldBefore = heap.heldBytes();
-    database.transaction(() -> {
-      heap.giveBackTo(heldBefore);
-      heap.beginStatement();
-      // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
-      ((DatabaseInternal) database).getTransaction().setImplicit(true);
-      final JSONArray attemptRecords = new JSONArray();
-      collector.accept(attemptRecords);
-      committed[0] = attemptRecords;
-    });
+    final TransactionContext[] transaction = new TransactionContext[1];
+    final long[] commitsBefore = new long[1];
+    try {
+      database.transaction(() -> {
+        // The rows of an attempt that did not commit are dropped before their charge is given back
+        committed[0] = null;
+        heap.giveBackTo(heldBefore);
+        heap.beginStatement();
+        // Opened by this server around one tool call: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs (issue #11588)
+        final TransactionContext current = ((DatabaseInternal) database).getTransaction();
+        current.setImplicit(true);
+        if (transaction[0] != current) {
+          transaction[0] = current;
+          commitsBefore[0] = current.getCommitCount();
+        }
+        final JSONArray attemptRecords = new JSONArray();
+        collector.accept(attemptRecords);
+        committed[0] = attemptRecords;
+      });
+    } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException | TimeoutException | QueryTerminatedException e) {
+      // An answer can be refused after the statement committed batches of its own: the caller must not read it as "nothing was done"
+      if (TransactionContext.isPartiallyCommitted(transaction[0], commitsBefore[0]))
+        throw new CommandExecutionException(e.getMessage()
+            + ". Part of the command was already committed: check what was applied before running it again", e);
+      throw e;
+    }
     return committed[0];
   }
 }

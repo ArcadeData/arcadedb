@@ -28,6 +28,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
 import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -78,9 +79,10 @@ public class QueryTool {
             .put("required", new JSONArray().put("database").put("query")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
-    try (final ResponseHeap heap = new ResponseHeap("MCP answer")) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
       return execute(server, user, args, config, heap);
     }
   }

@@ -519,6 +519,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    */
   protected SerializationOutcome serializeResultSet(final Database database, final String serializer, final int limit,
       final JSONObject response, final ResultSet qResult, final boolean includeTypeHints, final ResponseHeap heap) {
+    // Bound before the first row: the checks made while references are expanded need the command timeout of this database
+    heap.encodingBudget(database);
     switch (serializer) {
     case "graph": {
       // SERIALIZES THE GRAPH ELEMENTS IN VERTICES AND EDGES

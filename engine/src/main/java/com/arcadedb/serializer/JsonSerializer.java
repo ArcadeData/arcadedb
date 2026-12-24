@@ -234,8 +234,12 @@ public class JsonSerializer {
     if (typeName != null)
       object.put(TYPE_PROPERTY, typeName);
 
-    if (budget != null)
+    if (budget != null) {
+      // the object itself, then what a record carries besides its properties
+      budget.value(document);
       budget.openRecord();
+      countRecordMembers(document, budget);
+    }
 
     final DocumentType type = document.getType();
     final Map<String, Object> documentAsMap = document.toMap();
@@ -293,8 +297,11 @@ public class JsonSerializer {
     final JSONObject object = new JSONObject().setDateFormat(schemaDateFormat)
         .setDateTimeFormat(schemaDateTimeFormat);
 
-    if (budget != null)
+    if (budget != null) {
+      // the row object itself: a row of a record with no properties takes heap too
+      budget.value(result);
       budget.openRecord();
+    }
 
     DocumentType type = null;
     if (result.isElement()) {
@@ -306,6 +313,8 @@ public class JsonSerializer {
         object.put(TYPE_PROPERTY, typeName);
 
       setMetadata(document, object, budget);
+      if (budget != null)
+        countRecordMembers(document, budget);
 
       type = document.getType();
 
@@ -417,6 +426,22 @@ public class JsonSerializer {
       budget.closeRecord();
 
     return object;
+  }
+
+  /** The members written for a record besides its properties: {@code @rid}, {@code @type}, {@code @cat} and, for an edge or a vertex, {@code @in} and {@code @out}. */
+  private static void countRecordMembers(final Document document, final JsonEncodingBudget budget) {
+    budget.member(RID_PROPERTY);
+    budget.value(document.getIdentity());
+    budget.member(TYPE_PROPERTY);
+    budget.value(document.getTypeName());
+    budget.member(CAT_PROPERTY);
+    budget.value(CAT_PROPERTY);
+    if (document instanceof Vertex || document instanceof Edge) {
+      budget.member(IN_PROPERTY);
+      budget.value(null);
+      budget.member(OUT_PROPERTY);
+      budget.value(null);
+    }
   }
 
   private static void appendTypeHint(final StringBuilder propertyTypes, final String propertyName, final Type propertyType,

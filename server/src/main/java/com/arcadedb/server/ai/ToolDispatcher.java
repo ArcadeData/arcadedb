@@ -196,7 +196,8 @@ public class ToolDispatcher {
         while (rs.hasNext()) {
           final Result row = rs.next();
           // The size of the text below is known only once it is built: what it takes is charged first, one row at a time
-          heap.close();
+          // the previous row is given back; the statement and its deadline go on
+          heap.giveBackTo(0L);
           JsonSerializer.countValue(row, true, heap.encodingBudget(database));
           final JSONObject rowJson = new JSONObject(row.toJSON());
           final int sz = rowJson.toString().length();

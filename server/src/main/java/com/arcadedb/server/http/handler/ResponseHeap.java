@@ -191,6 +191,9 @@ public final class ResponseHeap implements AutoCloseable {
       tracker.release(held - bytes);
     else if (held < bytes)
       charge(bytes - held);
+    // what is still below a batch is part of the response too, once there is a tracker to hold it
+    if (tracker != null && pending > 0)
+      forward();
 
     final QueryHeapTracker handedOver = tracker;
     pending = 0L;
@@ -224,8 +227,8 @@ public final class ResponseHeap implements AutoCloseable {
   private void forward() {
     if (tracker == null)
       tracker = new QueryHeapTracker();
-    final long bytes = pending;
+    // kept as pending until the tracker took it: a refused charge leaves what was added before still counted, for giveBackTo
+    tracker.charge(pending, operation);
     pending = 0L;
-    tracker.charge(bytes, operation);
   }
 }

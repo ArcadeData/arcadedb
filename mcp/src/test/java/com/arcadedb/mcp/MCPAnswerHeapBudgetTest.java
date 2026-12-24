@@ -140,6 +140,17 @@ class MCPAnswerHeapBudgetTest extends BaseGraphServerTest {
   }
 
   @Test
+  void anAnswerRefusedAfterABatchWasCommittedSaysSo() {
+    final JSONObject response = dispatch(call(1, "execute_command", new JSONObject().put("language", "opencypher")
+        .put("command", "UNWIND [1] AS i CALL { WITH i CREATE (:Doc {marker: i}) } IN TRANSACTIONS MATCH (d:Doc) RETURN d")
+        .put("limit", 1_000)));
+    assertRefused(response, "execute_command");
+    assertThat(response.toString()).contains("already committed");
+    assertThat(getServerDatabase(0, getDatabaseName()).query("sql", "SELECT FROM Doc WHERE marker = 1").hasNext()).isTrue();
+    assertThat(QueryHeapBudget.getReservedBytes()).isEqualTo(baseline);
+  }
+
+  @Test
   void theToolsThatFillLessStillFindTheBudgetHeldByOtherQueries() {
     final QueryHeapTracker others = new QueryHeapTracker();
     others.charge(QueryHeapTracker.UNRESERVED_BYTES + QueryHeapBudget.getLimitBytes() - QueryHeapBudget.getReservedBytes() - MB / 4,

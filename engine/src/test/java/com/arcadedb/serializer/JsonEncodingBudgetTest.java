@@ -150,6 +150,24 @@ class JsonEncodingBudgetTest extends TestHelper {
   }
 
   @Test
+  void aRecordWithNoPropertiesIsChargedToo() {
+    database.getSchema().createVertexType("Empty");
+    database.transaction(() -> {
+      final MutableDocument vertex = database.newVertex("Empty");
+      vertex.save();
+
+      final JsonSerializer serializer = JsonSerializer.createJsonSerializer();
+      final LimitedHeap rowHeap = new LimitedHeap(Long.MAX_VALUE);
+      final JSONObject row = serializer.serializeResult(database, new ResultInternal(vertex), new JsonEncodingBudget(rowHeap, null));
+      assertThat(rowHeap.charged).isGreaterThanOrEqualTo(HeapEstimator.estimateJson(row));
+
+      final LimitedHeap documentHeap = new LimitedHeap(Long.MAX_VALUE);
+      final JSONObject document = serializer.serializeDocument(vertex, new JsonEncodingBudget(documentHeap, null));
+      assertThat(documentHeap.charged).isGreaterThanOrEqualTo(HeapEstimator.estimateJson(document));
+    });
+  }
+
+  @Test
   void aBudgetServesTheNextRowAfterOneItRefused() {
     final JsonSerializer serializer = JsonSerializer.createJsonSerializer();
     final JsonEncodingBudget budget = new JsonEncodingBudget(null, null);

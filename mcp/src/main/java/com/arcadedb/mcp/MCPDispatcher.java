@@ -197,7 +197,7 @@ public class MCPDispatcher {
   private static final MCPResponse NO_RESPONSE = new MCPResponse(202, null);
 
   /** What holds the heap of an answer, as the refusal names it. */
-  static final String HEAP_OPERATION = "MCP answer";
+  public static final String HEAP_OPERATION = "MCP answer";
 
   /** How many characters of a name or a URI sent by the client a log line carries. */
   private static final int LOGGED_NAME_LENGTH   = 200;
