@@ -288,6 +288,37 @@ public class HttpVectorSearchIT extends BaseGraphServerTest {
     assertThat(response.body()).contains("'limit' must be between 1 and " + FullTextQuery.MAX_LIMIT);
   }
 
+  /**
+   * A number outside the int range used to be read as its low 32 bits, so 4294967297 was a {@code k}, an {@code efSearch} or a
+   * {@code limit} of 1 and passed the window above instead of being refused (issue #14431).
+   */
+  @Test
+  void aBoundOutsideTheIntRangeIsRefusedRatherThanWrappedIntoTheWindow() throws Exception {
+    final long wrapsToOne = (1L << 32) + 1;
+
+    final HttpResponse<String> k = rawPost("search", new JSONObject()
+        .put("indexName", DENSE_INDEX)
+        .put("queryVector", new JSONArray(List.of(1.0, 0.0, 0.0)))
+        .put("k", wrapsToOne));
+    assertThat(k.statusCode()).as(k.body()).isEqualTo(400);
+    assertThat(k.body()).contains("JSONObject[k] is not a int");
+
+    final HttpResponse<String> efSearch = rawPost("search", new JSONObject()
+        .put("indexName", DENSE_INDEX)
+        .put("queryVector", new JSONArray(List.of(1.0, 0.0, 0.0)))
+        .put("k", 1)
+        .put("efSearch", wrapsToOne));
+    assertThat(efSearch.statusCode()).as(efSearch.body()).isEqualTo(400);
+    assertThat(efSearch.body()).contains("JSONObject[efSearch] is not a int");
+
+    final HttpResponse<String> limit = rawPost("fulltext", new JSONObject()
+        .put("indexName", DOC_INDEX)
+        .put("queryText", "gearbox")
+        .put("limit", wrapsToOne));
+    assertThat(limit.statusCode()).as(limit.body()).isEqualTo(400);
+    assertThat(limit.body()).contains("JSONObject[limit] is not a int");
+  }
+
   @Test
   void aBlankFullTextQueryIsRefusedWithACauseRatherThanAParserError() throws Exception {
     final HttpResponse<String> response = rawPost("fulltext", new JSONObject()

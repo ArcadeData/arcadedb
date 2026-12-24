@@ -85,6 +85,26 @@ class CartesianProductStepResultCacheTest extends TestHelper {
     rs.close();
   }
 
+  // Regression: #15917
+  /** Deciding whether the root of a level with an edge scans in parallel must not make the level give up its result cache. */
+  @Test
+  void levelWithAnEdgeIsRememberedToo() {
+    database.transaction(() -> database.command("sql", "create edge MLink from (select from MC) to (select from MB where name = 'b1')").close());
+    final String query = "MATCH {type: MB, as: b}, {type: MA, as: a}, {type: MC, as: c, where: (k = $matched.a.k)}-MLink->{as: d} "
+        + "RETURN a.name AS a, b.name AS b, c.name AS c";
+    final ResultSet rs = database.query("sql", query);
+    final List<String> rows = drain(rs);
+    assertThat(rows).hasSize(EXPECTED_TUPLES);
+
+    final CorrelatedSubQueryCache cache = levelCache(rs);
+    assertThat(cache).isNotNull();
+    assertThat(cache.isDisabled()).isFalse();
+    assertThat(cache.getMisses()).as("one execution per distinct record bound to a").isEqualTo(KEYS);
+    assertThat(cache.getHits()).isEqualTo(KEYS * B_PER_RUN - KEYS);
+    rs.close();
+    assertSameRowsWithCacheOff(query, rows);
+  }
+
   @Test
   void levelReadingTwoAliasesIsKeyedOnBoth() {
     final ResultSet rs = database.query("sql",

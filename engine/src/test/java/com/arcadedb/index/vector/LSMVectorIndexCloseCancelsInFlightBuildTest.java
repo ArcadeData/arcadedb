@@ -29,7 +29,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.util.Random;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -174,12 +173,7 @@ class LSMVectorIndexCloseCancelsInFlightBuildTest {
         try {
           assertThat(workerStarted.await(5, TimeUnit.SECONDS)).as("the stuck worker must have started").isTrue();
 
-          final Field poolField = LSMVectorIndex.class.getDeclaredField("graphBuildPool");
-          poolField.setAccessible(true);
-          poolField.set(index, pool);
-          final Field taskField = LSMVectorIndex.class.getDeclaredField("graphBuildActiveTask");
-          taskField.setAccessible(true);
-          taskField.set(index, stuckTask);
+          index.graphBuilder().setRunningBuildForTest(pool, stuckTask);
 
           final AtomicReference<Throwable> unexpectedFailure = new AtomicReference<>();
           final Thread joiner = new Thread(() -> {

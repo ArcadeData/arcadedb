@@ -22,6 +22,8 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.parser.FromClause;
@@ -42,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -390,6 +393,41 @@ class MatchRootRegressionTest {
 
       statement.setVariable(MatchBindMatchedStep.MATCHED_VARIABLE, null);
       assertThat(perRow.isUnderEnclosingRow()).isFalse();
+    }
+
+    // Regression: #15917
+    /**
+     * The root of a correlated level with an edge runs two contexts below the one that binds {@code $matched}, and the one in between
+     * is the tracking context of the level's result cache: the scan must stay on the thread that holds the row, whose records its
+     * workers would otherwise read concurrently, answering no rows once in a while. Asserted on who reads the candidates, the parallel
+     * scan (in a worker or on the consumer) or the sequential one, so it depends neither on the interleaving nor on the load.
+     */
+    @Test
+    void correlatedLevelIsNotScannedInParallel() {
+      final AtomicInteger parallelReads = new AtomicInteger();
+      final AfterRecordReadListener listener = record -> {
+        // THE ONE VERTEX THAT IS AN MA AND NOTHING ELSE: ONLY THE SCAN OF THE SOURCE READS IT, THE INDEPENDENT SEED MAY SCAN IN PARALLEL
+        if (record instanceof Document document && "MA".equals(document.getTypeName()) && StackWalker.getInstance()
+            .walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(ParallelTypeScan.class.getName()))))
+          parallelReads.incrementAndGet();
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        // THE SAME SCAN IN A STATEMENT OF ITS OWN IS PARALLEL, SO THE LISTENER WOULD SEE IT
+        try (final ResultSet rs = database.query("sql", "SELECT FROM MA WHERE id < 2")) {
+          assertThat(rs.stream().count()).isEqualTo(1);
+        }
+        assertThat(parallelReads.getAndSet(0)).as("the scan of the type is parallel on its own").isPositive();
+
+        assertThat(pairs("""
+            MATCH {type: MB, as: seed, where: (id = 2)},
+                  {type: MA, as: n0, where: (id < $matched.seed.id)}.out('MR'){type: MC, as: n1, while: ($depth < 2), where: ($depth = 2)}
+            RETURN n0.id AS a, n1.id AS b ORDER BY a, b""")).isEqualTo(List.of("1-3"));
+        assertThat(parallelReads.get()).as("the source that reads $matched").isZero();
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
     }
 
     private String ridOf(final int id) {

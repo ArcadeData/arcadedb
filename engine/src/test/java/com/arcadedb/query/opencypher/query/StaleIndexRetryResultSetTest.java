@@ -113,6 +113,65 @@ class StaleIndexRetryResultSetTest extends TestHelper {
     assertThat(opened.get()).isEqualTo(StaleIndexRetryResultSet.MAX_ATTEMPTS);
   }
 
+  /**
+   * Issue #15397: the last attempt is planned and read without the key indexes, the earlier ones with them, and the scope is left
+   * once each call returns.
+   */
+  @Test
+  void onlyTheLastAttemptIsOpenedAndReadWithoutKeyIndexes() {
+    final List<Boolean> openedWithout = new ArrayList<>();
+    final List<Boolean> readWithout = new ArrayList<>();
+    final StaleIndexRetryResultSet rs = new StaleIndexRetryResultSet(attempt -> {
+      openedWithout.add(WithoutKeyIndexes.isActive());
+      if (attempt == 1)
+        throw new StaleIndexException("gone when opened");
+      if (attempt == 2)
+        return new Scripted(new StaleIndexException("gone when read"), null) {
+          @Override
+          public boolean hasNext() {
+            readWithout.add(WithoutKeyIndexes.isActive());
+            return super.hasNext();
+          }
+        };
+      return new Scripted(null, null, row(4)) {
+        @Override
+        public boolean hasNext() {
+          readWithout.add(WithoutKeyIndexes.isActive());
+          return super.hasNext();
+        }
+
+        @Override
+        public Result next() {
+          readWithout.add(WithoutKeyIndexes.isActive());
+          return super.next();
+        }
+      };
+    });
+    assertThat(WithoutKeyIndexes.isActive()).isFalse();
+
+    assertThat(rs.hasNext()).isTrue();
+    assertThat(WithoutKeyIndexes.isActive()).isFalse();
+    assertThat(rs.next().<Integer>getProperty("v")).isEqualTo(4);
+    assertThat(rs.hasNext()).isFalse();
+    assertThat(WithoutKeyIndexes.isActive()).isFalse();
+
+    assertThat(openedWithout).containsExactly(false, false, true);
+    assertThat(readWithout).containsExactly(false, true, true, true);
+  }
+
+  /** Issue #15397: a last attempt that is refused all the same keeps its exception, and leaves the scope. */
+  @Test
+  void aLastAttemptStillRefusedLeavesTheScope() {
+    assertThatThrownBy(() -> new StaleIndexRetryResultSet(attempt -> {
+      throw new StaleIndexException("gone " + attempt);
+    })).hasMessage("gone 3");
+    assertThat(WithoutKeyIndexes.isActive()).isFalse();
+
+    final StaleIndexRetryResultSet rs = new StaleIndexRetryResultSet(attempt -> new Scripted(new StaleIndexException("full-text gone"), null));
+    assertThatThrownBy(rs::hasNext).hasMessage("full-text gone");
+    assertThat(WithoutKeyIndexes.isActive()).isFalse();
+  }
+
   @Test
   void aRefusalWhenOpeningIsAlsoLimitedToThreeAttempts() {
     final AtomicInteger opened = new AtomicInteger();

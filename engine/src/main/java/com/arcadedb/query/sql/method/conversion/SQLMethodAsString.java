@@ -21,10 +21,13 @@ package com.arcadedb.query.sql.method.conversion;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Converts a value to its string representation.
@@ -61,6 +64,8 @@ public class SQLMethodAsString extends AbstractSQLMethod {
         // Not a numeric vector (e.g. a list of strings/documents): fall back to the natural string form.
       }
     }
+    if (value instanceof Collection<?> || value instanceof Map<?, ?>)
+      ExpressionHeapLimit.checkText(context, "asString()", ExpressionHeapLimit.textLength(context, value));
     return toText(value);
   }
 

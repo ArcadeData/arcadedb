@@ -70,6 +70,9 @@ import java.util.stream.Collectors;
  * load each, through their bucket, every page read once. An aggregation downstream runs in those workers too, with
  * the conditions the index does not answer, see {@link ParallelAggregationSource}. The threshold falls with the
  * workers the scan would run on, since the index entries are read by one thread whatever the parallelism.
+ * <p>
+ * A lookup of a hash index with a DECIMAL key has a {@link ScanFallback} of another kind ({@code decimalLookup}): the type is scanned
+ * when, and only when, the value looked up is a DOUBLE or a FLOAT, whose equal decimals such an index cannot find (issue #15853).
  *
  * Created by luigidellaquila on 16/03/17.
  */
@@ -80,10 +83,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * @param typeName    the type the planner targets (scanned polymorphically, like the index buckets are)
    * @param bucketNames the buckets the planner narrowed the target to, or null for all the type's buckets
    * @param keyFilter   the conditions the index search answers, to evaluate on every scanned record instead
+   * @param decimalLookup whether the scan is for the values the index cannot answer ({@link FetchFromIndexStep#missesEqualDecimals}),
+   *                    rather than for a range that holds a large share of the type
    */
-  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter) {
+  public record ScanFallback(String typeName, Set<String> bucketNames, WhereClause keyFilter, boolean decimalLookup) {
     ScanFallback copy() {
-      return new ScanFallback(typeName, bucketNames, keyFilter.copy());
+      return new ScanFallback(typeName, bucketNames, keyFilter.copy(), decimalLookup);
     }
   }
 
@@ -882,6 +887,12 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
    * the scan threshold. See the class comment.
    */
   private void chooseStrategy(final CommandContext context, final ExecutionStepInternal prevStep) {
+    if (scanFallback != null && scanFallback.decimalLookup() && prevStep instanceof FetchFromIndexStep indexStep
+        && indexStep.missesEqualDecimals(context)) {
+      startScan(context);
+      return;
+    }
+
     // The other indexes of an intersection are read before any entry of the search is, so that every path below drops the entries
     // they do not name: the physical-order load and the share of the type it counts included
     if (intersection != null && prevStep instanceof FetchFromIndexStep indexStep) {
@@ -896,7 +907,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
 
     // The threshold is a share of the records the target buckets hold, so it needs them named: the planner always does
     // when it builds a fallback, and a step without buckets keeps the index order
-    if (scanFallback == null || !(prevStep instanceof FetchFromIndexStep indexStep) || filterBucketIds == null) {
+    if (scanFallback == null || scanFallback.decimalLookup() || !(prevStep instanceof FetchFromIndexStep indexStep)
+        || filterBucketIds == null) {
       strategy = Strategy.INDEX_ORDER;
       return;
     }
@@ -928,9 +940,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       case SCAN -> {
         this.scanThreshold = scanThreshold;
         fetcher = null;
-        scanStep = new FetchFromTypeWithFilterStep(scanFallback.typeName(), scanFallback.bucketNames(),
-            scanFallback.keyFilter(), context, null);
-        strategy = Strategy.SCAN;
+        startScan(context);
       }
       case PHYSICAL_ORDER -> strategy = Strategy.PHYSICAL_ORDER;
       case PHYSICAL_ORDER_CHUNKED -> strategy = Strategy.PHYSICAL_ORDER_CHUNKED;
@@ -947,6 +957,13 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  /** Serves the rows from a scan of the type, filtered by the conditions of the index search. */
+  private void startScan(final CommandContext context) {
+    scanStep = new FetchFromTypeWithFilterStep(scanFallback.typeName(), scanFallback.bucketNames(), scanFallback.keyFilter(), context,
+        null);
+    strategy = Strategy.SCAN;
   }
 
   /**
@@ -1401,7 +1418,14 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     if (intersection != null)
       intersection.prettyPrint(result, spaces, context.isProfiling());
 
-    if (scanFallback != null) {
+    if (scanFallback != null && scanFallback.decimalLookup()) {
+      result.append("\n").append(spaces).append("  or by a full scan of ").append(scanFallback.typeName())
+          .append(" when a DOUBLE or FLOAT is looked up: a hash index cannot find every DECIMAL it equals");
+      if (strategy != null)
+        result.append("\n").append(spaces).append("  served by ").append(strategy == Strategy.SCAN ? "full scan" : "the index");
+      if (scanStep != null)
+        result.append("\n").append(scanStep.prettyPrint(depth + 1, indent));
+    } else if (scanFallback != null) {
       result.append("\n").append(spaces).append("  in physical order, or by a full scan of ").append(scanFallback.typeName())
           .append(" when the range holds a large share of it");
       if (strategy != null) {

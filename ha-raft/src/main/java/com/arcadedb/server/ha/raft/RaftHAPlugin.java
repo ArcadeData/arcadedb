@@ -787,6 +787,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     final ArcadeStateMachine sm = s != null ? s.getStateMachine() : null;
     if (sm == null)
       throw new ServerControlPlane.OperationNotAvailableException("The HA layer of this server has not started yet");
+    // The name comes from a request (HTTP path, gRPC field): the server's own rule, with the check of the resolved path
+    server.checkDatabaseNameIsValid(databaseName);
     // A sole voter has no peer to resync from (issue #9449); nor has a node whose every peer holds the same database
     // quarantined (issue #9553): there, accepting one copy is the way out the all-voters-quarantined alert names.
     boolean noResyncSource = s.isSoleVoter();
@@ -821,7 +823,8 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
    */
   static JSONObject acceptDivergedDatabase(final ArcadeStateMachine sm, final boolean noResyncSource, final String localServer,
       final String databaseName, final String acceptedBy) throws IOException {
-    if (databaseName == null || !PostVerifyDatabaseHandler.VALID_DATABASE_NAME.matcher(databaseName).matches())
+    // The server's own rule (issue #15643): a database it serves can be quarantined, so its quarantine can be lifted
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(databaseName))
       throw new IllegalArgumentException("Invalid database name '" + databaseName + "'");
 
     if (sm.quarantineCause(databaseName) == null && sm.getDatabaseAppliedFloor(databaseName) < 0)

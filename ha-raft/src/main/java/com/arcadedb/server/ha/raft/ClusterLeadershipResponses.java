@@ -60,4 +60,14 @@ final class ClusterLeadershipResponses {
   static ExecutionResponse stepDownFailed(final ReplicationException e) {
     return new ExecutionResponse(503, new JSONObject().put("error", e.getMessage()).toString());
   }
+
+  /**
+   * 503 Service Unavailable: this node IS the leader and refused to start a transfer to a peer it has no proof it
+   * reaches (issue #15637). Nothing was sent and nothing changed, and the peer can qualify moments later - right
+   * after a rolling restart it does as soon as its replication channel is back - so the request is retry-worthy as
+   * issued, the reading {@link #stepDownFailed} gives the same status.
+   */
+  static ExecutionResponse transferTargetUnreachable(final LeadershipTransferTargetUnreachableException e) {
+    return new ExecutionResponse(503, new JSONObject().put("error", e.getMessage()).toString());
+  }
 }
