@@ -217,6 +217,8 @@ public final class ExpressionHeapLimit {
    * Accounts the value that takes the place of the one held before: the accumulator of a {@code reduce()}. A list that grew from
    * the previous one is charged for what changed only.
    */
+  // Identity on purpose: the very same object is what was weighed already
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
   public void hold(final Object value) {
     if (value == held)
       return;
@@ -241,6 +243,8 @@ public final class ExpressionHeapLimit {
     charge(next);
   }
 
+  // Identity on purpose: the very same object is what was weighed already
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
   private long weighChange(final List<?> previous, final List<?> next) {
     final int previousSize = previous.size();
     final int size = next.size();
@@ -296,6 +300,7 @@ public final class ExpressionHeapLimit {
     return new ExpressionHeapLimit(null, "expression").weigh(value, 0);
   }
 
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
   private long weigh(final Object value, final int depth) {
     if (value == null)
       return 0L;
