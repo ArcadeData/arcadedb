@@ -50,14 +50,16 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A call the client cancels (or whose deadline passes) is never closed by the application: {@code ServerCalls} skips {@code close()}
- * once the call is cancelled. {@link GrpcMetricsInterceptor} recorded the duration and the error in {@code close()} only, so such a
- * call was counted in {@code grpc.requests.total} and in neither {@code grpc.request.duration} nor {@code grpc.errors.total}. Runs
- * through a real in-process channel, so the listener the transport drives is the one the interceptor returns.
+ * A call the client cancels (or whose deadline passes) may never be closed by the application: a handler that sees the cancel
+ * returns without answering, as the ones of {@code ArcadeDbGrpcService} do. {@link GrpcMetricsInterceptor} recorded the duration
+ * and the error in {@code close()} only, so such a call was counted in {@code grpc.requests.total} and in neither
+ * {@code grpc.request.duration} nor {@code grpc.errors.total}. Runs through a real in-process channel, so the listener the
+ * transport drives is the one the interceptor returns.
  */
 class GrpcMetricsCancelledCallTest {
   private static final String METHOD = "arcadedb.test.Svc/Hold";
@@ -166,7 +168,7 @@ class GrpcMetricsCancelledCallTest {
   @Test
   @Timeout(60)
   void aCallWhoseDeadlinePassedIsRecordedAsDeadlineExceeded() {
-    final ServerCall.Listener<byte[]> listener = intercept(new ServerCall[1]);
+    final ServerCall.Listener<byte[]> listener = intercept(new AtomicReference<>());
 
     final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     try {
@@ -186,7 +188,7 @@ class GrpcMetricsCancelledCallTest {
   /** A connection that dropped cancels the context with its I/O error: still a cancelled call, not an UNKNOWN one. */
   @Test
   void aCallCancelledWithAnyOtherCauseIsRecordedAsCancelled() {
-    final ServerCall.Listener<byte[]> listener = intercept(new ServerCall[1]);
+    final ServerCall.Listener<byte[]> listener = intercept(new AtomicReference<>());
 
     final Context.CancellableContext dropped = Context.current().withCancellation();
     dropped.cancel(new IOException("connection reset"));
@@ -200,10 +202,10 @@ class GrpcMetricsCancelledCallTest {
   /** The transport can fail after the application closed the call: the late cancel must not record the call a second time. */
   @Test
   void aCancelAfterTheCallWasClosedIsNotRecordedTwice() {
-    final ServerCall<byte[], byte[]>[] wrapped = new ServerCall[1];
+    final AtomicReference<ServerCall<byte[], byte[]>> wrapped = new AtomicReference<>();
     final ServerCall.Listener<byte[]> listener = intercept(wrapped);
 
-    wrapped[0].close(Status.OK, new Metadata());
+    wrapped.get().close(Status.OK, new Metadata());
     listener.onCancel();
 
     assertThat(durations("OK")).isEqualTo(1L);
@@ -214,11 +216,11 @@ class GrpcMetricsCancelledCallTest {
   /** A handler that closes the call once it learns of the cancel must not record it a second time either. */
   @Test
   void aCloseAfterTheCancelIsNotRecordedTwice() {
-    final ServerCall<byte[], byte[]>[] wrapped = new ServerCall[1];
+    final AtomicReference<ServerCall<byte[], byte[]>> wrapped = new AtomicReference<>();
     final ServerCall.Listener<byte[]> listener = intercept(wrapped);
 
     listener.onCancel();
-    wrapped[0].close(Status.INTERNAL, new Metadata());
+    wrapped.get().close(Status.INTERNAL, new Metadata());
 
     assertThat(durations("CANCELLED")).isEqualTo(1L);
     assertThat(errors("CANCELLED")).isEqualTo(1.0);
@@ -226,10 +228,10 @@ class GrpcMetricsCancelledCallTest {
     assertThat(registry.find(GrpcMetricsInterceptor.ERRORS_METER).counters()).hasSize(1);
   }
 
-  /** Starts a call through the interceptor: the listener it returns, and in {@code wrapped[0]} the call it hands the handler. */
-  private ServerCall.Listener<byte[]> intercept(final ServerCall<byte[], byte[]>[] wrapped) {
+  /** Starts a call through the interceptor: the listener it returns, and in {@code wrapped} the call it hands the handler. */
+  private ServerCall.Listener<byte[]> intercept(final AtomicReference<ServerCall<byte[], byte[]>> wrapped) {
     return new GrpcMetricsInterceptor(registry).interceptCall(new HeldCall(method), new Metadata(), (call, headers) -> {
-      wrapped[0] = call;
+      wrapped.set(call);
       return new ServerCall.Listener<>() {
       };
     });

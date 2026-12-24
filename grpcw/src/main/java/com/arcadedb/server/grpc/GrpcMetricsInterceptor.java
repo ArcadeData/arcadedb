@@ -75,9 +75,10 @@ class GrpcMetricsInterceptor implements ServerInterceptor {
         .increment();
 
     // Whichever of the two ends of a call comes first records it, and only once: the application closing the call (close) or the
-    // transport ending it under the application (onCancel). A call the client cancelled, or whose deadline passed, is never closed by
-    // the application - ServerCalls skips close() once it is cancelled - so recording in close() alone counted it in the request meter
-    // and in neither the duration nor the error one.
+    // transport ending it under the application (onCancel). A call the client cancelled, or whose deadline passed, may never be closed
+    // by the application - the handlers of ArcadeDbGrpcService return without answering once they see the cancel, and one still
+    // waiting has nothing to close - so recording in close() alone counted it in the request meter and in neither the duration nor
+    // the error one.
     final AtomicBoolean finished = new AtomicBoolean();
 
     final ServerCall<ReqT, RespT> wrappedCall = new ForwardingServerCall.SimpleForwardingServerCall<ReqT, RespT>(call) {
