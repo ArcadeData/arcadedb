@@ -37,7 +37,6 @@ import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
-import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.EmptyIndexCursor;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
@@ -71,7 +70,6 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -1596,12 +1594,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
       db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
-        // what DocumentIndexer#addToIndex does, with the keys converted as the ones of a stored record (issue #15035). Its
-        // isMaintainedInTransaction guard only turns away a COLUMNAR index, which this class never is, and the validity check of
-        // put() was made once at the start of the build
+        // what DocumentIndexer#addToIndex and put() do, with the keys converted as the ones of a stored record (issue #15035). The
+        // isMaintainedInTransaction guard of addToIndex only turns away a COLUMNAR index, which this class never is
         final RID rid = record.getIdentity();
-        db.getIndexer().forEachIndexKey(LSMTreeIndex.this, source,
-            keys -> putConverted(normalizeKeysForBulkBuild(keys, rid), new RID[] { rid }));
+        db.getIndexer().forEachIndexKey(LSMTreeIndex.this, source, keys -> {
+          checkIsValid();
+          putConverted(normalizeKeysForBulkBuild(keys, rid), new RID[] { rid });
+        });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(LSMTreeIndex.this, record.getIdentity());
 
@@ -1640,24 +1639,14 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return total.get();
   }
 
+  /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
   Object[] normalizeKeysForBulkBuild(final Object[] keys, final RID rid) {
     try {
       return convertKeys(keys);
     } catch (final IllegalArgumentException e) {
-      throw unreadableStoredKey(rid, e);
+      // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
+      throw IndexInternal.unreadableStoredKey(this, rid, e);
     }
-  }
-
-  /**
-   * The refusal of a build over a stored record whose indexed value the declared key type cannot read, a STRING 'abc' under an
-   * INTEGER property (issue #15035): a refusal over the stored data, answered as the caller's request like the other DDL refusals of
-   * that kind (issue #12037), naming the record, not a raw NumberFormatException answered as a server fault.
-   */
-  private ValidationException unreadableStoredKey(final RID rid, final IllegalArgumentException e) {
-    return new ValidationException(ValidationException.Kind.TYPE,
-        "Cannot index record " + rid + " in '" + getTypeName() + metadata.propertyNames
-            + "': a stored value cannot be read as the declared key type " + Arrays.toString(getKeyTypes()) + ", " + e.getMessage()
-            + ". Fix or delete the non-conforming records first", e);
   }
 
   @Override

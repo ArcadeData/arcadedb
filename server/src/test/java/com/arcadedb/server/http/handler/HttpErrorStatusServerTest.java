@@ -621,9 +621,10 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       database.getSchema().getType(U).createProperty("x", Type.INTEGER);
       final RID rid = database.query("sql", "SELECT FROM " + U).next().getIdentity().get();
 
-      // the record-at-a-time build, a UNIQUE one, and the sorted build (issue #15035)
+      // the record-at-a-time build, a UNIQUE one, the sorted build and the HASH index (issue #15035)
       for (final String statement : List.of("CREATE INDEX ON " + U + " (x) NOTUNIQUE", "CREATE INDEX ON " + U + " (x) UNIQUE",
-          "CREATE INDEX ON " + U + " (x) NOTUNIQUE METADATA {\"buildMode\": \"SORTED\"}")) {
+          "CREATE INDEX ON " + U + " (x) NOTUNIQUE METADATA {\"buildMode\": \"SORTED\"}",
+          "CREATE INDEX ON " + U + " (x) NOTUNIQUE_HASH", "CREATE INDEX ON " + U + " (x) UNIQUE_HASH")) {
         assertRefused("sql", statement, ValidationException.Kind.TYPE, "Cannot index record " + rid);
         // the value is named too, whatever the wording of the JDK around it
         assertRefused("sql", statement, ValidationException.Kind.TYPE, "abc");
