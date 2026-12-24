@@ -28,6 +28,10 @@ import java.util.stream.Collectors;
  * @author Luigi Dell'Aquila (luigi.dellaquila-(at)-gmail.com)
  */
 public class ParallelExecStep extends AbstractExecutionStep {
+  // The rows a SKIP reads from a sub-plan that loads its records at once, as the SKIP reads its own: bounds what is held in memory
+  // while the rows are discarded, see skipUnloaded()
+  private static final int SKIP_PAGE = 100;
+
   private final List<InternalExecutionPlan> subExecutionPlans;
 
   int current = 0;
@@ -75,6 +79,36 @@ public class ParallelExecStep extends AbstractExecutionStep {
     };
   }
 
+  /**
+   * Closes every branch, the one being read included: a branch holds the index cursor of its scan, and one stopped short of
+   * exhaustion by a LIMIT, or by a result set closed early, would otherwise keep it until the garbage collector reached it
+   * (the same hole #5662 closed in {@link SubQueryStep}). Idempotent, as {@link ExecutionStepInternal#close()} requires.
+   * A branch that fails to close strands neither the others nor the previous step: every one is released, then the first
+   * failure is thrown.
+   */
+  @Override
+  public void close() {
+    RuntimeException error = null;
+    for (final InternalExecutionPlan plan : subExecutionPlans) {
+      try {
+        plan.close();
+      } catch (final RuntimeException e) {
+        if (error == null)
+          error = e;
+      }
+    }
+
+    try {
+      super.close();
+    } catch (final RuntimeException e) {
+      if (error == null)
+        error = e;
+    }
+
+    if (error != null)
+      throw error;
+  }
+
   void fetchNext(final CommandContext context, final int nRecords) {
     do {
       if (current >= subExecutionPlans.size()) {
@@ -86,6 +120,50 @@ public class ParallelExecStep extends AbstractExecutionStep {
         current++;
 
     } while (!currentResultSet.hasNext());
+  }
+
+  /**
+   * Passes over up to {@code n} rows of the sub-plans, in the order they are served, before any row was served (issue #11954): a
+   * sub-plan that reads an index passes over its entries without loading their records
+   * ({@link GetValueFromIndexEntryStep#skipUnloaded}), and the rows of one that loads its records anyway (the scan for the records
+   * whose key the index does not hold) are read and discarded here, as the SKIP would discard them.
+   *
+   * @param typeFilter the FILTER ITEMS BY TYPE after this step, whose decision a row passed over must have, or null
+   *
+   * @return the rows passed over: fewer than {@code n} when the sub-plans ran out, or when an index entry needs its record
+   */
+  int skipUnloaded(final CommandContext context, final int n, final FilterByTypeStep typeFilter) {
+    if (prev != null)
+      return 0;
+
+    int skipped = 0;
+    while (skipped < n && currentResultSet == null && current < subExecutionPlans.size()) {
+      final List<ExecutionStep> steps = subExecutionPlans.get(current).getSteps();
+      // The exact class, on purpose: a subclass or another step that reads the entries may serve its rows another way than the plain
+      // index read the hand-off knows, and then the rows are read and discarded below
+      if (!steps.isEmpty() && steps.getLast().getClass() == GetValueFromIndexEntryStep.class) {
+        final GetValueFromIndexEntryStep values = (GetValueFromIndexEntryStep) steps.getLast();
+        skipped += values.skipUnloaded(context, n - skipped, typeFilter);
+        if (!values.skipRanOut())
+          break;
+        current++;
+      } else {
+        final ResultSet rows = subExecutionPlans.get(current).fetchNext(Math.min(n - skipped, SKIP_PAGE));
+        if (!rows.hasNext()) {
+          current++;
+          continue;
+        }
+        while (skipped < n && rows.hasNext()) {
+          final Result row = rows.next();
+          if (typeFilter == null || typeFilter.accepts(row))
+            ++skipped;
+        }
+        // a page can carry more rows than it was asked for: they are served first
+        if (rows.hasNext())
+          currentResultSet = rows;
+      }
+    }
+    return skipped;
   }
 
   @Override
@@ -166,6 +244,12 @@ public class ParallelExecStep extends AbstractExecutionStep {
     } else
       return col < block * 3 + 1 && col % 3 == 1;
 
+  }
+
+  /** The steps of the branches are nodes under this step, each described by its own: only the header line is this step's. */
+  @Override
+  public String getOwnDescription() {
+    return head(0, 0, subExecutionPlans.size());
   }
 
   private String head(final int depth, final int indent, final int nItems) {

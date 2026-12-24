@@ -23,6 +23,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.utility.LockManager;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
@@ -110,7 +111,10 @@ class ReplicatedApplyLockTest {
       final Field field = PageManager.class.getDeclaredField("pendingFlushPages");
       field.setAccessible(true);
       final ConcurrentMap<PageId, Boolean> pendingFlushPages = (ConcurrentMap<PageId, Boolean>) field.get(pageManager);
-      pendingFlushPages.put(pageId, Boolean.FALSE); // FALSE = read access in flight
+      // Taken as concurrentPageAccess takes it: the flush thread can be writing this page right now, and a marker put over its own is
+      // removed when that write ends. FALSE = read access in flight
+      Awaitility.await("the interlock of the page is free").atMost(30, TimeUnit.SECONDS).pollInterval(1, TimeUnit.MILLISECONDS)
+          .until(() -> pendingFlushPages.putIfAbsent(pageId, Boolean.FALSE) == null);
 
       final CountDownLatch applyDone = new CountDownLatch(1);
       final AtomicReference<Throwable> error = new AtomicReference<>();

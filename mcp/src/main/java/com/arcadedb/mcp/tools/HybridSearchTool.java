@@ -20,6 +20,7 @@ package com.arcadedb.mcp.tools;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -151,7 +152,7 @@ public class HybridSearchTool {
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
     if (!config.isAllowReads())
-      throw new SecurityException("Read operations are not allowed by MCP configuration");
+      throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
     final String databaseName = MCPToolUtils.requireString(args, "database");
     // Argument faults are reported before the database is resolved, so a malformed request reads the same
@@ -162,6 +163,10 @@ public class HybridSearchTool {
     final MCPToolUtils.DatabaseAccess access = MCPToolUtils.resolveDatabase(
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
+
+    // The one fault of the request that takes the index to see: a query of all zeros against a COSINE index. The check
+    // raises that refusal only, which names no schema object; every other refusal of the search stays the engine's (issue #15496)
+    MCPToolUtils.validateArguments(() -> VectorLeg.validateQueryAgainstIndex(database, args, "vectorIndexName"));
 
     return HybridSearch.search(database, args);
   }

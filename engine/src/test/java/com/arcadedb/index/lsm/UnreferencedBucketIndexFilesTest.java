@@ -21,6 +21,7 @@ package com.arcadedb.index.lsm;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -168,9 +169,9 @@ class UnreferencedBucketIndexFilesTest extends TestHelper {
   }
 
   /**
-   * A schema.json that parses at its root but fails inside the index definitions leaves the load with only the entries read before
-   * the failure: no published generation exists yet on a first open, so the load goes on, and the sweep must not judge files
-   * against that partial list.
+   * A schema.json that parses at its root but fails inside the index definitions is not read: the open stops, so the sweep never
+   * judges a file against the partial list of the entries read before the failure, and what the error asks for brings the
+   * indexes back.
    */
   @Test
   void anOpenWhoseSchemaFailsInsideTheIndexDefinitionsDropsNothing() throws IOException {
@@ -190,15 +191,23 @@ class UnreferencedBucketIndexFilesTest extends TestHelper {
     // no previous copy to fall back to, and every bucket index definition of the type unreadable
     Files.deleteIfExists(databasePath.resolve(LocalSchema.SCHEMA_PREV_FILE_NAME));
     final Path schemaFile = databasePath.resolve(LocalSchema.SCHEMA_FILE_NAME);
-    final JSONObject root = new JSONObject(Files.readString(schemaFile));
+    final String original = Files.readString(schemaFile);
+    final JSONObject root = new JSONObject(original);
     final JSONObject indexes = root.getJSONObject("types").getJSONObject(TYPE).getJSONObject("indexes");
     for (final String indexName : indexes.keySet())
       indexes.getJSONObject(indexName).put("properties", 42);
     Files.writeString(schemaFile, root.toString());
 
+    assertThatThrownBy(() -> factory.open()).isInstanceOf(DatabaseMetadataException.class)
+        .hasMessageContaining(LocalSchema.SCHEMA_FILE_NAME);
+    for (final Path indexFile : indexFiles)
+      assertThat(Files.exists(indexFile)).as("bucket index file %s is kept", indexFile.getFileName()).isTrue();
+
+    Files.writeString(schemaFile, original);
     reopenDatabase();
     for (final Path indexFile : indexFiles)
       assertThat(Files.exists(indexFile)).as("bucket index file %s is kept", indexFile.getFileName()).isTrue();
+    assertThat(((TypeIndex) database.getSchema().getIndexByName(INDEX)).getIndexesOnBuckets()).hasSize(indexFiles.size());
   }
 
   /**

@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.parser.MatchPathItem;
 import com.arcadedb.query.sql.parser.Rid;
@@ -39,6 +40,12 @@ public class MatchEdgeTraverser {
   protected final Result        sourceRecord;
   protected       EdgeTraversal edge;
   protected final MatchPathItem item;
+  /**
+   * Whether the rows of a {@code while:}/{@code maxDepth:} walk carry their {@code $matchPath}, the vertices crossed to reach
+   * them. Building it costs the length of the path for every row, so a walk down a chain of n vertices allocates n squared
+   * slots: it is built only when someone reads it, the {@code pathAlias:} of the item (issue #14294).
+   */
+  private final boolean        collectsPath;
 
   Iterator<ResultInternal> downstream;
 
@@ -46,11 +53,26 @@ public class MatchEdgeTraverser {
     this.sourceRecord = lastUpstreamRecord;
     this.edge = edge;
     this.item = edge.edge.item;
+    this.collectsPath = declaresPathAlias(item);
   }
 
   public MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item) {
+    this(lastUpstreamRecord, item, true);
+  }
+
+  /**
+   * The walk of one sub-item of a multi-hop item, whose rows are read by {@link MatchMultiEdgeTraverser}: {@code collectsPath}
+   * says whether their {@code $matchPath} reaches the {@code pathAlias:} of the multi-hop item, which only its last sub-item can
+   * do.
+   */
+  MatchEdgeTraverser(final Result lastUpstreamRecord, final MatchPathItem item, final boolean collectsPath) {
     this.sourceRecord = lastUpstreamRecord;
     this.item = item;
+    this.collectsPath = collectsPath;
+  }
+
+  static boolean declaresPathAlias(final MatchPathItem item) {
+    return item != null && item.getFilter() != null && item.getFilter().getPathAlias() != null;
   }
 
   public boolean hasNext(final CommandContext context) {
@@ -73,8 +95,11 @@ public class MatchEdgeTraverser {
     final ResultInternal result = new ResultInternal(context.getDatabase());
     for (final String prop : sourceRecord.getPropertyNames())
       result.setProperty(prop, sourceRecord.getProperty(prop));
+    MatchBindMatchedStep.copyScore(sourceRecord, result);
 
     result.setProperty(endPointAlias, toResult(nextElement));
+    if (scoringEndpoint() != null)
+      MatchBindMatchedStep.copyScore(nextR, result);
     if (edge.edge.item.getFilter().getDepthAlias() != null)
       result.setProperty(edge.edge.item.getFilter().getDepthAlias(), nextR.getMetadata("$depth"));
 
@@ -82,6 +107,15 @@ public class MatchEdgeTraverser {
       result.setProperty(edge.edge.item.getFilter().getPathAlias(), nextR.getMetadata("$matchPath"));
 
     return result;
+  }
+
+  /**
+   * Whether this traverser walks the pattern edge from its target back to its source. The {@code $matchPath} of a
+   * {@code while:}/{@code maxDepth:} walk is always reported in the direction of the pattern, from the hop's source to its
+   * target, whichever end the planner started the walk from (issue #12945).
+   */
+  protected boolean walksAgainstThePattern() {
+    return false;
   }
 
   /**
@@ -94,6 +128,11 @@ public class MatchEdgeTraverser {
       paths.release();
   }
 
+  /**
+   * Whether {@code nextElement} is the element already bound to the alias this hop reaches. Two parallel lightweight edges of one
+   * type over the same ordered pair share their RID but are two relationships: a hop back to an edge alias matches the edge bound
+   * to it, not its twin too (issue #14858).
+   */
   protected boolean equals(Object prevValue, Identifiable nextElement) {
     if (prevValue instanceof Result result) {
       prevValue = result.getElement().orElse(null);
@@ -101,11 +140,22 @@ public class MatchEdgeTraverser {
     if (nextElement instanceof Result result) {
       nextElement = result.getElement().orElse(null);
     }
+    if (prevValue instanceof Identifiable prev && nextElement != null && prev.getIdentity() instanceof LightEdgeRID prevEdge
+        && nextElement.getIdentity() instanceof LightEdgeRID nextEdge)
+      return LightEdgeRID.isSameEdge(prevEdge, nextEdge);
     return prevValue != null && prevValue.equals(nextElement);
   }
 
   protected Object toResult(final Document nextElement) {
     return new ResultInternal(nextElement);
+  }
+
+  /**
+   * The node this hop reaches when the rows keep the {@code $score} or {@code $similarity} it is matched with (issues #14935,
+   * #15398), otherwise null.
+   */
+  protected PatternNode scoringEndpoint() {
+    return edge != null && edge.edge.in.bindsScoring() ? edge.edge.in : null;
   }
 
   protected String getStartingPointAlias() {
@@ -120,7 +170,7 @@ public class MatchEdgeTraverser {
   }
 
   /**
-   * Returns {@code false} for a while/maxDepth pattern item: {@link GraphTraversalProvider#isConnectedTo} only
+   * Returns {@code false} for a while/maxDepth pattern item: {@link GraphTraversalProvider#countEdgesBetween} only
    * ever answers whether two vertices are joined by a single hop, so a variable-depth item must keep going
    * through the recursive {@link #executeTraversal} instead of taking the expand-into fast path.
    */
@@ -151,7 +201,7 @@ public class MatchEdgeTraverser {
         startingElem = result.getElement().orElse(null);
       }
 
-      // Expand-into optimization: when both endpoints are already bound, use isConnectedTo()
+      // Expand-into optimization: when both endpoints are already bound, use countEdgesBetween()
       // for O(log degree) binary search instead of traversing all neighbors. This does not re-check the
       // endpoint's own filters/class/cluster/rid (unlike executeTraversal(), which calls matchesFilters() etc.
       // per candidate): those were already applied when the endpoint alias was first bound, and next()'s
@@ -170,7 +220,7 @@ public class MatchEdgeTraverser {
         // Only a plain out()/in()/both() hop is eligible: the fast path returns just the bound vertex, which is
         // wrong for outE()/inE()/bothE()/outV()/inV() (an edge/vertex object is expected) and item.getMethod() is
         // null for a FieldMatchPathItem/MultiMatchPathItem (no single direction to ask the provider about). A
-        // while/maxDepth item is a variable-depth traversal - isConnectedTo() only ever answers a single hop, so
+        // while/maxDepth item is a variable-depth traversal - countEdgesBetween() only ever answers a single hop, so
         // it must keep going through the recursive executeTraversal() below instead.
         final Vertex.DIRECTION direction = targetElem != null && edge != null && isSingleHopExpandable(item)
             ? getExpandIntoDirection() : null;
@@ -185,15 +235,18 @@ public class MatchEdgeTraverser {
           if (provider != null) {
             final int srcId = provider.getNodeId(sourceVertex.getIdentity());
             final int tgtId = provider.getNodeId(targetElem.getIdentity());
-            if (srcId >= 0 && tgtId >= 0) {
-              if (provider.isConnectedTo(srcId, tgtId, direction, edgeTypes)) {
-                // Connected: return the target as the single result
-                final Document doc = (Document) targetElem.getRecord();
-                downstream = List.of(new ResultInternal(doc)).iterator();
-                return;
-              } else {
-                // Not connected: empty result
-                downstream = Collections.emptyIterator();
+            // A pattern hop matches once per edge, so a pair joined by parallel edges yields one row per edge, as the
+            // slow path does (issue #14711). A negative count means the provider cannot answer exactly: take the slow
+            // path. So does a both() self-loop: the slow path reaches it from each of the two adjacency lists, while
+            // the provider counts it once.
+            if (srcId >= 0 && tgtId >= 0 && (direction != Vertex.DIRECTION.BOTH || srcId != tgtId)) {
+              final long edges = provider.countEdgesBetween(srcId, tgtId, direction, edgeTypes);
+              // A count past Integer.MAX_VALUE cannot be expressed as row copies: the slow path walks the edges instead
+              if (edges >= 0 && edges <= Integer.MAX_VALUE) {
+                // next() only reads the element of each row, so one row object serves every copy
+                downstream = edges == 0 ?
+                    Collections.emptyIterator() :
+                    Collections.nCopies((int) edges, new ResultInternal((Document) targetElem.getRecord())).iterator();
                 return;
               }
             }
@@ -227,6 +280,8 @@ public class MatchEdgeTraverser {
     }
 
     final Iterable<ResultInternal> result;
+    // the node a sub-item of a .(...) item reaches is an intermediate one, not the endpoint
+    final PatternNode scoring = item == this.item ? scoringEndpoint() : null;
 
     if (whileCondition == null && maxDepth == null) { // in this case starting point is not returned and only one level depth is
       // evaluated
@@ -276,6 +331,10 @@ public class MatchEdgeTraverser {
                 iCommandContext.setVariable("currentMatch", elem);
                 if (matchesFilters(iCommandContext, theFilter, elem) && matchesClass(theClassName, elem) && matchesCluster(
                     theClusterId, elem) && matchesRid(iCommandContext, theTargetRid, elem)) {
+                  // THE NEXT CANDIDATE IS EVALUATED BEFORE THIS ROW IS PROJECTED: IT KEEPS ITS OWN $score AND $similarity (ISSUES
+                  // #14935, #15398)
+                  if (scoring != null)
+                    MatchBindMatchedStep.keepScore(next, iCommandContext, scoring);
                   nextElement = next;
                   break;
                 }
@@ -307,7 +366,7 @@ public class MatchEdgeTraverser {
       final Integer theClusterId = clusterId;
       final Rid theTargetRid = targetRid;
       result = () -> new DepthFirstPaths(iCommandContext, startingPoint, depth, pathToHere, theFilter, theWhileCondition,
-          theMaxDepth, theClassName, theClusterId, theTargetRid);
+          theMaxDepth, theClassName, theClusterId, theTargetRid, scoring);
     }
     return result;
   }
@@ -340,6 +399,9 @@ public class MatchEdgeTraverser {
     private final String               className;
     private final Integer              clusterId;
     private final Rid                  targetRid;
+    private final boolean              againstThePattern;
+    // the endpoint whose $score and $similarity each path keeps, null when the rows keep none of this walk's
+    private final PatternNode          scoring;
     private final WorkGuard            guard;
     private       OperationHeapLimit   heapLimit;
     /** The vertex of each frame: frame {@code i} is at depth {@code startDepth + i}. */
@@ -354,7 +416,7 @@ public class MatchEdgeTraverser {
 
     private DepthFirstPaths(final CommandContext context, final Identifiable start, final int startDepth,
         final List<Identifiable> pathToHere, final WhereClause filter, final WhereClause whileCondition, final Integer maxDepth,
-        final String className, final Integer clusterId, final Rid targetRid) {
+        final String className, final Integer clusterId, final Rid targetRid, final PatternNode scoring) {
       this.context = context;
       this.start = start;
       this.startDepth = startDepth;
@@ -365,6 +427,8 @@ public class MatchEdgeTraverser {
       this.className = className;
       this.clusterId = clusterId;
       this.targetRid = targetRid;
+      this.againstThePattern = walksAgainstThePattern();
+      this.scoring = scoring;
       this.guard = WorkGuard.forCommandDeadline(context);
     }
 
@@ -432,7 +496,10 @@ public class MatchEdgeTraverser {
             && matchesRid(context, targetRid, vertex)) {
           path = new ResultInternal(vertex.getRecord());
           path.setMetadata("$depth", depth);
-          path.setMetadata("$matchPath", pathTo(vertex));
+          if (collectsPath)
+            path.setMetadata("$matchPath", pathTo(vertex));
+          if (scoring != null)
+            MatchBindMatchedStep.keepScore(path, context, scoring);
         }
 
         Iterator<ResultInternal> pending = null;
@@ -464,10 +531,23 @@ public class MatchEdgeTraverser {
     /**
      * The vertices from the item's starting point to {@code vertex}, the starting point excluded and {@code vertex}
      * included, after {@link #pathToHere}: the vertices of frames 1..top, then {@code vertex}, which is not pushed yet.
+     * <p>
+     * A walk against the pattern ({@link #walksAgainstThePattern()}) started at the hop's target and reached its source
+     * {@code vertex}, so the path in the direction of the pattern is the other way round: the source excluded and the target
+     * included, that is the vertices of frames top..0. It is built in that order here rather than reversed afterwards, so
+     * no second list is allocated per row (issue #12945). Only {@link #init} starts such a walk, with no
+     * {@link #pathToHere}.
      */
     private List<Identifiable> pathTo(final Identifiable vertex) {
       if (size == 0)
         return pathToHere == null ? Collections.emptyList() : pathToHere;
+
+      if (againstThePattern) {
+        final List<Identifiable> path = new ArrayList<>(size);
+        for (int i = size - 1; i >= 0; i--)
+          path.add(vertices[i].getIdentity());
+        return path;
+      }
 
       final List<Identifiable> path = new ArrayList<>((pathToHere == null ? 0 : pathToHere.size()) + size);
       if (pathToHere != null)
@@ -523,16 +603,31 @@ public class MatchEdgeTraverser {
     return item.getFilter().getFilter();
   }
 
+  /**
+   * The type, bucket and RID of the node this walk reaches: the ones written on the walked item, else the ones the pattern gives the alias on
+   * another of its occurrences (the planner merges them over all of them, as the backwards walk already relies on), so a type, bucket or RID
+   * written on another occurrence of the alias still rejects the nodes this hop reaches (issue #12937). The merged value is taken only for
+   * this traverser's own item: the sub-items of a {@code .(...)} item are walked with no {@link EdgeTraversal} and reach intermediate nodes.
+   * The planner rejects buckets and RIDs that disagree, so a bucket or RID the walked item carries is the merged one. Two types of one
+   * hierarchy merge into the narrower one (issue #14946), which can be narrower than the walked item's own type, so the type is always the
+   * merged one.
+   */
   protected String targetClassName(final MatchPathItem item, final CommandContext iCommandContext) {
-    return item.getFilter().getTypeName(iCommandContext);
+    final String own = item.getFilter().getTypeName(iCommandContext);
+    if (edge == null || item != this.item)
+      return own;
+    final String merged = edge.getRightClass();
+    return merged != null ? merged : own;
   }
 
   protected String targetClusterName(final MatchPathItem item, final CommandContext iCommandContext) {
-    return item.getFilter().getBucketName(iCommandContext);
+    final String own = item.getFilter().getBucketName(iCommandContext);
+    return own != null || edge == null || item != this.item ? own : edge.getRightCluster();
   }
 
   protected Rid targetRid(final MatchPathItem item, final CommandContext iCommandContext) {
-    return item.getFilter().getRid(iCommandContext);
+    final Rid own = item.getFilter().getRid(iCommandContext);
+    return own != null || edge == null || item != this.item ? own : edge.getRightRid();
   }
 
   private boolean matchesClass(final String className, final Identifiable origin) {

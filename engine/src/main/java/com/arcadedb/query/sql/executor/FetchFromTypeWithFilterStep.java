@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.sql.parser.BooleanExpression;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
 
@@ -72,11 +73,10 @@ public class FetchFromTypeWithFilterStep extends AbstractExecutionStep implement
 
     final int[] typeBuckets = type.getBuckets(true).stream().mapToInt(x -> x.getFileId()).distinct().sorted().toArray();
     final List<Integer> filteredTypeBuckets = new ArrayList<>();
-    for (final int bucketId : typeBuckets) {
-      final String bucketName = context.getDatabase().getSchema().getBucketById(bucketId).getName();
-      if (clusters == null || clusters.contains(bucketName) || clusters.contains("*"))
+    for (final int bucketId : typeBuckets)
+      // by id when the planner holds the buckets so: a concurrent ALTER TYPE ... NAME renames them (issue #12758)
+      if (BucketIdSet.includes(clusters, context.getDatabase().getSchema().getBucketById(bucketId)))
         filteredTypeBuckets.add(bucketId);
-    }
     final int[] bucketIds = new int[filteredTypeBuckets.size()];
     for (int i = 0; i < filteredTypeBuckets.size(); i++)
       bucketIds[i] = filteredTypeBuckets.get(i);
@@ -110,7 +110,7 @@ public class FetchFromTypeWithFilterStep extends AbstractExecutionStep implement
 
     if (!parallelDecided) {
       parallelDecided = true;
-      if (!orderByRidAsc && !orderByRidDesc && SqlAstInspector.isParallelSafe(whereClause))
+      if (mayScanInParallel(context))
         parallelScan = ParallelTypeScan.plan(context, typeName, subSteps);
     }
 
@@ -169,10 +169,23 @@ public class FetchFromTypeWithFilterStep extends AbstractExecutionStep implement
     };
   }
 
+  /**
+   * Whether the filter can run in the workers of a parallel scan: no RID order to keep, only calls the engine can evaluate on
+   * several threads, and no condition that writes {@code $score} / {@code $similarity} on the record it is evaluated on (a
+   * more-like-this function, a full-text search the index does not serve, negated or not). Those variables are written in the
+   * context the filter runs in, a worker's own one in a parallel scan, which is not the one the projection reads (and a worker
+   * filters a whole batch before any of its rows is consumed), so every row answered {@code null}, or the score of another row
+   * (issue #15442).
+   */
+  private boolean mayScanInParallel(final CommandContext context) {
+    return !orderByRidAsc && !orderByRidDesc && SqlAstInspector.isParallelSafe(whereClause) && SqlAstInspector.allNodesMatch(
+        whereClause, node -> !(node instanceof BooleanExpression condition && condition.setsScore(context)));
+  }
+
   /** Whether an execution starting now would scan in parallel: what an EXPLAIN shows. */
   @Override
   public boolean wouldRunInParallel(final CommandContext context) {
-    return !parallelDecided && !orderByRidAsc && !orderByRidDesc && SqlAstInspector.isParallelSafe(whereClause) && ParallelTypeScan.plan(context, typeName, subSteps) != null;
+    return !parallelDecided && mayScanInParallel(context) && ParallelTypeScan.plan(context, typeName, subSteps) != null;
   }
 
   /**
@@ -181,7 +194,7 @@ public class FetchFromTypeWithFilterStep extends AbstractExecutionStep implement
    */
   @Override
   public ParallelTypeScan planParallelAggregation(final CommandContext context) {
-    if (parallelDecided || orderByRidAsc || orderByRidDesc || !SqlAstInspector.isParallelSafe(whereClause))
+    if (parallelDecided || !mayScanInParallel(context))
       return null;
     pullPrevious(context, Integer.MAX_VALUE);
     parallelDecided = true;
@@ -212,8 +225,8 @@ public class FetchFromTypeWithFilterStep extends AbstractExecutionStep implement
     final String ind = ExecutionStepInternal.getIndent(depth, indent);
     builder.append(ind);
     builder.append("+ FETCH FROM TYPE ").append(typeName).append(" WITH FILTER");
-    FetchFromTypeExecutionStep.appendParallelism(builder, parallelDecided, parallelScan,
-        !orderByRidAsc && !orderByRidDesc && SqlAstInspector.isParallelSafe(whereClause), context, typeName, subSteps);
+    FetchFromTypeExecutionStep.appendParallelism(builder, parallelDecided, parallelScan, mayScanInParallel(context), context,
+        typeName, subSteps);
     if (context.isProfiling())
       // The subtree roll-up rather than a self cost this pure-dispatch step does not have - see
       // FetchFromTypeExecutionStep.prettyPrint() (issue #7329).

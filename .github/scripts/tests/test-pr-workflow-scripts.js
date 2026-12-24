@@ -32,6 +32,8 @@
 
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const SCRIPTS = path.join(__dirname, "..");
@@ -71,7 +73,12 @@ const recorder = (opts = {}) => {
       pulls: {
         get: async (args) => {
           record("pulls.get", args);
-          return { data: { number: args.pull_number, head: { sha: opts.prHead } } };
+          return {
+            data: {
+              number: args.pull_number,
+              head: { sha: opts.prHead, ref: opts.prHeadRef, repo: opts.prHeadRepo ? { full_name: opts.prHeadRepo } : undefined },
+            },
+          };
         },
         listCommits: async (args) => {
           record("pulls.listCommits", args);
@@ -189,13 +196,36 @@ const REPO_LABELS = [
 ];
 const THIS_REPO_ISSUE = [{ number: 7, repository: { nameWithOwner: "ArcadeData/arcadedb" } }];
 
+// The decision reaches apply as a file the workflow downloaded from the classify job's artifact,
+// never as a job output (#12492: the runner drops a job output that holds a masked string).
+const TEMP_DIRS = [];
+const tempDir = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "classify-apply-test-"));
+  TEMP_DIRS.push(dir);
+  return dir;
+};
+
+// `output` is the text of the decision file; null means no file at all. `opts.classifyResult` and
+// `opts.decisionSaved` stand for needs.classify.result and needs.classify.outputs.decision_saved
+// (default: a successful classify job that saved the file when there is one); `undefined` leaves
+// the variable unset, and `opts.decisionFile` overrides the path.
 const runApply = async (output, opts = {}) => {
-  Object.assign(process.env, {
+  const decisionFile = path.join(tempDir(), "decision.json");
+  if (output !== null) fs.writeFileSync(decisionFile, output);
+  const pick = (key, fallback) => (key in opts ? opts[key] : fallback);
+  const env = {
     PR_NUMBER: "123",
     HEAD_SHA: opts.headSha ?? H,
-    STRUCTURED_OUTPUT: output,
+    DECISION_FILE: pick("decisionFile", decisionFile),
+    CLASSIFY_RESULT: pick("classifyResult", "success"),
+    DECISION_SAVED: pick("decisionSaved", output ? "true" : "false"),
     DRY_RUN: opts.dryRun ? "true" : "false",
-  });
+    WITHHOLD_HEAD_REF: opts.withholdRef,
+  };
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   const fake = recorder({
     prHead: H,
     repoLabels: REPO_LABELS,
@@ -231,6 +261,27 @@ const parseCases = () => {
   check("parse: missing severity gives null", parseDecision(decision({ severity: undefined })).severity, null);
   check("parse: non-array areas give []", parseDecision(decision({ areas: "server" })).areas, []);
   check("parse: non-string areas dropped", parseDecision(decision({ areas: ["a", 3, null] })).areas, ["a"]);
+
+  const { readDecision, noDecisionReason } = loadApply();
+  const file = path.join(tempDir(), "decision.json");
+  fs.writeFileSync(file, decision());
+  check("read: a regular file", readDecision(file), { status: "present", text: decision() });
+  check("read: a missing file", readDecision(path.join(path.dirname(file), "nope.json")), { status: "missing" });
+  check("read: no path", [readDecision(undefined), readDecision("")], [{ status: "missing" }, { status: "missing" }]);
+  fs.writeFileSync(file, "  \n");
+  check("read: a blank file", readDecision(file), { status: "missing" });
+  fs.writeFileSync(file, "x".repeat(1024 * 1024 + 1));
+  check("read: a file over the cap", readDecision(file), { status: "unusable" });
+  fs.writeFileSync(file, "x".repeat(1024 * 1024));
+  check("read: a file at the cap is read", readDecision(file).status, "present");
+
+  const codeOf = (...args) => noDecisionReason(...args).code;
+  check("reason: a failed job beats the flag", codeOf("missing", "failure", "true"), "classify-failed");
+  check("reason: nothing saved by a successful job", codeOf("missing", "success", "false"), "no-output");
+  check("reason: saved but missing", codeOf("missing", "success", "true"), "decision-lost");
+  check("reason: unknown flag is a lost decision", codeOf("missing", "success", undefined), "decision-lost");
+  check("reason: unreadable content", codeOf("present", "success", "true"), "unusable");
+  check("reason: oversized content", codeOf("unusable", "failure", "false"), "unusable");
 };
 
 const sanitizeCases = () => {
@@ -286,6 +337,84 @@ const sanitizeCases = () => {
 
   check("marker: matches the consumers' regex", MARKER_RE.test(markerLine(H, "lgtm")), true);
   check("marker: exact text", markerLine(H, "none"), `<!-- classify-pr sha=${H} verdict=none -->`);
+};
+
+// #12492: apply used to read the decision from a job output, which the runner drops when it holds a
+// masked string, and then said "the classifier returned no usable output" for every way of having no
+// decision. The decision now travels as an artifact, and each way of ending up without one is told
+// apart: the comment says what happened and the audit line carries a reason code.
+const noDecisionCases = async () => {
+  const markerOf = (r) => callsOf(r.log, "createComment")[0]?.args.body.split("\n")[0];
+  const bodyOf = (r) => callsOf(r.log, "createComment")[0]?.args.body ?? "";
+  const reasonOf = (r) => /reason=([a-z-]+)/.exec(r.audit)?.[1];
+  const NONE_MARKER = `<!-- classify-pr sha=${H} verdict=none -->`;
+
+  const table = [
+    ["classify failed, nothing saved", null, { classifyResult: "failure", decisionSaved: "false" }, "classify-failed", "The classifier job failed (result: `failure`)"],
+    ["classify failed, flag unset", null, { classifyResult: "failure", decisionSaved: undefined }, "classify-failed", "The classifier job failed (result: `failure`)"],
+    ["classify skipped", null, { classifyResult: "skipped", decisionSaved: undefined }, "classify-failed", "The classifier job failed (result: `skipped`)"],
+    ["result outside the known set", null, { classifyResult: "<b>pwned</b>" }, "classify-failed", "The classifier job failed (result: `unknown`)"],
+    ["result unset", null, { classifyResult: undefined, decisionSaved: undefined }, "classify-failed", "The classifier job failed (result: `unknown`)"],
+    ["model returned nothing", null, { decisionSaved: "false" }, "no-output", "The classifier finished but returned no structured output"],
+    ["decision saved, file never arrived", null, { decisionSaved: "true" }, "decision-lost", "its decision did not reach the apply job"],
+    ["decision saved, file empty", "", { decisionSaved: "true" }, "decision-lost", "its decision did not reach the apply job"],
+    ["decision saved, path unset", null, { decisionSaved: "true", decisionFile: undefined }, "decision-lost", "its decision did not reach the apply job"],
+    ["decision saved, path blank", null, { decisionSaved: "true", decisionFile: "  " }, "decision-lost", "its decision did not reach the apply job"],
+    ["decision saved, path is a directory", null, { decisionSaved: "true", decisionFile: os.tmpdir() }, "decision-lost", "its decision did not reach the apply job"],
+    ["flag unset, file missing", null, { decisionSaved: undefined }, "decision-lost", "its decision did not reach the apply job"],
+    ["file is not JSON", "{broken", {}, "unusable", "The classifier returned output that is not a valid decision"],
+    ["file is not an object", "[1]", {}, "unusable", "The classifier returned output that is not a valid decision"],
+    ["file has an unknown verdict", decision({ verdict: "approve" }), {}, "unusable", "The classifier returned output that is not a valid decision"],
+    ["file has no review", decision({ review: "" }), {}, "unusable", "The classifier returned output that is not a valid decision"],
+    ["file is over the size cap", decision({ review: "x".repeat(1100 * 1024) }), {}, "unusable", "The classifier returned output that is not a valid decision"],
+    ["unusable file of a failed job", "{broken", { classifyResult: "failure" }, "unusable", "The classifier returned output that is not a valid decision"],
+  ];
+  for (const [name, output, opts, reason, text] of table) {
+    const r = await runApply(output, { prLabels: ["triage:lgtm"], ...opts });
+    check(`apply no decision (${name}): marker verdict=none`, markerOf(r), NONE_MARKER);
+    check(`apply no decision (${name}): says what happened`, bodyOf(r).includes(text), true);
+    check(`apply no decision (${name}): never the old catch-all`, bodyOf(r).includes("no usable output"), false);
+    check(`apply no decision (${name}): still asks for a manual review`, bodyOf(r).includes("no `triage:*` label was applied. This PR needs a manual review."), true);
+    check(`apply no decision (${name}): no triage label added`, addedOf(r.log).some((n) => n.startsWith("triage:")), false);
+    check(`apply no decision (${name}): audit reason`, [reasonOf(r), r.audit.includes("verdict=none"), r.auditCount], [reason, true, 1]);
+  }
+
+  {
+    // The file's content is untrusted and never echoed when it is unusable.
+    const secret = `ghp_${"x".repeat(36)}`;
+    const r = await runApply(`{"verdict": "lgtm", "note": "${secret}"`);
+    check("apply unusable file: content not in the comment", bodyOf(r).includes(secret), false);
+    check("apply unusable file: content not in the log", r.lines.some((l) => l.includes(secret)), false);
+  }
+  {
+    // The decision is no longer read from a job output, so a leftover STRUCTURED_OUTPUT is ignored.
+    process.env.STRUCTURED_OUTPUT = decision();
+    const r = await runApply(null, { decisionSaved: "true" });
+    delete process.env.STRUCTURED_OUTPUT;
+    check("apply ignores STRUCTURED_OUTPUT: verdict=none", markerOf(r), NONE_MARKER);
+    check("apply ignores STRUCTURED_OUTPUT: no triage label", addedOf(r.log).some((n) => n.startsWith("triage:")), false);
+  }
+  {
+    // A valid decision is used whatever the job result: classify may fail after the model answered.
+    const r = await runApply(decision(), { classifyResult: "failure" });
+    check("apply valid decision of a failed job: verdict used", [markerOf(r), addedOf(r.log).includes("triage:lgtm")], [`<!-- classify-pr sha=${H} verdict=lgtm -->`, true]);
+    check("apply valid decision: no reason in the audit line", r.audit.includes("reason="), false);
+  }
+  {
+    // A symlink is never followed, even to a valid decision.
+    const dir = tempDir();
+    const target = path.join(dir, "target.json");
+    const link = path.join(dir, "decision.json");
+    fs.writeFileSync(target, decision());
+    fs.symlinkSync(target, link);
+    const r = await runApply(null, { decisionSaved: "true", decisionFile: link });
+    check("apply symlinked decision: not read", [markerOf(r), reasonOf(r)], [NONE_MARKER, "decision-lost"]);
+  }
+  {
+    const r = await runApply(null, { classifyResult: "failure", dryRun: true });
+    check("apply no decision, dry run: zero writes", writesOf(r.log), []);
+    check("apply no decision, dry run: audit reason", [reasonOf(r), r.audit.endsWith("action=would_label")], ["classify-failed", true]);
+  }
 };
 
 const applyCases = async () => {
@@ -385,6 +514,7 @@ const applyCases = async () => {
     const r = await runApply("{broken");
     check("apply unparseable output: comment marker verdict=none", callsOf(r.log, "createComment")[0]?.args.body.split("\n")[0], `<!-- classify-pr sha=${H} verdict=none -->`);
   }
+  await noDecisionCases();
   {
     const missing = ["triage:lgtm", "severity:major", "has-issue"];
     const r = await runApply(decision(), { repoLabels: REPO_LABELS.filter((n) => !missing.includes(n)) });
@@ -422,10 +552,58 @@ const applyCases = async () => {
   }
 };
 
-const cases = [configCases, parseCases, sanitizeCases, applyCases];
+// A review on a branch of this repository that matches WITHHOLD_HEAD_REF is limited to what the code does:
+// the lines that name the purpose of the change are withheld, and the marker, the labels and every
+// other line are untouched. The branch name alone is not trusted: a fork can name its branch anything.
+const withheldReviewCases = async () => {
+  const { withholdPurpose } = loadApply();
+  check("withhold: clean text is untouched", withholdPurpose("- adds a size check\n- renames a helper"), { text: "- adds a size check\n- renames a helper", withheld: 0 });
+  const mixed = withholdPurpose("Looks fine.\n- closes a log injection hole\n- adds a size check\n- lets an attacker forge entries");
+  check("withhold: only the lines that name the purpose go", mixed.text.split("\n").filter((l) => !l.startsWith("- (")).join("|"), "Looks fine.|- adds a size check");
+  check("withhold: counted", mixed.withheld, 2);
+  check("withhold: each withheld line is replaced by a neutral one", mixed.text.split("\n").filter((l) => l.startsWith("- (")).length, 2);
+  for (const word of ["SSRF block-list", "script injection", "permission gap", "privilege escalation", "attacker-chosen keys", "a security issue", "XSS", "path traversal", "CVE-2026-1", "GHSA-xxxx-yyyy-zzzz", "bypass", "unauthorized access", "spoofing"])
+    check(`withhold: ${word}`, withholdPurpose(`- fixes ${word} here`).withheld, 1);
+
+  const body = (r) => callsOf(r.log, "createComment")[0]?.args.body ?? "";
+  const review = "- adds a size check\n- closes a log injection hole in the parser\n- keeps the old default";
+  const ref = "^topic/[0-9a-f]{12}$";
+  const own = { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref };
+  let r = await runApply(decision({ review }), own);
+  check("withheld review: marker kept", body(r).split("\n")[0], `<!-- classify-pr sha=${H} verdict=lgtm -->`);
+  check("withheld review: the triage line is kept", /\*\*Triage\*\*: `triage:lgtm`/.test(body(r)), true);
+  check("withheld review: the revealing line is gone", /injection/i.test(body(r)), false);
+  check("withheld review: the other lines stay", body(r).includes("- adds a size check") && body(r).includes("- keeps the old default"), true);
+  check("withheld review: says that lines were withheld", body(r).includes("_1 line(s) withheld: on this branch the review is limited to what the code does._"), true);
+  const plain = await runApply(decision({ review }), { prHeadRef: "fix/12345-parser", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref });
+  check("withheld review: the labels are those of any PR", [addedOf(r.log), removedOf(r.log)], [addedOf(plain.log), removedOf(plain.log)]);
+  r = await runApply(decision({ review: "- adds a size check\n- keeps the old default" }), own);
+  check("withheld review: nothing withheld, no note", body(r).includes("withheld"), false);
+  r = await runApply(decision({ verdict: "unsafe", security_reason: "a hostile script injection in the build", review }), { ...own, prLabels: [], repoLabels: REPO_LABELS });
+  check("withheld review: the security reason is withheld too", /injection/i.test(body(r)), false);
+  check("withheld review: the unsafe marker is kept", body(r).split("\n")[0], `<!-- classify-pr sha=${H} verdict=unsafe -->`);
+
+  r = await runApply(decision({ review }), { prHeadRef: "topic/0123456789ab", prHeadRepo: "someone/arcadedb", withholdRef: ref });
+  check("fork branch with the same name: review untouched", body(r).includes("log injection"), true);
+  r = await runApply(decision({ review }), { prHeadRef: "fix/12345-parser", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref });
+  check("other branch of this repository: review untouched", body(r).includes("log injection"), true);
+  r = await runApply(decision({ review }), { prHeadRef: "topic/docs", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref });
+  check("a branch that does not match: review untouched", body(r).includes("log injection"), true);
+  r = await runApply(decision({ review }), { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb" });
+  check("the variable is unset: nothing is withheld, whatever the branch", body(r).includes("log injection"), true);
+  for (const bad of ["(", "", "   ", "x".repeat(201)]) {
+    r = await runApply(decision({ review }), { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb", withholdRef: bad });
+    check(`an unusable pattern switches it off: ${JSON.stringify(bad.slice(0, 5))}`, body(r).includes("log injection"), true);
+  }
+  r = await runApply(decision({ review }));
+  check("no branch known: review untouched", body(r).includes("log injection"), true);
+};
+
+const cases = [configCases, parseCases, sanitizeCases, applyCases, withheldReviewCases];
 
 (async () => {
   for (const group of cases) await group();
+  for (const dir of TEMP_DIRS) fs.rmSync(dir, { recursive: true, force: true });
   console.log(`\n${checks} checks, ${failures} failed`);
   process.exit(failures === 0 ? 0 : 1);
 })();

@@ -26,23 +26,34 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.InvalidIndexDefinitionException;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FailPoints;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -85,6 +96,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
   private boolean        built;
   // Whether that build ran inside the caller's transaction, so its entries are still queued on it (issue #10438)
   private boolean        builtInCallerTransaction;
+  // The definition a truncate kept that this build creates the index of (issue #14339), or null
+  private PendingIndexRebuild pendingDefinition;
+  // Whether the request puts back an index the type itself declared and that was just dropped, see withReplayOfOwnIndex()
+  private boolean        replayOfOwnIndex;
 
   protected TypeIndexBuilder(final DatabaseInternal database, final String typeName, final String[] propertyNames) {
     super(database, TypeIndex.class);
@@ -215,6 +230,35 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     this.buildSpillDirectory = copyFrom.buildSpillDirectory;
     this.buildMergeFanIn = copyFrom.buildMergeFanIn;
     this.buildParallelism = copyFrom.buildParallelism;
+    this.pendingDefinition = copyFrom.pendingDefinition;
+    this.replayOfOwnIndex = copyFrom.replayOfOwnIndex;
+  }
+
+  /**
+   * Marks the request as the re-creation of an index the type itself declared and that was just dropped: the drop-and-create path of
+   * {@code REBUILD INDEX}, the restore of the index when that rebuild fails, and the restore of an index a failed
+   * {@link #withReplaceIfIncompatible} replacement took away. The request is then decided over the type's OWN index only, and an index
+   * a super type declares on the same properties neither answers nor refuses it.
+   * <p>
+   * The type can hold both: its index was created before the type was linked to the super type, which is accepted, while creating it
+   * afterwards is refused. Asked of the hierarchy, the re-creation found the index of the super type and was refused too, after the
+   * drop: the type lost its index, and the UNIQUE constraint it carried (issue #15279). The replay puts back the state the type was in
+   * before the drop. Not for a new index, which keeps the refusal.
+   */
+  public TypeIndexBuilder withReplayOfOwnIndex(final boolean replayOfOwnIndex) {
+    this.replayOfOwnIndex = replayOfOwnIndex;
+    return this;
+  }
+
+  /**
+   * The build creates the index of {@code definition}, kept by a truncate (issue #14339): under the schema write lock, before anything
+   * is built, the definition must still be held and its type still the one it was taken from, or the build is refused with a retryable
+   * {@link ConcurrentModificationException}. A DROP INDEX that discarded the definition, or a DROP TYPE and a creation of a type of
+   * the same name, ran since it was read, and the index is no longer anybody's to publish.
+   */
+  TypeIndexBuilder withPendingDefinition(final PendingIndexRebuild definition) {
+    this.pendingDefinition = definition;
+    return this;
   }
 
   /**
@@ -409,9 +453,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // IndexMetadata so it propagates to each per-bucket index and ultimately to
     // {@link LocalDocumentType#addIndexInternal} which reads it when minting the TypeIndex.
     // Without this hop the manual name is dropped and the auto-derived
-    // typeName + "[propertyNames]" form is used (issue #4139).
+    // typeName + "[propertyNames]" form is used (issue #4139). Only a name that differs from the derived one travels (issue #12774):
+    // a REBUILD hands the derived name back, and the metadata outlives a rename of the type.
     if (indexName != null && !indexName.isEmpty())
-      metadata.typeIndexName = indexName;
+      metadata.typeIndexName = LocalDocumentType.manualIndexName(metadata.typeName, metadata.propertyNames, indexType, indexName);
 
     final LocalSchema schema = database.getSchema().getEmbedded();
 
@@ -538,6 +583,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       }
     }
 
+    // A definition the statement alone gets wrong is refused here, before anything is built, so it reaches the caller as the client
+    // error it is: refused by the index factory inside the build, it came out as the IndexException of a failed build (issue #12809)
+    if (indexType == Schema.INDEX_TYPE.FULL_TEXT)
+      LSMTreeFullTextIndex.LSMTreeFullTextIndexFactoryHandler.checkDefinition(unique, keyTypes, metadata.propertyNames);
+    else if (indexType == Schema.INDEX_TYPE.GEOSPATIAL)
+      LSMTreeGeoIndex.GeoIndexFactoryHandler.checkDefinition(unique, keyTypes);
+
     final List<Bucket> buckets = type.getBuckets(true);
     final Index[] indexes = new Index[buckets.size()];
     final boolean sortedBuild = buildMode == IndexBuildMode.SORTED || isSortedBuildChosenFor(buckets);
@@ -632,6 +684,11 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         }
         // Asked before the drop of a replaced index, which it excepts: a refusal here costs the caller nothing to put back
         try {
+          if (pendingDefinition != null)
+            checkPendingDefinitionIsCurrent(schema, type);
+          else
+            // a definition another thread is creating the index of is not replaced under it (issue #14339)
+            schema.checkNoClaimedDefinitionReplacedBy(type, metadata.propertyNames, indexType);
           checkUnderSchemaLock(type, current);
         } catch (final RuntimeException refusal) {
           // a refusal, not a failed build: thrown as it is once the build's try is left, as the one over a concurrent index
@@ -643,6 +700,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           final ReplacedIndexDefinition definition = ReplacedIndexDefinition.of(current);
           current.drop();
           replaced[0] = definition;
+        }
+
+        // The derived name may be taken by the index of the other family on the same properties (issue #13472). Decided here,
+        // under the lock and after the replaced index is dropped, so two builds of the two families cannot both take it. A
+        // name the metadata already carries (a manual one, or the one of an index put back by restoreReplacedIndex) stays
+        if (metadata.typeIndexName == null || metadata.typeIndexName.isEmpty()) {
+          final String derived = LocalDocumentType.defaultIndexName(schema, metadata.typeName, metadata.propertyNames, indexType);
+          if (!derived.equals(LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType)))
+            metadata.typeIndexName = derived;
         }
 
         if (deferredUniqueCheck) {
@@ -721,6 +787,12 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           deferralHeld[0] = false;
         }
 
+        // THE DEFINITION A TRUNCATE KEPT FOR THIS INDEX, OR FOR ONE OF ITS FAMILY ON THESE PROPERTIES, IS REPLACED BY IT: REMOVED IN THE
+        // SAVE THAT PUBLISHES THE INDEX, SO NO schema.json HOLDS BOTH (issue #14339)
+        final TypeIndex built = type.getIndexByProperties(metadata.propertyNames, indexType);
+        if (built != null)
+          schema.pendingIndexCreated(built);
+
         return null;
       })), sortedBuild);
       // The build was refused and the session ended with the replaced index already back (issue #10569): the failure goes out
@@ -732,7 +804,19 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       long cleanupNanos = 0L;
       if (recoveryMarker[0] != null) {
         final long cleanupStarted = System.nanoTime();
-        recoveryMarker[0].clear();
+        // The index is published, and the save that published it removed the definition a truncate kept for it (issue #14339): a
+        // cleanup that fails from here must not reach the arms below, which drop the index. The manifest is marked published first, so
+        // one a failed cleanup leaves behind removes only the spill workspace and itself at the next open: the index may be dropped and
+        // other files created by then, and the schema no longer tells this build was published
+        try {
+          recoveryMarker[0].markPublished();
+          FailPoints.hit(FailPoints.INDEX_SORTED_BUILD_AFTER_PUBLISH);
+          recoveryMarker[0].clear();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.WARNING,
+              "The index on type '%s', properties %s, is created, but the workspace of its sorted build cannot be removed: the next open "
+                  + "removes it", e, metadata.typeName, metadata.propertyNames);
+        }
         cleanupNanos = System.nanoTime() - cleanupStarted;
       }
 
@@ -751,7 +835,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
       } else
         created = null;
-    } catch (final NeedRetryException e) {
+    } catch (final NeedRetryException | DatabaseIsReadOnlyException | ValidationException e) {
+      // The refusal of a database open in read-only mode reaches the caller as it is, like the one of every other schema
+      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build. So does a build
+      // refused over a stored value the declared type cannot read (issue #15035), which HTTP answers 400 only unwrapped
       if (cleanedUp(cleanedInSession[0], schema, indexes, e)
           && (recoveryMarker[0] == null || recoveryMarker[0].baselineRestored(database)))
         clearRecoveryMarker(recoveryMarker[0], e);
@@ -766,8 +853,17 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // without the reason a configuration mistake (a missing vector 'dimensions', an incompatible property
       // type, ...) reaches the user as a bare "Error on creating index" with nowhere to go (issue #5607). The whole
       // cause chain is read, not one level, so no wrapper in between can hide the reason again (issue #10382).
-      throw new IndexException("Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
-          + describeFailure(e), e);
+      final String failure = "Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
+          + describeFailure(e);
+      // A refusal of the definition (an InvalidIndexDefinitionException, which an index factory raises for what only it can
+      // check, such as an analyzer class that cannot be instantiated) or of a stored key (a null one under NULL_STRATEGY ERROR) is
+      // not a failed build. Both are dedicated types, so they are looked for in the whole cause chain: a wrapper added between the
+      // factory and this catch cannot turn the refusal back into a server fault. Any other IllegalArgumentException under the
+      // build may be an invariant of the build and keeps the plain IndexException. A refusal a factory raises as such (a key type
+      // the index kind cannot hold, issue #15439) stays one too
+      final boolean refused = CauseChain.find(e, InvalidIndexDefinitionException.class) != null
+          || CauseChain.find(e, NullIndexKeyException.class) != null || CauseChain.find(e, IndexBuildRefusedException.class) != null;
+      throw refused ? new IndexBuildRefusedException(failure, e) : new IndexException(failure, e);
     } finally {
       // A build that failed holds the deferral still (a finished one gave it back under the lock): the index it was filling is
       // being cleaned up, and giving the check back only costs the commits that reach it meanwhile a lookup
@@ -818,14 +914,25 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // nothing to refuse for a key index
   }
 
+  /** See {@link #withPendingDefinition}: asked under the schema write lock, which a DROP INDEX and a DROP TYPE take too. */
+  private void checkPendingDefinitionIsCurrent(final LocalSchema schema, final LocalDocumentType type) {
+    final PendingIndexRebuild latest = schema.getPendingIndexRebuild(pendingDefinition.name());
+    if (latest == null || !latest.typeName().equals(metadata.typeName) || schema.getTypeOrNull(metadata.typeName) != type
+        || !latest.isOfType(type))
+      throw new ConcurrentModificationException(
+          "The index '" + pendingDefinition.name() + "' of type '" + metadata.typeName + "' is not created: its definition was discarded, "
+              + "or its type dropped, while the build started");
+  }
+
   /**
    * The index of the requested family (COLUMNAR, or a key index) already on the requested properties: the type's own first (no
    * hierarchy walk), then an inherited one. Either way it is used to answer the request, never to make room for it. An index of
-   * the other family on the same properties is not in the way: the two coexist.
+   * the other family on the same properties is not in the way: the two coexist. The replay of an own index that was dropped asks the
+   * type only (see {@link #withReplayOfOwnIndex}).
    */
   private TypeIndex findIndexOnProperties(final LocalDocumentType type) {
     final TypeIndex own = type.getIndexByProperties(metadata.propertyNames, indexType);
-    return own != null ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
+    return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
   }
 
   /**
@@ -882,9 +989,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // The other production caller that sets a name on a TYPE index is {@code RebuildIndexStatement}, which carries
     // the logical index's own name across the rebuild (issue #5791). It never meets this check: it drops the index
     // first, inside the same {@code executeLockingFiles} closure, so the lookup in create() finds nothing on those
-    // properties by the time create() runs. The one shape that still reaches here - a type whose OWN index was just
-    // dropped while a parent type indexes the same properties - was already refused before this check existed, by
-    // the unguarded branch below; only the message it is refused with changes.
+    // properties by the time create() runs. The one shape that used to reach here - a type whose OWN index was just
+    // dropped while a parent type indexes the same properties - is a replay of the own index (withReplayOfOwnIndex()),
+    // which does not look at the parent's index any more (issue #15279).
     if (satisfied && indexName != null && !indexName.isEmpty() && !indexName.equals(existingTypeIndex.getName()))
       throw conflictWithExistingIndexName(existingTypeIndex, indexName, metadata.typeName, metadata.propertyNames);
 
@@ -909,7 +1016,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           + Arrays.asList(metadata.propertyNames) + "' for type '" + metadata.typeName + "'" + (satisfied ?
           ". It already provides what was requested: use IF NOT EXISTS to make this statement idempotent" :
           ". Drop it first if the definition has to change");
-      throw satisfied ? new EquivalentIndexException(message) : new IllegalArgumentException(message);
+      if (!satisfied)
+        throw new IllegalArgumentException(message);
+      // The name the request asked for, or derives when it names none: an equivalent index under another one is what Neo4j
+      // answers as IndexAlreadyExists, under the same one as an equivalent schema rule (issue #13664)
+      final String requestedName = indexName != null && !indexName.isEmpty() ?
+          indexName :
+          LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType);
+      throw new EquivalentIndexException(message, AlreadyExistsException.Kind.INDEX,
+          !requestedName.equals(existingTypeIndex.getName()));
     }
   }
 
@@ -977,6 +1092,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     try {
       final TypeIndexBuilder restore = database.getSchema().getEmbedded()
           .buildTypeIndex(replaced.typeName(), replaced.propertyNames()).withType(replaced.indexType());
+      // the type's own index, which an index of a super type on the same properties must not refuse (issue #15279)
+      restore.withReplayOfOwnIndex(true);
       restore.withUnique(replaced.unique());
       restore.withNullStrategy(replaced.nullStrategy());
       restore.withPageSize(replaced.pageSize());

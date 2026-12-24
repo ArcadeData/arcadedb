@@ -20,14 +20,17 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.agg.ApocAggregates;
 import com.arcadedb.function.agg.CollectDistinctFunction;
 import com.arcadedb.function.agg.CollectFunction;
 import com.arcadedb.function.agg.CypherAvgFunction;
 import com.arcadedb.function.agg.CypherMaxFunction;
 import com.arcadedb.function.agg.CypherMinFunction;
+import com.arcadedb.function.agg.CypherSumFunction;
 import com.arcadedb.function.agg.DistinctAggregationWrapper;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
@@ -46,9 +49,13 @@ import com.arcadedb.function.convert.ToStringFunction;
 import com.arcadedb.function.convert.ToStringListFunction;
 import com.arcadedb.function.convert.ValueTypeFunction;
 import com.arcadedb.function.cypher.CustomFunctionAdapter;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
+import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
 import com.arcadedb.function.cypher.SQLFunctionBridge;
+import com.arcadedb.function.geo.CypherDistanceFunction;
 import com.arcadedb.function.geo.CypherPointDistanceFunction;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.function.geo.PointWithinBBoxFunction;
@@ -119,14 +126,23 @@ import com.arcadedb.function.vector.VectorNormFunction;
 import com.arcadedb.function.vector.VectorSimilarityCosineFunction;
 import com.arcadedb.function.vector.VectorSimilarityEuclideanFunction;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.ast.CallClause;
+import com.arcadedb.query.opencypher.ast.ConditionalStatement;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
+import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.SQLFunction;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
 
 /**
@@ -138,6 +154,14 @@ import java.util.logging.Level;
  */
 public class CypherFunctionFactory {
   private static final String SQL_PREFIX = "sql.";
+  // THE AGGREGATIONS BRIDGED TO A SQL FUNCTION THAT WOULD ADD THE ELEMENTS OF A LIST OR MAP OPERAND: IN CYPHER THAT OPERAND IS A
+  // TYPE ERROR, AS IN avg() AND NEO4J (ISSUE #13516). THE VALUE IS THE ACCEPTED DOMAIN, PHRASED FOR THE ERROR MESSAGE
+  private static final Map<String, String> NUMERIC_AGGREGATE_DOMAINS = Map.of(//
+      "sum", "an INTEGER, a FLOAT or a DURATION",//
+      "stdev", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdevp", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdev_samp", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdev_pop", CypherFunctionHelper.NUMERIC_DOMAIN);
 
   private final DefaultSQLFunctionFactory sqlFunctionFactory;
   private final Map<String, String>       cypherToSqlMapping;
@@ -172,7 +196,7 @@ public class CypherFunctionFactory {
 
     // Aggregation functions
     mapping.put("count", "count");
-    mapping.put("sum", "sum");
+    // sum is handled as Cypher-specific: an INTEGER total past the long range is a long overflow, not a DECIMAL (issue #12993)
     // avg is handled as Cypher-specific (always returns Double, matching Neo4j)
     // min/max handled as Cypher-specific to support mixed-type comparison
     mapping.put("stdev", "stddev");
@@ -249,6 +273,9 @@ public class CypherFunctionFactory {
     if (lowercaseName.startsWith(SQL_PREFIX))
       sqlFunctionName = lowercaseName.substring(SQL_PREFIX.length());
     else {
+      // apoc.agg.* aggregate as in APOC, where agg.* of the same name are scalar functions over a list (issue #12102)
+      if (isApocAggregate(lowercaseName))
+        return true;
       final StatelessFunction registryFunction = CypherFunctionRegistry.get(lowercaseName);
       if (registryFunction != null)
         return registryFunction.aggregateResults();
@@ -307,6 +334,12 @@ public class CypherFunctionFactory {
       throw FunctionValidator.unknownFunction(cypherFunctionName);
     }
 
+    // apoc.agg.*: a new aggregator for each group, with APOC's semantics (issue #12102)
+    if (isApocAggregate(functionName)) {
+      final StatelessFunction aggregate = ApocAggregates.create(functionName);
+      return distinct ? new DistinctAggregationWrapper(aggregate) : aggregate;
+    }
+
     // Check CypherFunctionRegistry for namespaced functions (text.*, map.*, util.*, date.*, etc.)
     final StatelessFunction registryFunction = CypherFunctionRegistry.get(functionName);
     if (registryFunction != null) {
@@ -323,7 +356,10 @@ public class CypherFunctionFactory {
     final String sqlFunctionName = cypherToSqlMapping.getOrDefault(functionName, functionName);
     if (sqlFunctionFactory.hasFunction(sqlFunctionName)) {
       final SQLFunction sqlFunction = sqlFunctionFactory.getFunctionInstance(sqlFunctionName);
-      final SQLFunctionBridge bridge = new SQLFunctionBridge(sqlFunction, functionName);
+      final String numericDomain = NUMERIC_AGGREGATE_DOMAINS.get(functionName);
+      final SQLFunctionBridge bridge = numericDomain != null ?
+          new CypherNumericAggregateBridge(sqlFunction, functionName, numericDomain) :
+          new SQLFunctionBridge(sqlFunction, functionName);
       if (distinct && bridge.aggregateResults())
         return new DistinctAggregationWrapper(bridge);
       return bridge;
@@ -337,6 +373,15 @@ public class CypherFunctionFactory {
     }
 
     throw FunctionValidator.unknownFunction(cypherFunctionName);
+  }
+
+  /**
+   * Whether {@code lowercaseName} is one of APOC's aggregating {@code apoc.agg.*} functions, unless an application registered a
+   * function of its own under the name (issue #12102).
+   */
+  public static boolean isApocAggregate(final String lowercaseName) {
+    return lowercaseName.startsWith(ApocAggregates.PREFIX) && ApocAggregates.isAggregate(lowercaseName)
+        && CypherFunctionRegistry.isBuiltInOrUnregistered(lowercaseName);
   }
 
   /**
@@ -355,6 +400,116 @@ public class CypherFunctionFactory {
       if (!hasFunction(name) && !CustomFunctionAdapter.exists(database.getSchema(), name))
         throw FunctionValidator.unknownFunction(name);
     }
+  }
+
+  /**
+   * Refuses a statement whose {@code CALL} names a procedure that nothing answers, as {@code CallStep} refuses it once a row
+   * reaches the call: Neo4j's {@code ProcedureNotFound}, naming it as written. Neo4j resolves the name while it plans, so the
+   * refusal does not wait for a row: an {@code EXPLAIN} runs nothing (issue #13721), and a misspelt name after a {@code MATCH}
+   * that finds nothing used to read as "no data" (issue #13919). It also keeps a dotted name that is simply unknown from being
+   * refused as the write it might have been, a {@code DEFINE FUNCTION} whose body writes (issues #6418, #13564).
+   * <p>
+   * The names are collected once per parse ({@link #collectCalledProcedures}, carried by {@code ParsedQuery.calledProcedures()}),
+   * so a statement with no {@code CALL} costs one size test per execution. They are resolved on every execution, since a
+   * user-defined function can be defined or dropped after the parse. The resolution is the chain of
+   * {@code CallStep.executeCall}: a registered procedure, a registered function, the SQL function the name spells in full or
+   * behind the {@code sql.} prefix, then a user-defined function of {@code database}: a built-in is always the one a call by
+   * its name runs.
+   *
+   * @param calledProcedures the procedure names of every {@code CALL} of the statement, as written
+   */
+  public void checkCalledProceduresResolve(final List<String> calledProcedures, final Database database) {
+    for (int i = 0; i < calledProcedures.size(); i++) {
+      final String name = calledProcedures.get(i);
+      if (!answersCall(name, database))
+        throw new UnknownProcedureException(name, "Unknown procedure/function: " + name);
+    }
+  }
+
+  /**
+   * The same for a statement that was not parsed with its names collected, such as the body of an {@code EXISTS},
+   * {@code COUNT} or {@code COLLECT} subquery the parse is about to refuse as a possible write (issue #13808).
+   */
+  public void checkCalledProceduresResolve(final CypherStatement statement, final Database database) {
+    checkCalledProceduresResolve(collectCalledProcedures(statement), database);
+  }
+
+  /**
+   * The procedure names of every {@code CALL} of {@code statement}, as written, without duplicates, in the order they are
+   * met: the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
+   * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
+   * conditional query. Empty, and shared, for a statement that calls none. A clause bound to its procedure by the AST, not by
+   * name, is left out: nothing can make it unknown.
+   */
+  public static List<String> collectCalledProcedures(final CypherStatement statement) {
+    final Set<String> names = new LinkedHashSet<>();
+    collectCalledProcedures(statement, names);
+    return names.isEmpty() ? List.of() : List.copyOf(names);
+  }
+
+  private static void collectCalledProcedures(final CypherStatement statement, final Set<String> names) {
+    if (statement instanceof UnionStatement union) {
+      final List<CypherStatement> queries = union.getQueries();
+      for (int i = 0; i < queries.size(); i++)
+        collectCalledProcedures(queries.get(i), names);
+      return;
+    }
+    if (statement instanceof ConditionalStatement conditional) {
+      final List<CypherStatement> branches = conditional.getAllBranches();
+      for (int i = 0; i < branches.size(); i++)
+        collectCalledProcedures(branches.get(i), names);
+      return;
+    }
+
+    collectOwnCalls(statement, names);
+
+    // Every statement nested in this one, at any depth: a CALL { ... } body, and the body of an EXISTS / COUNT / COLLECT
+    // subquery expression wherever it is written (a WHERE, a projection, an argument), which no clause list shows. The walk
+    // is the one every "wherever it appears" check of the parse goes through (issue #13721)
+    CypherExpressionWalker.walk(statement, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression expression) {
+        // only the nested statements matter
+      }
+
+      @Override
+      public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
+        if (nested instanceof ConditionalStatement) {
+          // the walk does not open a conditional query's branches
+          collectCalledProcedures(nested, names);
+          return null;
+        }
+        // a UNION's own calls are its branches', which the walk enters one by one
+        if (!(nested instanceof UnionStatement))
+          collectOwnCalls(nested, names);
+        return this;
+      }
+    });
+  }
+
+  private static void collectOwnCalls(final CypherStatement statement, final Set<String> names) {
+    final List<CallClause> calls = statement.getCallClauses();
+    for (int i = 0; i < calls.size(); i++) {
+      final CallClause call = calls.get(i);
+      // a clause that carries its procedure itself, not by a name the registry looks up (the SEARCH clause, issue #10776),
+      // always answers: its name is no registry's
+      if (call.resolveProcedure() != null && CypherProcedureRegistry.get(call.getProcedureName()) == null)
+        continue;
+      names.add(call.getProcedureName());
+    }
+  }
+
+  private boolean answersCall(final String name, final Database database) {
+    if (CypherProcedureRegistry.get(name) != null)
+      return true;
+    if (CypherFunctionRegistry.get(name) != null)
+      return true;
+    // in the order CallStep.executeCall resolves them: the SQL function before a user-defined one
+    if (sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
+        name.substring(SQL_PREFIX.length()) :
+        name))
+      return true;
+    return CustomFunctionAdapter.exists(database.getSchema(), name);
   }
 
   private StatelessFunction getOrCreateCustomFunctionAdapter(final String functionName) {
@@ -380,6 +535,17 @@ public class CypherFunctionFactory {
    */
   private boolean isCypherSpecificFunction(final String functionName) {
     return CypherBuiltinFunctions.isBuiltin(functionName);
+  }
+
+  /**
+   * The openCypher {@code sum()}: an integral total past the {@code long} range is a {@code long overflow} (issue #12993), and a
+   * LIST or MAP operand is a type error, as for the other numeric aggregations (issue #13516), so it goes through the same bridge
+   * with the domain of {@link #NUMERIC_AGGREGATE_DOMAINS}.
+   */
+  private static StatelessFunction createCypherSum(final boolean distinct) {
+    final StatelessFunction sum = new CypherNumericAggregateBridge(new CypherSumFunction(), "sum",
+        NUMERIC_AGGREGATE_DOMAINS.get("sum"));
+    return distinct ? new DistinctAggregationWrapper(sum) : sum;
   }
 
   /**
@@ -484,11 +650,14 @@ public class CypherFunctionFactory {
       case "valuetype" -> new ValueTypeFunction();
       // Aggregation functions
       case "avg" -> distinct ? new DistinctAggregationWrapper(new CypherAvgFunction()) : new CypherAvgFunction();
+      case "sum" -> createCypherSum(distinct);
       case "collect", "collect_list" -> distinct ? new CollectDistinctFunction() : new CollectFunction();
       case "min" -> distinct ? new DistinctAggregationWrapper(new CypherMinFunction()) : new CypherMinFunction();
       case "max" -> distinct ? new DistinctAggregationWrapper(new CypherMaxFunction()) : new CypherMaxFunction();
-      case "percentiledisc", "percentile_disc" -> new PercentileDiscFunction();
-      case "percentilecont", "percentile_cont" -> new PercentileContFunction();
+      case "percentiledisc", "percentile_disc" ->
+          distinct ? new DistinctAggregationWrapper(new PercentileDiscFunction(), 1) : new PercentileDiscFunction();
+      case "percentilecont", "percentile_cont" ->
+          distinct ? new DistinctAggregationWrapper(new PercentileContFunction(), 1) : new PercentileContFunction();
       // stdev/stdevp are SQL functions, not Cypher-specific
       // Temporal functions
       case "timestamp" -> new TimestampFunction();
@@ -512,7 +681,9 @@ public class CypherFunctionFactory {
       case "vector.norm" -> new VectorNormFunction();
       // Geo-spatial functions
       case "point" -> new CypherPointFunction();
-      case "distance" -> new SQLFunctionBridge(sqlFunctionFactory.getFunctionInstance(SQLFunctionGeoDistance.NAME), "distance");
+      // Neo4j's old name of point.distance() for two points (issue #12604), the SQL geo.distance for every other form
+      case "distance" -> new CypherDistanceFunction(
+          new SQLFunctionBridge(sqlFunctionFactory.getFunctionInstance(SQLFunctionGeoDistance.NAME), "distance"));
       case "point.withinbbox" -> new PointWithinBBoxFunction();
       case "point.distance" -> new CypherPointDistanceFunction();
       // Temporal constructor functions
@@ -536,13 +707,23 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors)
-      case "date.realtime", "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "localtime.realtime", "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "time.realtime", "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "localdatetime.realtime", "localdatetime.statement", "localdatetime.transaction" ->
-          new LocalDateTimeConstructorFunction();
-      case "datetime.realtime", "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      // Temporal clock functions (aliases for no-arg constructors). X.statement answers the statement's pinned instant,
+      // X.transaction the transaction's (issue #13852), X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement" -> new DateConstructorFunction();
+      case "date.transaction" -> new DateConstructorFunction(Clock.TRANSACTION);
+      case "date.realtime" -> new DateConstructorFunction(Clock.REALTIME);
+      case "localtime.statement" -> new LocalTimeConstructorFunction();
+      case "localtime.transaction" -> new LocalTimeConstructorFunction(Clock.TRANSACTION);
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(Clock.REALTIME);
+      case "time.statement" -> new TimeConstructorFunction();
+      case "time.transaction" -> new TimeConstructorFunction(Clock.TRANSACTION);
+      case "time.realtime" -> new TimeConstructorFunction(Clock.REALTIME);
+      case "localdatetime.statement" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.transaction" -> new LocalDateTimeConstructorFunction(Clock.TRANSACTION);
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(Clock.REALTIME);
+      case "datetime.statement" -> new DateTimeConstructorFunction();
+      case "datetime.transaction" -> new DateTimeConstructorFunction(Clock.TRANSACTION);
+      case "datetime.realtime" -> new DateTimeConstructorFunction(Clock.REALTIME);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }

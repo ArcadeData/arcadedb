@@ -66,17 +66,39 @@ final class FullTextTopKSearch {
    * contributions in different orders, so the computed bound may round a few ulps below a score it bounds.
    */
   private static final double BOUND_SLACK = 1e-9;
+  /**
+   * The most matches a search with a predicate on the records keeps to test in the order of their scores (16 bytes each), before
+   * it tests them as they enter a heap of {@code limit} instead (see {@link #searchTestingInScoreOrder}).
+   */
+  private static final int    MAX_TESTED_WINDOW = 1 << 16;
 
   private FullTextTopKSearch() {
   }
 
   /**
    * The best {@code limit} matches of the query with their scores, or every match without a limit ({@code limit < 1}); null when
-   * the query is not a disjunction of terms or the filter has a predicate on the records, for the caller to take the general path.
+   * the query is not a disjunction of terms, alone or ANDed with required terms (see {@link FullTextQueryExecutor#termShape}), or
+   * the filter has a predicate on the records and there is no limit, for the caller to take the general path. With a limit, the
+   * predicate is decided here: every match returned passes it (issue #15355).
    */
   static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter) {
-    return search(bucketIndexes, queryText, limit, guard, restrictedFields, ridFilter, null);
+    return search(bucketIndexes, queryText, limit, guard, restrictedFields, ridFilter, null, null, MAX_TESTED_WINDOW);
+  }
+
+  /** As {@link #search(List, String, int, WorkGuard, List, RIDFilter)}, taking the postings from {@code reuse} when it holds them. */
+  static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
+    return search(bucketIndexes, queryText, limit, guard, restrictedFields, ridFilter, null, reuse, MAX_TESTED_WINDOW);
+  }
+
+  /**
+   * {@link #search(List, String, int, WorkGuard, List, RIDFilter)} keeping at most {@code maxTestedWindow} matches to test in the
+   * order of their scores rather than {@link #MAX_TESTED_WINDOW}: a test reaches the fallback past it without that many records.
+   */
+  static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final int maxTestedWindow) {
+    return search(bucketIndexes, queryText, limit, guard, restrictedFields, ridFilter, null, null, maxTestedWindow);
   }
 
   /**
@@ -85,31 +107,47 @@ final class FullTextTopKSearch {
    */
   static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final long[] exactScores) {
-    // a predicate on the records decides some buckets only once their records are loaded, which no limit here can wait for
-    if (ridFilter != null && ridFilter.hasRecordPredicate())
+    return search(bucketIndexes, queryText, limit, guard, restrictedFields, ridFilter, exactScores, null, MAX_TESTED_WINDOW);
+  }
+
+  private static Map<RID, Float> search(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final long[] exactScores,
+      final FullTextPostingsReuse reuse, final int maxTestedWindow) {
+    // A predicate on the records keeps a limited search on the top-k path (issue #15355): the best candidates are tested, loading
+    // the record when no index listing decides its bucket, in the order of their scores (see searchTestingInScoreOrder). Without a
+    // limit every match is a candidate, so the test would load every match before the first row: the general path keeps them for
+    // the caller, which tests each record as it loads it, row by row
+    if (limit < 1 && ridFilter != null && ridFilter.hasRecordPredicate())
       return null;
     final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
     if (!first.isBM25())
       return null;
 
-    final LinkedHashMap<String, Float> tokens = new FullTextQueryExecutor(first, guard, restrictedFields, null).termDisjunction(
+    final FullTextQueryExecutor.TermShape shape = new FullTextQueryExecutor(first, guard, restrictedFields, null).termShape(
         queryText);
-    if (tokens == null)
+    if (shape == null)
       return null;
+    final LinkedHashMap<String, Float> tokens = shape.tokens();
 
     final int tokenCount = tokens.size();
     final String[] tokenKeys = tokens.keySet().toArray(new String[0]);
+    // the tokens every match must hold (a query of terms ANDed with a disjunction, such as a tenant term in front of keywords)
+    final boolean[] required = new boolean[tokenCount];
+    for (int t = 0; t < tokenCount; ++t)
+      required[t] = shape.required().contains(tokenKeys[t]);
 
     // Pass one: every posting of every token in every bucket, read once. A bucket the filter rejects is read too: its share of the
     // document frequencies is what keeps the scores of the others those of the unfiltered search
-    final LSMTreeIndexPostings[][] postings = new LSMTreeIndexPostings[bucketIndexes.size()][tokenCount];
+    final FullTextPostingsReuse.Read reused = reuse != null ? reuse.get(bucketIndexes, tokenKeys) : null;
+    final LSMTreeIndexPostings[][] postings =
+        reused != null ? reused.postings() : new LSMTreeIndexPostings[bucketIndexes.size()][tokenCount];
     final long[] documentFrequencies = new long[tokenCount];
     for (int b = 0; b < bucketIndexes.size(); ++b) {
       final LSMTreeFullTextIndex ftIndex = bucketIndexes.get(b);
       final int bucketId = ftIndex.getAssociatedBucketId();
       for (int t = 0; t < tokenCount; ++t) {
         guard.check();
-        final LSMTreeIndexPostings read = ftIndex.readPostings(tokenKeys[t]);
+        final LSMTreeIndexPostings read = reused != null ? postings[b][t] : ftIndex.readPostings(tokenKeys[t]);
         // the walk orders a bucket's documents by position alone: postings of another bucket (sorted first by bucket, so they show
         // at an end) are left to the general path
         if (read.size() > 0 && (read.bucketIds()[0] != bucketId || read.bucketIds()[read.size() - 1] != bucketId))
@@ -119,14 +157,24 @@ final class FullTextTopKSearch {
       }
     }
 
-    final Map<String, Long> frequencies = new HashMap<>(tokenCount);
-    for (int t = 0; t < tokenCount; ++t)
-      if (documentFrequencies[t] > 0)
-        frequencies.put(tokenKeys[t], documentFrequencies[t]);
-    // One bucket is searched with its own statistics, as the general path searches it; several share the type-wide ones
-    final BM25ScoringContext context = bucketIndexes.size() == 1 ?
-        first.bucketScoringContext(frequencies) :
-        FullTextSearch.createScoringContext(bucketIndexes, frequencies);
+    final BM25ScoringContext context;
+    if (reused != null)
+      // the statistics the postings were scored with by the limited search: a commit since then moved the corpus, and the postings
+      // read before it with the statistics read after it would rank the rest of the answer in another order than its first rows
+      context = reused.context();
+    else {
+      final Map<String, Long> frequencies = new HashMap<>(tokenCount);
+      for (int t = 0; t < tokenCount; ++t)
+        if (documentFrequencies[t] > 0)
+          frequencies.put(tokenKeys[t], documentFrequencies[t]);
+      // One bucket is searched with its own statistics, as the general path searches it; several share the type-wide ones
+      context = bucketIndexes.size() == 1 ?
+          first.bucketScoringContext(frequencies) :
+          FullTextSearch.createScoringContext(bucketIndexes, frequencies);
+      // only a limited search is continued: the complete search that answers every match has nothing to leave
+      if (reuse != null && limit > 0)
+        reuse.put(bucketIndexes, tokenKeys, new FullTextPostingsReuse.Read(postings, context));
+    }
 
     final double[] idf = new double[tokenCount];
     final double[] boosts = new double[tokenCount];
@@ -136,20 +184,54 @@ final class FullTextTopKSearch {
     }
 
     // Pass two: every bucket against the one heap
-    final TopK top = new TopK(limit, first.getDatabase());
     final FullTextIndexMetadata metadata = first.getFullTextMetadata();
-    final Scorer scorer = new Scorer(top, guard, ridFilter, idf, boosts, context.avgDocLength(), metadata.getBm25K1(),
+    final Scorer scorer = new Scorer(guard, ridFilter, idf, boosts, required, context.avgDocLength(), metadata.getBm25K1(),
         metadata.getBm25B());
-    for (int bucket = 0; bucket < bucketIndexes.size(); ++bucket) {
-      final LSMTreeFullTextIndex ftIndex = bucketIndexes.get(bucket);
-      final int bucketId = ftIndex.getAssociatedBucketId();
-      if (ridFilter != null && !ridFilter.acceptsBucket(bucketId))
-        continue;
-      scorer.scoreBucket(ftIndex, bucketId, postings[bucket]);
+    try {
+      if (ridFilter == null || !ridFilter.hasRecordPredicate())
+        return scorer.walk(bucketIndexes, postings, limit, false).toMap();
+      return searchTestingInScoreOrder(scorer, bucketIndexes, postings, limit, guard, ridFilter, maxTestedWindow);
+    } finally {
+      if (exactScores != null)
+        exactScores[0] += scorer.exactScores;
     }
-    if (exactScores != null)
-      exactScores[0] += scorer.exactScores;
-    return top.toMap();
+  }
+
+  /**
+   * The best {@code limit} matches that pass a predicate on the records (issue #15355), whose records are loaded to test them in
+   * the order of their scores, as the general path loads them. A walk keeps the best {@code window} matches the RIDs alone accept,
+   * loading nothing; they are then tested best first until {@code limit} pass. The best {@code limit} matches that pass are among
+   * those {@code window}, since every match outside them ranks below all of them, so the answer is exact; when fewer pass, the walk
+   * is repeated with a window sized from the share that passed (the postings are in memory already, so a walk costs no read).
+   * Testing a candidate in the walk instead, as it enters the heap, loads every match whose score rises with its position, all of
+   * them for scores that rise across the whole bucket. A window past {@link #MAX_TESTED_WINDOW} falls back to that walk, which
+   * keeps no more than {@code limit} matches: every record tested so far is remembered by the predicate, and is not loaded again.
+   */
+  private static Map<RID, Float> searchTestingInScoreOrder(final Scorer scorer, final List<LSMTreeFullTextIndex> bucketIndexes,
+      final LSMTreeIndexPostings[][] postings, final int limit, final WorkGuard guard, final RIDFilter ridFilter,
+      final int maxTestedWindow) {
+    final DatabaseInternal database = bucketIndexes.getFirst().getDatabase();
+    final int maxWindow = Math.max(limit, maxTestedWindow);
+    int window = limit;
+    while (true) {
+      final TopK candidates = scorer.walk(bucketIndexes, postings, window, false);
+      final int found = candidates.sortBestFirst();
+      final Map<RID, Float> accepted = new HashMap<>(Math.max(16, (int) (Math.min(limit, found) / 0.75f) + 1));
+      for (int i = 0; i < found && accepted.size() < limit; ++i) {
+        final RID rid = new DatabaseRID(database, candidates.bucketIds[i], candidates.positions[i]);
+        if (ridFilter.acceptsLoading(rid))
+          accepted.put(rid, candidates.scores[i]);
+      }
+      // enough passed, or the window held every match the RIDs accept
+      if (accepted.size() == limit || found < window)
+        return accepted;
+      if (window >= maxWindow)
+        return scorer.walk(bucketIndexes, postings, limit, true).toMap();
+      guard.check();
+      // the share that passed, with a margin, sizes the next window; at least twice this one, so the walks stay few
+      final long estimate = (long) Math.ceil((double) limit * window / Math.max(1, accepted.size()) * 1.25);
+      window = (int) Math.min(maxWindow, Math.max(2L * window, estimate));
+    }
   }
 
   /**
@@ -164,12 +246,13 @@ final class FullTextTopKSearch {
     private static final int WINDOW = 4096;
 
     private final int       tokenCount;
-    private final TopK      top;
     private final WorkGuard guard;
     private final RIDFilter ridFilter;
     // the BM25 inputs of the whole search, the same for every bucket
     private final double[]  idf;
     private final double[]  boosts;
+    // per token, whether every match must hold it: its list is never walked, only probed, and its bound is always counted
+    private final boolean[] requiredToken;
     private final double    avgdl;
     private final double    k1;
     private final double    b;
@@ -186,30 +269,81 @@ final class FullTextTopKSearch {
     private final int[]     shortestByFrequency = new int[64];
     private       int       ticks;
     private       long      exactScores;
+    // the largest contributions the required lists of the bucket being scored add to a document together
+    private       double    requiredBound;
+    // the heap of the walk in progress, and whether a candidate entering it is tested on its record
+    private       TopK      top;
+    private       boolean   testRecords;
 
-    private Scorer(final TopK top, final WorkGuard guard, final RIDFilter ridFilter, final double[] idf, final double[] boosts,
-        final double avgdl, final double k1, final double b) {
+    private Scorer(final WorkGuard guard, final RIDFilter ridFilter, final double[] idf, final double[] boosts,
+        final boolean[] requiredToken, final double avgdl, final double k1, final double b) {
       this.tokenCount = idf.length;
-      this.top = top;
       this.guard = guard;
       this.ridFilter = ridFilter;
       this.idf = idf;
       this.boosts = boosts;
+      this.requiredToken = requiredToken;
       this.avgdl = avgdl;
       this.k1 = k1;
       this.b = b;
     }
 
+    /**
+     * Every bucket the filter accepts against one heap of {@code limit} matches. With {@code testRecords} a candidate whose score
+     * would enter the heap is tested on its record, loaded unless an index listing decides its bucket, so the heap holds only
+     * matches that pass the predicate; without it the RIDs alone decide, and nothing is loaded.
+     */
+    private TopK walk(final List<LSMTreeFullTextIndex> bucketIndexes, final LSMTreeIndexPostings[][] postings, final int limit,
+        final boolean testRecords) {
+      final LSMTreeFullTextIndex first = bucketIndexes.getFirst();
+      top = new TopK(limit, first.getDatabase());
+      this.testRecords = testRecords;
+      for (int bucket = 0; bucket < bucketIndexes.size(); ++bucket) {
+        final LSMTreeFullTextIndex ftIndex = bucketIndexes.get(bucket);
+        final int bucketId = ftIndex.getAssociatedBucketId();
+        if (ridFilter != null && !ridFilter.acceptsBucket(bucketId))
+          continue;
+        scoreBucket(ftIndex, bucketId, postings[bucket]);
+      }
+      return top;
+    }
+
     private void scoreBucket(final LSMTreeFullTextIndex ftIndex, final int bucketId, final LSMTreeIndexPostings[] postings) {
       // The lists of this bucket that hold a posting, and the largest contribution of each
       int lists = 0;
-      for (final LSMTreeIndexPostings p : postings)
-        if (p.size() > 0)
+      int optionalLists = 0;
+      // an upper bound of the bucket's matches: the shortest required list, or without a required token every optional posting
+      long shortestRequired = Long.MAX_VALUE;
+      long optionalPostings = 0;
+      for (int t = 0; t < tokenCount; ++t) {
+        final int size = postings[t].size();
+        if (requiredToken[t])
+          shortestRequired = Math.min(shortestRequired, size);
+        else
+          optionalPostings += size;
+        if (size > 0) {
           ++lists;
-      if (lists == 0)
+          if (!requiredToken[t])
+            ++optionalLists;
+        } else if (requiredToken[t])
+          // a required token no document of this bucket holds: no document of it matches
+          return;
+      }
+      if (optionalLists == 0)
         return;
 
+      // A predicate on the records is listed through an index, as the general path lists it, so that a bucket the listing decides
+      // loads no record. The general path counts the bucket's matches first and passes them; this walk does not count them, so it
+      // passes the upper bound above: a listing the general path reads is never refused for a load of every candidate, and the
+      // index entries it may read are at most the postings this search read already. The bound limits only how much of the index
+      // is read, never which records are accepted. The listing is read by the first candidate that would enter the heap, so a
+      // bucket none of whose matches gets that far reads no index entry at all
+      boolean listed = ridFilter == null || !ridFilter.hasRecordPredicate();
+      final int listingBound = (int) Math.min(Integer.MAX_VALUE,
+          shortestRequired != Long.MAX_VALUE ? shortestRequired : optionalPostings);
+
       final int[] token = new int[lists];
+      final boolean[] required = new boolean[lists];
       listOfToken = new int[tokenCount];
       positions = new long[lists][];
       tfs = new int[lists][];
@@ -217,6 +351,7 @@ final class FullTextTopKSearch {
       sizes = new int[lists];
       final double[] maxima = new double[lists];
       int l = 0;
+      double boundRequired = 0.0;
       for (int t = 0; t < tokenCount; ++t) {
         final LSMTreeIndexPostings p = postings[t];
         if (p.size() == 0) {
@@ -225,44 +360,60 @@ final class FullTextTopKSearch {
         }
         listOfToken[t] = l;
         token[l] = t;
+        required[l] = requiredToken[t];
         positions[l] = p.positions();
         tfs[l] = p.termFrequencies();
         docLengths[l] = p.documentLengths();
         sizes[l] = p.size();
         maxima[l] = largestContribution(l, t);
+        if (required[l])
+          boundRequired += Math.max(0.0, maxima[l]);
         ++l;
       }
+      // a required list adds its contribution ahead of the walked ones, out of token order: the score is computed again, in order
+      final boolean hasRequired = optionalLists < lists;
+      this.requiredBound = boundRequired;
 
-      // Ascending by maximum: the lists that cannot reach the threshold together are a prefix of this order
-      final int[] order = new int[lists];
-      for (int i = 0; i < lists; ++i)
-        order[i] = i;
-      for (int i = 1; i < lists; ++i) {
-        final int current = order[i];
-        int j = i - 1;
-        while (j >= 0 && maxima[order[j]] > maxima[current]) {
+      // Ascending by maximum: the optional lists that cannot reach the threshold together are a prefix of this order. A required
+      // list is not in it: every document holds it, so it is probed, never walked
+      final int[] order = new int[optionalLists];
+      int placed = 0;
+      for (int list = 0; list < lists; ++list) {
+        if (required[list])
+          continue;
+        int j = placed - 1;
+        while (j >= 0 && maxima[order[j]] > maxima[list]) {
           order[j + 1] = order[j];
           --j;
         }
-        order[j + 1] = current;
+        order[j + 1] = list;
+        ++placed;
       }
-      // boundBelow[i] bounds what the lists order[0..i-1] can add to a document
-      final double[] boundBelow = new double[lists + 1];
-      for (int i = 0; i < lists; ++i)
+      // boundBelow[i] bounds what the optional lists order[0..i-1] can add to a document
+      final double[] boundBelow = new double[optionalLists + 1];
+      for (int i = 0; i < optionalLists; ++i)
         boundBelow[i + 1] = boundBelow[i] + Math.max(0.0, maxima[order[i]]);
 
-      // the place of each list in that order: a list is walked when its place is not below the count of probed lists
+      // the place of each optional list in that order: a list is walked when its place is not below the count of probed lists;
+      // a required list is never walked
       final int[] rank = new int[lists];
-      for (int i = 0; i < lists; ++i)
+      for (int list = 0; list < lists; ++list)
+        rank[list] = -1;
+      for (int i = 0; i < optionalLists; ++i)
         rank[order[i]] = i;
+      final int[] requiredOrder = new int[lists - optionalLists];
+      int r = 0;
+      for (int list = 0; list < lists; ++list)
+        if (required[list])
+          requiredOrder[r++] = list;
 
       final int[] cursors = new int[lists];
-      int nonEssential = nonEssentialLists(boundBelow, lists);
+      int nonEssential = nonEssentialLists(boundBelow, optionalLists);
 
       while (true) {
         // the window starts at the next document of the essential lists: one only the other lists hold cannot reach the threshold
         long start = Long.MAX_VALUE;
-        for (int i = nonEssential; i < lists; ++i) {
+        for (int i = nonEssential; i < optionalLists; ++i) {
           final int list = order[i];
           if (cursors[list] < sizes[list] && positions[list][cursors[list]] < start)
             start = positions[list][cursors[list]];
@@ -274,6 +425,7 @@ final class FullTextTopKSearch {
         // The walked lists in token order (lists are numbered in token order), so a position's sum adds the contributions in the
         // order the general path adds them: with no probed list, which is always the case without a limit, it is the exact score
         for (int list = 0; list < lists; ++list) {
+          // a probed list, or a required one (rank -1), is not walked
           if (rank[list] < nonEssential)
             continue;
           final int t = token[list];
@@ -308,6 +460,19 @@ final class FullTextTopKSearch {
             final long document = start + slot;
 
             double partial = windowScores[slot];
+            // the required lists first: a document one of them lacks is no match
+            boolean missing = false;
+            for (final int list : requiredOrder) {
+              final int cursor = advance(positions[list], cursors[list], sizes[list], document);
+              cursors[list] = cursor;
+              if (cursor >= sizes[list] || positions[list][cursor] != document) {
+                missing = true;
+                break;
+              }
+              partial += contribution(token[list], tfs[list][cursor], docLengths[list][cursor]);
+            }
+            if (missing)
+              continue;
             boolean reachable = top.mayEnter(partial + boundBelow[nonEssential]);
             for (int i = nonEssential - 1; reachable && i >= 0; --i) {
               final int list = order[i];
@@ -321,17 +486,25 @@ final class FullTextTopKSearch {
               continue;
 
             // probed lists add their contributions out of token order: such a document is scored again, in order
-            final float score = (float) (nonEssential == 0 ? partial : exactScore(document));
+            final float score = (float) (nonEssential == 0 && !hasRequired ? partial : exactScore(document));
             if (!top.beats(score, bucketId, document))
               continue;
-            if (ridFilter != null && !ridFilter.accepts(new DatabaseRID(ftIndex.getDatabase(), bucketId, document)))
-              continue;
+            if (ridFilter != null) {
+              if (!listed) {
+                ridFilter.listBucket(bucketId, listingBound);
+                listed = true;
+              }
+              // tested only now, so that the threshold rises on accepted matches alone (issue #15355)
+              final RID rid = new DatabaseRID(ftIndex.getDatabase(), bucketId, document);
+              if (!(testRecords ? ridFilter.acceptsLoading(rid) : ridFilter.accepts(rid)))
+                continue;
+            }
             top.add(score, bucketId, document);
           }
         }
 
         // a higher threshold turns more lists into probed ones; the window just walked used the lists it started with
-        nonEssential = nonEssentialLists(boundBelow, lists);
+        nonEssential = nonEssentialLists(boundBelow, optionalLists);
       }
     }
 
@@ -397,7 +570,8 @@ final class FullTextTopKSearch {
     /** How many of the lists, in ascending order of maximum, cannot reach the threshold together. */
     private int nonEssentialLists(final double[] boundBelow, final int lists) {
       int count = 0;
-      while (count < lists && !top.mayEnter(boundBelow[count + 1]))
+      // what the lists below can add to a document, with what the required lists add to every one
+      while (count < lists && !top.mayEnter(boundBelow[count + 1] + requiredBound))
         ++count;
       return count;
     }
@@ -550,6 +724,20 @@ final class FullTextTopKSearch {
       scores = Arrays.copyOf(scores, capacity);
       bucketIds = Arrays.copyOf(bucketIds, capacity);
       positions = Arrays.copyOf(positions, capacity);
+    }
+
+    /**
+     * Orders the matches best first in the arrays, in place (a heap sort: the root, the worst match kept, goes last each time), and
+     * returns how many there are. Only for a heap with a limit, which is no heap afterwards.
+     */
+    private int sortBestFirst() {
+      final int count = size;
+      while (size > 1) {
+        swap(0, --size);
+        siftDown(0);
+      }
+      size = count;
+      return count;
     }
 
     private Map<RID, Float> toMap() {

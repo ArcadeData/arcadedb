@@ -20,16 +20,20 @@ package com.arcadedb.function.coll;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * coll.flatten(list, [depth]) - Flattens nested lists into a single list.
- * The depth parameter controls how many levels of nesting to flatten (default 1).
- * If depth is 0, the list is returned unchanged. If depth is null, returns null.
+ * coll.flatten(list, [recursive | depth]) - Flattens nested lists into a single list.
+ * As in APOC's {@code apoc.coll.flatten(list, recursive)}, the second argument is a boolean: {@code false} (the default)
+ * flattens one level, {@code true} flattens every level, and a {@code null} list answers the empty list (issue #12108).
+ * ArcadeDB also accepts a whole number there, the depth to flatten: 0 returns the list unchanged, -1 flattens every
+ * level. A {@code null} second argument returns null.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -59,14 +63,15 @@ public class CollFlatten extends AbstractCollFunction {
     checkArity(args);
     final List<Object> list = asList(args[0]);
     if (list == null)
-      return null;
+      return new ArrayList<>();
 
     int maxDepth = 1; // default: flatten one level
     if (args.length > 1) {
       if (args[1] == null)
         return null;
-      if (args[1] instanceof Boolean)
-        maxDepth = (Boolean) args[1] ? 1 : -1;
+      if (args[1] instanceof Boolean recursive)
+        // APOC's recursive flag: true flattens every level (issue #12108 - it used to be read the other way round)
+        maxDepth = recursive ? -1 : 1;
       else
         // A caller mistake here is a client error, exactly like every other argument in the family (issue
         // #6403) - args[1] used to fall through every branch silently and leave maxDepth at its default instead
@@ -86,16 +91,41 @@ public class CollFlatten extends AbstractCollFunction {
       return new ArrayList<>(list);
 
     final List<Object> result = new ArrayList<>();
-    flatten(list, result, maxDepth, 0);
+    flatten(list, result, maxDepth, 0, new Walk(context, getName() + "()", WorkGuard.forCommandDeadline(context)));
     return result;
   }
 
-  private void flatten(final List<Object> source, final List<Object> result, final int maxDepth, final int currentDepth) {
+  /** A list held more than once is flattened every time, so the walk can be far larger than what the query holds. */
+  private static final class Walk {
+    private final CommandContext context;
+    private final String         operation;
+    private final WorkGuard      guard;
+    private       int            steps;
+    private       int            next = ExpressionHeapLimit.SMALL_ELEMENTS;
+
+    private Walk(final CommandContext context, final String operation, final WorkGuard guard) {
+      this.context = context;
+      this.operation = operation;
+      this.guard = guard;
+    }
+
+    private void step(final int size) {
+      guard.checkPeriodically(steps++);
+      if (size >= next) {
+        ExpressionHeapLimit.checkElements(context, operation, size);
+        next += ExpressionHeapLimit.SMALL_ELEMENTS;
+      }
+    }
+  }
+
+  private void flatten(final List<Object> source, final List<Object> result, final int maxDepth, final int currentDepth,
+      final Walk walk) {
     for (final Object item : source) {
+      walk.step(result.size());
       // A nested list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array: it is flattened like any other nested
       // list instead of being kept as one element (issue #11582). A byte[] is a BINARY value, not a sequence, and stays whole
       if ((item instanceof List || MultiValue.isSequenceArray(item)) && (maxDepth == -1 || currentDepth < maxDepth))
-        flatten(MultiValue.getMultiValueAsList(item), result, maxDepth, currentDepth + 1);
+        flatten(MultiValue.getMultiValueAsList(item), result, maxDepth, currentDepth + 1, walk);
       else
         result.add(item);
     }

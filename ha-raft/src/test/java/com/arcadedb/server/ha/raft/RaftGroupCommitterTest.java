@@ -49,6 +49,7 @@ import org.apache.ratis.util.TimeDuration;
 import org.apache.ratis.util.Timestamp;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -476,6 +477,69 @@ class RaftGroupCommitterTest {
   }
 
   /**
+   * A leader measures an entry against its own limit and turns an oversized one away before appending it: a definite and
+   * final answer, surfaced as the size refusal itself whether the client hands it back as a failed reply or exceptionally.
+   */
+  @Test
+  void aSizeRefusalFromTheLeaderIsDefiniteOnBothReplyPaths() {
+    final StateMachineException refusal = sizeRefusal();
+
+    assertThatThrownBy(() -> submitAnswered(failedReply(refusal)))
+        .isInstanceOf(ReplicatedEntryTooLargeException.class)
+        .isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("70000 bytes");
+
+    assertThatThrownBy(() -> submitAnswered(CompletableFuture.failedFuture(new CompletionException(refusal))))
+        .isInstanceOf(ReplicatedEntryTooLargeException.class)
+        .isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("70000 bytes");
+  }
+
+  /**
+   * The size refusal answers one attempt. When the Ratis client sent the entry again after an attempt that may have reached a
+   * log, that first copy may commit, so the outcome stays unknown.
+   */
+  @Test
+  void aSizeRefusalOfAReSentEntryStaysAnUnknownOutcome() {
+    final StateMachineException refusal = sizeRefusal();
+
+    assertThatThrownBy(() -> submitAfterAnAmbiguousAttempt(failedReply(refusal)))
+        .isInstanceOf(ReplicationDispatchedTimeoutException.class)
+        .hasMessageContaining("outcome unknown");
+
+    assertThatThrownBy(() -> submitRefusedAfterAnAmbiguousAttempt(refusal))
+        .isInstanceOf(ReplicationDispatchedTimeoutException.class)
+        .hasMessageContaining("re-sent after an attempt that may have reached a log")
+        .hasMessageContaining("outcome unknown");
+  }
+
+  private static StateMachineException sizeRefusal() {
+    final ReplicatedEntryTooLargeException tooLarge = new ReplicatedEntryTooLargeException("Replicated entry size 70000 bytes");
+    return new StateMachineException(tooLarge.getMessage(), tooLarge, false);
+  }
+
+  /** The send future of an entry the leader answered with a failed reply carrying {@code refusal}. */
+  private static CompletableFuture<RaftClientReply> failedReply(final StateMachineException refusal) {
+    final RaftClientReply reply = mock(RaftClientReply.class);
+    when(reply.isSuccess()).thenReturn(false);
+    when(reply.getException()).thenReturn(refusal);
+    return CompletableFuture.completedFuture(reply);
+  }
+
+  /** Submits one entry whose only attempt is answered with {@code answer}. */
+  private static void submitAnswered(final CompletableFuture<RaftClientReply> answer) {
+    final RaftClient client = mock(RaftClient.class, RETURNS_DEEP_STUBS);
+    when(client.async().send(any(Message.class))).thenReturn(answer);
+
+    final RaftGroupCommitter committer = new RaftGroupCommitter(client, Quorum.MAJORITY, 2_000);
+    try {
+      committer.submitAndWait(new byte[] { 1, 2, 3 });
+    } finally {
+      committer.stop();
+    }
+  }
+
+  /**
    * Issue #11951: while a leadership transfer is pending, the leader refuses every write with
    * {@link LeaderSteppingDownException}, which Ratis raises before the entry is appended. The Ratis client hands it back as an
    * exceptional completion of the send future. On the one attempt the client made, nothing of the entry reached any log: a
@@ -521,6 +585,11 @@ class RaftGroupCommitterTest {
 
   /** Submits one entry whose only attempt is refused with {@code refusal}, after the client recorded an ambiguous one. */
   private static void submitRefusedAfterAnAmbiguousAttempt(final Throwable refusal) {
+    submitAfterAnAmbiguousAttempt(CompletableFuture.failedFuture(new CompletionException(refusal)));
+  }
+
+  /** Submits one entry whose only attempt is answered with {@code answer}, after the client recorded an ambiguous one. */
+  private static void submitAfterAnAmbiguousAttempt(final CompletableFuture<RaftClientReply> answer) {
     final RetryPolicy policy = RaftGroupCommitter.recordingResends(RetryPolicies.retryForeverNoSleep());
     final RaftClient client = mock(RaftClient.class, RETURNS_DEEP_STUBS);
     when(client.async().send(any(Message.class))).thenAnswer(invocation -> {
@@ -528,7 +597,7 @@ class RaftGroupCommitterTest {
       final Message message = invocation.getArgument(0);
       policy.handleAttemptFailure(new ClientRetryEvent(1, writeRequest(message), 1, new TimeoutIOException("request #1 timeout 10s"),
           Timestamp.currentTime()));
-      return CompletableFuture.failedFuture(new CompletionException(refusal));
+      return answer;
     });
 
     final RaftGroupCommitter committer = new RaftGroupCommitter(client, Quorum.MAJORITY, 2_000);
@@ -618,10 +687,39 @@ class RaftGroupCommitterTest {
     final RetryPolicy.Action first = RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
         new ClientRetryEvent(1, request, 1, timeout, Timestamp.currentTime()));
     assertThat(first.shouldRetry()).isTrue();
-    assertThat(first.getSleepTime().toLong(TimeUnit.MILLISECONDS)).isEqualTo(1_000L);
+    assertThat(first.getSleepTime().toLong(TimeUnit.MILLISECONDS)).isEqualTo(50L);
     assertThat(RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
         new ClientRetryEvent(61, request, 61, timeout, Timestamp.currentTime())).shouldRetry()).isFalse();
     assertThat(((RaftGroupCommitter.EntryMessage) request.getMessage()).earlierAttemptMayHaveLanded).isTrue();
+  }
+
+  /**
+   * A write that meets a leadership hand-off fails two or three attempts in a row (a leader not ready yet, the stream that
+   * failure closed, a peer that is gone), and each used to cost a full second although the new leader was ready within
+   * milliseconds (issue #15733). The first retries are short; the later ones stay one second apart, so a write still waits
+   * out an election that takes most of a minute, within the same 60 attempts.
+   */
+  @Test
+  void theDataClientRetriesSoonAtFirstAndStillWaitsOutALongElection() {
+    final RaftClientRequest request = writeRequest(new RaftGroupCommitter.EntryMessage(ByteString.copyFromUtf8("x")));
+    final LeaderNotReadyException notReady = new LeaderNotReadyException(
+        RaftGroupMemberId.valueOf(RaftPeerId.valueOf("s1"), RaftGroupId.randomId()));
+
+    final long[] sleeps = new long[59];
+    long total = 0;
+    for (int attempt = 1; attempt <= sleeps.length; attempt++) {
+      final RetryPolicy.Action action = RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
+          new ClientRetryEvent(attempt, request, attempt, notReady, Timestamp.currentTime()));
+      assertThat(action.shouldRetry()).as("attempt %d is retried", attempt).isTrue();
+      sleeps[attempt - 1] = action.getSleepTime().toLong(TimeUnit.MILLISECONDS);
+      total += sleeps[attempt - 1];
+    }
+
+    assertThat(Arrays.copyOf(sleeps, 7)).containsExactly(50L, 100L, 200L, 400L, 800L, 1_000L, 1_000L);
+    assertThat(Arrays.stream(sleeps, 5, sleeps.length)).containsOnly(1_000L);
+    assertThat(total).as("the sleeps of one call, in ms").isGreaterThanOrEqualTo(55_000L);
+    assertThat(RaftHAServer.DATA_CLIENT_RETRY_POLICY.handleAttemptFailure(
+        new ClientRetryEvent(60, request, 60, notReady, Timestamp.currentTime())).shouldRetry()).isFalse();
   }
 
   private static RaftClientRequest writeRequest(final Message message) {

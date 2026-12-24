@@ -39,6 +39,11 @@ var CHART_ISO_DATE = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]
 
 // ===== Pure functions =====
 
+/** True for a number Studio kept as exact text (see studioParseJson in studio-utils.js): a long above 2^53 or a long decimal. */
+function chartIsExactNumber(value) {
+  return value !== null && typeof value === "object" && value[Symbol.for("arcadedb.studio.exactNumber")] === true;
+}
+
 /** True for the language dropdown value that runs a PromQL expression. */
 function chartIsPromQL(language) {
   return language === "promql";
@@ -47,12 +52,15 @@ function chartIsPromQL(language) {
 /** The milliseconds since the epoch a time cell stands for, or NaN. */
 function chartToMillis(value) {
   if (typeof value === "number") return value;
+  if (chartIsExactNumber(value)) return Number(value);
   if (typeof value === "string") return Date.parse(value.indexOf("T") < 0 ? value.replace(" ", "T") : value);
   return NaN;
 }
 
 function chartCellKind(value) {
   if (value === null || value === undefined) return null;
+  // an exact number counts as its approximation, so a long epoch with decimals is still a time
+  if (chartIsExactNumber(value)) value = Number(value);
   if (typeof value === "number") return value >= CHART_MIN_EPOCH_MS && value <= CHART_MAX_EPOCH_MS ? "time" : "number";
   if (typeof value === "string") return CHART_ISO_DATE.test(value) && !isNaN(chartToMillis(value)) ? "time" : "text";
   if (typeof value === "boolean") return "text";
@@ -153,7 +161,7 @@ function chartBuildSeries(records, spec) {
         var value = item.row[measure];
         var x = spec.x === "" ? String(item.index + 1) : timed ? chartToMillis(item.row[spec.x]) : String(item.row[spec.x]);
         if (timed && isNaN(x)) continue;
-        data.push({ x: x, y: typeof value === "number" ? value : null });
+        data.push({ x: x, y: typeof value === "number" ? value : chartIsExactNumber(value) ? Number(value) : null });
       }
       if (timed)
         data.sort(function (a, b) {
@@ -292,7 +300,7 @@ function executePromQLCommand() {
     })
     .done(function (data) {
       if (data.status === "error") {
-        globalNotify("PromQL Error", escapeHtml(data.error || "Query failed"), "danger");
+        globalNotify("PromQL Error", data.error || "Query failed", "danger");
         return;
       }
       var records = chartRecordsFromPromQL(data);
@@ -320,7 +328,7 @@ function executePromQLCommand() {
       } catch (e) {
         // not JSON: keep the generic message
       }
-      globalNotify("Error", escapeHtml(message), "danger");
+      globalNotify("Error", message, "danger");
     })
     .always(function () {
       $("#executeSpinner").hide();

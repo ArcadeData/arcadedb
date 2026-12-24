@@ -79,9 +79,15 @@ class ReplicatedApplyEdgeListHeadMergeTest extends TestHelper {
     final Throwable failure = interleave(() -> readB.set(vertex(b)), () -> applyReplicatedRewriteOfPageOf(b),
         () -> vertex(a).newEdge("E", readB.get()));
 
-    assertThat(transactionManager.wasVertexDeletedSince(b, sequenceBefore)).isTrue();
-    assertThat(transactionManager.wasVertexDeletedSince(b, transactionManager.getVertexDeleteSequence())).isFalse();
+    assertThat(transactionManager.vertexChangeSince(b, sequenceBefore)).isEqualTo(TransactionManager.VertexChange.PAGE_REPLICATED);
+    assertThat(transactionManager.vertexChangeSince(b, transactionManager.getVertexDeleteSequence()))
+        .isEqualTo(TransactionManager.VertexChange.NONE);
+    // #12123: nothing deleted b, its page was written by the replicated entry, and the refusal says so
+    // #15840: a is on that page too and is appended to as well, so the refusal names whichever of the two is checked first
+    assertThat(pageOf(a)).isEqualTo(pageOf(b));
+    final String refusal = " was written by a replicated transaction after this transaction began. Please retry the operation";
     assertThat(failure).isInstanceOf(ConcurrentModificationException.class);
+    assertThat(failure.getMessage()).isIn("The page of record " + a + refusal, "The page of record " + b + refusal);
     assertNoRelationship(a, b);
   }
 
@@ -192,9 +198,9 @@ class ReplicatedApplyEdgeListHeadMergeTest extends TestHelper {
     final Throwable failure = interleave(() -> readB.set(vertex(b)), () -> applyReplicatedRewriteOfPageOf(far),
         () -> vertex(a).newEdge("E", readB.get()));
 
-    assertThat(transactionManager.wasVertexDeletedSince(far, sequenceBefore)).isTrue();
-    assertThat(transactionManager.wasVertexDeletedSince(a, sequenceBefore)).isFalse();
-    assertThat(transactionManager.wasVertexDeletedSince(b, sequenceBefore)).isFalse();
+    assertThat(transactionManager.vertexChangeSince(far, sequenceBefore)).isEqualTo(TransactionManager.VertexChange.PAGE_REPLICATED);
+    assertThat(transactionManager.vertexChangeSince(a, sequenceBefore)).isEqualTo(TransactionManager.VertexChange.NONE);
+    assertThat(transactionManager.vertexChangeSince(b, sequenceBefore)).isEqualTo(TransactionManager.VertexChange.NONE);
     assertThat(failure).isNull();
     database.transaction(() -> {
       assertThat(neighbours(a, Vertex.DIRECTION.OUT)).containsExactly(b);

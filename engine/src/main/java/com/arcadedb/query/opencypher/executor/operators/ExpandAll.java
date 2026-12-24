@@ -19,12 +19,14 @@
 package com.arcadedb.query.opencypher.executor.operators;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.TargetLabels;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -59,7 +61,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
   private final String targetVariable;
   private final Direction direction;
   private final String[] edgeTypes;
-  private String targetLabel;
+  private TargetLabels targetLabels;
   // Same-MATCH-clause relationship variable names that were bound before this hop.
   // Cypher relationship uniqueness applies only within a single MATCH clause, so this
   // scoping prevents blocking valid cross-clause edge reuse.
@@ -94,12 +96,20 @@ public class ExpandAll extends AbstractPhysicalOperator {
     this.edgeTrackingVar = edgeTrackingVar;
   }
 
-  public void setTargetLabel(final String targetLabel) {
-    this.targetLabel = targetLabel;
+  public String getEdgeTrackingVar() {
+    return edgeTrackingVar;
   }
 
-  public String getTargetLabel() {
-    return targetLabel;
+  public Set<String> getSameClausePrecedingRelVars() {
+    return sameClausePrecedingRelVars;
+  }
+
+  public void setTargetLabels(final TargetLabels targetLabels) {
+    this.targetLabels = targetLabels;
+  }
+
+  public TargetLabels getTargetLabels() {
+    return targetLabels;
   }
 
   @Override
@@ -123,6 +133,10 @@ public class ExpandAll extends AbstractPhysicalOperator {
 
     return new ResultSet() {
       private Result currentInputResult = null;
+      // The source vertex of currentInputResult, read off the row once instead of once per edge
+      private Vertex currentSourceVertex = null;
+      // The far vertices this execution already reached, see ExpandedVertexCache
+      private final ExpandedVertexCache reached = ExpandedVertexCache.of(context);
       private Iterator<Edge> edgeIterator = null;
       // Walked instead of edgeIterator when no edge object is needed: neighbours come straight from
       // the adjacency lists, so no edge record is ever loaded.
@@ -167,6 +181,9 @@ public class ExpandAll extends AbstractPhysicalOperator {
         final boolean edgeNeeded = edgeVariable != null || edgeTrackingVar != null
             || (sameClausePrecedingRelVars != null && !sameClausePrecedingRelVars.isEmpty());
 
+        if (edgeNeeded)
+          reached.startBatch(context.getDatabase());
+
         while (buffer.size() < n) {
           guard.check();
           if (!edgeNeeded) {
@@ -184,6 +201,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
 
             currentInputResult = inputResults.next();
             final Vertex sourceVertex = currentInputResult.getProperty(sourceVariable);
+            currentSourceVertex = sourceVertex;
 
             if (sourceVertex == null) {
               continue; // Skip if source vertex is null (OPTIONAL MATCH)
@@ -206,10 +224,9 @@ public class ExpandAll extends AbstractPhysicalOperator {
           // Expand edges to target vertices
           if (edgeIterator.hasNext()) {
             final Edge edge = edgeIterator.next();
-            final Vertex sourceVertex = currentInputResult.getProperty(sourceVariable);
             final Vertex targetVertex;
             try {
-              targetVertex = getTargetVertex(edge, sourceVertex);
+              targetVertex = getTargetVertex(edge, currentSourceVertex, reached);
             } catch (final RecordNotFoundException e) {
               // Ghost edge: a dangling segment pointer to a missing edge/target record (e.g. left by an
               // HA resync or a rolled-back transaction). Skip it - it cannot contribute a row.
@@ -217,7 +234,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
               continue;
             }
 
-            if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(targetVertex))
               continue;
 
             // An undirected hop yields each relationship once. A self-loop is stored in both the
@@ -270,7 +287,7 @@ public class ExpandAll extends AbstractPhysicalOperator {
               continue;
             }
 
-            if (targetLabel != null && !targetVertex.getType().instanceOf(targetLabel))
+            if (targetLabels != null && !targetLabels.matches(targetVertex))
               continue;
 
             final ResultInternal result = ResultInternal.copyBindings(currentInputResult, 2);
@@ -339,8 +356,8 @@ public class ExpandAll extends AbstractPhysicalOperator {
     sb.append("]-");
     sb.append(direction == Direction.OUT ? ">" : direction == Direction.IN ? "<" : "");
     sb.append("(").append(targetVariable);
-    if (targetLabel != null)
-      sb.append(":").append(targetLabel);
+    if (targetLabels != null)
+      sb.append(":").append(targetLabels);
     sb.append(")");
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
@@ -376,14 +393,19 @@ public class ExpandAll extends AbstractPhysicalOperator {
   /**
    * Gets the target vertex from an edge based on direction.
    */
-  private Vertex getTargetVertex(final Edge edge, final Vertex sourceVertex) {
+  private Vertex getTargetVertex(final Edge edge, final Vertex sourceVertex, final ExpandedVertexCache reached) {
     // Only the far end is resolved: an edge from getEdgesKnowingEndpoints() answers both endpoints without its
-    // record, so neither this nor the RID comparison below loads it (issue #8537)
-    if (direction == Direction.OUT)
-      return edge.getInVertex();
-    else if (direction == Direction.IN)
-      return edge.getOutVertex();
-    // BOTH direction - return the vertex that's not the source
-    return edge.getOut().equals(sourceVertex.getIdentity()) ? edge.getInVertex() : edge.getOutVertex();
+    // record, so neither this nor the RID comparison below loads it (issue #8537).
+    // BOTH direction - the far end is the vertex that's not the source
+    final boolean farEndIsIn = direction == Direction.OUT || (direction != Direction.IN && edge.getOut()
+        .equals(sourceVertex.getIdentity()));
+    final RID farEnd = farEndIsIn ? edge.getIn() : edge.getOut();
+
+    Vertex target = reached.get(farEnd);
+    if (target == null) {
+      target = farEndIsIn ? edge.getInVertex() : edge.getOutVertex();
+      reached.put(farEnd, target);
+    }
+    return target;
   }
 }

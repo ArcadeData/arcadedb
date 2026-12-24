@@ -165,11 +165,12 @@ class ServerDatabaseOpenCloseTest {
     private Database       stale;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
       final ContextConfiguration config = new ContextConfiguration();
       config.setValue(GlobalConfiguration.SERVER_DATABASE_DIRECTORY, serverDir.toString());
       server = new ArcadeDBServer(config);
-      dbPath = serverDir.resolve(DB).toAbsolutePath().normalize();
+      // THE REAL PATH: IT IS THE KEY OF ACTIVE_INSTANCES (#12823), AND A TEMPORARY DIRECTORY CAN SIT UNDER A LINK (/var ON macOS)
+      dbPath = serverDir.toRealPath().resolve(DB);
     }
 
     @AfterEach
@@ -481,6 +482,43 @@ class ServerDatabaseOpenCloseTest {
       assertThat(server.getAvailableDatabaseNames()).doesNotContain(SECOND);
       assertThat(server.isDatabaseAvailable(SECOND)).isFalse();
       new ServerControlPlane(server).openDatabase(SECOND);
+    }
+
+    /** Issue #15621: what a node of a cluster answers its peers, which must not take an idle close for the loss of the database. */
+    @Test
+    void aDatabaseClosedForIdlenessIsStillInService() throws Exception {
+      final ArcadeDBServer server = getServer(0);
+      idleTimeout(1);
+      assertThat(closeIdle()).isEqualTo(1);
+
+      assertThat(server.isDatabaseOpenOrIdle(getDatabaseName())).isTrue();
+      assertThat(server.getOpenOrIdleDatabaseNames()).contains(getDatabaseName());
+      assertThat(server.existsDatabase(getDatabaseName())).as("asking does not open it").isFalse();
+      assertThat(server.isDatabaseOpenOrIdle("idle15621unknown")).isFalse();
+      assertThat(server.isDatabaseOpenOrIdle(null)).isFalse();
+
+      // One an operator closed is out of service, whatever closed it before
+      new ServerControlPlane(server).openDatabase(getDatabaseName());
+      new ServerControlPlane(server).closeDatabase(getDatabaseName());
+      assertThat(server.isDatabaseOpenOrIdle(getDatabaseName())).isFalse();
+      assertThat(server.getOpenOrIdleDatabaseNames()).doesNotContain(getDatabaseName());
+      new ServerControlPlane(server).openDatabase(getDatabaseName());
+      assertThat(server.isDatabaseOpenOrIdle(getDatabaseName())).isTrue();
+    }
+
+    /** Issue #15621: work that moves no activity count, such as shipping the files to another node, holds the database open. */
+    @Test
+    void aDatabaseKeptOpenIsNotClosedUntilTheLastHolderEnds() throws Exception {
+      idleTimeout(1);
+      final DatabaseIdleCloser closer = getServer(0).getDatabaseIdleCloser();
+      final DatabaseIdleCloser.KeepOpen first = closer.keepOpen(getDatabaseName());
+      final DatabaseIdleCloser.KeepOpen second = closer.keepOpen(getDatabaseName());
+      assertThat(closeIdle()).isZero();
+      first.close();
+      first.close();
+      assertThat(closeIdle()).as("ended twice, it counts once").isZero();
+      second.close();
+      assertThat(closeIdle()).isEqualTo(1);
     }
 
     private void idleTimeout(final long millis) {
