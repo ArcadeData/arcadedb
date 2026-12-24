@@ -3998,7 +3998,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * leader that dies in between keeps a file that lacks a change the log commits, and the replay after its restart takes the entry
    * for one this copy already applied. Writing the file before publishing would write it once per DDL instead of once per
    * transaction, so the marker stays instead while the schema is unsaved, and the save that writes it removes it: a crash in
-   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more.
+   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more,
+   * but only once it is on disk: its write is best effort, and until it took the marker is all a restart has to read, whether
+   * the schema is saved or not (issue #15900).
    */
   private boolean isSchemaSessionMarkerStillOwed() {
     final LocalSchema schema = embeddedSchemaOrNull();
@@ -4007,10 +4009,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   private boolean isSchemaSessionMarkerStillOwed(final LocalSchema schema) {
-    if (!schema.isDirty())
-      return false;
     final ArcadeStateMachine stateMachine = stateMachineOrNull();
-    return stateMachine == null || stateMachine.quarantineCause(getName()) == null;
+    if (stateMachine != null && stateMachine.quarantineCause(getName()) != null)
+      return !stateMachine.appliedIndexes.isQuarantineOnDisk(getName());
+    return schema.isDirty();
   }
 
   /** The schema of the proxied database, or {@code null} when it is closed. */
