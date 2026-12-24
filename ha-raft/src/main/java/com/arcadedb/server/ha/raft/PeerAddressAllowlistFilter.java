@@ -41,6 +41,8 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -52,7 +54,8 @@ import java.util.logging.Level;
  * <p>
  * The allowlist is recomputed lazily from DNS whenever an inbound connection from an unknown
  * address arrives, rate-limited by {@code refreshIntervalMs}, so that Kubernetes pod-IP churn
- * on restart does not permanently lock out a restarted peer.
+ * on restart does not permanently lock out a restarted peer. That re-resolution runs off the gRPC event loop that
+ * decides the connection, which waits for it only briefly (see {@link #awaitMissResolution()}).
  * <p>
  * To avoid a self-inflicted partition during the window where peer DNS is not yet usable
  * (issue #4471 - on Kubernetes a headless-service A record is only published once a pod is
@@ -144,6 +147,15 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
   // (at startup or from a non-peer) while letting the allowlist converge within ~1s.
   private static final long        MISS_RESOLVE_FLOOR_MS = 1_000L;
 
+  // Longest time a connection from an address outside the allowlist waits for the re-resolution its miss started, or
+  // joined, before it is decided against the allowlist as it stands. transportReady runs on a gRPC event loop, which
+  // also carries the Raft traffic of the peers already admitted, so the lookups never run there (see
+  // awaitMissResolution). Counted from the start of the re-resolution, not from each connection, so a re-resolution
+  // whose lookups do not answer costs an event loop this much once rather than once per connection. Far below the
+  // election timeout, far above a lookup that answers.
+  private static final long        MISS_RESOLVE_WAIT_MS    = 250L;
+  private static final long        MISS_RESOLVE_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(MISS_RESOLVE_WAIT_MS);
+
   // The session this filter attaches to every transport it admits, so PeerAllowlistCallInterceptor can find it again
   // on each RPC through ServerCall.getAttributes() - the transport attributes returned below are merged into it
   // (issue #7250).
@@ -204,6 +216,13 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
   // must not call into gRPC while holding it, so it only flips the flag - which is what stops the NEXT RPC - and
   // leaves the closing of the in-flight ones to dispatchRevocations() outside the lock.
   private final Queue<PeerTransportSession>  pendingRevocations = new ConcurrentLinkedQueue<>();
+  // The miss-triggered re-resolution in progress, or null. One at a time: every miss that arrives while one runs waits
+  // on it instead of starting another, so a burst of unknown addresses costs one round of lookups.
+  private final AtomicReference<MissResolution> missResolution = new AtomicReference<>();
+  // When the last miss-triggered re-resolution ended with an exception, which records no resolution in lastResolveMs.
+  // The miss floor counts from it too, so a resolver that keeps failing costs one attempt per floor rather than one
+  // thread per connection. Read by the miss path only: the periodic refresh keeps its own floor on lastResolveMs.
+  private volatile long                         lastMissFailureMs;
 
   /**
    * Convenience form for a caller with no server configuration in reach - the tests; {@code RaftHAServer} passes
@@ -312,8 +331,9 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
     // last-resolve timestamp, so gating this path on the full refreshIntervalMs made the recreated
     // peer's one-shot join probe lose the race essentially every time. The floor still bounds DNS
     // load under a connection flood; the steady-state interval remains in force for the proactive
-    // background refresh.
-    resolveIfStale(missResolveFloor());
+    // background refresh. The lookups run off this thread and outside this object's monitor, and the wait for them is
+    // bounded: see awaitMissResolution.
+    awaitMissResolution();
     if (allowedIps.get().contains(ip))
       return true;
 
@@ -526,11 +546,12 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
    * <p>
    * Called with this object's monitor held, and that is accepted rather than overlooked: {@code doResolve} and
    * {@code resolveIfStale} already resolve under the same lock, so a hung resolver stalls the health-monitor tick
-   * that reaches here through {@code refreshPeerAllowlist} whichever of them it enters. What this adds is one more
-   * lookup, only on a membership change and only for a host that never resolved while it was a member - never on
-   * the periodic tick, which is the per-tick lookup #7225 removed. Resolving outside the lock would mean deciding
-   * the revocation against a membership that could have moved on by the time the answer arrived, which is a worse
-   * trade for a wait the class already takes on its other paths.
+   * that reaches here through {@code refreshPeerAllowlist} whichever of them it enters. It does not stall the gRPC
+   * event loops deciding new connections: the miss path never takes this monitor (see {@link #awaitMissResolution}).
+   * What this adds is one more lookup, only on a membership change and only for a host that never resolved while it
+   * was a member - never on the periodic tick, which is the per-tick lookup #7225 removed. Resolving outside the lock
+   * would mean deciding the revocation against a membership that could have moved on by the time the answer arrived,
+   * which is a worse trade for a wait the class already takes on its other paths.
    */
   private Set<String> resolveOnce(final String host) {
     try {
@@ -623,6 +644,69 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
   }
 
   /**
+   * The re-resolution a miss asks for, run so that the thread deciding the connection - a gRPC event loop, through
+   * {@link #transportReady} - never performs a lookup and never enters this object's monitor. Both used to happen
+   * there: {@code resolveIfStale} took the monitor and resolved every tracked host under it, so a name server that
+   * did not answer held the event loop for the resolver timeout of each host, and every other event loop receiving an
+   * unknown address blocked on the monitor behind it, together with the Raft traffic those loops carry. The same wait
+   * happened behind a health-monitor resolution ({@link #proactiveRefresh}, {@link #setMemberHosts}) stuck in DNS.
+   * <p>
+   * Now the lookups run on a short-lived daemon thread, at most one at a time, and the caller waits for them at most
+   * until {@link #MISS_RESOLVE_WAIT_MS} after that re-resolution started, then decides against the allowlist as it
+   * stands. A lookup that answers finishes long before that, so the decision is the one the inline resolution gave. A
+   * slower one leaves a recreated peer's first connection refused and its retry admitted, since the re-resolution
+   * still completes and publishes the new address, as the health-monitor refresh does too (issue #5268). The floor is
+   * read without the monitor: a resolution finished less than {@code missResolveFloor()} ago starts nothing, and
+   * neither does a miss re-resolution that failed less than that ago.
+   */
+  private void awaitMissResolution() {
+    MissResolution flight = missResolution.get();
+    if (flight == null) {
+      if (clock.getAsLong() - Math.max(lastResolveMs, lastMissFailureMs) < missResolveFloor())
+        return;
+      final MissResolution started = new MissResolution(System.nanoTime() + MISS_RESOLVE_WAIT_NANOS);
+      if (missResolution.compareAndSet(null, started)) {
+        startMissResolution(started);
+        flight = started;
+      } else {
+        flight = missResolution.get();
+        if (flight == null)
+          return; // the re-resolution that won the race has already finished
+      }
+    }
+    flight.awaitUntilDeadline();
+  }
+
+  private void startMissResolution(final MissResolution flight) {
+    final Thread thread = new Thread(() -> {
+      try {
+        // resolveIfStale re-checks the floor under the monitor, so a resolution that a health-monitor tick finished
+        // meanwhile is not repeated; it also dispatches what the resolution revoked.
+        resolveIfStale(missResolveFloor());
+      } catch (final RuntimeException e) {
+        lastMissFailureMs = clock.getAsLong();
+        LogManager.instance().log(this, Level.WARNING, "Re-resolution of the Raft gRPC peer allowlist failed", e);
+      } finally {
+        missResolution.compareAndSet(flight, null);
+        flight.done.countDown();
+      }
+    }, "ArcadeDB Raft peer allowlist resolver");
+    thread.setDaemon(true);
+    try {
+      thread.start();
+    } catch (final RuntimeException | Error e) {
+      missResolution.compareAndSet(flight, null);
+      flight.done.countDown();
+      throw e;
+    }
+  }
+
+  /** True while a miss-triggered re-resolution is running. Exposed for testing. */
+  boolean isMissResolutionInProgress() {
+    return missResolution.get() != null;
+  }
+
+  /**
    * Re-resolves only if at least {@code floor} ms have elapsed since the last resolution.
    * <p>
    * The early return below skips {@link #dispatchRevocations()} as well as the resolution, which is deliberate and
@@ -685,7 +769,10 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
     lastKnownMs.keySet().retainAll(tracked);
 
     allowedIps.set(Collections.unmodifiableSet(effective));
-    lastResolveMs = now;
+    // Read again rather than reusing `now`, which predates the lookups: both floors measure the pause BETWEEN two
+    // resolutions, so a resolution that took longer than a floor must not leave the next caller finding it already
+    // stale and resolving again straight away.
+    lastResolveMs = clock.getAsLong();
     resolvedPeerHosts = covered;
     if (covered >= resolveQuorum)
       everQuorumResolved = true;
@@ -847,5 +934,26 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
   @FunctionalInterface
   interface HostResolver {
     InetAddress[] resolve(String host) throws UnknownHostException;
+  }
+
+  /** One miss-triggered re-resolution: when its waiters stop waiting, and whether it has finished. */
+  private static final class MissResolution {
+    private final long           deadlineNanos;
+    private final CountDownLatch done = new CountDownLatch(1);
+
+    private MissResolution(final long deadlineNanos) {
+      this.deadlineNanos = deadlineNanos;
+    }
+
+    private void awaitUntilDeadline() {
+      final long remaining = deadlineNanos - System.nanoTime();
+      if (remaining <= 0)
+        return;
+      try {
+        done.await(remaining, TimeUnit.NANOSECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 }

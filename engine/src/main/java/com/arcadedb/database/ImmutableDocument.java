@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -99,8 +100,9 @@ public class ImmutableDocument extends BaseDocument {
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, null);
-    } catch (final DatabaseIsClosedException e) {
-      // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW)
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
+      // A CLOSED DATABASE IS NOT A DAMAGED RECORD: LET THE CALLER SEE IT, AS db.query() DOES (SAME AT EVERY CATCH BELOW). NOR IS AN
+      // EXTERNAL VALUE A CONCURRENT TRANSACTION CHANGED: THE CALLER RETRIES (ISSUE #15897)
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -121,7 +123,7 @@ public class ImmutableDocument extends BaseDocument {
     final Binary content = requireBuffer("read a property of");
     try {
       return database.getSerializer().deserializePropertyOf(database, content, this, propertyName, rid, absentValue);
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -385,21 +387,43 @@ public class ImmutableDocument extends BaseDocument {
    * #8610: called after {@code modify()} replaced the content with the latest committed one, with the content read
    * before ({@code null} for a record loaded lazily). When that read was made in the current transaction and the content
    * changed, the record {@code modify()} builds is marked, so a property write computed from the older read is refused at
-   * save ({@code TransactionContext.addUpdatedRecord}) instead of overwriting the concurrent change.
+   * save ({@code TransactionContext.addUpdatedRecord}) instead of overwriting the concurrent change. Marked whether or not
+   * {@link GlobalConfiguration#TX_STALE_READ_CHECK} is on: that setting is about the refusal at save, while the openCypher writes
+   * read the mark to evaluate the predicates that selected the record again (issue #15831).
    */
   protected void onReloadedForModify(final Binary readImage) {
     if (readImage == null || readInTransaction < 0)
       return;
     final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-    if (!tx.isStaleReadCheck() || readTransactionId(tx.getBeginSequence()) != readInTransaction)
+    if (readTransactionId(tx.getBeginSequence()) != readInTransaction)
       return;
     final Binary reloaded = buffer;
     if (reloaded == null)
       return;
-    final int offset = contentChangeOffset();
-    final int length = readImage.size() - offset;
-    if (length != reloaded.size() - offset || !readImage.isSameRegionAs(offset, reloaded, offset, length))
+    if (!hasSameContent(readImage, reloaded))
       readInTransaction = STALE_READ - readInTransaction;
+  }
+
+  /**
+   * Marks {@code copy}, the copy of this record the transaction wrote, as based on a stale read when this instance was read in the
+   * same transaction and holds other content than the one the copy was built from: a concurrent commit changed the record between
+   * the two reads (issue #15831). The mark {@code modify()} leaves tells only about the instance the copy was made of. Nothing to
+   * mark once the transaction assigned a property to the copy: the write that did it looked at the content it built on.
+   */
+  public void markCopyBuiltOnNewerRead(final MutableDocument copy) {
+    if (copy.isBasedOnStaleRead() || copy.arePropertiesAssigned() || !readInCurrentTransaction())
+      return;
+    final Binary read = buffer;
+    final Binary base = copy.getBuffer();
+    if (read != null && base != null && read != base && !hasSameContent(read, base))
+      copy.markBasedOnStaleRead();
+  }
+
+  /** Whether the two images hold the same content a write may be computed from, see {@link #contentChangeOffset()}. */
+  private boolean hasSameContent(final Binary a, final Binary b) {
+    final int offset = contentChangeOffset();
+    final int length = a.size() - offset;
+    return length == b.size() - offset && a.isSameRegionAs(offset, b, offset, length);
   }
 
   /**
@@ -521,6 +545,25 @@ public class ImmutableDocument extends BaseDocument {
         result.put(RID_PROPERTY, getIdentity().toString());
     }
     return result;
+  }
+
+  /**
+   * {@link #toMap(boolean) toMap(false)}, telling the caller whether it lost anything: the first part of the content that did not
+   * decode is described in {@code damage[0]}, which stays null when the whole record decoded. A consumer that needs the names of the
+   * record as well (a row serializer: a property that does not decode is still a column, with a null value) learns from it that
+   * the values it was handed are every property the record holds, and skips the second pass over the header that listing the names
+   * costs (issue #12979).
+   * <p>
+   * It reads the stored content directly, which a subclass may not answer its map and its names from (a remote record holds the map
+   * the server sent, and no content), so {@code ResultInternal.propertiesOf} reads a record through this method only when its class
+   * is one of the engine's own record classes or declares this method itself, matching its own {@code toMap(false)}.
+   *
+   * @return a NEW, mutable map the caller owns
+   */
+  public Map<String, Object> toMapReportingDamage(final String[] damage) {
+    checkForLazyLoading();
+    final Binary content = requireBuffer("convert to a map");
+    return database.getSerializer().deserializePropertiesReportingDamage(database, content, new EmbeddedModifierObject(this), rid, damage);
   }
 
   @Override

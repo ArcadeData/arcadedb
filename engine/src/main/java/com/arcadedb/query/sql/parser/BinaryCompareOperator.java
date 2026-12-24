@@ -40,10 +40,39 @@ public interface BinaryCompareOperator {
     return execute(database, left, right);
   }
 
+  /**
+   * {@link #execute(DatabaseInternal, Object, Object, ConstantOperandConversion)} of a value read from the record ({@code left}) against a
+   * constant, a literal or a parameter ({@code right}). The comparison operators convert the constant to the class of the value there, as
+   * the declared type of a property asks and as an index lookup converts its key (#8913, #12921), where {@code execute} decides by the two
+   * values alone, the same whichever side each stands on (issue #14487). Any other operator answers as {@code execute} does.
+   */
+  default boolean executeAgainstConstant(final DatabaseInternal database, final Object left, final Object right,
+      final ConstantOperandConversion rightConversion) {
+    return execute(database, left, right, rightConversion);
+  }
+
   BinaryCompareOperator copy();
 
   default boolean isRangeOperator() {
     return false;
+  }
+
+  /**
+   * The operator that answers {@code b op' a} exactly when this one answers {@code a op b} ({@code <} for {@code >}, {@code =} for
+   * itself), or {@code null} when the operator has no such mirror. A comparison written with the literal on the left is evaluated
+   * as its mirror, with the operand that carries the type on the left, as the conversion of the other operand expects (issue #12921).
+   */
+  default BinaryCompareOperator mirrored() {
+    return null;
+  }
+
+  /**
+   * Whether {@link #mirrored()} answers {@code right op' left} as this operator answers {@code left op right} for these two values,
+   * on top of the conversion it fixes. True for an operator that reads both operands alike; false for one that reads one side in a
+   * way of its own, such as the multi-value left operand of {@code <=>}, which has to stay where it was written.
+   */
+  default boolean isMirrorableWith(final Object left, final Object right) {
+    return true;
   }
 
   /**

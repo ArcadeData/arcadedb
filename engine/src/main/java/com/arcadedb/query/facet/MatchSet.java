@@ -19,7 +19,6 @@
 package com.arcadedb.query.facet;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
@@ -286,7 +285,7 @@ public final class MatchSet implements AutoCloseable {
    */
   public static MatchSet fromProjection(final DatabaseInternal db, final int[] bucketIds, final long budgetWaitMs,
       final Consumer<ColumnarSnapshot> check) {
-    final ColumnarIndexManager manager = ((LocalDatabase) db.getEmbedded()).getColumnarIndexManager();
+    final ColumnarIndexManager manager = db.getColumnarIndexManager();
     final FacetMemoryBudget budget = FacetMemoryBudget.instance();
     final List<FacetMemoryBudget.Reservation> reservations = new ArrayList<>();
     final List<ColumnarSnapshot> acquired = new ArrayList<>();

@@ -24,7 +24,6 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
-import com.arcadedb.engine.timeseries.TimeSeriesBucket;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
@@ -33,10 +32,6 @@ import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
-import com.arcadedb.index.sparsevector.SparsePostingLog;
-import com.arcadedb.index.vector.LSMVectorIndex;
-import com.arcadedb.index.vector.LSMVectorIndexCompacted;
-import com.arcadedb.index.vector.LSMVectorIndexMutable;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.Schema;
@@ -85,6 +80,13 @@ public class TransactionManager {
    * snapshot transfer ships this marker alongside the data files (issue #5277).
    */
   public static final String LAST_TX_ID_FILE_NAME = "last-tx-id.bin";
+  /**
+   * The most WAL files a database's pool holds (issue #15054): the ceiling of {@link GlobalConfiguration#TX_WAL_FILES}, and the cap
+   * {@link #walFilePoolSize} applies to a value that reached the configuration without that check (a programmatic
+   * {@code ContextConfiguration.setValue}). A stored 2147483647 made every open of the database fail with an
+   * {@code OutOfMemoryError} on the pool array.
+   */
+  public static final int MAX_WAL_FILES = 1_024;
   private static final long HOUSEKEEPING_PERIOD_MS = 1000;
   private static final long SLOW_GROUP_COMMIT_FLUSH_MS = 1000;
 
@@ -127,7 +129,8 @@ public class TransactionManager {
   private volatile ReplicatedVertexPages     replicatedVertexPages;
   private final AtomicLong                   vertexPageAppliesStarted = new AtomicLong();
   // Sequence of the bucket indexes bound to their type, and the number each of them took (#10588): what a transaction that began
-  // before an index existed asks at its commit to know which indexes it owes entries to
+  // before an index existed asks at its commit to know which indexes it owes entries to. Moved too by the registration of the
+  // listeners of a materialized view (#15582), which ask the same question of the transactions open across it
   private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
   private final AtomicLong                   logFileCounter      = new AtomicLong();
@@ -478,6 +481,20 @@ public class TransactionManager {
    */
   public void indexRegistered(final String indexName) {
     indexRegisteredAt.put(indexName, indexRegistrationSequence.incrementAndGet());
+  }
+
+  /**
+   * Called once the listeners of a REFRESH INCREMENTAL materialized view are registered on its source types, under the schema's
+   * write lock, AFTER the registration for the reason {@link #indexRegistered} gives (issue #15582). A transaction that wrote to a
+   * source bucket before this call saved those records with no listener of the view to capture them, and owes the view the pass
+   * that reads them, which its commit asks for (see {@code LocalSchema#reconcileMaterializedViewsRegisteredSince}). Shares the
+   * sequence of the index registrations, so a transaction pays no second read of its own at its begin, its first write to a bucket
+   * and its commit.
+   *
+   * @return the sequence the registration took
+   */
+  public long materializedViewListenersRegistered() {
+    return indexRegistrationSequence.incrementAndGet();
   }
 
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */
@@ -1767,8 +1784,14 @@ public class TransactionManager {
 
   /** Writes a page the crash recovery repaired and publishes its image to the read cache, as the replay does for an applied one. */
   private void writeRecoveredPage(final PaginatedComponentFile file, final MutablePage page) throws IOException {
-    database.getPageManager().writePageWithLock(file, page);
-    database.getPageManager().putPageInReadCache(new CachedPage(page, true));
+    final PageManager pageManager = database.getPageManager();
+    final int stripe = pageManager.beginVersionPublication(page.getPageId());
+    try {
+      pageManager.writePageWithLock(file, page);
+      pageManager.putPageInReadCache(new CachedPage(page, true));
+    } finally {
+      pageManager.endVersionPublication(stripe);
+    }
     ++recoveryPageWrites;
   }
 
@@ -2138,7 +2161,7 @@ public class TransactionManager {
     final List<FullTextIndexMetadata> applying = FullTextCorpusDeltas.replicatedApplyStarted(database.getSchema(), corpusDeltas);
     // The marks taken above and below are ended by the outer finally whatever throws in between (the vector pass, the wait of
     // beginPublication): one left open would count an apply in flight for the life of the process
-    LSMVectorIndex[] vectorIndexes = null;
+    PageApplyListener[] announced = null;
     try {
       // Spec 6.2: the pages the apply reached are marked for the columnar projections once it is done, whether it returns or throws
       // (a version gap, a failed write): by then they are written, synchronously and outside the flush pipeline, so a pass draining
@@ -2151,7 +2174,7 @@ public class TransactionManager {
       // The pages of the entry reach the read cache one by one and a vector index learns of its page as that page is applied, so a
       // search can find a vector whose record page the entry has not written yet, or whose record page it wrote before the page that
       // removes the vector: marked from before the first page is written to after the last one is published (issue #13369)
-      vectorIndexes = markVectorIndexesApplying(tx);
+      announced = announceApply(tx);
       pageManager.beginPublication();
       try {
         // Task 15b of #10662: counted from before the first page is written until the mark landed (the decrement is in the finally
@@ -2171,59 +2194,57 @@ public class TransactionManager {
         }
       }
     } finally {
-      if (vectorIndexes != null)
-        for (final LSMVectorIndex index : vectorIndexes)
-          index.replicatedApplyConcluded();
+      if (announced != null)
+        for (final PageApplyListener listener : announced)
+          listener.replicatedApplyConcluded();
       FullTextCorpusDeltas.replicatedApplyFinished(applying);
     }
   }
 
   /**
-   * Marks the vector indexes whose pages {@code tx} carries as applying an entry ({@link LSMVectorIndex#replicatedApplyStarted()}),
-   * before the entry writes its first page: a search of such an index reads the record of every row it answers, as it does while a
-   * commit replays into the index on the node that originated it, and a vector whose record the entry has not published (or already
-   * removed) is then no row of the answer instead of a row without properties. Pages of the compacted file are left out: a compaction
-   * adds and removes no vector. The caller ends the marks with {@link LSMVectorIndex#replicatedApplyConcluded()}, after the last page
-   * of the entry is published.
+   * Tells the listeners of the components whose pages {@code tx} carries that an entry is about to be applied
+   * ({@link PageApplyListener#replicatedApplyStarted()}), before the entry writes its first page, for the components that
+   * {@link Component#announcesPageApply() announce} it. A search of a vector index then reads the record of every row it answers, as it
+   * does while a commit replays into the index on the node that originated it, and a vector whose record the entry has not published (or
+   * already removed) is no row of the answer instead of a row without properties (issue #13369). The caller ends the announcement with
+   * {@link PageApplyListener#replicatedApplyConcluded()}, after the last page of the entry is published.
    *
-   * @return the indexes marked, or null when the entry carries no page of a vector index (the steady state of every other workload,
-   * which allocates nothing)
+   * @return the listeners told, or null when there is none (the steady state of most workloads, which allocates nothing)
    */
-  private LSMVectorIndex[] markVectorIndexesApplying(final WALFile.WALTransaction tx) {
+  private PageApplyListener[] announceApply(final WALFile.WALTransaction tx) {
     if (Thread.currentThread().equals(ownWALReplayThread))
       // the replay of this database's own WAL runs inside the open, before any search can
       return null;
-    LSMVectorIndex[] marked = null;
+    PageApplyListener[] announced = null;
     int count = 0;
     for (final WALFile.WALPage page : tx.pages) {
-      if (!(database.getSchema().getFileByIdIfExists(page.fileId) instanceof LSMVectorIndexMutable vectorMutable))
+      final Component component = database.getSchema().getFileByIdIfExists(page.fileId);
+      if (component == null || !component.announcesPageApply())
         continue;
-      final LSMVectorIndex index = vectorMutable.getMainIndex();
-      if (index == null)
+      final PageApplyListener listener = component.getPageApplyListener();
+      if (listener == null)
         continue;
-      if (marked == null)
-        marked = new LSMVectorIndex[tx.pages.length];
+      if (announced == null)
+        announced = new PageApplyListener[tx.pages.length];
       boolean known = false;
       for (int i = 0; i < count && !known; i++)
-        known = marked[i] == index;
+        known = announced[i] == listener;
       if (!known)
-        marked[count++] = index;
+        announced[count++] = listener;
     }
-    if (marked == null)
+    if (announced == null)
       return null;
-    if (count < marked.length)
-      marked = Arrays.copyOf(marked, count);
-    // Marked only once every index is collected: a lookup that throws part-way leaves no mark the caller cannot see to end
-    for (final LSMVectorIndex index : marked)
-      index.replicatedApplyStarted();
-    return marked;
+    if (count < announced.length)
+      announced = Arrays.copyOf(announced, count);
+    // Told only once every listener is collected: a lookup that throws part-way leaves no start the caller cannot see to end
+    for (final PageApplyListener listener : announced)
+      listener.replicatedApplyStarted();
+    return announced;
   }
 
   /** The columnar manager of the database when a mark can reach a projection or a watched file, null otherwise. */
   private ColumnarIndexManager columnarMarkTarget() {
-    if (!(database instanceof LocalDatabase local))
-      return null;
-    final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
     return columnar != null && columnar.hasMarkTargets() ? columnar : null;
   }
 
@@ -2267,10 +2288,10 @@ public class TransactionManager {
     // fold, every page of the entry would already be at or beyond its target version, so nothing could advance.
     boolean versionAdvanced = false;
     boolean involveDictionary = false;
-    List<SparsePostingLog> appliedPostingLogs = null;
-    // The pages of a dense vector index and the index each updates, in the order of the entry: decoded once the whole entry is
-    // applied, as the postings are, so a search does not answer a vector before the page of its record is there (issue #13323)
-    List<AppliedVectorPage> appliedVectorPages = null;
+    // The listeners of the pages the entry wrote, in the order they are told: once the whole entry is applied, so a commit's postings
+    // reach the memtables together (issue #11257) and a search does not answer a vector before the page of its record is there (issue
+    // #13323)
+    List<AppliedListener> appliedListeners = null;
 
     final int dictionaryId =
         database.getSchema().getDictionary() != null ? database.getSchema().getDictionary().file.getFileId() : -1;
@@ -2479,61 +2500,39 @@ public class TransactionManager {
 
         // Write under the per-page I/O lock so concurrent readers never observe partially-written bytes during
         // replicated/recovery replay (forceApply).
-        database.getPageManager().writePageWithLock(file, modifiedPage);
-        if (recovery) {
-          ++recoveryPageWrites;
-          if (pendingRepair != null) {
-            // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
-            recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
-            recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+        final PageManager applyPageManager = database.getPageManager();
+        final int applyStripe = applyPageManager.beginVersionPublication(modifiedPage.getPageId());
+        try {
+          applyPageManager.writePageWithLock(file, modifiedPage);
+          if (recovery) {
+            ++recoveryPageWrites;
+            if (pendingRepair != null) {
+              // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
+              recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
+              recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+            }
           }
-        }
 
-        // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
-        // page from disk just before the write caches its image only after releasing the I/O lock: with the page
-        // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
-        // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
-        // modifiedPage.
-        database.getPageManager().putPageInReadCache(new CachedPage(modifiedPage, true));
+          // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
+          // page from disk just before the write caches its image only after releasing the I/O lock: with the page
+          // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
+          // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
+          // modifiedPage.
+          applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
+        } finally {
+          applyPageManager.endVersionPublication(applyStripe);
+        }
 
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(txPage.fileId);
         if (component != null) {
           component.updatePageCount(modifiedPage.pageId.getPageNumber() + 1);
 
-          // For LSMVectorIndex, incrementally update VectorLocationIndex during replication
-          // to keep in-memory metadata synchronized with replicated pages.
-          if (component instanceof SparsePostingLog postingLog) {
-            // Decoded once the whole entry is applied, so a commit's postings reach the memtables together (issue #11257)
-            if (appliedPostingLogs == null)
-              appliedPostingLogs = new ArrayList<>(2);
-            if (!appliedPostingLogs.contains(postingLog))
-              appliedPostingLogs.add(postingLog);
-          } else if (component instanceof TimeSeriesBucket timeSeriesBucket) {
-            // A replay can rewrite a page at its SAME version (the torn-write repair above), so a tag summary cached
-            // for that version may describe bytes the page no longer holds (issue #8574). A strictly newer version
-            // needs nothing: the summary is keyed on the version it was built from.
-            if (txPage.currentPageVersion == page.getVersion())
-              timeSeriesBucket.invalidatePageTagSummary(modifiedPage.pageId.getPageNumber());
-          } else if (component instanceof LSMVectorIndexMutable) {
-            final LSMVectorIndexMutable vectorMutable =
-                (LSMVectorIndexMutable) component;
-            final LSMVectorIndex mainIndex = vectorMutable.getMainIndex();
-            if (mainIndex != null) {
-              if (appliedVectorPages == null)
-                appliedVectorPages = new ArrayList<>(2);
-              appliedVectorPages.add(new AppliedVectorPage(mainIndex, modifiedPage));
-            } else {
-              LogManager.instance().log(this, Level.WARNING,
-                  "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, txPage.fileId);
-            }
-          } else if (component instanceof LSMVectorIndexCompacted) {
-            final LSMVectorIndex mainIndex =
-                (LSMVectorIndex) ((LSMVectorIndexCompacted) component).getMainComponent();
-            if (mainIndex != null) {
-              if (appliedVectorPages == null)
-                appliedVectorPages = new ArrayList<>(2);
-              appliedVectorPages.add(new AppliedVectorPage(mainIndex, modifiedPage));
-            }
+          final PageApplyListener listener = component.getPageApplyListener();
+          if (listener != null) {
+            listener.pageApplied(modifiedPage, txPage.currentPageVersion == page.getVersion());
+            if (appliedListeners == null)
+              appliedListeners = new ArrayList<>(2);
+            addAppliedPage(appliedListeners, listener, modifiedPage);
           }
         }
 
@@ -2589,13 +2588,9 @@ public class TransactionManager {
         FullTextCorpusDeltas.applyReplicated(database.getSchema(), corpusDeltas);
     }
 
-    if (appliedPostingLogs != null)
-      for (final SparsePostingLog postingLog : appliedPostingLogs)
-        postingLog.onPagesApplied();
-
-    if (appliedVectorPages != null)
-      for (final AppliedVectorPage applied : appliedVectorPages)
-        applied.index().applyReplicatedPageUpdate(applied.page(), !recovery);
+    if (appliedListeners != null)
+      for (final AppliedListener applied : appliedListeners)
+        applied.listener.entryApplied(applied.pages, recovery);
 
     if (involveDictionary) {
       try {
@@ -2611,8 +2606,29 @@ public class TransactionManager {
     return (changed ? APPLIED_PAGES : 0) | (versionAdvanced ? APPLIED_NEW_CONTENT : 0);
   }
 
-  /** A page of a dense vector index an entry applied, decoded into the index once the whole entry is applied (issue #13323). */
-  private record AppliedVectorPage(LSMVectorIndex index, MutablePage page) {
+  /** A listener of the pages one entry wrote, with those pages when it needs them. */
+  private record AppliedListener(PageApplyListener listener, List<MutablePage> pages) {
+  }
+
+  /** Records a page an entry applied under its listener, adding the listener at its {@link PageApplyListener#applyOrder() rank}. */
+  private static void addAppliedPage(final List<AppliedListener> appliedListeners, final PageApplyListener listener,
+      final MutablePage page) {
+    AppliedListener applied = null;
+    // From the last one: the pages of a file mostly follow each other
+    for (int i = appliedListeners.size() - 1; i >= 0 && applied == null; i--)
+      if (appliedListeners.get(i).listener == listener)
+        applied = appliedListeners.get(i);
+
+    if (applied == null) {
+      applied = new AppliedListener(listener, listener.needsAppliedPages() ? new ArrayList<>(2) : List.of());
+      int position = appliedListeners.size();
+      while (position > 0 && appliedListeners.get(position - 1).listener.applyOrder() > listener.applyOrder())
+        --position;
+      appliedListeners.add(position, applied);
+    }
+
+    if (listener.needsAppliedPages())
+      applied.pages.add(page);
   }
 
   public void kill() {
@@ -2668,7 +2684,9 @@ public class TransactionManager {
   }
 
   /**
-   * Returns the highest transaction id that has been assigned (and therefore persisted to the WAL when committed).
+   * Returns the highest transaction id that has been assigned. A logged commit writes its id to the WAL; a commit made with
+   * the WAL off takes an id too (issue #14341) but writes it nowhere, so the counter moves across every commit that changed
+   * pages and a file kept beside the database with this value as its freshness certificate cannot outlive such a commit.
    * After WAL recovery on database open this reflects the last persisted transaction; while the database is
    * actively writing it tracks the next-to-assign counter minus one. Used by the HA bootstrap path
    * (see {@code arcadedb.ha.bootstrapFromLocalDatabase}, issue #4147) as the recency / freshness signal
@@ -2863,11 +2881,12 @@ public class TransactionManager {
    * {@link #writeTransactionToWAL}, on the first write, for the life of the database (issue #7121). Translating at
    * the read site is the idiom the other "0 = auto" settings already use (see {@code QueryEngineManager}'s
    * {@code autoSizeThreads} for {@code QUERY_PARALLELISM_POOL_THREADS}). A negative value resolves the same way
-   * rather than throwing {@code NegativeArraySizeException} deeper in.
+   * rather than throwing {@code NegativeArraySizeException} deeper in. A value past {@link #MAX_WAL_FILES} is capped there
+   * rather than allocated (issue #15054).
    */
   static int walFilePoolSize(final ContextConfiguration configuration) {
     final int configured = configuration.getValueAsInteger(GlobalConfiguration.TX_WAL_FILES);
-    return configured > 0 ? configured : Math.max(Runtime.getRuntime().availableProcessors(), 1);
+    return Math.min(configured > 0 ? configured : Math.max(Runtime.getRuntime().availableProcessors(), 1), MAX_WAL_FILES);
   }
 
   private void createWALFilePool() {
@@ -3252,9 +3271,7 @@ public class TransactionManager {
 
   /** The columnar recovery set of the database persisted (or nothing to persist): false when it could not be written. */
   private boolean persistColumnarRecoverySet() {
-    if (!(database instanceof LocalDatabase local))
-      return true;
-    final ColumnarIndexManager columnar = local.getColumnarIndexManager();
+    final ColumnarIndexManager columnar = database.getColumnarIndexManager();
     return columnar == null || columnar.persistRecoverySet();
   }
 

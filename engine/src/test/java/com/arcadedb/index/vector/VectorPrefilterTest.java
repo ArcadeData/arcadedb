@@ -29,11 +29,11 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,7 +41,6 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -489,7 +488,7 @@ class VectorPrefilterTest {
    * pathology as #6502, no pre-filter equivalent before this fix.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY}
-   * directly against the PQ score function (via {@code LSMVectorIndex#preFilterApproximate}), never touching a raw
+   * directly against the PQ score function (via {@code VectorExactScan#preFilterApproximate}), never touching a raw
    * vector, so it stays zero-disk-I/O like the graph-walk path it replaces. Since the graph walk's own final score for
    * a node is that same PQ function (the reranker forwards to it - see {@code findNeighborsFromVectorApproximate}),
    * the two plans must agree exactly on both ranking and score for any candidate they can both reach.
@@ -536,7 +535,11 @@ class VectorPrefilterTest {
 
       GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY.setValue(0f);
       try {
-        final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, allowed);
+        // The pre-filter plan scores every allowed vector; a filtered walk with a beam of K can step past one of only six
+        // allowed nodes and answer the next one instead. A beam as wide as the graph makes the walk reach all six, so the
+        // comparison is between the two plans' scoring, not the walk's recall. The scores are the same PQ function either way.
+        final List<Pair<RID, Float>> graphWalked = index.findNeighborsFromVectorApproximate(query, K, VERTICES, 0, allowed,
+            WorkGuard.forCommandDeadline(null));
         assertThat(ridsIn(preFiltered)).as("the pre-filter plan must answer exactly what the graph walk answers")
             .isEqualTo(ridsIn(graphWalked));
         assertThat(distancesIn(preFiltered)).isEqualTo(distancesIn(graphWalked));
@@ -720,7 +723,7 @@ class VectorPrefilterTest {
    * passes to fill groups that barely exist under the filter.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY}
-   * directly (via {@code LSMVectorIndex#preFilterGrouped}) instead of walking the graph, applying the same
+   * directly (via {@code VectorGroupedSearch#preFilterGrouped}) instead of walking the graph, applying the same
    * {@code GroupAdmissionState} cap the graph-walk path applies to its own output. The tests below pin:
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
@@ -1538,10 +1541,7 @@ class VectorPrefilterTest {
     private void invokeBruteForceScan(final LSMVectorIndex index, final float[] query, final int k,
         final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final RandomAccessVectorValues vectors,
         final int[] ordinalMap) throws Exception {
-      final Method bruteForceScan = LSMVectorIndex.class.getDeclaredMethod("bruteForceScan", VectorFloat.class, int.class,
-          Set.class, List.class, RandomAccessVectorValues.class, int[].class);
-      bruteForceScan.setAccessible(true);
-      bruteForceScan.invoke(index, VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
+      index.exactScan().bruteForceScan(VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
     }
 
     /**

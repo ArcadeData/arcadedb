@@ -259,16 +259,17 @@ public class GrpcControlPlaneIT extends BaseGrpcServerTest {
     /**
      * The RPC used to answer {@code UNIMPLEMENTED} and told callers to use the HTTP API. It now runs
      * the same credentials policy the REST create-user path runs, so a short password is refused here
-     * exactly as it is there - and with the same meaning: HTTP answers that refusal 403
+     * exactly as it is there - and with the same meaning: HTTP answers that refusal 400
      * ({@code PostServerCommandHandlerIT.createUserRejectsShortPassword}), whose gRPC equivalent is
-     * PERMISSION_DENIED.
+     * INVALID_ARGUMENT. It is a malformed request the caller can fix, not a permission the caller lacks
+     * (issue #14075).
      */
     @Test
     void createUserAppliesTheSharedCredentialsPolicy() {
       assertThatThrownBy(() -> adminStub.createUser(CreateUserRequest.newBuilder().setCredentials(root())
           .setUser("grpc7304short").setPassword("short").build()))
           .isInstanceOf(StatusRuntimeException.class)
-          .hasMessageContaining("PERMISSION_DENIED")
+          .hasMessageContaining("INVALID_ARGUMENT")
           .hasMessageContaining("User password too short");
 
       assertThat(getServer(0).getSecurity().existsUser("grpc7304short")).isFalse();
@@ -280,6 +281,24 @@ public class GrpcControlPlaneIT extends BaseGrpcServerTest {
           DeleteUserRequest.newBuilder().setCredentials(root()).setUser("grpc7304nobody").build()))
           .isInstanceOf(StatusRuntimeException.class)
           .hasMessageContaining("INVALID_ARGUMENT");
+    }
+
+    /**
+     * Root is the only principal that administers the server, so dropping it leaves a server nobody can administer
+     * (issue #12813). The REST {@code DELETE /server/users} route always refused it; this RPC did not.
+     */
+    @Test
+    void deleteUserOfRootIsARejectedArgument() {
+      assertThatThrownBy(() -> adminStub.deleteUser(
+          DeleteUserRequest.newBuilder().setCredentials(root()).setUser("root").build()))
+          .isInstanceOf(StatusRuntimeException.class)
+          .hasMessageContaining("INVALID_ARGUMENT")
+          .hasMessageContaining("Cannot delete the root user");
+
+      assertThat(getServer(0).getSecurity().existsUser("root")).isTrue();
+      // root still authenticates: the next admin call is answered
+      assertThat(adminStub.listUsers(ListUsersRequest.newBuilder().setCredentials(root()).build()).getUsersList())
+          .extracting(UserInfo::getName).contains("root");
     }
 
     @Test
