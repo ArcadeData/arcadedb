@@ -1007,7 +1007,7 @@ final class VectorSearch {
       if (guard != null)
         guard.checkPeriodically(++scanned);
       if (entry.vectorId != TransactionVectorOverlay.PENDING_VECTOR_ID && ((anyDeleted && locations.isDeleted(entry.vectorId))
-          || LSMVectorIndex.ordinalMapHolds(ordinalMap, lookup, entry.vectorId)))
+          || LSMVectorIndex.ordinalIn(ordinalMap, lookup, entry.vectorId) >= 0))
         continue;
       if (entry.vector != null && index.isUnscorable(entry.vector))
         continue;

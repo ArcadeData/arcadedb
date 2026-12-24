@@ -305,6 +305,11 @@ public class PageManager extends LockContext {
    * genuinely wrong rather than merely busy.
    */
   private static final long SNAPSHOT_BARRIER_MAX_MILLIS = 5_000;
+  /**
+   * How long a copy of the files waits for the retry of a page whose write failed (issue #15918), before it takes any lock of its
+   * own. The flush thread retries about once a second, so this is a few attempts. Only a database with a failed page ever waits.
+   */
+  private static final long FAILED_FLUSH_MAX_WAIT_MILLIS = 5_000L;
 
   /** One eviction pass per window while the read cache is over its RAM cap. Read from the coarse clock, see {@link #checkForPageDisposal()}. */
   private static final long EVICTION_THROTTLE_MS = 100;
@@ -668,7 +673,8 @@ public class PageManager extends LockContext {
    * {@code maxWaitMillis} for the pages pending at the call to reach the disk, and is not extended by later commits.
    *
    * @return {@code true} when that backlog reached the disk, {@code false} when the bound expired first or the
-   *     calling thread was interrupted (its interrupt flag is restored).
+   *     calling thread was interrupted (its interrupt flag is restored). A page whose write failed is not part of the backlog
+   *     (see {@link PageManagerFlushThread#registerFailedFlush}).
    */
   public boolean waitPagesPendingNowOfDatabaseAreFlushed(final Database database, final long maxWaitMillis) {
     final PageManagerFlushThread thread = flushThread;
@@ -758,12 +764,23 @@ public class PageManager extends LockContext {
    * deferred until it ends, so the wait is not attempted and the call fails at once when any is pending.
    *
    * @return {@code true} when the pages committed before the call are on disk, {@code false} when some were still
-   *     pending at the deadline or an fsync failed
+   *     pending at the deadline, one could not be written, or an fsync failed
    */
   public boolean flushAndSyncDatabase(final DatabaseInternal database, final long maxWaitMillis) {
     final PageManagerFlushThread thread = flushThread;
-    if (thread != null && !waitPagesPendingNowOfDatabaseAreFlushed(database, thread.isSuspended(database) ? 0L : maxWaitMillis))
-      return false;
+    if (thread != null) {
+      final long deadline = System.currentTimeMillis() + (thread.isSuspended(database) ? 0L : maxWaitMillis);
+      if (!waitPagesPendingNowOfDatabaseAreFlushed(database, Math.max(0L, deadline - System.currentTimeMillis())))
+        return false;
+      try {
+        // A page whose write failed is not pending any more, and not in its file either (issue #15918)
+        if (!thread.waitFailedFlushesOfDatabaseUntil(database, deadline))
+          return false;
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
     if (!database.getFileManager().syncFiles())
       return false;
     // #12025: an earlier instance of this path that closed without forcing its pages is answered for now: this instance
@@ -849,6 +866,10 @@ public class PageManager extends LockContext {
               + "': the flush queue did not drain within the timeout, so the on-disk image would not reflect "
               + "the last committed transaction(s)");
 
+    // A page whose write failed has left the queue without reaching its file: let its retry write it. Checked below, once
+    // nothing can change the files any more
+    thread.waitFailedFlushesOfDatabaseUntil(database, System.currentTimeMillis() + FAILED_FLUSH_MAX_WAIT_MILLIS);
+
     // STEP 2: THE RESIDUAL DRAIN, WITH PUBLICATION EXCLUDED - reusing openSnapshot's own barrier exactly,
     // rather than a hand-rolled approximation of it. A commit between step 1 finishing and the suspension
     // flag actually being observed by the flush thread is not closed by waitForCurrentFlushToComplete below:
@@ -924,6 +945,7 @@ public class PageManager extends LockContext {
     // returned - the residual drain above is what guarantees there is nothing else left to catch.
     try {
       thread.waitForCurrentFlushToComplete(database);
+      checkNoPageIsMissingFromTheFiles(thread, database);
       CodeUtils.executeIgnoringExceptions(callback, "Error during suspend flush", true);
     } finally {
       thread.setSuspended(database, false);
@@ -942,12 +964,27 @@ public class PageManager extends LockContext {
    * closed the last open database and shut the page manager down (#9927).
    */
   private static void runAlreadySuspended(final PageManagerFlushThread thread, final Database database,
-      final CallableNoReturn callback) {
+      final CallableNoReturn callback) throws IOException, InterruptedException {
     try {
+      // The batch in flight when the first suspender came can still fail: its outcome is part of the answer
+      thread.waitForCurrentFlushToComplete(database);
+      checkNoPageIsMissingFromTheFiles(thread, database);
       CodeUtils.executeIgnoringExceptions(callback, "Error during suspend flush", true);
     } finally {
       thread.setSuspended(database, false);
     }
+  }
+
+  /**
+   * Refuses to hand frozen files to their reader while a committed page is missing from them because its write failed (issue
+   * #15918): a backup would complete without the page, and nothing would say so.
+   */
+  private static void checkNoPageIsMissingFromTheFiles(final PageManagerFlushThread thread, final Database database)
+      throws IOException {
+    if (thread.hasFailedFlushOf(database))
+      throw new IOException("Cannot freeze the files of database '" + database.getName()
+          + "': at least one committed page could not be written to its file (see the errors logged before), so the on-disk image "
+          + "would miss it");
   }
 
   public boolean isPageFlushingSuspended(final Database database) {
@@ -1106,6 +1143,10 @@ public class PageManager extends LockContext {
               "Snapshot of database '%s': the flush queue did not drain within the timeout, the snapshot point may be behind the last committed transaction",
               null, database.getName());
 
+        // A PAGE WHOSE WRITE FAILED HAS LEFT THE QUEUE WITHOUT REACHING ITS FILE (#15918): LET ITS RETRY WRITE IT, WHILE
+        // NOTHING IS LOCKED. CHECKED BELOW
+        thread.waitFailedFlushesOfDatabaseUntil(database, System.currentTimeMillis() + FAILED_FLUSH_MAX_WAIT_MILLIS);
+
         // RESOLVE THE SHADOW'S SPILL LOCATION AND THE ROOM ON THAT VOLUME HERE, WHILE NOTHING IS LOCKED. BOTH ARE
         // BLOCKING FILESYSTEM CALLS - isDirectory/mkdirs AND getUsableSpace - AND arcadedb.pageSnapshotSpillPath IS
         // MEANT TO POINT AT ANOTHER VOLUME, WHICH IN A REAL DEPLOYMENT MAY WELL BE NETWORK-ATTACHED. NEITHER CAN BE
@@ -1152,6 +1193,13 @@ public class PageManager extends LockContext {
                   + "': the in-flight page flush did not complete within " + SNAPSHOT_BARRIER_MAX_MILLIS + " ms",
                   PageSnapshotException.Reason.FLUSH_TIMEOUT);
 
+            if (thread.hasFailedFlushOf(database))
+              // FATAL TOO (#15918): THE OTHER PAGES OF ITS TRANSACTION ARE ON DISK, SO THE WINDOW WOULD SERVE HALF OF IT, NOT AN
+              // OLDER t0. THE CONSUMER FALLS BACK TO SUSPEND-AND-FREEZE, WHICH REFUSES AS WELL IF THE PAGE IS STILL MISSING BY THEN
+              throw new PageSnapshotException("Cannot open a snapshot of database '" + database.getName()
+                  + "': at least one committed page could not be written to its file (see the errors logged before)",
+                  PageSnapshotException.Reason.FLUSH_TIMEOUT);
+
             if (thread.hasPendingPagesOfDatabase(database)) {
               // NO COMMIT CAN CAUSE THIS ANY MORE, SO THE ONLY REMAINING FEEDER IS INDEX COMPACTION, WHICH SCHEDULES
               // ASYNCHRONOUS WRITES WITHOUT GOING THROUGH publishPages. THOSE ARE HARMLESS FOR CONSISTENCY - THEY GO
@@ -1163,6 +1211,13 @@ public class PageManager extends LockContext {
                   "Snapshot of database '%s': the flush pipeline still holds pages no committer can have queued (index compaction), so the snapshot point may be slightly behind the last committed transaction",
                   null, database.getName());
             }
+
+            if (thread.pageIndex.hasMissingFromFileOf(database))
+              // FATAL (#15919), UNLIKE A BATCH STILL QUEUED: NOTHING WILL WRITE THIS PAGE, AND THE REST OF ITS TRANSACTION IS ON
+              // DISK, SO THE WINDOW WOULD HOLD HALF OF IT
+              throw new PageSnapshotException("Cannot open a snapshot of database '" + database.getName()
+                  + "': a committed page could be neither written nor kept for a retry (see the errors logged before)",
+                  PageSnapshotException.Reason.FLUSH_TIMEOUT);
 
             // LIST THE FILES AND PUBLISH THE WINDOW AS ONE ATOMIC STEP AGAINST FileManager.dropFile. Without this a
             // file dropped in the gap - which index compaction can do at any moment, taking no database lock - would
@@ -2358,11 +2413,12 @@ public class PageManager extends LockContext {
 
     try {
       flushPage(mostRecent);
-    } catch (final IOException | RuntimeException e) {
+    } catch (final IOException | RuntimeException | Error e) {
       // Detached, the copy is in neither the queue nor the file: kept readable as a failed flush (and retried from there), or once the
       // read cache evicts it a reader and the next version probe get the older file image. Its WAL ack, and those of the older
       // copies, stay withheld, so the WAL still replays them
-      thread.registerFailedFlush(mostRecent);
+      if (!thread.tryRegisterFailedFlush(mostRecent))
+        thread.pageIndex.put(mostRecent);
       throw e;
     }
 

@@ -158,6 +158,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -167,6 +168,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
+import java.util.function.IntSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -197,6 +199,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     ReplicationPayload(final TransactionContext tx, final TransactionContext.TransactionPhase1 phase1, final byte[] walData,
         final Map<Integer, Integer> bucketDeltas) {
       this(tx, phase1, walData, bucketDeltas, Collections.emptyList());
+    }
+  }
+
+  /** A leader commit past its phase 1 (issue #15660): the thread that runs it, and its registration once it has one. */
+  private static final class PreparedCommit {
+    private final    Thread      committer = Thread.currentThread();
+    private volatile LocalCommit registered;
+
+    /** Whether the committed state of this node may still lack what the commit wrote, for want of its publication. */
+    private boolean isUnsettled() {
+      final LocalCommit local = registered;
+      return local == null || !local.isSettled();
     }
   }
 
@@ -236,6 +250,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private final AtomicInteger      commitsPastRecordingSessionGate = new AtomicInteger();
   private final ThreadLocal<int[]> gatedCommitsOfThisThread        = ThreadLocal.withInitial(() -> new int[1]);
+  /**
+   * The leader commits past their phase 1, by their transaction (issue #15660). Added under the database read lock and removed when
+   * the commit ends, so a schema session that holds the write lock sees every commit whose records the committed state may still
+   * lack, see {@link #awaitPublicationOfPreparedCommits}.
+   */
+  private final ConcurrentMap<TransactionContext, PreparedCommit> preparedCommits = new ConcurrentHashMap<>();
   /**
    * The outermost {@code recordFileChanges} sessions of this database whose callback has begun and whose outcome is not settled yet
    * (issue #14576). The change a session makes is in this node's schema from the moment its callback runs, and it is the cluster's
@@ -1063,6 +1083,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           final FullTextCorpusDeltas corpusDeltas = FullTextCorpusDeltas.peek(tx);
           final ReplicationPayload prepared = new ReplicationPayload(tx, phase1, walData, bucketDeltas,
               corpusDeltas != null ? corpusDeltas.snapshot() : Collections.emptyList());
+          // Issue #15660: still under the lock, so a schema session that takes the write lock next sees this commit
+          if (leader)
+            preparedCommits.put(tx, new PreparedCommit());
           // Issue #10881: phase 1 checked the write refusal under this lock, and the rest of the commit - quorum, publication,
           // acknowledgement - runs after it is released. Registered here, still under the lock, so a restore that refuses
           // writes and then awaits the commits in flight waits for this one too, instead of swapping its target away after
@@ -1104,6 +1127,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     try {
       replicateAndCommitLocally(payload, leader, leader ? stateMachineOrNull() : null);
     } finally {
+      if (leader)
+        preparedCommits.remove(payload.tx());
       proxied.endCommitInFlight();
     }
   }
@@ -1172,6 +1197,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       rollback();
       throw new TransactionException("Transaction id " + local.walTxId() + " on database '" + getName()
           + "' is already being replicated; this indicates a WAL transaction id collision");
+    }
+    if (local != null) {
+      final PreparedCommit prepared = preparedCommits.get(payload.tx());
+      if (prepared != null)
+        prepared.registered = local;
     }
 
     try {
@@ -3749,6 +3779,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
       // Issue #12098: the commits that passed the gate before this session opened end first, while no writer is queued ahead
       // of the shared lock they re-enter to conclude. Their entries then apply ahead of the exclusive window below, too.
+      // Issue #15660: refused, retryably and with nothing changed, when they do not
       awaitCommitsPastRecordingSessionGate();
 
       // Inside the try so a refusal to start (entries still in flight) unwinds through the finally like any failure.
@@ -3757,7 +3788,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // refusal, and the entry that makes the change durable is shipped below, after the lock is released. Registered from
       // inside the lock, so a restore claiming the database waits for this session to publish rather than swapping its
       // target away under a schema change the caller is about to be told succeeded. Ended in the finally below.
+      final ArcadeStateMachine drainedOn = exclusiveOn;
       final RET result = proxied.recordFileChanges(() -> {
+        // Issue #15660: asked under the write lock, which no commit can pass its phase 1 against, and before anything changes
+        awaitPublicationOfPreparedCommits(drainedOn);
         // Issue #14576: from here the change can be seen by a statement of another client, which then waits for this ticket.
         // Settled in the last finally below, after the quarantine this session may earn. Taken under the write lock, so a
         // statement waiting for it never waits for a session that still needs a lock
@@ -4363,10 +4397,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // operation's pages over versions the followers have been told are taken, the corruption the window exists to
       // prevent. Failing is the safe answer, and a retryable one - the entries apply or expire and the caller asks again.
       stateMachine.endLeaderExclusive(getName());
-      throw new NeedRetryException("Database '" + getName() + "' still has replicated transactions in flight on the "
-          + "leader, so a schema change, drop or install cannot start safely right now. Please retry");
+      throw entriesInFlightRefusal();
     }
     return stateMachine;
+  }
+
+  private NeedRetryException entriesInFlightRefusal() {
+    return new NeedRetryException("Database '" + getName() + "' still has replicated transactions in flight on the "
+        + "leader, so a schema change, drop or install cannot start safely right now. Please retry");
   }
 
   private void endLeaderExclusive(final ArcadeStateMachine stateMachine) {
@@ -5526,28 +5564,76 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * the concluding commit cannot re-enter the shared lock behind the queued writer, the writer waits for the commits inside
    * phase 1, and those wait under the shared lock for the concluding commit's file locks, until {@code commitLockTimeout}
    * fails them. No commit passes the gate while the session is open, so the count only goes down; the commits of this very
-   * thread (a schema change run from inside a commit) are not waited for. Bounded by the quorum timeout, after which the
-   * session goes on as it did before.
+   * thread (a schema change run from inside a commit) are not waited for.
+   * <p>
+   * Bounded by the quorum timeout, after which the schema change is refused, retryably (issue #15660). It used to go on: a commit
+   * past its phase 1 has already asked which indexes and views were registered since it began, and what the schema change scans
+   * lacks its records until they are published, so the new index missed their entries (a UNIQUE one then accepted a duplicate) and
+   * the new view their rows, and nothing said so.
+   * <p>
+   * A caller that already holds the database write lock ({@code TypeBuilder.create}) does not wait here: a commit counted at the
+   * gate needs the read lock to end, so the wait could only run out. Under that lock no commit is inside phase 1, and
+   * {@link #awaitPublicationOfPreparedCommits} waits for those past it, which are published without any lock.
    */
   private void awaitCommitsPastRecordingSessionGate() {
+    if (proxied.isWriteLockedByCurrentThread())
+      return;
     final int own = gatedCommitsOfThisThread.get()[0];
     if (commitsPastRecordingSessionGate.get() <= own)
       return;
+    awaitCommitsOrRefuseSchemaChange(() -> Math.max(0, commitsPastRecordingSessionGate.get() - own));
+  }
+
+  /**
+   * Waits, holding the database write lock and before the schema change touches anything, until the committed state of this node has
+   * the records of every leader commit past its phase 1 (issue #15660). {@link #awaitCommitsPastRecordingSessionGate} normally
+   * leaves none. It leaves some to a caller that held the write lock already, and to a commit that gave up waiting at the gate for
+   * this very session and passed its phase 1 before the write lock was taken.
+   * <p>
+   * What is waited for is the publication of the pages, not the end of the commit: the apply thread publishes them without a
+   * database lock, while the committing thread needs the read lock to end. A commit that was withdrawn is not waited for: if the
+   * log has accepted its entry, its pages are still reserved, which is the second wait here, and if it has not, the leader refuses it
+   * from now on (see {@link ArcadeStateMachine#startTransaction}).
+   */
+  private void awaitPublicationOfPreparedCommits(final ArcadeStateMachine exclusiveOn) {
+    if (unsettledCommitsOfOtherThreads() > 0)
+      awaitCommitsOrRefuseSchemaChange(this::unsettledCommitsOfOtherThreads);
+    if (exclusiveOn != null && !exclusiveOn.awaitAcceptedEntriesApplied(getName(), RaftHAServer.CLIENT_REQUEST_TIMEOUT_MS))
+      throw entriesInFlightRefusal();
+  }
+
+  private int unsettledCommitsOfOtherThreads() {
+    if (preparedCommits.isEmpty())
+      return 0;
+    final Thread current = Thread.currentThread();
+    int unsettled = 0;
+    for (final PreparedCommit commit : preparedCommits.values())
+      if (commit.committer != current && commit.isUnsettled())
+        ++unsettled;
+    return unsettled;
+  }
+
+  /** Waits for {@code pending} to reach zero, at most the quorum timeout, or refuses the schema change with a retryable error. */
+  private void awaitCommitsOrRefuseSchemaChange(final IntSupplier pending) {
     final long started = System.currentTimeMillis();
     final long deadline = started + server.getConfiguration().getValueAsLong(GlobalConfiguration.HA_QUORUM_TIMEOUT);
-    while (commitsPastRecordingSessionGate.get() > own) {
-      if (System.currentTimeMillis() >= deadline) {
-        HALog.log(this, HALog.BASIC,
-            "Schema change on database '%s' waited %dms for %d commit(s) already past the recording-session gate and gave up; "
-                + "proceeding", getName(), System.currentTimeMillis() - started, commitsPastRecordingSessionGate.get() - own);
-        return;
-      }
-      try {
-        Thread.sleep(1);
-      } catch (final InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        return;
-      }
+    int left;
+    while ((left = pending.getAsInt()) > 0) {
+      boolean interrupted = false;
+      if (System.currentTimeMillis() < deadline)
+        try {
+          Thread.sleep(1);
+          continue;
+        } catch (final InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          interrupted = true;
+        }
+      final long waited = System.currentTimeMillis() - started;
+      HALog.log(this, HALog.BASIC, "Schema change on database '%s' refused: %d commit(s) still in progress after %dms%s", getName(),
+          left, waited, interrupted ? " (interrupted)" : "");
+      throw new NeedRetryException("Database '" + getName() + "' still has " + left + " transaction(s) being committed on the leader "
+          + (interrupted ? "and the wait for them was interrupted" : "after waiting " + waited + " ms for them")
+          + ", so a schema change could miss their records. Nothing was changed. Please retry");
     }
   }
 

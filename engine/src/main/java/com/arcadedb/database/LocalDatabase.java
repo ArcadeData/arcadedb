@@ -450,11 +450,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   protected void open() {
-    if (!new File(databasePath).exists())
+    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE RULE DatabaseFactory.exists() AND create() APPLY TOO (ISSUE #14365): A
+    // READ-WRITE OPEN OF IT USED TO SUCCEED AND WRITE A DICTIONARY, A WAL AND A LOCK FILE INTO WHATEVER DIRECTORY THE PATH NAMED, AN
+    // EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE, AND A READ_ONLY OPEN FAILED ON THE MISSING DICTIONARY WITH A
+    // DatabaseMetadataException INSTEAD OF SAYING THAT NO DATABASE IS THERE
+    final File databaseDirectory = new File(databasePath);
+    if (!DatabaseFactory.holdsDatabase(databaseDirectory))
       // The narrower type, not the generic DatabaseOperationException: "you named a database that is not here" is
       // permanent and the caller's, and a protocol that can say so - HTTP's 404, Bolt's DatabaseNotFound - could
       // otherwise tell it apart only by matching on this message's wording (issue #7874).
-      throw new DatabaseNotFoundException("Database '" + databasePath + "' does not exist");
+      throw new DatabaseNotFoundException(
+          "Database '" + databasePath + "' does not exist" + (databaseDirectory.exists() ? ": the directory holds no database" : ""));
 
     if (configurationFile.exists()) {
       try {
@@ -488,8 +494,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   protected void create() {
     final File databaseDirectory = new File(databasePath);
-    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists() || new File(databaseDirectory,
-        LocalSchema.SCHEMA_PREV_FILE_NAME).exists())
+    if (DatabaseFactory.holdsDatabase(databaseDirectory))
       throw new DatabaseOperationException("Database '" + databasePath + "' already exists");
 
     if (!databaseDirectory.exists() && !databaseDirectory.mkdirs())
@@ -1333,7 +1338,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // need not write at all - BACKUP DATABASE, LOAD CSV, running a polyglot script - and whatever one of them does
     // write (IMPORT DATABASE, JS function and trigger definitions, a script's own transaction) reaches a commit,
     // recordFileChanges() or an UPDATE_SCHEMA check as well, each of which is refused.
-    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY)
+    // BACKUP_DATABASE is exempt for the same reason: a backup writes nothing to the database.
+    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY
+        && access != SecurityDatabaseUser.DATABASE_ACCESS.BACKUP_DATABASE)
       checkWritesAccepted();
 
     if (security == null)
@@ -2524,7 +2531,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       if (!indexes.isEmpty()) {
         // UPDATE THE INDEXES TOO
-        final Document originalRecord = getOriginalDocument(record);
+        final Document original = getOriginalDocument(record);
+        // #15897: AN EXTERNAL VALUE IS OVERWRITTEN IN ITS SLOT BY THE WRITE BELOW, SO THE ONE THE INDEX HOLDS IS READ BEFORE IT
+        final Document originalRecord =
+            DocumentIndexer.isAnyIndexed(indexes, serializer.findExistingExternalRids(this, original).keySet()) ?
+                DocumentIndexer.withValuesLoaded(original) :
+                original;
 
         schema.getBucketById(record.getIdentity().getBucketId()).updateRecord(record, discardRecordAfter);
 
@@ -2992,6 +3004,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             externalBucket.retractRecord(extRid);
           else
             externalBucket.deleteRecord(extRid);
+          getTransaction().trackExternalValueWrite(extRid);
         } catch (final RuntimeException e) {
           // A retraction takes back as many external records as it can, so one failure does not strand the others
           if (!retract)

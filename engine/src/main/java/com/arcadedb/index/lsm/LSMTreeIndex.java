@@ -1165,8 +1165,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    putConverted(convertKeys(keys), rids);
+  }
 
+  private void putConverted(final Object[] convertedKeys, final RID[] rids) {
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
       // KEY ADDED AT COMMIT TIME (IN A LOCK)
       final TransactionContext tx = getDatabase().getTransaction();
@@ -1592,7 +1594,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
       db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
-        db.getIndexer().addToIndex(LSMTreeIndex.this, record.getIdentity(), source);
+        // what DocumentIndexer#addToIndex and put() do, with the keys converted as the ones of a stored record (issue #15035). The
+        // isMaintainedInTransaction guard of addToIndex only turns away a COLUMNAR index, which this class never is
+        final RID rid = record.getIdentity();
+        db.getIndexer().forEachIndexKey(LSMTreeIndex.this, source, keys -> {
+          checkIsValid();
+          putConverted(normalizeKeysForBulkBuild(keys, rid), new RID[] { rid });
+        });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(LSMTreeIndex.this, record.getIdentity());
 
@@ -1631,8 +1639,14 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return total.get();
   }
 
-  Object[] normalizeKeysForBulkBuild(final Object[] keys) {
-    return convertKeys(keys);
+  /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
+  Object[] normalizeKeysForBulkBuild(final Object[] keys, final RID rid) {
+    try {
+      return convertKeys(keys);
+    } catch (final IllegalArgumentException e) {
+      // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
+      throw IndexInternal.unreadableStoredKey(this, rid, e);
+    }
   }
 
   @Override

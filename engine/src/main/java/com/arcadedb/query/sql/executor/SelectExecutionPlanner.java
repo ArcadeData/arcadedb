@@ -2597,10 +2597,7 @@ public class SelectExecutionPlanner {
   private void handleIndexAsTarget(final SelectExecutionPlan result, final QueryPlanningInfo info,
       final IndexIdentifier indexIdentifier, final Set<String> filterClusters, final CommandContext context) {
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = indexTarget(indexName, context);
 
     List<Integer> filterClusterIds = null;
     if (filterClusters != null)
@@ -2648,20 +2645,40 @@ public class SelectExecutionPlanner {
       break;
     case VALUES:
     case VALUESASC:
-      if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-      }
+      checkIteratesOnValues(index, indexName);
       result.chain(new FetchFromIndexValuesStep(index, true, context));
       result.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       break;
     case VALUESDESC:
-      if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-      }
+      checkIteratesOnValues(index, indexName);
       result.chain(new FetchFromIndexValuesStep(index, false, context));
       result.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
       break;
     }
+  }
+
+  /**
+   * The index an {@code index:}, {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} target names, for the
+   * SELECT, DELETE and TRAVERSE planners. An index that cannot be read as a target at all (the index of one bucket of a hash,
+   * full-text, geospatial or vector index, named directly) is the statement's error, refused as such instead of failing a cast
+   * (issue #15030).
+   */
+  static RangeIndex indexTarget(final String indexName, final CommandContext context) {
+    final Index index = context.getDatabase().getSchema().getIndexByName(indexName);
+    if (index == null)
+      throw new SchemaException("Index not found: " + indexName);
+    if (index instanceof RangeIndex rangeIndex)
+      return rangeIndex;
+    throw new CommandSemanticException("Index " + indexName + " cannot be used as a target: it does not allow iteration");
+  }
+
+  /**
+   * The {@code indexvalues*:} targets walk the whole index in key order, which only an ordered index can do: any other is refused
+   * as the statement's error (a 400 over HTTP), the same way by every planner (issue #15030).
+   */
+  static void checkIteratesOnValues(final RangeIndex index, final String indexName) {
+    if (!index.supportsOrderedIterations())
+      throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {
