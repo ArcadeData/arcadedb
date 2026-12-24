@@ -303,15 +303,87 @@ public class JSONObject implements Map<String, Object> {
   /**
    * Returns the long value of the property with the given name.
    *
-   * @throws JSONException if the property is not found or is null.
+   * @throws JSONException if the property is not found, is null, is not a number, or is a number outside the {@code long} range.
    */
   public long getLong(final String name) {
     final JsonElement value = getNotNullElement(name);
     try {
-      return value.getAsNumber().longValue();
+      return toLong(value.getAsNumber());
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(name, "long", value, e);
     }
+  }
+
+  // THE LIMITS GSON'S OWN LazilyParsedNumber.longValue() HELD A TOKEN TO BEFORE IT BECAME A BigDecimal: KEPT, SO THAT WHAT WAS REFUSED STILL IS
+  private static final int    MAX_LONG_TOKEN_LENGTH = 10_000;
+  private static final int    MAX_LONG_TOKEN_SCALE  = 10_000;
+  // 2^63 IS EXACT AS A double, Long.MAX_VALUE IS NOT (IT ROUNDS UP TO 2^63): THE UPPER BOUND IS THEREFORE EXCLUSIVE
+  private static final double TWO_TO_THE_63         = 0x1p63;
+  // A long HAS AT MOST 19 DIGITS
+  private static final int    MAX_LONG_DIGITS       = 19;
+
+  /**
+   * The long a number stands for. A number outside the long range is refused: {@code Number.longValue()} keeps the low 64 bits of a
+   * number token ({@code 18446744073709551617} would be read as {@code 1}, {@code 9223372036854775808} as {@code Long.MIN_VALUE})
+   * and pins a double to the nearest bound, so a caller that bounds the value it read (a timeout, an expiry) would take the wrapped
+   * value for one that is in range (issue #15573). A fraction is truncated toward zero, as before.
+   * <p>
+   * Decided on the digits, not through a double: next to a bound a double is too coarse ({@code 9223372036854775807.5} rounds to
+   * 2^63 and still truncates to {@code Long.MAX_VALUE}). And without expanding an exponent: {@code 1e999999999} is a few bytes
+   * that stand for a gigabyte of digits.
+   *
+   * @throws NumberFormatException when the number is NaN, infinite, outside the long range or not a number at all
+   */
+  static long toLong(final Number number) {
+    if (number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte)
+      return number.longValue();
+
+    if (number instanceof Double || number instanceof Float) {
+      final double value = number.doubleValue();
+      // NaN FAILS BOTH COMPARISONS. THE CAST TRUNCATES TOWARD ZERO
+      if (!(value >= -TWO_TO_THE_63 && value < TWO_TO_THE_63))
+        throw new NumberFormatException("The number is outside the long range");
+      return (long) value;
+    }
+
+    if (number instanceof BigInteger integer)
+      return toLong(integer);
+
+    if (number instanceof BigDecimal decimal)
+      return toLong(decimal);
+
+    // A JSON NUMBER TOKEN (GSON'S LazilyParsedNumber), THE TEXT OF A STRING VALUE, OR ANY OTHER Number: ITS TEXT DECIDES
+    final String token = number.toString();
+    try {
+      return Long.parseLong(token);
+    } catch (final NumberFormatException e) {
+      // A FRACTION, AN EXPONENT OR A NUMBER BEYOND THE LONG RANGE
+      if (token.length() > MAX_LONG_TOKEN_LENGTH)
+        throw new NumberFormatException("The number token is too long: " + token.length() + " characters");
+      final BigDecimal decimal = new BigDecimal(token);
+      if (Math.abs((long) decimal.scale()) >= MAX_LONG_TOKEN_SCALE)
+        throw new NumberFormatException("The number has an unsupported scale: " + decimal.scale());
+      return toLong(decimal);
+    }
+  }
+
+  private static long toLong(final BigInteger integer) {
+    // A long HOLDS 63 BITS BESIDES THE SIGN, Long.MIN_VALUE INCLUDED (bitLength() OF -2^63 IS 63)
+    if (integer.bitLength() > 63)
+      throw new NumberFormatException("The number is outside the long range");
+    return integer.longValue();
+  }
+
+  private static long toLong(final BigDecimal decimal) {
+    // THE NUMBER OF DIGITS BEFORE THE DECIMAL POINT, KNOWN FROM THE SCALE ALONE: NOTHING IS EXPANDED TO DECIDE THE TWO CASES BELOW
+    final long integerDigits = (long) decimal.precision() - decimal.scale();
+    if (decimal.signum() == 0 || integerDigits <= 0)
+      // SMALLER THAN ONE: TRUNCATED TO ZERO
+      return 0L;
+    if (integerDigits > MAX_LONG_DIGITS)
+      throw new NumberFormatException("The number is outside the long range");
+    // AT MOST 19 DIGITS ARE LEFT: THE FRACTION IS DROPPED (TOWARD ZERO) AND THE REST COMPARED WITH THE BOUNDS EXACTLY
+    return toLong(decimal.toBigInteger());
   }
 
   /**

@@ -508,11 +508,14 @@ public class EdgeLinkedList {
 
   public void add(final RID edgeRID, final RID vertexRID) {
     final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: whichever way this append is committed, the vertex must not have been deleted meanwhile
+      tx.noteEdgeListOwner(vertex.getIdentity());
     if (lastSegment.add(edgeRID, vertexRID)) {
       database.updateRecord(lastSegment);
       // Record the in-chunk append as commutative: at commit, a page-version conflict on this chunk caused only
       // by concurrent appends can be resolved by replaying the append instead of retrying the whole transaction.
-      final TransactionContext tx = database.getTransactionIfExists();
       if (tx != null)
         tx.trackEdgeAppend(lastSegment.getIdentity(), edgeRID, vertexRID, vertex.getIdentity(), direction == Vertex.DIRECTION.OUT);
     } else {
@@ -552,6 +555,10 @@ public class EdgeLinkedList {
     final Set<Record> recordsToUpdate = new HashSet<>();
 
     final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null)
+      // #15840: see add()
+      tx.noteEdgeListOwner(vertex.getIdentity());
 
     Vertex currentVertex = vertex;
 
@@ -600,7 +607,6 @@ public class EdgeLinkedList {
     // addAll batches its updateRecord calls and does not register individual appends: every touched segment is
     // written as a rewrite, excluding its page from the append-merge so a concurrent-append rebase can never lose these
     // edges.
-    final TransactionContext tx = database.getTransactionIfExists();
     for (final Record r : recordsToUpdate) {
       // A vertex is in the set for its head pointer only: its own bookkeeping, which no listener hears (issue #10207)
       if (r instanceof MutableVertex)

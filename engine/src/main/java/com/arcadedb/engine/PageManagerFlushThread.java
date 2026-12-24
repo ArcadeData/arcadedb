@@ -200,10 +200,8 @@ public class PageManagerFlushThread extends Thread {
   private final        ConcurrentHashMap<PageId, long[]>          syncWrittenVersions = new ConcurrentHashMap<>();
   // Flush cycles completed by run(): see syncWrittenVersions
   private volatile     long                                       flushCycles         = 0;
-  // How long run() waits on an empty queue: the longest an idle thread takes to end its flush cycle
-  static final         long                                       IDLE_POLL_MILLIS    = 1_000L;
-  // Threads in waitForTheCycleInProgressUntil
-  private final        AtomicInteger                              cycleWaiters        = new AtomicInteger();
+  // How long run() waits on an empty queue
+  private static final long                                       IDLE_POLL_MILLIS    = 1_000L;
 
   /**
    * Maximum bytes of dirty pages that may sit deferred (in {@link #deferredByDatabase}) while flushing is
@@ -287,6 +285,32 @@ public class PageManagerFlushThread extends Thread {
   final ConcurrentHashMap<BasicDatabase, AtomicLong> flushedPagesPerDatabase = new ConcurrentHashMap<>();
 
   /**
+   * Per database, the batches that entered {@link #queue} and the ones this thread is done with (issue #15871). {@link #pageIndex} counts
+   * the pages still to write, but a synchronous write takes its page out of that count while the batch being written still holds a copy
+   * of it: only the end of that batch tells that nothing of it is written any more. Read through the entry a batch carries, for the
+   * reason {@link #flushedPagesPerDatabase} is, and dropped with it by {@link #removeAllPagesOfDatabase(Database, boolean)}.
+   */
+  private final ConcurrentHashMap<BasicDatabase, BatchProgress> batchProgressPerDatabase = new ConcurrentHashMap<>();
+
+  /** How many times {@link #waitBatchesInTheQueue} looks again at once before it parks: the end of a batch follows its last page closely. */
+  private final static int BATCH_END_SPINS = 1_000;
+
+  /** The batches of one database that entered the queue, and the ones that left the pipeline. */
+  private static final class BatchProgress {
+    final AtomicLong    offered = new AtomicLong();
+    final AtomicLong    done    = new AtomicLong();
+    final AtomicInteger waiters = new AtomicInteger();
+
+    void batchDone() {
+      done.incrementAndGet();
+      if (waiters.get() > 0)
+        synchronized (this) {
+          notifyAll();
+        }
+    }
+  }
+
+  /**
    * Running total of bytes currently deferred across all suspended databases. Package-private so the white-box
    * regression test for issue #4728 can assert the backlog stays bounded.
    * <p>
@@ -363,6 +387,8 @@ public class PageManagerFlushThread extends Thread {
      * Plain field, no volatile, on the same happens-before as {@link #slotCharged}.
      */
     private AtomicLong flushProgress;
+    /** The {@link #batchProgressPerDatabase} entry this batch is counted in, captured with {@link #flushProgress}. */
+    private BatchProgress batchProgress;
 
     public PagesToFlush(final List<MutablePage> pages) {
       // removeAllPagesOfDatabase()/removePagesOfFileFromBatch() mutate this list (clear()/it.remove()) when a
@@ -510,6 +536,8 @@ public class PageManagerFlushThread extends Thread {
       // entry eagerly rather than on the database's first bounded wait keeps it exactly as bounded as it was (one
       // per open database, dropped by removeAllPagesOfDatabase) and lets the flush loop stop looking it up per page.
       batch.flushProgress = flushedPagesPerDatabase.computeIfAbsent(batch.database, k -> new AtomicLong());
+      batch.batchProgress = batchProgressPerDatabase.computeIfAbsent(batch.database, k -> new BatchProgress());
+      batch.batchProgress.offered.incrementAndGet();
       if (!slotHeld)
         batch.slotCharged.incrementAndGet();
     }
@@ -727,11 +755,13 @@ public class PageManagerFlushThread extends Thread {
   }
 
   /**
-   * Waits until all the pages of a database are flushed to disk.
+   * Waits until all the pages of a database are flushed to disk, and nothing queued before that writes to its files any more.
    * <p>
    * Uses the {@link #pageIndex} as the authoritative source of truth for pending pages. Entries are added to
    * pageIndex BEFORE enqueueing and removed AFTER flushing each page, so checking pageIndex is race-free unlike
-   * checking queue + nextPagesToFlush separately.
+   * checking queue + nextPagesToFlush separately. It does not count a copy a synchronous write took out while this thread was writing its
+   * batch (see {@link #detachCopiesSupersededBy}): the newer image is on disk, but the write of the copy could still be to come, and raise
+   * the page count of a file rolled back, moved or dropped since. So the batches in the pipeline are waited for next (issue #15871).
    *
    * @return {@code true} when every page of the database reached the disk, {@code false} when the wait gave
    *     up: either interrupted, or no flush PROGRESS was observed for {@code arcadedb.flushAllPagesTimeout}
@@ -750,7 +780,7 @@ public class PageManagerFlushThread extends Thread {
       final int pending = pageIndex.pendingOf(database);
 
       if (pending <= 0)
-        return true;
+        return waitBatchesInTheQueue(database, timeoutMs);
 
       final long now = System.currentTimeMillis();
       final long flushed = flushedCounter.get();
@@ -781,6 +811,64 @@ public class PageManagerFlushThread extends Thread {
         return false;
       }
     }
+  }
+
+  /**
+   * Waits until this thread is done with the batches of the database that are in the queue, or were taken from it, at the call. The ones
+   * queued later are not waited for: the queue is FIFO. A deferred batch is done with, its pages stay in {@link #pageIndex}.
+   *
+   * @return {@code false} when interrupted, or when no batch ended for {@code timeoutMs} (0 to wait without a bound)
+   */
+  private boolean waitBatchesInTheQueue(final Database database, final long timeoutMs) {
+    final BatchProgress progress = batchProgressPerDatabase.get(database);
+    if (progress == null)
+      return true;
+
+    final long target = progress.offered.get();
+    for (int i = 0; i < BATCH_END_SPINS; i++) {
+      if (progress.done.get() >= target)
+        return true;
+      Thread.onSpinWait();
+    }
+
+    long lastDone = progress.done.get();
+    long lastProgressAt = System.currentTimeMillis();
+    progress.waiters.incrementAndGet();
+    try {
+      // A thread that is not running writes nothing
+      while (isAlive()) {
+        final long done;
+        synchronized (progress) {
+          done = progress.done.get();
+          if (done >= target)
+            return true;
+          if (done == lastDone)
+            progress.wait(flushWaitPollMillis);
+        }
+        final long now = System.currentTimeMillis();
+        if (done > lastDone) {
+          lastDone = done;
+          lastProgressAt = now;
+        } else if (timeoutMs > 0 && now - lastProgressAt > timeoutMs && progress.done.get() == lastDone) {
+          LogManager.instance().log(this, Level.SEVERE,
+              "No flush progress for %d ms with a batch of pages of database '%s' still being written: giving up the wait", null, timeoutMs,
+              database.getName());
+          return false;
+        }
+      }
+      return true;
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } finally {
+      progress.waiters.decrementAndGet();
+    }
+  }
+
+  /** Whether a thread waits for the end of a batch of the database (see {@link #waitBatchesInTheQueue}), for tests. */
+  public boolean isABatchWaitedFor(final Database database) {
+    final BatchProgress progress = batchProgressPerDatabase.get(database);
+    return progress != null && progress.waiters.get() > 0;
   }
 
   protected void flushPagesFromQueueToDisk(final Database database, final long timeout) throws InterruptedException, IOException {
@@ -1006,6 +1094,8 @@ public class PageManagerFlushThread extends Thread {
         }
       } finally {
         nextPagesToFlush.set(null);
+        if (pagesToFlush.batchProgress != null)
+          pagesToFlush.batchProgress.batchDone();
       }
     }
   }
@@ -1211,43 +1301,6 @@ public class PageManagerFlushThread extends Thread {
       suspended.merge(database, 1, Integer::sum);
       return true;
     }
-  }
-
-  /** The number of flush cycles ended so far, for tests. */
-  long getFlushCycles() {
-    return flushCycles;
-  }
-
-  /**
-   * Waits for the end of the flush cycle in progress (issue #14339). The copies a synchronous write could not take out of the pipeline,
-   * the ones of the batch being written or polled and not yet published (see {@link #detachCopiesSupersededBy}), belong to that cycle at
-   * the latest, and they are written without being counted as pending: {@link #waitAllPagesOfDatabaseAreFlushed} can return before one
-   * of them is on disk and has raised the page count of its file.
-   * <p>
-   * Only the end of the cycle tells: a thread waiting on the queue looks the same as one the poll has just handed a batch it has not
-   * published yet. An idle thread ends its cycle within the poll timeout (one second), which the rare caller, a compaction that gives
-   * up, can afford.
-   *
-   * @return {@code false} when the deadline came first
-   */
-  boolean waitForTheCycleInProgressUntil(final long deadlineMillis) throws InterruptedException {
-    final long cycle = flushCycles;
-    cycleWaiters.incrementAndGet();
-    try {
-      while (flushCycles == cycle && isAlive()) {
-        if (System.currentTimeMillis() >= deadlineMillis)
-          return false;
-        Thread.sleep(1);
-      }
-      return true;
-    } finally {
-      cycleWaiters.decrementAndGet();
-    }
-  }
-
-  /** Whether a thread waits for the end of the flush cycle in progress (see {@link #waitForTheCycleInProgressUntil}), for tests. */
-  public boolean isACycleWaitedFor() {
-    return cycleWaiters.get() > 0;
   }
 
   public void waitForCurrentFlushToComplete(final Database database) throws InterruptedException {
@@ -2098,7 +2151,8 @@ public class PageManagerFlushThread extends Thread {
         // is gone and, since databases compare by PATH, a database reopened at the same path in the meantime would
         // be the one that resolved. Removing it here is what makes that window not exist rather than merely
         // survivable (issue #6281 review, round 9; the slot it held goes with the budget dropped below).
-        queue.remove(pagesToFlush);
+        if (queue.remove(pagesToFlush) && pagesToFlush.batchProgress != null)
+          pagesToFlush.batchProgress.batchDone();
       }
 
     // Also clean index entries for pages currently being flushed, and forget the database's pending count with them
@@ -2130,6 +2184,7 @@ public class PageManagerFlushThread extends Thread {
     suspendLocks.remove(database);
     replayDrainLocks.remove(database);
     flushedPagesPerDatabase.remove(database);
+    batchProgressPerDatabase.remove(database);
     // Its pipeline budget goes with the rest of its bookkeeping (#6281). Batches of this database may still be in the
     // queue - emptied above, but still there - and will be polled after this: releaseSlotOfPolledBatch finds no entry
     // and does nothing, which is the right answer for a budget that no longer exists. Dropping it here is what keeps

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
@@ -26,6 +27,8 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -1331,6 +1334,299 @@ class GuardedWriteConcurrentCommitTest {
      */
     private boolean runWithConcurrentCommit(final String concurrentCommand, final Runnable body) {
       final AtomicReference<Throwable> concurrentFailure = armConcurrentCommit(concurrentCommand);
+      try {
+        database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+        body.run();
+        database.commit();
+        return true;
+      } catch (final RuntimeException e) {
+        // a query engine may report the conflict wrapped in its own exception
+        for (Throwable t = e; t != null; t = t.getCause())
+          if (t instanceof ConcurrentModificationException)
+            return false;
+        throw e;
+      } finally {
+        if (database.isTransactionActive())
+          database.rollback();
+        assertThat(Race.PENDING.get()).as("the concurrent commit must have been interleaved").isNull();
+        assertThat(concurrentFailure.get()).isNull();
+      }
+    }
+  }
+
+  /**
+   * Issue #15831: a clause that creates or deletes a relationship of the matched node takes the node for update before the guarded
+   * write runs (its edge-list head is on the node's record), and the write then took it for its own copy, which no concurrent commit
+   * can have changed, and did not evaluate the predicates again: two concurrent claims through
+   * {@code MATCH (r) WHERE r.claimed IS NULL MERGE (r)-[:E]->(:H) ON CREATE SET r.claimed = $who} both committed.
+   * <p>
+   * Same harness as {@link GuardedWriteShapesRace}. Every shape runs on a node found by its unique index and by a scan.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Timeout(value = 5, unit = TimeUnit.MINUTES) // a hang detector, not a latency bound
+  @Nested
+  class GuardedWriteAfterRelationshipWriteRace extends TestHelper {
+    private static final String CONCURRENT_CLAIM = "UPDATE R SET claimed = 'A' WHERE k = 'r0' AND claimed IS NULL";
+    private static final String GUARD            = " WHERE r.claimed IS NULL AND race15831.interleave(r) ";
+
+    @Override
+    protected void beginTest() {
+      database.command("sqlscript", "CREATE VERTEX TYPE R; CREATE PROPERTY R.k STRING; CREATE INDEX ON R (k) UNIQUE; "
+          + "CREATE VERTEX TYPE H; CREATE EDGE TYPE E; CREATE EDGE TYPE F");
+      database.transaction(() -> database.command("opencypher", "CREATE (:R {k: 'r0', s: 'r0', n: 0}), (:R {k: 'r1', s: 'r1', n: 0}), "
+          + "(:H {k: 'h0'})").close());
+      try {
+        database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("race15831", Race.class));
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    @Override
+    protected void endTest() {
+      Race.PENDING.set(null);
+      database.getSchema().unregisterFunctionLibrary("race15831");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // the reported shape, the node as the source and as the target of the relationship
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B'",
+        "MERGE (r)<-[:E]-(:H {k: 'z'}) ON CREATE SET r.claimed = 'B'",
+        "MERGE (r)-[:E]->(r) ON CREATE SET r.claimed = 'B'",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r += {claimed: 'B'}",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET (CASE WHEN true THEN r END).claimed = 'B'",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r:Claimed",
+        "MERGE (r)-[e:E]->(:H {k: 'z'}) ON CREATE SET e.x = 1, r.claimed = 'B'",
+        "MATCH (h:H {k: 'h0'}) MERGE (r)-[:E]->(h) ON CREATE SET r.claimed = 'B'",
+        // the write in a clause of its own
+        "MERGE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'",
+        "CREATE (r)<-[:E]-(:H {k: 'z'}) SET r.claimed = 'B'",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) SET r:Claimed",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) WITH r SET r.claimed = 'B'",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) WITH r AS x SET x.claimed = 'B'",
+        "CREATE (r)-[:E]->(:R {k: 'z'}) SET r.claimed = 'B'",
+        // bodies
+        "FOREACH (i IN [1] | CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B')",
+        "FOREACH (i IN [1] | MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B')",
+        "FOREACH (i IN [1] | CREATE (r)-[:E]->(:H {k: 'z'})) SET r.claimed = 'B'",
+        "CALL (r) { MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B' }",
+        "CALL (r) { CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B' }",
+        // several rows writing the same node
+        "UNWIND [1, 2] AS i MERGE (r)-[:E]->(:H {k: i}) ON CREATE SET r.claimed = 'B'",
+        "UNWIND [1, 2] AS i CREATE (r)-[:E]->(:H {k: i}) SET r.claimed = 'B'" })
+    void claimAfterARelationshipWasCreatedDoesNotOverwriteAConcurrentClaim(final String write) {
+      for (final String match : new String[] { "MATCH (r:R {k: 'r0'})", "MATCH (r:R {s: 'r0'})", "UNWIND ['r0'] AS k MATCH (r:R {k: k})" }) {
+        // the concurrent claim leaves the node without relationships: the statement moves the edge-list head of a node it takes over
+        assertThat(runWithConcurrentCommit(CONCURRENT_CLAIM,
+            () -> database.command("opencypher", match + GUARD + write, Map.of()).close())).as(
+            "refused with a retryable conflict: " + match).isFalse();
+        assertThat(cypherValue("r.claimed")).as(match).isEqualTo("A");
+        assertThat(cypherValue("labels(r)")).as(match).isEqualTo(List.of("R"));
+        assertThat(cypherValue("COUNT { (r)--() }")).as("nothing of the refused statement is left: " + match).isEqualTo(0L);
+
+        // the retry finds the record claimed and writes nothing
+        database.transaction(() -> database.command("opencypher", match + GUARD + write, Map.of()).close());
+        assertThat(cypherValue("r.claimed")).as(match).isEqualTo("A");
+        assertThat(cypherValue("COUNT { (r)--() }")).as(match).isEqualTo(0L);
+
+        // ...and once released, the uncontended statement claims it
+        database.transaction(() -> database.command("opencypher", "MATCH (r:R {k: 'r0'}) REMOVE r.claimed").close());
+        database.transaction(() -> database.command("opencypher", match + GUARD + write, Map.of()).close());
+        if (write.contains("r:Claimed"))
+          assertThat((List<?>) cypherValue("labels(r)")).hasSize(2);
+        else
+          assertThat(cypherValue("r.claimed")).as(match).isEqualTo("B");
+        reset();
+      }
+    }
+
+    /**
+     * The concurrent claim creates a relationship of the node too, as another client running the same statement does: the statement
+     * finds an edge list to append to once it reloaded the node, and keeps no copy of the node.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B'",
+        "MERGE (r)<-[:E]-(:H {k: 'z'}) ON CREATE SET r.claimed = 'B'",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r += {claimed: 'B'}",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET (CASE WHEN true THEN r END).claimed = 'B'",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r:Claimed",
+        "MERGE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'",
+        "CREATE (r)<-[:E]-(:H {k: 'z'}) SET r.claimed = 'B'",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) SET r:Claimed",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) WITH r AS x SET x.claimed = 'B'",
+        "FOREACH (i IN [1] | CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B')",
+        "CALL (r) { MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B' }",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) REMOVE r.n" })
+    void claimAfterARelationshipWasCreatedDoesNotOverwriteAClaimThatCreatedARelationshipToo(final String write) {
+      for (final boolean staleReadCheck : new boolean[] { true, false })
+        for (final String match : new String[] { "MATCH (r:R {k: 'r0'})", "MATCH (r:R {s: 'r0'})" }) {
+          database.getConfiguration().setValue(GlobalConfiguration.TX_STALE_READ_CHECK, staleReadCheck);
+          final boolean committed = runWithConcurrentCommit("opencypher",
+              "MATCH (r:R {k: 'r0'}) SET r.claimed = 'A' CREATE (r)-[:F]->(:H {k: 'y'}) CREATE (r)<-[:F]-(:H {k: 'y'})",
+              () -> database.command("opencypher", match + GUARD + write, Map.of()).close());
+
+          assertThat(committed).as("refused with a retryable conflict: " + match).isFalse();
+          assertThat(cypherValue("r.claimed")).isEqualTo("A");
+          assertThat(((Number) cypherValue("r.n")).intValue()).isZero();
+          assertThat(cypherValue("labels(r)")).isEqualTo(List.of("R"));
+          assertThat(cypherValue("COUNT { (r)-[:E]-() }")).isEqualTo(0L);
+          reset();
+        }
+    }
+
+    /**
+     * The guard: a write whose predicates still hold on what the concurrent commit left is never lost, nor is that commit. The
+     * property write of a node reloaded by an earlier clause may be refused at save (#8610): its retry builds on the commit.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.n = r.n + 1",
+        "MERGE (r)<-[:E]-(:H {k: 'z'}) ON CREATE SET r.n = r.n + 1",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) SET r.n = r.n + 1",
+        "CREATE (r)-[:E]->(:H {k: 'z'}) WITH r AS x SET x.n = x.n + 1",
+        "FOREACH (i IN [1] | CREATE (r)-[:E]->(:H {k: 'z'}) SET r.n = r.n + 1)",
+        "CALL (r) { MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.n = r.n + 1 }" })
+    void writeAfterARelationshipWasCreatedBuildsOnAConcurrentCommitThatKeepsThePredicates(final String write) {
+      final Runnable statement = () -> database.command("opencypher", "MATCH (r:R {k: 'r0'})" + GUARD + write, Map.of()).close();
+      if (!runWithConcurrentCommit("UPDATE R SET n = 5 WHERE k = 'r0'", statement))
+        database.transaction(statement::run);
+
+      assertThat(((Number) cypherValue("r.n")).intValue()).isEqualTo(6);
+      assertThat(cypherValue("COUNT { (r)--() }")).isEqualTo(1L);
+    }
+
+    /** The relationship is written through a second read of the node, made after the concurrent commit: nothing marks that one stale. */
+    @ParameterizedTest
+    @ValueSource(strings = { "CREATE (x)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'", "CREATE (x)-[:E]->(:H {k: 'z'}) SET r:Claimed",
+        "MERGE (x)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B'", "CREATE (x)-[:E]->(:H {k: 'z'}) REMOVE r.n",
+        "CREATE (x)-[:E]->(:H {k: 'z'}) WITH r ORDER BY r.k SET r.claimed = 'B'" })
+    void claimAfterARelationshipWasCreatedThroughALaterReadOfTheNodeDoesNotOverwriteAConcurrentClaim(final String write) {
+      for (final String claim : new String[] { "MATCH (r:R {k: 'r0'}) SET r.claimed = 'A'",
+          "MATCH (r:R {k: 'r0'}) SET r.claimed = 'A' CREATE (r)-[:F]->(:H {k: 'y'})" }) {
+        final boolean committed = runWithConcurrentCommit("opencypher", claim,
+            () -> database.command("opencypher", "MATCH (r:R {k: 'r0'})" + GUARD + "WITH r MATCH (x:R {k: 'r0'}) " + write, Map.of()).close());
+
+        assertThat(committed).as("refused with a retryable conflict: " + claim).isFalse();
+        assertThat(cypherValue("r.claimed")).isEqualTo("A");
+        assertThat(cypherValue("labels(r)")).isEqualTo(List.of("R"));
+        reset();
+      }
+    }
+
+    /** What the statement itself wrote never unselects a node it matched, whatever the predicate reads. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "MATCH (r:R {k: 'r0'}) WHERE r.claimed IS NULL UNWIND [1, 2, 3] AS i CREATE (r)-[:E]->(:H {k: i}) SET r.claimed = 'B'",
+        "MATCH (r:R {k: 'r0'}) WHERE r.claimed IS NULL UNWIND [1, 2, 3] AS i MERGE (r)-[:E]->(:H {k: i}) ON CREATE SET r.claimed = 'B'",
+        "MATCH (r:R {k: 'r0'}) WHERE r.claimed IS NULL SET r.claimed = 'X' CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'",
+        "MATCH (r:R {k: 'r0'}) WHERE NOT (r)-[:E]->() CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'",
+        "MATCH (r:R {k: 'r0'}) WHERE NOT (r)-[:E]->() MERGE (r)-[:E]->(:H {k: 'z'}) ON CREATE SET r.claimed = 'B'",
+        "MATCH (r:R) WHERE r.k = 'r0' AND COUNT { (r)-[:E]->() } = 0 CREATE (r)-[:E]->(:H {k: 'z'}) SET r.claimed = 'B'" })
+    void ownWritesOfTheStatementDoNotUnselectTheNode(final String statement) {
+      database.transaction(() -> database.command("opencypher", statement, Map.of()).close(), false, 1);
+
+      assertThat(cypherValue("r.claimed")).isEqualTo("B");
+    }
+
+    /** Deleting a relationship of the node rewrites the node's edge-list head too. */
+    @ParameterizedTest
+    @ValueSource(strings = { "DELETE e SET r.claimed = 'B'", "DELETE e SET r:Claimed", "DELETE e WITH r SET r.claimed = 'B'",
+        "DELETE e CREATE (r)-[:F]->(:H {k: 'z'}) SET r.claimed = 'B'", "FOREACH (x IN [e] | DELETE x) SET r.claimed = 'B'" })
+    void claimAfterARelationshipWasDeletedDoesNotOverwriteAConcurrentClaim(final String write) {
+      database.transaction(() -> database.command("opencypher", "MATCH (r:R {k: 'r0'}), (h:H {k: 'h0'}) CREATE (r)-[:E]->(h)").close());
+
+      for (final String claim : new String[] { "MATCH (r:R {k: 'r0'}) SET r.claimed = 'A'",
+          "MATCH (r:R {k: 'r0'}) SET r.claimed = 'A' CREATE (r)-[:F]->(:H {k: 'y'})",
+          "MATCH (r:R {k: 'r0'}) SET r.claimed = 'A' CREATE (r)<-[:F]-(:H {k: 'y'})" }) {
+        final boolean committed = runWithConcurrentCommit("opencypher", claim,
+            () -> database.command("opencypher", "MATCH (r:R {k: 'r0'})-[e:E]->(h)" + GUARD + write, Map.of()).close());
+
+        assertThat(committed).as("refused with a retryable conflict: " + claim).isFalse();
+        assertThat(cypherValue("r.claimed")).isEqualTo("A");
+        assertThat(cypherValue("labels(r)")).isEqualTo(List.of("R"));
+        assertThat(cypherValue("COUNT { (r)-[:E]-() }")).isEqualTo(1L);
+        database.transaction(() -> database.command("opencypher", "MATCH (r:R {k: 'r0'}) REMOVE r.claimed").close());
+      }
+    }
+
+    /** A lease released by a REMOVE behind a relationship write is checked as the one of a SET. */
+    @Test
+    void removeAfterARelationshipWasCreatedDoesNotReleaseALeaseTakenOver() {
+      database.transaction(() -> database.command("sql", "UPDATE R SET owner = 'B' WHERE k = 'r0'").close());
+
+      final boolean committed = runWithConcurrentCommit("UPDATE R SET owner = 'A' WHERE k = 'r0'", () -> database.command("opencypher",
+          "MATCH (r:R {k: 'r0'}) WHERE r.owner = 'B' AND race15831.interleave(r) CREATE (r)-[:E]->(:H {k: 'z'}) REMOVE r.owner",
+          Map.of()).close());
+
+      assertThat(committed).as("refused with a retryable conflict").isFalse();
+      assertThat(cypherValue("r.owner")).isEqualTo("A");
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /** Called after the read that selected the record: runs the armed concurrent commit, once, and answers true. */
+    public static class Race {
+      static final AtomicReference<Runnable> PENDING = new AtomicReference<>();
+
+      public static boolean interleave(final Object row) {
+        final Runnable commit = PENDING.getAndSet(null);
+        if (commit != null)
+          commit.run();
+        return true;
+      }
+    }
+
+    private void reset() {
+      database.transaction(() -> {
+        database.command("opencypher", "MATCH (n) DETACH DELETE n").close();
+        database.command("opencypher", "CREATE (:R {k: 'r0', s: 'r0', n: 0}), (:R {k: 'r1', s: 'r1', n: 0}), (:H {k: 'h0'})").close();
+      });
+    }
+
+    private Object cypherValue(final String expression) {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (r {k: 'r0'}) RETURN " + expression + " AS value")) {
+        return rs.next().getProperty("value");
+      }
+    }
+
+    /** The next call of {@code race15831.interleave} commits {@code concurrentCommand} from another thread and waits for it. */
+    private AtomicReference<Throwable> armConcurrentCommit(final String language, final String concurrentCommand) {
+      final AtomicReference<Throwable> concurrentFailure = new AtomicReference<>();
+      Race.PENDING.set(() -> {
+        final Thread concurrent = new Thread(() -> {
+          try {
+            database.transaction(() -> database.command(language, concurrentCommand).close());
+          } catch (final Throwable t) {
+            concurrentFailure.set(t);
+          }
+        });
+        concurrent.start();
+        try {
+          concurrent.join();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      return concurrentFailure;
+    }
+
+    /**
+     * Runs {@code body} in a READ_COMMITTED transaction, with {@code concurrentCommand} committed from another thread when the body
+     * calls {@code race15831.interleave}.
+     *
+     * @return whether the transaction committed; false when it was refused with a retryable conflict
+     */
+    private boolean runWithConcurrentCommit(final String concurrentCommand, final Runnable body) {
+      return runWithConcurrentCommit("sql", concurrentCommand, body);
+    }
+
+    private boolean runWithConcurrentCommit(final String language, final String concurrentCommand, final Runnable body) {
+      final AtomicReference<Throwable> concurrentFailure = armConcurrentCommit(language, concurrentCommand);
       try {
         database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
         body.run();

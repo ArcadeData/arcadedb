@@ -136,4 +136,50 @@ class SchemaSessionTrackerTest {
       tracker.end(ticket, true);
     }
   }
+
+  /** Issue #15257: a publication left with an unknown outcome is waited for until it settles, whatever ticket it came from. */
+  @Test
+  @Timeout(60)
+  void anUnsettledPublicationIsWaitedForUntilItSettles() throws Exception {
+    final SchemaSessionTracker tracker = new SchemaSessionTracker();
+    final Object publication = new Object();
+    assertThat(tracker.unsettledPublications()).isZero();
+    assertThat(tracker.awaitPublicationsSettled(0)).as("nothing to wait for").isTrue();
+
+    tracker.leaveUnsettled(publication);
+    assertThat(tracker.unsettledPublications()).isEqualTo(1);
+    assertThat(tracker.unsettledPublicationList()).containsExactly(publication);
+    assertThat(tracker.awaitPublicationsSettled(20)).as("a wait that times out says so").isFalse();
+
+    final CountDownLatch waiting = new CountDownLatch(1);
+    final CompletableFuture<Boolean> settled = CompletableFuture.supplyAsync(() -> {
+      waiting.countDown();
+      return tracker.awaitPublicationsSettled(60_000L);
+    });
+    assertThat(waiting.await(30, TimeUnit.SECONDS)).isTrue();
+    // Not a latency bound: a stall can only make this more true
+    assertThatThrownBy(() -> settled.get(300, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+
+    assertThat(tracker.settle(new Object())).as("only the recorded publication settles").isFalse();
+    assertThat(tracker.settle(publication)).isTrue();
+    assertThat(settled.get(30, TimeUnit.SECONDS)).isTrue();
+    assertThat(tracker.unsettledPublications()).isZero();
+    assertThat(tracker.settle(publication)).as("settled once").isFalse();
+  }
+
+  @Test
+  void anInterruptedWaitForAPublicationSaysSoAndKeepsTheInterrupt() {
+    final SchemaSessionTracker tracker = new SchemaSessionTracker();
+    final Object publication = new Object();
+    tracker.leaveUnsettled(publication);
+
+    Thread.currentThread().interrupt();
+    try {
+      assertThat(tracker.awaitPublicationsSettled(60_000L)).isFalse();
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      Thread.interrupted();
+      tracker.settle(publication);
+    }
+  }
 }

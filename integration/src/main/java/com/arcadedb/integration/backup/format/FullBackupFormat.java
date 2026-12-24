@@ -462,7 +462,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
       try {
         runHook(afterSchemaCapturedForTesting);
         final Set<Path> leftOut = LocalSchema.droppedFilesNotNamedBy(schemaJsonOf(window), dropsBefore, schema.getPublishedDrops());
-        return new SnapshotImage(window, listSealedStoresOrFail(leftOut), vectorGraphSideFiles);
+        return new SnapshotImage(window, listSealedStoresOrFail(leftOut), vectorGraphSideFiles, leftOut);
       } catch (final RuntimeException | Error e) {
         try {
           window.close();
@@ -490,7 +490,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
         sideFilesHook.run();
 
       for (final PageSnapshot.SnapshotFile file : snapshot.getFiles())
-        if (isArchivedPageFile(file.fileName())) {
+        if (isArchivedPageFile(file.fileName()) && !isLeftOut(file.fileName(), image.leftOut())) {
           final InputStream input;
           if (!isArchivedEmpty(file.fileName()))
             input = snapshot.newInputStream(file.fileId());
@@ -559,7 +559,7 @@ public class FullBackupFormat extends AbstractBackupFormat {
     final Collection<ComponentFile> files = database.getFileManager().getFiles();
 
     for (final ComponentFile file : new ArrayList<>(files))
-      if (file != null && isArchivedPageFile(file.getFileName())) {
+      if (file != null && isArchivedPageFile(file.getFileName()) && !isLeftOut(file.getFileName(), leftOut)) {
         // ALWAYS EMPTY HERE, NEVER WITH ITS SIDE FILES (issue #9917). The proof the snapshot path relies on needs a t0
         // to observe the side files across, and this path has none it can see: the on-disk image is the one frozen
         // when the OUTERMOST flush suspension of this database began, and a backup that joined a suspension another
@@ -774,9 +774,19 @@ public class FullBackupFormat extends AbstractBackupFormat {
    * <p>
    * {@code vectorGraphSideFiles} is the third part of the same observation, taken just BEFORE the window rather than with
    * it (issue #9917): the vector graphs whose side files could vouch for their pages, keyed by the graph's file id.
+   * <p>
+   * {@code leftOut} are the files of dropped types that {@code schema.json} no longer names, see {@link #isLeftOut}.
    */
   private record SnapshotImage(PageSnapshot snapshot, List<ListedSealedStore> sealedFiles,
-                               Map<Integer, LSMVectorIndexGraphSideFiles> vectorGraphSideFiles) {
+                               Map<Integer, LSMVectorIndexGraphSideFiles> vectorGraphSideFiles, Set<Path> leftOut) {
+  }
+
+  /**
+   * Whether a page file is the one of a dropped type that the archived schema no longer names (issue #15871). A READ_ONLY open cannot
+   * finish the deletion a crash interrupted, so it registers such a file as any other.
+   */
+  private boolean isLeftOut(final String fileName, final Set<Path> leftOut) {
+    return !leftOut.isEmpty() && leftOut.contains(Path.of(database.getDatabasePath(), fileName).toAbsolutePath().normalize());
   }
 
   /**

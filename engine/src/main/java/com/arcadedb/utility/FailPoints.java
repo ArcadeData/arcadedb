@@ -79,7 +79,36 @@ public final class FailPoints {
   public static final String SCHEMA_AFTER_DROP_PUBLISHED = "schema.afterDropPublished";
   /** One of the dropped files was deleted, once per file. Not reached by a file whose deletion failed or a snapshot window took over. */
   public static final String SCHEMA_AFTER_FILE_DELETED   = "schema.afterFileDeleted";
+  /**
+   * A schema change frame has started, outermost or nested: an outermost one owns the frame, and the frame has counted its depth and
+   * read the dirty generation it may have to restore, before any other of its state changes (issue #14339). Reached by every frame.
+   */
+  public static final String SCHEMA_FRAME_AFTER_CLAIM    = "schema.frame.afterClaim";
+  /** An index a truncate dropped is about to be created again from its definition, once per definition tried (issue #14339). */
+  public static final String SCHEMA_BEFORE_PENDING_INDEX_REBUILD = "schema.beforePendingIndexRebuild";
+  /**
+   * A batch of the deletes of a TRUNCATE TYPE run outside a transaction has committed, and the next one has not begun (issue #14339).
+   * Once per batch the deletion loop commits, not reached by the commit of the last, partial, batch.
+   */
+  public static final String TRUNCATE_AFTER_BATCH                = "truncate.afterBatch";
+  /** A TRUNCATE TYPE has tried to create again one of the indexes it dropped, once per index, whether the creation succeeded or not. */
+  public static final String TRUNCATE_AFTER_INDEX                = "truncate.afterIndex";
+  /** A TRUNCATE TYPE has read the definitions of the indexes it drops and has not claimed them yet (issue #14339). */
+  public static final String TRUNCATE_BEFORE_CLAIM               = "truncate.beforeClaim";
+  /** A type rename has passed the checks made before its frame and is about to open the frame that moves its files (issue #14339). */
+  public static final String TYPE_RENAME_BEFORE_FRAME            = "type.renameBeforeFrame";
+  /**
+   * A file moved under another name, once per file: a component file, or the sealed file of a TIMESERIES shard (issue #15775). The
+   * schema on disk still names it by the old one.
+   */
+  public static final String TYPE_RENAME_AFTER_FILE_MOVED        = "type.renameAfterFileMoved";
+  /** Every file of a type rename moved, and the schema that names them anew is about to be saved (issue #15775). */
+  public static final String TYPE_RENAME_BEFORE_SAVE             = "type.renameBeforeSave";
 
+  /**
+   * A sorted index build has published its index and is about to remove its spill workspace and cleanup manifest (issue #14339).
+   */
+  public static final String INDEX_SORTED_BUILD_AFTER_PUBLISH  = "index.sortedBuildAfterPublish";
   /** When an LSM or vector compaction is about to ask for the database lock its swap runs under (issue #14339). */
   public static final String INDEX_BEFORE_SWAP  = "index.beforeSwap";
   /** The compaction has the lock, the swap has not started. */
