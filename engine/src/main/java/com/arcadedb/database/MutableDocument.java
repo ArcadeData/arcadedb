@@ -18,8 +18,11 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalProperty;
@@ -42,6 +45,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.CAT_PROPERTY;
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -188,11 +192,6 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     dirty = false;
     propertiesAssigned = false;
     assignedAfterSave = false;
-  }
-
-  @Override
-  protected boolean isAwaitingIdentity() {
-    return rid == null && !(this instanceof EmbeddedDocument);
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
@@ -827,14 +826,53 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * Refuses to write back a record whose stored content did not fully decode (issue #10955): the properties that could not be
    * read are missing from this instance, so saving it would erase them for good, turning a read-time corruption that may be
    * recoverable from the stored bytes into silent data loss.
+   * <p>
+   * An EXTERNAL value that is gone because a concurrent transaction deleted the record, or removed the value, is no damage: the image
+   * this record was read as, from a page the transaction holds, still points to it. The caller can retry that one (issue #15897).
    *
-   * @throws SerializationException naming the record and the property that cannot be decoded
+   * @throws SerializationException          naming the record and the property that cannot be decoded
+   * @throws ConcurrentModificationException when the committed record is no longer the one that was read
    */
   void checkContentIsComplete() {
     final String damage = undecodableContent;
-    if (damage != null)
-      throw new SerializationException("Cannot save the record: " + damage
-          + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
+    if (damage == null)
+      return;
+    if (isCommittedRecordChanged())
+      throw new ConcurrentModificationException("Record " + rid + " was modified by a concurrent transaction after it was read ("
+          + damage + "). Please retry the operation");
+    throw new SerializationException("Cannot save the record: " + damage
+        + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
+  }
+
+  /**
+   * Whether another transaction deleted this record, or changed it, since it was read. The committed page is asked, not the one the
+   * transaction holds, which can be as old as the image. A slot this transaction wrote itself proves nothing about the others.
+   */
+  private boolean isCommittedRecordChanged() {
+    final Binary readImage = getStoredBuffer();
+    if (rid == null || readImage == null)
+      return false;
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null && tx.isSlotWrittenInTransaction(rid))
+      return false;
+    final LocalBucket bucket = database.getSchema().getEmbedded().getBucketByIdIfExists(rid.getBucketId());
+    if (bucket == null)
+      return false;
+
+    final Binary committed;
+    try {
+      committed = bucket.getRecordFromCommittedPage(rid);
+    } catch (final ConcurrentModificationException e) {
+      throw e;
+    } catch (final RuntimeException e) {
+      // THE STORED RECORD CANNOT BE READ EITHER: THAT IS THE DAMAGE THE CALLER REPORTS
+      LogManager.instance().log(this, Level.FINE, "Cannot read the committed record %s", e, rid);
+      return false;
+    }
+    if (committed == null)
+      return true;
+    final int size = committed.size();
+    return size != readImage.size() || !readImage.isSameRegionAs(0, committed, 0, size);
   }
 
   protected Object convertValueToSchemaType(final String name, final Object value, final DocumentType type) {

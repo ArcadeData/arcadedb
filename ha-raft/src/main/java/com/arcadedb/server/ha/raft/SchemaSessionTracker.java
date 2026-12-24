@@ -18,7 +18,9 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -33,6 +35,12 @@ import java.util.concurrent.TimeUnit;
  * and removed in any order, so the first one is always the oldest. At most a couple of sessions overlap (a session is exclusive
  * per database until it releases the recording session, and the next one may begin before the previous one has settled), so the
  * array stays tiny and its linear removal is cheaper than any structure.
+ * <p>
+ * A session can also end with its outcome still unknown (issue #15257): its publishing entry was dispatched and timed out, so the
+ * change it made here stays in the schema while nothing knows yet whether the log will hold it. Such a session leaves its
+ * publication behind ({@link #leaveUnsettled}), and the publication stays here until the log tells which way it went
+ * ({@link #settle}). A DDL statement on the leader waits for those too ({@link #awaitPublicationsSettled}), so it is not answered
+ * from a change the cluster may never hold. Their count is one more volatile read for a request, and nothing else.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -47,6 +55,13 @@ final class SchemaSessionTracker {
   private volatile int   inFlight;
   /** The sessions that ended without publishing their change: refused, failed, or timed out once dispatched. */
   private volatile long  endedUnpublished;
+  /**
+   * The publications of the sessions that ended with their entry dispatched and its outcome unknown (issue #15257). A publication
+   * does not override {@code equals}, so they are told apart by identity. Guarded by {@link #monitor}, and almost always empty.
+   */
+  private final List<Object> unsettled = new ArrayList<>(1);
+  /** The size of {@link #unsettled}, readable without the monitor. */
+  private volatile int   unsettledCount;
 
   /** Tickets a session whose callback is about to change the schema. Paired with {@link #end}. */
   long begin() {
@@ -77,6 +92,71 @@ final class SchemaSessionTracker {
         }
       inFlight = count;
       monitor.notifyAll();
+    }
+  }
+
+  /**
+   * Records the publication of a session whose entry was dispatched and whose outcome is not known yet (issue #15257). Called
+   * before the session's ticket {@link #end ends}, so no statement finds the session settled and the publication not recorded.
+   */
+  void leaveUnsettled(final Object publication) {
+    synchronized (monitor) {
+      unsettled.add(publication);
+      unsettledCount = unsettled.size();
+    }
+  }
+
+  /**
+   * Removes a publication {@link #leaveUnsettled} recorded, once the log told what became of it, and wakes the statements waiting
+   * for it. Whatever its outcome earned (a quarantine) is on record by then.
+   *
+   * @return {@code false} when the publication was not, or no longer, recorded
+   */
+  boolean settle(final Object publication) {
+    synchronized (monitor) {
+      if (!unsettled.remove(publication))
+        return false;
+      unsettledCount = unsettled.size();
+      monitor.notifyAll();
+      return true;
+    }
+  }
+
+  /** The publications whose outcome is not known yet (issue #15257). */
+  int unsettledPublications() {
+    return unsettledCount;
+  }
+
+  /** A copy of the publications whose outcome is not known yet, oldest first. */
+  List<Object> unsettledPublicationList() {
+    synchronized (monitor) {
+      return new ArrayList<>(unsettled);
+    }
+  }
+
+  /**
+   * Waits until no publication {@link #leaveUnsettled} recorded is still unsettled, at most {@code timeoutMs}. Every publication
+   * counts, those recorded during the wait included: until they settle, a statement cannot tell what the schema it would be judged
+   * against will be.
+   *
+   * @return {@code true} when none is left, {@code false} when the wait gave up or was interrupted (the interrupt flag is then set
+   * again)
+   */
+  boolean awaitPublicationsSettled(final long timeoutMs) {
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    synchronized (monitor) {
+      while (!unsettled.isEmpty()) {
+        final long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        if (remainingMs <= 0)
+          return false;
+        try {
+          monitor.wait(remainingMs);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return false;
+        }
+      }
+      return true;
     }
   }
 

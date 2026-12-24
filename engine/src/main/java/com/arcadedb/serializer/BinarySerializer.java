@@ -37,10 +37,15 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.PageManager;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
 import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
@@ -51,6 +56,8 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.Result;
@@ -89,6 +96,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
@@ -154,6 +162,12 @@ public class BinarySerializer {
   }
 
   private static final BooleanSupplier ALWAYS = () -> true;
+
+  /**
+   * How long the read of an EXTERNAL value waits for a commit caught half published, before it is refused as a conflict: the time a
+   * lock is waited for by default. A publication takes microseconds unless the storage stalls under it.
+   */
+  private static final long EXTERNAL_VALUE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   /**
    * {@link GlobalConfiguration#SERIALIZER_FIXED_WIDTH_FLOAT_ARRAYS}: false keeps every float and double array in the varint
@@ -517,17 +531,15 @@ public class BinarySerializer {
 
           final Object propertyValue;
           if (isExternalType(type)) {
-            final int extBucketId = (int) buffer.getNumber();
-            final long extPosition = buffer.getNumber();
-            propertyValue = readExternalValue((DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
-                isExternalCompressedType(type));
+            propertyValue = readExternalPointer((DatabaseInternal) database, buffer, propertyModifier, type);
           } else {
             propertyValue = convertStoredString(database, conversionType, propertyName,
                 deserializeValue(database, buffer, type, propertyModifier));
           }
 
           values.put(propertyName, propertyValue);
-        } catch (final DatabaseIsClosedException e) {
+        } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
+          // NOR IS A VALUE A COMMIT IS CHANGING UNDER THE READ: THE CALLER RETRIES (ISSUE #15897, SAME AT THE CATCHES OF THE OTHER READS)
           throw e;
         } catch (Exception e) {
           Interruptions.rethrowIfInterruption(e);
@@ -546,7 +558,7 @@ public class BinarySerializer {
           // ALL REQUESTED PROPERTIES ALREADY FOUND
           break;
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
       throw e;
     } catch (Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -646,7 +658,7 @@ public class BinarySerializer {
         buffer.position(headerEndOffset + contentPosition);
         return readPropertyValue(database, buffer, owner, fieldName);
       }
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -708,7 +720,7 @@ public class BinarySerializer {
     try {
       buffer.position(position);
       return readPropertyValue(database, buffer, owner, fieldName);
-    } catch (final DatabaseIsClosedException e) {
+    } catch (final DatabaseIsClosedException | ConcurrentModificationException e) {
       throw e;
     } catch (final Exception e) {
       Interruptions.rethrowIfInterruption(e);
@@ -727,12 +739,8 @@ public class BinarySerializer {
     final EmbeddedModifierProperty propertyModifier = owner != null && (type == BinaryTypes.TYPE_EMBEDDED || type == BinaryTypes.TYPE_LIST
         || type == BinaryTypes.TYPE_MAP || isExternalType(type)) ? new EmbeddedModifierProperty(owner, fieldName) : null;
 
-    if (isExternalType(type)) {
-      final int extBucketId = (int) buffer.getNumber();
-      final long extPosition = buffer.getNumber();
-      return readExternalValue((DatabaseInternal) database, extBucketId, extPosition, propertyModifier,
-          isExternalCompressedType(type));
-    }
+    if (isExternalType(type))
+      return readExternalPointer((DatabaseInternal) database, buffer, propertyModifier, type);
 
     return convertStoredString(database, owner, fieldName, deserializeValue(database, buffer, type, propertyModifier));
   }
@@ -1649,6 +1657,11 @@ public class BinarySerializer {
           content.putByte(written.typeByte);
           content.putNumber(written.rid.getBucketId());
           content.putNumber(written.rid.getPosition());
+          // The slot of the blob is kept across updates, so without this the main record would hold the same bytes whatever the
+          // value is, and no check that compares them could see that a concurrent transaction changed it (issue #15897). A
+          // decoder finds each property by its offset in the header, so a version that does not know the fingerprint skips it
+          content.putByte(BinaryTypes.EXTERNAL_FINGERPRINT_MARKER);
+          content.putLong(written.fingerprint);
         }
       } else {
         if (value instanceof String stringValue && type == BinaryTypes.TYPE_STRING) {
@@ -1688,6 +1701,7 @@ public class BinarySerializer {
         final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketById(orphanRid.getBucketId(), false);
         if (externalBucket != null) {
           externalBucket.deleteRecord(orphanRid);
+          ((DatabaseInternal) database).getTransaction().trackExternalValueWrite(orphanRid);
           ((DatabaseInternal) database).getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
         }
       }
@@ -1697,18 +1711,19 @@ public class BinarySerializer {
   }
 
   /**
-   * Holder for {@link #writeExternalPropertyValue}: the RID where the value blob lives and the type byte the
-   * caller should embed in the main record. Field order matches the conceptual weight (the RID is the bulk of
-   * the pointer; the type byte is the 1-byte discriminator). Package-private along with the writer; tests
-   * reach it via {@code BinarySerializerTestHelper}.
+   * Holder for {@link #writeExternalPropertyValue}: the RID where the value blob lives, the type byte and the fingerprint
+   * of the blob the caller should embed in the main record. Package-private along with the writer; tests reach it via
+   * {@code BinarySerializerTestHelper}.
    */
   static final class ExternalWriteResult {
     final RID  rid;
     final byte typeByte;
+    final long fingerprint;
 
-    ExternalWriteResult(final RID rid, final byte typeByte) {
+    ExternalWriteResult(final RID rid, final byte typeByte, final long fingerprint) {
       this.rid = rid;
       this.typeByte = typeByte;
+      this.fingerprint = fingerprint;
     }
   }
 
@@ -1822,9 +1837,12 @@ public class BinarySerializer {
   }
 
   /**
-   * Inserts or updates the given blob in the paired external bucket and returns the type byte + RID for the
-   * caller to embed in the main record. Extracted from {@link #writeExternalPropertyValue} to keep the two
-   * write paths (raw / compressed) short and to avoid duplicating the bucket-side accounting.
+   * Inserts or updates the given blob in the paired external bucket and returns the type byte, the RID and the fingerprint of
+   * the blob for the caller to embed in the main record. The fingerprint is of the bytes as stored, so of an encrypted value it
+   * tells nothing about the plain one. An update keeps the slot, on purpose: a reader holding an older image of the main record
+   * resolves the value through it, and a slot freed under that reader may hold the value of another record (issue #15897).
+   * Extracted from {@link #writeExternalPropertyValue} to keep the two write paths (raw / compressed) short and to avoid
+   * duplicating the bucket-side accounting.
    */
   private ExternalWriteResult finalizeExternalWrite(final DatabaseInternal database, final int externalBucketId,
       final RID existingExternalRid, final Binary blob, final byte typeByte) {
@@ -1840,7 +1858,9 @@ public class BinarySerializer {
       externalBucket.updateRecord(rec, true);
       rid = existingExternalRid;
     }
-    return new ExternalWriteResult(rid, typeByte);
+    database.getTransaction().trackExternalValueWrite(rid);
+    // AFTER THE WRITE, WHICH CAN PAD THE BLOB TO THE MINIMUM SIZE OF A RECORD: THE FINGERPRINT IS OF THE BYTES A READ GETS BACK
+    return new ExternalWriteResult(rid, typeByte, fingerprintOf(blob));
   }
 
   /**
@@ -1880,9 +1900,158 @@ public class BinarySerializer {
    */
   public Object readExternalValue(final DatabaseInternal database, final int externalBucketId, final long position,
       final EmbeddedModifier embeddedModifier, final boolean compressed) {
-    final LocalBucket externalBucket = resolveExternalBucket(database, externalBucketId, "read");
+    return decodeExternalValue(database, readExternalBlob(database, externalBucketId, position), embeddedModifier, compressed);
+  }
+
+  private Binary readExternalBlob(final DatabaseInternal database, final int externalBucketId, final long position) {
+    return resolveExternalBucket(database, externalBucketId, "read").getRecord(RID.create(database, externalBucketId, position))
+        .copyOfContent();
+  }
+
+  private static long fingerprintOf(final Binary blob) {
+    return HashIndexBucket.murmurHash64(blob.getContent(), blob.getContentBeginOffset(), blob.size());
+  }
+
+  /**
+   * Reads the value of an EXTERNAL property, {@code buffer} positioned right after its type byte.
+   * <p>
+   * The pages of a commit become visible one by one: read into that, the blob can be the one BEFORE the main record that led here,
+   * and an update computed from it would find the main record unchanged at its commit (issue #15897). With no publication open when
+   * the blob is read, it is at least as recent as the main record. With one open the fingerprint tells whether it is the blob the
+   * main record was written with, and only one that is not waits for the publication to end and is read again: a replica under
+   * write load has a publication open almost all the time. A blob that still differs once no publication is open is newer than the
+   * main record the caller holds, which its write is refused for.
+   * <p>
+   * A {@code REPEATABLE_READ} transaction can hold the page of the blob since it read ANOTHER value on it, and the main record only
+   * from now: the two are of different commits with no publication involved. The fingerprint tells that too, and the committed blob
+   * is answered when it is the one the main record names ({@link #committedBlobOf}). When it is not, another commit replaced it:
+   * the value of the main record is nowhere to be read, and the transaction was promised no mix of the two.
+   * <p>
+   * A main record without fingerprint was written before it existed, so no commit under way wrote it, and is read as it always was.
+   *
+   * @throws ConcurrentModificationException when the publication does not end in time, or under {@code REPEATABLE_READ} when the
+   *                                         value the main record was written with was replaced since
+   */
+  private Object readExternalPointer(final DatabaseInternal database, final Binary buffer, final EmbeddedModifier embeddedModifier,
+      final byte type) {
+    final int externalBucketId = (int) buffer.getNumber();
+    final long position = buffer.getNumber();
+    final boolean compressed = isExternalCompressedType(type);
+
+    final TransactionContext tx = database.getTransactionIfExists();
+    final boolean repeatableRead = tx != null && tx.isRepeatableRead();
+    final boolean publishing = (database.getPageManager().getPublicationSequence() & 1) != 0;
+    // UNDER READ_COMMITTED TOO, WHEN THE TRANSACTION WROTE ANOTHER VALUE ON THE PAGE AND READS IT FROM ITS OWN COPY SINCE
+    final boolean canBeHeld = repeatableRead || tx != null && tx.holdsPages() && isBlobPageHeld(database, tx, externalBucketId, position);
+    if (!publishing && !canBeHeld)
+      return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
+
+    if (buffer.size() - buffer.position() < Binary.BYTE_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE
+        || buffer.getByte() != BinaryTypes.EXTERNAL_FINGERPRINT_MARKER)
+      return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
+    final long fingerprint = buffer.getLong();
+
+    // THE FIRST READ PINS THE PAGES OF THE BLOB UNDER REPEATABLE_READ, AND THE SECOND ONE WOULD GET THEM BACK
+    final int mark = repeatableRead ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    try {
+      Binary blob = readExternalBlobIfExists(database, externalBucketId, position);
+      if (blob == null && !resolveExternalBucket(database, externalBucketId, "read").fireBeforeReadEvents(
+          RID.create(database, externalBucketId, position)))
+        // HIDDEN BY A LISTENER, NOT MISSING: IT STAYS HIDDEN, THE COMMITTED PAGE BELOW IS READ WITHOUT ASKING THE LISTENERS
+        throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
+            RID.create(database, externalBucketId, position));
+      if (publishing && !isBlobOf(blob, fingerprint)) {
+        awaitNoPublication(database, externalBucketId, position);
+        if (repeatableRead)
+          tx.releasePinsSince(mark);
+        blob = readExternalBlobIfExists(database, externalBucketId, position);
+      }
+      if (canBeHeld && !isBlobOf(blob, fingerprint)) {
+        final Binary committed = committedBlobOf(database, tx, externalBucketId, position, fingerprint);
+        if (committed != null)
+          blob = committed;
+        else if (repeatableRead && tx.getStatus() == TransactionContext.STATUS.BEGUN
+            && !tx.isSlotWrittenInTransaction(RID.create(database, externalBucketId, position)))
+          // NOT THE TRANSACTION'S OWN WRITE. THE ONES OF ITS COMMIT ARE NOT TRACKED, AND THE COMMIT CHECKS WHAT IT WRITES
+          throw new ConcurrentModificationException("The external value #" + externalBucketId + ":" + position
+              + " was changed by a concurrent transaction after its record was read. Please retry the operation");
+      }
+      if (blob == null)
+        throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
+            RID.create(database, externalBucketId, position));
+      return decodeExternalValue(database, blob, embeddedModifier, compressed);
+    } finally {
+      if (repeatableRead)
+        tx.endPinRecording(mark);
+    }
+  }
+
+  /**
+   * The committed blob the main record was written with, for a transaction that holds an older page of it, or null when the
+   * committed one is not that either. Under {@code REPEATABLE_READ} it is kept in the transaction, as the content of a multi-page
+   * record served the same way is (#9620), so every later read answers it. The older page stays held: the value it was pinned for
+   * repeats, and an update of this one is refused.
+   */
+  private static Binary committedBlobOf(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
+      final long position, final long fingerprint) {
     final RID rid = RID.create(database, externalBucketId, position);
-    final Binary buffer = externalBucket.getRecord(rid).copyOfContent();
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
+    final byte[] served = tx.getSnapshotRecordContent(rid);
+    if (served != null) {
+      final Binary blob = new Binary(served);
+      if (isBlobOf(blob, fingerprint))
+        return blob;
+    }
+    final Binary committed = externalBucket != null ? externalBucket.getRecordFromCommittedPage(rid) : null;
+    if (committed == null)
+      return null;
+    final Binary blob = committed.copyOfContent();
+    if (!isBlobOf(blob, fingerprint))
+      return null;
+    if (tx.isRepeatableRead())
+      tx.setSnapshotRecordContent(rid, blob.toByteArray());
+    return blob;
+  }
+
+  private static boolean isBlobPageHeld(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
+      final long position) {
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
+    return externalBucket != null && externalBucket.isPageHeldInTransaction(tx, position);
+  }
+
+  private static boolean isBlobOf(final Binary blob, final long fingerprint) {
+    return blob != null && fingerprintOf(blob) == fingerprint;
+  }
+
+  /** The blob, or null when there is none: during a publication, the one of a value the commit creates is not visible yet. */
+  private Binary readExternalBlobIfExists(final DatabaseInternal database, final int externalBucketId, final long position) {
+    try {
+      return readExternalBlob(database, externalBucketId, position);
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Returns after an instant with no publication open. One that is open is waited out; publications that overlap each other, as on a
+   * replica under write load, can keep one open for as long as they come, so the next ones are then held off for that instant.
+   */
+  private static void awaitNoPublication(final DatabaseInternal database, final int externalBucketId, final long position) {
+    final PageManager pageManager = database.getPageManager();
+    if ((pageManager.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS) & 1) == 0)
+      return;
+    try {
+      if (pageManager.callWithPublicationsHeld(EXTERNAL_VALUE_WAIT_NANOS, () -> Boolean.TRUE) != null)
+        return;
+    } catch (final Exception e) {
+      throw new DatabaseOperationException("Error on reading the external value #" + externalBucketId + ":" + position, e);
+    }
+    throw new ConcurrentModificationException("The external value #" + externalBucketId + ":" + position
+        + " is being changed by a concurrent transaction. Please retry the operation");
+  }
+
+  private Object decodeExternalValue(final DatabaseInternal database, final Binary buffer, final EmbeddedModifier embeddedModifier,
+      final boolean compressed) {
     buffer.position(Binary.BYTE_SERIALIZED_SIZE); // SKIP RECORD TYPE BYTE
     final byte valueType = buffer.getByte();
     if (!compressed)

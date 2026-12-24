@@ -99,7 +99,7 @@ class FollowerTakesTheNameOfADroppedFileTest {
 
     SchemaEntryApplier.renameFiles(database, renames);
 
-    assertTheNextOpenKeeps(samples);
+    assertTheNextOpenKeepsTheRenamedFile(samples);
   }
 
   /**
@@ -147,7 +147,7 @@ class FollowerTakesTheNameOfADroppedFileTest {
 
     unblock(manifest());
     SchemaEntryApplier.renameFiles(database, renames);
-    assertTheNextOpenKeeps(samples);
+    assertTheNextOpenKeepsTheRenamedFile(samples);
   }
 
   /** A leaked file is better than a lost one: without the manifest the next open deletes nothing. */
@@ -178,7 +178,7 @@ class FollowerTakesTheNameOfADroppedFileTest {
 
     assertThat(refused).isTrue();
     assertThat(manifest).doesNotExist();
-    assertTheNextOpenKeeps(samples);
+    assertTheNextOpenKeepsTheRenamedFile(samples);
   }
 
   /** The leader created the type again: the follower finds its own leftover where the engine of the new type opens its file. */
@@ -228,11 +228,23 @@ class FollowerTakesTheNameOfADroppedFileTest {
 
   /** The image is what a crash leaves before anything else saves the schema. */
   private void assertTheNextOpenKeeps(final byte[] samples) throws IOException {
+    assertTheNextOpenKeeps(samples, SEALED);
+  }
+
+  /**
+   * As {@link #assertTheNextOpenKeeps(byte[])}, for a file a rename moved under the name with no schema saved since: the schema on disk
+   * still names the type {@code Other}, and the open brings the file back under that name, with its samples (issue #15775).
+   */
+  private void assertTheNextOpenKeepsTheRenamedFile(final byte[] samples) throws IOException {
+    assertTheNextOpenKeeps(samples, "Other_shard_0.ts.sealed");
+  }
+
+  private void assertTheNextOpenKeeps(final byte[] samples, final String sealedAfterTheOpen) throws IOException {
     final Path image = CrashImages.now(database);
     final String manifest = manifestOf(image);
     assertThat(image.resolve(SEALED)).hasBinaryContent(samples);
     CrashImages.describe(image);
-    assertThat(image.resolve(SEALED)).hasBinaryContent(samples);
+    assertThat(image.resolve(sealedAfterTheOpen)).hasBinaryContent(samples);
     assertThat(manifest).doesNotContain(SEALED);
 
     // And the saves and the deletions that follow do not reach it either

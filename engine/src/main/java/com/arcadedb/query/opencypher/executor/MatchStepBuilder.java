@@ -62,7 +62,9 @@ import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
@@ -1185,7 +1187,7 @@ final class MatchStepBuilder {
       return false;
     final Set<String> inline = node.hasProperties() ? node.getProperties().keySet() : Set.of();
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys == null)
         continue;
       int listedOnly = 0;
@@ -1205,6 +1207,15 @@ final class MatchStepBuilder {
   }
 
   /**
+   * The properties of a UNIQUE index a lookup can seek by, or null when it is not one now. {@link TypeIndex#isUnique()} is asked last:
+   * it fails on an index a concurrent DDL took away, which the last attempt of a read, planned with no key index, must not see.
+   */
+  private static List<String> uniqueKeyPropertiesOf(final TypeIndex index) {
+    final List<String> keys = index.isReadyForQueries() ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
+    return keys != null && index.isUnique() ? keys : null;
+  }
+
+  /**
    * A UNIQUE index of the one label of a node pattern whose every column the pattern's property map pins by an equality, or null
    * when there is none (issues #11699, #11594).
    */
@@ -1216,7 +1227,7 @@ final class MatchStepBuilder {
     if (!schema.existsType(node.getLabels().getFirst()))
       return null;
     for (final TypeIndex index : schema.getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && node.getProperties().keySet().containsAll(keys))
         return index;
     }
@@ -1226,7 +1237,8 @@ final class MatchStepBuilder {
   /**
    * The vertex a node pattern pins by an equality on every column of a UNIQUE index, as a key to look up when the count runs
    * (issue #11594), or null when there is no such index or a value of the key is not a literal or a parameter given a scalar
-   * value. A null key is not a key: the index holds an entry per record whose key is null, while the equality matches none.
+   * value. A null key is not a key: the index holds an entry per record whose key is null, while the equality matches none. Nor is a
+   * DOUBLE or FLOAT value of a DECIMAL column, which can equal several keys.
    *
    * @param node    the pattern node, with the equalities of the {@code WHERE} clause added to its property map
    * @param written the node as the pattern writes it, whose own property map is compared through {@link InlineProperties}
@@ -1236,7 +1248,7 @@ final class MatchStepBuilder {
     // a document or an edge type holding the key is no vertex: the label walk matches nothing there, as a node pattern must
     if (index != null && !(database.getSchema().getType(node.getLabels().getFirst()) instanceof VertexType))
       return null;
-    final List<String> keys = index != null ? index.getPropertyNamesIfExactKeyLookup() : null;
+    final List<String> keys = index != null ? WithoutKeyIndexes.keyPropertiesOf(index) : null;
     if (keys == null)
       return null;
     final Object[] key = new Object[keys.size()];
@@ -1254,6 +1266,10 @@ final class MatchStepBuilder {
       final boolean fromWrittenMap = written.hasProperties() && written.getProperties().get(keys.get(i)) == declared;
       key[i] = fromWrittenMap ? indexKey : RidTextKeys.keyFor(indexKey, index.getKeyTypes(), i);
     }
+    // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, each under a key of its own even in a UNIQUE index: the key pins no
+    // single vertex, and the label walk applies the equality (issue #15849)
+    if (FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), key))
+      return null;
     return new UniqueKeyAnchor(index, key);
   }
 
@@ -1593,7 +1609,7 @@ final class MatchStepBuilder {
     TypeIndex best = null;
     int columns = 0;
     for (final TypeIndex index : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
-      final List<String> keys = index.getPropertyNamesIfExactKeyLookup();
+      final List<String> keys = WithoutKeyIndexes.keyPropertiesOf(index);
       if (keys != null && keys.size() > columns && bound.containsAll(keys)) {
         best = index;
         columns = keys.size();
@@ -1697,7 +1713,7 @@ final class MatchStepBuilder {
     if (pinned.isEmpty())
       return false;
     for (final TypeIndex index : database.getSchema().getType(node.getLabels().getFirst()).getAllIndexes(true)) {
-      final List<String> keys = index.isUnique() && index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
+      final List<String> keys = uniqueKeyPropertiesOf(index);
       if (keys != null && pinned.containsAll(keys))
         return true;
     }

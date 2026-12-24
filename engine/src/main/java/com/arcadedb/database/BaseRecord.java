@@ -167,23 +167,27 @@ public abstract class BaseRecord implements Record {
     if (rid != null || pRID != null)
       return rid != null && rid.equals(pRID);
 
-    // NEITHER HAS AN IDENTITY: A RECORD THAT WAITS FOR ONE (A NEW DOCUMENT, VERTEX OR EDGE, OR ONE WHOSE CREATION WAS ROLLED BACK) IS EQUAL TO
-    // ITSELF ONLY, WHICH IS WHAT ITS IDENTITY HASH CODE SAYS. TWO NULL IDENTITIES USED TO MAKE ANY TWO NEW RECORDS EQUAL, A DOCUMENT AND A
-    // VERTEX INCLUDED, WITH DIFFERENT HASH CODES. A RECORD THAT WILL NEVER HAVE ONE (A DETACHED COPY OF AN EMBEDDED DOCUMENT) KEEPS COMPARING
-    // WITH ITS KIND, WHICH STILL DISAGREES WITH ITS IDENTITY HASH CODE (TRACKED BY THE FOLLOW-UP ISSUE #15280)
-    return !isAwaitingIdentity() && !(o instanceof BaseRecord other && other.isAwaitingIdentity());
+    // NEITHER HAS AN IDENTITY: AN EMBEDDED DOCUMENT, OR A COPY OF ONE, IS EQUAL BY CONTENT TO ANOTHER ONE, AS ITS CONTENT HASH CODE SAYS.
+    // ANY OTHER RECORD (A NEW DOCUMENT, VERTEX OR EDGE, ONE WHOSE CREATION WAS ROLLED BACK, A DETACHED COPY OF A RECORD NEVER SAVED) IS EQUAL
+    // TO ITSELF ONLY, AS ITS IDENTITY HASH CODE SAYS. TWO NULL IDENTITIES USED TO MAKE ANY TWO OF THEM EQUAL, WHATEVER THEIR TYPE AND
+    // CONTENT, WITH DIFFERENT HASH CODES (ISSUES #14363 AND #15280)
+    return isEmbeddedContent() && o instanceof BaseRecord other && other.isEmbeddedContent()
+        && ImmutableEmbeddedDocument.sameContent((Document) this, (Document) other);
   }
 
   /**
-   * Whether this record is one the application creates and saves, so that it has no identity only until then.
+   * Whether this record is an embedded document or a copy of one (a detached copy, the copy a remote client builds), which has no
+   * identity of its own and is therefore equal by content to another one, with a hash code taken from its content.
    */
-  protected boolean isAwaitingIdentity() {
+  protected boolean isEmbeddedContent() {
     return false;
   }
 
   @Override
   public int hashCode() {
-    return rid != null ? rid.hashCode() : super.hashCode();
+    if (rid != null)
+      return rid.hashCode();
+    return isEmbeddedContent() ? ImmutableEmbeddedDocument.contentHashCode((Document) this) : super.hashCode();
   }
 
   @Override
