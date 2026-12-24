@@ -358,6 +358,9 @@ public final class LinkedCommit {
       replications.add(replication);
     }
 
+    // What the transactions of the linked databases owe to a refresh, a view or a listener is work with a commit of its own, that waits at the
+    // gates of this one: it runs once they are left, as what the transaction of the database owes does (issue #12251)
+    final List<Runnable> owed = new ArrayList<>(0);
     int entered = 0;
     COMMITS.readLock().lock();
     try {
@@ -366,20 +369,30 @@ public final class LinkedCommit {
         ++entered;
       }
       // WHAT FAILS AFTER THE COMMIT POINT IS SETTLED BY A THREAD OF THE LEADER, NOT BY THIS ONE: SEE settleInterrupted
-      commit(database, tx, true);
+      commit(database, tx, true, owed);
     } finally {
       while (entered > 0)
         replications.get(--entered).leave();
       COMMITS.readLock().unlock();
+      for (final Runnable callbacks : owed)
+        try {
+          callbacks.run();
+        } catch (final RuntimeException e) {
+          // THE OUTCOME OF THE COMMIT IS DECIDED
+          LogManager.instance().log(LinkedCommit.class, Level.WARNING, "Error on the callbacks of a commit over the databases linked to '%s'", e,
+              database.getName());
+        }
     }
   }
 
   /** Commits {@code tx}, of {@code database}, and what it owes to the linked databases. */
   static Binary commit(final DatabaseInternal database, final TransactionContext tx) {
-    return commit(database, tx, false);
+    return commit(database, tx, false, null);
   }
 
-  private static Binary commit(final DatabaseInternal database, final TransactionContext tx, final boolean replicated) {
+  /** @param owed in a cluster, gets the callbacks the transactions of the linked databases owe; otherwise null, and they run where these end */
+  private static Binary commit(final DatabaseInternal database, final TransactionContext tx, final boolean replicated,
+      final List<Runnable> owed) {
     final int size = tx.getLinkedChanges().size();
     final Map<DatabaseInternal, List<Change>> changes = changesPerDatabase(database, tx);
     final State state = stateOf(database);
@@ -403,7 +416,7 @@ public final class LinkedCommit {
       });
 
       for (final Map.Entry<DatabaseInternal, List<Change>> entry : changes.entrySet())
-        others.put(entry.getKey(), apply(database, entry.getKey(), entry.getValue()));
+        others.put(entry.getKey(), apply(database, entry.getKey(), entry.getValue(), owed));
 
       final List<DatabaseInternal> all = new ArrayList<>(others.keySet());
       all.add(database);
@@ -434,7 +447,7 @@ public final class LinkedCommit {
 
       boolean complete = true;
       for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated))
+        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated, owed))
           complete = false;
       if (complete)
         state.completed(term, notes);
@@ -453,7 +466,7 @@ public final class LinkedCommit {
             if (entry.getValue() != null)
               replicationOf(entry.getKey()).abandon(entry.getValue());
         for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-          end(other.getKey(), other.getValue(), true);
+          end(other.getKey(), other.getValue(), true, owed);
         if (tx.isActive())
           tx.rollback();
       }
@@ -479,7 +492,7 @@ public final class LinkedCommit {
   }
 
   private static boolean commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
-      final Object prepared, final boolean replicated) {
+      final Object prepared, final boolean replicated, final List<Runnable> owed) {
     try {
       final RuntimeException failure = asEngine(other, () -> {
         if (replicated)
@@ -501,14 +514,17 @@ public final class LinkedCommit {
               + "%s", e, database.getName(), other.getName(), replicated ? "by the leader in a moment" : "when the link is used again");
       return false;
     } finally {
-      end(other, tx, false);
+      end(other, tx, false, owed);
     }
   }
 
   /** Applies the changes in a transaction of its own on {@code target}, and leaves it open. */
-  private static TransactionContext apply(final DatabaseInternal database, final DatabaseInternal target, final List<Change> changes) {
+  private static TransactionContext apply(final DatabaseInternal database, final DatabaseInternal target, final List<Change> changes,
+      final List<Runnable> owed) {
     return asEngine(target, () -> {
       final TransactionContext tx = begin(target);
+      if (owed != null)
+        tx.deferCallbacks();
       boolean applied = false;
       try {
         // A DELETE GOES THROUGH A DROPPED LINK TOO. WITH NONE EVER, NOTHING OF THIS DATABASE IS THERE
@@ -534,7 +550,7 @@ public final class LinkedCommit {
         return tx;
       } finally {
         if (!applied)
-          end(target, tx, true);
+          end(target, tx, true, owed);
       }
     });
   }
@@ -547,6 +563,10 @@ public final class LinkedCommit {
   }
 
   private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback) {
+    end(database, tx, rollback, null);
+  }
+
+  private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback, final List<Runnable> owed) {
     try {
       if (rollback && tx.isActive())
         tx.rollback();
@@ -554,6 +574,12 @@ public final class LinkedCommit {
       final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
       if (context != null && context.getLastTransaction() == tx)
         context.popIfNotLastTransaction();
+      final Runnable callbacks = owed != null && tx.isDeferringCallbacks() ? tx.takeDeferredCallbacks() : null;
+      if (callbacks != null)
+        owed.add(() -> asEngine(database, () -> {
+          callbacks.run();
+          return null;
+        }));
     }
   }
 

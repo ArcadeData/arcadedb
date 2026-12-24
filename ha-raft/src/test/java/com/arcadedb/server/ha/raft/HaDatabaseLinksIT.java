@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.Edge;
@@ -55,6 +56,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -168,6 +170,35 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     if (requestId != null)
       request.header("X-Request-Id", requestId);
     return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+  }
+
+  /** What the transaction of the linked database owes after its commit can commit in turn: it runs when the locks and the gates are left. */
+  @Test
+  void aCallbackOfTheLinkedTransactionCanChangeTheSchema() {
+    final Database products = on(leaderIndex(), PRODUCTS);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicInteger runs = new AtomicInteger();
+    final AfterRecordUpdateListener listener = record -> ((DatabaseInternal) products).getTransaction()
+        .addAfterCommitCallbackIfAbsent("issue15819", () -> {
+          try {
+            products.command("sql", "CREATE DOCUMENT TYPE Refreshed").close();
+            products.transaction(() -> products.newDocument("Refreshed").save());
+          } catch (final Throwable e) {
+            failure.set(e);
+          } finally {
+            runs.incrementAndGet();
+          }
+        });
+    products.getEvents().registerListener(listener);
+    try {
+      connect();
+    } finally {
+      products.getEvents().unregisterListener(listener);
+    }
+    assertThat(runs.get()).isEqualTo(1);
+    assertThat(failure.get()).isNull();
+    assertThat(products.countType("Refreshed", false)).isEqualTo(1);
+    awaitEdges(1);
   }
 
   @Test

@@ -57,6 +57,9 @@ import java.util.logging.Level;
 public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler {
   private static final HttpString SESSION_ID_HEADER = new HttpString(HttpSessionManager.ARCADEDB_SESSION_ID);
 
+  /** Sent by a client that reads the RIDs of linked databases, {@code #link:bucket:position} (issue #15819). */
+  public static final String LINKED_RIDS_HEADER = "X-ArcadeDB-Linked-RIDs";
+
   /**
    * Response header naming a session id this server could not resolve, on a request that ran ANYWAY (issue
    * #7714). A client can tell "your transaction is gone, this answer was produced outside it" apart from "your
@@ -124,9 +127,6 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
   protected DatabaseAbstractHandler(final HttpServer httpServer) {
     super(httpServer);
   }
-
-  /** Sent by a client that reads the RIDs of linked databases, {@code #link:bucket:position} (issue #15819). */
-  public static final String LINKED_RIDS_HEADER = "X-ArcadeDB-Linked-RIDs";
 
   /** Whether an answer with a RID of a linked database must be refused: the database has links and the client cannot read them. */
   protected static boolean refusesLinkedRIDs(final HttpServerExchange exchange, final Database database) {
