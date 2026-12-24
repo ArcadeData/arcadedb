@@ -3116,7 +3116,27 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * caller, and a write must not start needing a read grant on the paired bucket.
    */
   public boolean hasStoredContent(final RID rid, final byte[] content) {
-    final Binary stored = getRecordInternal(rid, false, false);
+    return hasStoredContent(rid, content, false);
+  }
+
+  /**
+   * Whether the record at {@code rid} still holds exactly {@code content} as its main record, following a placeholder
+   * to the content it points to. For telling a concurrent change from damaged stored content (#15897): a record whose
+   * EXTERNAL slot was freed by a concurrent commit no longer decodes through the pointer its stale image holds, and
+   * the stored main record differing from that image is what proves the change was concurrent. Read without the
+   * READ_RECORD check or before-read events, like {@link #hasStoredContent(RID, byte[])}.
+   */
+  public boolean isStoredRecordContent(final RID rid, final byte[] content) {
+    try {
+      return hasStoredContent(rid, content, true);
+    } catch (final RecordNotFoundException e) {
+      // the record itself is gone: it does not hold the content it was read as
+      return false;
+    }
+  }
+
+  private boolean hasStoredContent(final RID rid, final byte[] content, final boolean readPlaceHolderContent) {
+    final Binary stored = getRecordInternal(rid, readPlaceHolderContent, false);
     if (stored == null)
       return false;
     final byte[] bytes = stored.copyOfContent().toByteArray();
