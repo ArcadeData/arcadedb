@@ -19,8 +19,8 @@
 package com.arcadedb.function.sql.text;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.utility.StringUtils;

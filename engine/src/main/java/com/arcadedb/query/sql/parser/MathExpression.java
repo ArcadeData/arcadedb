@@ -26,15 +26,14 @@ import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
 import com.arcadedb.utility.NumberUtils;
 
-import com.arcadedb.query.sql.executor.ResultSet;
 import java.lang.reflect.Array;
-
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;

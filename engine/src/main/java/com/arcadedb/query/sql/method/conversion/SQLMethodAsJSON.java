@@ -29,8 +29,8 @@ import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
-import java.util.Collection;
 
+import java.util.Collection;
 import java.util.Map;
 
 /**

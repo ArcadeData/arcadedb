@@ -18,7 +18,6 @@
  */
 package com.arcadedb.function.text;
 
-import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
@@ -26,6 +25,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.util.function.BiFunction;

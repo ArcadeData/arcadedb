@@ -63,6 +63,7 @@ public class TextJoin extends AbstractTextFunction {
       throw new IllegalArgumentException("text.join() first argument must be a list");
 
     final String delimiter = requireString(args[1]);
+    // Only strings are counted: any other element is refused below
     long length = (long) delimiter.length() * list.size();
     for (final Object item : list)
       if (item instanceof String text)

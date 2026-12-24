@@ -23,6 +23,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.HeapLimitExceededException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -40,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
+@Tag("slow")
 class ExpressionValueHeapLimitTest extends TestHelper {
   // 'a' doubled 16 times: 64K characters
   private static final String TEXT_64K = "reduce(s = 'a', j IN range(1, 16) | s + s)";

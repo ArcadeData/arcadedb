@@ -18,10 +18,10 @@
  */
 package com.arcadedb.query.sql.parser;
 
-import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
