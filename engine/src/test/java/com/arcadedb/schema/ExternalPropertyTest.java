@@ -31,6 +31,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
@@ -42,6 +43,8 @@ import com.arcadedb.utility.FileUtils;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -1293,5 +1296,76 @@ class ExternalPropertyTest extends TestHelper {
 
     assertThat(externalBucket.count()).as("serializeForRead must not write to the external bucket")
         .isEqualTo(extCountBefore);
+  }
+
+  /**
+   * Issue #15897: a concurrent change of an EXTERNAL property must conflict like a normal property. The blob
+   * used to be updated in place behind the same TYPE_EXTERNAL pointer, so the main record stayed byte-for-byte
+   * identical and the second commit silently overwrote the first change (and a delete went through the same
+   * way).
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void concurrentChangeOfExternalPropertyIsAConflict(final boolean external) throws Exception {
+    database.getSchema().createDocumentType("Doc").createProperty("v", Type.STRING).setExternal(external);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "old").save().getIdentity());
+
+    database.begin();
+    try {
+      final Document doc = database.lookupByRID(rid[0], true).asDocument();
+      final String v = doc.getString("v");
+
+      // another transaction changes the property and commits
+      final Thread other = new Thread(() -> database.transaction(
+          () -> database.lookupByRID(rid[0], true).asDocument().modify().set("v", "new").save()));
+      other.start();
+      other.join();
+
+      assertThatThrownBy(() -> {
+        doc.modify().set("v", v + "+").save();
+        database.commit();
+      }).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+
+    // the first change is the one that survives, and the external bucket holds exactly one blob for it
+    database.transaction(() ->
+        assertThat(database.lookupByRID(rid[0], true).asDocument().getString("v")).isEqualTo("new"));
+    if (external) {
+      final DocumentType type = database.getSchema().getType("Doc");
+      final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
+      final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
+      assertThat(externalBucket.count()).as("the superseded blob must be freed, not orphaned").isEqualTo(1L);
+    }
+  }
+
+  /** Issue #15897, delete arm: deleting a record whose EXTERNAL value changed concurrently is a conflict too. */
+  @Test
+  void concurrentChangeOfExternalPropertyConflictsWithDelete() throws Exception {
+    database.getSchema().createDocumentType("Doc").createProperty("v", Type.STRING).setExternal(true);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", "old").save().getIdentity());
+
+    database.begin();
+    try {
+      final Document doc = database.lookupByRID(rid[0], true).asDocument();
+      assertThat(doc.getString("v")).isEqualTo("old");
+
+      final Thread other = new Thread(() -> database.transaction(
+          () -> database.lookupByRID(rid[0], true).asDocument().modify().set("v", "new").save()));
+      other.start();
+      other.join();
+
+      assertThatThrownBy(() -> {
+        doc.delete();
+        database.commit();
+      }).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
   }
 }

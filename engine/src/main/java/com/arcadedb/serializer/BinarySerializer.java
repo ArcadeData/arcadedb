@@ -1829,16 +1829,23 @@ public class BinarySerializer {
   private ExternalWriteResult finalizeExternalWrite(final DatabaseInternal database, final int externalBucketId,
       final RID existingExternalRid, final Binary blob, final byte typeByte) {
     final LocalBucket externalBucket = resolveExternalBucket(database, externalBucketId, "write");
-    final RID rid;
-    if (existingExternalRid == null) {
-      final ExternalValueRecord rec = new ExternalValueRecord(database, null, blob);
-      rid = externalBucket.createRecord(rec, true);
-      database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), +1);
-    } else {
-      // Identity already passed to the constructor (BaseRecord stores it). No need to call setIdentity again.
-      final ExternalValueRecord rec = new ExternalValueRecord(database, existingExternalRid, blob);
-      externalBucket.updateRecord(rec, true);
-      rid = existingExternalRid;
+    // The blob always lands on a NEW slot, even when it replaces an existing one (issue #15897). Updating the
+    // existing slot in place left the main record byte-for-byte identical - same TYPE_EXTERNAL pointer, new value
+    // behind it - so none of the conflict checks could see the change: the read-image comparison in
+    // TransactionContext.checkRecordIsStillTheOneRead and in the delete path compares the main slot, and the
+    // commit-time page-version check compares the main page. A concurrent transaction that had read the old
+    // value therefore overwrote (or deleted) the new one silently instead of getting the
+    // ConcurrentModificationException a normal property raises. A fresh pointer makes the main record differ
+    // exactly when its EXTERNAL value was rewritten, which is what those checks already know how to refuse.
+    final ExternalValueRecord rec = new ExternalValueRecord(database, null, blob);
+    final RID rid = externalBucket.createRecord(rec, true);
+    database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), +1);
+    if (existingExternalRid != null) {
+      // Free the superseded blob in the same transaction. retractRecord, not deleteRecord: this is the engine
+      // retiring its own storage, not a user delete, so it must not need the DELETE_RECORD grant on the paired
+      // bucket (the same reasoning as the orphan cleanup's counterpart for refused creates).
+      externalBucket.retractRecord(existingExternalRid);
+      database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
     }
     return new ExternalWriteResult(rid, typeByte);
   }
