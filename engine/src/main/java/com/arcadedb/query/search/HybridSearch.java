@@ -29,6 +29,9 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.RIDFilter;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -61,6 +64,11 @@ import java.util.TreeSet;
  * A request naming only the vector leg cannot be fused, because fusion needs at least two sources.
  * Such a response reports {@code fused=false} and returns the leg's native distance or score rather
  * than a fabricated fused score.
+ * <p>
+ * Two opt-in arguments change what a request is about rather than how it is ranked. {@code scope} ({@link SearchScope}) restricts every
+ * leg to the records a walk from a starting vertex reaches, so the ranking is of the account's own records and not of the global top
+ * results filtered afterwards. {@code evidence} ({@link SearchEvidence}) numbers the passages the hits let an answer cite, which
+ * {@link CitationChecker} then checks a draft against. Neither is part of fusion: both are applied around it.
  * <p>
  * Protocol-independent on purpose: the HTTP {@code POST /api/v1/vector/{database}/hybrid} route, the gRPC
  * {@code HybridSearch} RPC and the MCP {@code hybrid_search} tool all resolve their own database and their own
@@ -136,6 +144,29 @@ public final class HybridSearch {
   }
 
   /**
+   * The records a {@code scope} lets the legs rank, and the types the vector index is declared on. The records of a subtype of those
+   * are in the index, so they can be in the scope, but the subtype is not a type the index is declared on.
+   */
+  private record ScopedRecords(Set<RID> rids, Set<String> indexedTypes) {
+  }
+
+  private static ScopedRecords scopeOf(final Database database, final JSONObject args, final VectorLeg.VectorLegQuery vectorQuery) {
+    final Set<String> indexedTypes = new HashSet<>();
+    final Set<String> membershipTypes = new HashSet<>();
+    for (final TypeIndex member : vectorQuery.index().members()) {
+      indexedTypes.add(member.getTypeName());
+      addWithSubTypes(database.getSchema().getType(member.getTypeName()), membershipTypes);
+    }
+    return new ScopedRecords(SearchScope.resolve(database, args, membershipTypes), indexedTypes);
+  }
+
+  private static void addWithSubTypes(final DocumentType type, final Set<String> names) {
+    if (names.add(type.getName()))
+      for (final DocumentType subType : type.getSubTypes())
+        addWithSubTypes(subType, names);
+  }
+
+  /**
    * Checks every argument that needs no schema access. Kept separate from {@link #search} so a caller can run it
    * before resolving the database - the order the protocol surfaces use, so an argument fault is reported as an
    * argument fault regardless of whether the database also resolves, and a rejected request does no I/O.
@@ -163,6 +194,8 @@ public final class HybridSearch {
       validateExpand(expandArgs);
     validateWeights(args);
     validateFullTextLeg(args);
+    SearchScope.validateArguments(args);
+    SearchEvidence.validateArguments(args);
   }
 
   /**
@@ -220,12 +253,22 @@ public final class HybridSearch {
       for (final TypeIndex member : vectorQuery.index().members())
         requireVertexType(database, member.getTypeName());
 
-    final List<LegRow> vectorLeg = runVectorLeg(database, vectorQuery);
+    // The scope is walked after the argument checks above and before any leg runs, so a scope that is too large, or names a type
+    // or edge type the caller cannot see, is refused before a search is spent on it
+    final ScopedRecords scope = SearchScope.isRequested(args) ? scopeOf(database, args, vectorQuery) : null;
+    final boolean emptyScope = scope != null && scope.rids().isEmpty();
+    // Checked against the schema now, not after the legs: a mapping that cannot work must not cost a search
+    final SearchEvidence.Mapping evidence = SearchEvidence.isRequested(args) ? SearchEvidence.prepare(database, args) : null;
+
+    // The allow-list goes to the index itself, which tests it on every candidate it meets: the answer is the nearest records of
+    // the scope, not the nearest records overall with the scope applied to them afterwards
+    final List<LegRow> vectorLeg = emptyScope ? List.of()
+        : runVectorLeg(database, scope == null ? vectorQuery : vectorQuery.restrictedTo(scope.rids()));
 
     final JSONObject legs = new JSONObject()
         .put(LEG_VECTOR, new JSONObject().put("count", vectorLeg.size()));
 
-    final FullTextLeg fullTextLeg = runFullTextLeg(database, args, legLimit(k), legs, expanding);
+    final FullTextLeg fullTextLeg = runFullTextLeg(database, args, legLimit(k), legs, expanding, scope);
 
     final JsonSerializer serializer = JsonSerializer.createJsonSerializer()
         .setIncludeVertexEdges(false)
@@ -240,7 +283,7 @@ public final class HybridSearch {
     Map<RID, ExpansionInfo> expansionInfo = Map.of();
     if (expanding) {
       final List<RID> seeds = collectSeeds(vectorLeg, fullTextLeg.rows());
-      final Expansion expansion = runExpansionLeg(database, expandArgs, seeds);
+      final Expansion expansion = runExpansionLeg(database, expandArgs, seeds, scope == null ? null : scope.rids());
       expansionInfo = expansion.info();
       legs.put(LEG_EXPAND, new JSONObject()
           .put("direction", expandArgs.getString("direction", DIRECTION_OUT))
@@ -261,6 +304,9 @@ public final class HybridSearch {
         .put("sparse", vectorQuery.sparse())
         .put("scoring", vectorQuery.index().scoring())
         .put("legs", legs);
+    // not in `legs`: the scope ranks nothing, so it is not a fusion source, a `weights` key or a value of a hit's `sources`
+    if (scope != null)
+      response.put("scope", new JSONObject().put("count", scope.rids().size()));
 
     final JSONArray results;
     if (legList.size() < 2) {
@@ -291,10 +337,12 @@ public final class HybridSearch {
     if (legs.has(LEG_FULLTEXT))
       response.put("fulltextIndexName", legs.getJSONObject(LEG_FULLTEXT).getString("indexName"));
 
-    return response
-        .put("truncated", results.length() >= k)
+    response.put("truncated", results.length() >= k)
         .put("count", results.length())
         .put("results", results);
+    if (evidence != null)
+      SearchEvidence.attach(database, evidence, response);
+    return response;
   }
 
   /**
@@ -400,7 +448,7 @@ public final class HybridSearch {
    * rank again here would count its own presence twice.
    */
   private static Expansion runExpansionLeg(final Database database, final JSONObject expandArgs,
-      final List<RID> seeds) {
+      final List<RID> seeds, final Set<RID> scope) {
     validateExpand(expandArgs);
     final int maxDepth = expandArgs.getInt("maxDepth", 1);
     final String direction = expandArgs.getString("direction", DIRECTION_OUT);
@@ -458,8 +506,13 @@ public final class HybridSearch {
             continue;
           if (!(row.getProperty("depth") instanceof final Number depth))
             continue;
+          final List<RID> path = readPath(row.getProperty("path"), rid);
+          // Inside the scope means the neighbor AND every record on the way to it: a path that leaves the scope and comes back is
+          // a path through records the caller was not given
+          if (scope != null && !(scope.contains(rid) && scope.containsAll(path)))
+            continue;
           rows.add(new LegRow(rid, null));
-          info.put(rid, new ExpansionInfo(depth.intValue(), readPath(row.getProperty("path"), rid)));
+          info.put(rid, new ExpansionInfo(depth.intValue(), path));
         }
         // Truncation reports a filled window, not a probe of what lies beyond it: rows the loop skips
         // as duplicates or seeds still consume the stream, so asking whether anything remains can
@@ -599,7 +652,7 @@ public final class HybridSearch {
   }
 
   private static FullTextLeg runFullTextLeg(final Database database, final JSONObject args, final int limit,
-      final JSONObject legs, final boolean expanding) {
+      final JSONObject legs, final boolean expanding, final ScopedRecords scope) {
     final String indexName = args.getString("fulltextIndexName", null);
     final String queryText = args.getString("fulltextQuery", null);
     final boolean hasIndex = indexName != null && !indexName.isBlank();
@@ -631,13 +684,34 @@ public final class HybridSearch {
       for (final TypeIndex member : typeIndexes)
         requireVertexType(database, member.getTypeName());
 
+    // The scope names records of one type, and each leg ranks inside it: a full-text index on another type would rank records
+    // the vector index does not hold, so the two legs would be ranking different populations
+    if (scope != null) {
+      final Set<String> fullTextTypes = new HashSet<>();
+      for (final TypeIndex member : typeIndexes)
+        fullTextTypes.add(member.getTypeName());
+      if (!fullTextTypes.equals(scope.indexedTypes()))
+        throw new IllegalArgumentException("A scoped search needs the vector index and the full-text index on the same type, but the "
+            + "vector index is on " + new TreeSet<>(scope.indexedTypes()) + " and the full-text index on " + new TreeSet<>(fullTextTypes));
+    }
+
     // The parser's complaint about the caller's own query text is a client error, like every other stage's bad
     // input; left unwrapped it reached the protocol surfaces as an internal error with a logged stack trace
     // (issue #7393). Only the parser's own exception is re-typed: an execution-time IndexException - a tokenizer,
     // analyzer or search-engine fault - is a server fault and stays a 500 with its stack trace.
     final Map<RID, Float> hits;
     try {
-      hits = FullTextSearch.search(typeIndexes, queryText, limit);
+      if (scope == null)
+        hits = FullTextSearch.search(typeIndexes, queryText, limit);
+      else if (scope.rids().isEmpty())
+        hits = Map.of();
+      else {
+        final BasicCommandContext context = new BasicCommandContext();
+        context.setDatabase(database);
+        // an exact allow-list: the matches outside it are dropped before they are scored and before the limit picks the best
+        hits = FullTextSearch.search(typeIndexes, queryText, limit, WorkGuard.forCommandDeadline(null), null,
+            RIDFilter.resolve(List.of(), scope.rids(), context), null);
+      }
     } catch (final FullTextQueryParseException e) {
       throw invalidExpression("full-text leg", e);
     }
