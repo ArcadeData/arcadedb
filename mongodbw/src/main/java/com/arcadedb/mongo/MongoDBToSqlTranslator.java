@@ -518,6 +518,15 @@ public class MongoDBToSqlTranslator {
     return result;
   }
 
+  /** As {@link #toMatchDocument(Map, Set)}, reading only the {@code properties} off the record: the others are not even copied. */
+  static Document toMatchDocument(final com.arcadedb.database.Document record, final Set<String> properties) {
+    final Document result = new Document();
+    for (final String p : properties)
+      if (record.has(p) && !isRecordMetadata(p))
+        result.put(p, "_id".equals(p) ? convertIdToMongoDB(record.get(p)) : toBsonValue(record.get(p)));
+    return result;
+  }
+
   /**
    * The properties of a record that are not fields of the MongoDB document: the record's own metadata, and the derived keys the
    * unique indexes are built on ({@link MongoKeys}).

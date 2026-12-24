@@ -20,7 +20,9 @@ package com.arcadedb.mongo;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.server.network.MultiAddressServerSocket;
 import de.bwaldvogel.mongo.MongoDatabase;
@@ -60,6 +62,9 @@ public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
   @Override
   public void startService() {
     mongoDBBackend = new MongoDBBackend(server, this);
+    // the databases registered before this plugin was configured: the others come through onDatabaseRegistered()
+    for (final String databaseName : server.getDatabaseNames())
+      onDatabaseRegistered(databaseName);
     // Every local address the host resolves to, not only the first one: a port held on [::1] must not look free for "localhost"
     // (issue #9224). The library binds one address per server, so each further address gets a server of its own on the same port.
     // They share the backend: MongoServer.shutdown() only clears its database map, which is harmless to repeat (the backend opens its databases lazily, so it stays usable for the next attempt). A name resolving to
@@ -92,6 +97,22 @@ public class MongoDBProtocolPlugin implements ServerPlugin, DatabaseResolver {
     additionalServers.clear();
     if (mongoDBServer != null)
       mongoDBServer.shutdown();
+  }
+
+  /**
+   * Every write of the database keeps the keys of the collections' unique indexes from now on, whatever protocol it comes from
+   * (issue #12592): asked here, not at the first MongoDB command, because a SQL write can come before it. Nothing to release when the
+   * database leaves the registry: it is asked of the instance, and goes with it.
+   */
+  @Override
+  public void onDatabaseRegistered(final String databaseName) {
+    final ServerDatabase database = server.getRegisteredDatabase(databaseName);
+    if (database != null && database.isOpen())
+      try {
+        MongoKeys.keepOnEveryWrite(database);
+      } catch (final DatabaseIsClosedException e) {
+        // closed meanwhile: the instance that opens next is registered in its turn
+      }
   }
 
   /**

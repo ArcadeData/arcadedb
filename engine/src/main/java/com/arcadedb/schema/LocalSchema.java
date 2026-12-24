@@ -657,6 +657,8 @@ public class LocalSchema implements Schema {
   private final       AtomicLong                             saveRequests                  = new AtomicLong();
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
   private final       AtomicLong                             typesChangeSerial             = new AtomicLong();
+  // Tells the types whose records hold properties a module computes (issue #12592), null while no module does
+  private volatile    DerivedProperties.Provider             derivedPropertiesProvider;
   private final       Map<String, FunctionLibraryDefinition> functionLibraries             = new ConcurrentHashMap<>();
   private final       Map<Integer, Integer>                  migratedFileIds               = new ConcurrentHashMap<>();
   /**
@@ -9601,6 +9603,18 @@ public class LocalSchema implements Schema {
    */
   void typesChanged() {
     typesChangeSerial.incrementAndGet();
+  }
+
+  /**
+   * Has {@code provider} tell which types hold properties computed from the others, kept by every write of their records (issue
+   * #12592). It stays for the life of this schema, across its reloads. Setting the provider that is already set costs nothing.
+   */
+  public void setDerivedPropertiesProvider(final DerivedProperties.Provider provider) {
+    derivedPropertiesProvider = provider;
+  }
+
+  DerivedProperties.Provider getDerivedPropertiesProvider() {
+    return derivedPropertiesProvider;
   }
 
   /**

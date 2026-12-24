@@ -18,8 +18,11 @@
  */
 package com.arcadedb.mongo;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.schema.DerivedProperties;
 import com.arcadedb.schema.DocumentType;
 import de.bwaldvogel.mongo.bson.BinData;
 import de.bwaldvogel.mongo.bson.BsonJavaScript;
@@ -40,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -50,7 +54,7 @@ import java.util.UUID;
  * The keys the unique indexes of a collection are built on (issue #12073). An engine index converts every key to the one type it
  * holds, so a unique index straight on {@code _id} (or on a field of a {@code createIndexes} with {@code unique: true}) made the
  * values 1 and "1", true and "true", or an ObjectId and its hex string the same key. Instead each such index is on a derived
- * property holding the value's BSON type and canonical form as text, written in the same code path that writes the document: the
+ * property holding the value's BSON type and canonical form as text, written by every write of the record: the
  * engine enforces uniqueness on it, with no locking of its own, and two values collide exactly when mongod's unique index makes
  * them collide. Numbers compare by value whatever their type (1, 1L, 1.0 and NumberDecimal("1.00") are one key), a missing field
  * is a null, a document compares field by field in order.
@@ -65,9 +69,10 @@ import java.util.UUID;
  *   included. It is kept working as it was until the plugin replaces it with the list form ({@code MongoDBCollectionWrapper}), which a
  *   collection whose documents already hold duplicates under the list form cannot get.</li>
  * </ul>
- * Known difference from mongod: only the documents this plugin writes carry the keys: a record written through SQL or another
- * protocol has none, so no unique index of the plugin covers it and, once the collection has the {@code _id} key index, a filter on
- * {@code _id} (which selects its candidates through that index) does not find it.
+ * The engine writes the keys of a type that has such an index on every create and every update of its records, whatever the protocol
+ * or the API that writes them ({@link #keepOnEveryWrite}, issue #12592): the plugin asks for it on every database the server registers.
+ * What an earlier release stored through another protocol has no key, or an old one, until the first write of the collection through
+ * this plugin ({@code MongoDBCollectionWrapper.reconcileKeys}).
  */
 final class MongoKeys {
   static final String PREFIX = "$unique:";
@@ -95,7 +100,104 @@ final class MongoKeys {
   record UniqueKey(String property, String[] paths, boolean multikey) {
   }
 
+  /** Which types have keys to keep, for the engine to write them: one instance, so setting it again changes nothing. */
+  private static final DerivedProperties.Provider KEYS_OF_TYPES = MongoKeys::keysOf;
+
+  /**
+   * The keys of the records of one type: the one of the {@code _id} when the type has its index, and the ones of its {@code
+   * createIndexes} unique indexes.
+   *
+   * @param properties the top-level properties the {@code unique} keys are made of: no other one of a wide record is converted
+   */
+  record TypeKeys(boolean id, List<UniqueKey> unique, Set<String> properties) implements DerivedProperties {
+    @Override
+    public void apply(final MutableDocument record) {
+      try {
+        update(record);
+      } catch (final MongoServerError e) {
+        // the record cannot have the keys (parallel arrays): an invalid record to whoever writes it, see save() for this plugin
+        throw new ValidationException(e.getMessageWithoutErrorCode(), e);
+      }
+    }
+
+    /** Sets the keys the content of the record gives, and tells whether one was not the key it had. */
+    boolean update(final MutableDocument record) {
+      boolean changed = false;
+      if (id)
+        changed = record.has("_id") ?
+            setKey(record, ID_KEY, key(MongoDBToSqlTranslator.convertIdToMongoDB(record.get("_id")))) :
+            record.has(ID_KEY) && record.remove(ID_KEY) != null;
+      if (!unique.isEmpty()) {
+        final Document bson = MongoDBToSqlTranslator.toMatchDocument(record, properties);
+        for (final UniqueKey key : unique)
+          changed |= setKey(record, key.property(), key.multikey() ? keys(bson, key.paths()) : key(bson, key.paths()));
+      }
+      return changed;
+    }
+
+    private static boolean setKey(final MutableDocument record, final String property, final Object key) {
+      if (key.equals(record.get(property)))
+        return false;
+      record.set(property, key);
+      return true;
+    }
+  }
+
   private MongoKeys() {
+  }
+
+  /**
+   * Has the engine write the keys on every create and update of a record of {@code database} (issue #12592), for as long as this
+   * instance of the database is open. Costs nothing on a type without an index on derived keys.
+   */
+  static void keepOnEveryWrite(final Database database) {
+    database.getSchema().getEmbedded().setDerivedPropertiesProvider(KEYS_OF_TYPES);
+  }
+
+  /**
+   * The keys the records of a type hold, {@code null} for none: those of its own indexes and of the ones it inherits, which cover its
+   * records too.
+   */
+  static TypeKeys keysOf(final DocumentType type) {
+    boolean id = false;
+    List<UniqueKey> unique = null;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (isIdKeyIndex(index))
+        id = true;
+      else {
+        final UniqueKey key = uniqueKeyOf(index);
+        if (key != null) {
+          if (unique == null)
+            unique = new ArrayList<>();
+          unique.add(key);
+        }
+      }
+    if (unique == null)
+      return id ? new TypeKeys(true, List.of(), Set.of()) : null;
+
+    final Set<String> properties = new HashSet<>();
+    for (final UniqueKey key : unique)
+      for (final String path : key.paths()) {
+        final int dot = path.indexOf('.');
+        properties.add(dot < 0 ? path : path.substring(0, dot));
+      }
+    return new TypeKeys(id, unique, properties);
+  }
+
+  /**
+   * Saves a record for this plugin: a record that cannot have its keys is refused with mongod's own error, which the engine reports
+   * to the other protocols as an invalid record.
+   *
+   * @return false when a listener vetoed the write
+   */
+  static boolean save(final MutableDocument record) {
+    try {
+      return record.saveReportingVeto();
+    } catch (final ValidationException e) {
+      if (e.getCause() instanceof MongoServerError refused)
+        throw refused;
+      throw e;
+    }
   }
 
   static boolean isKeyProperty(final String name) {
@@ -208,7 +310,8 @@ final class MongoKeys {
    * The unique key a {@code createIndexes} index is on, {@code null} for any other index (the {@code _id} one included).
    */
   static UniqueKey uniqueKeyOf(final TypeIndex index) {
-    if (!index.isUnique() || index.getPropertyNames().size() != 1)
+    // asked by the write of any protocol, which a concurrent DDL can run next to
+    if (!index.isUniqueIfPresent() || index.getPropertyNames().size() != 1)
       return null;
     final String indexed = index.getPropertyNames().getFirst();
     if (!isKeyProperty(indexed) || ID_KEY.equals(indexed))
@@ -223,42 +326,19 @@ final class MongoKeys {
     return new UniqueKey(indexed, pathsOf(indexed), false);
   }
 
-  /**
-   * Whether an update that writes the top-level properties {@code touched} can change a key of {@code unique}: only when it writes
-   * the first segment of a field the key is made of.
-   */
-  static boolean affects(final List<UniqueKey> unique, final String[] touched) {
-    for (final UniqueKey key : unique)
-      for (final String path : key.paths()) {
-        final int dot = path.indexOf('.');
-        final int head = dot < 0 ? path.length() : dot;
-        for (final String property : touched)
-          if (property.length() == head && path.startsWith(property))
-            return true;
-      }
-    return false;
-  }
-
   static boolean hasIdKeyIndex(final DocumentType type) {
     return findIdKeyIndex(type) != null;
   }
 
   static TypeIndex findIdKeyIndex(final DocumentType type) {
     for (final TypeIndex index : type.getAllIndexes(false))
-      if (index.isUnique() && index.getPropertyNames().size() == 1 && ID_KEY.equals(index.getPropertyNames().getFirst()))
+      if (isIdKeyIndex(index))
         return index;
     return null;
   }
 
-  /**
-   * Writes the {@code _id} key (for a document that has an {@code _id}) and the keys of {@code unique} on a record, from the
-   * document as the client reads it.
-   */
-  static void setKeys(final MutableDocument record, final Document bson, final List<UniqueKey> unique) {
-    if (bson.containsKey("_id"))
-      record.set(ID_KEY, key(bson.get("_id")));
-    for (final UniqueKey key : unique)
-      record.set(key.property(), key.multikey() ? keys(bson, key.paths()) : key(bson, key.paths()));
+  private static boolean isIdKeyIndex(final TypeIndex index) {
+    return index.isUniqueIfPresent() && index.getPropertyNames().size() == 1 && ID_KEY.equals(index.getPropertyNames().getFirst());
   }
 
   /**

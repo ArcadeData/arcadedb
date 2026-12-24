@@ -186,6 +186,8 @@ public class LocalDocumentType implements DocumentType {
   protected final RecordEventsRegistry              triggerEvents;
   // The trigger registries a record of this type fires, stamped with the schema's types serial they were computed at
   private volatile TriggerLineage                   triggerLineage;
+  // What computes the derived properties of the records of this type, stamped with the schema's types serial it was answered at
+  private volatile DerivedPropertiesOfType          derivedProperties;
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
   // The declarations the records of this type are validated against, stamped with the schema's types serial: see
@@ -558,6 +560,29 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private record TriggerLineage(long serial, RecordEventsRegistry[] registries) {
+  }
+
+  /**
+   * Sets the properties of a record of this type that a module computes from the others (issue #12592), see {@link DerivedProperties}.
+   * One volatile read when no module does. The provider is asked once per change of the types or of their indexes, not per record: its
+   * answer is served only under the schema's types serial it was given at, read before asking as in {@link #getTriggerLineage()}.
+   */
+  public void applyDerivedProperties(final MutableDocument record) {
+    final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;
+    if (provider == null)
+      return;
+
+    final long serial = schema.getTypesChangeSerial();
+    DerivedPropertiesOfType cached = derivedProperties;
+    if (cached == null || cached.serial() != serial || cached.provider() != provider) {
+      cached = new DerivedPropertiesOfType(serial, provider, provider.of(this));
+      derivedProperties = cached;
+    }
+    if (cached.value() != null)
+      cached.value().apply(record);
+  }
+
+  private record DerivedPropertiesOfType(long serial, DerivedProperties.Provider provider, DerivedProperties value) {
   }
 
   /**
@@ -3162,6 +3187,7 @@ public class LocalDocumentType implements DocumentType {
   private synchronized void refreshOwnIndexes() {
     ownIndexesWithColumnar =
         columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
+    schema.typesChanged();
   }
 
   @Override
@@ -3600,6 +3626,9 @@ public class LocalDocumentType implements DocumentType {
     // ADD AS SUB-INDEX
     propIndex.addIndexOnBucket(index);
     this.bucketSelectionStrategy.setType(this);
+    // AFTER THE INDEX IS VISIBLE, WITH THE SUB-INDEX THAT TELLS WHETHER IT IS UNIQUE: AN ANSWER DERIVED FROM THE INDEXES BEFORE IT IS
+    // NEVER SERVED AGAIN (#12592)
+    schema.typesChanged();
   }
 
   /**

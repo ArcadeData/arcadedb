@@ -1,0 +1,307 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.mongo;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.utility.FileUtils;
+import de.bwaldvogel.mongo.bson.Document;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Issue #12592: the unique indexes of the MongoDB protocol are on derived keys only its own writes kept, so a record written through SQL
+ * or another protocol was not found by its {@code _id}, was not checked for uniqueness, and kept the key of its old value when it was
+ * updated.
+ *
+ * @author Luca Garulli (l.garulli@arcadedata.com)
+ */
+class Issue12592MongoKeysOnEveryWriteTest {
+  private static final String DB_PATH = "./target/databases/issue12592";
+  private static final String A_KEYS  = MongoKeys.multikeyPropertyOf(new String[] { "a" });
+
+  private Database               database;
+  private MongoDBDatabaseWrapper wrapper;
+
+  @BeforeEach
+  void beginTest() {
+    FileUtils.deleteRecursively(new File(DB_PATH));
+    database = new DatabaseFactory(DB_PATH).create();
+    wrapper = new MongoDBDatabaseWrapper(database, null, null);
+  }
+
+  @AfterEach
+  void endTest() {
+    if (database != null) {
+      while (database.isTransactionActive())
+        database.rollback();
+      ((DatabaseInternal) database).getEmbedded().drop();
+    }
+  }
+
+  @Test
+  void aRecordWrittenThroughSqlIsFoundUpdatedAndDeletedByItsId() {
+    insert("Mixed", new Document("_id", 1).append("k", "mongo"));
+    sql("INSERT INTO Mixed SET _id = 2, k = 'sql'");
+
+    assertThat(ks("Mixed", new Document("_id", 2))).containsExactly("sql");
+    assertThat(ks("Mixed", new Document("_id", "2"))).as("the text is another _id").isEmpty();
+
+    assertThat(update("Mixed", new Document("_id", 2), new Document("$set", new Document("k", "changed"))).get("n")).isEqualTo(1);
+    assertThat(ks("Mixed", new Document("_id", 2))).containsExactly("changed");
+    assertThat(command("delete", "Mixed",
+        new Document("deletes", List.of(new Document("q", new Document("_id", 2)).append("limit", 0)))).get("n")).isEqualTo(1);
+    assertThat(ks("Mixed", new Document())).containsExactly("mongo");
+  }
+
+  @Test
+  void aDuplicatedIdIsRefusedWhicheverProtocolWritesIt() {
+    insert("Dup", new Document("_id", 1));
+    sql("INSERT INTO Dup SET _id = 2");
+
+    assertThatThrownBy(() -> insert("Dup", new Document("_id", 2L))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> sql("INSERT INTO Dup SET _id = 1")).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument("Dup").set("_id", 1).save())).isInstanceOf(
+        DuplicatedKeyException.class);
+    // the types are told apart as on the MongoDB side, and a record without an _id has no key
+    sql("INSERT INTO Dup SET _id = '1'");
+    sql("INSERT INTO Dup SET k = 1");
+    sql("INSERT INTO Dup SET k = 2");
+    assertThat(find("Dup", new Document())).hasSize(5);
+  }
+
+  @Test
+  void aSqlUpdateMovesTheKeys() {
+    createUniqueIndex("Moved", new Document("a", 1));
+    insert("Moved", new Document("_id", 1).append("a", List.of(1, 2)).append("k", "x"));
+
+    sql("UPDATE Moved SET _id = 10, a = [2, 3] WHERE _id = 1");
+    assertThat(ks("Moved", new Document("_id", 10))).containsExactly("x");
+    assertThat(ks("Moved", new Document("_id", 1))).isEmpty();
+
+    // what the record had is free, what it has now is taken
+    insert("Moved", new Document("_id", 1).append("a", 1));
+    assertThatThrownBy(() -> insert("Moved", new Document("_id", 10).append("a", 50))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> insert("Moved", new Document("_id", 11).append("a", 3))).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> sql("INSERT INTO Moved SET _id = 12, a = 2")).isInstanceOf(DuplicatedKeyException.class);
+
+    sql("UPDATE Moved REMOVE _id WHERE _id = 10");
+    insert("Moved", new Document("_id", 10).append("a", 60));
+    // a key written by hand is not one
+    sql("UPDATE Moved SET `" + MongoKeys.ID_KEY + "` = 'x' WHERE _id = 10");
+    assertThat(find("Moved", new Document("_id", 10))).hasSize(1);
+  }
+
+  @Test
+  void parallelArraysWrittenThroughSqlAreAnInvalidRecord() {
+    createUniqueIndex("ParallelArrays", new Document("a", 1).append("b", 1));
+    assertThatThrownBy(() -> sql("INSERT INTO ParallelArrays SET _id = 1, a = [1, 2], b = [3, 4]")).isInstanceOf(ValidationException.class)
+        .hasMessageContaining("cannot index parallel arrays");
+    assertThat(database.countType("ParallelArrays", false)).isZero();
+  }
+
+  @Test
+  void theKeysAreTheOnesOfWhatATriggerWrote() {
+    insert("Triggered", new Document("_id", 1));
+    sql("CREATE TRIGGER moveId BEFORE CREATE ON TYPE Triggered EXECUTE JAVASCRIPT 'record.set(\"_id\", 7); true;'");
+    sql("INSERT INTO Triggered SET _id = 2, k = 'x'");
+    assertThat(ks("Triggered", new Document("_id", 7))).containsExactly("x");
+    assertThat(ks("Triggered", new Document("_id", 2))).isEmpty();
+  }
+
+  @Test
+  void theOtherWritePathsKeepTheKeys() {
+    // the vertices of a graph, which the MongoDB protocol reads and updates but does not insert
+    database.getSchema().createVertexType("Paths");
+    sql("CREATE VERTEX Paths SET _id = 1, k = 'before'");
+    createUniqueIndex("Paths", new Document("_id", 1));
+
+    database.transaction(() -> database.command("opencypher", "CREATE (n:Paths {_id: 2, k: 'cypher'})").close());
+    database.async().createRecord(database.newVertex("Paths").set("_id", 3).set("k", "async"), null);
+    database.async().waitCompletion();
+    sql("CREATE VERTEX TYPE SubPaths EXTENDS Paths");
+    sql("CREATE VERTEX SubPaths SET _id = 4, k = 'subtype'");
+
+    // an edge changes the vertices and not their keys
+    database.getSchema().createEdgeType("Linked");
+    sql("CREATE EDGE Linked FROM (SELECT FROM Paths WHERE _id = 2) TO (SELECT FROM Paths WHERE _id = 3)");
+
+    for (final Map.Entry<Integer, String> expected : Map.of(1, "before", 2, "cypher", 3, "async", 4, "subtype").entrySet()) {
+      assertThat(ks("Paths", new Document("_id", expected.getKey()))).containsExactly(expected.getValue());
+      assertThatThrownBy(() -> sql("CREATE VERTEX Paths SET _id = " + expected.getKey())).isInstanceOf(DuplicatedKeyException.class);
+    }
+    database.transaction(() -> database.command("opencypher", "MATCH (n:Paths {_id: 2}) SET n._id = 20").close());
+    assertThat(ks("Paths", new Document("_id", 20))).containsExactly("cypher");
+    assertThat(ks("Paths", new Document("_id", 2))).isEmpty();
+  }
+
+  @Test
+  void theKeysAreKeptAfterTheSchemaIsReloaded() throws Exception {
+    // what an HA replica does for every schema change of its leader: the types are new instances
+    insert("Reloaded", new Document("_id", 1));
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    final DocumentType before = schema.getType("Reloaded");
+    schema.load(ComponentFile.MODE.READ_WRITE, true);
+    assertThat(schema.getType("Reloaded")).isNotSameAs(before);
+
+    sql("INSERT INTO Reloaded SET _id = 2, k = 'sql'");
+    assertThat(ks("Reloaded", new Document("_id", 2))).containsExactly("sql");
+  }
+
+  @Test
+  void aTypeWithoutKeyIndexesIsLeftAsItIs() {
+    insert("Other", new Document("_id", 1));
+    database.getSchema().createDocumentType("Plain");
+    sql("INSERT INTO Plain SET _id = 1, a = 2");
+    sql("UPDATE Plain SET a = 3");
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Plain")) {
+      assertThat(rs.next().getPropertyNames()).containsExactlyInAnyOrder("_id", "a");
+    }
+  }
+
+  @Test
+  void whatAnEarlierReleaseStoredGetsItsKeysOnTheNextWriteThroughThePlugin() {
+    createUniqueIndex("Earlier", new Document("a", 1));
+    insert("Earlier", new Document("_id", 1).append("a", 1).append("k", "keyed"));
+    asAnEarlierRelease("Earlier", () -> {
+      // no key at all, the keys of the values it had, and a chain where a record takes what a later one still holds the key of
+      database.newDocument("Earlier").set("_id", 2).set("a", 2).set("k", "sql").save();
+      database.newDocument("Earlier").set("_id", 4).set("a", 4).set("k", "moved").set(MongoKeys.ID_KEY, MongoKeys.key(3)).set(A_KEYS,
+          List.of(MongoKeys.key(3))).save();
+      database.newDocument("Earlier").set("_id", 5).set("a", 5).set("k", "last").set(MongoKeys.ID_KEY, MongoKeys.key(4)).set(A_KEYS,
+          List.of(MongoKeys.key(4))).save();
+    });
+    assertThat(ks("Earlier", new Document("_id", 2))).isEmpty();
+
+    // an update is enough, and finds it
+    assertThat(update("Earlier", new Document("_id", 2), new Document("$set", new Document("z", 1))).get("n")).isEqualTo(1);
+
+    assertThat(database.getSchema().getType("Earlier").getCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED)).isEqualTo(true);
+    assertThat(ks("Earlier", new Document("_id", 4))).containsExactly("moved");
+    assertThat(ks("Earlier", new Document("_id", 5))).containsExactly("last");
+    insert("Earlier", new Document("_id", 3).append("a", 3));
+    for (int id = 1; id <= 5; id++) {
+      final int taken = id;
+      assertThatThrownBy(() -> insert("Earlier", new Document("_id", taken).append("a", 100))).isInstanceOf(DuplicatedKeyException.class);
+      assertThatThrownBy(() -> insert("Earlier", new Document("_id", 100).append("a", taken))).isInstanceOf(DuplicatedKeyException.class);
+    }
+  }
+
+  @Test
+  void aDuplicateAnEarlierReleaseLetInDoesNotFailTheWrites() {
+    insert("Twice", new Document("_id", 1).append("k", "keyed"));
+    asAnEarlierRelease("Twice", () -> {
+      database.newDocument("Twice").set("_id", 1).set("k", "duplicate").save();
+      database.newDocument("Twice").set("_id", 2).set("k", "sql").save();
+    });
+
+    insert("Twice", new Document("_id", 3).append("k", "new"));
+
+    assertThat(ks("Twice", new Document("_id", 1))).containsExactly("keyed");
+    assertThat(ks("Twice", new Document("_id", 2))).as("a record in the same batch").containsExactly("sql");
+    assertThat(ks("Twice", new Document())).containsExactlyInAnyOrder("keyed", "duplicate", "sql", "new");
+    // once it has an _id of its own it is found by it
+    sql("UPDATE Twice SET _id = 9 WHERE k = 'duplicate'");
+    assertThat(ks("Twice", new Document("_id", 9))).containsExactly("duplicate");
+  }
+
+  @Test
+  void aCollectionWithoutTheIndexChecksTheRecordsOfTheOtherProtocolsToo() {
+    // duplicates make the index impossible to build: every insert checks the _id by hand
+    database.getSchema().createDocumentType("ByHand");
+    sql("INSERT INTO ByHand SET _id = 1");
+    sql("INSERT INTO ByHand SET _id = 1");
+    insert("ByHand", new Document("_id", 2));
+    assertThat(MongoKeys.hasIdKeyIndex(database.getSchema().getType("ByHand"))).isFalse();
+
+    sql("INSERT INTO ByHand SET _id = 3");
+    sql("INSERT INTO ByHand SET k = 'no id'");
+    for (final int taken : new int[] { 1, 2, 3 })
+      assertThatThrownBy(() -> insert("ByHand", new Document("_id", taken))).isInstanceOf(DuplicatedKeyException.class);
+    insert("ByHand", new Document("_id", "3"), new Document("_id", null));
+    assertThatThrownBy(() -> insert("ByHand", new Document("_id", null))).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** Runs a transaction whose writes keep no key, on a collection nobody checked the keys of. */
+  private void asAnEarlierRelease(final String collection, final Runnable writes) {
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    schema.getType(collection).setCustomValue(MongoDBCollectionWrapper.KEYS_RECONCILED, null);
+    schema.setDerivedPropertiesProvider(null);
+    database.transaction(writes::run);
+    MongoKeys.keepOnEveryWrite(database);
+  }
+
+  private void sql(final String statement) {
+    if (statement.startsWith("CREATE T") || statement.startsWith("CREATE VERTEX TYPE"))
+      database.command("sql", statement);
+    else
+      database.transaction(() -> database.command("sql", statement).close());
+  }
+
+  private void createUniqueIndex(final String collection, final Document key) {
+    command("createIndexes", collection,
+        new Document("indexes", List.of(new Document("key", key).append("name", "unique_" + key.keySet()).append("unique", true))));
+  }
+
+  private void insert(final String collection, final Document... documents) {
+    database.getSchema().getOrCreateDocumentType(collection);
+    new MongoDBCollectionWrapper(database, collection).insertDocuments(List.of(documents));
+  }
+
+  private Document update(final String collection, final Document filter, final Document update) {
+    return command("update", collection, new Document("updates", List.of(new Document("q", filter).append("u", update))));
+  }
+
+  private Document command(final String command, final String collection, final Document arguments) {
+    final Document document = new Document(command, collection);
+    document.putAll(arguments);
+    return wrapper.handleCommand(null, command, document, null, null);
+  }
+
+  private List<Document> find(final String collection, final Document filter) {
+    final Document reply = command("find", collection, new Document("filter", filter));
+    final List<Document> documents = new ArrayList<>();
+    for (final Object document : (List<?>) ((Document) reply.get("cursor")).get("firstBatch"))
+      documents.add((Document) document);
+    return documents;
+  }
+
+  private List<Object> ks(final String collection, final Document filter) {
+    final List<Object> ks = new ArrayList<>();
+    for (final Document document : find(collection, filter))
+      ks.add(document.get("k"));
+    return ks;
+  }
+}
