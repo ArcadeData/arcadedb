@@ -316,7 +316,7 @@ public class UpdateItem extends SimpleNode {
         // (Object) picks the Object overload, which promotes 0 to the operand's numeric type
         return operand instanceof Number ? explicitOperator.apply((Object) 0, operand) : null;
     }
-    return explicitOperator.apply(current, operand);
+    return explicitOperator.applyWithin(context, current, operand);
   }
 
   public Identifier getLeft() {

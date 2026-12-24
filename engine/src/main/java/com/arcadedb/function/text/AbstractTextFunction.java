@@ -25,9 +25,12 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -201,5 +204,39 @@ public abstract class AbstractTextFunction implements StatelessFunction {
     if (title == first)
       return word;
     return new StringBuilder(word.length()).appendCodePoint(title).append(word, Character.charCount(first), word.length()).toString();
+  }
+
+  /**
+   * {@link Matcher#replaceAll(String)}, with the length of the answer checked as it grows. A match {@code keep} answers true for is
+   * left as it is.
+   */
+  protected String replaceAllBounded(final Matcher matcher, final String replacement, final CommandContext context,
+      final Predicate<Matcher> keep) {
+    // Each group reference writes at most the longest group of the match
+    int references = 0;
+    for (int i = 0; i < replacement.length(); i++)
+      if (replacement.charAt(i) == '$')
+        ++references;
+
+    final ExpressionHeapLimit.TextGrowth growth = new ExpressionHeapLimit.TextGrowth(context, getName() + "()");
+    final StringBuilder result = new StringBuilder();
+    while (matcher.find()) {
+      if (keep != null && keep.test(matcher)) {
+        growth.check((long) result.length() + matcher.group().length());
+        matcher.appendReplacement(result, Matcher.quoteReplacement(matcher.group()));
+        continue;
+      }
+      long added = replacement.length();
+      if (references > 0) {
+        int longest = 0;
+        for (int group = 0; group <= matcher.groupCount(); group++)
+          longest = Math.max(longest, matcher.end(group) - matcher.start(group));
+        added += (long) references * longest;
+      }
+      growth.check(result.length() + added);
+      matcher.appendReplacement(result, replacement);
+    }
+    matcher.appendTail(result);
+    return result.toString();
   }
 }

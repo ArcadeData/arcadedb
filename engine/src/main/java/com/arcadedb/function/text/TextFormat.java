@@ -20,6 +20,7 @@ package com.arcadedb.function.text;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.utility.StringUtils;
 
 import java.util.List;
@@ -66,6 +67,11 @@ public class TextFormat extends AbstractTextFunction {
     // A value that is not a list is the one parameter
     final List<Object> params = CypherFunctionHelper.asListOrNull(args[1]);
     final Object[] values = params != null ? params.toArray() : new Object[] { args[1] };
+
+    long length = 0;
+    for (final Object value : values)
+      length += ExpressionHeapLimit.textLength(context, value);
+    ExpressionHeapLimit.checkText(context, getName() + "()", length);
 
     // APOC fails on a null language; it is the default one here
     final String language = args.length > 2 && args[2] != null ? requireString(args[2]) : DEFAULT_LANGUAGE;
