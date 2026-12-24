@@ -72,6 +72,11 @@ public final class MCPScopedDatabaseUser implements SecurityDatabaseUser {
   }
 
   @Override
+  public Object getAccessState() {
+    return delegate.getAccessState();
+  }
+
+  @Override
   public boolean isServerAdministrator() {
     return delegate.isServerAdministrator();
   }

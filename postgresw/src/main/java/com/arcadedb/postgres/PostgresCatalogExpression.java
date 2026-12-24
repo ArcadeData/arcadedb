@@ -97,8 +97,8 @@ abstract class PostgresCatalogExpression {
    */
   static final int NODES_PER_UNIT = 16;
 
-  /** How many characters of a text literal weigh as much as one node: comparing or changing a text reads all of it. */
-  private static final int CHARACTERS_PER_NODE = 16;
+  /** How many characters of a text weigh as much as one node: comparing, changing or building a text reads all of it. */
+  static final int CHARACTERS_PER_NODE = 16;
 
   /**
    * How many nodes the tree rooted here has, with the length of its text literals counted in: the most one evaluation of it reads.
@@ -176,6 +176,20 @@ abstract class PostgresCatalogExpression {
      * @throws BudgetExceeded when the statement has spent what it may
      */
     default void evaluating(final int nodes) {
+      // a resolver that belongs to no statement has no budget to charge
+    }
+
+    /**
+     * Charges the statement this resolver evaluates a row of for a text of {@code characters} characters, before it is built: the
+     * text an expression makes is kept in the answer, and a statement may make a text of any length out of a few nodes. The
+     * characters count against what the statement may build in all, and as work, as the characters of a literal do. A resolver
+     * that belongs to no statement has no budget to charge.
+     *
+     * @param characters the length of the text about to be built, or of the text added to the one being built
+     *
+     * @throws BudgetExceeded when the statement has built all the text it may
+     */
+    default void building(final long characters) {
       // a resolver that belongs to no statement has no budget to charge
     }
 
@@ -568,7 +582,7 @@ abstract class PostgresCatalogExpression {
 
       // The plain scalar functions a catalog query wraps a column in - most often lower() on a name it is
       // about to compare. They are about their arguments alone, so they are evaluated here too.
-      final Object scalar = scalarFunction(name, values);
+      final Object scalar = scalarFunction(resolver, name, values);
       if (scalar != NOT_A_SCALAR_FUNCTION)
         return scalar;
 
@@ -613,7 +627,13 @@ abstract class PostgresCatalogExpression {
     }
   }
 
-  private static Object scalarFunction(final String name, final List<Object> values) {
+  /**
+   * The value of a scalar function, which is about its arguments alone. A text it builds is charged to the statement for its
+   * length, see {@link Resolver#building}: before it is built when its length is not bounded by the texts it is made of, as a
+   * {@code concat} and a {@code replace} are not, and once it is when it is a copy of one text at most (case, trimming, a
+   * substring).
+   */
+  private static Object scalarFunction(final Resolver resolver, final String name, final List<Object> values) {
     switch (name) {
     case "lower", "upper", "length", "abs", "trim", "btrim", "ltrim", "rtrim", "replace", "concat", "substring", "substr",
          "array_upper", "array_lower", "array_length", "cardinality" -> {
@@ -629,8 +649,12 @@ abstract class PostgresCatalogExpression {
     if ("concat".equals(name)) {
       final StringBuilder buffer = new StringBuilder();
       for (final Object value : values)
-        if (value != null)
-          buffer.append(asString(value));
+        if (value != null) {
+          final String text = asString(value);
+          // each text is charged before it is added, so the one that takes the result past what is allowed is never copied
+          resolver.building(text.length());
+          buffer.append(text);
+        }
       return buffer.toString();
     }
 
@@ -641,25 +665,66 @@ abstract class PostgresCatalogExpression {
       return values.isEmpty() ? UNKNOWN : null;
 
     final String first = asString(values.get(0));
+    if ("replace".equals(name)) {
+      if (values.size() != 3)
+        return UNKNOWN;
+      return values.get(1) == null || values.get(2) == null ? null :
+          replace(resolver, first, asString(values.get(1)), asString(values.get(2)));
+    }
+
     // btrim(string, characters) takes the characters named off the ends instead of the spaces
     if (values.size() == 2 && ("trim".equals(name) || "btrim".equals(name) || "ltrim".equals(name) || "rtrim".equals(name))) {
       if (values.get(1) == null)
         return null;
-      return strip(first, asString(values.get(1)), !"rtrim".equals(name), !"ltrim".equals(name));
+      return built(resolver, first, strip(first, asString(values.get(1)), !"rtrim".equals(name), !"ltrim".equals(name)));
     }
     return switch (name) {
-      case "lower" -> first.toLowerCase(Locale.ENGLISH);
-      case "upper" -> first.toUpperCase(Locale.ENGLISH);
+      case "lower" -> built(resolver, first, first.toLowerCase(Locale.ENGLISH));
+      case "upper" -> built(resolver, first, first.toUpperCase(Locale.ENGLISH));
       case "length" -> (long) first.length();
-      case "trim", "btrim" -> first.trim();
-      case "ltrim" -> first.stripLeading();
-      case "rtrim" -> first.stripTrailing();
+      case "trim", "btrim" -> built(resolver, first, first.trim());
+      case "ltrim" -> built(resolver, first, first.stripLeading());
+      case "rtrim" -> built(resolver, first, first.stripTrailing());
       case "abs" -> values.get(0) instanceof Number n ? (Object) Math.abs(n.doubleValue()) : UNKNOWN;
-      case "replace" -> values.size() == 3 && values.get(1) != null && values.get(2) != null ?
-          first.replace(asString(values.get(1)), asString(values.get(2))) : (values.size() == 3 ? null : UNKNOWN);
-      case "substring", "substr" -> substring(first, values);
+      case "substring", "substr" -> built(resolver, first, substring(first, values));
       default -> UNKNOWN;
     };
+  }
+
+  /**
+   * Charges the statement for the text a function made of {@code source}, when it is another text than {@code source}: one that
+   * is the same text again (nothing to trim, no letter to change) is not built, and costs nothing.
+   *
+   * @return {@code result}
+   *
+   * @throws BudgetExceeded when the statement has built all the text it may
+   */
+  private static Object built(final Resolver resolver, final String source, final Object result) {
+    if (result instanceof String text && text != source)
+      resolver.building(text.length());
+    return result;
+  }
+
+  /**
+   * {@code replace(text, from, to)}. What the text becomes is worked out first, and charged before it is built: every occurrence of
+   * {@code from} becomes {@code to}, so a call whose {@code to} is longer than its {@code from} makes a text longer than the one it
+   * was given, by as much for each occurrence, and as many calls nested make one the length of the product of their growths. An
+   * empty {@code from} is found before every character and after the last one, as {@link String#replace} reads it.
+   */
+  private static String replace(final Resolver resolver, final String text, final String from, final String to) {
+    long length = text.length();
+    if (to.length() > from.length()) {
+      long occurrences = 0;
+      if (from.isEmpty())
+        occurrences = length + 1;
+      else
+        for (int at = text.indexOf(from); at >= 0; at = text.indexOf(from, at + from.length()))
+          ++occurrences;
+      length += occurrences * (to.length() - from.length());
+    }
+    // a text that grows by nothing is no longer than it was, whatever the occurrences: it is charged for the text it is made of
+    resolver.building(length);
+    return text.replace(from, to);
   }
 
   /**
@@ -929,7 +994,7 @@ abstract class PostgresCatalogExpression {
         return UNKNOWN;
 
       return switch (operator) {
-        case "||" -> l == null || r == null ? null : asString(l) + asString(r);
+        case "||" -> l == null || r == null ? null : concatenation(resolver, asString(l), asString(r));
         case "&" -> l == null || r == null ? null : l instanceof Number ln && r instanceof Number rn ?
             (Object) (ln.longValue() & rn.longValue()) : UNKNOWN;
         case "+", "-", "*", "/" -> arithmetic(operator, l, r);
@@ -937,6 +1002,12 @@ abstract class PostgresCatalogExpression {
         case "LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE" -> like(resolver, operator, l, r);
         default -> compare(operator, l, r);
       };
+    }
+
+    /** The two texts one after the other, charged to the statement for the length of the text it makes before it is made. */
+    private static String concatenation(final Resolver resolver, final String left, final String right) {
+      resolver.building((long) left.length() + right.length());
+      return left.concat(right);
     }
 
     private static Object arithmetic(final String operator, final Object l, final Object r) {

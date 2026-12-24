@@ -73,7 +73,12 @@ const recorder = (opts = {}) => {
       pulls: {
         get: async (args) => {
           record("pulls.get", args);
-          return { data: { number: args.pull_number, head: { sha: opts.prHead } } };
+          return {
+            data: {
+              number: args.pull_number,
+              head: { sha: opts.prHead, ref: opts.prHeadRef, repo: opts.prHeadRepo ? { full_name: opts.prHeadRepo } : undefined },
+            },
+          };
         },
         listCommits: async (args) => {
           record("pulls.listCommits", args);
@@ -215,6 +220,7 @@ const runApply = async (output, opts = {}) => {
     CLASSIFY_RESULT: pick("classifyResult", "success"),
     DECISION_SAVED: pick("decisionSaved", output ? "true" : "false"),
     DRY_RUN: opts.dryRun ? "true" : "false",
+    WITHHOLD_HEAD_REF: opts.withholdRef,
   };
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined) delete process.env[name];
@@ -546,7 +552,54 @@ const applyCases = async () => {
   }
 };
 
-const cases = [configCases, parseCases, sanitizeCases, applyCases];
+// A review on a branch of this repository that matches WITHHOLD_HEAD_REF is limited to what the code does:
+// the lines that name the purpose of the change are withheld, and the marker, the labels and every
+// other line are untouched. The branch name alone is not trusted: a fork can name its branch anything.
+const withheldReviewCases = async () => {
+  const { withholdPurpose } = loadApply();
+  check("withhold: clean text is untouched", withholdPurpose("- adds a size check\n- renames a helper"), { text: "- adds a size check\n- renames a helper", withheld: 0 });
+  const mixed = withholdPurpose("Looks fine.\n- closes a log injection hole\n- adds a size check\n- lets an attacker forge entries");
+  check("withhold: only the lines that name the purpose go", mixed.text.split("\n").filter((l) => !l.startsWith("- (")).join("|"), "Looks fine.|- adds a size check");
+  check("withhold: counted", mixed.withheld, 2);
+  check("withhold: each withheld line is replaced by a neutral one", mixed.text.split("\n").filter((l) => l.startsWith("- (")).length, 2);
+  for (const word of ["SSRF block-list", "script injection", "permission gap", "privilege escalation", "attacker-chosen keys", "a security issue", "XSS", "path traversal", "CVE-2026-1", "GHSA-xxxx-yyyy-zzzz", "bypass", "unauthorized access", "spoofing"])
+    check(`withhold: ${word}`, withholdPurpose(`- fixes ${word} here`).withheld, 1);
+
+  const body = (r) => callsOf(r.log, "createComment")[0]?.args.body ?? "";
+  const review = "- adds a size check\n- closes a log injection hole in the parser\n- keeps the old default";
+  const ref = "^topic/[0-9a-f]{12}$";
+  const own = { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref };
+  let r = await runApply(decision({ review }), own);
+  check("withheld review: marker kept", body(r).split("\n")[0], `<!-- classify-pr sha=${H} verdict=lgtm -->`);
+  check("withheld review: the triage line is kept", /\*\*Triage\*\*: `triage:lgtm`/.test(body(r)), true);
+  check("withheld review: the revealing line is gone", /injection/i.test(body(r)), false);
+  check("withheld review: the other lines stay", body(r).includes("- adds a size check") && body(r).includes("- keeps the old default"), true);
+  check("withheld review: says that lines were withheld", body(r).includes("_1 line(s) withheld: on this branch the review is limited to what the code does._"), true);
+  const plain = await runApply(decision({ review }), { prHeadRef: "fix/12345-parser", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref });
+  check("withheld review: the labels are those of any PR", [addedOf(r.log), removedOf(r.log)], [addedOf(plain.log), removedOf(plain.log)]);
+  r = await runApply(decision({ review: "- adds a size check\n- keeps the old default" }), own);
+  check("withheld review: nothing withheld, no note", body(r).includes("withheld"), false);
+  r = await runApply(decision({ verdict: "unsafe", security_reason: "a hostile script injection in the build", review }), { ...own, prLabels: [], repoLabels: REPO_LABELS });
+  check("withheld review: the security reason is withheld too", /injection/i.test(body(r)), false);
+  check("withheld review: the unsafe marker is kept", body(r).split("\n")[0], `<!-- classify-pr sha=${H} verdict=unsafe -->`);
+
+  r = await runApply(decision({ review }), { prHeadRef: "topic/0123456789ab", prHeadRepo: "someone/arcadedb", withholdRef: ref });
+  check("fork branch with the same name: review untouched", body(r).includes("log injection"), true);
+  r = await runApply(decision({ review }), { prHeadRef: "fix/12345-parser", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref });
+  check("other branch of this repository: review untouched", body(r).includes("log injection"), true);
+  r = await runApply(decision({ review }), { prHeadRef: "topic/docs", prHeadRepo: "ArcadeData/arcadedb", withholdRef: ref });
+  check("a branch that does not match: review untouched", body(r).includes("log injection"), true);
+  r = await runApply(decision({ review }), { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb" });
+  check("the variable is unset: nothing is withheld, whatever the branch", body(r).includes("log injection"), true);
+  for (const bad of ["(", "", "   ", "x".repeat(201)]) {
+    r = await runApply(decision({ review }), { prHeadRef: "topic/0123456789ab", prHeadRepo: "ArcadeData/arcadedb", withholdRef: bad });
+    check(`an unusable pattern switches it off: ${JSON.stringify(bad.slice(0, 5))}`, body(r).includes("log injection"), true);
+  }
+  r = await runApply(decision({ review }));
+  check("no branch known: review untouched", body(r).includes("log injection"), true);
+};
+
+const cases = [configCases, parseCases, sanitizeCases, applyCases, withheldReviewCases];
 
 (async () => {
   for (const group of cases) await group();

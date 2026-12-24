@@ -22,8 +22,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 
-import java.util.Objects;
-
 public abstract class BaseRecord implements Record {
   protected final DatabaseInternal database;
   protected       RID              rid;
@@ -166,13 +164,30 @@ public abstract class BaseRecord implements Record {
       return false;
 
     final RID pRID = ((Identifiable) o).getIdentity();
+    if (rid != null || pRID != null)
+      return rid != null && rid.equals(pRID);
 
-    return Objects.equals(rid, pRID);
+    // NEITHER HAS AN IDENTITY: AN EMBEDDED DOCUMENT, OR A COPY OF ONE, IS EQUAL BY CONTENT TO ANOTHER ONE, AS ITS CONTENT HASH CODE SAYS.
+    // ANY OTHER RECORD (A NEW DOCUMENT, VERTEX OR EDGE, ONE WHOSE CREATION WAS ROLLED BACK, A DETACHED COPY OF A RECORD NEVER SAVED) IS EQUAL
+    // TO ITSELF ONLY, AS ITS IDENTITY HASH CODE SAYS. TWO NULL IDENTITIES USED TO MAKE ANY TWO OF THEM EQUAL, WHATEVER THEIR TYPE AND
+    // CONTENT, WITH DIFFERENT HASH CODES (ISSUES #14363 AND #15280)
+    return isEmbeddedContent() && o instanceof BaseRecord other && other.isEmbeddedContent()
+        && ImmutableEmbeddedDocument.sameContent((Document) this, (Document) other);
+  }
+
+  /**
+   * Whether this record is an embedded document or a copy of one (a detached copy, the copy a remote client builds), which has no
+   * identity of its own and is therefore equal by content to another one, with a hash code taken from its content.
+   */
+  protected boolean isEmbeddedContent() {
+    return false;
   }
 
   @Override
   public int hashCode() {
-    return rid != null ? rid.hashCode() : super.hashCode();
+    if (rid != null)
+      return rid.hashCode();
+    return isEmbeddedContent() ? ImmutableEmbeddedDocument.contentHashCode((Document) this) : super.hashCode();
   }
 
   @Override

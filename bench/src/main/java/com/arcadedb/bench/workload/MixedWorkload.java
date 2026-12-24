@@ -195,7 +195,7 @@ public class MixedWorkload implements Workload {
           || RemoteClients.count(db, "sql", "SELECT count(*) AS n FROM " + MixedPhase.SENSOR_TYPE) != 0)
         return false;
       final Set<String> indexes = new HashSet<>();
-      try (final ResultSet rs = db.query("sql", "SELECT name FROM schema:indexes")) {
+      try (final ResultSet rs = db.query("sql", "SELECT name FROM schema:indexes WHERE pendingRebuild IS NULL")) {
         while (rs.hasNext())
           indexes.add(rs.next().getProperty("name"));
       }

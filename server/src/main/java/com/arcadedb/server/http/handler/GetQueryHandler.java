@@ -64,7 +64,8 @@ public class GetQueryHandler extends AbstractQueryHandler {
       throws IOException {
     final QueryProfile profile = new QueryProfile();
     QueryProfile.pushCurrent(profile);
-    try {
+    // The heap the buffered answer takes, charged to the budget the queries share: given back here, or when the answer has been sent
+    try (final ResponseHeap heap = new ResponseHeap("HTTP response")) {
       // "Deserialization" for the GET endpoint is the URL query-parameter parsing (decode + lookup).
       final long deserializationStart = System.nanoTime();
       final String text = commandSegment(exchange);
@@ -74,6 +75,9 @@ public class GetQueryHandler extends AbstractQueryHandler {
       final String language = getQueryParameter(exchange, "language");
       if (language == null)
         return new ExecutionResponse(400, "{ \"error\" : \"Language is null\"}");
+
+      // As the caller sent it: the position of a syntax error is rebased onto this text (issue #15691)
+      exchange.putAttachment(COMMAND_TEXT, text);
 
       String serializer = getQueryParameter(exchange, "serializer");
       if (serializer == null)
@@ -131,7 +135,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
         if (qResult instanceof ExplainResultSet) {
           final ExecutionPlan executionPlan = drainExplainResultSet(qResult);
           final SerializationOutcome outcome = serializeResultSetBounded(database, serializer, limit,
-              getMaxResultRows(), response, qResult, includeTypeHints);
+              getMaxResultRows(), response, qResult, includeTypeHints, heap);
           reportLimits(response, limit, outcome);
           reportExplainPlan(response, executionPlan);
           profile.addSerializationNanos(System.nanoTime() - serializationStart);
@@ -147,7 +151,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
           // ... and above all of them the hard ceiling, which no caller can widen: a response that would exceed
           // it is refused with 413 rather than truncated (issue #5719).
           final SerializationOutcome outcome = serializeResultSetBounded(database, serializer, limit, getMaxResultRows(),
-              response, qResult, includeTypeHints);
+              response, qResult, includeTypeHints, heap);
           reportLimits(response, limit, outcome);
           logIfTruncatedByDefault(database.getName(), text, limit, requestLimit, planLimit, outcome);
           profile.addSerializationNanos(System.nanoTime() - serializationStart);
@@ -168,7 +172,7 @@ public class GetQueryHandler extends AbstractQueryHandler {
         }
       }
 
-      return streamed ? null : new ExecutionResponse(200, response.toString());
+      return streamed ? null : new ExecutionResponse(200, response.toString()).holding(heap, exchange);
     } finally {
       QueryProfile.popCurrent();
     }

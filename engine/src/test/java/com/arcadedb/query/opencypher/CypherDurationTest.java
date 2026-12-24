@@ -899,4 +899,59 @@ class CypherDurationTest {
       }
     }
   }
+
+  /**
+   * Regression test for issue #13715: a negative duration is a negative {@code seconds} plus a positive sub-second
+   * fraction, so {@code seconds * unitsPerSecond} passed {@code Long.MIN_VALUE} for the duration whose total is exactly
+   * {@code Long.MIN_VALUE} nanoseconds (or milliseconds, or microseconds) although the total fits. The accessor raised
+   * an ArithmeticError for it; Neo4j 5.26 answers {@code -9223372036854775808}.
+   */
+  @Nested
+  class Issue13715DurationMinSubSecondTotal extends TestHelper {
+    @Test
+    void theDurationOfLongMinValueNanosecondsAnswersItsTotal() {
+      assertThat(accessor("duration({seconds: -9223372037, nanoseconds: 145224192})", "nanoseconds")).isEqualTo(Long.MIN_VALUE);
+    }
+
+    @Test
+    void theDurationOfLongMinValueMillisecondsAndMicrosecondsAnswersItsTotal() {
+      assertThat(accessor("duration({seconds: -9223372036854776, milliseconds: 192})", "milliseconds")).isEqualTo(Long.MIN_VALUE);
+      assertThat(accessor("duration({seconds: -9223372036855, microseconds: 224192})", "microseconds")).isEqualTo(Long.MIN_VALUE);
+    }
+
+    @Test
+    void theDurationOfLongMaxValueStillAnswersItsTotal() {
+      assertThat(accessor("duration({seconds: 9223372036, nanoseconds: 854775807})", "nanoseconds")).isEqualTo(Long.MAX_VALUE);
+      assertThat(accessor("duration({seconds: 9223372036854775, milliseconds: 807})", "milliseconds")).isEqualTo(Long.MAX_VALUE);
+      assertThat(accessor("duration({seconds: 9223372036854, microseconds: 775807})", "microseconds")).isEqualTo(Long.MAX_VALUE);
+    }
+
+    @Test
+    void anOrdinaryNegativeDurationKeepsItsTotal() {
+      assertThat(accessor("duration({nanoseconds: -1})", "nanoseconds")).isEqualTo(-1L);
+      assertThat(accessor("duration({seconds: -2, nanoseconds: 1})", "nanoseconds")).isEqualTo(-1_999_999_999L);
+      assertThat(accessor("duration({seconds: -2, milliseconds: 1})", "milliseconds")).isEqualTo(-1_999L);
+      assertThat(accessor("duration({seconds: -2, microseconds: 1})", "microseconds")).isEqualTo(-1_999_999L);
+      assertThat(accessor("duration({seconds: -2})", "nanoseconds")).isEqualTo(-2_000_000_000L);
+    }
+
+    @Test
+    void aTotalBeyondTheRangeIsStillAnArithmeticError() {
+      assertThatThrownBy(() -> accessor("duration({seconds: -9223372037, nanoseconds: 145224191})", "nanoseconds"))
+          .hasMessageContaining("does not fit");
+      assertThatThrownBy(() -> accessor("duration({seconds: 9223372036, nanoseconds: 854775808})", "nanoseconds"))
+          .hasMessageContaining("does not fit");
+      assertThatThrownBy(() -> accessor("duration({seconds: -9223372036854776, milliseconds: 191})", "milliseconds"))
+          .hasMessageContaining("does not fit");
+      assertThatThrownBy(() -> accessor("duration({seconds: -9223372036855, microseconds: 224191})", "microseconds"))
+          .hasMessageContaining("does not fit");
+      assertThatThrownBy(() -> accessor("duration({seconds: -9223372038})", "nanoseconds")).hasMessageContaining("does not fit");
+    }
+
+    private long accessor(final String duration, final String field) {
+      try (final ResultSet rs = database.query("opencypher", "RETURN " + duration + "." + field + " AS v")) {
+        return ((Number) rs.next().getProperty("v")).longValue();
+      }
+    }
+  }
 }

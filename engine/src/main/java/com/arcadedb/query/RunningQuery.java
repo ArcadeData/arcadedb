@@ -29,7 +29,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.logging.Level;
-import java.util.regex.Pattern;
 
 /**
  * One statement in progress, as {@link RunningQueryRegistry} lists it, and the switch that stops it (issue #9680).
@@ -82,14 +81,6 @@ public final class RunningQuery implements AutoCloseable {
   private static final Registration              NO_REGISTRATION = () -> {
   };
   private static final ThreadLocal<RunningQuery> CURRENT    = new ThreadLocal<>();
-  // The keyword, the closing quote of a JSON key, a separator and an authentication scheme (Authorization: Bearer x),
-  // then the value: quoted (a backslash keeps the next character in the value, and a quote that is never closed ends the value
-  // at the end of the text), or up to the next delimiter. The separator's and the quoted value's quantifiers are possessive,
-  // so a long run of blanks after a keyword, or a long quoted value, is scanned once, never backtracked, and the loop over the
-  // escapes is not a recursion, so the length of the text does not bound the stack
-  private static final Pattern                   CREDENTIAL =
-      Pattern.compile("(?is)\\b(identified\\s+by|password|passwd|pwd|token|secret|api[_-]?key|authorization|bearer)\\b([\"']?+\\s*+(?:[=:]\\s*+)?(?:(?:bearer|basic)\\s++)?)('[^'\\\\]*+(?:\\\\.[^'\\\\]*+)*+(?:'|\\\\?+\\z)|\"[^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+(?:\"|\\\\?+\\z)|[^\\s,;)}\\]]+)");
-
   private final RunningQueryRegistry registry;
   private final long                 id;
   private final String               externalId;
@@ -178,8 +169,9 @@ public final class RunningQuery implements AutoCloseable {
    * The text with the value after {@code IDENTIFIED BY}, {@code PASSWORD} (also {@code PASSWD}, {@code PWD}), {@code TOKEN},
    * {@code SECRET}, {@code API_KEY}
    * (also {@code APIKEY}, {@code API-KEY}), {@code AUTHORIZATION} or {@code BEARER} replaced by {@code ***}, in
-   * statement form ({@code IDENTIFIED BY x}, {@code password = 'x'}) as in JSON form ({@code "password": "x"}), then cut to
-   * {@link #MAX_TEXT_LENGTH}. The listing is read by the server administrator for every user's statements, and a credential
+   * statement form ({@code IDENTIFIED BY x}, {@code password = 'x'}, {@code PASSWORD FROM 'x' TO 'y'}) as in JSON form
+   * ({@code "password": "x"}), comments in between included, then cut to {@link #MAX_TEXT_LENGTH}. The listing is read by the
+   * server administrator for every user's statements, and a credential
    * written in clear in a statement is not something it needs to show.
    * <p>
    * Best effort: it recognizes those keywords, not every way a secret can be spelled in a statement. Parameters, the
@@ -204,7 +196,7 @@ public final class RunningQuery implements AutoCloseable {
    * @return {@code text} itself when nothing in it is masked
    */
   public static String maskCredentials(final String text) {
-    return CREDENTIAL.matcher(text).replaceAll("$1$2***");
+    return CredentialMask.mask(text);
   }
 
   /**

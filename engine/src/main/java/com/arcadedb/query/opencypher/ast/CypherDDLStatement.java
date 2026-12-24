@@ -19,9 +19,12 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.utility.CollectionUtils;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * AST node for Cypher DDL statements (constraints and indexes).
@@ -38,13 +41,14 @@ public class CypherDDLStatement implements CypherStatement {
   }
 
   /**
-   * The kind of index a {@code CREATE ... INDEX} asks for: {@code RANGE} for the plain, RANGE and POINT forms (all an
-   * LSM_TREE), {@code VECTOR} for {@code CREATE VECTOR INDEX} (an LSM_VECTOR) and {@code FULLTEXT} for
+   * The kind of index a {@code CREATE ... INDEX} asks for: {@code RANGE} for the plain and RANGE forms (an LSM_TREE),
+   * {@code VECTOR} for {@code CREATE VECTOR INDEX} (an LSM_VECTOR) and {@code FULLTEXT} for
    * {@code CREATE FULLTEXT INDEX} (a FULL_TEXT index), issue #10678. {@code TEXT} is {@code CREATE TEXT INDEX}, a FULL_TEXT
-   * index that splits the value into trigrams (issue #13472).
+   * index that splits the value into trigrams (issue #13472). {@code POINT} is {@code CREATE POINT INDEX}, an LSM_TREE the
+   * schema reports as a point index (issue #14107).
    */
   public enum IndexKind {
-    RANGE, VECTOR, FULLTEXT, TEXT
+    RANGE, VECTOR, FULLTEXT, TEXT, POINT
   }
 
   private final Kind kind;
@@ -221,6 +225,11 @@ public class CypherDDLStatement implements CypherStatement {
   @Override
   public boolean isReadOnly() {
     return false;
+  }
+
+  @Override
+  public Set<OperationType> getOperationTypes() {
+    return CollectionUtils.singletonSet(OperationType.SCHEMA);
   }
 
   // All structural query accessors (getMatchClauses, getReturnClause, hasCreate, ...) inherit the
