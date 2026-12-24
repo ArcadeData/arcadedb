@@ -2053,7 +2053,10 @@ public class ArcadeDBServer {
     return Collections.unmodifiableSet(names);
   }
 
-  /** The instance registered under {@code databaseName}, open or not, or {@code null}: never opens anything. */
+  /**
+   * The instance registered under {@code databaseName}, open or not, or {@code null}: never opens anything. Internal, for the server
+   * and its plugins (a {@link ServerPlugin#onDatabaseRegistered}): a listener serving a client calls {@link #getDatabaseForClient}.
+   */
   public ServerDatabase getRegisteredDatabase(final String databaseName) {
     return databases.get(databaseName);
   }

@@ -534,7 +534,8 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
    * ({@link MongoKeys#multikeyPropertyOf}) keyed by item: the keys of the records that exist are written, then the index is built,
    * then the indexes it replaces are dropped: the one on the single text key of the same fields built by 26.12.1, which takes an
    * array as one value, and the one the plugin built on the plain fields before #12073, which would go on refusing {@code 1} next to
-   * {@code "1"}. An index that already exists costs nothing, as on mongod: the engine keeps the keys of the records written since. The caller must hold the exclusive lock.
+   * {@code "1"}. An index that already exists costs nothing, as on mongod: the engine keeps the keys of the records written since. The
+   * caller must hold the exclusive lock.
    * <p>
    * A build that fails is the client's error, as on mongod (documents that hold duplicates, parallel arrays), unless the fields have
    * the single text index: that one is left working as it did, so a {@code createIndexes} an application issues at every start does
@@ -823,16 +824,22 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
           tx.rollbackIfMine();
         }
       });
+    } catch (final MongoServerError e) {
+      reconcileOneByOne(database, rids, refused);
     } catch (final RuntimeException e) {
       final ErrorCategory category = ErrorCategory.of(e);
-      if (category != ErrorCategory.DUPLICATED_KEY && category != ErrorCategory.VALIDATION && !(e instanceof MongoServerError))
+      if (category != ErrorCategory.DUPLICATED_KEY && category != ErrorCategory.VALIDATION)
         throw e;
-      if (rids.size() == 1)
-        refused.add(rids.getFirst());
-      else
-        for (final RID rid : rids)
-          reconcileKeysOf(database, List.of(rid), refused);
+      reconcileOneByOne(database, rids, refused);
     }
+  }
+
+  private static void reconcileOneByOne(final Database database, final List<RID> rids, final List<RID> refused) {
+    if (rids.size() == 1)
+      refused.add(rids.getFirst());
+    else
+      for (final RID rid : rids)
+        reconcileKeysOf(database, List.of(rid), refused);
   }
 
   /**

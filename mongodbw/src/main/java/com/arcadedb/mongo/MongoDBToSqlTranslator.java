@@ -518,7 +518,10 @@ public class MongoDBToSqlTranslator {
     return result;
   }
 
-  /** As {@link #toMatchDocument(Map, Set)}, reading only the {@code properties} off the record: the others are not even copied. */
+  /**
+   * As {@link #toMatchDocument(Map, Set)}, reading only the {@code properties} off the record: the others are not even copied.
+   * {@code com.arcadedb.database.Document} is spelled out in full: its simple name is the one of the MongoDB Document imported here.
+   */
   static Document toMatchDocument(final com.arcadedb.database.Document record, final Set<String> properties) {
     final Document result = new Document();
     for (final String p : properties)

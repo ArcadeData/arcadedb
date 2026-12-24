@@ -568,9 +568,20 @@ public class LocalDocumentType implements DocumentType {
    * answer is served only under the schema's types serial it was given at, read before asking as in {@link #getTriggerLineage()}.
    */
   public void applyDerivedProperties(final MutableDocument record) {
+    final DerivedProperties derived = getDerivedProperties();
+    if (derived != null)
+      derived.apply(record);
+  }
+
+  /** Whether the records of this type hold derived properties, for a writer that does not go through a {@link MutableDocument}. */
+  public boolean hasDerivedProperties() {
+    return getDerivedProperties() != null;
+  }
+
+  private DerivedProperties getDerivedProperties() {
     final DerivedProperties.Provider provider = schema != null ? schema.getDerivedPropertiesProvider() : null;
     if (provider == null)
-      return;
+      return null;
 
     final long serial = schema.getTypesChangeSerial();
     DerivedPropertiesOfType cached = derivedProperties;
@@ -578,8 +589,7 @@ public class LocalDocumentType implements DocumentType {
       cached = new DerivedPropertiesOfType(serial, provider, provider.of(this));
       derivedProperties = cached;
     }
-    if (cached.value() != null)
-      cached.value().apply(record);
+    return cached.value();
   }
 
   private record DerivedPropertiesOfType(long serial, DerivedProperties.Provider provider, DerivedProperties value) {

@@ -21,9 +21,11 @@ package com.arcadedb.mongo;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -165,6 +167,26 @@ class Issue12592MongoKeysOnEveryWriteTest {
     database.transaction(() -> database.command("opencypher", "MATCH (n:Paths {_id: 2}) SET n._id = 20").close());
     assertThat(ks("Paths", new Document("_id", 20))).containsExactly("cypher");
     assertThat(ks("Paths", new Document("_id", 2))).isEmpty();
+  }
+
+  @Test
+  void theEdgesOfABulkLoadGetTheirKeys() {
+    database.getSchema().createVertexType("Node");
+    database.getSchema().buildEdgeType().withName("Bulk").withTotalBuckets(1).create();
+    createUniqueIndex("Bulk", new Document("_id", 1));
+    final RID[] nodes = new RID[2];
+    database.transaction(() -> {
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex("Node").save().getIdentity();
+    });
+
+    try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+      for (int id = 1; id <= 3; id++)
+        batch.newEdge(nodes[0], "Bulk", nodes[1], "_id", id, "k", "bulk" + id);
+    }
+
+    for (int id = 1; id <= 3; id++)
+      assertThat(ks("Bulk", new Document("_id", id))).containsExactly("bulk" + id);
   }
 
   @Test
