@@ -19,6 +19,7 @@
 package com.arcadedb.server.security;
 
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -26,6 +27,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
@@ -40,6 +43,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SecurityUserFileRepositoryTest {
   private static final String TEST_CONFIG_PATH = "target/test-security-users";
@@ -150,5 +154,114 @@ class SecurityUserFileRepositoryTest {
     assertThat(pool.awaitTermination(60, SECONDS)).isTrue();
     if (failure.get() != null)
       throw new AssertionError("Concurrent save/load observed a corrupt or partial file", failure.get());
+  }
+
+  /**
+   * A blank line is not a record: an empty line at the end of a hand-edited file, or between two users, used to make the whole file
+   * unreadable, and the server then started with the root user alone.
+   */
+  @Test
+  void blankLinesAreSkipped() throws Exception {
+    final List<JSONObject> users = users(3);
+    final String text = "\n" + users.get(0) + "\n\n" + users.get(1) + "\r\n   \n" + users.get(2) + "\n\n\n";
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), text);
+
+    final List<JSONObject> loaded = new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords();
+    assertThat(loaded).hasSize(3);
+    assertThat(loaded.get(0).getString("name")).isEqualTo("user0");
+    assertThat(loaded.get(2).getString("name")).isEqualTo("user2");
+
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), "\n\n");
+    assertThat(new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isEmpty();
+  }
+
+  /** A line that is not JSON is refused with its number, so the message says what to fix. */
+  @Test
+  void aLineThatIsNotJsonIsReportedWithItsNumber() throws Exception {
+    final List<JSONObject> users = users(2);
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(),
+        users.get(0) + "\n\n" + users.get(1) + "\n{\"name\":\"truncated\",\"passw\n");
+
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Line 4").hasMessageContaining(SecurityUserFileRepository.FILE_NAME);
+  }
+
+  /**
+   * The exception of a line that cannot be parsed ends up in the server log with its stack trace, and a line of this file is a
+   * user record: neither the message nor a chained cause may quote it.
+   */
+  @Test
+  void aLineThatIsNotJsonIsReportedWithoutItsContent() throws Exception {
+    final List<JSONObject> users = users(1);
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(),
+        users.get(0) + "\n{\"name\":\"alice\",\"password\":\"PBKDF2WithHmacSHA256$65536$c2FsdA==$aGFzaA\n\"onlyAString\"\n");
+
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Line 2").satisfies(e -> assertNothingInTheChainQuotes(e, "alice", "PBKDF2", "c2FsdA"));
+
+    // A LINE THAT IS VALID JSON BUT NOT AN OBJECT IS QUOTED BY THE PARSER TOO
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), users.get(0) + "\n\"onlyAString\"\n");
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Line 2").satisfies(e -> assertNothingInTheChainQuotes(e, "onlyAString"));
+  }
+
+  /**
+   * A line holds one record. Text after the first JSON object used to be ignored: of two records joined on one line (a lost
+   * line break in a hand edit) only the first loaded, and the next save wrote the file without the second user.
+   */
+  @Test
+  void aLineWithTextAfterItsRecordIsRefusedInsteadOfLoadedInPart() throws Exception {
+    final List<JSONObject> users = users(3);
+    final Path file = new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath();
+
+    for (final String trailing : new String[] { users.get(2).toString(), " " + users.get(2), " junk", "]", ",", "\"secret-hash-2\"" }) {
+      Files.writeString(file, users.get(0) + "\n" + users.get(1) + trailing + "\n");
+      assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).as("trailing text: %s", trailing)
+          .isInstanceOf(JSONException.class).hasMessageContaining("Line 2").hasMessageContaining(SecurityUserFileRepository.FILE_NAME)
+          .satisfies(e -> assertNothingInTheChainQuotes(e, "user1", "user2", "secret-hash"));
+    }
+
+    // WHITE SPACE AFTER THE RECORD IS NOT TEXT: AN EDITOR LEAVES IT AT THE END OF A LINE
+    Files.writeString(file, users.get(0) + "  \t\r\n" + users.get(1) + " \n");
+    final List<JSONObject> loaded = new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords();
+    assertThat(loaded).hasSize(2);
+    assertThat(loaded.get(0).getString("name")).isEqualTo("user0");
+    assertThat(loaded.get(1).getString("name")).isEqualTo("user1");
+    assertThat(loaded.get(1).toString()).isEqualTo(users.get(1).toString());
+  }
+
+  /** A user name outside ASCII reads back as it was written, whatever the platform charset: save() always writes UTF-8. */
+  @Test
+  void aNameOutsideAsciiReadsBackAsWritten() throws Exception {
+    final List<JSONObject> users = users(2);
+    users.get(1).put("name", "andr\u00e9-\u65e5\u672c");
+    new SecurityUserFileRepository(TEST_CONFIG_PATH).save(users);
+
+    final List<JSONObject> loaded = new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords();
+    assertThat(loaded).hasSize(2);
+    assertThat(loaded.get(1).getString("name")).isEqualTo("andr\u00e9-\u65e5\u672c");
+  }
+
+  /**
+   * A file that is not UTF-8 (hand-edited in another charset) is refused as a file that cannot be loaded, so the caller
+   * preserves it. Decoded leniently its names would load with replacement characters, "andr\u00e9" and "andr\u00e8" as the same
+   * user, and the next save would write them over the only copy of the real ones.
+   */
+  @Test
+  void aFileThatIsNotUtf8IsRefusedInsteadOfLoadedWithOtherNames() throws Exception {
+    final List<JSONObject> users = users(3);
+    users.get(1).put("name", "andr\u00e9");
+    users.get(2).put("name", "andr\u00e8");
+    final String text = users.get(0) + "\n" + users.get(1) + "\n" + users.get(2) + "\n";
+    Files.write(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), text.getBytes(StandardCharsets.ISO_8859_1));
+
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(IOException.class)
+        .hasMessageContaining(SecurityUserFileRepository.FILE_NAME).hasMessageContaining("UTF-8")
+        .satisfies(e -> assertNothingInTheChainQuotes(e, "andr", "secret-hash"));
+  }
+
+  private static void assertNothingInTheChainQuotes(final Throwable thrown, final String... recordContent) {
+    for (Throwable t = thrown; t != null; t = t.getCause())
+      assertThat(String.valueOf(t.getMessage())).doesNotContain(recordContent);
   }
 }

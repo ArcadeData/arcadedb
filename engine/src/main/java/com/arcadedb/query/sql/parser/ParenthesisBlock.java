@@ -34,6 +34,15 @@ public class ParenthesisBlock extends BooleanExpression {
   }
 
   @Override
+  public boolean isCheapAndInfallible() {
+    return subElement != null && subElement.isCheapAndInfallible();
+  }
+
+  public BooleanExpression getSubElement() {
+    return subElement;
+  }
+
+  @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
     return subElement.evaluate(currentRecord, context);
   }

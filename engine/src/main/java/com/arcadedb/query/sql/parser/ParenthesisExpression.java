@@ -21,7 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InsertExecutionPlan;
@@ -123,6 +123,15 @@ public class ParenthesisExpression extends MathExpression {
   public boolean isEarlyCalculated(final CommandContext context) {
     // TODO implement query execution and early calculation;
     return expression != null && expression.isEarlyCalculated(context);
+  }
+
+  /**
+   * @see Expression#isIndexKeyResolvable(CommandContext) for what an index key is and what it is not.
+   */
+  @Override
+  public boolean isIndexKeyResolvable(final CommandContext context) {
+    // the expression is stored outside childExpressions, so the inherited walker would answer for an empty list
+    return expression != null && expression.isIndexKeyResolvable(context);
   }
 
   /**
@@ -230,7 +239,7 @@ public class ParenthesisExpression extends MathExpression {
     if (expression != null) {
       expression.applyRemove(result, context);
     } else {
-      throw new CommandExecutionException("Cannot apply REMOVE " + this);
+      throw new CommandSemanticException("Cannot apply REMOVE " + this);
     }
   }
 

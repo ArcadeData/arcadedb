@@ -20,11 +20,14 @@ package com.arcadedb.schema;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeAlreadyExistsException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -41,6 +44,9 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class TypeBuilder<T> {
+  /** The most buckets a new type can be created with, and so the ceiling of {@link GlobalConfiguration#TYPE_DEFAULT_BUCKETS}. */
+  public static final int MAX_BUCKETS = 32;
+
   /** What {@link #create()} holds when nothing it does waits for the async workers to drain. */
   private static final AsyncQuiesce NOTHING_TO_QUIESCE = () -> {
   };
@@ -240,6 +246,15 @@ public class TypeBuilder<T> {
     return t;
   }
 
+  /** The kind of record the type this builder creates stores, for the same-kind rule of its super types (issue #12029). */
+  private byte recordKind() {
+    if (VertexType.class.isAssignableFrom(type))
+      return Vertex.RECORD_TYPE;
+    if (EdgeType.class.isAssignableFrom(type))
+      return Edge.RECORD_TYPE;
+    return Document.RECORD_TYPE;
+  }
+
   private T createInternal(final LocalSchema schema) {
     final LocalDocumentType t = schema.typeMap().get(typeName);
     if (t != null) {
@@ -317,11 +332,10 @@ public class TypeBuilder<T> {
 
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
-    if (buckets > 32)
-      throw new IllegalArgumentException("Cannot create " + buckets + " buckets: maximum is 32");
+    if (buckets > MAX_BUCKETS)
+      throw new IllegalArgumentException("Cannot create " + buckets + " buckets: maximum is " + MAX_BUCKETS);
 
-    if (typeName.contains(","))
-      throw new IllegalArgumentException("Type name '" + typeName + "' contains non valid characters");
+    LocalSchema.checkValidTypeName(typeName);
 
     return schema.recordFileChanges(() -> {
       // BEFORE ANYTHING IS CREATED: the type is registered in the schema, because the buckets and the indexes that follow find it
@@ -329,7 +343,7 @@ public class TypeBuilder<T> {
       // refused create would leave a half-built type behind (issues #9846, #10394)
       if (superTypes != null)
         for (final LocalDocumentType sup : superTypes)
-          LocalDocumentType.checkSuperTypeOfNewType(typeName, sup, edgeLightweight);
+          LocalDocumentType.checkSuperTypeOfNewType(typeName, recordKind(), sup, edgeLightweight);
 
       // The same for a bucket another type owns, or one listed twice: addBucket refuses it, but only after the type is registered,
       // which left the type behind with the buckets before it (issue #10317)
@@ -338,6 +352,13 @@ public class TypeBuilder<T> {
         checkPageSizeOfNewBuckets(schema, 0, superTypes != null && anyHasExternalProperties(superTypes));
       } else
         checkBucketInstancesAreFree(schema);
+
+      // Before the type is registered: a save made by the creation of its first bucket would publish it without any
+      if (bucketInstances.isEmpty())
+        for (int i = 0; i < buckets; ++i) {
+          schema.publishDropsInTheWayOf(FileUtils.encode(typeName, schema.getEncoding()) + "_" + i);
+          schema.publishRenamesThatLeft(FileUtils.encode(typeName, schema.getEncoding()) + "_" + i);
+        }
 
       final LocalDocumentType c;
       if (type.equals(VertexType.class))

@@ -19,16 +19,17 @@
 package com.arcadedb.database;
 
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
+import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
-import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -38,9 +39,15 @@ import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.*;
+import java.util.function.Function;
 import java.util.logging.Level;
 
 public class TransactionIndexContext {
+  /**
+   * {@link #newKeyEntries()} as a non-capturing function, so {@code computeIfAbsent} on the hot path neither allocates a lambda per
+   * call nor a per-key map for a key that is already there (#13022).
+   */
+  private static final Function<ComparableKey, Map<IndexKey, IndexKey>>    NEW_KEY_ENTRIES = key -> newKeyEntries();
   private final DatabaseInternal                                             database;
   private       Map<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> indexEntries = new LinkedHashMap<>(); // MOST COMMON USE CASE INSERTION IS ORDERED, USE AN ORDERED MAP TO OPTIMIZE THE INDEX
   /**
@@ -58,7 +65,7 @@ public class TransactionIndexContext {
    * A lane is keyed by the name the index answered to when its first entry was queued, and an {@code LSM_VECTOR}
    * index renames itself when it is compacted - it is named after the component file it holds, and a compaction
    * swaps that file in. That compaction runs on the async executor, so it can land between an entry being queued
-   * and this transaction committing. Resolving the lane by its name would then find nothing, and {@link #commit()}
+   * and this transaction committing. Resolving the lane by its name would then find nothing, and {@link #commit(TransactionContext)}
    * would discard it under the rule that drops the lanes of indexes dropped mid-transaction (TYPE DROP): the record
    * is written, the index entry is silently lost.
    * <p>
@@ -116,6 +123,12 @@ public class TransactionIndexContext {
 
   /** The cached stand-in for "this transaction has written nothing to this index". See {@link #cacheIndexView}. */
   public static final Object NO_VIEW = new Object();
+  /**
+   * The holders of the reusable undo journal kept when a statement or a transaction ends: what the entries of one record need.
+   * A statement that journals more regrows the journal, allocating about 40 bytes for each holder past this bound, which a bulk
+   * statement of thousands of records pays once per statement, a small fraction of the records it writes (measured in issue #13107).
+   */
+  static final int RECORD_UNDO_RETAINED = 256;
 
   /**
    * The journal of what one record's indexing added, so it can be taken back exactly (issue #7467).
@@ -137,7 +150,9 @@ public class TransactionIndexContext {
    * holders once rather than once per record. Nothing is recorded while disarmed, which is every path but the one
    * that is about to have to undo.
    */
-  private final List<RecordUndoEntry>                                        recordUndo       = new ArrayList<>();
+  private       RecordUndoEntry[]                                            recordUndo       = new RecordUndoEntry[0];
+  /** How many holders {@link #recordUndo} has been given, the first of its slots: the others are null. */
+  private       int                                                          recordUndoHolders;
   /** How many entries {@link #recordUndo} holds right now; -1 when nothing is journalled. */
   private       int                                                          recordUndoSize   = -1;
   /** Where the entries of the record being indexed right now begin: the ones before it belong to the statement (issue #10346). */
@@ -152,6 +167,8 @@ public class TransactionIndexContext {
   private       boolean                                                      statementJournalBroken;
   /** The journal is dropped, and the statement can no longer be taken back, past this many entries: a bulk statement must not hold one holder per key. */
   private       int                                                          statementJournalLimit;
+  /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
+  private       boolean                                                      earlyUniqueCheck;
 
   /**
    * One journalled index-map mutation. Mutable and reused: {@link #recordUndo} hands the same holders back out
@@ -213,7 +230,7 @@ public class TransactionIndexContext {
      * the receiving structure wants. It is not what a structure that holds ONE value per RID wants: a dense vector
      * index that is handed two embeddings of the same record - two different keys, so nothing dedups them - would
      * otherwise keep whichever key sorted last, i.e. a hash of the vector's contents rather than the rewrite the
-     * application actually ran last. Carrying the write order on the entry lets {@link #commit()} pick the last
+     * application actually ran last. Carrying the write order on the entry lets {@link #commit(TransactionContext)} pick the last
      * write for a RID instead of the last key.
      * <p>
      * Zero on every entry a lane restored wholesale by {@link #setKeys} carries, which records no write order. The
@@ -229,6 +246,14 @@ public class TransactionIndexContext {
      */
     public final int               sequence;
     public       RID               oldRid; // for REPLACE created from same-bucket REMOVE→ADD: the old RID being replaced
+    /**
+     * Set on the REMOVE or REPLACE of a UNIQUE key that follows a removal of the whole key ({@code Index.remove(keys)}, a REMOVE with no
+     * RID) in this transaction (issue #14356): every entry the index holds under the key goes at commit, and the key is free in this
+     * index for the holder the entry names. A unique key keeps one entry, so the operations that displace the key-wide REMOVE carry it
+     * on: the removal stays key-wide whatever REMOVE, ADD or REPLACE of the key follows it. Read it through
+     * {@link PendingIndexRemovals#removesWholeKey}, which answers for the REMOVE with no RID too.
+     */
+    public       boolean           wholeKeyRemoved;
     public       IndexKeyOperation operation;
 
     public enum IndexKeyOperation {
@@ -262,9 +287,11 @@ public class TransactionIndexContext {
 
     @Override
     public int hashCode() {
+      // THE VALUES OF Objects.hash(tuple) AND Objects.hash(rid, tuple), WITHOUT THEIR VARARGS Object[] AND BOXED INT: THE ITERATION ORDER OF THE PER-KEY
+      // MAP, WHICH A COMMIT REPLAYS IN, DEPENDS ON THEM
       if (unique && !LSMTreeIndexAbstract.isKeyNull(keyValues))
-        return Objects.hash(IndexKeyEquality.hashTuple(keyValues));
-      return Objects.hash(rid, IndexKeyEquality.hashTuple(keyValues));
+        return 31 + IndexKeyEquality.hashTuple(keyValues);
+      return 31 * (31 + Objects.hashCode(rid)) + IndexKeyEquality.hashTuple(keyValues);
     }
 
     @Override
@@ -345,9 +372,13 @@ public class TransactionIndexContext {
           return -1;
         } else if (v2 == null) {
           return 1;
+        } else if (v1 instanceof Long long1 && v2 instanceof Long long2) {
+          // THE COMMON KEY, AHEAD OF THE LONG CHAIN OF TYPE TESTS OF BinaryComparator.compareTo
+          cmp = Long.compare(long1, long2);
         } else if (v1 instanceof List<?> list && v2 instanceof List<?> list1) {
 
-          return CollectionUtils.compare(list, list1);
+          // the order the index keys have on disk (BinaryComparator.compare), total over unorderable elements (issue #13425)
+          return CollectionUtils.compareIndexKeys(list, list1);
 
         } else if (v1 instanceof List<?> l1) {
           for (int j = 0; j < l1.size(); j++) {
@@ -373,6 +404,200 @@ public class TransactionIndexContext {
 
   public TransactionIndexContext(final DatabaseInternal database) {
     this.database = database;
+  }
+
+  /**
+   * Makes every write of a UNIQUE key ask the committed index for the key when it is written, instead of leaving the question to the
+   * commit. A key held by another record of this transaction is refused at the write already; one held by a committed record was
+   * refused only at commit, which a client that answers each statement of an explicit transaction (a Bolt client, whose driver turns
+   * the failure of a statement into a unique-constraint error, and whose COMMIT failure it cannot tell from any other) sees one step
+   * too late (issue #13573). The write is refused where a duplicate inside the transaction is, so the record and the statement are
+   * undone the same way. Off by default: an embedded transaction pays nothing. Cleared by {@link #reset()}, so a transaction that
+   * begins again asks again.
+   * <p>
+   * The commit still makes its own check under its locks, which is the one that guards the index: this one only answers sooner, and
+   * reads without them. It never repairs a dangling entry, which the commit does.
+   */
+  public void armEarlyUniqueCheck() {
+    earlyUniqueCheck = true;
+  }
+
+  /**
+   * Takes {@link #armEarlyUniqueCheck()} back, for a caller that armed the check for one statement of a transaction that is not its
+   * own (the dry run of a gRPC insert inside a client transaction, issue #14734): the statements after it are answered as the
+   * owner of the transaction asked.
+   */
+  public void disarmEarlyUniqueCheck() {
+    earlyUniqueCheck = false;
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} is in force: called since the transaction began, and not taken back. */
+  public boolean isEarlyUniqueCheckArmed() {
+    return earlyUniqueCheck;
+  }
+
+  /**
+   * The check {@link #armEarlyUniqueCheck()} asks for, made right before {@code rid} is queued as the holder of {@code keyValues}.
+   * A lookup made inside a transaction already leaves out the holders the transaction has taken off the key, so whoever it answers
+   * besides {@code rid} is a committed holder still in place: the order is the one of the writes, as in Neo4j. A key freed first
+   * and taken next is accepted, within one statement too; a key taken while its committed holder still has it is refused, even
+   * when a later write of the statement would have freed it (two records swapping their keys, the taker written first).
+   * <p>
+   * The refusal is the one the commit gives ({@link #claimedKeyRefusal}): a holder found while this transaction takes the key off
+   * another record got the key from a concurrent commit, which is a conflict to retry and no duplicate (issue #14071).
+   *
+   * @param comparableKey the key of {@code key} as the lanes are keyed by it
+   *
+   * @throws DuplicatedKeyException          when a committed record this transaction has not taken off the key holds it
+   * @throws ConcurrentModificationException when a concurrent commit gave the key this transaction takes off a record to another
+   */
+  private void checkKeyIsFreeInCommittedIndex(final IndexInternal index, final ComparableKey comparableKey, final IndexKey key) {
+    if (key.rid.equals(key.oldRid))
+      // the record takes back the key this transaction took off it: no lookup can find another holder the commit would not
+      return;
+    if (isUniqueCheckDeferred(index))
+      return;
+    final TypeIndex typeIndex = index.getTypeIndex();
+    final Index searched = uniqueCheckIndexOf(index, typeIndex);
+    if (searched != null)
+      // every entry of the key: one of them can be the record itself, written back under a key it already holds, and any number can
+      // be dangling. A unique key has one live holder, so the cursor is short
+      try (final IndexCursor found = searched.get(key.keyValues, -1)) {
+        // WALKED ONLY WHEN A HOLDER IS FOUND: A WRITE OF A NEW KEY NEVER NEEDS IT
+        KeyRemovals removed = null;
+        boolean removedCollected = false;
+        while (found.hasNext()) {
+          final RID holder = found.next().getIdentity();
+          if (holder.equals(key.rid))
+            continue;
+          if (!removedCollected) {
+            removed = removedFromKeyByThisTransaction(index, comparableKey, key);
+            removedCollected = true;
+          }
+          if (removed != null && removed.takesOff(holder))
+            // DELETED IN TX
+            continue;
+          if (isLiveRecord(holder))
+            throw claimedKeyRefusal(searched, key, holder, removed);
+        }
+      }
+    final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+    if (withLegacyKeys != null)
+      checkUniqueLegacyKeys((LSMTreeIndex) index, key, withLegacyKeys);
+  }
+
+  /**
+   * What this transaction takes off {@code comparableKey} in the index the uniqueness of {@code index} is checked across, as
+   * {@link #getTxDeletedEntries()} collects it for the commit, for one key and with the entry about to be queued: null when it takes
+   * nothing.
+   *
+   * @param index   the index {@code pending} is queued on
+   * @param pending the entry not queued yet, whose {@code oldRid} and removal of the whole key the lanes do not all show
+   */
+  private KeyRemovals removedFromKeyByThisTransaction(final IndexInternal index, final ComparableKey comparableKey,
+      final IndexKey pending) {
+    final Index owner = uniquenessScopeOf(index);
+    KeyRemovals removed = KeyRemovals.collect(null, pending, index);
+    for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> lane : indexEntries.entrySet()) {
+      final Map<IndexKey, IndexKey> entries = lane.getValue().get(comparableKey);
+      if (entries == null)
+        continue;
+      final IndexInternal laneIndex = resolveIndex(lane.getKey());
+      if (!laneIndex.isUnique() || uniquenessScopeOf(laneIndex) != owner)
+        continue;
+      for (final IndexKey entry : entries.values())
+        removed = KeyRemovals.collect(removed, entry, laneIndex);
+    }
+    return removed;
+  }
+
+  /**
+   * The index whose keys are unique together with those of {@code index}, the one its uniqueness is checked across
+   * ({@link #uniqueCheckIndexOf}): its type index, or the index itself when it is a manual one, which belongs to no type. Two manual
+   * indexes hold unrelated keys, so what a transaction takes off a key of one says nothing about the same key in the other.
+   */
+  private Index uniquenessScopeOf(final IndexInternal index) {
+    return uniqueCheckIndexOf(index, index.getTypeIndex());
+  }
+
+  /**
+   * What a transaction takes off one key of a unique index, for the unique checks to ask about a holder found in the committed index:
+   * the records it names, and the removals of the whole key (issue #14356). A removal of the whole key frees it in the index it ran on
+   * and nowhere else: the bucket index of a type frees it for the records of its bucket, a manual index for every record.
+   */
+  private static final class KeyRemovals {
+    private Set<RID> rids;
+    private BitSet   freedBuckets;
+    private boolean  freedForAll;
+
+    /**
+     * Folds what {@code entry}, an entry of the key queued on {@code laneIndex}, takes off the key into {@code current}, created on
+     * the first removal: the one definition of it for both checks.
+     */
+    private static KeyRemovals collect(KeyRemovals current, final IndexKey entry, final IndexInternal laneIndex) {
+      if (entry.operation == IndexKey.IndexKeyOperation.ADD)
+        return current;
+      if (PendingIndexRemovals.removesWholeKey(entry)) {
+        if (current == null)
+          current = new KeyRemovals();
+        // a bucket index of a type holds the records of its bucket only; a manual one, of no type, any record
+        final int bucketId = laneIndex.getTypeName() != null ? laneIndex.getAssociatedBucketId() : -1;
+        if (bucketId < 0)
+          current.freedForAll = true;
+        else {
+          if (current.freedBuckets == null)
+            current.freedBuckets = new BitSet();
+          current.freedBuckets.set(bucketId);
+        }
+      }
+      // oldRid is the committed RID a REPLACE, or a REMOVE that displaced one (issue #8961), stands for. A REPLACE removes nothing else:
+      // its rid is the new claimant, which must not be exempted
+      if (entry.oldRid != null)
+        current = addRid(current, entry.oldRid);
+      if (entry.operation == IndexKey.IndexKeyOperation.REMOVE && entry.rid != null)
+        current = addRid(current, entry.rid);
+      return current;
+    }
+
+    private static KeyRemovals addRid(KeyRemovals current, final RID rid) {
+      if (current == null)
+        current = new KeyRemovals();
+      if (current.rids == null)
+        current.rids = new HashSet<>(2);
+      current.rids.add(rid);
+      return current;
+    }
+
+    /** Whether the transaction takes the key off {@code holder}, a record the committed index has under it. */
+    private boolean takesOff(final RID holder) {
+      return freedForAll || (rids != null && rids.contains(holder)) || (freedBuckets != null && holder.getBucketId() >= 0
+          && freedBuckets.get(holder.getBucketId()));
+    }
+
+    /** The records the transaction names as it takes the key off them, or null when it names none. */
+    private Set<RID> namedRecords() {
+      return rids == null || rids.isEmpty() ? null : rids;
+    }
+  }
+
+  /**
+   * Whether {@code rid} is a record and no dangling index entry (issues #4501 and #5279): it loads, or it is there in the committed
+   * state this transaction's older image of the page does not show. The one test of both unique checks: the commit repairs a
+   * dangling entry under its locks, the early check only reads and leaves the entry to it.
+   */
+  private boolean isLiveRecord(final RID rid) {
+    try {
+      database.lookupByRID(rid, true);
+      return true;
+    } catch (final RecordNotFoundException e) {
+      // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
+      // state too. This transaction reads through its OWN image of the record's page, which can be older
+      // than the committed one - since concurrent inserts into the same bucket now take different slots of
+      // the same page, a transaction that already modified that page cannot see a record a concurrent
+      // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
+      // duplicate key through: the key is really taken, so fail like any other duplicate.
+      return existsInCommittedState(rid);
+    }
   }
 
   public void removeIndex(final String indexName) {
@@ -495,12 +720,12 @@ public class TransactionIndexContext {
     return entries.size();
   }
 
-  public void commit() {
+  public void commit(final TransactionContext tx) {
     // REMOVE ENTRIES FOR INDEXES DROPPED DURING THE TRANSACTION (e.g. TYPE DROP)
     indexEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
     unorderedEntries.keySet().removeIf(indexName -> !laneIndexStillExists(indexName));
 
-    checkUniqueIndexKeys();
+    checkUniqueIndexKeys(tx);
 
     // APPEND-ONLY LANE FIRST: ITS ENTRIES CARRY NO UNIQUENESS CONSTRAINT AND REPLAY STRICTLY IN
     // INSERTION ORDER, SO A REMOVE FOLLOWED BY AN ADD ON THE SAME KEY ENDS WITH THE ADD (AND VICE
@@ -518,34 +743,60 @@ public class TransactionIndexContext {
     }
     unorderedEntries.clear();
 
+    // The RIDs whose vectors a dense vector index retires, replayed together with that index's ADDs below, in one exclusive
+    // section (issue #13229): replayed here, apart from them, a search running between the two passes found neither the old vector
+    // of an updated record nor its new one, and dropped a record that is in the index before and after the commit.
+    Map<IndexInternal, List<RID>> vectorRemovals = null;
+
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> entry : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(entry.getKey());
       final Map<ComparableKey, Map<IndexKey, IndexKey>> keys = entry.getValue();
 
+      if (index.isReplayedAsBatch()) {
+        if (vectorRemovals == null)
+          vectorRemovals = new IdentityHashMap<>();
+        final List<RID> removed = vectorRemovals.computeIfAbsent(index, i -> new ArrayList<>());
+        for (final Map<IndexKey, IndexKey> keyValueEntries : keys.values())
+          for (final IndexKey key : keyValueEntries.values()) {
+            if (key.operation == IndexKey.IndexKeyOperation.REMOVE) {
+              removed.add(key.rid);
+              if (key.oldRid != null && !key.oldRid.equals(key.rid))
+                removed.add(key.oldRid);
+            } else if (key.operation == IndexKey.IndexKeyOperation.REPLACE && key.oldRid != null)
+              removed.add(key.oldRid);
+          }
+        continue;
+      }
+
       for (final Map.Entry<ComparableKey, Map<IndexKey, IndexKey>> keyValueEntries : keys.entrySet()) {
         final Collection<IndexKey> values = keyValueEntries.getValue().values();
         for (final IndexKey key : values) {
-          if (key.operation == IndexKey.IndexKeyOperation.REMOVE) {
+          if (key.operation == IndexKey.IndexKeyOperation.ADD)
+            continue;
+          if (PendingIndexRemovals.removesWholeKey(key))
+            // EVERY ENTRY OF THE KEY, THE RIDS THE ENTRY NAMES INCLUDED: THE ADD OF A REPLACE IS REPLAYED BY THE PASS BELOW (issue #14356)
+            index.removeReplay(key.keyValues, null);
+          else if (key.operation == IndexKey.IndexKeyOperation.REMOVE) {
             index.removeReplay(key.keyValues, key.rid);
             if (key.oldRid != null && !key.oldRid.equals(key.rid))
               // THE REMOVE DISPLACED A REPLACE: THE COMMITTED ENTRY IT WAS REPLACING MUST GO TOO (issue #8961)
               index.removeReplay(key.keyValues, key.oldRid);
-          } else if (key.operation == IndexKey.IndexKeyOperation.REPLACE && key.oldRid != null)
+          } else if (key.oldRid != null)
             // REMOVE THE OLD RID THAT WAS REPLACED BY A NEW ONE IN THE SAME BUCKET
             index.removeReplay(key.keyValues, key.oldRid);
         }
       }
     }
 
-    // SECOND PASS over indexEntries, and it handles only the ADDs. Every REMOVE - for a vector index as much as for
-    // any other - was already replayed through index.removeReplay() by the pass above, which is why the vector
-    // batch below can skip a RID whose last entry is a REMOVE without leaving it untombstoned: the tombstone has
-    // happened, and skipping only avoids adding it straight back (PR #8001 review asked for this to be said here
-    // rather than only at the skip itself).
+    // SECOND PASS over indexEntries, and it handles only the ADDs. Every REMOVE of a non-vector index was already
+    // replayed through index.removeReplay() by the pass above; those of a dense vector index were collected there and
+    // are replayed by replayRemovalsAndBatch() BEFORE its ADDs, which is why the vector batch below can skip a RID
+    // whose last entry is a REMOVE without leaving it untombstoned: the tombstone happens, and skipping only avoids
+    // adding it straight back (PR #8001 review asked for this to be said here rather than only at the skip itself).
     //
     // Per dense vector index, the winning entry per RID across ALL of that index's lanes. Identity-keyed for the
     // same reason the lane map is: which index a batch belongs to is a question about the object.
-    final Map<LSMVectorIndex, Map<RID, IndexKey>> vectorBatches = new IdentityHashMap<>();
+    final Map<IndexInternal, Map<RID, IndexKey>> vectorBatches = new IdentityHashMap<>();
 
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> entry : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(entry.getKey());
@@ -559,9 +810,9 @@ public class TransactionIndexContext {
       // the next write opens a lane under the new name (issue #6105) - so a record rewritten either side of that
       // rename has an entry in each. Deduplicating per lane would then hand putBatch one winner from each, which is
       // the very thing this dedup exists to prevent: the record indexed under two of the embeddings it held.
-      if (index instanceof LSMVectorIndex vectorIndex) {
+      if (index.isReplayedAsBatch()) {
         // merge, not putAll: a later lane's entry only wins if it was written later, which is the whole point.
-        final Map<RID, IndexKey> batch = vectorBatches.computeIfAbsent(vectorIndex, i -> new LinkedHashMap<>());
+        final Map<RID, IndexKey> batch = vectorBatches.computeIfAbsent(index, i -> new LinkedHashMap<>());
         for (final Map.Entry<RID, IndexKey> winner : lastWritePerRidOf(keys).entrySet())
           batch.merge(winner.getKey(), winner.getValue(),
               (previous, current) -> current.sequence > previous.sequence ? current : previous);
@@ -611,24 +862,21 @@ public class TransactionIndexContext {
     // (PR #8001 review asked for it): 20k single-row transactions against a 128-dimension index run in 684 ms
     // through putBatch and 685 ms through a putReplay fast path, i.e. the two ArrayLists and the map entry cost
     // nothing measurable next to the page write and WAL append each row already pays for.
-    for (final Map.Entry<LSMVectorIndex, Map<RID, IndexKey>> batch : vectorBatches.entrySet()) {
+    for (final Map.Entry<IndexInternal, Map<RID, IndexKey>> batch : vectorBatches.entrySet()) {
       final Map<RID, IndexKey> winners = batch.getValue();
-      if (winners.isEmpty())
-        continue;
+      final List<RID> removed = vectorRemovals != null ? vectorRemovals.get(batch.getKey()) : null;
 
       final List<Object[]> batchKeys = new ArrayList<>(winners.size());
       final List<RID> batchRids = new ArrayList<>(winners.size());
       for (final IndexKey key : winners.values()) {
         if (key.operation == IndexKey.IndexKeyOperation.REMOVE)
-          // The transaction's last word on this RID was a removal, and the pass above has already replayed it.
+          // The transaction's last word on this RID was a removal, replayed with the removals of this index.
           // Re-adding it here is what made a record deleted after being added come back (PR #8001 review).
           continue;
         batchKeys.add(key.keyValues);
         batchRids.add(key.rid);
       }
-      if (batchKeys.isEmpty())
-        continue;
-      batch.getKey().putBatch(batchKeys, batchRids);
+      batch.getKey().replayRemovalsAndBatch(removed != null ? removed : List.of(), batchKeys, batchRids);
     }
 
     indexEntries.clear();
@@ -643,7 +891,7 @@ public class TransactionIndexContext {
 
   /**
    * The LAST entry written for each RID within one lane, whatever it was. Merged across the lanes of one index by
-   * {@link #commit()}, which is where "last write wins" actually has to hold.
+   * {@link #commit(TransactionContext)}, which is where "last write wins" actually has to hold.
    * <p>
    * {@code REMOVE} entries are weighed in, not filtered out (PR #8001 review). The commit replays every
    * {@code REMOVE} before any {@code ADD}, so a removal cancels an addition only by DISPLACING it in the per-key
@@ -823,11 +1071,13 @@ public class TransactionIndexContext {
       values = newKeyEntries();
       keys.put(k, values);
     } else {
-      values = keys.get(k);
-      if (values == null) {
-        values = newKeyEntries();
-        keys.put(k, values);
-      } else {
+      // ONE TRAVERSAL OF THE TREE (get() + put() WALKED IT TWICE FOR A KEY NOT SEEN YET, A COMPARISON PER LEVEL EACH), AND THE
+      // PER-KEY MAP IS ALLOCATED ONLY WHEN THE KEY IS NEW: A REPEATED KEY (NON-UNIQUE INDEX, REMOVE + ADD) ALLOCATES NOTHING HERE.
+      // THE SIZE TELLS A NEW KEY FROM AN EXISTING ONE WITHOUT ASSUMING AN EXISTING PER-KEY MAP IS NEVER EMPTY
+      final int keysBefore = keys.size();
+      values = keys.computeIfAbsent(k, NEW_KEY_ENTRIES);
+      if (keys.size() == keysBefore) {
+        // EXISTING KEY: RECONCILE WITH THE ENTRY ALREADY QUEUED FOR IT
         if (v.operation == IndexKey.IndexKeyOperation.ADD) {
           if (index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)) {
             // CHECK IMMEDIATELY (INSTEAD OF AT COMMIT TIME) FOR DUPLICATED KEY IN CASE 2 ENTRIES WITH THE SAME KEY ARE SAVED IN TX.
@@ -842,13 +1092,18 @@ public class TransactionIndexContext {
             // REPLACE EXISTENT WITH THIS
             v.operation = IndexKey.IndexKeyOperation.REPLACE;
             if (entry != null) {
-              if (entry.operation == IndexKey.IndexKeyOperation.REMOVE)
+              if (entry.operation == IndexKey.IndexKeyOperation.REMOVE) {
                 // SAVE THE OLD RID SO IT CAN BE PROPERLY REMOVED FROM THE PERSISTED INDEX AT COMMIT TIME. A REMOVE THAT
                 // DISPLACED A REPLACE ALREADY CARRIES THE COMMITTED RID (REMOVE A, ADD B, REMOVE B, ADD C: issue #8961)
                 v.oldRid = entry.oldRid != null ? entry.oldRid : entry.rid;
-              else if (entry.operation == IndexKey.IndexKeyOperation.REPLACE)
+                // A REMOVE OF THE WHOLE KEY NAMES NO HOLDER: THE COMMIT REMOVES THE KEY, AND THE UNIQUE CHECK LETS THE ADD TAKE IT
+                // (issue #14356)
+                v.wholeKeyRemoved = PendingIndexRemovals.removesWholeKey(entry);
+              } else if (entry.operation == IndexKey.IndexKeyOperation.REPLACE) {
                 // PROPAGATE THE OLD RID FROM THE PREVIOUS REPLACE OPERATION (e.g. REMOVE → ADD → ADD)
                 v.oldRid = entry.oldRid;
+                v.wholeKeyRemoved = entry.wholeKeyRemoved;
+              }
             }
           } else {
             // A NON-UNIQUE KEY (or an all-null one, which is exempt from uniqueness) IS TRACKED PER RID, SO THIS ADD IS WHAT
@@ -864,23 +1119,35 @@ public class TransactionIndexContext {
               v.oldRid = rid;
             }
           }
-        } else if (v.operation == IndexKey.IndexKeyOperation.REMOVE && index.isUnique()) {
-          // THE REMOVE DISPLACES A REPLACE: KEEP THE COMMITTED RID THE REPLACE WAS GOING TO REMOVE, OR NOTHING LEFT IN THE
-          // TRANSACTION REMOVES IT FROM THE PERSISTED INDEX (issue #8961)
-          final IndexKey entry = values.get(v);
-          if (entry != null && entry.operation == IndexKey.IndexKeyOperation.REPLACE && entry.oldRid != null)
-            v.oldRid = entry.oldRid;
+        } else if (v.operation == IndexKey.IndexKeyOperation.REMOVE) {
+          if (index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)) {
+            // THE REMOVE DISPLACES A REPLACE: KEEP THE COMMITTED RID THE REPLACE WAS GOING TO REMOVE, OR NOTHING LEFT IN THE
+            // TRANSACTION REMOVES IT FROM THE PERSISTED INDEX (issue #8961)
+            final IndexKey entry = values.get(v);
+            if (entry != null && entry.operation == IndexKey.IndexKeyOperation.REPLACE && entry.oldRid != null)
+              v.oldRid = entry.oldRid;
 
-          if (entry != null && entry.operation != IndexKey.IndexKeyOperation.REMOVE && !entry.rid.equals(rid)) {
-            // #8983: ADD B, then REMOVE A on the same key - two records swapping keys, the ADD queued first. A unique index
-            // keeps one entry per key, so storing the REMOVE would displace the ADD and the new holder of the key would
-            // never be indexed. Keep the ADD as a REPLACE that also removes the committed holder A.
-            v = new IndexKey(true, IndexKey.IndexKeyOperation.REPLACE, entry.keyValues, entry.rid, v.sequence);
-            // A unique key has one committed holder, so an existing REPLACE's oldRid and this REMOVE's rid are the same record
-            v.oldRid = entry.oldRid != null ? entry.oldRid : rid;
-            // the unique check below already ran when the ADD was queued
-            addKeptByRemove = true;
-          }
+            if (rid != null && entry != null && entry.operation != IndexKey.IndexKeyOperation.REMOVE && !entry.rid.equals(rid)) {
+              // #8983: ADD B, then REMOVE A on the same key - two records swapping keys, the ADD queued first. A unique index
+              // keeps one entry per key, so storing the REMOVE would displace the ADD and the new holder of the key would
+              // never be indexed. Keep the ADD as a REPLACE that also removes the committed holder A. A REMOVE OF THE WHOLE KEY
+              // (rid null) names no record to swap with: it displaces the ADD, which is the removal of what this transaction put
+              v = new IndexKey(true, IndexKey.IndexKeyOperation.REPLACE, entry.keyValues, entry.rid, v.sequence);
+              // A unique key has one committed holder, so an existing REPLACE's oldRid and this REMOVE's rid are the same record
+              v.oldRid = entry.oldRid != null ? entry.oldRid : rid;
+              // the unique check below already ran when the ADD was queued
+              addKeptByRemove = true;
+            }
+
+            // THE KEY HOLDS ONE ENTRY, SO THIS ONE TAKES OVER THE REMOVAL OF THE WHOLE KEY FROM THE ENTRY IT DISPLACES: NAMING A RECORD
+            // AFTER IT DOES NOT NARROW IT BACK TO THAT RECORD (issue #14356)
+            if (entry != null && PendingIndexRemovals.removesWholeKey(entry))
+              v.wholeKeyRemoved = true;
+
+          } else if (rid == null)
+            // A NON-UNIQUE KEY (or an all-null one, which is exempt from uniqueness) IS TRACKED PER RID: THE REMOVE OF THE WHOLE KEY IS AN
+            // ENTRY OF ITS OWN AND DISPLACES NONE OF THOSE THIS TRANSACTION PUT
+            cancelPendingEntriesOfKey(indexName, keys, k, values);
         }
       }
     }
@@ -908,9 +1175,36 @@ public class TransactionIndexContext {
       }
     }
 
+    // A REPLACE kept by a REMOVE is the ADD that was asked when it was queued
+    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
+        && (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE))
+      checkKeyIsFreeInCommittedIndex(index, k, v);
+
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
     journalPut(indexName, keys, k, values, v, displaced);
+  }
+
+  /**
+   * Turns every ADD and REPLACE this transaction queued under a key tracked per RID into the REMOVE of its RID, because the removal of
+   * the whole key being queued takes them back (issue #14356). The commit replays every REMOVE before any ADD, so an ADD left standing
+   * would come back after the removal, and the reads of the transaction answer it too. Each change is journalled like a displacement,
+   * so a statement or record taken back restores the ADD.
+   */
+  private void cancelPendingEntriesOfKey(final String indexName, final TreeMap<ComparableKey, Map<IndexKey, IndexKey>> keys,
+      final ComparableKey k, final Map<IndexKey, IndexKey> values) {
+    // setValue() replaces the entry in place, which the map contract allows while iterating: no copy of the entries is needed
+    for (final Map.Entry<IndexKey, IndexKey> pendingEntry : values.entrySet()) {
+      final IndexKey pending = pendingEntry.getValue();
+      if (pending.rid == null || pending.operation == IndexKey.IndexKeyOperation.REMOVE)
+        continue;
+      final IndexKey removal = new IndexKey(pending.unique, IndexKey.IndexKeyOperation.REMOVE, pending.keyValues, pending.rid, sequence++);
+      // a REPLACE retired a committed RID before this ADD: the removal still owes it
+      removal.oldRid = pending.oldRid;
+      pendingEntry.setValue(removal);
+      ++laneVersion;
+      journalPut(indexName, keys, k, values, removal, pending);
+    }
   }
 
   /**
@@ -985,13 +1279,41 @@ public class TransactionIndexContext {
     statementJournalBroken = false;
     if (recordUndoSize > 0)
       for (int i = 0; i < recordUndoSize; i++)
-        recordUndo.get(i).clear();
+        recordUndo[i].clear();
     recordUndoSize = -1;
+    trimRecordUndo();
+  }
+
+  /** How many holders the reusable journal keeps right now, for the test that holds {@link #trimRecordUndo()} to its bound. */
+  int recordUndoHolders() {
+    return recordUndoHolders;
+  }
+
+  /** How many holders the reusable journal has room for right now: what the array backing it keeps on the heap, whatever it holds. */
+  int recordUndoCapacity() {
+    return recordUndo.length;
+  }
+
+  /**
+   * Gives back the holders a bulk statement grew the journal by. The journal is reused across the records of a statement, but a
+   * statement of a few hundred records journals tens of thousands of entries, and the holders were kept for as long as the thread
+   * lived: with a thread per transaction in a pool that is millions of empty holders on the heap, scanned by every collection, for a
+   * depth only the largest statement ever reached. What a record needs stays, so a small statement still allocates nothing.
+   */
+  private void trimRecordUndo() {
+    if (recordUndoHolders > RECORD_UNDO_RETAINED) {
+      Arrays.fill(recordUndo, RECORD_UNDO_RETAINED, recordUndoHolders, null);
+      recordUndoHolders = RECORD_UNDO_RETAINED;
+    }
+    // The slots too, whatever the number of holders is: a statement that went past the journal limit drops the holders of the
+    // records it already indexed, which leaves few holders in an array as long as the limit
+    if (recordUndo.length > RECORD_UNDO_RETAINED)
+      recordUndo = Arrays.copyOf(recordUndo, RECORD_UNDO_RETAINED);
   }
 
   private void undoJournalDownTo(final int mark) {
     for (int i = recordUndoSize - 1; i >= mark; i--) {
-      final RecordUndoEntry undo = recordUndo.get(i);
+      final RecordUndoEntry undo = recordUndo[i];
 
       if (undo.lane != null) {
         // Append-only lane: our entry is the one we appended, and nothing was displaced to restore.
@@ -1036,9 +1358,15 @@ public class TransactionIndexContext {
   private RecordUndoEntry nextUndoEntry() {
     if (statementJournal && recordUndoSize >= statementJournalLimit)
       abandonStatementJournal();
-    if (recordUndoSize == recordUndo.size())
-      recordUndo.add(new RecordUndoEntry());
-    return recordUndo.get(recordUndoSize++);
+    if (recordUndoSize == recordUndoHolders) {
+      if (recordUndoHolders == recordUndo.length)
+        // Below the bound the array doubles up to it and never past it, so a statement that stays inside the bound leaves an array
+        // trimRecordUndo() has nothing to give back from
+        recordUndo = Arrays.copyOf(recordUndo, recordUndoHolders < RECORD_UNDO_RETAINED ?
+            Math.min(RECORD_UNDO_RETAINED, Math.max(16, recordUndoHolders * 2)) : recordUndoHolders + (recordUndoHolders >> 1));
+      recordUndo[recordUndoHolders++] = new RecordUndoEntry();
+    }
+    return recordUndo[recordUndoSize++];
   }
 
   /**
@@ -1048,9 +1376,12 @@ public class TransactionIndexContext {
    */
   private void abandonStatementJournal() {
     for (int i = 0; i < recordUndoMark; i++)
-      recordUndo.get(i).clear();
+      recordUndo[i].clear();
     if (recordUndoMark > 0) {
-      recordUndo.subList(0, recordUndoMark).clear();
+      // The holders of the records already indexed go, and the slots they leave are released with the array when the statement ends
+      System.arraycopy(recordUndo, recordUndoMark, recordUndo, 0, recordUndoHolders - recordUndoMark);
+      Arrays.fill(recordUndo, recordUndoHolders - recordUndoMark, recordUndoHolders, null);
+      recordUndoHolders -= recordUndoMark;
       recordUndoSize -= recordUndoMark;
       recordUndoMark = 0;
     }
@@ -1059,6 +1390,7 @@ public class TransactionIndexContext {
   }
 
   public void reset() {
+    earlyUniqueCheck = false;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();
@@ -1070,9 +1402,10 @@ public class TransactionIndexContext {
       cachedViews.clear();
     // The holders stay - they are the reusable journal - but not the maps and keys they point at, which the
     // three clears above have just made garbage.
-    for (int i = 0; i < recordUndo.size(); i++)
-      recordUndo.get(i).clear();
+    for (int i = 0; i < recordUndoHolders; i++)
+      recordUndo[i].clear();
     recordUndoSize = -1;
+    trimRecordUndo();
     statementJournal = false;
     statementJournalBroken = false;
   }
@@ -1083,7 +1416,7 @@ public class TransactionIndexContext {
   }
 
   /**
-   * Every lane belonging to {@code index}, in the order {@link #commit()} replays them - regardless of the names
+   * Every lane belonging to {@code index}, in the order {@link #commit(TransactionContext)} replays them - regardless of the names
    * those lanes were opened under (issue #7378).
    * <p>
    * A lane is keyed by the name the index answered to when its FIRST entry was queued, and an {@code LSM_VECTOR}
@@ -1093,7 +1426,7 @@ public class TransactionIndexContext {
    * <p>
    * It also means one index can own MORE THAN ONE lane. {@code addIndexKeyLock} opens a fresh lane whenever
    * {@code index.getName()} is a name this transaction has not seen, so a transaction that writes, is renamed
-   * under it, and writes again leaves two lanes for one index - one under each name. {@link #commit()} replays
+   * under it, and writes again leaves two lanes for one index - one under each name. {@link #commit(TransactionContext)} replays
    * both, because it resolves every lane through {@link #laneIndexName}. A reader that stopped at the first
    * match would see only one of them and would answer a search with part of the transaction's own writes
    * missing, which is precisely the defect the overlay in {@code LSMVectorIndex} exists to close. So this returns
@@ -1179,7 +1512,7 @@ public class TransactionIndexContext {
 
   /**
    * The append-only lane of an index that opted out of the key-ordered map, in the order its entries were queued -
-   * which is the order {@link #commit()} replays them in, and therefore the order anything reading its own writes
+   * which is the order {@link #commit(TransactionContext)} replays them in, and therefore the order anything reading its own writes
    * back has to apply them in (issue #7966).
    * <p>
    * Returned live rather than copied: the caller is the transaction's own thread, the only thread that can append
@@ -1195,28 +1528,21 @@ public class TransactionIndexContext {
 
   /**
    * Called at commit time in the middle of the lock to avoid concurrent insertion of the same key.
+   *
+   * @return true when the check repaired the index (it removed a dangling entry), which writes into the pages of a bucket index while
+   * the commit runs: a {@link TypeIndex.KeyProbe} snapshot of them taken before or after that write no longer describes them
    */
-  private void checkUniqueIndexKeys(final Index index, final TypeIndex typeIndex, final IndexKey key, final Set<RID> deleted) {
-    // CHECK UNIQUENESS ACROSS ALL THE INDEXES FOR ALL THE BUCKETS.
-    // A MANUAL index has no type (#5765): nothing else indexes its keys, so it IS the whole search space and the
-    // polymorphic lookup below has nothing to widen it to. Resolving getTypeName() as a type name threw a
-    // NullPointerException here, which is where a unique manual index failed to commit its first entry.
-    // THE TYPE INDEX THE ENTRY BELONGS TO IS THE SEARCH SPACE (#12724): a sub type holds a bucket index for the index it declares and one
-    // for each it inherits, and (type name, properties) resolves to one of them - the sub type's own - for all, so the entries of an
-    // inherited UNIQUE index were checked against an index that does not cover the bucket of the type declaring it
-    final Index idx;
-    if (typeIndex != null)
-      idx = typeIndex;
-    else if (index.getTypeName() == null)
-      idx = index;
-    else
-      idx = database.getSchema().getType(index.getTypeName()).getPolymorphicIndexByProperties(index.getPropertyNames());
-
+  private boolean checkUniqueIndexKeys(final Index idx, final TypeIndex.KeyProbe probe, final IndexKey key,
+      final TxDeletedKeys deletedKeys) {
     if (idx != null) {
+      // NEARLY EVERY KEY IS NEW: ASK THE PAGES WHETHER ANY BUCKET INDEX HOLDS IT BEFORE BUILDING AN ANSWER FOR IT
+      if (probe != null && probe.holdsNoEntryFor(key.keyValues))
+        return false;
+
       // #5662: try-with-resources - the cursor stops after at most two entries, so it is never drained
       try (final IndexCursor found = idx.get(key.keyValues, 2)) {
         if (!found.hasNext())
-          return;
+          return false;
 
         final Identifiable firstEntry = found.next();
         int totalEntries = 1;
@@ -1224,38 +1550,67 @@ public class TransactionIndexContext {
           ++totalEntries;
 
         if (found.hasNext() || (totalEntries == 1 && !firstEntry.equals(key.rid))) {
-          if (deleted != null && deleted.contains(firstEntry.getIdentity()))
+          // idx is the uniqueness scope the removals of the transaction are collected by (uniquenessScopeOf)
+          final KeyRemovals deleted = deletedKeys.of(idx, key.keyValues);
+          if (deleted != null && deleted.takesOff(firstEntry.getIdentity()))
             // DELETED IN TX
-            return;
+            return false;
 
-          try {
-            // PROBE THE EXISTING RECORD: IF IT LOADS, THE KEY IS A REAL DUPLICATE; OTHERWISE THE INDEX ENTRY IS DANGLING (e.g. it
-            // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
-            database.lookupByRID(firstEntry.getIdentity(), true);
-            // NO EXCEPTION = RECORD EXISTS = REAL DUPLICATED KEY
-            throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+          // PROBE THE EXISTING RECORD: IF IT IS THERE, THE KEY IS A REAL DUPLICATE; OTHERWISE THE INDEX ENTRY IS DANGLING (e.g. it
+          // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
+          if (isLiveRecord(firstEntry.getIdentity()))
+            throw claimedKeyRefusal(idx, key, firstEntry.getIdentity(), deleted);
 
-          } catch (final RecordNotFoundException e) {
-            // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
-            // state too. This transaction reads through its OWN image of the record's page, which can be older
-            // than the committed one - since concurrent inserts into the same bucket now take different slots of
-            // the same page, a transaction that already modified that page cannot see a record a concurrent
-            // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
-            // duplicate key through: the key is really taken, so fail like any other duplicate.
-            if (existsInCommittedState(firstEntry.getIdentity()))
-              throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+          // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
+          LogManager.instance()
+              .log(this, Level.WARNING,
+                  "Found entry in index '%s' with key %s pointing to the missing record %s. Removing the dangling entry to repair the index.",
+                  idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
 
-            // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
-            LogManager.instance()
-                .log(this, Level.WARNING,
-                    "Found entry in index '%s' with key %s pointing to the missing record %s. Removing the dangling entry to repair the index.",
-                    idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
-
-            idx.remove(key.keyValues, firstEntry.getIdentity());
-          }
+          idx.remove(key.keyValues, firstEntry.getIdentity());
+          return true;
         }
       }
     }
+    return false;
+  }
+
+  /**
+   * The refusal of a key that a committed record holds while this transaction claims it (issue #14071). It is a duplicate, unless
+   * this transaction takes the same key off a record in the same commit ({@code removedByThisTransaction}): the committed index no
+   * longer holds the key under that record, so a concurrent transaction that committed first changed or deleted it and gave the key
+   * to the record found here. The removal this transaction queued was based on a state that no longer exists, which is a conflict
+   * with that commit, and the retryable one: a retry reads the new state, where the key is the other record's. A key that was never
+   * a key of this transaction's records stays a duplicate.
+   */
+  private static RuntimeException claimedKeyRefusal(final Index idx, final IndexKey key, final RID holder,
+      final KeyRemovals removedByThisTransaction) {
+    // a removal of the whole key that did not free it for the holder (another bucket of the type) names no record: a duplicate
+    final Set<RID> named = removedByThisTransaction != null ? removedByThisTransaction.namedRecords() : null;
+    if (named != null)
+      return new ConcurrentModificationException(
+          "The key " + Arrays.toString(key.keyValues) + " of the unique index '" + idx.getName() + "' that this transaction takes off "
+              + named + " is held by " + holder
+              + ", to which a concurrent transaction gave it since this transaction read the record it removes. Please retry the operation");
+    return new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), holder);
+  }
+
+  /**
+   * The index the uniqueness of {@code index} is checked across: all the buckets of its type, and its sub-types. Null when the type
+   * has no index on these properties.
+   */
+  private Index uniqueCheckIndexOf(final IndexInternal index, final TypeIndex typeIndex) {
+    // THE TYPE INDEX THE ENTRY BELONGS TO IS THE SEARCH SPACE (#12724): a sub type holds a bucket index for the index it declares and one
+    // for each it inherits, and (type name, properties) resolves to one of them - the sub type's own - for all, so the entries of an
+    // inherited UNIQUE index were checked against an index that does not cover the bucket of the type declaring it
+    if (typeIndex != null)
+      return typeIndex;
+    // A MANUAL index has no type (#5765): nothing else indexes its keys, so it IS the whole search space and the
+    // polymorphic lookup has nothing to widen it to. Resolving getTypeName() as a type name threw a
+    // NullPointerException here, which is where a unique manual index failed to commit its first entry.
+    if (index.getTypeName() == null)
+      return index;
+    return database.getSchema().getType(index.getTypeName()).getPolymorphicIndexByProperties(index.getPropertyNames());
   }
 
   /**
@@ -1328,16 +1683,33 @@ public class TransactionIndexContext {
 
   /**
    * Checks unique indexes integrity. Since a type index is composed by multiple bucket indexes, the deleted keys are first collected across all the indexes.
+   * <p>
+   * The check reads the committed state, whatever the isolation level of {@code tx} ({@link TransactionContext#releaseSnapshot()}),
+   * and the file locks of the commit keep the indexes it reads unchanged until it ends.
    */
-  private void checkUniqueIndexKeys() {
-    final Map<TypeIndex, Map<ComparableKey, Set<RID>>> deletedKeys = getTxDeletedEntries();
+  private void checkUniqueIndexKeys(final TransactionContext tx) {
+    // WALKED ONLY WHEN A KEY IS FOUND IN THE INDEX: A COMMIT OF NEW KEYS NEVER NEEDS IT
+    final TxDeletedKeys deletedKeys = new TxDeletedKeys();
+    // one probe per type index for the whole commit: the pages it probes are not written by anyone else until the commit ends
+    final Map<Index, TypeIndex.KeyProbe> probes = new IdentityHashMap<>();
+    // ...except by this check itself, when it repairs a dangling entry: the write lands in the mutable page in place, so a snapshot of
+    // that page holds a stale entry count (and entries shifted past it). Bucket indexes are shared across type indexes (#12724), so
+    // after a repair, rare by nature, every key left in the commit goes through get()
+    boolean probing = true;
 
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> indexEntries : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(indexEntries.getKey());
       if (index.isUnique() && !isUniqueCheckDeferred(index)) {
+        // BEFORE THE FIRST PAGE THE CHECK READS (#14899). A commit that touches no unique index keeps its snapshot
+        tx.releaseSnapshot();
         final TypeIndex typeIndex = index.getTypeIndex();
         // once per index and commit: null, and no cost per key, unless an index of the type was written by an older build
         final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+        // once per index and commit, not per key: the lookup of the type and its index by properties
+        final Index uniqueCheckIndex = uniqueCheckIndexOf(index, typeIndex);
+        TypeIndex.KeyProbe probe = null;
+        if (probing && uniqueCheckIndex instanceof final TypeIndex uniqueCheckTypeIndex)
+          probe = probes.computeIfAbsent(uniqueCheckIndex, k -> uniqueCheckTypeIndex.newKeyProbe());
 
         final Map<ComparableKey, Map<IndexKey, IndexKey>> txEntriesPerIndex = indexEntries.getValue();
         for (final Map.Entry<ComparableKey, Map<IndexKey, IndexKey>> txEntriesPerKey : txEntriesPerIndex.entrySet()) {
@@ -1348,9 +1720,11 @@ public class TransactionIndexContext {
               // Skip uniqueness check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
               if (LSMTreeIndexAbstract.isKeyNull(entry.keyValues))
                 continue;
-              final Map<ComparableKey, Set<RID>> deletedEntries = deletedKeys.get(typeIndex);
-              final Set<RID> deleted = deletedEntries != null ? deletedEntries.get(new ComparableKey(entry.keyValues)) : null;
-              checkUniqueIndexKeys(index, typeIndex, entry, deleted);
+              if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, deletedKeys) && probing) {
+                probing = false;
+                probe = null;
+                probes.clear();
+              }
               if (withLegacyKeys != null)
                 checkUniqueLegacyKeys((LSMTreeIndex) index, entry, withLegacyKeys);
             }
@@ -1376,37 +1750,42 @@ public class TransactionIndexContext {
         && type.isUniqueCheckDeferred(index.getPropertyNames());
   }
 
-  private Map<TypeIndex, Map<ComparableKey, Set<RID>>> getTxDeletedEntries() {
-    // GET ANY DELETED OPERATION FIRST
-    final Map<TypeIndex, Map<ComparableKey, Set<RID>>> deletedKeys = new HashMap<>();
+  /** The keys this transaction takes off, {@link #getTxDeletedEntries()}, collected at the first question about one. */
+  private final class TxDeletedKeys {
+    private Map<Index, Map<ComparableKey, KeyRemovals>> deletedKeys;
+
+    /** What this transaction takes off {@code keyValues} in the uniqueness scope ({@link #uniquenessScopeOf}), or null when nothing. */
+    KeyRemovals of(final Index uniquenessScope, final Object[] keyValues) {
+      if (deletedKeys == null)
+        deletedKeys = getTxDeletedEntries();
+      final Map<ComparableKey, KeyRemovals> deletedEntries = deletedKeys.get(uniquenessScope);
+      return deletedEntries != null ? deletedEntries.get(new ComparableKey(keyValues)) : null;
+    }
+  }
+
+  private Map<Index, Map<ComparableKey, KeyRemovals>> getTxDeletedEntries() {
+    // GET ANY DELETED OPERATION FIRST. BY IDENTITY: THE QUESTION IS WHICH INDEX OBJECT THE KEYS ARE UNIQUE ACROSS
+    final Map<Index, Map<ComparableKey, KeyRemovals>> deletedKeys = new IdentityHashMap<>();
 
     for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> indexEntries : indexEntries.entrySet()) {
       final IndexInternal index = resolveIndex(indexEntries.getKey());
       if (index.isUnique()) {
         final Map<ComparableKey, Map<IndexKey, IndexKey>> txEntriesPerIndex = indexEntries.getValue();
+        Map<ComparableKey, KeyRemovals> entries = null;
         for (final Map.Entry<ComparableKey, Map<IndexKey, IndexKey>> txEntriesPerKey : txEntriesPerIndex.entrySet()) {
-          final Map<IndexKey, IndexKey> valuesPerKey = txEntriesPerKey.getValue();
-
-          for (final Map.Entry<IndexKey, IndexKey> entry : valuesPerKey.entrySet()) {
-            if (entry.getValue().operation == IndexKey.IndexKeyOperation.REMOVE ||
-                entry.getValue().operation == IndexKey.IndexKeyOperation.REPLACE) {
-              final TypeIndex typeIndex = index.getTypeIndex();
-              final Map<ComparableKey, Set<RID>> entries = deletedKeys.computeIfAbsent(typeIndex, k -> new HashMap<>());
-
-              // EVERY RID THE TRANSACTION TAKES OFF THE KEY, NOT ONE OF THEM: the same key can carry several removals in
-              // different buckets' sub-indexes - the committed holder's, and that of a record that claimed the key in this
-              // transaction and gave it back. Keeping only the last one seen let the uncommitted record's stand for the
-              // key, and the committed holder's real removal was then refused as a duplicate (issue #10265).
-              // oldRid is the committed RID a REPLACE, or a REMOVE that displaced one (issue #8961), stands for
-              final IndexKey value = entry.getValue();
-              final Set<RID> deletedRids = entries.computeIfAbsent(new ComparableKey(value.keyValues), k -> new HashSet<>(2));
-              // A REPLACE removes only its oldRid: a RID-less one (the cross-bucket check) removes nothing, and its rid is the
-              // new claimant, which must not be exempted
-              if (value.oldRid != null)
-                deletedRids.add(value.oldRid);
-              if (value.operation == IndexKey.IndexKeyOperation.REMOVE && value.rid != null)
-                deletedRids.add(value.rid);
-            }
+          // EVERY RID THE TRANSACTION TAKES OFF THE KEY, NOT ONE OF THEM: the same key can carry several removals in
+          // different buckets' sub-indexes - the committed holder's, and that of a record that claimed the key in this
+          // transaction and gave it back. Keeping only the last one seen let the uncommitted record's stand for the
+          // key, and the committed holder's real removal was then refused as a duplicate (issue #10265)
+          for (final IndexKey value : txEntriesPerKey.getValue().values()) {
+            if (value.operation == IndexKey.IndexKeyOperation.ADD)
+              continue;
+            if (entries == null)
+              entries = deletedKeys.computeIfAbsent(uniquenessScopeOf(index), k -> new HashMap<>());
+            final ComparableKey key = new ComparableKey(value.keyValues);
+            final KeyRemovals collected = KeyRemovals.collect(entries.get(key), value, index);
+            if (collected != null)
+              entries.put(key, collected);
           }
         }
       }

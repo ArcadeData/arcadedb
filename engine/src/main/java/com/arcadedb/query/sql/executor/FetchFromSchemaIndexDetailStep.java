@@ -18,12 +18,17 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
@@ -60,6 +65,13 @@ public class FetchFromSchemaIndexDetailStep extends AbstractExecutionStep {
       final Schema schema = context.getDatabase().getSchema();
       final Index index = schema.getIndexByName(indexName);
       final IndexInternal indexInternal = (IndexInternal) index;
+
+      // An index of a type the user may not read is answered as one that does not exist, as schema:indexes leaves it out of its
+      // listing
+      final SecurityDatabaseUser user = SecurityHelper.currentUser(context.getDatabase());
+      final DocumentType type = index.getTypeName() == null ? null : schema.getType(index.getTypeName());
+      if (!SecurityHelper.canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        throw new SchemaException("Index with name '" + indexName + "' was not found");
 
       final ResultInternal r = new ResultInternal(context.getDatabase());
       r.setProperty("name", index.getName());
@@ -102,12 +114,15 @@ public class FetchFromSchemaIndexDetailStep extends AbstractExecutionStep {
         }
       }
 
+      FetchFromSchemaIndexesStep.setIndexMetadata(r, indexInternal);
+
       // Read-only: it never runs the drift check, so a drift can be looked at before a query repairs it
       final Map<String, Object> bm25 = LSMTreeFullTextIndex.describeCorpusCounters(index);
       if (bm25 != null)
         r.setProperty("bm25", bm25);
 
-      final Map<String, Long> stats = indexInternal.getStats();
+      // The figures are counted over every record the index holds entries of
+      final Map<String, Long> stats = canReadEveryBucketOf(user, index) ? indexInternal.getStats() : null;
       if (stats != null)
         for (final Map.Entry<String, Long> entry : stats.entrySet())
           r.setProperty(entry.getKey(), entry.getValue());
@@ -119,6 +134,25 @@ public class FetchFromSchemaIndexDetailStep extends AbstractExecutionStep {
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  /**
+   * Whether {@code user} may read every bucket {@code index} holds entries of: the index of a type holds those of its sub types
+   * too, which may carry grants of their own. A {@code null} user may.
+   */
+  private static boolean canReadEveryBucketOf(final SecurityDatabaseUser user, final Index index) {
+    if (user == null)
+      return true;
+
+    if (index instanceof final TypeIndex typeIndex) {
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        if (!user.requestAccessOnFile(bucketIndex.getAssociatedBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD))
+          return false;
+      return true;
+    }
+
+    return index.getAssociatedBucketId() < 0
+        || user.requestAccessOnFile(index.getAssociatedBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   @Override

@@ -60,11 +60,11 @@ import com.arcadedb.query.opencypher.optimizer.CypherOptimizer;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
-import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -144,11 +144,17 @@ final class CountStarShapeDetector {
 
     // The edge types of the alternatives, each family once: a type whose super-type is listed too is already counted by it.
     // Only for the plan's sake: the provider and the edge lists count a union of the types, so an edge whose type reaches
-    // two listed families (an edge type may have several super-types) is counted once either way
+    // two listed families (an edge type may have several super-types) is counted once either way. A name may be an alias: the
+    // type and its alias are one family, so one name is kept per type (issue #12968)
     final List<String> declared = new ArrayList<>(rel.getTypes().size());
-    for (final String name : rel.getTypes())
-      if (schema.getTypeOrNull(name) instanceof EdgeType && !declared.contains(name))
+    final List<DocumentType> declaredTypes = new ArrayList<>(rel.getTypes().size());
+    for (final String name : rel.getTypes()) {
+      final DocumentType type = schema.getTypeOrNull(name);
+      if (type instanceof EdgeType && !declaredTypes.contains(type)) {
         declared.add(name);
+        declaredTypes.add(type);
+      }
+    }
     final List<String> types = new ArrayList<>(declared.size());
     for (final String name : declared)
       if (!isSubTypeOfAnother(schema, name, declared))
@@ -159,9 +165,15 @@ final class CountStarShapeDetector {
     return new EdgeCountOp(types.toArray(new String[0]), undirected);
   }
 
+  /**
+   * Whether the type {@code name} resolves to is a sub-type of the type another of the {@code names} resolves to. The types are
+   * compared, not the names: {@code isSubTypeOf} answers for an alias as for the type's name, so a type and its own alias would
+   * each be taken for a sub-type of the other and both dropped (issue #12968).
+   */
   private static boolean isSubTypeOfAnother(final Schema schema, final String name, final List<String> names) {
+    final DocumentType type = schema.getType(name);
     for (final String other : names)
-      if (!other.equals(name) && schema.getType(name).isSubTypeOf(other))
+      if (type != schema.getType(other) && type.isSubTypeOf(other))
         return true;
     return false;
   }
@@ -403,12 +415,13 @@ final class CountStarShapeDetector {
       final String[] nodeLabels, final String[] edgeTypes, final Vertex.DIRECTION[] directions,
       final VertexPredicate[] nodePredicates, final CommandContext context) {
     final PathPattern keyed = HopEdgeTrackingAnalyzer.withWhereEqualities(List.of(pathPattern), where).getFirst();
-    final UniqueKeyAnchor first = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(0), context);
+    final UniqueKeyAnchor first = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(0), pathPattern.getNode(0), context);
     if (first != null)
       return new PropagateChainOp(nodeLabels, edgeTypes, directions, first, nodePredicates);
     if (IncomingEdgeLookup.isAnyUnidirectional(db.getSchema(), edgeTypes))
       return null;
-    final UniqueKeyAnchor last = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(edgeTypes.length), context);
+    final UniqueKeyAnchor last = plan.stepBuilder.matchSteps.uniqueKeyAnchorOf(keyed.getNode(edgeTypes.length),
+        pathPattern.getNode(edgeTypes.length), context);
     if (last == null)
       return null;
     return new PropagateChainOp(reversed(nodeLabels), reversed(edgeTypes), reversedDirections(directions), last,
@@ -597,7 +610,7 @@ final class CountStarShapeDetector {
    * Rather than teach the operator to answer 0 for those, they are left to the ordinary pipeline, which is the only
    * thing here that knows what each of them means - and which is what answered them before this existed.
    */
-  private static RID boundVertexRid(final Database db, final Object bound) {
+  static RID boundVertexRid(final Database db, final Object bound) {
     if (!(bound instanceof Identifiable identifiable))
       return null;
 
@@ -608,7 +621,7 @@ final class CountStarShapeDetector {
   }
 
   /** What a bound name holds: a row carries its element inside a {@link Result}. */
-  private static Object boundElement(final Object value) {
+  static Object boundElement(final Object value) {
     return value instanceof Result result ? result.getElement().orElse(null) : value;
   }
 
@@ -882,10 +895,16 @@ final class CountStarShapeDetector {
     if (statement.getWhereClause() != null)
       return null;
 
-    // No MATCH clause should have WHERE
-    for (final MatchClause mc : statement.getMatchClauses())
+    // No MATCH clause should have WHERE, nor an ACYCLIC pattern: the operator intersects adjacency and assembles no path to
+    // check, and the triangle itself closes on the vertex it starts from (issue #14826)
+    for (final MatchClause mc : statement.getMatchClauses()) {
       if (mc.hasWhereClause() || mc.isOptional())
         return null;
+      if (mc.hasPathPatterns())
+        for (final PathPattern pattern : mc.getPathPatterns())
+          if (pattern.needsAcyclicPathCheck())
+            return null;
+    }
 
     // Find the cycle MATCH: a path pattern where first and last node share the same variable
     // e.g., (p1)-[:KNOWS]-(p2)-[:KNOWS]-(p3)-[:KNOWS]-(p1)
@@ -1821,7 +1840,7 @@ final class CountStarShapeDetector {
    *   <li>the check position is 2 and both hops before it are of the anti-join's type, one end of the negated pattern being the
    *   first node, and the inequality is between the negated pattern's two nodes (a walk back over the same relationship is then
    *   excluded);</li>
-   *   <li>at most one hop follows the check position and its type does not overlap (same type or inheritance) a type used before it
+   *   <li>at most one hop follows the check position and its type does not overlap (one relationship can be of both) a type used before it
    *   (it could reuse a relationship the operator does not track);</li>
    *   <li>every node of the chain is labelled unless the negated pattern starts at the first node (an unlabelled node takes the
    *   recursive path, which never applies the anti-join set when the negated pattern ends at the first node).</li>
@@ -1847,7 +1866,8 @@ final class CountStarShapeDetector {
     if (edgeTypes.length > 3)
       return false;
     for (int i = 2; i < edgeTypes.length; i++)
-      if (edgeTypesOverlap(database, edgeTypes[i], edgeTypes[0]) || edgeTypesOverlap(database, edgeTypes[i], edgeTypes[1]))
+      if (CypherOptimizer.edgeTypesMayOverlap(database.getSchema(), edgeTypes[i], edgeTypes[0])
+          || CypherOptimizer.edgeTypesMayOverlap(database.getSchema(), edgeTypes[i], edgeTypes[1]))
         return false;
     return true;
   }
@@ -1860,7 +1880,7 @@ final class CountStarShapeDetector {
    * </pre>
    * Three hops, every node labelled, no undirected hop, hops 0 and 2 of the negated pattern's type {@code E} and running the same way
    * from {@code m} and from {@code c}, the negated pattern from {@code c} to {@code t1} in that way, the inequality between the ends,
-   * and a middle type {@code R} that is not {@code E} nor related to it by inheritance (a relationship it could share with a
+   * and a middle type {@code R} no relationship of type {@code E} can be of too (a relationship it could share with a
    * {@code E} hop would break the relationship uniqueness the formula assumes). The shape was counted without these checks before
    * issue #9290 and answered wrong for labels at the ends and for parallel edges, which the operator now handles.
    */
@@ -1881,7 +1901,7 @@ final class CountStarShapeDetector {
         || Math.max(inequalityIdxA, inequalityIdxB) != 3)
       return false;
     if (!Objects.equals(antiJoin.antiJoinEdgeType, edgeTypes[0]) || !Objects.equals(antiJoin.antiJoinEdgeType, edgeTypes[2])
-        || edgeTypesOverlap(database, edgeTypes[1], edgeTypes[0]))
+        || CypherOptimizer.edgeTypesMayOverlap(database.getSchema(), edgeTypes[1], edgeTypes[0]))
       return false;
     final Vertex.DIRECTION antiFromC = sourceIdx == 2 ? antiJoin.antiJoinDirection : reverseDirection(antiJoin.antiJoinDirection);
     return antiFromC == directions[2] && reverseDirection(directions[0]) == directions[2];
@@ -1890,16 +1910,6 @@ final class CountStarShapeDetector {
   private static Vertex.DIRECTION reverseDirection(final Vertex.DIRECTION direction) {
     return direction == Vertex.DIRECTION.OUT ? Vertex.DIRECTION.IN
         : direction == Vertex.DIRECTION.IN ? Vertex.DIRECTION.OUT : Vertex.DIRECTION.BOTH;
-  }
-
-  /** Whether one relationship can belong to both types: they are the same type or one inherits from the other. */
-  private static boolean edgeTypesOverlap(final Database database, final String a, final String b) {
-    if (Objects.equals(a, b))
-      return true;
-    if (!database.getSchema().existsType(a) || !database.getSchema().existsType(b))
-      return false;
-    final DocumentType typeA = database.getSchema().getType(a);
-    return typeA.instanceOf(b) || database.getSchema().getType(b).instanceOf(a);
   }
 
   /**
@@ -2088,8 +2098,8 @@ final class CountStarShapeDetector {
     final DocumentType type = db.getSchema().getType(label);
     if (!type.existsProperty(property))
       return false;
-    final Property prop = type.getProperty(property);
-    if (!prop.isMandatory() || !prop.isNotNull())
+    // the label reads the sub types too, whose vertices are held to the declaration they resolve (#14765)
+    if (!SelectExecutionPlanner.everyRecordHoldsAValue(type, property))
       return false;
     // any unique index on exactly this property. getAllIndexes(true) walks UP: the type's own indexes and its ancestors', which span
     // (and enforce uniqueness across) the type's buckets, never an index that only a sub type has

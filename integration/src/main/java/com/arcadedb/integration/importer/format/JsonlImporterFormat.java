@@ -41,6 +41,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
 import com.arcadedb.integration.exporter.format.JsonlExporterFormat;
@@ -57,7 +58,9 @@ import com.arcadedb.integration.misc.ValueTypeHints;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
@@ -71,6 +74,7 @@ import com.arcadedb.schema.TypeColumnarIndexBuilder;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
@@ -90,6 +94,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
 /**
@@ -144,6 +150,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   private record PendingLink(String property, Object[] path, RID oldRid) {
   }
 
+  /** Stands in a copy of a list for an element to take out of it, until the list's links are all resolved. */
+  private static final Object MISSING_ELEMENT = new Object();
+
   /**
    * Records - or TIMESERIES samples - accumulated before the periodic commit in {@link #load} fires.
    */
@@ -177,6 +186,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * it repeats.
    */
   private JSONObject importedSchema;
+
+  /** The property defaults of the schema line, set after the records by {@link #restoreDeferredDefaults} (issue #14642). */
+  private final List<DeferredDefault> deferredDefaults = new ArrayList<>();
+
+  private record DeferredDefault(String type, String property, Object value) {
+  }
 
   @Override
   public void load(SourceSchema sourceSchema,
@@ -227,6 +242,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       discardStagedRecord();
       timeSeriesSamplesSinceCommit = 0;
       importedSchema = null;
+      deferredDefaults.clear();
 
       // A transaction already active although the import owns it is the importer's own ambient one, not the caller's: adopted
       // as the loop's, as it always was, rather than nested under (a TIMESERIES type's creation nests transactions of its own,
@@ -333,6 +349,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // Every RID mapping is known by now, so this is the only point where they can be reliably fixed up.
       reconcileUnresolvedLinks(database, context, skipOnRowError, ownsTransaction, txOpen, ownTx);
 
+      // After every record, as the members below: a default is a rule for the records written from now on, not a value of the
+      // records the export holds (issue #14642)
+      restoreDeferredDefaults(database, context);
+
       // LAST, after every record has landed and every forward link has been reconciled - see the field comment on
       // importedSchema for why these five members cannot be restored alongside the types (issue #7886).
       restoreSchemaMembers(database, context);
@@ -347,9 +367,11 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // what keeps a partial import from masquerading as a successful one, and a transaction that is not the loop's own - the
       // caller's - is left alone
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      restoreDeferredDefaultsAfterFailure(database, context, e);
       throw e;
     } catch (final ClassNotFoundException e) {
       ImporterTransactions.rollbackOwnTransaction(database, txOpen, ownTx);
+      restoreDeferredDefaultsAfterFailure(database, context, e);
       throw new RuntimeException(e);
     }
     context.lastLapOn = System.currentTimeMillis();
@@ -360,19 +382,39 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     return exportedBuckets >= 0 ? builder.withTotalBuckets(Math.min(exportedBuckets, MAX_BUCKETS_PER_CREATION)) : builder;
   }
 
+  /** Whether loadSchema() creates a type of this exported kind: a case added to its creation switch is added here too. */
+  private static boolean isTypeKind(final String typeType) {
+    return switch (typeType) {
+      case "v", "e", "d", "t" -> true;
+      default -> false;
+    };
+  }
+
   private void loadSchema(DatabaseInternal database,
       ImporterContext context,
       ImporterSettings settings,
       JSONObject importedSchema) {
 
     logger.logLine(2, "Loading schema... ");
-    var databaseSchema = database.getSchema();
-    var importedSettings = importedSchema.getJSONObject("settings");
+    final var databaseSchema = database.getSchema();
+    final var importedSettings = importedSchema.getJSONObject("settings");
+    final var types = importedSchema.getJSONObject("types");
+
+    // Everything that can refuse the schema line without changing anything is checked before its first change (issue #14644): a
+    // schema change is not part of the transaction the refusal rolls back, so the settings and the types made before a refusal
+    // stayed behind. A type the database already has is refused with the error its creation gives
+    final ZoneId zoneId = ZoneId.of(importedSettings.getString("zoneId"));
+    for (final String typeName : types.keySet()) {
+      if (databaseSchema.existsType(typeName))
+        throw new TypeAlreadyExistsException(typeName);
+      final String typeType = types.getJSONObject(typeName).getString("type");
+      if (!isTypeKind(typeType))
+        throw new IllegalStateException("Unexpected value: " + typeType);
+    }
+
     databaseSchema.setDateFormat(importedSettings.getString("dateFormat"));
     databaseSchema.setDateTimeFormat(importedSettings.getString("dateTimeFormat"));
-    databaseSchema.setZoneId(ZoneId.of(importedSettings.getString("zoneId")));
-
-    var types = importedSchema.getJSONObject("types");
+    databaseSchema.setZoneId(zoneId);
 
     //create types
     types.keySet()
@@ -398,6 +440,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
             // A TIMESERIES type is exported as "t" and had no case here at all, so the switch's default threw and
             // the whole import aborted at the schema line - not a partial restore, no restore (issue #7032).
             case "t" -> createTimeSeriesType(databaseSchema, typeName, type);
+            // Not reached: the check before the first change refused it (see isTypeKind, which lists the same cases)
             default -> throw new IllegalStateException("Unexpected value: " + typeType);
           };
 
@@ -427,6 +470,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                   // still the export's to restore - it is not something the builder can know.
                   if (property.has("custom")) {
                     final JSONObject custom = property.getJSONObject("custom");
+                    // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
+                    final Property existing = docType.getProperty(propertyName);
+                    final Map<String, Object> values = new LinkedHashMap<>();
                     for (final String key : custom.keySet()) {
                       if (docType instanceof LocalTimeSeriesType && "role".equalsIgnoreCase(key)) {
                         // Exported from a database written before issue #7567, where ALTER PROPERTY ... CUSTOM role
@@ -438,8 +484,13 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                                 + "from the type definition, not from property metadata", typeName, propertyName);
                         continue;
                       }
-                      docType.getProperty(propertyName).setCustomValue(key, custom.get(key));
+                      values.put(key, custom.get(key));
                     }
+                    if (existing instanceof LocalProperty local)
+                      local.setCustomValues(values, null);
+                    else
+                      for (final Map.Entry<String, Object> value : values.entrySet())
+                        existing.setCustomValue(value.getKey(), value.getValue());
                   }
                   if (docType instanceof LocalTimeSeriesType)
                     restoreTimeSeriesColumnConstraints(typeName, propertyName, docType.getProperty(propertyName), property);
@@ -454,7 +505,24 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                           + "and no write could ever populate it", typeName, propertyName);
                   return;
                 }
+                if (MutableDocument.isReservedName(propertyName) && !(docType instanceof EdgeType && (
+                    Property.IN_PROPERTY.equals(propertyName) || Property.OUT_PROPERTY.equals(propertyName)))) {
+                  // Declared by a release before issue #14467 under a record metadata name, which CREATE PROPERTY now refuses.
+                  // No record can hold a value under it, so skipping it loses nothing and keeps the restore from failing.
+                  LogManager.instance().log(this, Level.WARNING,
+                      "Skipped property '%s.%s' from the export: '%s' is a name of the record metadata and no record can hold a "
+                          + "property under it", typeName, propertyName, propertyName);
+                  return;
+                }
+                // A DEFAULT is set after the records (issue #14642): set now, each record save applies it to a record the export holds
+                // without the property, and a sysdate() default stores the time of the import. A MANDATORY property keeps it now: a
+                // record without the property is not valid, and the default lets the import take it as it did before
+                final boolean deferDefault = property.has("default") && !property.getBoolean("mandatory", false);
+                final Object deferredDefault = deferDefault ? property.remove("default") : null;
                 docType.createProperty(propertyName, property);
+                // Collected once the property exists, so the list names only properties this import created
+                if (deferDefault)
+                  deferredDefaults.add(new DeferredDefault(typeName, propertyName, deferredDefault));
               });
 
         });
@@ -560,8 +628,15 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
           if (type.has("custom")) {
             final JSONObject custom = type.getJSONObject("custom");
-            for (final String key : custom.keySet())
-              docType.setCustomValue(key, custom.get(key));
+            // All of them in one schema change: set one by one, each is a copy of the map and a save of the schema (#14831)
+            if (docType instanceof LocalDocumentType local) {
+              final Map<String, Object> values = new LinkedHashMap<>();
+              for (final String key : custom.keySet())
+                values.put(key, custom.get(key));
+              local.setCustomValues(values);
+            } else
+              for (final String key : custom.keySet())
+                docType.setCustomValue(key, custom.get(key));
           }
         });
 
@@ -601,6 +676,42 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // final report: the types this import created, not every type of the target database (issue #11197)
     for (final String typeName : types.keySet())
       logger.logLine(2, " - Created type %s: %s", typeName, databaseSchema.getType(typeName).toJSON());
+  }
+
+  /**
+   * A refused default is a warning, as a refused schema member is in {@link #restoreSchemaMembers}: every record is in by now, and the
+   * property keeps the rest of its definition.
+   */
+  private void restoreDeferredDefaults(final DatabaseInternal database, final ImporterContext context) {
+    final Schema schema = database.getSchema();
+    for (final DeferredDefault deferred : deferredDefaults)
+      try {
+        if (schema.existsType(deferred.type()) && schema.getType(deferred.type()).existsProperty(deferred.property()))
+          schema.getType(deferred.type()).getProperty(deferred.property()).setDefaultValue(deferred.value());
+      } catch (final RuntimeException e) {
+        context.warnings.incrementAndGet();
+        LogManager.instance().log(this, Level.WARNING, "Cannot restore the default %s of property '%s.%s': %s", e, deferred.value(),
+            deferred.type(), deferred.property(), e.getMessage());
+      }
+    deferredDefaults.clear();
+  }
+
+  /**
+   * An import that fails keeps the records of its earlier periodic commits and the properties it created: those properties get
+   * their DEFAULT back as well, or the schema would silently differ from the export's (issue #14642). Best effort: a failure
+   * here is attached to the one that stopped the import, which stays the one reported.
+   */
+  private void restoreDeferredDefaultsAfterFailure(final DatabaseInternal database, final ImporterContext context,
+      final Exception cause) {
+    if (deferredDefaults.isEmpty())
+      return;
+    try {
+      restoreDeferredDefaults(database, context);
+    } catch (final RuntimeException e) {
+      cause.addSuppressed(e);
+    } finally {
+      deferredDefaults.clear();
+    }
   }
 
   /**
@@ -1100,6 +1211,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     var sourceVertex = (Vertex) database.lookupByRID(newOut, false);
 
     final boolean lightweight = database.getSchema().getType(edgeType) instanceof EdgeType type && type.isLightweight();
+    // Parsed before the edge is created, as loadDocument() parses its RID before save(). A file written without it maps nothing, and
+    // so does a lightweight edge (see the staging below)
+    final String exportedRid = lightweight ? null : edge.getString("r", null);
+    final RID oldRid = exportedRid != null ? new RID(exportedRid) : null;
     final List<PendingLink> unresolvedLinks = new ArrayList<>(0);
     final boolean endpointWaitsForALink =
         !pendingLinkReconciliation.isEmpty() && (pendingLinkReconciliation.containsKey(newOut) || pendingLinkReconciliation.containsKey(newIn));
@@ -1108,10 +1223,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     if (imported == null)
       throw RecordVetoedException.ofCreateEdge(edgeType, sourceVertex, newIn);
 
-    // An edge created while one of its vertices waited for a link had the check of its own links suspended too: it is validated again
-    // by the reconciliation even when every one of its links resolved (an empty list), or a resolved link to the wrong type is stored
-    if (!lightweight && (!unresolvedLinks.isEmpty() || endpointWaitsForALink && properties.length() > 0))
-      stageRecord(null, imported.getIdentity(), unresolvedLinks);
+    // A record-backed edge maps its source RID like a vertex or a document does, so a link to the edge resolves (issue #14641). A
+    // lightweight edge is not mapped: it has no record, its RID (#<bucket>:-1) is the same for all its siblings, and the engine stores
+    // no link to one. An edge created while one of its vertices waited for a link had the check of its own links suspended too: it is
+    // validated again by the reconciliation even when every one of its links resolved (an empty list), or a resolved link to the wrong
+    // type is stored
+    if (!lightweight)
+      stageRecord(oldRid, imported.getIdentity(),
+          !unresolvedLinks.isEmpty() || endpointWaitsForALink && properties.length() > 0 ? unresolvedLinks : null);
 
     context.createdEdges.incrementAndGet();
   }
@@ -1206,7 +1325,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     final Map<String, Object> json2map = json2map(database, properties, hints);
     restoreNumberFidelity(imported.getType(), properties, json2map);
     final List<PendingLink> unresolved = remapLinkProperties(imported.getType(), json2map, hints);
-    imported.fromMap(json2map);
+    // AN '@'-PREFIXED NAME THAT IS NOT RESERVED (`@special`) IS AN ORDINARY PROPERTY, WHICH fromMap() ALONE WOULD DROP (issue #14170)
+    ValueTypeHints.loadExportedProperties(imported, json2map);
     return unresolved;
   }
 
@@ -1484,34 +1604,23 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         // The properties whose links are rewritten, null while there is none
         Set<String> rewritten = null;
 
-        // HIGHEST LIST POSITION FIRST: AN ELEMENT REMOVED FROM A TYPED LIST SHIFTS ONLY THE ONES AFTER IT
-        final List<PendingLink> links = new ArrayList<>(entry.getValue());
-        links.sort(JsonlImporterFormat::reconciliationOrder);
-
+        // A PROPERTY IS REWRITTEN ONCE, WHATEVER THE NUMBER OF ITS LINKS: ONE COPY OF EACH CONTAINER ON THE WAY TO THEM, ONE set()
         final DocumentType type = document.getType();
-        for (final PendingLink link : links) {
-          // Null when the target is not in the export: deleted before it was taken, or left out of it. Its old RID names
-          // another record of this database, or none, so it is cleared rather than kept (issue #10201)
-          final RID newRid = ridIndex.get(link.oldRid());
-          final boolean[] replaced = { false };
-          final Object current = mutable.get(link.property());
+        for (final Map.Entry<String, Object> site : linkSitesByProperty(entry.getValue()).entrySet()) {
+          final String name = site.getKey();
           // A LIST OF or MAP OF holds no null element: one whose target is missing is removed from it instead
-          final Property property = type.getPolymorphicPropertyIfExists(link.property());
-          final boolean removeIfMissing = link.path().length == 1 && property != null && property.getOfType() != null
-              && (property.getType() == Type.LIST || property.getType() == Type.MAP);
-          final Object updated = replaceAt(current, link.path(), 0, link.oldRid(), newRid, removeIfMissing, replaced);
-          if (!replaced[0])
+          final Property property = type.getPolymorphicPropertyIfExists(name);
+          final boolean removeIfMissing =
+              property != null && property.getOfType() != null && (property.getType() == Type.LIST || property.getType() == Type.MAP);
+          final LinkResolution resolution = new LinkResolution(entry.getKey(), name, context.danglingLinks);
+          final Object updated = resolveLinks(mutable.get(name), site.getValue(), removeIfMissing, resolution);
+          if (resolution.replaced == 0)
             continue;
 
-          mutable.set(link.property(), updated);
+          mutable.set(name, updated);
           if (rewritten == null)
             rewritten = new HashSet<>();
-          rewritten.add(link.property());
-          if (newRid == null) {
-            context.danglingLinks.incrementAndGet();
-            LogManager.instance().log(this, Level.FINE, "Record %s: the link %s in property '%s' points to a record that is not in the "
-                + "export, it is set to null", null, entry.getKey(), link.oldRid(), link.property());
-          }
+          rewritten.add(name);
         }
 
         // The record was saved with the check of its links' target types suspended (see saveReadRecord): this is where it is made.
@@ -1572,68 +1681,148 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
   }
 
   /**
-   * A total order over the pending links of one record: by property, then the ones whose path starts with a list position by
-   * that position, highest first, then every other one. Only the relative order of the positions in one list matters, but a
-   * comparator that answered "equal" across kinds would not be transitive, which List.sort() may refuse.
+   * The positions of the pending links of one record, by property, in the order of the property names. A property that is a link
+   * itself maps to the source RID it holds; a container maps to the {@link LinkSite} of the positions inside it.
    */
-  private static int reconciliationOrder(final PendingLink a, final PendingLink b) {
-    final int byProperty = a.property().compareTo(b.property());
-    if (byProperty != 0)
-      return byProperty;
-    final Integer x = a.path().length > 0 && a.path()[0] instanceof Integer i ? i : null;
-    final Integer y = b.path().length > 0 && b.path()[0] instanceof Integer i ? i : null;
-    if (x != null && y != null)
-      return Integer.compare(y, x);
-    if (x != null)
-      return -1;
-    return y != null ? 1 : 0;
+  private static Map<String, Object> linkSitesByProperty(final List<PendingLink> links) {
+    final Map<String, Object> sites = new TreeMap<>();
+    for (final PendingLink link : links) {
+      final Object[] path = link.path();
+      if (path.length == 0) {
+        sites.put(link.property(), link.oldRid());
+        continue;
+      }
+
+      LinkSite site = (LinkSite) sites.computeIfAbsent(link.property(), property -> new LinkSite());
+      for (int i = 0; i < path.length - 1; i++)
+        site = site.inner(path[i]);
+      site.below.put(path[path.length - 1], link.oldRid());
+    }
+    return sites;
   }
 
   /**
-   * {@code current} with the element at {@code path} (from position {@code depth}) replaced by {@code replacement}, when it
-   * still holds {@code expected}. Containers are copied rather than changed, since a value read from a record is not
-   * necessarily mutable; an embedded document is modified through its owner.
+   * {@code current} with the links at {@code site} resolved: each one that still holds the identity it had in the source is
+   * replaced by the identity of the record that took its place, or by null when the export does not hold it. Containers are
+   * copied rather than changed, since a value read from a record is not necessarily mutable, and each one only once, however many
+   * links it holds: an element of a {@code LIST OF} / {@code MAP OF} whose target is missing is taken out of the copy, a list's
+   * in a single pass at the end, since a removal in the middle moves everything after it. An embedded document is modified
+   * through its owner. Returns {@code current} itself when nothing under it was replaced.
+   *
+   * @param site            the source RID of a link at this position, or the {@link LinkSite} of the links below it
+   * @param removeIfMissing whether an element of the container at this position, whose target is missing, is removed from it
    */
-  private static Object replaceAt(final Object current, final Object[] path, final int depth, final RID expected,
-      final RID replacement, final boolean removeIfMissing, final boolean[] replaced) {
-    if (depth == path.length) {
-      if (current instanceof Identifiable identifiable && expected.equals(identifiable.getIdentity())) {
-        replaced[0] = true;
-        return replacement;
+  private Object resolveLinks(final Object current, final Object site, final boolean removeIfMissing, final LinkResolution resolution) {
+    if (site instanceof RID oldRid) {
+      if (!(current instanceof Identifiable identifiable) || !oldRid.equals(identifiable.getIdentity()))
+        return current;
+
+      // Null when the target is not in the export: deleted before it was taken, or left out of it. Its old RID names
+      // another record of this database, or none, so it is cleared rather than kept (issue #10201)
+      final RID newRid = ridIndex.get(oldRid);
+      resolution.replaced++;
+      if (newRid == null) {
+        resolution.danglingLinks.incrementAndGet();
+        LogManager.instance().log(this, Level.FINE, "Record %s: the link %s in property '%s' points to a record that is not in the "
+            + "export, it is set to null", null, resolution.record, oldRid, resolution.property);
       }
-      return current;
+      return newRid;
     }
 
-    // THE ELEMENT ITSELF, IN A CONTAINER THAT CANNOT HOLD A NULL
-    final boolean removeHere = removeIfMissing && replacement == null && depth == path.length - 1;
+    final Map<Object, Object> below = ((LinkSite) site).below;
+    final int replacedBefore = resolution.replaced;
 
-    final Object step = path[depth];
-    if (current instanceof List<?> list && step instanceof Integer index && index < list.size()) {
+    if (current instanceof List<?> list) {
       final List<Object> copy = new ArrayList<>(list);
-      final Object element = replaceAt(list.get(index), path, depth + 1, expected, replacement, removeIfMissing, replaced);
-      if (removeHere && replaced[0])
-        copy.remove((int) index);
-      else
-        copy.set(index, element);
-      return copy;
+      boolean removed = false;
+      for (final Map.Entry<Object, Object> next : below.entrySet()) {
+        if (!(next.getKey() instanceof Integer index) || index >= copy.size())
+          continue;
+
+        final int before = resolution.replaced;
+        final Object resolved = resolveLinks(copy.get(index), next.getValue(), false, resolution);
+        if (resolution.replaced == before)
+          continue;
+
+        if (resolved == null && removeIfMissing && next.getValue() instanceof RID) {
+          // LEFT IN PLACE UNTIL THE END: THE POSITIONS OF THE OTHER LINKS ARE THE ONES OF THE LIST AS IT WAS READ
+          copy.set(index, MISSING_ELEMENT);
+          removed = true;
+        } else
+          copy.set(index, resolved);
+      }
+      if (removed)
+        copy.removeIf(element -> element == MISSING_ELEMENT);
+      return resolution.replaced > replacedBefore ? copy : current;
     }
-    if (current instanceof Map<?, ?> map && map.containsKey(step)) {
+
+    if (current instanceof Map<?, ?> map) {
       final Map<Object, Object> copy = new LinkedHashMap<>(map);
-      final Object element = replaceAt(map.get(step), path, depth + 1, expected, replacement, removeIfMissing, replaced);
-      if (removeHere && replaced[0])
-        copy.remove(step);
-      else
-        copy.put(step, element);
-      return copy;
+      for (final Map.Entry<Object, Object> next : below.entrySet()) {
+        final Object key = next.getKey();
+        if (!copy.containsKey(key))
+          continue;
+
+        final int before = resolution.replaced;
+        final Object resolved = resolveLinks(copy.get(key), next.getValue(), false, resolution);
+        if (resolution.replaced == before)
+          continue;
+
+        if (resolved == null && removeIfMissing && next.getValue() instanceof RID)
+          copy.remove(key);
+        else
+          copy.put(key, resolved);
+      }
+      return resolution.replaced > replacedBefore ? copy : current;
     }
-    if ((current instanceof ImmutableEmbeddedDocument || current instanceof MutableEmbeddedDocument) && step instanceof String name) {
+
+    if (current instanceof ImmutableEmbeddedDocument || current instanceof MutableEmbeddedDocument) {
       final MutableEmbeddedDocument mutable = current instanceof ImmutableEmbeddedDocument immutable ?
           immutable.modify() :
           (MutableEmbeddedDocument) current;
-      mutable.set(name, replaceAt(mutable.get(name), path, depth + 1, expected, replacement, removeIfMissing, replaced));
+      for (final Map.Entry<Object, Object> next : below.entrySet()) {
+        if (!(next.getKey() instanceof String name))
+          continue;
+
+        final int before = resolution.replaced;
+        final Object resolved = resolveLinks(mutable.get(name), next.getValue(), false, resolution);
+        if (resolution.replaced != before)
+          mutable.set(name, resolved);
+      }
       return mutable;
     }
     return current;
+  }
+
+  /** What the resolution of the links of one property of one record has done so far. */
+  private static final class LinkResolution {
+    private final RID        record;
+    private final String     property;
+    private final AtomicLong danglingLinks;
+    /** The links found at the position they were recorded at and replaced. */
+    private int              replaced;
+
+    private LinkResolution(final RID record, final String property, final AtomicLong danglingLinks) {
+      this.record = record;
+      this.property = property;
+      this.danglingLinks = danglingLinks;
+    }
+  }
+
+  /**
+   * The pending links inside one container of a record: for each list position, map key or embedded property name, either the
+   * source RID of the link there, or the {@link LinkSite} of the links inside the container that is there.
+   */
+  private static final class LinkSite {
+    private final Map<Object, Object> below = new HashMap<>();
+
+    private LinkSite inner(final Object step) {
+      if (below.get(step) instanceof LinkSite site)
+        return site;
+      final LinkSite site = new LinkSite();
+      below.put(step, site);
+      return site;
+    }
   }
 
   private Map<String, Object> json2map(final DatabaseInternal database, final JSONObject json, final JSONObject hints) {
@@ -1663,7 +1852,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         } else if (type != null) {
           final MutableEmbeddedDocument embeddedDocument = ((DatabaseInternal) database).newEmbeddedDocument(null,
               embeddedTypeName);
-          embeddedDocument.fromJSON(((JSONObject) value).getJSONObject("p"));
+          // A FILE WITHOUT A TYPE TREE: THE EMBEDDED PROPERTIES KEEP AN '@'-PREFIXED NAME THAT IS NOT RESERVED (issue #14170)
+          ValueTypeHints.loadExportedProperties(embeddedDocument,
+              new JsonSerializer(database).json2map(((JSONObject) value).getJSONObject("p")));
           value = embeddedDocument;
         }
       } else {

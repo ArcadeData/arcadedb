@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
@@ -181,19 +182,73 @@ public class RaftTransactionBroker {
       final List<RaftLogEntryCodec.TsSealedBlob> sealedFileBlobs,
       final List<RaftLogEntryCodec.TsSealedChunk> sealedFileChunks, final SchemaDelta.Payload schemaDelta,
       final Map<Integer, String> filesToRename) {
+    replicateSchema(dbName, schemaJson, filesToAdd, filesToRemove, walEntries, bucketDeltas, sealedFileBlobs, sealedFileChunks,
+        schemaDelta, filesToRename, null);
+  }
+
+  /**
+   * @param onEntryCommitted run after each Raft entry the change is sent as has committed, or {@code null}. A change over the
+   *                         entry cap is several entries, and a refusal of a later one finds the earlier ones on the followers:
+   *                         the caller learns from this whether anything of its change reached the cluster (issue #13437).
+   *                         Also run for a chunk that may have committed, when the change is refused because of it.
+   */
+  public void replicateSchema(final String dbName, final String schemaJson,
+      final Map<Integer, String> filesToAdd, final Map<Integer, String> filesToRemove,
+      final List<byte[]> walEntries, final List<Map<Integer, Integer>> bucketDeltas,
+      final List<RaftLogEntryCodec.TsSealedBlob> sealedFileBlobs,
+      final List<RaftLogEntryCodec.TsSealedChunk> sealedFileChunks, final SchemaDelta.Payload schemaDelta,
+      final Map<Integer, String> filesToRename, final Runnable onEntryCommitted) {
     final ByteString entry = RaftLogEntryCodec.encodeSchemaEntry(dbName, schemaJson,
         filesToAdd, filesToRemove, walEntries, bucketDeltas, sealedFileBlobs, false, sealedFileChunks, schemaDelta,
         filesToRename);
 
-    final long cap = groupCommitter.maxEntrySize();
+    final long cap = maxEntrySize();
     if (entry.size() <= cap) {
-      groupCommitter.submitAndWait(entry.toByteArray());
+      submitAndWait(entry, onEntryCommitted);
       return;
     }
 
-    for (final ByteString chunk : splitSchemaEntry(dbName, schemaJson, filesToAdd, filesToRemove, walEntries,
-        bucketDeltas, sealedFileBlobs, sealedFileChunks, cap, entry.size(), false, schemaDelta, filesToRename))
-      groupCommitter.submitAndWait(chunk.toByteArray());
+    final List<ByteString> chunks = splitSchemaEntry(dbName, schemaJson, filesToAdd, filesToRemove, walEntries,
+        bucketDeltas, sealedFileBlobs, sealedFileChunks, cap, entry.size(), false, schemaDelta, filesToRename);
+    final int last = chunks.size() - 1;
+    for (int i = 0; i < last; i++)
+      submitDeliveryChunk(dbName, chunks.get(i), i + 1, chunks.size(), onEntryCommitted);
+    submitAndWait(chunks.get(last), onEntryCommitted);
+  }
+
+  /**
+   * Submits a chunk of a split schema change ahead of the one that publishes it (issue #15890). When its outcome is unknown, or it
+   * committed without its ALL quorum, the publishing chunk is not sent, so the CHANGE is known to be unpublished whatever became of
+   * the chunk: reported as it is, the failure would read as one of the publishing entry, whose outcome the log still tells, and
+   * the caller would wait for an entry that does not exist, or take the change for a committed one. It is a definite refusal
+   * instead. The original failure is suppressed and not the cause, because the callers classify a failure by its cause chain.
+   */
+  private void submitDeliveryChunk(final String dbName, final ByteString chunk, final int position, final int total,
+      final Runnable onEntryCommitted) {
+    try {
+      submitAndWait(chunk, onEntryCommitted);
+    } catch (final ReplicationDispatchedTimeoutException | MajorityCommittedAllFailedException e) {
+      // It may be on the followers: the change is not one that reached nobody (issue #13437)
+      if (onEntryCommitted != null)
+        onEntryCommitted.run();
+      final QuorumNotReachedException refusal = new QuorumNotReachedException(
+          "The schema change of database '" + dbName + "' was not published: entry " + position + " of the " + total
+              + " it was split into was not confirmed, and the one that publishes it was not sent (" + e.getMessage() + ")");
+      refusal.addSuppressed(e);
+      throw refusal;
+    }
+  }
+
+  private void submitAndWait(final ByteString entry, final Runnable onEntryCommitted) {
+    submitEntry(entry.toByteArray());
+    if (onEntryCommitted != null)
+      onEntryCommitted.run();
+  }
+
+  /** Hands one encoded schema entry to the log and waits for its outcome. */
+  // @VisibleForTesting
+  void submitEntry(final byte[] entry) {
+    groupCommitter.submitAndWait(entry);
   }
 
   /**
@@ -245,12 +300,21 @@ public class RaftTransactionBroker {
    */
   public void replicateSchemaInstalment(final String dbName, final Map<Integer, String> filesToAdd,
       final List<byte[]> walEntries, final List<Map<Integer, Integer>> bucketDeltas) {
+    replicateSchemaInstalment(dbName, filesToAdd, walEntries, bucketDeltas, null);
+  }
+
+  /**
+   * @param onEntryCommitted run after each Raft entry the instalment is sent as has committed, or {@code null}: see the same
+   *                         parameter of {@link #replicateSchema(String, String, Map, Map, List, List, List, List, SchemaDelta.Payload, Map, Runnable)}
+   */
+  public void replicateSchemaInstalment(final String dbName, final Map<Integer, String> filesToAdd,
+      final List<byte[]> walEntries, final List<Map<Integer, Integer>> bucketDeltas, final Runnable onEntryCommitted) {
     final ByteString entry = RaftLogEntryCodec.encodeSchemaEntry(dbName, "", filesToAdd, Collections.emptyMap(),
         walEntries, bucketDeltas, Collections.emptyList(), true);
 
     final long cap = groupCommitter.maxEntrySize();
     if (entry.size() <= cap) {
-      groupCommitter.submitAndWait(entry.toByteArray());
+      submitAndWait(entry, onEntryCommitted);
       return;
     }
 
@@ -258,7 +322,7 @@ public class RaftTransactionBroker {
     // overshoot it - and the cap is hard, so the splitter still has to be reachable from here.
     for (final ByteString chunk : splitSchemaEntry(dbName, "", filesToAdd, Collections.emptyMap(), walEntries,
         bucketDeltas, Collections.emptyList(), cap, entry.size(), true))
-      groupCommitter.submitAndWait(chunk.toByteArray());
+      submitAndWait(chunk, onEntryCommitted);
   }
 
   /**
@@ -469,18 +533,21 @@ public class RaftTransactionBroker {
 
   /**
    * Replicates an install-database entry so replicas create or snapshot-sync the database.
+   *
+   * @return the Raft log index the entry committed at, for a caller that waits for its local apply: the cluster-wide create
+   * (issue #11848), whose database is created on this node by that apply
    */
-  public void replicateInstallDatabase(final String dbName, final boolean forceSnapshot) {
-    replicateInstallDatabase(dbName, forceSnapshot, -1L);
+  public long replicateInstallDatabase(final String dbName, final boolean forceSnapshot) {
+    return replicateInstallDatabase(dbName, forceSnapshot, -1L);
   }
 
   /**
    * As {@link #replicateInstallDatabase(String, boolean)}, fenced to the term of the restore hold (issue #10974) when
    * {@code restoreFenceTerm} is not negative, see {@link RaftLogEntryCodec#encodeInstallDatabaseEntry(String, boolean, long)}.
    */
-  public void replicateInstallDatabase(final String dbName, final boolean forceSnapshot, final long restoreFenceTerm) {
+  public long replicateInstallDatabase(final String dbName, final boolean forceSnapshot, final long restoreFenceTerm) {
     final ByteString entry = RaftLogEntryCodec.encodeInstallDatabaseEntry(dbName, forceSnapshot, restoreFenceTerm);
-    groupCommitter.submitAndWait(entry.toByteArray());
+    return groupCommitter.submitAndWait(entry.toByteArray());
   }
 
   /**

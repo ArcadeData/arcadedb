@@ -42,20 +42,30 @@ public abstract class SimpleExecStatement extends Statement {
   public abstract ResultSet executeSimple(CommandContext context);
 
   /**
-   * Refuses a whole-database statement ({@code BACKUP}, {@code EXPORT}, {@code IMPORT DATABASE}) to a user that does not hold
-   * {@link DATABASE_ACCESS#UPDATE_SECURITY}. That grant is the privilege these statements ask for, not what they do, so the
-   * refusal says which statement was refused and which permission it takes: the plain check answered "is not allowed to update
-   * security" to a user who had asked for a backup (issue #11334).
+   * Refuses a whole-database statement ({@code BACKUP}, {@code EXPORT}, {@code IMPORT DATABASE}) to a user that holds none of
+   * {@code sufficient}. Those grants are the privilege these statements ask for, not what they do, so the refusal says which
+   * statement was refused and which permission it takes: the plain check answered "is not allowed to update security" to a user who
+   * had asked for a backup (issue #11334).
+   *
+   * @param sufficient the permissions that allow the statement, each on its own, the narrowest first
    */
-  protected static void checkWholeDatabaseStatementAllowed(final CommandContext context, final String statement) {
-    try {
-      context.getDatabase().checkPermissionsOnDatabase(DATABASE_ACCESS.UPDATE_SECURITY);
-    } catch (final SecurityException ignored) {
-      // NOT CHAINED: THE HTTP LAYER APPENDS THE CAUSE'S MESSAGE TO THE DETAIL IT SENDS, WHICH WOULD PUT THE WORDING BACK
-      throw new SecurityException("User '" + context.getDatabase().getCurrentUserName() + "' is not allowed to run " + statement
-          + ": it reaches the whole database whatever the user's per-type grants, so it requires the '"
-          + DATABASE_ACCESS.UPDATE_SECURITY.name + "' database permission");
-    }
+  protected static void checkWholeDatabaseStatementAllowed(final CommandContext context, final String statement,
+      final DATABASE_ACCESS... sufficient) {
+    for (final DATABASE_ACCESS access : sufficient)
+      try {
+        context.getDatabase().checkPermissionsOnDatabase(access);
+        return;
+      } catch (final SecurityException ignored) {
+        // NOT CHAINED: THE HTTP LAYER APPENDS THE CAUSE'S MESSAGE TO THE DETAIL IT SENDS, WHICH WOULD PUT THE WORDING BACK
+      }
+
+    final StringBuilder permissions = new StringBuilder();
+    for (final DATABASE_ACCESS access : sufficient)
+      permissions.append(permissions.isEmpty() ? "'" : " or '").append(access.name).append('\'');
+
+    throw new SecurityException("User '" + context.getDatabase().getCurrentUserName() + "' is not allowed to run " + statement
+        + ": it reaches the whole database whatever the user's per-type grants, so it requires the " + permissions
+        + " database permission");
   }
 
   public ResultSet execute(final Database db, final Object[] args, final CommandContext parentContext, final boolean usePlanCache) {

@@ -18,11 +18,9 @@
  */
 package com.arcadedb.query.sql.executor;
 
-import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.*;
 import com.arcadedb.schema.EdgeType;
@@ -65,7 +63,7 @@ public class TraverseExecutionPlanner {
   }
 
   public InternalExecutionPlan createExecutionPlan(final CommandContext context) {
-    final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getValue(context) : 0);
+    final SelectExecutionPlan result = new SelectExecutionPlan(context, limit != null ? limit.getPlanningValue(context) : 0);
 
     handleFetchFromTarget(result, context);
 
@@ -106,7 +104,14 @@ public class TraverseExecutionPlanner {
     if (target == null) {
       handleNoTarget(result, context);
     } else if (target.getIdentifier() != null) {
-      handleClassAsTarget(result, this.target, context);
+      final Identifier identifier = target.getIdentifier();
+      // A context variable ($x, $parent.$current, $parent.$current.children) is resolved when the traversal runs, as
+      // SELECT does for a variable it cannot resolve while planning (issue #12084): a script LET is set after the
+      // whole script is planned. A back-tick quoted `$x` stays a type name.
+      if (!identifier.isQuoted() && identifier.getStringValue().startsWith("$"))
+        result.chain(new FetchFromVariableStep(identifier.getStringValue(), target.getModifier(), context));
+      else
+        handleClassAsTarget(result, this.target, context);
     } else if (target.getBucket() != null) {
       handleClustersAsTarget(result, List.of(target.getBucket()), context);
     } else if (target.getBucketList() != null) {
@@ -115,17 +120,18 @@ public class TraverseExecutionPlanner {
       handleSubqueryAsTarget(result, target.getStatement(), context);
     } else if (target.getFunctionCall() != null) {
       //        handleFunctionCallAsTarget(result, target.getFunctionCall(), context);//TODO
-      throw new CommandExecutionException("function call as target is not supported yet");
+      throw new CommandSemanticException("function call as target is not supported yet");
     } else if (target.getInputParam() != null) {
       handleInputParamAsTarget(result, target.getInputParam(), context);
     } else if (target.getIndex() != null) {
       handleIndexAsTarget(result, target.getIndex(), context);
-    } else if (target.getRids() != null && !target.getRids().isEmpty()) {
+    } else if (target.getRids() != null) {
+      // #12733: the literal empty list (FROM []) is an empty target, FetchFromRidsStep answers no rows for it
       handleRidsAsTarget(result, target.getRids(), context);
     } else if (target.getResultSet() != null) {
       result.chain(new FetchFromResultsetStep(target.getResultSet(), context));
     } else {
-      throw new UnsupportedOperationException("Target '" + target + "'");
+      throw new CommandSemanticException("Unsupported target '" + target + "'");
     }
   }
 
@@ -152,7 +158,7 @@ public class TraverseExecutionPlanner {
       item.setIdentifier(new Identifier(string));
       handleClassAsTarget(result, from, context);
     } else if (paramValue instanceof Identifiable identifiable) {
-      final RID orid = identifiable.getIdentity();
+      final RID orid = SelectExecutionPlanner.savedIdentity(identifiable);
       final Rid rid = new Rid();
       final PInteger bucket = new PInteger();
       bucket.setValue(orid.getBucketId());
@@ -167,7 +173,7 @@ public class TraverseExecutionPlanner {
       //try list of RIDs
       final List<Rid> rids = new ArrayList<>();
       for (final Object x : iterable) {
-        final RID orid = SelectExecutionPlanner.collectionTargetElement(x, paramValue, context).getIdentity();
+        final RID orid = SelectExecutionPlanner.savedIdentity(SelectExecutionPlanner.collectionTargetElement(x, paramValue, context));
 
         final Rid rid = new Rid();
         final PInteger bucket = new PInteger();
@@ -182,7 +188,7 @@ public class TraverseExecutionPlanner {
       }
       handleRidsAsTarget(result, rids, context);
     } else
-      throw new CommandExecutionException("Invalid target: " + paramValue);
+      throw SelectExecutionPlanner.invalidParameterTarget(inputParam, paramValue);
   }
 
   private void handleNoTarget(final SelectExecutionPlan result, final CommandContext context) {
@@ -192,31 +198,23 @@ public class TraverseExecutionPlanner {
   private void handleIndexAsTarget(final SelectExecutionPlan result, final IndexIdentifier indexIdentifier,
                                    final CommandContext context) {
     final String indexName = indexIdentifier.getIndexName();
-    final RangeIndex index = (RangeIndex) context.getDatabase().getSchema().getIndexByName(indexName);
-    if (index == null) {
-      throw new SchemaException("Index not found: " + indexName);
-    }
+    final RangeIndex index = SelectExecutionPlanner.indexTarget(indexName, context);
 
     switch (indexIdentifier.getType()) {
       case INDEX:
-        if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration without a condition");
-        }
+        if (!index.supportsOrderedIterations())
+          throw new CommandSemanticException("Index " + indexName + " does not allow iteration without a condition");
         result.chain(new FetchFromIndexStep(index, null, null, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;
       case VALUES:
       case VALUESASC:
-        if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-        }
+        SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
         result.chain(new FetchFromIndexValuesStep(index, true, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;
       case VALUESDESC:
-        if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-        }
+        SelectExecutionPlanner.checkIteratesOnValues(index, indexName);
         result.chain(new FetchFromIndexValuesStep(index, false, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;
@@ -252,28 +250,23 @@ public class TraverseExecutionPlanner {
   }
 
   private void handleClustersAsTarget(final SelectExecutionPlan plan, final List<Bucket> clusters, final CommandContext context) {
-    final Database db = context.getDatabase();
     if (clusters.size() == 1) {
-      final Bucket bucket = clusters.getFirst();
-      Integer bucketId = bucket.getBucketNumber();
-      if (bucketId == null)
-        bucketId = db.getSchema().getBucketByName(bucket.getBucketName()).getFileId();
-
-      final FetchFromClusterExecutionStep step = new FetchFromClusterExecutionStep(bucketId, context);
+      final FetchFromClusterExecutionStep step = new FetchFromClusterExecutionStep(bucketIdOf(clusters.getFirst(), context), context);
       plan.chain(step);
     } else {
       final int[] bucketIds = new int[clusters.size()];
-      for (int i = 0; i < clusters.size(); i++) {
-        final Bucket bucket = clusters.get(i);
-        Integer bucketId = bucket.getBucketNumber();
-        if (bucketId == null)
-          bucketId = db.getSchema().getBucketByName(bucket.getBucketName()).getFileId();
-
-        bucketIds[i] = bucketId;
-      }
+      for (int i = 0; i < clusters.size(); i++)
+        bucketIds[i] = bucketIdOf(clusters.get(i), context);
       final FetchFromClustersExecutionStep step = new FetchFromClustersExecutionStep(bucketIds, context, null);
       plan.chain(step);
     }
+  }
+
+  /** The id of the bucket a target names, by number, by name or by input parameter (FROM bucket::name, FROM bucket:?) (#12480). */
+  private static int bucketIdOf(final Bucket bucket, final CommandContext context) {
+    if (bucket.getBucketNumber() != null)
+      return bucket.getBucketNumber();
+    return context.getDatabase().getSchema().getBucketByName(bucket.resolveName(context.getInputParameters())).getFileId();
   }
 
   private void handleSubqueryAsTarget(final SelectExecutionPlan plan, final Statement subQuery, final CommandContext context) {
