@@ -1829,18 +1829,26 @@ public class BinarySerializer {
   private ExternalWriteResult finalizeExternalWrite(final DatabaseInternal database, final int externalBucketId,
       final RID existingExternalRid, final Binary blob, final byte typeByte) {
     final LocalBucket externalBucket = resolveExternalBucket(database, externalBucketId, "write");
-    final RID rid;
-    if (existingExternalRid == null) {
-      final ExternalValueRecord rec = new ExternalValueRecord(database, null, blob);
-      rid = externalBucket.createRecord(rec, true);
-      database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), +1);
-    } else {
-      // Identity already passed to the constructor (BaseRecord stores it). No need to call setIdentity again.
-      final ExternalValueRecord rec = new ExternalValueRecord(database, existingExternalRid, blob);
-      externalBucket.updateRecord(rec, true);
-      rid = existingExternalRid;
+    // A changed blob lands on a NEW slot (#15897): updating in place kept the TYPE_EXTERNAL pointer, so the main
+    // record stayed byte-identical and no conflict check could see a concurrent EXTERNAL change. A fresh pointer
+    // makes the main record differ exactly when the value changed. An unchanged blob keeps its slot, so updating
+    // other properties does not churn the paired bucket.
+    if (existingExternalRid != null && isStoredBlob(externalBucket, existingExternalRid, blob))
+      return new ExternalWriteResult(existingExternalRid, typeByte);
+    final ExternalValueRecord rec = new ExternalValueRecord(database, null, blob);
+    final RID rid = externalBucket.createRecord(rec, true);
+    database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), +1);
+    if (existingExternalRid != null) {
+      // retractRecord, not deleteRecord: the engine retiring its own storage must not need DELETE_RECORD.
+      externalBucket.retractRecord(existingExternalRid);
+      database.getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
     }
     return new ExternalWriteResult(rid, typeByte);
+  }
+
+  /** True when the blob stored at {@code rid} is byte-identical to {@code blob} (ignoring slot padding). */
+  private static boolean isStoredBlob(final LocalBucket externalBucket, final RID rid, final Binary blob) {
+    return externalBucket.hasStoredContent(rid, blob.toByteArray());
   }
 
   /**
