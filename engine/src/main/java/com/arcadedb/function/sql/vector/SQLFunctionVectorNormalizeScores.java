@@ -66,9 +66,11 @@ public class SQLFunctionVectorNormalizeScores extends SQLFunctionVectorAbstract 
     if (scores.length == 0)
       return scores;
 
-    // Find min and max values
-    float min = scores[0];
-    float max = scores[0];
+    // Find min and max values. Seeded with the infinities, not scores[0]: a NaN never compares as smaller or larger, so a NaN
+    // seed stayed the extreme and turned every score NaN, while a NaN anywhere else was skipped (#14475). A NaN is now skipped
+    // wherever it is, like a missing score, and stays NaN in its own slot
+    float min = Float.POSITIVE_INFINITY;
+    float max = Float.NEGATIVE_INFINITY;
     for (final float score : scores) {
       if (score < min)
         min = score;
@@ -80,6 +82,9 @@ public class SQLFunctionVectorNormalizeScores extends SQLFunctionVectorAbstract 
     if (min == max) {
       final float[] result = new float[scores.length];
       Arrays.fill(result, 0.5f);
+      for (int i = 0; i < scores.length; i++)
+        if (Float.isNaN(scores[i]))
+          result[i] = Float.NaN;
       return result;
     }
 

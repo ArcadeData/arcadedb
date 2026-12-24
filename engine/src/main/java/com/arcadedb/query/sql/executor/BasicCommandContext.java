@@ -592,17 +592,19 @@ public class BasicCommandContext implements CommandContext {
    */
   @Override
   public boolean isUnderEnclosingRow() {
-    if (variables != null && variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
+    return holdsVariable(MatchBindMatchedStep.MATCHED_VARIABLE) || (parent != null && parent.holdsEnclosingRow());
+  }
+
+  @Override
+  public boolean holdsEnclosingRow() {
+    if (holdsVariable("current") && !(variables.get("current") instanceof ResultInternal row && row.isBare()))
       return true;
-    for (CommandContext ancestor = parent; ancestor != null; ancestor = ancestor.getParent())
-      if (ancestor instanceof BasicCommandContext basic && basic.variables != null) {
-        final Object current = basic.variables.get("current");
-        if (current != null && !(current instanceof ResultInternal row && row.isBare()))
-          return true;
-        if (basic.variables.get(MatchBindMatchedStep.MATCHED_VARIABLE) != null)
-          return true;
-      }
-    return false;
+    return isUnderEnclosingRow();
+  }
+
+  /** Whether this context itself, not one above it, holds a value for the variable. */
+  private boolean holdsVariable(final String name) {
+    return variables != null && variables.get(name) != null;
   }
 
   /** Binds this context to the registry entry of a statement, for a context built apart from the statement's tree. */
