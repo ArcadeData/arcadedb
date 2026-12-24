@@ -114,16 +114,30 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     final MultiIterator<Edge> result = new MultiIterator<>();
     if (removed.isEmpty())
       result.addIterator(edges);
-    else {
+    else
       // ENTRY BY ENTRY: ONE WHOSE RID WAS GIVEN TO A NEWER EDGE STILL RESOLVES
-      final List<Edge> kept = new ArrayList<>();
-      while (edges.hasNext()) {
-        final Edge edge = edges.next();
-        if (!removed.contains(edge.getIdentity()))
-          kept.add(edge);
-      }
-      result.addIterator(kept.iterator());
-    }
+      result.addIterator(new Iterator<Edge>() {
+        private Edge next;
+
+        @Override
+        public boolean hasNext() {
+          while (next == null && edges.hasNext()) {
+            final Edge edge = edges.next();
+            if (!removed.contains(edge.getIdentity()))
+              next = edge;
+          }
+          return next != null;
+        }
+
+        @Override
+        public Edge next() {
+          if (!hasNext())
+            throw new NoSuchElementException();
+          final Edge edge = next;
+          next = null;
+          return edge;
+        }
+      });
     result.addIterator(added.iterator());
     return result;
   }

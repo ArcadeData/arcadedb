@@ -29,6 +29,7 @@ import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.LinkedEdge;
 import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -317,8 +318,8 @@ public final class DatabaseLinks {
   }
 
   /**
-   * Whether a value of an answer holds a RID of a linked database: a RID, a record, by its identity, its properties and its endpoints, or
-   * whatever is in a collection, a map or an array. A text never does, whatever it looks like.
+   * Whether a value of an answer holds a RID of a linked database: a RID, a record, by its identity, its properties and its endpoints, a
+   * row, by the properties it lists, or whatever is in a collection, a map, an array or a path. A text never does, whatever it looks like.
    */
   public static boolean holdsLinkedRID(final Object value) {
     return holdsLinkedRID(value, null);
@@ -327,7 +328,7 @@ public final class DatabaseLinks {
   /** @param entered the containers {@code value} was reached through, null for none: one can hold itself */
   private static boolean holdsLinkedRID(final Object value, final Set<Object> entered) {
     if (value instanceof Document || value instanceof Result || value instanceof Map<?, ?> || value instanceof Collection<?>
-        || value instanceof Object[]) {
+        || value instanceof Object[] || value instanceof TraversalPath) {
       final Set<Object> inside = entered != null ? entered : Collections.newSetFromMap(new IdentityHashMap<>());
       return inside.add(value) && containerHoldsLinkedRID(value, inside);
     }
@@ -338,10 +339,14 @@ public final class DatabaseLinks {
     return rid != null && RID.linkOf(rid.getBucketId()) > 0;
   }
 
+  private static boolean isLinkedRecord(final Document document) {
+    return isLinked(document.getIdentity()) || document instanceof Edge edge && (isLinked(edge.getOut()) || isLinked(edge.getIn()));
+  }
+
   private static boolean containerHoldsLinkedRID(final Object value, final Set<Object> entered) {
     return switch (value) {
       case Document document -> {
-        if (isLinked(document.getIdentity()) || document instanceof Edge edge && (isLinked(edge.getOut()) || isLinked(edge.getIn())))
+        if (isLinkedRecord(document))
           yield true;
         for (final String name : document.getPropertyNames())
           if (holdsLinkedRID(document.get(name), entered))
@@ -349,7 +354,8 @@ public final class DatabaseLinks {
         yield false;
       }
       case Result result -> {
-        if (result.isElement() && holdsLinkedRID(result.toElement(), entered))
+        // THE RECORD ITSELF GOES OUT WITH ITS IDENTITY ONLY: A PROPERTY THE PROJECTION LEFT OUT IS NOT IN THE ANSWER
+        if (result.isElement() && isLinkedRecord(result.toElement()))
           yield true;
         for (final String name : result.getPropertyNames())
           if (holdsLinkedRID(result.getProperty(name), entered))
@@ -368,6 +374,7 @@ public final class DatabaseLinks {
             yield true;
         yield false;
       }
+      case TraversalPath path -> holdsLinkedRID(path.getVertices(), entered) || holdsLinkedRID(path.getEdges(), entered);
       case Object[] array -> {
         for (final Object item : array)
           if (holdsLinkedRID(item, entered))

@@ -150,6 +150,31 @@ class CrossDatabaseLinkEdgesTest {
     assertThat(DatabaseLinks.holdsLinkedRID(value)).isTrue();
   }
 
+  /** A row is what goes into the answer: a path with its records, and no property the projection left out. */
+  @Test
+  void aRowIsSearchedForWhatItGivesOut() {
+    products.transaction(() -> {
+      for (final String query : new String[] { "MATCH p = (a)-[:Has]->(b) RETURN p", "MATCH p = (a)-[:Has]->(b) RETURN [{path: p}] AS p" })
+        assertThat(rows(products, "cypher", query)).as(query).isNotEmpty().noneMatch(DatabaseLinks::holdsLinkedRID);
+    });
+    orders.command("sql", "CREATE DOCUMENT TYPE Line").close();
+    orders.transaction(() -> {
+      for (final String query : new String[] { "MATCH p = (o:Order)-[:Contains]->(b) RETURN p", "MATCH p = (o:Order)-[:Contains]->(b) RETURN [{path: p}] AS p" })
+        assertThat(rows(orders, "cypher", query)).as(query).isNotEmpty().allMatch(DatabaseLinks::holdsLinkedRID);
+      orders.newDocument("Line").set("name", "line", "item", linked(bike)).save();
+      assertThat(rows(orders, "sql", "SELECT FROM Line")).hasSize(1).allMatch(DatabaseLinks::holdsLinkedRID);
+      assertThat(rows(orders, "sql", "SELECT *, !item FROM Line")).hasSize(1).noneMatch(DatabaseLinks::holdsLinkedRID);
+      assertThat(rows(orders, "sql", "SELECT name FROM Line")).hasSize(1).noneMatch(DatabaseLinks::holdsLinkedRID);
+      assertThat(rows(orders, "sql", "SELECT *, !since FROM Contains")).isNotEmpty().allMatch(DatabaseLinks::holdsLinkedRID);
+    });
+  }
+
+  private static List<Result> rows(final Database database, final String language, final String query) {
+    try (final ResultSet result = database.query(language, query)) {
+      return result.stream().toList();
+    }
+  }
+
   @Test
   void cypherPatternsContinuePastTheLink() {
     orders.transaction(() -> {

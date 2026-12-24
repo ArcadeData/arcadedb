@@ -141,6 +141,31 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     assertThat(command("SELECT FROM Contains", true, "application/x-ndjson").body()).contains(linked.toString()).contains("\"stats\"");
   }
 
+  /** A node that forwards the command of a client with typed values: a RID is refused wherever it is, a text of the same form is not. */
+  @Test
+  void aTypedClientIsRefusedTheRidsOnly() throws Exception {
+    source.command("sql", "CREATE DOCUMENT TYPE Line").close();
+    source.command("sql", "CREATE PROPERTY Line.item LINK").close();
+    source.command("sql", "CREATE PROPERTY Line.text STRING").close();
+    source.transaction(() -> source.newDocument("Line").set("item", linked, "text", linked.toString()).save());
+    for (final String accept : new String[] { null, "application/x-ndjson" }) {
+      for (final String sql : new String[] { "SELECT item FROM Line", "SELECT text FROM Line FACETS f: item TERMS TOP 10" }) {
+        final HttpResponse<String> refused = typed(sql, accept);
+        assertThat(refused.body()).as(sql + accept).contains(HEADER).doesNotContain("\"stats\"");
+      }
+      for (final String sql : new String[] { "SELECT text FROM Line", "SELECT text FROM Line FACETS f: text TERMS TOP 10", "SELECT *, !item FROM Line" }) {
+        final HttpResponse<String> accepted = typed(sql, accept);
+        assertThat(accepted.statusCode()).as(sql + accept + accepted.body()).isEqualTo(200);
+        assertThat(accepted.body()).as(sql + accept).contains(linked.toString()).doesNotContain(HEADER);
+      }
+    }
+  }
+
+  private HttpResponse<String> typed(final String sql, final String accept) throws Exception {
+    return HttpClient.newHttpClient().send(request(getDatabaseName(), sql, accept).header(HEADER, UndeclaredLinkedRIDs.REFUSE_TYPED).build(),
+        HttpResponse.BodyHandlers.ofString());
+  }
+
   @Test
   void theJavaClientDeclaresThemAndFollowsTheLink() {
     try (final RemoteDatabase remote = new RemoteDatabase("127.0.0.1", getServerHttpPort(), getDatabaseName(), "root",

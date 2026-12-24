@@ -20,6 +20,7 @@ package com.arcadedb.server;
 
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.exception.LinkedRecordsNotSupportedException;
+import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 
@@ -77,8 +78,23 @@ public final class UndeclaredLinkedRIDs {
 
   /** Refuses {@code row}, about to be written as JSON for a node that serves a client with typed values, when it holds such a RID. */
   public static Result checked(final Result row) {
-    if (isTyped() && DatabaseLinks.holdsLinkedRID(row))
-      throw LinkedRecordsNotSupportedException.undeclared(DatabaseAbstractHandler.LINKED_RIDS_HEADER);
+    if (isTyped())
+      checkValue(row);
     return row;
+  }
+
+  /** {@link #checked(Result)}, for the values of the facets. */
+  public static FacetResults checked(final FacetResults facets) {
+    if (isTyped())
+      facets.toJSON((value, type) -> {
+        checkValue(value);
+        return "";
+      });
+    return facets;
+  }
+
+  private static void checkValue(final Object value) {
+    if (DatabaseLinks.holdsLinkedRID(value))
+      throw LinkedRecordsNotSupportedException.undeclared(DatabaseAbstractHandler.LINKED_RIDS_HEADER);
   }
 }

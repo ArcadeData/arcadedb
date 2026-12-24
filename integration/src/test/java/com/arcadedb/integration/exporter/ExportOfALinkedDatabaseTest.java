@@ -62,6 +62,7 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
       orders.command("sql", "CREATE DATABASE LINK catalog TO products");
       orders.transaction(() -> orders.newDocument("DatabaseLinkPending").set("database", "products", "time", 0L, "changes", "").save());
       orders.command("sql", "CREATE DOCUMENT TYPE Notes EXTENDS `DatabaseLinkPending`");
+      orders.command("sql", "CREATE PROPERTY Notes.pending LIST OF `DatabaseLinkPending`");
       orders.transaction(() -> orders.newDocument("Notes").set("text", "mine").save());
       final RID[] rids = new RID[2];
       products.transaction(() -> rids[0] = products.newVertex("Product").set("name", "bike").save().getIdentity());
@@ -89,6 +90,7 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
           target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath()).close();
           assertThat(target.getSchema().existsType("DatabaseLinkPending")).as("the engine owes nothing to a linked database there").isFalse();
           assertThat(target.getSchema().getType("Notes").getSuperTypes()).isEmpty();
+          assertThat(target.getSchema().getType("Notes").getProperty("pending").getOfType()).isNull();
           assertThat(target.countType("Notes", true)).isEqualTo(filter.isEmpty() ? 1 : 0);
           assertThat(target.countType("Order", true)).isEqualTo(filter.isEmpty() ? 2 : 1);
           assertThat(target.countType("Contains", true)).isEqualTo(filter.isEmpty() ? 1 : 0);

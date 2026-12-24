@@ -158,6 +158,14 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(query("linkboth", PASSWORD, delete)).startsWith("403");
       saveTargetGroup(security, "readRecord", "deleteRecord");
       assertThat(query("linkboth", PASSWORD, create)).startsWith("403");
+      // A TRIGGER THE DELETE OF THE LINKED EDGE FIRES HAS THE GRANTS OF THE CALLER TOO
+      target.command("sql", "CREATE DOCUMENT TYPE Fired").close();
+      target.command("sql", "CREATE TRIGGER onSoldBy AFTER DELETE ON TYPE SoldBy EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close();
+      security.refreshAllDatabasePermissions();
+      assertThat(query("linkboth", PASSWORD, delete)).doesNotStartWith("200");
+      assertThat(target.countType("Fired", true)).isZero();
+      assertThat(target.countType("SoldBy", true)).isEqualTo(1);
+      target.command("sql", "DROP TRIGGER onSoldBy").close();
       assertThat(query("linkboth", PASSWORD, delete)).startsWith("200");
       target.transaction(() -> {
         assertThat(target.lookupByRID(records[0], true).asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1);

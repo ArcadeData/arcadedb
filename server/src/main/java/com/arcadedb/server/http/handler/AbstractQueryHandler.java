@@ -239,7 +239,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * facets with a member JSON does not round-trip (final review C-I8; a STATS sum and average have entries of their own).
    */
   static JSONObject facetsJson(final Database database, final FacetResults facets, final boolean includeTypeHints) {
-    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, facets);
+    return JsonSerializer.createJsonSerializer().setIncludeTypeHints(includeTypeHints).serializeFacets(database, UndeclaredLinkedRIDs.checked(facets));
   }
 
   /**
@@ -431,7 +431,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       final ResponseHeap rowHeap = new ResponseHeap("streamed row");
       try {
         while (qResult != null && qResult.hasNext()) {
-          final JSONObject row = serializerImpl.serializeResult(database, qResult.next());
+          final JSONObject row = serializerImpl.serializeResult(database, UndeclaredLinkedRIDs.checked(qResult.next()));
           rowHeap.add(row);
           if (refusesLinkedRIDs(database, row))
             throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);

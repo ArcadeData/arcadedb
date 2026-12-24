@@ -887,10 +887,9 @@ public class GraphDatabaseChecker {
    * two writes land on the same page - the merge would buy a map allocation and no page.
    */
   private void applyPendingChainResets(final RepairPlan plan, final CheckReport report) {
-    for (final RID rid : plan.reconnectOutEdges)
-      resetChain(rid, Vertex.DIRECTION.OUT, plan, report);
-    for (final RID rid : plan.reconnectInEdges)
-      resetChain(rid, Vertex.DIRECTION.IN, plan, report);
+    // A LIST THAT KEEPS ITS HEAD IS NOT REBUILT: WHAT IS STILL IN IT WOULD BE THERE TWICE
+    plan.reconnectOutEdges.removeIf(rid -> !resetChain(rid, Vertex.DIRECTION.OUT, plan, report));
+    plan.reconnectInEdges.removeIf(rid -> !resetChain(rid, Vertex.DIRECTION.IN, plan, report));
   }
 
   /**
@@ -956,12 +955,6 @@ public class GraphDatabaseChecker {
    */
   private long applyPendingLinks(final PendingLinks pending, final Vertex.DIRECTION direction,
       final Set<RID> skipVertices, final CheckReport report) {
-    return applyPendingLinks(pending, direction, skipVertices, true, report);
-  }
-
-  /** @param inBatches false for entries that must be committed together with what the caller wrote before them */
-  private long applyPendingLinks(final PendingLinks pending, final Vertex.DIRECTION direction,
-      final Set<RID> skipVertices, final boolean inBatches, final CheckReport report) {
     long applied = 0;
     for (int i = 0; i < pending.size(); i++) {
       final RID vertexRID = pending.vertex(i);
@@ -987,8 +980,7 @@ public class GraphDatabaseChecker {
       } catch (final Exception e) {
         report.warn("vertex " + vertexRID + " could not be re-linked to edge " + edgeRID + " (error: " + describe(e) + ")");
       }
-      if (inBatches)
-        commitRepairBatchIfFull();
+      commitRepairBatchIfFull();
     }
     return applied;
   }
@@ -1657,17 +1649,20 @@ public class GraphDatabaseChecker {
    * Takes a RID and re-loads: since #6136 this only ever runs AFTER the scan that decided on it, so there is no
    * live vertex object to hand it. Loaded with content - {@code modify()} copies whatever the immutable holds, so
    * a lazily-loaded one would save the properties away.
+   *
+   * @return false when the list was given back its head, because the entries nothing else in this database has could not be carried over
    */
-  private void resetChain(final RID vertexRID, final Vertex.DIRECTION direction, final RepairPlan plan,
+  private boolean resetChain(final RID vertexRID, final Vertex.DIRECTION direction, final RepairPlan plan,
       final CheckReport report) {
     try {
       final Vertex vertex = database.lookupByRID(vertexRID, true).asVertex(true);
       final boolean out = direction == Vertex.DIRECTION.OUT;
+      final PendingLinks lightLinks = new PendingLinks(database);
       final PendingLinks linkedInLinks = new PendingLinks(database);
       if (!(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID))
-        salvageLightEdges((VertexInternal) vertex, direction, out ? plan.salvagedOutLinks : plan.salvagedInLinks,
-            linkedInLinks, report);
+        salvageLightEdges((VertexInternal) vertex, direction, lightLinks, linkedInLinks, report);
 
+      final RID inHead = ((VertexInternal) vertex).getInEdgesHeadChunk();
       final MutableVertex mutable = vertex.modify();
       if (direction == Vertex.DIRECTION.OUT)
         mutable.setOutEdgesHeadChunk(null);
@@ -1675,7 +1670,13 @@ public class GraphDatabaseChecker {
         mutable.setInEdgesHeadChunk(null);
       mutable.save();
       // #15819: IN THE BATCH THAT DROPS THE LIST. NOTHING ELSE IN THIS DATABASE HAS THEM, SO A CHECK STOPPED IN BETWEEN WOULD LOSE THEM
-      plan.carriedOverLinkedEdges += applyPendingLinks(linkedInLinks, Vertex.DIRECTION.IN, null, false, report);
+      if (!carryOverLinkedEdges(vertexRID, inHead, linkedInLinks, plan, report)) {
+        commitRepairBatchIfFull();
+        return false;
+      }
+      final PendingLinks salvaged = out ? plan.salvagedOutLinks : plan.salvagedInLinks;
+      for (int i = 0; i < lightLinks.size(); i++)
+        salvaged.add(lightLinks.vertex(i), lightLinks.edge(i), lightLinks.other(i));
     } catch (final RecordNotFoundException e) {
       // The vertex is gone - another arm of this same run deleted it - so there is no chain left to drop.
     } catch (final Exception e) {
@@ -1683,6 +1684,33 @@ public class GraphDatabaseChecker {
           + describe(e) + ")");
     }
     commitRepairBatchIfFull();
+    return true;
+  }
+
+  /**
+   * Links the entries of {@code links} into the incoming list of the vertex, that was just emptied. When one cannot be, the list gets
+   * {@code head}, the one it had, back in the same batch: the next check finds it as this one did.
+   */
+  private boolean carryOverLinkedEdges(final RID vertexRID, final RID head, final PendingLinks links, final RepairPlan plan,
+      final CheckReport report) {
+    try {
+      long carried = 0;
+      for (int i = 0; i < links.size(); i++) {
+        if (report.corruptedRecords.contains(vertexRID))
+          break;
+        graphEngine.relinkEdgeListEntry(database.lookupByRID(vertexRID, true).asVertex(true), Vertex.DIRECTION.IN, links.edge(i), links.other(i));
+        ++carried;
+      }
+      plan.carriedOverLinkedEdges += carried;
+      return true;
+    } catch (final RuntimeException e) {
+      report.warn("vertex " + vertexRID + " IN edge list is not rebuilt: an edge stored in a linked database could not be carried over (error: "
+          + describe(e) + ")");
+      final MutableVertex mutable = database.lookupByRID(vertexRID, true).asVertex(true).modify();
+      mutable.setInEdgesHeadChunk(head);
+      mutable.save();
+      return false;
+    }
   }
 
   /**

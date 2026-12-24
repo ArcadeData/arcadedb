@@ -24,6 +24,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ha.raft.BaseRaftHATest;
 import com.arcadedb.server.ha.raft.RaftReplicatedDatabase;
@@ -112,11 +113,36 @@ class CrossDatabaseLinkGrpcFollowerIT extends BaseRaftHATest {
         throw new IllegalStateException(answer.getMessage());
     }).hasMessageContaining("inked");
     assertThat(source.countType("Audit", false)).as("refused before the commit").isEqualTo(1);
+
+    // IN A PATH TOO
+    source.command("sql", "CREATE VERTEX TYPE LinkedOrder").close();
+    source.command("sql", "CREATE EDGE TYPE Rides UNIDIRECTIONAL").close();
+    source.transaction(() -> source.newVertex("LinkedOrder").set("note", "new").save().newEdge("Rides", linked));
+    waitForAllServers();
+    final String write = "MATCH p = (o:LinkedOrder)-[:Rides]->(v) SET o.note = 'changed' RETURN ";
+    assertThatThrownBy(() -> {
+      final ExecuteCommandResponse answer = execute(older, "opencypher", write + "p");
+      if (!answer.getSuccess())
+        throw new IllegalStateException(answer.getMessage());
+    }).hasMessageContaining("inked");
+    assertThat(note(source)).as("refused before the commit").isEqualTo("new");
+    assertThat(execute(older, "opencypher", write + "o.note").getSuccess()).isTrue();
+    assertThat(note(source)).isEqualTo("changed");
+  }
+
+  private static String note(final Database database) {
+    try (final ResultSet result = database.query("sql", "SELECT note FROM LinkedOrder")) {
+      return result.next().getProperty("note");
+    }
   }
 
   private ExecuteCommandResponse insert(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub, final String value) {
-    return stub.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setLanguage("sql")
-        .setCommand("INSERT INTO Audit SET item = " + value).setReturnRows(true).setCredentials(
+    return execute(stub, "sql", "INSERT INTO Audit SET item = " + value);
+  }
+
+  private ExecuteCommandResponse execute(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub, final String language, final String command) {
+    return stub.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setLanguage(language)
+        .setCommand(command).setReturnRows(true).setCredentials(
             DatabaseCredentials.newBuilder().setUsername("root").setPassword(DEFAULT_PASSWORD_FOR_TESTS).build()).build());
   }
 }

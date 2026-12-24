@@ -557,7 +557,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
     final JSONObject types = json.getJSONObject("types");
     if (types.remove(LinkedCommit.PENDING_TYPE) != null)
       for (final String name : types.keySet())
-        withoutPendingParent(types.getJSONObject(name));
+        withoutPendingType(types.getJSONObject(name));
     final JSONObject extensions = json.getJSONObject("extensions", null);
     if (extensions != null) {
       extensions.remove(LocalSchema.PENDING_INDEX_REBUILD);
@@ -567,8 +567,15 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
     return json;
   }
 
-  /** The importer refuses a type whose parent it does not find. */
-  private static void withoutPendingParent(final JSONObject type) {
+  /** The importer refuses a type whose parent, or a property whose {@code of} type, it does not find. */
+  private static void withoutPendingType(final JSONObject type) {
+    final JSONObject properties = type.getJSONObject("properties", null);
+    if (properties != null)
+      for (final String name : properties.keySet()) {
+        final JSONObject property = properties.getJSONObject(name);
+        if (LinkedCommit.PENDING_TYPE.equals(property.getString("of", null)))
+          property.remove("of");
+      }
     final JSONArray parents = type.getJSONArray("parents", null);
     if (parents == null)
       return;

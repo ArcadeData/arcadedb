@@ -38,6 +38,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -383,23 +384,45 @@ public final class LinkedCommit {
       while (entered > 0)
         replications.get(--entered).leave();
       COMMITS.readLock().unlock();
-      for (final Runnable callbacks : owed)
-        try {
-          callbacks.run();
-        } catch (final RuntimeException e) {
-          // THE OUTCOME OF THE COMMIT IS DECIDED
-          LogManager.instance().log(LinkedCommit.class, Level.WARNING, "Error on the callbacks of a commit over the databases linked to '%s'", e,
-              database.getName());
-        }
+      runOwed(database, owed);
     }
   }
 
   /** Commits {@code tx}, of {@code database}, and what it owes to the linked databases. */
   static Binary commit(final DatabaseInternal database, final TransactionContext tx) {
-    return commit(database, tx, false, null);
+    // WHAT THE TRANSACTIONS OWE RUNS ONCE ALL OF THEM HAVE ENDED: AN ERROR OF A CALLBACK STOPS NONE OF THEM HALF WAY
+    final List<Runnable> owed = new ArrayList<>(0);
+    tx.deferCallbacks();
+    try {
+      return commit(database, tx, false, owed);
+    } finally {
+      final Runnable own = tx.takeDeferredCallbacks();
+      if (own != null)
+        owed.addFirst(own);
+      runOwed(database, owed);
+    }
   }
 
-  /** @param owed in a cluster, gets the callbacks the transactions of the linked databases owe; otherwise null, and they run where these end */
+  private static void runOwed(final DatabaseInternal database, final List<Runnable> owed) {
+    Error error = null;
+    for (final Runnable callbacks : owed)
+      try {
+        callbacks.run();
+      } catch (final RuntimeException e) {
+        // THE OUTCOME OF THE COMMIT IS DECIDED
+        LogManager.instance().log(LinkedCommit.class, Level.WARNING, "Error on the callbacks of a commit over the databases linked to '%s'", e,
+            database.getName());
+      } catch (final Error e) {
+        if (error == null)
+          error = e;
+        else
+          error.addSuppressed(e);
+      }
+    if (error != null)
+      throw error;
+  }
+
+  /** @param owed gets the callbacks the transactions of the linked databases owe */
   private static Binary commit(final DatabaseInternal database, final TransactionContext tx, final boolean replicated,
       final List<Runnable> owed) {
     final int size = tx.getLinkedChanges().size();
@@ -409,12 +432,16 @@ public final class LinkedCommit {
     final List<RID> notes = new ArrayList<>(changes.size());
     final Map<DatabaseInternal, TransactionContext> others = new LinkedHashMap<>();
     final Map<DatabaseInternal, Object> prepared = new LinkedHashMap<>();
+    final TriggerUser user = triggerUserOn(database, database);
+    final Map<DatabaseInternal, TriggerUser> users = new HashMap<>();
+    for (final DatabaseInternal target : changes.keySet())
+      users.put(target, triggerUserOn(database, target));
     final long term = served(database).getLeadershipTerm();
     state.enterTerm(term);
     boolean committed = false;
     try {
       lockNotes(database, tx);
-      asEngine(database, () -> {
+      asEngine(database, user, () -> {
         for (final Map.Entry<DatabaseInternal, List<Change>> entry : changes.entrySet())
           notes.add(writeNote(database, entry.getKey(), entry.getValue()));
         for (RID note; deletedNotes.size() < MAX_NOTES_DELETED && (note = state.done.poll()) != null; ) {
@@ -425,7 +452,7 @@ public final class LinkedCommit {
       });
 
       for (final Map.Entry<DatabaseInternal, List<Change>> entry : changes.entrySet())
-        others.put(entry.getKey(), apply(database, entry.getKey(), entry.getValue(), owed));
+        others.put(entry.getKey(), apply(database, entry.getKey(), entry.getValue(), users.get(entry.getKey()), owed));
 
       final List<DatabaseInternal> all = new ArrayList<>(others.keySet());
       all.add(database);
@@ -434,7 +461,7 @@ public final class LinkedCommit {
       for (final DatabaseInternal participant : all)
         prepared.put(participant, participant == database ?
             prepare(database, tx, replicated) :
-            asEngine(participant, () -> prepare(participant, others.get(participant), replicated)));
+            asEngine(participant, users.get(participant), () -> prepare(participant, others.get(participant), replicated)));
 
       if (tx.getLinkedChanges() == null || tx.getLinkedChanges().size() != size)
         throw new TransactionException("An edge into a linked database was changed while the transaction was being committed");
@@ -456,7 +483,7 @@ public final class LinkedCommit {
 
       boolean complete = true;
       for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated, owed))
+        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated, users.get(other.getKey()), owed))
           complete = false;
       if (complete)
         state.completed(term, notes);
@@ -475,9 +502,19 @@ public final class LinkedCommit {
             if (entry.getValue() != null)
               replicationOf(entry.getKey()).abandon(entry.getValue());
         for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-          end(other.getKey(), other.getValue(), true, owed);
+          end(other.getKey(), other.getValue(), true, users.get(other.getKey()), owed);
         if (tx.isActive())
           tx.rollback();
+      } else if (!prepared.isEmpty()) {
+        // AN ERROR IN ONE DATABASE KEPT THE COMMIT FROM THE NEXT ONES: THEIR LOCKS ARE RELEASED, THE NOTES SAY WHAT IS MISSING THERE
+        unsettle(database, prepared.keySet());
+        for (final Map.Entry<DatabaseInternal, Object> entry : prepared.entrySet())
+          try {
+            if (replicated && entry.getValue() != null)
+              replicationOf(entry.getKey()).abandon(entry.getValue());
+          } finally {
+            end(entry.getKey(), others.get(entry.getKey()), true, users.get(entry.getKey()), owed);
+          }
       }
     }
   }
@@ -501,9 +538,10 @@ public final class LinkedCommit {
   }
 
   private static boolean commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
-      final Object prepared, final boolean replicated, final List<Runnable> owed) {
+      final Object prepared, final boolean replicated, final TriggerUser user, final List<Runnable> owed) {
+    boolean done = false;
     try {
-      final RuntimeException failure = asEngine(other, () -> {
+      final RuntimeException failure = asEngine(other, user, () -> {
         if (replicated)
           return prepared == null ? null : replicationOf(other).publish(prepared);
         tx.commit2ndPhaseAsConfigured((TransactionContext.TransactionPhase1) prepared);
@@ -514,26 +552,27 @@ public final class LinkedCommit {
         LogManager.instance().log(LinkedCommit.class, Level.WARNING, "The changes to the edges of the linked database '%s' are committed, with an error",
             failure, other.getName());
       ((LocalDatabase) other.getEmbedded()).incrementStatsWriteTx();
+      done = true;
       return true;
     } catch (final RuntimeException e) {
       // THE TRANSACTION IS COMMITTED: AN ERROR WOULD MAKE THE CALLER RUN IT AGAIN
-      unsettle(database, List.of(other));
       LogManager.instance().log(LinkedCommit.class, Level.SEVERE,
           "The transaction is committed in database '%s', but its changes to the edges of the linked database '%s' failed: they are completed when "
               + "%s", e, database.getName(), other.getName(), replicated ? "by the leader in a moment" : "when the link is used again");
       return false;
     } finally {
-      end(other, tx, false, owed);
+      if (!done)
+        unsettle(database, List.of(other));
+      end(other, tx, false, user, owed);
     }
   }
 
   /** Applies the changes in a transaction of its own on {@code target}, and leaves it open. */
   private static TransactionContext apply(final DatabaseInternal database, final DatabaseInternal target, final List<Change> changes,
-      final List<Runnable> owed) {
-    return asEngine(target, () -> {
+      final TriggerUser user, final List<Runnable> owed) {
+    return asEngine(target, user, () -> {
       final TransactionContext tx = begin(target);
-      if (owed != null)
-        tx.deferCallbacks();
+      tx.deferCallbacks();
       boolean applied = false;
       try {
         // A DELETE GOES THROUGH A DROPPED LINK TOO. WITH NONE EVER, NOTHING OF THIS DATABASE IS THERE
@@ -559,7 +598,7 @@ public final class LinkedCommit {
         return tx;
       } finally {
         if (!applied)
-          end(target, tx, true, owed);
+          end(target, tx, true, user, owed);
       }
     });
   }
@@ -572,10 +611,11 @@ public final class LinkedCommit {
   }
 
   private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback) {
-    end(database, tx, rollback, null);
+    end(database, tx, rollback, TriggerUser.UNKNOWN, null);
   }
 
-  private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback, final List<Runnable> owed) {
+  private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback, final TriggerUser user,
+      final List<Runnable> owed) {
     try {
       if (rollback && tx.isActive())
         tx.rollback();
@@ -585,7 +625,7 @@ public final class LinkedCommit {
         context.popIfNotLastTransaction();
       final Runnable callbacks = owed != null && tx.isDeferringCallbacks() ? tx.takeDeferredCallbacks() : null;
       if (callbacks != null)
-        owed.add(() -> asEngine(database, () -> {
+        owed.add(() -> asEngine(database, user, () -> {
           runCallbacks(database, tx, callbacks);
           return null;
         }));
@@ -926,17 +966,46 @@ public final class LinkedCommit {
     });
   }
 
-  /** Runs without the user the thread has on {@code database}, whose rights were checked when the change was asked for. */
+  /**
+   * Whose rights the triggers have that the writes of the engine fire: anyone who can change a schema can define an SQL one.
+   *
+   * @param user  the user, null for the embedded use of the database, with none
+   * @param known false when the engine completes the commit of someone it does not know: no trigger runs then
+   */
+  public record TriggerUser(SecurityDatabaseUser user, boolean known) {
+    private static final TriggerUser UNKNOWN = new TriggerUser(null, false);
+    private static final TriggerUser NONE    = new TriggerUser(null, true);
+  }
+
+  /** The user of the thread on {@code source}, as the one it is on {@code target}. */
+  private static TriggerUser triggerUserOn(final DatabaseInternal source, final DatabaseInternal target) {
+    final SecurityDatabaseUser user = DatabaseLinks.currentUser(source);
+    if (user == null)
+      return TriggerUser.NONE;
+    final SecurityDatabaseUser there = source == target ? user : user.onDatabase(target);
+    if (there == null)
+      throw new SecurityException("User '" + user.getName() + "' is not allowed to access database '" + target.getName() + "'");
+    return new TriggerUser(there, true);
+  }
+
   private static <T> T asEngine(final DatabaseInternal database, final Supplier<T> block) {
+    return asEngine(database, TriggerUser.UNKNOWN, block);
+  }
+
+  /** Runs without the user the thread has on {@code database}, whose rights were checked when the change was asked for. */
+  private static <T> T asEngine(final DatabaseInternal database, final TriggerUser triggers, final Supplier<T> block) {
     DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     if (context == null)
       context = DatabaseContext.INSTANCE.init(database);
     final SecurityDatabaseUser user = context.getCurrentUser();
+    final TriggerUser previous = context.getTriggerUser();
     context.setCurrentUser(null);
+    context.setTriggerUser(triggers);
     try {
       return block.get();
     } finally {
       context.setCurrentUser(user);
+      context.setTriggerUser(previous);
     }
   }
 }

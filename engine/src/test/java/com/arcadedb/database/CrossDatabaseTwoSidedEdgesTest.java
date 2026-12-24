@@ -24,6 +24,7 @@ import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeSegment;
@@ -50,9 +51,11 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -674,6 +677,14 @@ class CrossDatabaseTwoSidedEdgesTest {
     schema.getExtension(DatabaseLinkTable.EXTENSION).put(DatabaseLinkTable.LINKS, new JSONObject());
     assertThat(DatabaseLinks.list(orders)).hasSize(1);
     assertThat(schema.getDatabaseLinks()).as("read once").isSameAs(schema.getDatabaseLinks());
+
+    // NOR BY WHO WROTE THEM, OR READS THE WHOLE SCHEMA
+    final JSONObject written = schema.getExtension(DatabaseLinkTable.EXTENSION);
+    schema.setExtension(DatabaseLinkTable.EXTENSION, written);
+    written.put(DatabaseLinkTable.LINKS, new JSONObject());
+    schema.toJSON().getJSONObject("extensions").getJSONObject(DatabaseLinkTable.EXTENSION).put(DatabaseLinkTable.LINKS, new JSONObject());
+    assertThat(DatabaseLinks.list(orders)).hasSize(1);
+    assertThat(schema.getExtension(DatabaseLinkTable.EXTENSION).getJSONObject(DatabaseLinkTable.LINKS).length()).isEqualTo(1);
   }
 
   /** The vertices and the rights of the caller were the ones of the copy that was open when the statement ran. */
@@ -775,6 +786,205 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertConnected(orders, products, edge);
   }
 
+  /**
+   * The engine writes the notes, and the edges of the other database, with no user bound: a trigger these writes fire runs as the one who
+   * commits all the same. Anyone who can change the schema can define one.
+   */
+  @Test
+  void theTriggersRunAsTheCaller() {
+    connect();
+    orders.command("sql", "CREATE DOCUMENT TYPE Fired").close();
+    orders.command("sql", "CREATE TRIGGER onContains AFTER DELETE ON TYPE Contains EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close();
+    assertThatThrownBy(() -> asUser(orders, new AnyDatabase(), () -> orders.command("sql",
+        "CREATE TRIGGER onNote AFTER CREATE ON TYPE `DatabaseLinkPending` EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close()))
+        .hasStackTraceContaining("is reserved");
+    // AS ONE THAT WAS THERE BEFORE THE NAME WAS RESERVED
+    orders.command("sql", "CREATE TRIGGER onNote AFTER CREATE ON TYPE `DatabaseLinkPending` EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close();
+
+    final List<String> users = new ArrayList<>();
+    final BeforeRecordCreateListener listener = record -> {
+      if (record instanceof Document document && "Fired".equals(document.getTypeName())) {
+        final SecurityDatabaseUser user = DatabaseContext.INSTANCE.getContext(orders.getDatabasePath()).getCurrentUser();
+        users.add(user != null ? user.getName() : null);
+      }
+      return true;
+    };
+    orders.getEvents().registerListener(listener);
+    try {
+      asUser(orders, new AnyDatabase(), this::connect);
+      assertThat(users).containsExactly("stub");
+      // THE DELETE OF THE LINKED VERTEX DELETES ITS EDGES IN THE DATABASE THAT STORES THEM
+      asUser(products, new AnyDatabase(), () -> products.transaction(() -> bike.asVertex().delete(), false, 1));
+      assertThat(users).containsExactly("stub", "stub", "stub");
+      products.transaction(() -> bike = products.newVertex("Product").set("name", "bike").save().getIdentity());
+      connect();
+      assertThat(users).as("with no user").containsExactly("stub", "stub", "stub", null);
+    } finally {
+      orders.getEvents().unregisterListener(listener);
+    }
+    assertThat(DatabaseContext.INSTANCE.getContext(orders.getDatabasePath()).getCurrentUser()).isNull();
+  }
+
+  /** The engine does not know who made the commit it completes: no trigger runs with its rights. */
+  @Test
+  void completingACommitRunsNoTrigger() {
+    connect();
+    products.transaction(() -> products.newDocument(LinkedCommit.PENDING_TYPE).set("database", "", "time", 0L, "changes", "").save());
+    orders.command("sql", "CREATE DOCUMENT TYPE Fired").close();
+    orders.transaction(() -> orders.newDocument("Fired").set("a", 0).save());
+    orders.command("sql", "CREATE TRIGGER onContains AFTER DELETE ON TYPE Contains EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close();
+    failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+    products.transaction(() -> bike.asVertex().delete(), false, 1);
+    FailPoints.disarmAll();
+    assertThat(orders.countType("Contains", true)).as("not completed yet").isEqualTo(1);
+    products.transaction(() -> assertThat(DatabaseLinks.newRID(products, "sales", order).asVertex()).isNotNull());
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(orders.countType("Fired", false)).isEqualTo(1);
+  }
+
+  private static void asUser(final Database database, final SecurityDatabaseUser user, final Runnable task) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    context.setCurrentUser(user);
+    try {
+      task.run();
+    } finally {
+      context.setCurrentUser(null);
+    }
+  }
+
+  private static class AnyDatabase extends CrossDatabaseLinkTest.StubUser {
+    @Override
+    public SecurityDatabaseUser onDatabase(final Database target) {
+      return this;
+    }
+  }
+
+  /** An error of a callback of one database leaves none of the others half way. */
+  @Test
+  void anErrorOfACallbackStopsNoOtherDatabase() {
+    withMakers((makers, maker) -> {
+      final AfterRecordUpdateListener listener = record -> {
+        for (final Database db : new Database[] { products, makers })
+          if (((DatabaseInternal) db).isTransactionActive())
+            ((DatabaseInternal) db).getTransaction().addAfterCommitCallbackIfAbsent("issue15819", () -> {
+              throw new AssertionError("callback");
+            });
+      };
+      products.getEvents().registerListener(listener);
+      makers.getEvents().registerListener(listener);
+      try {
+        assertThatThrownBy(() -> connectBoth(maker)).hasRootCauseInstanceOf(AssertionError.class).hasRootCauseMessage("callback");
+      } finally {
+        products.getEvents().unregisterListener(listener);
+        makers.getEvents().unregisterListener(listener);
+      }
+      assertThat(orders.countType("Contains", true)).isEqualTo(2);
+      assertThat(pendingNotes(orders)).as("nothing is left to complete").isLessThanOrEqualTo(2);
+      products.transaction(() -> assertThat(bike.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1));
+      makers.transaction(() -> assertThat(maker.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(1));
+    });
+  }
+
+  /** An error in the commit of one database releases the locks the commit took in the ones after it, which are completed at their next use. */
+  @Test
+  void anErrorInOneDatabaseReleasesTheOthers() {
+    withMakers((makers, maker) -> {
+      registerPropertyNames();
+      connectBoth(maker);
+      final AtomicInteger reached = new AtomicInteger();
+      FailPoints.arm(FailPoints.COMMIT_BEFORE_WAL, name -> {
+        if (reached.incrementAndGet() == 2)
+          throw new AssertionError("commit");
+      });
+      assertThatThrownBy(() -> connectBoth(maker)).hasRootCauseInstanceOf(AssertionError.class).hasRootCauseMessage("commit");
+      FailPoints.disarmAll();
+      while (orders.isTransactionActive())
+        orders.rollback();
+      assertThat(products.isTransactionActive()).isFalse();
+      assertThat(makers.isTransactionActive()).isFalse();
+
+      final AtomicReference<Throwable> failed = new AtomicReference<>();
+      final Thread other = new Thread(() -> {
+        try {
+          products.transaction(() -> bike.asVertex().modify().set("seen", true).save(), false, 1);
+          makers.transaction(() -> maker.asVertex().modify().set("seen", true).save(), false, 1);
+        } catch (final Throwable e) {
+          failed.set(e);
+        }
+      });
+      other.start();
+      other.join();
+      assertThat(failed.get()).as("the locks were released").isNull();
+
+      orders.transaction(() -> {
+        linkedBike().asVertex();
+        DatabaseLinks.newRID(orders, "makers", maker).asVertex();
+      });
+      assertThat(orders.countType("Contains", true)).isEqualTo(4);
+      products.transaction(() -> assertThat(bike.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(2));
+      makers.transaction(() -> assertThat(maker.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(2));
+    });
+  }
+
+  private interface MakersTest {
+    void run(Database makers, RID maker) throws Exception;
+  }
+
+  private void withMakers(final MakersTest test) {
+    final Database makers = new DatabaseFactory(ROOT + "/live/makers").create();
+    try {
+      makers.getSchema().createVertexType("Maker");
+      DatabaseLinks.create(orders, "makers", "makers");
+      DatabaseLinks.create(makers, "sales", "orders");
+      final RID[] maker = new RID[1];
+      makers.transaction(() -> maker[0] = makers.newVertex("Maker").set("name", "maker").save().getIdentity());
+      test.run(makers, maker[0]);
+    } catch (final Exception e) {
+      throw new IllegalStateException(e);
+    } finally {
+      FailPoints.disarmAll();
+      while (makers.isTransactionActive())
+        makers.rollback();
+      makers.drop();
+    }
+  }
+
+  private void connectBoth(final RID maker) {
+    orders.begin();
+    order.asVertex().newEdge("Contains", linkedBike());
+    order.asVertex().newEdge("Contains", DatabaseLinks.newRID(orders, "makers", maker));
+    orders.commit();
+  }
+
+  /** The incoming edges of a linked vertex are read as they are asked for, also when the transaction deleted some. */
+  @Test
+  void aDeletedEdgeDoesNotReadTheWholeList() {
+    final RID first = connect();
+    for (int i = 0; i < 20; i++)
+      connect();
+    final AtomicInteger read = new AtomicInteger();
+    orders.begin();
+    first.asEdge().delete();
+    final AfterRecordReadListener listener = record -> {
+      if (record instanceof Edge)
+        read.incrementAndGet();
+      return record;
+    };
+    orders.getEvents().registerListener(listener);
+    try {
+      final Iterator<Edge> edges = linkedBike().asVertex().getEdges(Vertex.DIRECTION.IN).iterator();
+      assertThat(edges.next().getIdentity()).isNotEqualTo(first);
+      assertThat(read.get()).isLessThan(5);
+      int others = 1;
+      for (; edges.hasNext(); edges.next())
+        ++others;
+      assertThat(others).isEqualTo(20);
+    } finally {
+      orders.getEvents().unregisterListener(listener);
+      orders.rollback();
+    }
+  }
+
   /** A callback runs once the way of the commit is chosen: the first linked change of the transaction cannot come from it. */
   @Test
   void aCallbackBeforeTheCommitCannotAddTheFirstLinkedChange() {
@@ -826,6 +1036,37 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "sales", edge)).hasSize(501);
     products.transaction(() -> assertThat(values(products, "cypher", "MATCH (p:Product {name: 'bike'})<-[:Contains]-(o) RETURN o.name AS v"))
         .containsExactly("order"));
+  }
+
+  /** An edge of a linked database is in no other place of this one: when it cannot be carried over, the damaged list is left as it is. */
+  @Test
+  void aRebuildThatCannotKeepTheLinkedEdgesLeavesTheList() {
+    products.transaction(() -> {
+      final MutableVertex other = products.newVertex("Product").set("name", "other").save();
+      for (int i = 0; i < 500; i++)
+        other.newEdge("Has", bike);
+    });
+    final RID edge = connect();
+    final RID[] oldest = new RID[1];
+    products.transaction(() -> {
+      EdgeSegment chunk = (EdgeSegment) products.lookupByRID(((VertexInternal) bike.asVertex()).getInEdgesHeadChunk(), true);
+      while (chunk.getPrevious() != null)
+        chunk = chunk.getPrevious();
+      oldest[0] = chunk.getIdentity();
+    });
+    products.transaction(() -> products.getSchema().getBucketById(oldest[0].getBucketId()).deleteRecord(oldest[0]));
+
+    failAt(FailPoints.BUCKET_CREATE_RECORD, 1);
+    final String report;
+    try (final ResultSet result = products.command("sql", "CHECK DATABASE FIX")) {
+      report = result.next().toJSON().toString();
+    }
+    FailPoints.disarmAll();
+    assertThat(report).contains("is not rebuilt");
+    products.transaction(() -> assertThat(((VertexInternal) bike.asVertex()).getInEdgesHeadChunk()).as("the head is back").isNotNull());
+
+    products.command("sql", "CHECK DATABASE FIX").close();
+    assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "sales", edge)).hasSize(501);
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------

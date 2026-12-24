@@ -2372,7 +2372,8 @@ public class LocalSchema implements Schema {
       if (value == null)
         extensions.remove(name);
       else
-        extensions.put(name, value);
+        // THE CALLER GOES ON CHANGING ITS OWN OBJECT
+        extensions.put(name, value.copy());
     });
   }
 
@@ -3738,6 +3739,7 @@ public class LocalSchema implements Schema {
     // The trigger is a schema object too, so the schema permission is asked of the one that creates host code as well: the security
     // permission is asked on top of it, never instead of it.
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, definition.getTypeName());
     if (definition.getActionType() == Trigger.ActionType.JAVASCRIPT || definition.getActionType() == Trigger.ActionType.JAVA)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
@@ -7736,7 +7738,7 @@ public class LocalSchema implements Schema {
     if (!extensionsToWrite.isEmpty()) {
       final JSONObject extJSON = new JSONObject();
       for (final Map.Entry<String, JSONObject> entry : extensionsToWrite.entrySet())
-        extJSON.put(entry.getKey(), entry.getValue());
+        extJSON.put(entry.getKey(), entry.getValue().copy());
       root.put("extensions", extJSON);
     }
 
