@@ -27,19 +27,26 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,7 +60,12 @@ class VectorGraphLoaderTest extends TestHelper {
   private static final int  COUNT      = LSMVectorIndex.ASYNC_REBUILD_MIN_GRAPH_SIZE + 100;
   /** Few distinct vectors: what makes a build leave nodes unreachable. */
   private static final int  DISTINCT   = 8;
+  /** The seed of a vector no record starts with. */
+  private static final int  REPLACEMENT = 1_000_000;
   private static final long MUTABLE    = LSMVectorIndex.GraphState.MUTABLE.ordinal();
+
+  /** The id of the record {@link #duringTheReadOfTheDeltaEntries} stopped at. */
+  private volatile int readId;
 
   @Test
   void theWalkPublishesWhatTheGraphLeavesUnreachable() throws IOException {
@@ -178,6 +190,135 @@ class VectorGraphLoaderTest extends TestHelper {
     assertThat(stat("deltaVectorsCount")).isEqualTo(unreachable + 21);
   }
 
+  /**
+   * Issue #15782: the entries of the gap are read without the index lock. A re-embed that commits between the read and the publish
+   * supersedes the vector id just read, and the rebuild that follows forgets the tombstone of that id when it publishes its
+   * locations: an entry queued back anyway answered the record at the distance of the vector it no longer had.
+   */
+  @Test
+  void aReembedDuringTheReadOfTheGapIsNotAnsweredWithTheReplacedVector() throws Exception {
+    final long unreachable = buildAndReopen(COUNT);
+    insert(COUNT, 20, COUNT + 21);
+    killAndReopen();
+
+    final RID superseded = duringTheReadOfTheDeltaEntries(true, ridsOf(COUNT, 20), rid -> reembed(rid, REPLACEMENT));
+
+    assertThat(stat("stalePrefixGraphReuses")).as("precondition").isEqualTo(1L);
+    assertThat(stat("deltaVectorsCount")).as("the superseded id is not queued next to its replacement").isEqualTo(unreachable + 20);
+    assertThat(stat("mutationsSinceRebuild")).as("nor counted: 19 of the gap, and the tombstone and the vector of the re-embed")
+        .isEqualTo(21L);
+    assertDuringARebuild(() -> assertAnswersOnlyAtItsCurrentVector(superseded));
+    assertAnswersOnlyAtItsCurrentVector(superseded);
+  }
+
+  @Test
+  void aDeleteDuringTheReadOfTheGapDoesNotComeBack() throws Exception {
+    buildAndReopen(COUNT);
+    insert(COUNT, 20, COUNT + 21);
+    killAndReopen();
+
+    final RID deleted = duringTheReadOfTheDeltaEntries(true, ridsOf(COUNT, 20), rid -> database.transaction(() -> rid.asDocument().delete()));
+
+    assertThat(stat("stalePrefixGraphReuses")).as("precondition").isEqualTo(1L);
+    assertDuringARebuild(() -> assertThat(distancesOf(deleted, embedding(readId))).as("a deleted record answers nothing").isEmpty());
+  }
+
+  /** The same window on the vectors the build left unreachable, on each of the three publishes of a loaded graph. */
+  @ParameterizedTest
+  @ValueSource(strings = { "map", "walk", "prefix" })
+  void aReembedDuringTheReadOfTheUnreachableVectorsIsNotAnsweredWithTheReplacedVector(final String publish) throws Exception {
+    final long unreachable = buildAndReopen(DISTINCT);
+    final List<RID> unreachableRids = unreachableRids();
+    if (publish.equals("walk"))
+      deleteOrdinalMap();
+    else if (publish.equals("prefix"))
+      insert(COUNT, 1, DISTINCT);
+
+    final RID superseded = duringTheReadOfTheDeltaEntries(!publish.equals("map"), unreachableRids, rid -> reembed(rid, REPLACEMENT));
+
+    assertThat(stat("graphRebuildCount")).as("precondition: the graph was loaded").isZero();
+    assertThat(stat("stalePrefixGraphReuses")).as("precondition").isEqualTo(publish.equals("prefix") ? 1L : 0L);
+    assertThat(stat("deltaVectorsCount")).as("the superseded id is not queued next to its replacement")
+        .isEqualTo(unreachable + (publish.equals("prefix") ? 1 : 0));
+    assertDuringARebuild(() -> assertAnswersOnlyAtItsCurrentVector(superseded));
+  }
+
+  /**
+   * A commit replays before its pages are written and may still abort: the vector its replay had tombstoned at the publish is the
+   * record's again, and must be found although the publish did not queue it.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aReembedThatAbortsAfterThePublishLeavesItsRecordSearchable(final boolean unreachable) throws Exception {
+    buildAndReopen(unreachable ? DISTINCT : COUNT);
+    final List<RID> candidates;
+    if (unreachable)
+      candidates = unreachableRids();
+    else {
+      insert(COUNT, 20, COUNT + 21);
+      killAndReopen();
+      candidates = ridsOf(COUNT, 20);
+    }
+
+    final CountDownLatch replayed = new CountDownLatch(1);
+    final CountDownLatch published = new CountDownLatch(1);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicReference<Thread> loser = new AtomicReference<>();
+    final RID record = duringTheReadOfTheDeltaEntries(!unreachable, candidates, rid -> {
+      final Thread thread = new Thread(() -> {
+        try {
+          database.begin();
+          rid.asDocument().modify().set("vector", embedding(REPLACEMENT)).save();
+          ((DatabaseInternal) database).getTransaction().commit1stPhase(true);
+          replayed.countDown();
+          if (!published.await(60, TimeUnit.SECONDS))
+            throw new IllegalStateException("the graph was not published");
+          database.rollback();
+        } catch (final Throwable t) {
+          failure.set(t);
+          replayed.countDown();
+        }
+      });
+      loser.set(thread);
+      thread.start();
+      try {
+        assertThat(replayed.await(60, TimeUnit.SECONDS)).isTrue();
+      } catch (final InterruptedException e) {
+        throw new IllegalStateException(e);
+      }
+    });
+    published.countDown();
+    loser.get().join(60_000);
+    assertThat(loser.get().isAlive()).isFalse();
+    assertThat(failure.get()).isNull();
+
+    // Asked of the buffer: a walk of the graph does not reach the record, a search for as many rows as there are would scan for it
+    assertThat(index().deltaBuffer().deltaEntries()).as("only the delta scan can answer the record")
+        .extracting(entry -> entry.rid).containsOnlyOnce(record);
+    assertThat(distancesOf(record, embedding(readId % (unreachable ? DISTINCT : COUNT + 21)))).as("found at its own vector, once")
+        .containsExactly(0f);
+    assertThat(distancesOf(record, embedding(REPLACEMENT))).as("not at the vector that was never committed").doesNotContain(0f);
+  }
+
+  /** The end of a build queues what it left unreachable, read before the lock of the publish as well. */
+  @Test
+  void theEndOfABuildDoesNotQueueAnUnreachableVectorSupersededSinceItWasRead() {
+    buildAndReopen(COUNT);
+    search(0);
+    final LSMVectorIndex index = index();
+    final RID rid = ridOf(7);
+    final int superseded = index.getVectorIndex().getVectorIdsForRid(rid)[0];
+    final RID other = ridOf(8);
+    final int live = index.getVectorIndex().getVectorIdsForRid(other)[0];
+    final List<LSMVectorIndex.DeltaVectorEntry> read = List.of(new LSMVectorIndex.DeltaVectorEntry(superseded, rid, null),
+        new LSMVectorIndex.DeltaVectorEntry(live, other, null));
+    reembed(rid, REPLACEMENT);
+
+    index.publishBuiltGraph(index.getGraphIndex(), index.getOrdinalToVectorIdForTest(), index.nextIdValue(), 0, new int[0], read);
+
+    assertThat(index.deltaBuffer().deltaEntries()).extracting(entry -> entry.vectorId).contains(live).doesNotContain(superseded);
+  }
+
   @Test
   void aMapNamingAnIdTheIndexNeverIssuedIsRefused() {
     buildAndReopen(COUNT);
@@ -213,6 +354,87 @@ class VectorGraphLoaderTest extends TestHelper {
 
     assertThat(stat("stalePrefixGraphReuses")).isZero();
     assertThat(stat("graphRebuildCount")).isEqualTo(1L);
+  }
+
+  /**
+   * Loads the persisted graph with a search, and runs {@code change} on another thread once the vector of the first of
+   * {@code candidates} was read (when the next one is) and before the graph is published. Returns that record.
+   *
+   * @param walks whether the load walks the live vectors, reading every record, before it reads those for the delta buffer
+   */
+  private RID duringTheReadOfTheDeltaEntries(final boolean walks, final List<RID> candidates, final Consumer<RID> change) throws Exception {
+    // Asked before the load: the listener leaves the record alone, which the reader has not parsed yet
+    final Map<RID, Integer> waitedFor = new HashMap<>();
+    for (final RID rid : candidates)
+      waitedFor.put(rid, idOf(rid));
+    final LSMVectorIndex index = index();
+    final Thread searcher = Thread.currentThread();
+    final AtomicBoolean walked = new AtomicBoolean(!walks);
+    final AtomicReference<RID> read = new AtomicReference<>();
+    final AtomicBoolean changed = new AtomicBoolean();
+    final ExecutorService writer = Executors.newSingleThreadExecutor();
+    if (walks)
+      index.graphLoader().setAfterOrdinalWalkForTest(() -> walked.set(true));
+    final AfterRecordReadListener listener = record -> {
+      if (Thread.currentThread() == searcher && walked.get() && index.getGraphIndex() == null && waitedFor.containsKey(record.getIdentity())) {
+        if (read.compareAndSet(null, record.getIdentity()))
+          readId = waitedFor.get(record.getIdentity());
+        else if (!record.getIdentity().equals(read.get()) && changed.compareAndSet(false, true))
+          try {
+            writer.submit(() -> change.accept(read.get())).get(60, TimeUnit.SECONDS);
+          } catch (final Exception e) {
+            throw new IllegalStateException(e);
+          }
+      }
+      return record;
+    };
+    database.getEvents().registerListener(listener);
+    try {
+      search(0);
+    } finally {
+      database.getEvents().unregisterListener(listener);
+      index.graphLoader().setAfterOrdinalWalkForTest(null);
+      writer.shutdownNow();
+    }
+    assertThat(changed).as("precondition: the vector was read and changed before the graph was published").isTrue();
+    return read.get();
+  }
+
+  /** Runs {@code assertions} while a full rebuild has published its locations and not its graph yet. */
+  private void assertDuringARebuild(final Runnable assertions) {
+    final AtomicBoolean ran = new AtomicBoolean();
+    index().graphBuilder().setAfterBuildPoolTakenForTest(() -> {
+      if (ran.compareAndSet(false, true))
+        assertions.run();
+    });
+    try {
+      index().buildVectorGraphNow();
+    } finally {
+      index().graphBuilder().setAfterBuildPoolTakenForTest(null);
+    }
+    assertThat(ran).as("precondition: the rebuild was held").isTrue();
+  }
+
+  private void assertAnswersOnlyAtItsCurrentVector(final RID rid) {
+    assertThat(distancesOf(rid, embedding(REPLACEMENT))).as("found at its current vector, once").containsExactly(0f);
+    // Every other distance the record can have is the one between its two vectors
+    assertThat(distancesOf(rid, embedding(readId))).as("not at the vector it no longer has").doesNotContain(0f);
+    assertThat(distancesOf(rid, embedding(readId % DISTINCT))).as("not at the vector it no longer has").doesNotContain(0f);
+  }
+
+  private List<Float> distancesOf(final RID rid, final float[] query) {
+    return index().findNeighborsFromVector(query, 2 * COUNT, 2 * COUNT).stream().filter(hit -> hit.getFirst().equals(rid))
+        .map(Pair::getSecond).toList();
+  }
+
+  private void reembed(final RID rid, final int seed) {
+    database.transaction(() -> rid.asDocument().modify().set("vector", embedding(seed)).save());
+  }
+
+  /** The records of the ordinals the manifest names as unreachable. */
+  private List<RID> unreachableRids() {
+    final LSMVectorIndexOrdinalMapFile.Content map = manifest().readOrdinalMap();
+    return Arrays.stream(manifest().read().unreachableOrdinals()).mapToObj(ordinal -> rid(map, ordinal)).toList();
   }
 
   /** Builds and persists the graph, then reopens the database without loading it. Returns how many nodes the build left unreachable. */

@@ -53,6 +53,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -170,6 +171,22 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     if (requestId != null)
       request.header("X-Request-Id", requestId);
     return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+  }
+
+  /** A schema change waits for the commits past their first phase (issue #15660): one over linked databases ends in both, committed or not. */
+  @Test
+  void theSchemaOfBothDatabasesCanChangeAfterALinkedCommit() {
+    connect();
+    refuseTheEntryOf(ORDERS);
+    assertThatThrownBy(this::connectOnce).isInstanceOf(ConcurrentModificationException.class);
+    RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
+    // from another thread: a schema change does not wait for the commits of its own
+    for (final String name : new String[] { ORDERS, PRODUCTS })
+      assertThat(CompletableFuture.supplyAsync(() -> {
+        on(leaderIndex(), name).command("sql", "CREATE DOCUMENT TYPE Later").close();
+        return on(leaderIndex(), name).getSchema().existsType("Later");
+      }, task -> new Thread(task).start())).as(name).succeedsWithin(Duration.ofMinutes(1)).isEqualTo(true);
+    awaitEdges(1);
   }
 
   /** Nor is it part of the transaction the caller has open in the linked database. */
