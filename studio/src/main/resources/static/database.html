@@ -1,7 +1,7 @@
 <div class="tab-pane fade d-flex flex-column" id="tab-database" role="tabpanel">
   <div class="d-flex align-items-center justify-content-between flex-shrink-0" style="padding: 10px 12px 6px;">
     <div class="d-flex align-items-center gap-2">
-      <i class="fa fa-database" style="font-size: 1.2rem; color: #00aeee;"></i>
+      <i class="fa fa-database" style="font-size: 1.2rem; color: var(--color-brand-text);"></i>
       <label>Connected as&nbsp;</label><label id="databaseUser"></label>@
       <div id="schemaDbSelectContainer" class="searchable-db-select"></div>
     </div>
@@ -304,7 +304,7 @@
           <!-- 1. Create Type -->
           <div class="card mb-3">
             <div class="card-body">
-              <h6><i class="fa fa-plus-circle" style="color: #00aeee;"></i> 1. Create a TimeSeries Type (SQL)</h6>
+              <h6><i class="fa fa-plus-circle" style="color: var(--color-brand-text);"></i> 1. Create a TimeSeries Type (SQL)</h6>
               <p style="font-size: 0.85rem;">Define the schema before ingesting. Tags are indexed dimensions for fast filtering; fields are the numeric measurements.</p>
   <pre class="ts-ingest-code"><code>CREATE TIMESERIES TYPE stocks
     TIMESTAMP ts
@@ -819,7 +819,7 @@
                 <button class="btn btn-sm db-action-btn" data-on-click="loadDatabaseBackups">
                   <i class="fa fa-sync"></i> Refresh
                 </button>
-                <button class="btn btn-sm db-action-btn" style="background-color: #00aeee; color: #fff;" data-on-click="triggerDatabaseBackup">
+                <button class="btn btn-sm db-action-btn" style="background-color: var(--color-brand); color: var(--color-on-brand);" data-on-click="triggerDatabaseBackup">
                   <i class="fa fa-play"></i> Backup Now
                 </button>
               </div>

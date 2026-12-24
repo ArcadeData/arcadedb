@@ -22,7 +22,9 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -30,6 +32,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -136,8 +139,16 @@ public class UpdateItem extends SimpleNode {
       final Object newValue = operator == OPERATOR_EQ ? rightValue : compoundNewValue(doc, context, rightValue);
       if (newValue == LEAVE_AS_IS)
         return;
-      final Object val = doc.getProperty(left.getStringValue());
-      leftModifier.setValue(doc, val, newValue, context);
+      final String propName = left.getStringValue();
+      final Object val = doc.getProperty(propName);
+      // SET l[0] = v / SET m.k = v writes one element of the collection the record holds: it is converted to the declared
+      // LIST OF / MAP OF type here, as the same element of a whole-value write is, since this write never reaches
+      // MutableDocument.set() (issue #14979). Only for a modifier that writes an element of that collection (an index or a range
+      // of a List, a key of a Map): a write the target refuses or ignores keeps the error it had
+      Object element = newValue;
+      if (writesCollectionElement(val) && doc.isElement() && doc.toElement() instanceof MutableDocument record)
+        element = record.convertCollectionElement(propName, newValue);
+      leftModifier.setValue(doc, val, element, context);
       // SET m.k = v / SET l[0] = v reach into the Map or List the record already holds and write into it, without
       // ever going through MutableDocument.set() - so the owner never learns it changed and SaveElementStep skips
       // a record it believes clean, losing the write while the statement still reports count 1 and RETURN AFTER
@@ -155,6 +166,20 @@ public class UpdateItem extends SimpleNode {
     }
   }
 
+  /**
+   * Whether the single-level left modifier writes elements into {@code target}, the collection the property holds: an index
+   * ({@code l[0]}, {@code l[0,1]}) or a range ({@code l[0..2]}) of a List, a key ({@code m.k}, {@code m['k']}) of a Map.
+   */
+  private boolean writesCollectionElement(final Object target) {
+    if (leftModifier.next != null)
+      return false;
+    if (target instanceof List)
+      return leftModifier.arraySingleValues != null || leftModifier.arrayRange != null;
+    if (target instanceof Map)
+      return leftModifier.suffix != null || leftModifier.arraySingleValues != null;
+    return false;
+  }
+
   public void applyOperation(final ResultInternal doc, final Identifier attrName, final Object rightValue, final CommandContext context) {
     final String propName = attrName.getStringValue();
     if (operator == OPERATOR_EQ) {
@@ -164,7 +189,15 @@ public class UpdateItem extends SimpleNode {
       // A missing property must always be written, even when the new value is null: getProperty() returns null both
       // for an absent property and for a present-but-null one, so without the hasProperty() guard `set x = null` on a
       // record without x would be wrongly skipped, leaving x undefined instead of defined-with-null.
-      if (!doc.hasProperty(propName) || !valuesEqual(doc.getProperty(propName), newValue))
+      // An INTEGER and a FLOAT are two values, as in the openCypher SET (#12981, #14808); a declared property's new value
+      // is compared in the form the write stores it (SET price = 1 over a DOUBLE 1.0 is no change).
+      if (!doc.hasProperty(propName)) {
+        doc.setProperty(propName, newValue);
+        return;
+      }
+      final Object current = doc.getProperty(propName);
+      final Object stored = CypherValues.asStored(doc.toElement(), propName, newValue);
+      if (!CypherValues.equalValues(current, stored) || isOtherFractionalClass(current, stored))
         doc.setProperty(propName, newValue);
       return;
     }
@@ -173,6 +206,20 @@ public class UpdateItem extends SimpleNode {
     // A NULL increment is nothing to add: the field is left as it is, absent included, and the record is not rewritten
     if (newValue != LEAVE_AS_IS)
       doc.setProperty(propName, newValue);
+  }
+
+  /**
+   * Whether both are a FLOAT, a DOUBLE or a DECIMAL, but not the same one of the three. They compare with other numbers in different
+   * ways, so {@code SET x = x.convert('DECIMAL')} over a DOUBLE is a write although the number is the same: it is what a declaration
+   * over stored values of another of the three asks for (issue #15826).
+   */
+  private static boolean isOtherFractionalClass(final Object current, final Object stored) {
+    return current != null && stored != null && current.getClass() != stored.getClass() && isFractional(current) && isFractional(
+        stored);
+  }
+
+  private static boolean isFractional(final Object value) {
+    return value instanceof Double || value instanceof Float || value instanceof BigDecimal;
   }
 
   /**
@@ -190,19 +237,6 @@ public class UpdateItem extends SimpleNode {
       case OPERATOR_STARASSIGN -> calculateNewValue(doc, context, rightValue, MathExpression.Operator.STAR);
       default -> throw new IllegalArgumentException("Operator '" + operator + "' not supported in update");
     };
-  }
-
-  private static boolean valuesEqual(final Object a, final Object b) {
-    if (a == null)
-      return b == null;
-    if (a.equals(b))
-      return true;
-    // Numeric type-safe comparison: Integer(1) equals Long(1). Float vs Double may report unequal
-    // after widening (0.1f != 0.1d): conservative on purpose, the only cost is a redundant write.
-    if (a instanceof Number && b instanceof Number)
-      return ((Number) a).longValue() == ((Number) b).longValue()
-          && Double.compare(((Number) a).doubleValue(), ((Number) b).doubleValue()) == 0;
-    return false;
   }
 
   private Object convertToPropertyType(final ResultInternal res, final Identifier attrName, Object newValue) {

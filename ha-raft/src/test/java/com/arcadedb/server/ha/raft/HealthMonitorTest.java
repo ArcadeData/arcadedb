@@ -35,6 +35,7 @@ class HealthMonitorTest {
     final    AtomicInteger                    persistentLagRecover = new AtomicInteger();
     final    AtomicInteger                    divergenceRecover    = new AtomicInteger();
     final    AtomicInteger                    allowlistRefreshes   = new AtomicInteger();
+    final    AtomicInteger                    outboundChannelRefreshes = new AtomicInteger();
     volatile boolean                          shutdownRequested    = false;
     volatile boolean                          lagging              = false;
     volatile boolean                          stuckDiverged        = false;
@@ -90,6 +91,38 @@ class HealthMonitorTest {
     public void refreshPeerAllowlist() {
       allowlistRefreshes.incrementAndGet();
     }
+
+    @Override
+    public void refreshOutboundPeerChannels() {
+      outboundChannelRefreshes.incrementAndGet();
+    }
+  }
+
+  /**
+   * Issue #15637: the look at this node's outbound channels is driven by the tick, on every node and whatever the state
+   * of the local Ratis server, like the allowlist refresh it mirrors. Nothing else calls it, so a tick that stopped
+   * doing so would leave a follower holding channels to the old address of every recreated peer.
+   */
+  @Test
+  void tickRefreshesOutboundPeerChannelsEveryTickRegardlessOfState() {
+    final FakeHealthTarget fake = new FakeHealthTarget();
+    final HealthMonitor monitor = new HealthMonitor(fake, 0);
+    monitor.tick();
+    monitor.tick();
+    assertThat(fake.outboundChannelRefreshes.get()).isEqualTo(2);
+
+    fake.state.set(LifeCycle.State.CLOSED);
+    monitor.tick();
+    assertThat(fake.outboundChannelRefreshes.get()).isEqualTo(3);
+  }
+
+  @Test
+  void tickSkipsOutboundPeerChannelRefreshWhenShutdownRequested() {
+    final FakeHealthTarget fake = new FakeHealthTarget();
+    fake.shutdownRequested = true;
+    final HealthMonitor monitor = new HealthMonitor(fake, 0);
+    monitor.tick();
+    assertThat(fake.outboundChannelRefreshes.get()).isZero();
   }
 
   @Test

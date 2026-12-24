@@ -152,6 +152,17 @@ class VectorSearchReadPermissionTest {
   }
 
   @Test
+  void theSearchClauseWithANullVectorOverATypeTheUserMayNotReadIsRefused() {
+    // A null query vector answers no rows (issue #14793), but only to a user who may read what would have been searched:
+    // "no rows" and "refused" must not depend on the vector
+    final String search = "MATCH (n) SEARCH n IN (VECTOR INDEX RestrictedByName FOR null LIMIT 3) RETURN n.tag";
+    assertThat(rows("opencypher", search, Map.of())).isZero();
+
+    deny("Restricted");
+    assertThat(refused("opencypher", search, Map.of())).isTrue();
+  }
+
+  @Test
   void recommendationAndDiscoveryOverATypeTheUserMayNotReadAreRefused() {
     deny("Restricted");
 

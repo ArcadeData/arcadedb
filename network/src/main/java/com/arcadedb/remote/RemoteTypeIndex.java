@@ -94,10 +94,19 @@ public class RemoteTypeIndex extends TypeIndex {
   /**
    * Whether a {@code schema:indexes} row describes a type index, not one of the bucket indexes the server lists next to it: a
    * bucket index has a file, a type index has none ({@code TypeIndex#getFileId()} is -1 and {@code FetchFromSchemaIndexesStep}
-   * writes the {@code fileId} only above that).
+   * writes the {@code fileId} only above that). Nor the definition of an index a truncate dropped and did not create again
+   * ({@link #isPendingRebuildRow}), which is no index of the type.
    */
   static boolean isTypeIndexRow(final Result row) {
-    return !row.hasProperty("fileId") && row.getProperty("name") != null;
+    return !row.hasProperty("fileId") && row.getProperty("name") != null && !isPendingRebuildRow(row);
+  }
+
+  /**
+   * Whether a {@code schema:indexes} row is the definition of an index a truncate dropped and did not create again (issue #14339),
+   * listed so it is found, not an index that is there. A server that lists no such row writes no {@code pendingRebuild}.
+   */
+  static boolean isPendingRebuildRow(final Result row) {
+    return Boolean.TRUE.equals(row.getProperty("pendingRebuild"));
   }
 
   /** The server lists the properties of an index as a list holding the list of the names. */

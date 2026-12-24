@@ -20,6 +20,7 @@ package com.arcadedb.database.bucketselectionstrategy;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
@@ -200,6 +201,25 @@ public class PartitionedBucketSelectionStrategy extends RoundRobinBucketSelectio
     }
 
     return super.getBucketIdByRecord(record, async);
+  }
+
+  /**
+   * Refuses a create of {@code record} into {@code bucket}, a bucket of the record's type named by the caller, when the type selects
+   * buckets by partition and the record's partition key maps to another bucket (issue #14697). The pruned lookups and the UNIQUE index
+   * of the type find a key only in the bucket it maps to, so a record in another one is missed by a lookup and lets a duplicate key in.
+   * Refused rather than routed: the caller named the bucket, and a record created in another one than asked would hide the mistake. A
+   * no-op for any other strategy. The caller checks that the bucket belongs to the record's type first.
+   */
+  public static void checkNamedBucket(final Document record, final Bucket bucket) {
+    final DocumentType documentType = record.getType();
+    if (documentType == null || !(documentType.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy partitioned))
+      return;
+    final Bucket expected = documentType.getBucketIdByRecord(record, false);
+    if (expected.getFileId() != bucket.getFileId())
+      throw new IllegalArgumentException(
+          "Cannot create a record of type '" + documentType.getName() + "' in bucket '" + bucket.getName()
+              + "': the type selects buckets by the partition key " + partitioned.propertyNames + ", and the record's partition key maps to bucket '"
+              + expected.getName() + "'. Omit the bucket, or name bucket '" + expected.getName() + "'");
   }
 
   @Override

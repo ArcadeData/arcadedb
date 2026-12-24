@@ -2085,7 +2085,9 @@ public class PostBatchHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(401,
           "{ \"error\" : \"Cannot forward batch to leader: no authenticated user in the current security context\"}");
 
-    String path = "/api/v1/batch/" + databaseName;
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader load the batch into another database.
+    String path = "/api/v1/batch/" + PeerRequest.pathSegment(databaseName);
     final String queryString = exchange.getQueryString();
     if (queryString != null && !queryString.isEmpty())
       path += "?" + queryString;

@@ -18,8 +18,24 @@
  */
 package com.arcadedb.function;
 
+import com.arcadedb.function.coll.CollContainsSorted;
+import com.arcadedb.function.coll.CollContainsAllSorted;
+import com.arcadedb.function.coll.CollDifferent;
+import com.arcadedb.function.coll.CollShuffle;
+import com.arcadedb.function.coll.CollRandomItem;
+import com.arcadedb.function.coll.CollRandomItems;
+import com.arcadedb.function.text.TextClean;
+import com.arcadedb.function.text.TextCompareCleaned;
+import com.arcadedb.function.text.TextRepeat;
+import com.arcadedb.function.text.TextSwapCase;
+import com.arcadedb.function.text.TextToUpperCase;
+import com.arcadedb.function.text.TextHexCharAt;
+import com.arcadedb.function.text.TextIndexesOf;
+import com.arcadedb.function.text.TextRegexGroups;
+import com.arcadedb.function.text.TextRegexGroupsByName;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.function.agg.*;
+import com.arcadedb.function.bitwise.BitwiseOp;
 import com.arcadedb.function.coll.*;
 import com.arcadedb.function.convert.*;
 import com.arcadedb.function.create.CreateUuid;
@@ -27,10 +43,13 @@ import com.arcadedb.function.create.CreateUuidBase64;
 import com.arcadedb.function.create.CreateVNode;
 import com.arcadedb.function.create.CreateVRelationship;
 import com.arcadedb.function.date.*;
+import com.arcadedb.function.label.LabelExists;
 import com.arcadedb.function.map.*;
 import com.arcadedb.function.math.*;
 import com.arcadedb.function.node.*;
 import com.arcadedb.function.number.*;
+import com.arcadedb.function.scoring.ScoringExistence;
+import com.arcadedb.function.scoring.ScoringPareto;
 import com.arcadedb.function.path.PathCombine;
 import com.arcadedb.function.path.PathCreate;
 import com.arcadedb.function.path.PathElements;
@@ -39,6 +58,8 @@ import com.arcadedb.function.rel.RelEndNode;
 import com.arcadedb.function.rel.RelId;
 import com.arcadedb.function.rel.RelStartNode;
 import com.arcadedb.function.rel.RelType;
+import com.arcadedb.function.cypher.CypherRunFirstColumnMany;
+import com.arcadedb.function.cypher.CypherRunFirstColumnSingle;
 import com.arcadedb.function.text.*;
 import com.arcadedb.function.util.*;
 
@@ -275,16 +296,52 @@ public final class CypherFunctionRegistry {
     register(new CollDistinct());
     register(new CollFlatten());
     register(new CollIndexOf());
+    // issue #13814: apoc.coll.indexOf answers -1 for a null list or value, as APOC does; coll.indexOf keeps its null (issue #3445)
+    register(new ApocCollIndexOf());
     register(new CollInsert());
+    register(new ApocCollInsert());
     register(new CollMax());
     register(new CollMin());
     register(new CollPairsMin());
     register(new CollRemove());
+    register(new ApocCollRemove());
     register(new CollSort());
     register(new CollSum());
+    register(new ApocCollSum());
     register(new CollToSet());
     register(new CollUnion());
     register(new CollUnionAll());
+    register(new CypherRunFirstColumnSingle());
+    register(new CypherRunFirstColumnMany());
+    register(new CollContains());
+    register(new CollContainsAll());
+    register(new CollContainsDuplicates());
+    register(new CollDuplicates());
+    register(new CollDuplicatesWithCount());
+    register(new CollOccurrences());
+    register(new CollDisjunction());
+    register(new CollFill());
+    register(new CollFrequencies());
+    register(new CollFrequenciesAsMap());
+    register(new CollInsertAll());
+    register(new CollIntersection());
+    register(new CollIsEqualCollection());
+    register(new CollPairWithOffset());
+    register(new CollPairs());
+    register(new CollPartition());
+    register(new CollRemoveAll());
+    register(new CollSet());
+    register(new CollSubtract());
+    register(new CollZip());
+    register(new CollStdev());
+    register(new CollSumLongs());
+    register(new CollRunningTotal());
+    register(new CollContainsSorted());
+    register(new CollContainsAllSorted());
+    register(new CollDifferent());
+    register(new CollShuffle());
+    register(new CollRandomItem());
+    register(new CollRandomItems());
   }
 
   private static void registerTextFunctions() {
@@ -314,6 +371,21 @@ public final class CypherFunctionRegistry {
     register(new TextSorensenDiceSimilarity());
     register(new TextJaroWinklerDistance());
     register(new TextHammingDistance());
+    register(new TextBase64Encode());
+    register(new TextBase64Decode());
+    register(new TextBase64UrlEncode());
+    register(new TextBase64UrlDecode());
+    register(new TextUrlEncode());
+    register(new TextClean());
+    register(new TextCompareCleaned());
+    register(new TextRepeat());
+    register(new TextSwapCase());
+    register(new TextToUpperCase());
+    register(new TextHexCharAt());
+    register(new TextIndexesOf());
+    register(new TextRegexGroups());
+    register(new TextRegexGroupsByName());
+    register(new TextUrlDecode());
   }
 
   private static void registerMapFunctions() {
@@ -322,6 +394,13 @@ public final class CypherFunctionRegistry {
     register(new MapFromLists());
     register(new MapFromPairs());
     register(new MapSetKey());
+    register(new MapFromValues());
+    register(new MapSetValues());
+    register(new MapSetPairs());
+    register(new MapSetLists());
+    register(new MapSetEntry());
+    register(new MapGet());
+    register(new MapMget());
     register(new MapRemoveKey());
     register(new MapRemoveKeys());
     register(new MapClean());
@@ -338,12 +417,24 @@ public final class CypherFunctionRegistry {
     register(new MathSigmoid());
     register(new MathSigmoidPrime());
     register(new MathTanh());
+    register(new MathCoth());
     register(new MathCosh());
+    register(new MathSech());
     register(new MathSinh());
+    register(new MathCsch());
     register(new MathMaxLong());
     register(new MathMinLong());
+    register(new MathMaxInt());
+    register(new MathMinInt());
+    register(new MathMaxByte());
+    register(new MathMinByte());
     register(new MathMaxDouble());
+    register(new MathMinDouble());
     register(new MathRound());
+    register(new BitwiseOp());
+    register(new ScoringExistence());
+    register(new ScoringPareto());
+    register(new LabelExists());
   }
 
   private static void registerConvertFunctions() {
@@ -361,6 +452,12 @@ public final class CypherFunctionRegistry {
 
   private static void registerNumberFunctions() {
     register(new NumberFormat());
+    register(new NumberExactAdd());
+    register(new NumberExactSub());
+    register(new NumberExactMul());
+    register(new NumberExactDiv());
+    register(new NumberExactToFloat());
+    register(new NumberExactToExact());
   }
 
   private static void registerDateFunctions() {
@@ -388,6 +485,7 @@ public final class CypherFunctionRegistry {
     register(new UtilMd5());
     register(new UtilSha1());
     register(new UtilSha256());
+    register(new UtilSha384());
     register(new UtilSha512());
     register(new UtilCompress());
     register(new UtilDecompress());
