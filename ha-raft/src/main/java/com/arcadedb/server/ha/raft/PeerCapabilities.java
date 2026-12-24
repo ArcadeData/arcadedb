@@ -177,13 +177,24 @@ public final class PeerCapabilities {
   public static final String DATABASE_LINKS = "database-links";
 
   /**
+   * This node knows the {@code backupDatabase} database permission (issue #11334).
+   * <p>
+   * Not an entry and not a section: the name lives inside the group and the API-token documents. A build that predates it installs
+   * the document, and then either ignores the name or, before issue #14077 was fixed, fails every request of the users it was
+   * granted to. So a document that carries the name is refused while any peer has not advertised this token, see
+   * {@link SecurityEntryCapabilityGate#requireEveryPeerKnowsThePermissions}. A document without it is not affected.
+   */
+  public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
    */
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
-      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY, DATABASE_LINKS);
+      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS);
 
   private PeerCapabilities() {
     // utility class
