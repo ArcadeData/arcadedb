@@ -118,6 +118,39 @@ class Issue13430OwedRefreshTest extends TestHelper {
         () -> assertThat(aggregateTotals()).as("the sample the terminated statement left stored is counted").isEqualTo(new Totals(2, 11.0)));
   }
 
+  /**
+   * The work waits between the rollback and the background thread, and the schema can change meanwhile: an aggregate dropped since
+   * is owed nothing, and the type that took the name of its backing type is not written to.
+   */
+  @Test
+  void theRefreshOwedToAnAggregateDroppedSinceWritesNothing() throws Exception {
+    final Runnable owed = owedByARolledBackSample();
+
+    database.command("sql", "DROP CONTINUOUS AGGREGATE " + AGGREGATE);
+    database.command("sql", "CREATE DOCUMENT TYPE " + AGGREGATE);
+    database.transaction(() -> database.command("sql", "INSERT INTO " + AGGREGATE + " SET h = 'a', b = 0, c = 99, s = 99.0"));
+
+    owed.run();
+
+    assertThat(database.getSchema().existsContinuousAggregate(AGGREGATE)).isFalse();
+    assertThat(aggregateTotals()).as("the record of the type that reused the name is left as it was").isEqualTo(new Totals(99, 99.0));
+  }
+
+  /** An aggregate created again under the same name is the one refreshed, by its own definition and from its own watermark. */
+  @Test
+  void theRefreshOwedToAnAggregateCreatedAgainRefreshesTheNewOne() throws Exception {
+    final Runnable owed = owedByARolledBackSample();
+
+    database.command("sql", "DROP CONTINUOUS AGGREGATE " + AGGREGATE);
+    database.command("sql", "CREATE CONTINUOUS AGGREGATE " + AGGREGATE + " AS " + DEFINITION);
+    assertThat(aggregateTotals()).isEqualTo(new Totals(2, 11.0));
+
+    owed.run();
+
+    assertThat(definingQueryTotals()).isEqualTo(new Totals(2, 11.0));
+    assertThat(aggregateTotals()).as("refreshed once, as the aggregate it is now").isEqualTo(new Totals(2, 11.0));
+  }
+
   /** A closed database takes no work: the caller is told, and nothing is left running behind the close. */
   @Test
   void aClosedDatabaseRefusesTheWork() {
@@ -132,6 +165,26 @@ class Issue13430OwedRefreshTest extends TestHelper {
     } finally {
       reopenDatabase();
     }
+  }
+
+  /** Writes a sample in a transaction on one thread, rolls it back on another, and answers the work the rollback handed back. */
+  private Runnable owedByARolledBackSample() throws InterruptedException {
+    final AtomicReference<TransactionContext> tx = new AtomicReference<>();
+    onWorker("issue13430-insert", () -> {
+      final DatabaseInternal db = (DatabaseInternal) database;
+      DatabaseContext.INSTANCE.init(db);
+      try {
+        db.begin();
+        db.command("sql", insertSample(2000, 10.0));
+        tx.set(db.getTransaction());
+      } finally {
+        DatabaseContext.INSTANCE.removeContext(db.getDatabasePath());
+      }
+    });
+    final AtomicReference<Runnable> owed = new AtomicReference<>();
+    onWorker("issue13430-rollback", () -> owed.set(tx.get().rollbackTakingOwedCallbacks()));
+    assertThat(owed.get()).isNotNull();
+    return owed.get();
   }
 
   private static void onWorker(final String name, final Runnable work) throws InterruptedException {

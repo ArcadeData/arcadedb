@@ -4019,6 +4019,14 @@ public class LocalSchema implements Schema {
     return ca;
   }
 
+  /**
+   * The continuous aggregate registered under {@code name} right now, or {@code null}: for work that was queued for an aggregate
+   * and runs later, when it may have been dropped, or dropped and created again (issue #13430).
+   */
+  synchronized ContinuousAggregateImpl getContinuousAggregateOrNull(final String name) {
+    return continuousAggregates.get(name);
+  }
+
   @Override
   public synchronized ContinuousAggregate[] getContinuousAggregates() {
     return continuousAggregates.values().toArray(new ContinuousAggregate[0]);

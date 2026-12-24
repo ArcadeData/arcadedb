@@ -455,8 +455,14 @@ public class ContinuousAggregateRefresher {
       final String sourceTypeName, final boolean inTransaction) {
     final Runnable refresh = () -> {
       // run at the end of a transaction, which a close does not wait for: a closed database has nothing to refresh
-      if (database.isOpen())
-        incrementalRefresh(database, impl);
+      if (!database.isOpen())
+        return;
+      // Issue #13430: the refresh runs when the transaction ends, or later still on the background thread, and the aggregate may
+      // have been dropped meanwhile. Its backing type is found by name, and that name may now be the one of an ordinary type, whose
+      // records the refresh would replace: the aggregate registered under the name NOW is the one refreshed, and none is owed nothing
+      final ContinuousAggregateImpl registered = database.getSchema().getEmbedded().getContinuousAggregateOrNull(impl.getName());
+      if (registered != null)
+        incrementalRefresh(database, registered);
     };
     final Runnable inBackground = () -> {
       try {

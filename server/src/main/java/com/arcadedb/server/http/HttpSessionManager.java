@@ -44,7 +44,8 @@ import java.util.logging.Level;
  * until its rollback is over, so {@link #hasSessionOnDatabase} never calls a database free while the sweep is still rolling
  * a transaction back on it;</li>
  * <li>the sessions of a dropped or re-passworded user are each removed with a conditional remove before their transaction is
- * rolled back, so none of them is resolvable once {@link #removeSessionsForUser} returns;</li>
+ * rolled back, so none of them is resolvable once {@link #removeSessionsForUser} returns, and is counted by
+ * {@link #hasSessionOnDatabase} until it is rolled back (issue #13430);</li>
  * <li>the committed sessions remembered for a retried `/commit` (issue #10164) form an ordered, capped map, guarded by its own
  * monitor: only `/commit`, a retried `/commit` and the sweep touch it.</li>
  * </ul>
@@ -67,6 +68,12 @@ public class HttpSessionManager {
    * is not recognised. Guarded by its own monitor.
    */
   private final       LinkedHashMap<String, CommittedSession> committedSessions      = new LinkedHashMap<>();
+  /**
+   * The sessions {@link #removeSessionsForUser} unregistered and has not rolled back yet (issue #13430). Their transactions are on
+   * no thread and they resolve for nobody, so this is all that tells a server closing idle databases that their databases are
+   * still in use ({@link #hasSessionOnDatabase}).
+   */
+  private final       Set<HttpSession>                        endingSessions         = ConcurrentHashMap.newKeySet();
   private final       long                                    transactionTimeoutInMs;
   private final       Timer                                   timer;
 
@@ -273,19 +280,35 @@ public class HttpSessionManager {
       return 0;
 
     // Unregister first, then cancel() (rollback): cancel() waits on the per-session lock for any in-flight command. The
-    // conditional remove makes each session go exactly once, whoever else ends it at the same time
+    // conditional remove makes each session go exactly once, whoever else ends it at the same time.
+    // Issue #13430: the rollback of one session can wait a long time for the request running in another, and all that while an
+    // unregistered session said nothing about its database: closed for idleness in between, the database refused the work the
+    // rollback handed over. Each session is marked as ending BEFORE it is unregistered and until it is rolled back, so the one
+    // asking (hasSessionOnDatabase) finds it in one place or the other, and then finds the work it handed over
     final List<HttpSession> removed = new ArrayList<>();
-    for (final HttpSession session : sessions.values())
-      if (session.user != null && userName.equals(session.user.getName()) && sessions.remove(session.id, session))
-        removed.add(session);
+    try {
+      for (final HttpSession session : sessions.values())
+        if (session.user != null && userName.equals(session.user.getName())) {
+          endingSessions.add(session);
+          if (sessions.remove(session.id, session))
+            removed.add(session);
+          else
+            endingSessions.remove(session);
+        }
 
-    // A recreated same-name principal must not be told it committed the prior principal's sessions (issue #10164)
-    synchronized (committedSessions) {
-      committedSessions.values().removeIf(committed -> userName.equals(committed.userName));
+      // A recreated same-name principal must not be told it committed the prior principal's sessions (issue #10164)
+      synchronized (committedSessions) {
+        committedSessions.values().removeIf(committed -> userName.equals(committed.userName));
+      }
+
+      for (final HttpSession session : removed) {
+        session.cancel();
+        endingSessions.remove(session);
+      }
+    } finally {
+      // whatever interrupted the loop: a mark left behind would keep its database open for good
+      removed.forEach(endingSessions::remove);
     }
-
-    for (final HttpSession session : removed)
-      session.cancel();
 
     return removed.size();
   }
@@ -352,6 +375,10 @@ public class HttpSessionManager {
     for (final HttpSession session : sessions.values())
       if (session.transaction != null && databaseName.equals(session.transaction.getDatabase().getName()))
         return true;
+    // AFTER the registered ones: a session is marked as ending before it is unregistered (issue #13430)
+    for (final HttpSession session : endingSessions)
+      if (session.transaction != null && databaseName.equals(session.transaction.getDatabase().getName()))
+        return true;
     return false;
   }
 
@@ -359,6 +386,10 @@ public class HttpSessionManager {
   public Set<String> getSessionDatabaseNames() {
     final Set<String> names = new HashSet<>();
     for (final HttpSession session : sessions.values())
+      if (session.transaction != null)
+        names.add(session.transaction.getDatabase().getName());
+    // AFTER the registered ones, as in hasSessionOnDatabase (issue #13430)
+    for (final HttpSession session : endingSessions)
       if (session.transaction != null)
         names.add(session.transaction.getDatabase().getName());
     return names;
