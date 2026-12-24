@@ -50,7 +50,11 @@ class AsyncScriptingAuthorizationIT extends BaseGraphServerTest {
 
   // The published proof-of-concept: escalate to a server-wide admin from a JS script.
   private static final String PWN_USER    = "pwn5j4x";
-  private static final String PoC_SCRIPT  = "database.getSecurity().createUser('" + PWN_USER + "', 'pwn'); true";
+  private static final String PoC_SCRIPT  = createUserScript(PWN_USER);
+
+  private static String createUserScript(final String user) {
+    return "database.command('opencypher', `CREATE USER " + user + " SET PASSWORD 'Password123!'`); true";
+  }
 
   @Test
   void readerCannotEscalateViaAsyncJs() throws Exception {
@@ -75,7 +79,7 @@ class AsyncScriptingAuthorizationIT extends BaseGraphServerTest {
         // Positive control: root submitting the same async js path DOES create a user, proving the async js pipeline is
         // live and would have created 'pwn' for the reader had the gate not enforced.
         assertThat(command(serverIndex, basicAuth("root", DEFAULT_PASSWORD_FOR_TESTS), "js",
-            "database.getSecurity().createUser('admin5j4x', 'pwn'); true", false))
+            createUserScript("admin5j4x"), false))
             .as("admin async command accepted").isEqualTo(202);
         getServer(serverIndex).getDatabaseForOperator(getDatabaseName()).async().waitCompletion();
         assertThat(security.existsUser("admin5j4x"))

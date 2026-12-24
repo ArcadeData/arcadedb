@@ -20,7 +20,9 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -228,6 +230,71 @@ class SlotMergeReplicationIT extends BaseRaftHATest {
         final String tag = result.getJSONObject("result").getJSONArray("records").getJSONObject(0).getString("tag");
         assertThat(tag).as("server %d record %d", s, r).isEqualTo(expected);
       }
+    }
+  }
+
+  /**
+   * Issue #15843: a merge on the leader that replays nothing on a page (its only record there was created and deleted again) must not
+   * advance the version of the page. The followers are never sent that version, so they refused the next commit to the page as a WAL
+   * version gap, quarantined the database and installed a snapshot, all of them at once.
+   */
+  // Regression for #15843: a merge that changes nothing leaves no version gap
+  @Test
+  void mergedPagesWithoutChangesLeaveNoVersionGapOnTheFollowers() throws Exception {
+    final Database leader = getServerDatabase(findLeaderIndex(), getDatabaseName());
+    leader.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 1").close();
+    leader.command("sql", "CREATE VERTEX TYPE Node BUCKETS 1").close();
+    leader.command("sql", "CREATE EDGE TYPE Link BUCKETS 1").close();
+    leader.transaction(() -> {
+      leader.command("sql", "INSERT INTO Doc SET k = 1, n = 0").close();
+      for (int i = 0; i < 4; i++)
+        leader.command("sql", "INSERT INTO Node SET id = " + i).close();
+      leader.command("opencypher", "MATCH (a:Node {id: 0}), (b:Node {id: 1}) CREATE (a)-[:Link]->(b)").close();
+      leader.command("opencypher", "MATCH (a:Node {id: 2}), (b:Node {id: 3}) CREATE (a)-[:Link]->(b)").close();
+    });
+
+    final AtomicInteger gaps = new AtomicInteger();
+    ArcadeStateMachine.TEST_WAL_GAP_COUNTER = gaps;
+    try {
+      leader.begin();
+      leader.command("sql", "INSERT INTO Doc SET k = 2").close();
+      leader.command("sql", "DELETE FROM Doc WHERE k = 2").close();
+      commitFromAnotherThread(leader, "sql", "UPDATE Doc SET n = 1 WHERE k = 1");
+      leader.commit();
+      commitFromAnotherThread(leader, "sql", "UPDATE Doc SET n = 2 WHERE k = 1");
+
+      final String link = "MATCH (a:Node {id: 2}), (b:Node {id: 3}) CREATE (a)-[:Link]->(b)";
+      leader.begin();
+      leader.command("opencypher", "MATCH (a:Node {id: 0}), (b:Node {id: 1}) CREATE (a)-[:Link {tmp: true}]->(b)").close();
+      leader.command("opencypher", "MATCH (:Node {id: 0})-[e:Link {tmp: true}]->() DELETE e").close();
+      commitFromAnotherThread(leader, "opencypher", link);
+      leader.commit();
+      commitFromAnotherThread(leader, "opencypher", link);
+
+      assertClusterConsistency();
+      assertThat(gaps.get()).as("WAL version gaps met by the followers").isZero();
+    } finally {
+      ArcadeStateMachine.TEST_WAL_GAP_COUNTER = null;
+    }
+
+    for (int s = 0; s < getServerCount(); s++) {
+      final Database replica = getServerDatabase(s, getDatabaseName());
+      try (final ResultSet rs = replica.query("sql", "SELECT n FROM Doc")) {
+        assertThat(rs.next().<Integer>getProperty("n")).as("server %d", s).isEqualTo(2);
+        assertThat(rs.hasNext()).as("server %d", s).isFalse();
+      }
+      try (final ResultSet rs = replica.query("opencypher", "MATCH (:Node)-[e:Link]->(:Node) RETURN count(e) AS c")) {
+        assertThat(rs.next().<Long>getProperty("c")).as("server %d", s).isEqualTo(4L);
+      }
+    }
+  }
+
+  private static void commitFromAnotherThread(final Database database, final String language, final String command) throws Exception {
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      executor.submit(() -> database.transaction(() -> database.command(language, command).close())).get(60, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdown();
     }
   }
 }

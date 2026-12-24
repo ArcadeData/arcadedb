@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.method.collection;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 
 import java.util.List;
@@ -62,6 +63,9 @@ public class SQLMethodJoin extends AbstractSQLMethod {
           .filter(p -> p[0] != null)
           .map(p -> p[0].toString())
           .orElse(",");
+
+      ExpressionHeapLimit.checkText(context, "join()",
+          ExpressionHeapLimit.textLength(context, list) + (long) separator.length() * list.size());
 
       // String::valueOf, not Object::toString: a null element in the list is rendered, not an NPE (issue #6389).
       return list.stream()

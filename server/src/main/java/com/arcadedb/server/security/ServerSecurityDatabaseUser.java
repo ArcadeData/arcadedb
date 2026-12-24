@@ -20,14 +20,18 @@ package com.arcadedb.server.security;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -37,14 +41,17 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
-  private static final JSONObject  NO_ACCESS_GROUP   = new JSONObject().put("types",
-      new JSONObject().put(SecurityManager.ANY, new JSONObject().put("access", new JSONArray())));
+  // SHARED, NEVER WRITTEN: a type entry that grants nothing, and the types of a group that grants nothing
+  private static final JSONObject  NO_ACCESS_TYPE    = new JSONObject().put("access", new JSONArray());
+  private static final JSONObject  NO_ACCESS_TYPES   = new JSONObject().put(SecurityManager.ANY, NO_ACCESS_TYPE);
+  // SHARED, NEVER WRITTEN: the answer for a principal no group configuration restricts
+  private static final boolean[]   ALL_ACCESS        = { true, true, true, true };
   private final        String      databaseName;
   private final        String      userName;
   private              String[]    groups;
 
   private static final AccessSnapshot NO_CONFIGURATION = new AccessSnapshot(
-      new boolean[DATABASE_ACCESS.values().length], null, null, -1, -1);
+      new boolean[DATABASE_ACCESS.values().length], null, null, -1, -1, null, null, -1);
   // The whole permission state of this (user, database) pair, published as ONE immutable value. See
   // AccessSnapshot below for the invariant it carries.
   private volatile     AccessSnapshot access = NO_CONFIGURATION;
@@ -52,6 +59,9 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
   // #5269: fileIds already reported as "not yet in security configuration", to log that line at most once per file
   // instead of on every access (which used to flood the logs at thousands of lines/sec under write load).
   private final        Set<Integer> warnedNotRegisteredFiles = ConcurrentHashMap.newKeySet();
+  // Issue #14594: the unreadable type entries already reported, as "group/type". The per-type maps are rebuilt at every
+  // schema change and once per bucket, so the line is logged once per entry and not once per rebuild.
+  private final        Set<String>  warnedUnreadableTypes    = ConcurrentHashMap.newKeySet();
 
   /**
    * The whole permission state of this (user, database) pair, published as ONE immutable value.
@@ -63,13 +73,24 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    * the authorization checks below are deliberately unsynchronized (they run on every record access), so
    * "each field is volatile" bought visibility but not a consistent view across fields.
    *
-   * @param databaseAccess indexed by {@link DATABASE_ACCESS#ordinal()}
-   * @param fileAccess     indexed by bucket file id; {@code null} means "not configured yet, allow"
-   * @param typeAccess     keyed by type name, the only way to gate a type that owns no bucket (a TimeSeries
-   *                       type); {@code null} means "not configured yet, allow"
+   * <p>
+   * The per-type/per-bucket half is derived from the schema, so the snapshot remembers what it was derived from
+   * ({@code schema}, {@code configuredGroups}) and the schema's types change serial at that moment, and every
+   * per-type/per-bucket check first compares that serial with the schema's current one: a different value rebuilds the
+   * half from the same group definitions before the check is answered (see {@link #accessForCurrentSchema}).
+   *
+   * @param databaseAccess   indexed by {@link DATABASE_ACCESS#ordinal()}
+   * @param fileAccess       indexed by bucket file id; {@code null} means "not configured yet, allow"
+   * @param typeAccess       keyed by type name, the only way to gate a type that owns no bucket (a TimeSeries
+   *                         type); {@code null} means "not configured yet, allow"
+   * @param schema           the schema the two maps were built from, weakly held so a cached principal does not keep a
+   *                         closed database reachable; {@code null} when the maps were never built
+   * @param configuredGroups the group definitions the two maps were built from
+   * @param typesSerial      {@link LocalSchema#getTypesChangeSerial()} read before the two maps were built
    */
   record AccessSnapshot(boolean[] databaseAccess, boolean[][] fileAccess, Map<String, boolean[]> typeAccess,
-                        long resultSetLimit, long readTimeout) {
+                        long resultSetLimit, long readTimeout, WeakReference<LocalSchema> schema,
+                        JSONObject configuredGroups, long typesSerial) {
   }
 
   public ServerSecurityDatabaseUser(final String databaseName, final String userName, final String[] groups) {
@@ -138,29 +159,19 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     if (denyAll)
       return false;
 
-    final boolean[][] currentMap = this.access.fileAccess();
+    final AccessSnapshot snapshot = accessForCurrentSchema();
+    final boolean[][] currentMap = snapshot.fileAccess();
     if (currentMap == null)
       return true;
 
-    if (fileId >= currentMap.length) {
-      // The file was just created but the security map has not been refreshed yet.
-      // Allow access (same as null-permissions default) — the map will be updated
-      // on the next schema operation. #5269: log at most once per fileId and at FINE, otherwise under write
-      // load this branch emitted the same INFO line on every access, rotating the container logs in seconds.
-      if (warnedNotRegisteredFiles.add(fileId))
-        LogManager.instance().log(this, Level.FINE,
-            "Requesting access to fileId %d which is not yet in security configuration (registeredFiles=%d), allowing by default",
-            fileId, currentMap.length);
-      return true;
-    }
-
-    final boolean[] permissions = currentMap[fileId];
+    final boolean[] permissions = fileId < currentMap.length ? currentMap[fileId] : fileNotInSnapshot(snapshot, fileId);
     final int index = access.ordinal();
     if (permissions != null) {
       if (index >= permissions.length)
         throw new ServerSecurityException("Attempt to access to a profiled resources while the security map was refreshing");
       return permissions[index];
     }
+    // A FILE NO TYPE OWNS OR INVOLVES (A BUCKET OF NO TYPE, AN INDEX FILE) IS RESTRICTED BY NO TYPE
     return true;
   }
 
@@ -169,13 +180,98 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     if (denyAll)
       return false;
 
-    final Map<String, boolean[]> currentMap = this.access.typeAccess();
+    final AccessSnapshot snapshot = accessForCurrentSchema();
+    final Map<String, boolean[]> currentMap = snapshot.typeAccess();
     if (currentMap == null)
       return true;
 
-    final boolean[] permissions = currentMap.get(typeName);
-    // Not (yet) in the map: same default-allow policy as requestAccessOnFile() for an unregistered file id.
-    return permissions == null || permissions[access.ordinal()];
+    final boolean[] known = currentMap.get(typeName);
+    final boolean[] permissions = known != null ? known : typeNotInSnapshot(snapshot, typeName);
+    return permissions[access.ordinal()];
+  }
+
+  /**
+   * The snapshot itself: it is never mutated, and a refresh or a schema change publishes another one. A principal denied everything
+   * answers none: it is denied whatever its snapshot says, and the one it starts from is shared with the other principals.
+   */
+  @Override
+  public Object getAccessState() {
+    return denyAll ? null : accessForCurrentSchema();
+  }
+
+  /**
+   * The current permission state, rebuilt first when the schema's types changed since it was built. The common case is
+   * one volatile read of the schema's serial and a comparison: no lock, no allocation. After a change, a principal pays
+   * one rebuild over the files and types of the database, on its next check.
+   */
+  private AccessSnapshot accessForCurrentSchema() {
+    final AccessSnapshot snapshot = this.access;
+    final WeakReference<LocalSchema> schemaRef = snapshot.schema();
+    if (schemaRef == null)
+      return snapshot;
+    final LocalSchema schema = schemaRef.get();
+    if (schema == null || schema.getTypesChangeSerial() == snapshot.typesSerial())
+      return snapshot;
+    return rebuildForSchemaChange(schema);
+  }
+
+  /**
+   * Rebuilds the per-type/per-bucket half for the current schema from the group definitions the published snapshot was
+   * built from, and publishes it. Under this object's monitor, as {@link #refresh} is, so it cannot interleave with a
+   * refresh: one that published in the meantime is the one rebuilt, and its newer group definitions are kept.
+   */
+  private synchronized AccessSnapshot rebuildForSchemaChange(final LocalSchema schema) {
+    final AccessSnapshot current = this.access;
+    if (current.typesSerial() == schema.getTypesChangeSerial() || current.configuredGroups() == null)
+      return current;
+    final AccessSnapshot rebuilt = withFileAccess(current, schema, current.configuredGroups());
+    this.access = rebuilt;
+    return rebuilt;
+  }
+
+  /**
+   * The access to a file id the snapshot has no slot for: a file created after the snapshot was built and before the
+   * schema change that made it was counted. Resolved from the type the live schema says involves the file, with the group
+   * definitions of the snapshot; {@code null} when no type does.
+   */
+  private boolean[] fileNotInSnapshot(final AccessSnapshot snapshot, final int fileId) {
+    final LocalSchema schema = snapshot.schema() != null ? snapshot.schema().get() : null;
+    final DocumentType type = schema != null ? schema.getInvolvedTypeByBucketId(fileId) : null;
+    if (type == null) {
+      // #5269: log at most once per fileId and at FINE, otherwise under write load this branch emitted the same INFO line
+      // on every access, rotating the container logs in seconds.
+      if (warnedNotRegisteredFiles.add(fileId))
+        LogManager.instance().log(this, Level.FINE,
+            "Requesting access to fileId %d which is not yet in security configuration (registeredFiles=%d), allowing by default",
+            fileId, snapshot.fileAccess().length);
+      return null;
+    }
+    return fileAccessOfType(type, fileId, snapshot.configuredGroups());
+  }
+
+  /**
+   * The access to a type name the snapshot has no entry for: a type created or renamed after the snapshot was built, an
+   * alias, or a name no type has yet (a type about to be created under it). Resolved from the group definitions of the
+   * snapshot, under the type's own name when the live schema knows the name, so the answer is the one the type will have
+   * once it is in the snapshot.
+   */
+  private boolean[] typeNotInSnapshot(final AccessSnapshot snapshot, final String typeName) {
+    String name = typeName;
+    final LocalSchema schema = snapshot.schema() != null ? snapshot.schema().get() : null;
+    if (schema != null) {
+      final DocumentType type = schema.getTypeOrNull(typeName);
+      if (type != null) {
+        name = type.getName();
+        final boolean[] permissions = snapshot.typeAccess().get(name);
+        if (permissions != null)
+          return permissions;
+      }
+    }
+    final JSONObject configuredGroups = snapshot.configuredGroups();
+    if (configuredGroups == null)
+      return ALL_ACCESS;
+    final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
+    return resolveTypeAccess(name, configuredGroups, defaultGroupTypes, defaultGroupTypes.getJSONObject(SecurityManager.ANY));
   }
 
   /**
@@ -211,17 +307,24 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     final boolean[] newDatabaseAccessMap = new boolean[DATABASE_ACCESS.values().length];
 
     if (configuredGroups == null)
-      return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), -1, -1);
+      return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), -1, -1, current.schema(),
+          current.configuredGroups(), current.typesSerial());
 
-    JSONArray access = null;
+    // TRUE AS SOON AS ONE GROUP OF THE USER SAYS WHAT IT GRANTS, EVEN NOTHING ("access": []): THE DEFAULT GROUP IS THEN LEFT OUT
+    boolean anyGroupDefinesAccess = false;
     for (final String groupName : groups) {
       if (!configuredGroups.has(groupName))
         // GROUP NOT DEFINED
         continue;
 
       final JSONObject group = configuredGroups.getJSONObject(groupName);
-      if (group.has("access"))
-        access = group.getJSONArray("access");
+      if (group.has("access")) {
+        // THE DATABASE-LEVEL ACCESS OF ALL THE GROUPS OF THE USER ADDS UP, AS THE PER-TYPE ACCESS DOES, WHATEVER THE ORDER
+        // OF THE GROUPS: KEEPING ONLY THE LAST GROUP'S ARRAY TOOK UPDATESCHEMA AWAY FROM A USER IN ["admin", "readonly"]
+        // AND NOT FROM ONE IN ["readonly", "admin"] (ISSUE #14437)
+        anyGroupDefinesAccess = true;
+        grantDatabaseAccess(newDatabaseAccessMap, group.getJSONArray("access"));
+      }
 
       if (group.has("resultSetLimit")) {
         final long value = group.getLong("resultSetLimit");
@@ -238,11 +341,11 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       }
     }
 
-    if (access == null && configuredGroups.has(SecurityManager.ANY)) {
+    if (!anyGroupDefinesAccess && configuredGroups.has(SecurityManager.ANY)) {
       // NOT FOUND, GET DEFAULT GROUP ACCESS
       final JSONObject defaultGroup = configuredGroups.getJSONObject(SecurityManager.ANY);
       if (defaultGroup.has("access"))
-        access = defaultGroup.getJSONArray("access");
+        grantDatabaseAccess(newDatabaseAccessMap, defaultGroup.getJSONArray("access"));
 
       if (defaultGroup.has("resultSetLimit")) {
         final long value = defaultGroup.getLong("resultSetLimit");
@@ -259,51 +362,81 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       }
     }
 
-    if (access != null) {
-      // UPDATE THE ARRAY WITH LATEST CONFIGURATION
-      for (int i = 0; i < access.length(); i++)
-        newDatabaseAccessMap[DATABASE_ACCESS.getByName(access.getString(i)).ordinal()] = true;
-    }
-
     return new AccessSnapshot(newDatabaseAccessMap, current.fileAccess(), current.typeAccess(), resultSetLimit,
-        readTimeout);
+        readTimeout, current.schema(), current.configuredGroups(), current.typesSerial());
+  }
+
+  /**
+   * Turns on, in {@code databaseAccessMap}, every database-level access {@code access} names. It only ever adds, so
+   * calling it once per group of the user yields the union of what the groups grant, whatever their order.
+   */
+  private void grantDatabaseAccess(final boolean[] databaseAccessMap, final JSONArray access) {
+    for (int i = 0; i < access.length(); i++) {
+      // A NAME THE ENGINE DOES NOT KNOW GRANTS NOTHING: the group can also come from a hand-edited
+      // server-groups.json, so the lookup here has no answer for a name that is not one of ours, and the
+      // request that asked for the access used to die with a NullPointerException instead of being denied
+      // (issue #14077). The same holds for an element that is not a string at all, which getString() refuses with
+      // an exception. The route that creates a group refuses both before they are stored; here the safe direction
+      // is to deny, and to say so in the log, because a group that silently grants nothing is hard to diagnose.
+      final Object name = access.get(i);
+      final DATABASE_ACCESS value = name instanceof final String string ? DATABASE_ACCESS.getByName(string) : null;
+      if (value == null) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Ignoring unknown database access '%s' in the groups of user '%s' on database '%s': it grants nothing", name,
+            userName, databaseName);
+        continue;
+      }
+      databaseAccessMap[value.ordinal()] = true;
+    }
   }
 
   public synchronized void updateFileAccess(final DatabaseInternal database, final JSONObject configuredGroups) {
     this.access = withFileAccess(this.access, database, configuredGroups);
   }
 
-  /**
-   * Returns {@code current} with its per-bucket and per-type maps rebuilt from {@code configuredGroups},
-   * leaving the database-level half as it was. Pure, for the same reason as
-   * {@link #withDatabaseConfiguration}.
-   */
   private AccessSnapshot withFileAccess(final AccessSnapshot current, final DatabaseInternal database,
       final JSONObject configuredGroups) {
     if (configuredGroups == null)
       return current;
+    final Schema schema = database.getSchema();
+    return withFileAccess(current, schema, database.getFileManager(), schema.getEmbedded(), configuredGroups);
+  }
 
-    final List<ComponentFile> files = database.getFileManager().getFiles();
+  private AccessSnapshot withFileAccess(final AccessSnapshot current, final LocalSchema schema,
+      final JSONObject configuredGroups) {
+    return withFileAccess(current, schema, ((DatabaseInternal) schema.getDatabase()).getFileManager(), schema,
+        configuredGroups);
+  }
+
+  /**
+   * Returns {@code current} with its per-bucket and per-type maps rebuilt from {@code configuredGroups},
+   * leaving the database-level half as it was. Pure, for the same reason as
+   * {@link #withDatabaseConfiguration}.
+   *
+   * @param changes the schema whose types change serial the result is checked against, {@code null} for none
+   */
+  private AccessSnapshot withFileAccess(final AccessSnapshot current, final Schema schema, final FileManager fileManager,
+      final LocalSchema changes, final JSONObject configuredGroups) {
+    if (configuredGroups == null)
+      return current;
+
+    // READ BEFORE THE MAPS: A CHANGE MADE WHILE THEY ARE BUILT MOVES THE SERIAL PAST THIS VALUE AND THE NEXT CHECK REBUILDS
+    final long typesSerial = changes != null ? changes.getTypesChangeSerial() : -1;
+
+    final List<ComponentFile> files = fileManager.getFiles();
 
     // WORK ON A COPY AND SWAP IT AT THE END
     final boolean[][] newFileAccessMap = new boolean[files.size()][];
 
-    final JSONObject defaultGroup = configuredGroups.has(SecurityManager.ANY) ?
-        configuredGroups.getJSONObject(SecurityManager.ANY) :
-        NO_ACCESS_GROUP;
-
-    final JSONObject defaultGroupTypes = defaultGroup.getJSONObject("types");
-    final JSONObject defaultType = defaultGroupTypes.getJSONObject(SecurityManager.ANY);
+    final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
+    final JSONObject defaultType = defaultTypeOf(defaultGroupTypes);
 
     for (int i = 0; i < newFileAccessMap.length; ++i) {
-      final DocumentType type = database.getSchema().getInvolvedTypeByBucketId(i);
+      final DocumentType type = schema.getInvolvedTypeByBucketId(i);
       if (type == null)
         continue;
 
-      final boolean[] typeAccess = resolveTypeAccess(type.getName(), configuredGroups, defaultGroupTypes, defaultType);
-      newFileAccessMap[i] = type instanceof LocalDocumentType localType && localType.isExternalBucket(i) ?
-          externalBucketAccess(typeAccess) :
-          typeAccess;
+      newFileAccessMap[i] = fileAccessOfType(type, i, configuredGroups, defaultGroupTypes, defaultType);
     }
 
     // #5269: the refreshed map may now cover files previously reported as missing; reset the throttle so a genuinely
@@ -315,11 +448,50 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     // just bucket-less ones, so requestAccessOnType() stays consistent with requestAccessOnFile() for a type that
     // does have buckets too.
     final Map<String, boolean[]> newTypeAccessMap = new HashMap<>();
-    for (final DocumentType type : database.getSchema().getTypes())
+    for (final DocumentType type : schema.getTypes())
       newTypeAccessMap.put(type.getName(), resolveTypeAccess(type.getName(), configuredGroups, defaultGroupTypes, defaultType));
 
+    final WeakReference<LocalSchema> schemaRef;
+    if (changes == null)
+      schemaRef = null;
+    else if (current.schema() != null && current.schema().get() == changes)
+      schemaRef = current.schema();
+    else
+      schemaRef = new WeakReference<>(changes);
     return new AccessSnapshot(current.databaseAccess(), newFileAccessMap, newTypeAccessMap, current.resultSetLimit(),
-        current.readTimeout());
+        current.readTimeout(), schemaRef, configuredGroups, typesSerial);
+  }
+
+  /**
+   * The {@code "types"} of the configuration's default group, or of a group granting nothing when it has none: no default
+   * group, or a default group whose {@code types} is missing or is not an object (issue #14594).
+   */
+  private static JSONObject defaultGroupTypes(final JSONObject configuredGroups) {
+    return configuredGroups.opt(SecurityManager.ANY) instanceof final JSONObject defaultGroup
+        && defaultGroup.opt("types") instanceof final JSONObject types ? types : NO_ACCESS_TYPES;
+  }
+
+  /**
+   * The default type of the default group, or a type granting nothing when the group has none. A default group that names
+   * only some types, or no type at all, is a group that grants nothing on the others: reading the missing entry used to
+   * fail every request of every user of the database (issue #14594).
+   */
+  private static JSONObject defaultTypeOf(final JSONObject defaultGroupTypes) {
+    return defaultGroupTypes.opt(SecurityManager.ANY) instanceof final JSONObject defaultType ? defaultType : NO_ACCESS_TYPE;
+  }
+
+  private boolean[] fileAccessOfType(final DocumentType type, final int fileId, final JSONObject configuredGroups) {
+    final JSONObject defaultGroupTypes = defaultGroupTypes(configuredGroups);
+    return fileAccessOfType(type, fileId, configuredGroups, defaultGroupTypes, defaultTypeOf(defaultGroupTypes));
+  }
+
+  /** The access array of the file {@code fileId} that {@code type} owns or involves. */
+  private boolean[] fileAccessOfType(final DocumentType type, final int fileId, final JSONObject configuredGroups,
+      final JSONObject defaultGroupTypes, final JSONObject defaultType) {
+    final boolean[] typeAccess = resolveTypeAccess(type.getName(), configuredGroups, defaultGroupTypes, defaultType);
+    return type instanceof LocalDocumentType localType && localType.isExternalBucket(fileId) ?
+        externalBucketAccess(typeAccess) :
+        typeAccess;
   }
 
   /**
@@ -341,14 +513,17 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       if (!group.has("types"))
         continue;
 
-      final JSONObject types = group.getJSONObject("types");
+      if (!(group.get("types") instanceof final JSONObject types)) {
+        // NOT A SET OF TYPES AT ALL: THE GROUP DEFINES NONE
+        warnUnreadableType(groupName, SecurityManager.ANY, "its 'types' is not a JSON object");
+        continue;
+      }
 
-      JSONObject groupType = types.has(typeName) ? types.getJSONObject(typeName) : null;
-      if (groupType == null)
-        // GET DEFAULT TYPE FOR THE GROUP IF ANY
-        groupType = types.has(SecurityManager.ANY) ? types.getJSONObject(SecurityManager.ANY) : null;
-
-      if (groupType == null)
+      // THE TYPE, OR THE DEFAULT TYPE FOR THE GROUP IF ANY. Chosen by the key and not by what it holds: an entry that
+      // cannot be read is still the group's word on the type, so it grants nothing instead of handing the type to the
+      // group's default entry, which may grant more
+      final String entryName = types.has(typeName) ? typeName : types.has(SecurityManager.ANY) ? SecurityManager.ANY : null;
+      if (entryName == null)
         continue;
 
       if (access == null)
@@ -356,22 +531,19 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         access = new boolean[] { false, false, false, false };
 
       // APPLY THE FOUND TYPE FROM THE FOUND GROUP
-      updateAccessArray(access, groupType.getJSONArray("access"));
+      updateAccessArray(access, types.get(entryName), groupName, entryName);
     }
 
     if (access == null) {
       // NO GROUP+TYPE FOUND, APPLY SETTINGS FROM DEFAULT GROUP/TYPE
       access = new boolean[] { false, false, false, false };
 
-      final JSONObject t;
-      if (defaultGroupTypes.has(typeName)) {
+      if (defaultGroupTypes.has(typeName))
         // APPLY THE FOUND TYPE FROM DEFAULT GROUP
-        t = defaultGroupTypes.getJSONObject(typeName);
-      } else
+        updateAccessArray(access, defaultGroupTypes.get(typeName), SecurityManager.ANY, typeName);
+      else
         // APPLY DEFAULT TYPE FROM DEFAULT GROUP
-        t = defaultType;
-
-      updateAccessArray(access, t.getJSONArray("access"));
+        updateAccessArray(access, defaultType, SecurityManager.ANY, SecurityManager.ANY);
     }
 
     return access;
@@ -397,9 +569,32 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
     return access;
   }
 
-  private static boolean[] updateAccessArray(final boolean[] array, final JSONArray access) {
+  /**
+   * Grants in {@code array} the record-level accesses the type entry {@code typeEntry} of the group {@code groupName} lists.
+   * <p>
+   * WHAT CANNOT BE READ GRANTS NOTHING (issue #14594): an entry that is not an object, an entry with no {@code access} list
+   * or with one that is not a list, an element that is not one of the four names. The routes that store a group or an API
+   * token refuse all of them (see {@link SecurityDefinitionCheck}), but the document also comes from a hand-edited
+   * {@code server-groups.json}, from a release that did not check it and from replication, and reading it with the
+   * throwing getters failed every request of every member of the group - on every type, not only on the one the entry
+   * names. Denying is the safe direction, and it is said in the log because a group that silently grants nothing is hard
+   * to diagnose. The database-level list is read the same way (issue #14077).
+   */
+  private void updateAccessArray(final boolean[] array, final Object typeEntry, final String groupName, final String typeName) {
+    if (!(typeEntry instanceof final JSONObject type)) {
+      warnUnreadableType(groupName, typeName, "it is not a JSON object");
+      return;
+    }
+
+    if (!(type.opt("access") instanceof final JSONArray access)) {
+      warnUnreadableType(groupName, typeName, "it has no 'access' list");
+      return;
+    }
+
     for (int i = 0; i < access.length(); i++) {
-      switch (access.getString(i)) {
+      // NOT getString(): it refuses a JSON object or a null with an exception
+      final Object name = access.get(i);
+      switch (name instanceof final String string ? string : "") {
       case "createRecord":
         array[0] = true;
         break;
@@ -412,8 +607,16 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
       case "deleteRecord":
         array[3] = true;
         break;
+      default:
+        warnUnreadableType(groupName, typeName, "its 'access' list holds '" + name + "', which is not a record access");
       }
     }
-    return array;
+  }
+
+  private void warnUnreadableType(final String groupName, final String typeName, final String reason) {
+    if (warnedUnreadableTypes.add(groupName + "/" + typeName))
+      LogManager.instance().log(this, Level.WARNING,
+          "Ignoring the type '%s' of group '%s' for user '%s' on database '%s': %s. It grants nothing", typeName, groupName,
+          userName, databaseName, reason);
   }
 }

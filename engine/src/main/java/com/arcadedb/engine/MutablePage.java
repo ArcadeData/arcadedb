@@ -98,6 +98,10 @@ public class MutablePage extends BasePage implements TrackableContent {
   // flight), so it checks the flag under the page's I/O lock and skips the write: written after the synchronous image, it
   // would revert the page on disk. Volatile because it is written by the committer and read by the flush thread.
   private volatile     boolean supersededOnDisk           = false;
+  // #15919: set on the indexed copy of a page when a copy of it, this one or an older one, could be neither written nor registered
+  // as a failed flush: until this one reaches the file, the file misses a committed image whose transaction is otherwise on disk.
+  // A flag, since recording it anywhere else could fail for the same reason, a starved heap.
+  private volatile     boolean missingFromFile            = false;
   // #9483: whether EVERY write this transaction made to the page was a hole-free one (see beginPackedWrite), so the
   // commit may skip the proof that the page has no hole. Same single-owner contract as the fields above. The sticky
   // flag is the dangerous direction, which is why it is opt-IN: a write is presumed to be able to leave a hole until its
@@ -173,7 +177,16 @@ public class MutablePage extends BasePage implements TrackableContent {
   }
 
   public MutablePage(final PageId pageId, final int size) {
-    this(pageId, size, new byte[size], 0, 0);
+    this(pageId, size, 0);
+  }
+
+  /**
+   * A zero-filled page written over an image of version {@code version} that is still in the file, for a writer that reuses a
+   * page number it gave up (issue #14462: an LSM compaction round rolled back, whose pages the next round writes again). A
+   * page made at version 0 there is refused by the version check as a concurrent modification.
+   */
+  public MutablePage(final PageId pageId, final int size, final int version) {
+    this(pageId, size, new byte[size], version, 0);
     // A zero-filled page holds no record, so it has no hole: formatting it is not a write that could leave one.
     final boolean previous = beginPackedWrite();
     try {
@@ -422,6 +435,15 @@ public class MutablePage extends BasePage implements TrackableContent {
 
   boolean isSupersededOnDisk() {
     return supersededOnDisk;
+  }
+
+  /** #15919: the file misses a committed image of this page, and may never get it. */
+  void markMissingFromFile() {
+    this.missingFromFile = true;
+  }
+
+  boolean isMissingFromFile() {
+    return missingFromFile;
   }
 
   public void updateMetadata() {

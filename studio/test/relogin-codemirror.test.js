@@ -68,6 +68,8 @@ test("re-login never stacks more than one CodeMirror editor wrapper", () => {
         _wrapper: wrapper,
         addKeyMap: function () {},
         on: function () {},
+        state: {},
+        getInputField: function () { return { setAttribute: function () {} }; },
         refresh: function () {},
         toTextArea: function () {
           const idx = wrappers.indexOf(this._wrapper);
@@ -88,6 +90,8 @@ test("re-login never stacks more than one CodeMirror editor wrapper", () => {
 
   eval(extractFn(html, "getEditorMode"));
   eval(extractFn(html, "renderCodeEditor"));
+  eval(extractFn(html, "installEditorFocusRelease"));
+  eval(extractFn(html, "editorFocusReleaseKeydown"));
 
   // First page load with a stored session.
   renderCodeEditor();
