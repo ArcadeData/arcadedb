@@ -97,6 +97,13 @@ public final class FailPoints {
   public static final String TRUNCATE_BEFORE_CLAIM               = "truncate.beforeClaim";
   /** A type rename has passed the checks made before its frame and is about to open the frame that moves its files (issue #14339). */
   public static final String TYPE_RENAME_BEFORE_FRAME            = "type.renameBeforeFrame";
+  /**
+   * A file moved under another name, once per file: a component file, or the sealed file of a TIMESERIES shard (issue #15775). The
+   * schema on disk still names it by the old one.
+   */
+  public static final String TYPE_RENAME_AFTER_FILE_MOVED        = "type.renameAfterFileMoved";
+  /** Every file of a type rename moved, and the schema that names them anew is about to be saved (issue #15775). */
+  public static final String TYPE_RENAME_BEFORE_SAVE             = "type.renameBeforeSave";
 
   /**
    * A sorted index build has published its index and is about to remove its spill workspace and cleanup manifest (issue #14339).

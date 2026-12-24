@@ -84,7 +84,8 @@ public class BinaryTypes {
   public final static byte TYPE_ARRAY_OF_FLOATS   = 26; // @SINCE 23.6.1
   public final static byte TYPE_ARRAY_OF_DOUBLES  = 27; // @SINCE 23.6.1
   public final static byte TYPE_COMPRESSED_GEOMETRY = 28; // @SINCE 26.2.1 - Binary geometry storage (Point, Circle, Rectangle, etc.)
-  public final static byte TYPE_EXTERNAL                 = 29; // @SINCE 26.5.1 - Property value stored uncompressed in a paired external bucket. Followed by [bucketIdVarint][positionVarint].
+  public final static byte TYPE_EXTERNAL                 = 29; // @SINCE 26.5.1 - Property value stored uncompressed in a paired external bucket. Followed by [bucketIdVarint][positionVarint] and, since 27.1.1, by [EXTERNAL_FINGERPRINT_MARKER][8-byte fingerprint of the blob], which older versions skip (#15897).
+  public final static byte EXTERNAL_FINGERPRINT_MARKER   = -1; // @SINCE 27.1.1 - Not a type, and never to be one: after the pointer of an EXTERNAL value comes the type byte of the next property, or the end of the record, unless the fingerprint is there.
   public final static byte TYPE_EXTERNAL_COMPRESSED_FAST = 30; // @SINCE 26.5.1 - Same as TYPE_EXTERNAL but the value bytes in the external blob are LZ4-fast-compressed; the type byte is the dispatcher (no per-blob algo marker needed).
   public final static byte TYPE_OFFSET_TIME              = 32; // @SINCE 26.10.2 - OffsetTime: nanoOfDay, offsetSeconds (Cypher time())
   public final static byte TYPE_LOCAL_TIME               = 33; // @SINCE 26.10.2 - LocalTime: nanoOfDay (Cypher localtime())

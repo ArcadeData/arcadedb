@@ -224,6 +224,13 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
       schema.saveConfiguration();
   }
 
+  /** The stripe pool is named after the type as it is, not after its encoded name as the other buckets are (issue #15871). */
+  @Override
+  protected String renamedComponentName(final String componentName, final String oldName, final String newName) {
+    final int slot = StripedEdgeList.stripeSlotOf(oldName, componentName);
+    return slot > -1 ? StripedEdgeList.stripeBucketName(newName, slot) : super.renamedComponentName(componentName, oldName, newName);
+  }
+
   private void checkStripePoolRenameTargets(final String oldName, final String newName) {
     final Bucket[] pool = getSuperNodeStripePool(oldName);
     for (int slot = 0; slot < pool.length; slot++) {

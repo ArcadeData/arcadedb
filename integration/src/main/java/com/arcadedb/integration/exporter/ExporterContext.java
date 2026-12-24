@@ -37,7 +37,8 @@ public class ExporterContext {
    * <p>
    * Reported, never fatal, and apart from {@link #skippedRecords}: nothing went wrong with the record, the file is consistent
    * without it, and the edge was not there when the vertices were walked. The same count holds the edges whose vertex a type filter
-   * left out, for the same reason: the file would name a vertex it does not hold.
+   * left out, for the same reason: the file would name a vertex it does not hold. So does it hold the edges {@code includeRecords}
+   * names without one of their vertices, when it names a vertex at all (issue #15117).
    */
   public final AtomicLong skippedEdges = new AtomicLong();
   /**
