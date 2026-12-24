@@ -214,10 +214,7 @@ public class JSONArray implements Iterable<Object> {
     for (int i = 0; i < size; i++) {
       final JsonElement element = array.get(i);
       try {
-        final long value = JSONObject.toLong(numberOf(element));
-        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE)
-          throw new NumberFormatException("The number is outside the int range");
-        result.add((int) value);
+        result.add(JSONObject.toInt(numberOf(element)));
       } catch (final NumberFormatException e) {
         throw typeError(i, "int", element, e);
       }
@@ -293,11 +290,19 @@ public class JSONArray implements Iterable<Object> {
   /**
    * Returns the integer value at the given position.
    *
-   * @throws JSONException if the position is out of range, the value is null or it is not a number.
+   * @throws JSONException if the position is out of range, the value is null, it is not a number or it is a number outside the
+   *                       {@code int} range.
    */
   public int getInt(final int i) {
     final JsonElement value = getNotNullElement(i);
     try {
+      // A number outside the int range is refused rather than read as its low 32 bits, as JSONObject.getInt() does (issue #14431)
+      // An array of one element is read as that element, as getAsInt() below does: the number inside is held to the same range
+      JsonElement number = value;
+      while (number instanceof JsonArray nested && nested.size() == 1)
+        number = nested.get(0);
+      if (number instanceof JsonPrimitive primitive && primitive.isNumber())
+        return JSONObject.toInt(primitive.getAsNumber());
       return value.getAsInt();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "int", value, e);
