@@ -305,7 +305,8 @@ public class MCPToolUtils {
    * a combination, a {@link JSONException} for a member of the wrong shape - is a statement about the request and not engine
    * text. The wrapper sits at the one place that calls them, so the shared code does not have to know about MCP. Do NOT wrap
    * a call that reads the schema or runs a query: the text that raises is the engine's, which production mode conceals (issue
-   * #8749).
+   * #8749). The one check that reads the schema and is wrapped all the same, {@code VectorLeg.validateQueryAgainstIndex}, is
+   * written for it: it raises a single refusal, which names no schema object (issue #15496).
    */
   public static void validateArguments(final Runnable validator) {
     try {
@@ -325,13 +326,16 @@ public class MCPToolUtils {
       final String variable, final String typeName, final JSONObject matchKeys, final String paramPrefix) {
     cypher.append("MERGE (").append(variable).append(':')
         .append(quoteIdentifier("type name", typeName)).append(" {");
+    // The values as Java objects, a list as a List: a JSONArray bound as it is never equals the list a property holds, so a
+    // match key that is a list found no node and every call created another one
+    final Map<String, Object> keyValues = matchKeys.toMap();
     int i = 0;
-    for (final String key : matchKeys.keySet()) {
+    for (final Map.Entry<String, Object> entry : keyValues.entrySet()) {
       if (i > 0)
         cypher.append(", ");
       final String p = paramPrefix + i;
-      cypher.append(quoteIdentifier("match key", key)).append(": $").append(p);
-      params.put(p, matchKeys.get(key));
+      cypher.append(quoteIdentifier("match key", entry.getKey())).append(": $").append(p);
+      params.put(p, entry.getValue());
       i++;
     }
     cypher.append("})");

@@ -20,9 +20,11 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -93,25 +95,38 @@ public class AllReduceExpression implements Expression {
     // its own that binds the accumulator only
     final VariableOverlayResult iterResult = new VariableOverlayResult(result, iteratorVariable, accumulatorVariable);
     VariableOverlayResult nullItemResult = null;
-    for (final Object item : iterable) {
-      final VariableOverlayResult row;
-      if (item != null)
-        row = iterResult.bind(item, accumulator);
-      else {
-        if (nullItemResult == null)
-          nullItemResult = new VariableOverlayResult(result, null, accumulatorVariable);
-        row = nullItemResult.bindSecond(accumulator);
+    // The walk of one list is inside one row, past every check between rows: the statement's deadline and its termination are asked
+    // here too. The check at the first element keeps a list nested in another one answerable as well, whatever its length
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    int walked = 0;
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "allReduce()");
+    try {
+      limit.hold(accumulator);
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        final VariableOverlayResult row;
+        if (item != null)
+          row = iterResult.bind(item, accumulator);
+        else {
+          if (nullItemResult == null)
+            nullItemResult = new VariableOverlayResult(result, null, accumulatorVariable);
+          row = nullItemResult.bindSecond(accumulator);
+        }
+
+        // Evaluate the reduce expression to update accumulator
+        accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, row, context);
+
+        limit.hold(accumulator);
+
+        // Check predicate with new accumulator value
+        final Object predicateCheck = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(predicateExpression,
+            row.bindSecond(accumulator), context);
+
+        if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(predicateCheck)))
+          return false;
       }
-
-      // Evaluate the reduce expression to update accumulator
-      accumulator = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(reduceExpression, row, context);
-
-      // Check predicate with new accumulator value
-      final Object predicateCheck = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(predicateExpression,
-          row.bindSecond(accumulator), context);
-
-      if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(predicateCheck)))
-        return false;
+    } finally {
+      limit.release();
     }
 
     return true;

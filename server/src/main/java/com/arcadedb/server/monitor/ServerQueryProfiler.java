@@ -27,7 +27,10 @@ import com.arcadedb.utility.DateUtils;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +38,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
@@ -362,7 +366,7 @@ public class ServerQueryProfiler {
       final ProfiledQueryEntry entry = entries.get(i);
       if (entry == null)
         continue;
-      final String key = entry.database + "|" + entry.language + "|" + normalizeQuery(entry.queryText);
+      final String key = entry.database + "|" + entry.language + "|" + entry.groupingKey();
       groups.computeIfAbsent(key, k -> new ArrayList<>()).add(entry);
     }
 
@@ -423,18 +427,10 @@ public class ServerQueryProfiler {
   private JSONArray aggregateSteps(final List<ProfiledQueryEntry> entries) {
     final Map<String, List<Long>> stepCosts = new HashMap<>();
 
-    for (final ProfiledQueryEntry entry : entries) {
-      if (entry.executionPlan == null)
-        continue;
-
-      // Extract steps from execution plan
-      if (entry.executionPlan.has("steps")) {
-        final Object stepsObj = entry.executionPlan.get("steps");
-        if (stepsObj instanceof JSONArray stepsArray) {
-          extractStepCosts(stepsArray, stepCosts);
-        }
-      }
-    }
+    // The steps were read from the plan when the query was recorded (see ProfiledQueryEntry)
+    for (final ProfiledQueryEntry entry : entries)
+      for (int i = 0; i < entry.stepNames.length; i++)
+        stepCosts.computeIfAbsent(entry.stepNames[i], k -> new ArrayList<>()).add(entry.stepCosts[i]);
 
     final JSONArray result = new JSONArray();
     for (final Map.Entry<String, List<Long>> stepEntry : stepCosts.entrySet()) {
@@ -472,30 +468,6 @@ public class ServerQueryProfiler {
     return result;
   }
 
-  private void extractStepCosts(final JSONArray stepsArray, final Map<String, List<Long>> stepCosts) {
-    for (int i = 0; i < stepsArray.length(); i++) {
-      final JSONObject step = stepsArray.getJSONObject(i);
-      final String rawName = step.getString("name", "unknown");
-      final String name = rawName.isBlank() ? "unknown" : rawName;
-      // Default to the same -1 the engine uses for "not calculated", so a plan that omits the field is classified
-      // as untimed rather than as a step that measurably took no time at all.
-      //
-      // "cost" is the step's SELF cost and never the subtree roll-up: the roll-up travels as "totalCost" and is
-      // deliberately not read here. Reading it while also recursing into the children it already contains charged
-      // the same nanoseconds to both the container and the step that actually timed them, so a plain type scan
-      // showed up twice and the per-step totals added up to more than the Engine total (issue #7329).
-      final long cost = step.getLong("cost", -1);
-      stepCosts.computeIfAbsent(name, k -> new ArrayList<>()).add(cost);
-
-      // Recurse into sub-steps
-      if (step.has("subSteps")) {
-        final Object sub = step.get("subSteps");
-        if (sub instanceof JSONArray subArray)
-          extractStepCosts(subArray, stepCosts);
-      }
-    }
-  }
-
   private JSONObject captureDatabaseStats() {
     final JSONObject dbStats = new JSONObject();
     try {
@@ -522,9 +494,20 @@ public class ServerQueryProfiler {
         if (!dir.mkdirs())
           return;
 
+      // The name has a resolution of one second, and a run is never allowed to replace another one: two runs stopped within the
+      // same second (a script that profiles one statement after the other) get a sequence number after the timestamp
       final String timestamp = LocalDateTime.now().format(DateUtils.FILE_NAME_TIMESTAMP_SECONDS);
-      final File file = new File(dir, "profiler-run-" + timestamp + ".json");
-      Files.writeString(file.toPath(), results.toString(2));
+      final byte[] content = results.toString(2).getBytes(StandardCharsets.UTF_8);
+      File file;
+      for (int sequence = 0; ; sequence++) {
+        file = new File(dir, runFileName(timestamp, sequence));
+        try {
+          Files.write(file.toPath(), content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+          break;
+        } catch (final FileAlreadyExistsException e) {
+          // TAKEN BY AN EARLIER RUN OF THE SAME SECOND: TRY THE NEXT SEQUENCE
+        }
+      }
 
       // Enforce retention
       cleanOldFiles(dir);
@@ -533,6 +516,19 @@ public class ServerQueryProfiler {
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Error saving profiler results to disk", e);
     }
+  }
+
+  /**
+   * The name of the run saved at {@code timestamp} with the given sequence within that second (issue #15050): the first run
+   * of a second has none, the next ones {@code _001}, {@code _002}, ... A run of one second can share its modification
+   * time with the others on a filesystem with a coarse one, and {@link #listSavedRuns()} and {@link #cleanOldFiles(File)}
+   * break that tie by name, so each name must sort after the one saved before it: '_' sorts after the '.' of the unsuffixed
+   * name, and the zero padding puts the tenth after the ninth.
+   */
+  static String runFileName(final String timestamp, final int sequence) {
+    if (sequence == 0)
+      return "profiler-run-" + timestamp + ".json";
+    return "profiler-run-" + timestamp + "_" + String.format(Locale.ROOT, "%03d", sequence) + ".json";
   }
 
   static void cleanOldFiles(final File dir) {

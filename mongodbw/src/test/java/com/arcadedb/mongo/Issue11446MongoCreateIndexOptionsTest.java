@@ -131,7 +131,7 @@ class Issue11446MongoCreateIndexOptionsTest extends BaseMongoServerTest {
 
     assertThat(reply.get("ok")).isEqualTo(1.0);
     // a unique index is built on the derived key of its fields (issue #12073)
-    assertThat(serverDatabase().getSchema().getType("supported").getIndexByProperties(MongoKeys.propertyOf(new String[] { "k" })).isUnique())
+    assertThat(serverDatabase().getSchema().getType("supported").getIndexByProperties(MongoKeys.multikeyIndexPropertyOf(new String[] { "k" })).isUnique())
         .isTrue();
   }
 

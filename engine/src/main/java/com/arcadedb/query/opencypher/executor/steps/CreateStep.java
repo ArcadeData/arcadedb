@@ -24,7 +24,10 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -37,9 +40,11 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.*;
@@ -72,6 +77,11 @@ public class CreateStep extends AbstractExecutionStep {
   // The items of the SET clause that follows this CREATE and that this step writes with the node they name, by node
   // variable (issue #8735); null when no SET was absorbed
   private       Map<String, List<SetClause.SetItem>> absorbedSetItems;
+  // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
+  // the first creation
+  private       CreatedReadonlyRecords               createdRecords;
+  // The deadline and the termination of the statement, asked for a row that is dropped; resolved on the first one
+  private       WorkGuard                            droppedRowGuard;
 
   // Detailed profiling metrics
   private long vertexCreationTime = 0;
@@ -118,7 +128,8 @@ public class CreateStep extends AbstractExecutionStep {
           created.add(pattern.getRelationship(i).getVariable());
     }
 
-    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created))
+    // A label is not folded into a CREATE, whose own pattern can name it: MERGE only (issue #13481)
+    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, false))
       return false;
 
     final Map<String, List<SetClause.SetItem>> byVariable = new HashMap<>();
@@ -222,7 +233,8 @@ public class CreateStep extends AbstractExecutionStep {
                 }
 
                 final Result createdResult = createPatterns(inputResult);
-                buffer.add(createdResult);
+                if (createdResult != null)
+                  buffer.add(createdResult);
               } finally {
                 if (context.isProfiling())
                   cost += System.nanoTime() - begin;
@@ -242,7 +254,8 @@ public class CreateStep extends AbstractExecutionStep {
                 rowCount++;
 
               final Result createdResult = createPatterns(null);
-              buffer.add(createdResult);
+              if (createdResult != null)
+                buffer.add(createdResult);
               createdStandalone = true;
             } finally {
               if (context.isProfiling())
@@ -261,11 +274,23 @@ public class CreateStep extends AbstractExecutionStep {
   }
 
   /**
+   * Points the row at the live copy of every node or relationship a label write replaced since the row was read (the write
+   * rewrites the record under the type of its new label set and deletes the original). The rows reach this step in batches,
+   * so a label write of a later row can replace a record an earlier row of the batch holds (issue #13881). Free while the
+   * statement replaced nothing.
+   */
+  private void redirectToLiveRecords(final ResultInternal row) {
+    final LabelReplacements replacements = LabelReplacements.existing(context);
+    if (replacements != null)
+      replacements.redirect(row);
+  }
+
+  /**
    * Creates vertices and edges according to the path patterns.
    * Uses database.transaction() to get automatic retry on MVCC conflicts.
    *
    * @param inputResult input result from previous step (may be null for standalone CREATE)
-   * @return result containing all created elements
+   * @return result containing all created elements, or null when the row is dropped (see {@link #createPaths})
    */
   private Result createPatterns(final Result inputResult) {
     final Database database = context.getDatabase();
@@ -287,13 +312,9 @@ public class CreateStep extends AbstractExecutionStep {
           result.setProperty(prop, inputResult.getProperty(prop));
         }
       }
+      redirectToLiveRecords(result);
 
-      // Create each path pattern
-      for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-        createPath(pathPattern, result);
-      }
-
-      resultRef.set(result);
+      resultRef.set(createPaths(result) ? result : null);
     }, true);
 
     return resultRef.get();
@@ -328,17 +349,20 @@ public class CreateStep extends AbstractExecutionStep {
             result.setProperty(prop, inputResult.getProperty(prop));
           }
         }
+        redirectToLiveRecords(result);
 
-        // Create each path pattern
-        for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-          createPath(pathPattern, result);
-        }
-
-        createdResults.add(result);
+        if (createPaths(result))
+          createdResults.add(result);
       }
     }, true);
 
     return createdResults;
+  }
+
+  private CreatedReadonlyRecords createdRecords() {
+    if (createdRecords == null)
+      createdRecords = CreatedReadonlyRecords.of(context);
+    return createdRecords;
   }
 
   /**
@@ -348,20 +372,51 @@ public class CreateStep extends AbstractExecutionStep {
    * the statement's business until the statement ends - a {@code SET} of the same statement may be what supplies
    * the property (issue #7945). See {@link DeferredExistenceChecks#patternCreate}.
    */
-  private void createPath(final PathPattern pathPattern, final ResultInternal result) {
+  private boolean createPath(final PathPattern pathPattern, final ResultInternal result) {
     try (final DeferredExistenceChecks.PatternCreate ignored = DeferredExistenceChecks.patternCreate(
         (DatabaseInternal) context.getDatabase())) {
-      createPathElements(pathPattern, result);
+      return createPathElements(pathPattern, result);
     }
   }
 
-  private void createPathElements(final PathPattern pathPattern, final ResultInternal result) {
+  /**
+   * Creates every path pattern of the clause for one row, up to the first whose node a before-create listener refused (issue
+   * #14698). The row of a refused node is dropped, as SQL answers no row for a refused record: the clauses after this one never
+   * see a node that does not exist, and the patterns after it are not created, since one of them may name the variable the
+   * refused node was to be bound to. What the patterns before it created stays.
+   *
+   * @return false when the row is dropped
+   */
+  private boolean createPaths(final ResultInternal result) {
+    for (final PathPattern pathPattern : createClause.getPathPatterns())
+      if (!createPath(pathPattern, result)) {
+        // A row that answers nothing never reaches the statement's own deadline check, which is asked per answered row: the
+        // deadline and the termination are asked here, so rows that are all refused do not run past them
+        if (droppedRowGuard == null)
+          droppedRowGuard = WorkGuard.forCommandDeadline(context);
+        droppedRowGuard.check();
+        return false;
+      }
+    return true;
+  }
+
+  /**
+   * @return false when a before-create listener refused the node of a single-node pattern. A refused node of a path fails the
+   *         statement with {@link RecordVetoedException}: its relationships have no endpoint, and a refused relationship fails the
+   *         statement the same way ({@code GraphEngine.newEdge})
+   */
+  private boolean createPathElements(final PathPattern pathPattern, final ResultInternal result) {
     if (pathPattern.isSingleNode()) {
       // Simple node creation: CREATE (n:Person {name: 'Alice'})
       final NodePattern nodePattern = pathPattern.getFirstNode();
       final Vertex vertex = createVertex(nodePattern, result);
+      if (vertex.getIdentity() == null)
+        return false;
       if (nodePattern.getVariable() != null)
         result.setProperty(nodePattern.getVariable(), vertex);
+      // CREATE p = (a:A) binds p to the one-node path, as a pattern with relationships does (issue #14182)
+      if (pathPattern.hasPathVariable())
+        result.setProperty(pathPattern.getPathVariable(), new TraversalPath(vertex));
     } else {
       // Path with relationships: CREATE (a)-[r:KNOWS]->(b)
       final List<Vertex> vertices = new ArrayList<>();
@@ -380,6 +435,8 @@ public class CreateStep extends AbstractExecutionStep {
         // Create vertex if not found
         if (vertex == null) {
           vertex = createVertex(nodePattern, result);
+          if (vertex.getIdentity() == null)
+            throw RecordVetoedException.ofCreate(vertex.getTypeName());
           if (nodePattern.getVariable() != null) {
             result.setProperty(nodePattern.getVariable(), vertex);
           }
@@ -418,6 +475,7 @@ public class CreateStep extends AbstractExecutionStep {
         result.setProperty(pathPattern.getPathVariable(), path);
       }
     }
+    return true;
   }
 
   /**
@@ -426,6 +484,8 @@ public class CreateStep extends AbstractExecutionStep {
    * Supports multi-label vertices. When multiple labels are specified
    * (e.g., CREATE (n:Person:Developer)), a composite type is automatically
    * created that extends all label types.
+   *
+   * @return the vertex, with no identity when a before-create listener refused it
    */
   private Vertex createVertex(final NodePattern pattern, final Result currentResult) {
     // Dynamic labels - CREATE (n:$($label)) - are evaluated for this row first (issue #10683)
@@ -474,6 +534,11 @@ public class CreateStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+    // A before-create listener refused the node (issue #14698): nothing was created, so nothing is counted, and the caller tells it
+    // by its missing identity
+    if (vertex.getIdentity() == null)
+      return vertex;
+    createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();
@@ -529,6 +594,7 @@ public class CreateStep extends AbstractExecutionStep {
     final MutableEdge edge = edgeProperties != null
         ? fromVertex.newEdge(type, toVertex, edgeProperties)
         : fromVertex.newEdge(type, toVertex);
+    createdRecords().register(edge);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incRelationshipsCreated();
@@ -590,18 +656,33 @@ public class CreateStep extends AbstractExecutionStep {
    * Sets properties on a document from a parameter that resolves to a map at runtime.
    * Used for bare parameter properties syntax (e.g., CREATE (n:User $props)).
    */
-  @SuppressWarnings("unchecked")
   private void setPropertiesFromParameter(final MutableDocument document, final String parameterName) {
-    final Object paramValue = context.getInputParameters().get(parameterName);
-    if (paramValue instanceof Map) {
-      for (final Map.Entry<String, Object> entry : ((Map<String, Object>) paramValue).entrySet()) {
-        final Object value = entry.getValue();
-        if (value != null)
-          document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
-        else
-          DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
-      }
+    for (final Map.Entry<String, Object> entry : propertiesParameter(parameterName, "node").entrySet()) {
+      final Object value = entry.getValue();
+      if (value != null)
+        document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
+      else
+        DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
     }
+  }
+
+  /**
+   * The map a bare parameter property pattern ({@code CREATE (n $p)}, {@code CREATE ()-[:R $p]->()}) takes its properties
+   * from. A value that is not a map, null included, is refused as Neo4j refuses it, before the element is created, instead of
+   * creating it without properties (issue #13288). A parameter the caller did not bind at all is refused earlier.
+   *
+   * @param element "node" or "relationship", for the message
+   */
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> propertiesParameter(final String parameterName, final String element) {
+    final Object paramValue = context.getInputParameters().get(parameterName);
+    if (paramValue instanceof Map)
+      return (Map<String, Object>) paramValue;
+    if (paramValue == null)
+      throw new TypeMismatchException(
+          "Parameter '" + parameterName + "' provided for " + element + " creation is not a Map, instead got NO_VALUE");
+    throw new TypeMismatchException(
+        "Type mismatch for parameter '" + parameterName + "': expected Map but was " + CypherFunctionHelper.cypherTypeName(paramValue));
   }
 
   /**
@@ -667,12 +748,8 @@ public class CreateStep extends AbstractExecutionStep {
    * Builds an alternating key/value array of properties from a parameter that resolves to a map at
    * runtime. Used for bare parameter properties syntax (e.g., CREATE (a)-[:REL $props]->(b)).
    */
-  @SuppressWarnings("unchecked")
   private Object[] buildPropertiesFromParameter(final DocumentType edgeType, final String parameterName) {
-    final Object paramValue = context.getInputParameters().get(parameterName);
-    if (!(paramValue instanceof Map))
-      return null;
-    final Map<String, Object> map = (Map<String, Object>) paramValue;
+    final Map<String, Object> map = propertiesParameter(parameterName, "relationship");
     final List<Object> keyValues = new ArrayList<>(map.size() * 2);
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
       final Object value = entry.getValue();

@@ -37,6 +37,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
@@ -64,9 +65,16 @@ import java.util.logging.Level;
  * databases beyond it that are not in use, whether they reached the idle timeout or not. Both kinds of close share the budget of
  * {@link GlobalConfiguration#SERVER_DATABASE_IDLE_MAX_CLOSES_PER_CHECK}.
  * <p>
- * Never closed: a replicated database (the replication applies the cluster's log to it whether a client uses it or not), and the
- * databases named in {@link GlobalConfiguration#SERVER_DATABASE_IDLE_EXCLUDE}. The settings are read at each check, so a
- * {@code set server setting} takes effect at the next one.
+ * <b>Replicated databases</b> (issue #15621). Every node decides for itself, on its own clock, and tells no other: nothing is
+ * written to the cluster's log. Applying a replicated write is a use like any other - it moves the activity count - and an entry
+ * for a database this node closed reopens it, so a node that serves no reads of a database closes it once the writes stop too,
+ * while one that serves reads keeps it open. The replication layer closes it ({@link HAServerPlugin#closeIdleDatabase}), because
+ * only it can tell that no entry is being applied to the database and that nothing it holds in memory alone would be lost.
+ * To the other nodes the database is still one this node holds ({@link ArcadeDBServer#isDatabaseOpenOrIdle}).
+ * <p>
+ * Never closed: the databases named in {@link GlobalConfiguration#SERVER_DATABASE_IDLE_EXCLUDE}, and the replicated ones of an HA
+ * implementation that does not support it. The settings are read at each check, so a {@code set server setting} takes effect at
+ * the next one.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -87,10 +95,19 @@ public class DatabaseIdleCloser {
   private final ReentrantLock            checkLock    = new ReentrantLock();
   /** The databases closed for idleness or by the cap and not opened since, to count their reopens. */
   private final Set<String>              closedByIdle = ConcurrentHashMap.newKeySet();
+  /** How many operations hold each database open ({@link #keepOpen}). A name with none is absent. */
+  private final Map<String, Integer>     keptOpen     = new ConcurrentHashMap<>();
   private final AtomicLong               idleCloses   = new AtomicLong();
   private final AtomicLong               capCloses    = new AtomicLong();
   private final AtomicLong               reopens      = new AtomicLong();
   private volatile ScheduledExecutorService scheduler;
+
+  /** Ends a {@link #keepOpen}. */
+  @FunctionalInterface
+  public interface KeepOpen extends AutoCloseable {
+    @Override
+    void close();
+  }
 
   /** The activity count and the instance it was read from, and when the database was last seen used. */
   private static final class Sample {
@@ -213,7 +230,7 @@ public class DatabaseIdleCloser {
         sample.activity = activity;
         sample.lastUsedNanos = now;
       }
-      if (excluded.contains(name) || database.isReplicated())
+      if (excluded.contains(name))
         continue;
       if (pinnedBySessions.contains(name) || isInUse(name, database)) {
         sample.lastUsedNanos = now;
@@ -275,6 +292,38 @@ public class DatabaseIdleCloser {
     }
   }
 
+  /**
+   * Called by the server under its registry lock when it is about to take a database this closes out of the registry: before, so
+   * a reader that misses it there finds it here ({@link ArcadeDBServer#isDatabaseOpenOrIdle}).
+   */
+  void onClosing(final String databaseName) {
+    closedByIdle.add(databaseName);
+  }
+
+  /** Whether this closed {@code databaseName} and nothing opened it since. */
+  boolean isClosedByIdle(final String databaseName) {
+    return closedByIdle.contains(databaseName);
+  }
+
+  /** The databases this closed and nothing opened since: a live view, for the server to filter. */
+  Set<String> closedByIdleNames() {
+    return closedByIdle;
+  }
+
+  /**
+   * Keeps {@code databaseName} from being closed until the answer is closed: for work that uses the database for long without
+   * moving its activity count, opening a transaction or running a statement, such as shipping its files to another node. Taken
+   * before the database is resolved, so that a check that starts after it sees it. It does not open the database.
+   */
+  public KeepOpen keepOpen(final String databaseName) {
+    keptOpen.merge(databaseName, 1, Integer::sum);
+    final AtomicBoolean ended = new AtomicBoolean();
+    return () -> {
+      if (ended.compareAndSet(false, true))
+        keptOpen.computeIfPresent(databaseName, (name, count) -> count <= 1 ? null : count - 1);
+    };
+  }
+
   public long getIdleCloses() {
     return idleCloses.get();
   }
@@ -300,7 +349,6 @@ public class DatabaseIdleCloser {
     if (!closed)
       return false;
     samples.remove(name, sample);
-    closedByIdle.add(name);
     if (byCap)
       capCloses.incrementAndGet();
     else
@@ -317,6 +365,8 @@ public class DatabaseIdleCloser {
    * ({@link #sessionDatabaseNames()}), the re-check before a close asks them for its one database ({@link #hasSession}).
    */
   private boolean isInUse(final String name, final ServerDatabase database) {
+    if (keptOpen.containsKey(name))
+      return true;
     final DatabaseInternal embedded = database.getEmbedded();
     if (embedded instanceof LocalDatabase local && (local.hasActiveTransactionOnAnyThread() || local.isAsyncProcessing()))
       return true;

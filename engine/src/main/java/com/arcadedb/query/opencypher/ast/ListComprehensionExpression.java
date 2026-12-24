@@ -20,9 +20,11 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -69,28 +71,43 @@ public class ListComprehensionExpression implements Expression {
       // A byte[] (BINARY) is deliberately excluded: it is one opaque value everywhere in openCypher, the same
       // rule UNWIND already applies, not a sequence to explode one byte at a time (issue #8098).
       iterable = arrayToList(listValue);
+    else if (InExpression.isReadAsOneElementList(listExpression, listValue))
+      // A scalar stored in n.p is a one-element list, as for x IN n.p (issues #13563, #13851)
+      iterable = List.of(listValue);
     else
       throw new IllegalArgumentException("List comprehension requires an iterable, got: " + listValue.getClass().getSimpleName());
 
     final List<Object> resultList = new ArrayList<>();
     // One row per evaluation, rebound per element: the outer columns are read through it, not copied (issue #12723)
     final VariableOverlayResult iterResult = new VariableOverlayResult(result, variable);
+    // The walk of one list is inside one row, past every check between rows: the statement's deadline and its termination are asked
+    // here too. The check at the first element keeps a list nested in another one answerable as well, whatever its length
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    int walked = 0;
 
-    for (final Object item : iterable) {
-      iterResult.bind(item);
+    // The bytes are held while the list is built and given back when it is returned, as for a pattern comprehension
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "list comprehension");
+    try {
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        iterResult.bind(item);
 
-      // Apply WHERE filter if present
-      if (whereExpression != null) {
-        final Object filterValue = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(whereExpression, iterResult, context);
-        if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(filterValue)))
-          continue; // Skip items that don't match the filter
+        // Apply WHERE filter if present
+        if (whereExpression != null) {
+          final Object filterValue = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(whereExpression, iterResult, context);
+          if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(filterValue)))
+            continue; // Skip items that don't match the filter
+        }
+
+        // Apply mapping expression if present, otherwise use the item itself
+        final Object value = mapExpression != null ?
+            OpenCypherQueryEngine.getExpressionEvaluator().evaluate(mapExpression, iterResult, context) :
+            item;
+        resultList.add(value);
+        limit.add(resultList.size(), value);
       }
-
-      // Apply mapping expression if present, otherwise use the item itself
-      if (mapExpression != null)
-        resultList.add(OpenCypherQueryEngine.getExpressionEvaluator().evaluate(mapExpression, iterResult, context));
-      else
-        resultList.add(item);
+    } finally {
+      limit.release();
     }
 
     return resultList;

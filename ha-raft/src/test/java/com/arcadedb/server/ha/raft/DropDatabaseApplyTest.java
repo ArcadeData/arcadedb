@@ -30,7 +30,10 @@ import com.arcadedb.server.CallLog;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.TestServerHelper;
 import com.arcadedb.server.backup.BackupCoordinator;
+import com.arcadedb.server.monitor.MicrometerQueryMetricsRecorder;
 import com.arcadedb.utility.FileUtils;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.Timer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -45,6 +48,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -209,6 +213,26 @@ class DropDatabaseApplyTest {
 
       assertThat(server.existsDatabase(DB_NAME)).isFalse();
       assertThat(coordinator().isInProgress(DB_NAME)).isFalse();
+    }
+
+    /**
+     * Issue #13484: the files a schema change's delivery-only entries created wait for its publishing entry. A drop of the
+     * database means that entry never comes, so the drop forgets them, and a database recreated under the name starts clean.
+     */
+    @Test
+    void aDropForgetsTheFilesOfASchemaChangeThatWasNeverPublished() {
+      final ArcadeStateMachine sm = startWithBackupWaitOf(LONG_WAIT_MS);
+      final RaftLogEntryCodec.DecodedEntry firstChunk = RaftLogEntryCodec.decode(
+          RaftTransactionBroker.splitSchemaEntry(DB_NAME, "{}", Map.of(41, "graph"), Map.of(), List.of(new byte[2_048], new byte[2_048]),
+              List.of(Map.of(), Map.of()), List.of(), 3_000, Integer.MAX_VALUE).getFirst());
+      assertThat(firstChunk.moreChunksFollow()).as("precondition: a delivery-only chunk").isTrue();
+      sm.schemaEntries.filesCreatedByTheChange(firstChunk, true);
+
+      applyDrop(sm);
+
+      final RaftLogEntryCodec.DecodedEntry publishing = RaftLogEntryCodec.decode(RaftLogEntryCodec.encodeSchemaEntry(DB_NAME, "{}",
+          Map.of(), Map.of(), List.of(), List.of(), List.of()));
+      assertThat(sm.schemaEntries.filesCreatedByTheChange(publishing, false)).as("files of the dropped database's change").isEmpty();
     }
 
     /**
@@ -402,6 +426,35 @@ class DropDatabaseApplyTest {
           .isNotNull();
       assertThat(server.existsDatabase(DB_NAME)).isFalse();
       assertThat(coordinator().isInProgress(DB_NAME)).as("the apply must release the slot it took").isFalse();
+    }
+
+    /**
+     * Issue #15083: the meters tagged with the name of a database were never removed, so a node listed every database it ever
+     * had in each scrape. The apply of a replicated drop removes them, on every node. A deregistration alone does not: the
+     * snapshot installer deregisters a database it opens again under the same name, and its histograms must not be reset.
+     */
+    @Test
+    void aDropTakesTheMetricSeriesOfTheDatabaseWithItAndADeregistrationDoesNot() {
+      final ArcadeStateMachine sm = start();
+      try {
+        new MicrometerQueryMetricsRecorder(server).record("drop15083", DB_NAME, "sql", "query", 1_000L);
+        assertThat(querySeriesOfTheDatabase()).as("precondition: the database has a series").hasSize(1);
+
+        closeDatabaseLikeTheVerb();
+        assertThat(querySeriesOfTheDatabase()).as("deregistered, and still a database of this node: its series stay").hasSize(1);
+
+        applyDrop(sm, DB_NAME);
+
+        assertThat(Files.exists(databaseDirectory)).as("the dropped database's directory must be gone").isFalse();
+        assertThat(querySeriesOfTheDatabase()).as("the series go with the dropped database").isEmpty();
+      } finally {
+        MicrometerQueryMetricsRecorder.invalidateTimerCache();
+        new ArrayList<>(querySeriesOfTheDatabase()).forEach(Metrics.globalRegistry::remove);
+      }
+    }
+
+    private Collection<Timer> querySeriesOfTheDatabase() {
+      return Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", "drop15083").tag("db", DB_NAME).timers();
     }
 
     /**
@@ -752,6 +805,42 @@ class DropDatabaseApplyTest {
           .hasCauseInstanceOf(ReplicationException.class);
 
       assertThat(raft.calls("waitForAppliedIndex")).isEmpty();
+    }
+
+    /** The entry IS committed when only the ALL confirmation is missing, so this node applies it and the drop waits for that. */
+    // Regression for #15760
+    @Test
+    void aDropTheMajorityCommittedIsAwaitedBeforeItIsReported() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.localDropVerbs(new LocalDropVerbs());
+      final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+      raft.transactionBroker(broker);
+      final MajorityCommittedAllFailedException committed = new MajorityCommittedAllFailedException("ALL quorum not reached", null,
+          COMMITTED_LOG_INDEX);
+      broker.fails("replicateDropDatabase", committed);
+
+      assertThatThrownBy(() -> databaseWith(raft).dropInReplicas()).isSameAs(committed);
+
+      assertThat(raft.calls("waitForAppliedIndex")).containsExactly(List.of(DB_NAME, COMMITTED_LOG_INDEX, true));
+    }
+
+    /** The apply that is late does not turn a committed drop into one that failed. */
+    // Regression for #15760
+    @Test
+    void aDropTheMajorityCommittedStaysCommittedWhenItsLocalApplyIsLate() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.localDropVerbs(new LocalDropVerbs());
+      final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+      raft.transactionBroker(broker);
+      final MajorityCommittedAllFailedException committed = new MajorityCommittedAllFailedException("ALL quorum not reached", null,
+          COMMITTED_LOG_INDEX);
+      final ReplicationException late = new ReplicationException("local apply did not catch up in time");
+      broker.fails("replicateDropDatabase", committed);
+      raft.fails("waitForAppliedIndex", late);
+
+      assertThatThrownBy(() -> databaseWith(raft).dropInReplicas()).isSameAs(committed);
+
+      assertThat(committed.getSuppressed()).containsExactly(late);
     }
 
     /**

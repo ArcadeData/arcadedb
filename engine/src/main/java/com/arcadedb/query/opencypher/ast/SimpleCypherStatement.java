@@ -406,6 +406,11 @@ public class SimpleCypherStatement implements CypherStatement {
     return readOnly;
   }
 
+  @Override
+  public boolean hasUnconfirmedFunctionCall() {
+    return hasUnresolvedFunctionCall;
+  }
+
   /**
    * A top-level {@code CALL} of a schema-changing procedure, or one inside a {@code CALL { ... }} subquery (issue #11438).
    * Runs once per analysis of a cached statement, so it is not pre-computed.
@@ -436,7 +441,9 @@ public class SimpleCypherStatement implements CypherStatement {
    * in order because a statement built by one of the shorter constructors carries no clause list.
    * <p>
    * A write procedure, and a call of a function that may run a body of its own, cannot be narrowed to one kind of write: they
-   * count as every data write. A schema-changing procedure is a schema change, as its SQL statement is (issue #11438).
+   * count as every data write, unless the procedure declares what a call runs ({@link CypherProcedure#collectWriteOperations}:
+   * {@code apoc.do.when} declares the types of the statements it runs). A schema-changing procedure is a schema change, as its SQL
+   * statement is (issue #11438).
    */
   @Override
   public void collectWriteOperations(final Set<OperationType> operations) {
@@ -495,8 +502,13 @@ public class SimpleCypherStatement implements CypherStatement {
     final CypherProcedure procedure = call.resolveProcedure();
     if (procedure != null && procedure.isSchemaProcedure())
       operations.add(OperationType.SCHEMA);
-    else if (isWriteProcedureCall(call))
-      addEveryDataWrite(operations);
+    else if (isWriteProcedureCall(call)) {
+      if (procedure != null)
+        // The procedure says what this call runs: one that runs a statement of its own declares that statement's types
+        procedure.collectWriteOperations(call.getArguments(), operations);
+      else
+        addEveryDataWrite(operations);
+    }
   }
 
   static void addEveryDataWrite(final Set<OperationType> operations) {

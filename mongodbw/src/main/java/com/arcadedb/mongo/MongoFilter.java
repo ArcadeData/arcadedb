@@ -654,26 +654,38 @@ final class MongoFilter {
    * filter is, so every regular expression of the pipeline draws on one budget. The library evaluates no other regular expression: it has no
    * {@code $expr}, {@code $regexMatch} or {@code $regexFind}, and {@code $merge}/{@code $out} cannot resolve a collection here. The stages are copied, the pipeline of the request is
    * left as it is.
+   * <p>
+   * The top-level {@code $match} stages of a pipeline, and the ones of the branches of its {@code $facet} stages (issue #15101), are
+   * tested with {@link MongoQueryMatcher} (see {@code MongoDBDatabaseWrapper#computeResult}), which reads a document that holds
+   * {@code $regex} among other fields as a value to compare with, exactly as a find filter does. Every other {@code $match} (the
+   * stages of the pipeline of a {@code $lookup} or of a {@code $unionWith}, a {@code $facet} nested in one included, and the stages
+   * after a {@code $changeStream}) is tested by the library, which reads any document that holds {@code $regex} as a pattern: there
+   * {@link #requireBoundedRegexes} refuses the ones the preparation did not turn into a bounded expression.
    */
   static List<Document> boundPipeline(final List<Document> pipeline, final RegexBudget budget) {
+    final boolean libraryMatch = !pipeline.isEmpty() && pipeline.getFirst().containsKey("$changeStream");
     final List<Document> bounded = new ArrayList<>(pipeline.size());
     for (final Document stage : pipeline)
-      bounded.add(boundStage(stage, budget));
+      bounded.add(boundStage(stage, budget, libraryMatch));
     return bounded;
   }
 
-  private static Document boundStage(final Document stage, final RegexBudget budget) {
+  /**
+   * @param libraryMatch whether a {@code $match} of this stage is tested by the library
+   */
+  private static Document boundStage(final Document stage, final RegexBudget budget, final boolean libraryMatch) {
     final Document result = new Document();
     for (final Map.Entry<String, Object> entry : stage.entrySet()) {
       final String name = entry.getKey();
       final Object value = entry.getValue();
       switch (name) {
-      case "$match" -> result.put(name, value instanceof Document query ? normalizeQuery(query, budget) : value);
+      case "$match" -> result.put(name, value instanceof Document query ? matchQuery(query, budget, libraryMatch) : value);
       case "$facet" -> {
         if (value instanceof Document branches) {
           final Document converted = new Document();
           for (final Map.Entry<String, Object> branch : branches.entrySet())
-            converted.put(branch.getKey(), boundStages(branch.getValue(), budget));
+            // a branch is run by whoever runs the $facet: its $match stages are the library's only where the $facet itself is
+            converted.put(branch.getKey(), boundStages(branch.getValue(), budget, libraryMatch));
           result.put(name, converted);
         } else
           result.put(name, value);
@@ -681,7 +693,7 @@ final class MongoFilter {
       case "$lookup", "$unionWith" -> {
         if (value instanceof Document options && options.containsKey("pipeline")) {
           final Document converted = new Document(options);
-          converted.put("pipeline", boundStages(options.get("pipeline"), budget));
+          converted.put("pipeline", boundStages(options.get("pipeline"), budget, true));
           result.put(name, converted);
         } else
           result.put(name, value);
@@ -689,7 +701,7 @@ final class MongoFilter {
       case "$graphLookup" -> {
         if (value instanceof Document options && options.get("restrictSearchWithMatch") instanceof Document query) {
           final Document converted = new Document(options);
-          converted.put("restrictSearchWithMatch", normalizeQuery(query, budget));
+          converted.put("restrictSearchWithMatch", matchQuery(query, budget, true));
           result.put(name, converted);
         } else
           result.put(name, value);
@@ -700,13 +712,49 @@ final class MongoFilter {
     return result;
   }
 
-  private static Object boundStages(final Object stages, final RegexBudget budget) {
+  /**
+   * The stages of a sub-pipeline.
+   *
+   * @param libraryMatch whether the library tests their {@code $match} queries: always for the pipeline of a {@code $lookup} or of a
+   *                     {@code $unionWith}, and for a branch of a {@code $facet} when the library runs the {@code $facet}
+   */
+  private static Object boundStages(final Object stages, final RegexBudget budget, final boolean libraryMatch) {
     if (!(stages instanceof List<?> list))
       return stages;
     final List<Object> converted = new ArrayList<>(list.size());
     for (final Object stage : list)
-      converted.add(stage instanceof Document document ? boundStage(document, budget) : stage);
+      converted.add(stage instanceof Document document ? boundStage(document, budget, libraryMatch) : stage);
     return converted;
+  }
+
+  private static Document matchQuery(final Document query, final RegexBudget budget, final boolean libraryMatch) {
+    final Document prepared = normalizeQuery(query, budget);
+    if (libraryMatch)
+      requireBoundedRegexes(prepared, null);
+    return prepared;
+  }
+
+  /**
+   * Refuses a query of the library's matcher that still holds a document with a {@code $regex} key, at any depth: the library searches
+   * any such document as a pattern, whatever its other keys and wherever it sits, and only the expressions {@link #normalizeQuery}
+   * turned into a {@link BoundedRegex} are bounded by the time budget. That leaves the shapes MongoDB itself does not take as a
+   * pattern: a {@code $regex} after a plain key, as an item of {@code $in}, {@code $nin} or {@code $all}, or in the operand of
+   * {@code $not} and {@code $elemMatch}. The operand of {@code $expr} is an expression, which is evaluated and never searched, and
+   * whose {@code $literal} can hold any document: it is left alone.
+   *
+   * @param under the name the value is held under, to say where the refused condition is, or {@code null} at the top of the query
+   */
+  private static void requireBoundedRegexes(final Object value, final String under) {
+    if (value instanceof Document document) {
+      if (document.containsKey("$regex"))
+        throw new IllegalArgumentException(
+            under == null ? "$regex is not supported in this position" : "$regex is not supported in this position, under '" + under + "'");
+      for (final Map.Entry<String, Object> entry : document.entrySet())
+        if (!"$expr".equals(entry.getKey()))
+          requireBoundedRegexes(entry.getValue(), entry.getKey());
+    } else if (value instanceof List<?> list)
+      for (final Object item : list)
+        requireBoundedRegexes(item, under);
   }
 
   static boolean isOperatorDocument(final Document document) {
@@ -779,6 +827,8 @@ final class MongoFilter {
   private static final class BoundedRegex extends BsonRegularExpression {
     private final Pattern pattern;
     private final RegexBudget deadline;
+    // the pattern without MULTILINE, for the empty input: compiled on the first empty string, null until then and when 'm' is off
+    private       Pattern emptyInputPattern;
 
     BoundedRegex(final String regex, final String options, final RegexBudget deadline) {
       super(regex, options);
@@ -825,7 +875,22 @@ final class MongoFilter {
      */
     @Override
     public Matcher matcher(final String string) {
-      return (deadline.find(pattern, string) ? ALWAYS : NEVER).matcher(string);
+      return (deadline.find(string.isEmpty() ? emptyInputPattern() : pattern, string) ? ALWAYS : NEVER).matcher(string);
+    }
+
+    /**
+     * The pattern the empty input is searched with (issue #15093). Under MULTILINE java's {@code ^} matches "at the beginning of
+     * input and after any line terminator except at the end of input", and the start of the empty input is its end: {@code ^$}
+     * with the {@code m} option did not select {@code ''}, which PCRE, and so mongod, does. An empty input has no line to tell
+     * apart, so the same pattern without the flag gives the answer of mongod. It is compiled once per expression and searched
+     * through the same budget as the other one. An inline {@code (?m)} is not seen here.
+     */
+    private Pattern emptyInputPattern() {
+      if ((pattern.flags() & Pattern.MULTILINE) == 0)
+        return pattern;
+      if (emptyInputPattern == null)
+        emptyInputPattern = Pattern.compile(pattern.pattern(), pattern.flags() & ~Pattern.MULTILINE);
+      return emptyInputPattern;
     }
   }
 }

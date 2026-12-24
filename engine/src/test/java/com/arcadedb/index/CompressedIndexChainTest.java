@@ -57,10 +57,10 @@ class CompressedIndexChainTest extends TestHelper {
     final CompressedRID2RIDIndex index = new CompressedRID2RIDIndex(database, FORCE_COLLISIONS, 64);
 
     for (int i = 0; i < 50; i++)
-      index.put(Issue12048CompressedRID2RIDIndexGrowthTest.collidingKey(i), new RID(4, i));
+      index.put(CompressedRID2RIDIndexTest.collidingKey(i), new RID(4, i));
 
     for (int i = 0; i < 50; i++)
-      assertThat(index.get(Issue12048CompressedRID2RIDIndexGrowthTest.collidingKey(i))).isEqualTo(new RID(4, i));
+      assertThat(index.get(CompressedRID2RIDIndexTest.collidingKey(i))).isEqualTo(new RID(4, i));
 
     assertThat(index.get(new RID(3, 9999))).isNull();
   }
