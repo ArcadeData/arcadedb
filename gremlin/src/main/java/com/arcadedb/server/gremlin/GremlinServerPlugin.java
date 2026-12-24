@@ -112,11 +112,11 @@ public class GremlinServerPlugin implements ServerPlugin {
     // Use ArcadeDB's custom GraphManager for dynamic database registration
     settings.graphManager = ArcadeGraphManager.class.getName();
 
-    // Disable Gremlin sessions: SessionOpProcessor runs on a per-session executor that the principal
-    // binding does not cover, so the engine's per-database/per-type ACLs cannot be enforced for it
-    // (GHSA-c287-v325-j5jx). ArcadeDB does not use sessions and the processor is deprecated in TinkerPop.
+    // A session processor named in the settings is dropped. The one TinkerPop loads by itself stays in its processor table,
+    // and install() makes it serve the server administrator only (SessionRestrictingOpProcessor)
     if (settings.processors != null)
       settings.processors.removeIf(p -> p.className != null && p.className.toLowerCase(Locale.ENGLISH).contains("session"));
+    SessionRestrictingOpProcessor.install();
 
     // OVERWRITE AUTHENTICATION USING THE SERVER SECURITY
     settings.authentication = new Settings.AuthenticationSettings();
@@ -198,6 +198,18 @@ public class GremlinServerPlugin implements ServerPlugin {
         engineNames.addAll(settings.scriptEngines.keySet());
       arcadeGraphManager.bindScriptEnginesLive(gremlinServer.getServerGremlinExecutor().getGremlinExecutor(), engineNames);
     }
+  }
+
+  /**
+   * A database was registered: the one the traversal source {@code g} resolves to may now be another, and the manager lets go of
+   * the {@code g} it handed to the executor's bindings, so the next request is given the one of the database it resolves to.
+   */
+  @Override
+  public void onDatabaseRegistered(final String databaseName) {
+    final GremlinServer server = gremlinServer;
+    if (server != null && server.getServerGremlinExecutor() != null
+        && server.getServerGremlinExecutor().getGraphManager() instanceof ArcadeGraphManager arcadeGraphManager)
+      arcadeGraphManager.onDatabaseRegistered(databaseName);
   }
 
   /**

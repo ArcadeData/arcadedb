@@ -174,6 +174,14 @@ public final class WorkGuard {
   }
 
   /**
+   * Whether {@link #check()} can ever abort: there is a deadline, a statement that can be terminated or an interrupt to
+   * test. A caller that would have to pay for being able to stop - a wait moved off its thread - asks this first.
+   */
+  public boolean canAbort() {
+    return runningQuery != null || interruptible || deadline < Long.MAX_VALUE;
+  }
+
+  /**
    * Milliseconds left before the deadline, {@link Long#MAX_VALUE} when there is none and 0 once it has passed. For a
    * caller that has to WAIT rather than loop: it sizes each timed wait so the deadline is never slept through, and calls
    * {@link #check()} between two waits (issue #9896).
@@ -204,7 +212,7 @@ public final class WorkGuard {
     // Saturates at Long.MAX_VALUE, so a value of any size is a wait that never runs out rather than a negative one
     final long totalNanos = TimeUnit.MILLISECONDS.toNanos(millis);
 
-    if (runningQuery == null && !interruptible && deadline == Long.MAX_VALUE) {
+    if (!canAbort()) {
       TimeUnit.NANOSECONDS.sleep(totalNanos);
       return;
     }

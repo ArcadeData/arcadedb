@@ -20,14 +20,11 @@ package com.arcadedb.query.opencypher.procedures.db;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextSearch;
-import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.executor.WorkGuard;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -46,15 +43,11 @@ final class FullTextIndexes {
   /**
    * The per-type full-text indexes behind the name, at least one. A TEXT index is a FULL_TEXT index over trigrams (issue
    * #13472): Neo4j answers the full-text procedures with no such index for it, and a BM25 search of its trigrams would rank
-   * nothing a caller asked for, so it is refused.
+   * nothing a caller asked for, so {@link FullTextSearch#resolveFullTextIndexes} refuses it, as it does for every other surface
+   * (issue #15231).
    */
   static List<TypeIndex> resolve(final Database database, final String indexName) {
-    final List<TypeIndex> indexes = FullTextSearch.resolveFullTextIndexes(database, indexName);
-    for (final TypeIndex index : indexes)
-      if (TextTrigramAnalyzer.isTextIndex(index))
-        throw new CommandSQLParsingException(
-            "Index '" + indexName + "' is a TEXT index, not a full-text index: query it with CONTAINS, STARTS WITH or ENDS WITH");
-    return indexes;
+    return FullTextSearch.resolveFullTextIndexes(database, indexName);
   }
 
   /**
@@ -64,11 +57,7 @@ final class FullTextIndexes {
    */
   static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit, final WorkGuard guard,
       final RIDFilter filter) {
-    if (typeIndexes.size() == 1)
-      return FullTextSearch.search(typeIndexes.getFirst(), queryText, limit, guard, null, filter);
-    final Map<RID, Float> merged = new HashMap<>();
-    for (final TypeIndex typeIndex : typeIndexes)
-      merged.putAll(FullTextSearch.search(typeIndex, queryText, limit, guard, null, filter));
-    return merged;
+    // a fuzzy term expands to the best terms of all the indexes together, as in one Neo4j index over the labels (issue #12478)
+    return FullTextSearch.search(typeIndexes, queryText, limit, guard, null, filter, null);
   }
 }

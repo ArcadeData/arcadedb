@@ -67,11 +67,10 @@ final class FunctionArgumentValidator {
    * than as of the {@code MATCH} the {@code type()} call is actually written against, and a check that should have
    * fired on the clause as written silently didn't. {@link FunctionArgumentChecks#forClauseEntry} advances the
    * scope clause by clause instead, so each clause's own expressions are checked against the scope as of that
-   * clause - which is why this seeds with an empty scope rather than {@code varTypes}: {@code varTypes} IS the
-   * end-state map this phase used to over-apply, and seeding the incremental walk from it would still start every
-   * top-level clause already contaminated with clauses written after it. A statement inherits nothing, so empty is
-   * the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every declaration back up as
-   * the walk reaches it.
+   * clause - which is why this seeds with an empty scope: seeding the incremental walk from the statement's end state
+   * would start every top-level clause already contaminated with clauses written after it. A statement inherits
+   * nothing, so empty is the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every
+   * declaration back up as the walk reaches it.
    */
   static void validateFunctionArgumentTypes(final CypherStatement statement) {
     CypherExpressionWalker.walk(statement, new FunctionArgumentChecks(Map.of()));
@@ -96,14 +95,23 @@ final class FunctionArgumentValidator {
     // never checked against them. Everything else reached here is a pattern that only uses names (a WHERE predicate,
     // a pattern comprehension) and must agree with the kind each name was declared as (issue #9292).
     private final Set<PathPattern> declaringPatterns;
+    // The CALL { } clause whose body the walk is about to enter, null everywhere else: that body sees only the names it imports, so
+    // the kinds it starts with are not the whole outer scope's (issue #14194)
+    private final SubqueryClause   callSubquery;
 
     private FunctionArgumentChecks(final Map<String, VarType> scope) {
       this(scope, Set.of());
     }
 
     private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns) {
+      this(scope, declaringPatterns, null);
+    }
+
+    private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns,
+        final SubqueryClause callSubquery) {
       this.scope = scope;
       this.declaringPatterns = declaringPatterns;
+      this.callSubquery = callSubquery;
     }
 
     @Override
@@ -139,13 +147,26 @@ final class FunctionArgumentValidator {
     public void visitPattern(final PathPattern path) {
       if (declaringPatterns.contains(path))
         return;
-      if (path.isSingleNode())
+      if (path.isSingleNode()) {
         checkSingleNodePredicate(path.getFirstNode());
+        final NodePattern node = path.getFirstNode();
+        // (name) with no label and no property map is a parenthesized variable when the name holds a value (issue #9542)
+        if (!node.hasLabels() && !node.hasProperties())
+          return;
+      }
+      checkPatternUses(path);
+    }
+
+    /**
+     * Checks every node and relationship variable {@code path} names against the kind the name has in scope: the pattern refers to
+     * a name in scope, as {@code MATCH (a)-[r]->(b)} refers to a bound {@code a}.
+     */
+    private void checkPatternUses(final PathPattern path) {
       for (final NodePattern node : path.getNodes())
         checkUsedAs(node.getVariable(), VarType.NODE);
       for (final RelationshipPattern rel : path.getRelationships())
         if (!(rel instanceof QuantifiedPathPattern))
-          checkUsedAs(rel.getVariable(), VarType.RELATIONSHIP);
+          checkUsedAs(rel.getVariable(), rel.isVariableLength() ? VarType.RELATIONSHIP_LIST : VarType.RELATIONSHIP);
     }
 
     /**
@@ -167,41 +188,65 @@ final class FunctionArgumentValidator {
     }
 
     /**
-     * A name already bound as a node cannot be a relationship in a later pattern, nor the reverse. Only that pair is
-     * checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a check
-     * starts rejecting valid queries.
+     * A name already bound as one kind cannot be another kind in a later pattern: a node, a relationship, the list a
+     * variable-length relationship binds, a path, or a value that is plainly no graph element (SCALAR, and LIST, which only a
+     * variable-length relationship may use; issue #14193). A name of no known kind is not checked: the other kinds a {@code WITH}
+     * can leave behind are approximations, and guessing there is how a check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
       if (name == null)
         return;
       final VarType declared = scope.get(name);
-      // a variable-length relationship's variable is a relationship kind too: reusing it as a node is the same conflict
-      if (declared == VarType.NODE ? used != VarType.NODE : isRelationshipKind(declared) && !isRelationshipKind(used))
+      if (declared != null && !CypherSemanticValidator.isUsableAs(declared, used))
         throw new CommandParsingException(
             "VariableTypeConflict: Variable '" + name + "' already defined as " + declared + ", cannot redefine as "
                 + used);
     }
 
-    private static boolean isRelationshipKind(final VarType type) {
-      return type == VarType.RELATIONSHIP || type == VarType.RELATIONSHIP_LIST;
-    }
-
     /**
      * Seeds the nested body's walk from {@code this.scope} - the outer scope exactly as it stands at the point the
      * walk is crossing into the body, already advanced by every {@link #forClauseEntry} call for the clauses before
-     * this one - rather than from {@link CypherSemanticValidator#nestedVarTypes}, which is the body's own <i>end</i> state (issue #5671,
-     * part 2 regression found in review). Seeding from the end state would seed the body's first clause with kinds
-     * that clause has not been declared yet - including kinds the body itself only reaches by walking past this
-     * point - the exact contamination this phase exists to remove, just relocated to the nested-body boundary
-     * instead of removed. {@link CypherSemanticValidator#buildVarTypes}/{@link CypherSemanticValidator#nestedVarTypes}
-     * are still exactly right for the other nine
-     * body phases in {@link CypherSemanticValidator#validateBodyPhases}, which do want the body's precomputed end state; this is the one
-     * phase that has to build the body's kinds up positionally as it walks, the same as it does for a top-level
-     * statement.
+     * this one - rather than from the body's own <i>end</i> state (issue #5671, part 2 regression found in review).
+     * Seeding from the end state would seed the body's first clause with kinds that clause has not been declared yet -
+     * including kinds the body itself only reaches by walking past this point - the exact contamination this phase
+     * exists to remove, just relocated to the nested-body boundary instead of removed.
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      return new FunctionArgumentChecks(new HashMap<>(scope));
+      if (callSubquery == null)
+        return new FunctionArgumentChecks(new HashMap<>(scope));
+      // A UNION body is entered as a whole and then once per branch, and it is the branch that opens with an importing WITH or not
+      if (nested instanceof UnionStatement)
+        return this;
+      return new FunctionArgumentChecks(importedKinds(nested));
+    }
+
+    /**
+     * A {@code CALL { }} body sees the names it imports and no others, where the three subquery expressions see the whole outer row.
+     * What a pattern of the body uses a name of the outside for, it uses as the kind it has there only when the body imports that
+     * name: otherwise the name is the body's own (a new variable of a pattern comprehension or predicate) and Neo4j answers,
+     * wherever the outer one is a node and the body's a relationship (issue #14194). Importing is the scope clause of the call, with
+     * {@code (*)} for all of them, or the {@code WITH} that opens an implicit-scope body - which keeps only what it names, so the
+     * body opens on the whole scope and the {@code WITH} narrows it; a body with neither imports nothing.
+     */
+    private Map<String, VarType> importedKinds(final CypherStatement branch) {
+      final List<String> imported = callSubquery.getScopeVariables();
+      if (imported == null)
+        return VariableScopeValidator.startsWithImportingWith(branch) ? new HashMap<>(scope) : new HashMap<>();
+      if (imported.size() == 1 && "*".equals(imported.get(0)))
+        return new HashMap<>(scope);
+      final Map<String, VarType> kinds = new HashMap<>();
+      for (final String name : imported) {
+        final VarType kind = scope.get(name);
+        if (kind != null)
+          kinds.put(name, kind);
+      }
+      return kinds;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forCallSubquery(final SubqueryClause clause) {
+      return new FunctionArgumentChecks(scope, declaringPatterns, clause);
     }
 
     @Override
@@ -211,6 +256,15 @@ final class FunctionArgumentValidator {
       // validateVariableTypes, for a subquery body by validateNestedStatements (both run as their own phases of
       // CypherSemanticValidator#validate, seeing every clause of their scope, not just the one this call was handed).
       // This walk only needs the resulting kinds, not to re-decide a question those phases already settle.
+      // A MATCH refers to the names in scope: in the body of an EXISTS / COUNT / COLLECT, which sees the whole outer row, a name the
+      // enclosing query bound is that variable, so using it as another kind is a conflict as it is in a later clause of the same
+      // statement. The body's own declarations shadow nothing there; a CALL { } body only holds what it imports (issue #14179)
+      if (entry.getType() == ClauseEntry.ClauseType.MATCH) {
+        final MatchClause match = entry.getTypedClause();
+        if (match.hasPathPatterns())
+          for (final PathPattern path : match.getPathPatterns())
+            checkPatternUses(path);
+      }
       final Map<String, VarType> advanced = new HashMap<>(scope);
       CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, new HashSet<>());
       return new FunctionArgumentChecks(advanced, declaredPatterns(entry));
@@ -284,6 +338,17 @@ final class FunctionArgumentValidator {
     final CypherFunctionHelper.NumericSignature numeric = CypherFunctionHelper.NUMERIC_ARGUMENT_FUNCTIONS.get(name);
     if (numeric != null)
       checkStaticallyKnownNumericArgs(numeric, args);
+    // range() takes INTEGER arguments, and Neo4j refuses a FLOAT literal before the query runs, from the type of the expression
+    // (issue #5477). A FLOAT that arrives at run time - a parameter - is accepted when it is whole, so the refusal of a literal
+    // is made here, where a literal can be told from a run-time value, and not inside RangeFunction (issue #13830).
+    if ("range".equals(name))
+      for (final Expression arg : args) {
+        final Double literal = floatLiteralValue(arg);
+        if (literal != null)
+          throw CypherFunctionHelper.staticTypeMismatch("range", "an INTEGER", literal);
+      }
+    if ("point.distance".equals(name) || "point.withinbbox".equals(name))
+      checkStaticallyKnownPointArgs("point.distance".equals(name) ? "point.distance" : "point.withinBBox", args);
     if (args.size() == 1) {
       final Expression arg = args.get(0);
       if (numeric == null)
@@ -324,6 +389,37 @@ final class FunctionArgumentValidator {
   }
 
   /**
+   * Refuses a point function argument whose type the query text already gives and that is no point: a number, string or
+   * boolean literal, or a list. Neo4j refuses these before the query runs, while a value of the wrong kind that arrives at run
+   * time (through {@code WITH}, a parameter, a property) gives {@code null} there, and in the functions (issue #13988). A map
+   * literal is let through: a point is a map here, and a raw map with x/y or longitude/latitude is read as one.
+   */
+  private static void checkStaticallyKnownPointArgs(final String functionName, final List<Expression> args) {
+    for (final Expression arg : args) {
+      if (arg instanceof ListExpression)
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a POINT", List.of());
+      if (arg instanceof LiteralExpression literal && literal.getValue() != null && !(literal.getValue() instanceof Map))
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a POINT", literal.getValue());
+    }
+  }
+
+  /**
+   * The value of a FLOAT written in the query text, or {@code null} when the argument is not one: a float literal, or one with a
+   * sign ({@code -3.0}, which the builder reads as {@code 0 - 3.0}). A signed value that arrives at run time ({@code -$f}) is not
+   * one.
+   */
+  private static Double floatLiteralValue(final Expression arg) {
+    if (arg instanceof LiteralExpression literal)
+      return literal.getValue() instanceof Double || literal.getValue() instanceof Float ? ((Number) literal.getValue()).doubleValue() : null;
+    if (arg instanceof ArithmeticExpression arithmetic && arithmetic.getOperator() == ArithmeticExpression.Operator.SUBTRACT
+        && arithmetic.getLeft() instanceof LiteralExpression zero && Long.valueOf(0L).equals(zero.getValue())) {
+      final Double operand = floatLiteralValue(arithmetic.getRight());
+      return operand != null ? -operand : null;
+    }
+    return null;
+  }
+
+  /**
    * Rejects an argument whose type is already readable in the query text - a literal or a map constructor - when it falls
    * outside the function's input domain. The functions repeat the check at runtime for values known only then; doing it here
    * as well matches Neo4j, which fails {@code MATCH (n:Nothing) RETURN size(42)} even though the query matches no row and the
@@ -348,13 +444,13 @@ final class FunctionArgumentValidator {
       case "size":
         // size() counts characters of a STRING and entries of a LIST or a MAP.
         if (!isMap && !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
+          throw CypherFunctionHelper.staticTypeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
         break;
       case "head":
       case "last":
       case "tail":
         // LIST-only: even a string literal is a type error.
-        throw CypherFunctionHelper.typeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
       case "toupper":
       case "upper":
       case "tolower":
@@ -368,7 +464,7 @@ final class FunctionArgumentValidator {
         // same spelling the runtime check in CypherFunctionHelper#requireStringArgument uses, so the client sees one
         // message whichever path caught the mistake.
         if (isMap || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
+          throw CypherFunctionHelper.staticTypeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
               isMap ? Map.of() : literal);
         break;
       default:
@@ -426,10 +522,10 @@ final class FunctionArgumentValidator {
 
       if (signature.isNumericPosition(i)) {
         if (isMap || isList || !(literal instanceof Number))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
       } else if (i < signature.startArg()) {
         if (isMap || isList || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
       } else if ("round".equals(signature.name()))
         // A map or list literal names no rounding mode either, so it is rejected here too rather than only once the
         // query runs.

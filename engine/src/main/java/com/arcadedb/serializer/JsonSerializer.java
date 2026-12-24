@@ -55,6 +55,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
 import java.util.ArrayList;
@@ -82,6 +83,9 @@ public class JsonSerializer {
   // the per-column @props hint is omitted for them; lossy types (LONG, FLOAT, SHORT, BYTE, DECIMAL, temporals, ...) keep it.
   private static final Set<Type> JSON_ROUND_TRIP_FAITHFUL_TYPES = EnumSet.of(Type.BOOLEAN, Type.INTEGER, Type.DOUBLE,
       Type.STRING);
+  // The compiled default, not the runtime value of the setting: only this exact shape is read back with a fraction it does not
+  // spell, by the built-in SQL-timestamp fallback of DateUtils (issue #14883)
+  private static final String    DEFAULT_DATE_TIME_FORMAT = (String) GlobalConfiguration.DATE_TIME_FORMAT.getDefValue();
 
   private boolean  useCollectionSize         = false;
   private boolean  includeVertexEdges        = true;
@@ -1200,12 +1204,13 @@ public class JsonSerializer {
       return DateUtils.format(value, baseDateFormat, "UTC");
 
     if (value instanceof Date date) {
+      final long millisOfSecond = Math.floorMod(date.getTime(), 1000L);
       final ChronoUnit precision = propertyType != null
           ? DateUtils.getPrecisionFromType(propertyType)
-          : DateUtils.getPrecision((int) (Math.floorMod(date.getTime(), 1000L) * 1_000_000L));
-      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision), "UTC");
+          : DateUtils.getPrecision((int) (millisOfSecond * 1_000_000L));
+      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision, millisOfSecond != 0), "UTC");
     }
-    if (!(value instanceof Temporal))
+    if (!(value instanceof Temporal temporal))
       return value;
     final ChronoUnit precision;
     if (propertyType != null && (propertyType == Type.DATETIME_SECOND || propertyType == Type.DATETIME
@@ -1218,7 +1223,8 @@ public class JsonSerializer {
         return value;
       }
     }
-    final String format = expandFormatToPrecision(baseDateTimeFormat, precision);
+    final boolean hasFraction = temporal.isSupported(ChronoField.NANO_OF_SECOND) && temporal.get(ChronoField.NANO_OF_SECOND) != 0;
+    final String format = expandFormatToPrecision(baseDateTimeFormat, precision, hasFraction);
     if (format.equals(baseDateTimeFormat) && precision == ChronoUnit.SECONDS)
       // No expansion needed and no fractional digits to render: let JSONObject's existing
       // temporal path apply the schema-wide format. Avoids unnecessary string allocation.
@@ -1227,16 +1233,24 @@ public class JsonSerializer {
   }
 
   /**
-   * Returns a format string with at least the number of fractional second digits required by
-   * {@code precision}. Existing trailing {@code S} digits in {@code baseFormat} are honored;
-   * missing digits are appended (with a {@code .} separator inserted when no fractional segment
-   * existed yet). Issue #4149.
+   * Returns a format string with at least the number of fractional second digits required by {@code precision}. Issue #4149.
+   * <p>
+   * The digits go where the pattern can take them (issue #14883): an existing fraction field ({@code S}, outside quotes) is widened
+   * in place, wherever it is; otherwise a {@code .SSS...} fraction follows the seconds field. Appended blindly at the end of the
+   * pattern it came after an era or a quoted literal ({@code "... BC.000"}, {@code "...000Z.000"}), text no pattern reads back.
+   * The schema pattern reads the fraction back where it is put here (issue #15444, {@link DateUtils#getFractionTolerantFormatter}).
+   * <ul>
+   *   <li>the default pattern: the fraction is appended for the column's precision, trailing zeros included, as before. The
+   *   built-in SQL-timestamp shape reads that text back;</li>
+   *   <li>any other pattern with a seconds field: the fraction follows the seconds only when the value has one
+   *   ({@code valueHasFraction}), so a whole second renders exactly in that pattern, as it does inside a list;</li>
+   *   <li>no seconds field, or a sub-second field spelled with {@code n} (nano-of-second) or {@code N} (nano-of-day) rather than
+   *   {@code S}: the pattern is the user's and is left alone. A {@code .SSS} after the seconds would print the fraction twice.</li>
+   * </ul>
    */
-  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision) {
+  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision, final boolean valueHasFraction) {
     final int needed;
-    if (precision == ChronoUnit.SECONDS)
-      needed = 0;
-    else if (precision == ChronoUnit.MILLIS)
+    if (precision == ChronoUnit.MILLIS)
       needed = 3;
     else if (precision == ChronoUnit.MICROS)
       needed = 6;
@@ -1247,22 +1261,23 @@ public class JsonSerializer {
     if (needed == 0)
       return baseFormat;
 
-    int existing = 0;
-    int i = baseFormat.length() - 1;
-    while (i >= 0 && baseFormat.charAt(i) == 'S') {
-      existing++;
-      i--;
-    }
-    if (existing >= needed)
+    // the same scan the schema pattern is read back with (DateUtils.getFractionTolerantFormatter, issue #15444), so the fraction
+    // goes exactly where the reader looks for it
+    final DateUtils.SecondFields fields = DateUtils.scanSecondFields(baseFormat);
+    final int insertAt;
+    final String insert;
+    if (fields.hasFractionField()) {
+      if (fields.fractionLength() >= needed)
+        return baseFormat;
+      insertAt = fields.fractionEnd();
+      insert = "S".repeat(needed - fields.fractionLength());
+    } else if (fields.fractionInsertionPoint() > 0 && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
+      insertAt = fields.fractionInsertionPoint();
+      insert = "." + "S".repeat(needed);
+    } else
       return baseFormat;
 
-    final StringBuilder b = new StringBuilder(baseFormat.length() + (needed - existing) + 1);
-    b.append(baseFormat);
-    if (existing == 0)
-      b.append('.');
-    for (int j = existing; j < needed; j++)
-      b.append('S');
-    return b.toString();
+    return baseFormat.substring(0, insertAt) + insert + baseFormat.substring(insertAt);
   }
 
 }

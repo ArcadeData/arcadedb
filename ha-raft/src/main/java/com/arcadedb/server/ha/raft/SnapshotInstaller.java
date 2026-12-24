@@ -941,7 +941,7 @@ public final class SnapshotInstaller {
 
     // Raced: the database already exists locally (created/registered concurrently). Refresh in place instead
     // of acquiring, so two creators never race on dbPath. install() manages its own in-flight guard.
-    if (server.existsDatabase(databaseName)) {
+    if (server.isDatabaseOpenOrIdle(databaseName)) {
       install(databaseName, dbPath.toString(), leaderHttpAddrSupplier, leaderHttpsAddrSupplier, clusterToken, server);
       return;
     }
@@ -982,7 +982,7 @@ public final class SnapshotInstaller {
       }
 
       // Re-check right before publishing: the database may have been created concurrently while we downloaded.
-      if (server.existsDatabase(databaseName)) {
+      if (server.isDatabaseOpenOrIdle(databaseName)) {
         deleteDirectoryIfExists(staging);
         // Release our guard before delegating so install()'s own guard does not see a spurious overlap, and
         // record that we no longer own it so the outer finally does not release it a second time.
@@ -1054,7 +1054,8 @@ public final class SnapshotInstaller {
         LogManager.instance().log(SnapshotInstaller.class, Level.SEVERE,
             "Acquired snapshot for new database '%s' was validated but failed to open after publish; removing it "
                 + "and leaving the database absent", openEx, databaseName);
-        server.removeDatabase(databaseName);
+        // As a dropped database: it is left absent, so a request that was tagged with its name leaves no series (issue #15083)
+        server.removeDroppedDatabase(databaseName);
         deleteDirectoryIfExists(dbPath);
         throw new IOException("Acquired snapshot for new database '" + databaseName + "' failed to open after publish", openEx);
       }
@@ -1159,7 +1160,9 @@ public final class SnapshotInstaller {
    * Marks the copy of {@code databaseName} closed on this node as one a resync could not verify - the leader did not
    * hold it - so {@code ArcadeDBServer.getDatabase} refuses to reopen it while this node is a follower (issue #8589).
    * Durable, so a restart does not reopen it either. A no-op for a REGISTERED database - this node serves it, and what
-   * keeps it from serving it stale is the caller's own verdict - and for a name with no directory left.
+   * keeps it from serving it stale is the caller's own verdict - and for a name with no directory left. A no-op too for
+   * a database this node closed because nobody used it (issue #15621): it is in service like a registered one, and every
+   * entry for it since has reopened it, so it is no more behind than an open copy is.
    * <p>
    * The check and the write hold the registry lock, so no reopen can slip between them: a reopen that ran before sees
    * no marker and registers the copy (which the caller then finds registered), and one that runs after is refused.
@@ -1172,7 +1175,7 @@ public final class SnapshotInstaller {
     // Lock-free early outs first, so a reconcile that reports the same databases LEADER_MISSING on every install does not
     // queue on the registry lock for each of them: a registered database is not marked, and an existing mark stays -
     // only an install or a drop removes it, and neither can run concurrently with the caller's install.
-    if (server.existsDatabase(databaseName))
+    if (server.isDatabaseOpenOrIdle(databaseName))
       return false;
     final Path dbDir = Path.of(server.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY),
         databaseName);
@@ -1180,7 +1183,7 @@ public final class SnapshotInstaller {
     if (Files.exists(marker))
       return true;
     synchronized (server.getDatabasesLock()) {
-      if (server.existsDatabase(databaseName) || !Files.isDirectory(dbDir))
+      if (server.isDatabaseOpenOrIdle(databaseName) || !Files.isDirectory(dbDir))
         return false;
       // The marker itself is deliberately not re-checked: a concurrent caller that wrote it first makes this a second,
       // idempotent write of the same empty file, which is cheaper than another branch on a path this rare.
@@ -2409,7 +2412,10 @@ public final class SnapshotInstaller {
         continue;
       }
 
-      final String snapshotUrl = (https ? "https://" : "http://") + endpoint + "/api/v1/ha/snapshot/" + databaseName;
+      // The name as one segment of the path (issue #15630): as it is, 'a#b' downloaded the files of the database 'a', which
+      // were then installed under the name 'a#b'.
+      final String snapshotUrl = (https ? "https://" : "http://") + endpoint + "/api/v1/ha/snapshot/"
+          + PeerRequest.pathSegment(databaseName);
       try {
         downloadSnapshot(databaseName, snapshotNewDir, snapshotUrl, clusterToken, https, useSSL, server);
         return; // Success
