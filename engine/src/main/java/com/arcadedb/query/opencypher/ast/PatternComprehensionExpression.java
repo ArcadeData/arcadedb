@@ -26,6 +26,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentityMultiset;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
@@ -580,6 +581,17 @@ public class PatternComprehensionExpression implements Expression {
       final Vertex startVertex, final Direction direction,
       final String[] relTypeArray, final NodePattern endNodePattern,
       final RelationshipPattern relPattern) {
+    // A relationship variable already bound, by an earlier clause or an earlier hop, is a reference to that relationship: the
+    // hop takes that edge only, and none when the variable holds no edge, as the null of an OPTIONAL MATCH that found nothing
+    // (issue #13930). The row holding the name is what makes it bound, as for the hop of a MATCH (issue #12621)
+    final RID boundEdge;
+    if (GraphTraverser.isBoundRelationshipList(currentResult, relPattern.getVariable())) {
+      if (!(currentResult.getProperty(relPattern.getVariable()) instanceof Edge bound))
+        return;
+      boundEdge = bound.getIdentity();
+    } else
+      boundEdge = null;
+
     final Iterator<Edge> edges = adjacency(startVertex, direction, relTypeArray, context);
 
     // Row reused across every candidate edge of this expansion: only the relationship variable
@@ -596,6 +608,8 @@ public class PatternComprehensionExpression implements Expression {
     while (edges.hasNext()) {
       resultList.step();
       final Edge edge = edges.next();
+      if (boundEdge != null && !LightEdgeRID.isSameEdge(boundEdge, edge.getIdentity()))
+        continue;
       // Relationship uniqueness: an edge an earlier hop of the pattern walked cannot be walked again
       if (usedEdges != null && usedEdges.contains(edge.getIdentity()))
         continue;

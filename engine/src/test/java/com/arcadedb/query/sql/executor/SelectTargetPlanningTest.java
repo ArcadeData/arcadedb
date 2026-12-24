@@ -778,6 +778,35 @@ class SelectTargetPlanningTest extends TestHelper {
     assertThat(ParallelTypeScan.isAllowed(deeper)).as("a real row above a bare one").isFalse();
   }
 
+  /** Regression test for issue #15917: the tracking context of a remembered subquery hides no row of the contexts above it. */
+  @Test
+  void aRowAboveATrackedSubqueryKeepsItsNestedStatementsOnOneThread() {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    for (final String variable : new String[] { "current", MatchBindMatchedStep.MATCHED_VARIABLE }) {
+      final BasicCommandContext outer = new BasicCommandContext();
+      outer.setDatabase(db);
+      final CorrelatedSubQueryCache cache = new CorrelatedSubQueryCache(10, db.getModificationCount());
+      final CorrelatedSubQueryCache.TrackingContext tracked = cache.newContext(outer);
+      final BasicCommandContext nested = new BasicCommandContext();
+      nested.setDatabase(db);
+      nested.setParentWithoutOverridingChild(tracked);
+      // A CONTEXT WHOSE PARENT IS WHAT $parent ANSWERS IN THE TRACKED RUN
+      final BasicCommandContext underView = new BasicCommandContext();
+      underView.setDatabase(db);
+      underView.setParentWithoutOverridingChild(tracked.getParent());
+      for (final CommandContext context : new CommandContext[] { tracked, nested, underView })
+        assertThat(ParallelTypeScan.isAllowed(context)).as("%s: no row yet", variable).isTrue();
+
+      outer.setVariable(variable, new ResultInternal(Map.of("n", 1)));
+      for (final CommandContext context : new CommandContext[] { tracked, nested, underView })
+        assertThat(ParallelTypeScan.isAllowed(context)).as("%s: under the row of the outer context", variable).isFalse();
+
+      // ASKING READS NO STATE OF THE OUTER QUERY, SO THE RESULT OF THE RUN CAN STILL BE REMEMBERED
+      cache.store(tracked, outer, db, List.of());
+      assertThat(cache.isDisabled()).as(variable).isFalse();
+    }
+  }
+
   // ---- #12537: a subquery under a SELECT without a target scans in parallel ----
   /*
    * Issue #12537: a SELECT without a target runs its projection on a bare row (EmptyDataGeneratorStep), which it binds as

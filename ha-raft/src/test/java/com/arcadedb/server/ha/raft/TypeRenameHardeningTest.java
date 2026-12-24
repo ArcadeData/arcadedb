@@ -165,8 +165,9 @@ class TypeRenameHardeningTest {
   }
 
   /**
-   * The same crash with the rename shipped as a schema DELTA (#6989): the boot-time load re-saved the old schema without
-   * the buckets it could not find, so the delta lands on a document that is not the base it was computed against.
+   * The same crash with the rename shipped as a schema DELTA (#6989). The boot-time load used to re-save the old schema without
+   * the buckets it could not find, so the delta landed on a document that was not the base it was computed against; the files are
+   * back under their old names before that load now (issue #15775), and the base is the one the delta was computed against.
    */
   // Regression for #9891: the HA half of the hardening of a replicated type rename (#9762): <ul> <li>item 1 - the schema-file-renames refusal has no override, deliberately:...
   @Test
@@ -183,6 +184,7 @@ class TypeRenameHardeningTest {
     leaderDb = (LocalDatabase) new DatabaseFactory(leaderPath.toString()).open();
     db = (LocalDatabase) new DatabaseFactory(followerPath.toString()).open();
     assertThat(componentNames(db)).isEqualTo(componentNames(leaderDb));
+    final Map<Integer, String> componentNamesBefore = componentNames(db);
 
     // The leader's side: the renames its session recorded and the schema it published
     final JSONObject baseSchema = leaderDb.getSchema().getEmbedded().toJSON();
@@ -215,12 +217,17 @@ class TypeRenameHardeningTest {
     db.kill();
     db.close();
 
-    // Boot: the schema on disk is the old one, naming files that are now under the new names
+    // Boot: the schema on disk is the old one, and the files it names were moved. The open brings them back under the names that
+    // schema knows before it loads it (issue #15775), so the type boots with its buckets, its index and its records
     db = (LocalDatabase) new DatabaseFactory(followerPath.toString()).open();
     assertThat(db.getSchema().existsType("R")).as("the old schema.json is what boots").isTrue();
     assertThat(db.getSchema().existsType("R2")).isFalse();
-    for (final Map.Entry<Integer, String> moved : movedBeforeCrash.entrySet())
-      assertThat(db.getFileManager().getFile(moved.getKey()).getComponentName()).isEqualTo(moved.getValue());
+    assertThat(componentNames(db)).isEqualTo(componentNamesBefore);
+    assertThat(db.getSchema().getType("R").getBuckets(false)).hasSize(2);
+    assertThat(db.getSchema().getType("R").getAllIndexes(false)).hasSize(1);
+    try (final ResultSet rs = db.query("sql", "SELECT count(@rid) AS c FROM R")) {
+      assertThat(rs.next().<Long>getProperty("c")).as("no record out of reach").isEqualTo(RECORDS);
+    }
 
     // The replay of the uncommitted-to-the-state-machine entry
     new DatabaseBoundStateMachine(db).applySchemaEntry(RaftLogEntryCodec.decode(entry), 42L, false);

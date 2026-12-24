@@ -43,6 +43,7 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -440,12 +441,10 @@ class DocumentValidationTest extends TestHelper {
     clazz.createProperty("byte", Type.BYTE).setMax("11");
     Calendar cal = Calendar.getInstance();
     cal.add(Calendar.DAY_OF_MONTH, 1);
-    SimpleDateFormat format = new SimpleDateFormat(database.getSchema().getDateFormat());
-    clazz.createProperty("date", Type.DATE).setMax(format.format(cal.getTime()));
+    clazz.createProperty("date", Type.DATE).setMax(asBound(cal, database.getSchema().getDateFormat()));
     cal = Calendar.getInstance();
     cal.add(Calendar.HOUR, 1);
-    format = new SimpleDateFormat(database.getSchema().getDateTimeFormat());
-    clazz.createProperty("datetime", Type.DATETIME).setMax(format.format(cal.getTime()));
+    clazz.createProperty("datetime", Type.DATETIME).setMax(asBound(cal, database.getSchema().getDateTimeFormat()));
 
     clazz.createProperty("decimal", Type.DECIMAL).setMax("11");
     clazz.createProperty("double", Type.DOUBLE).setMax("11");
@@ -508,12 +507,10 @@ class DocumentValidationTest extends TestHelper {
     clazz.createProperty("byte", Type.BYTE).setMin("11");
     Calendar cal = Calendar.getInstance();
     cal.add(Calendar.HOUR, cal.get(Calendar.HOUR) == 11 ? 0 : 1);
-    SimpleDateFormat format = new SimpleDateFormat(database.getSchema().getDateFormat());
-    clazz.createProperty("date", Type.DATE).setMin(format.format(cal.getTime()));
+    clazz.createProperty("date", Type.DATE).setMin(asBound(cal, database.getSchema().getDateFormat()));
     cal = Calendar.getInstance();
     cal.add(Calendar.HOUR, 1);
-    format = new SimpleDateFormat(database.getSchema().getDateTimeFormat());
-    clazz.createProperty("datetime", Type.DATETIME).setMin(format.format(cal.getTime()));
+    clazz.createProperty("datetime", Type.DATETIME).setMin(asBound(cal, database.getSchema().getDateTimeFormat()));
 
     clazz.createProperty("decimal", Type.DECIMAL).setMin("11");
     clazz.createProperty("double", Type.DOUBLE).setMin("11");
@@ -840,6 +837,13 @@ class DocumentValidationTest extends TestHelper {
     final EmbeddedDocument embedded = v.getEmbedded("embedded");
     assertThat(embedded).isNotNull();
     assertThat(embedded.getInteger("value")).isEqualTo(300);
+  }
+
+  /** A {@link Date} is stored as its UTC wall clock, and a bound is compared with it as written (issue #15352): the text has to be in UTC too. */
+  private static String asBound(final Calendar calendar, final String pattern) {
+    final SimpleDateFormat format = new SimpleDateFormat(pattern);
+    format.setTimeZone(TimeZone.getTimeZone("UTC"));
+    return format.format(calendar.getTime());
   }
 
   private void checkFieldValue(final Document toCheck, final String field, final Object newValue) {
