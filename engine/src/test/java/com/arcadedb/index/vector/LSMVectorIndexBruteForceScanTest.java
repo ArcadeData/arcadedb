@@ -334,7 +334,7 @@ class LSMVectorIndexBruteForceScanTest extends TestHelper {
     try {
       final List<Pair<RID, Float>> results = new ArrayList<>();
       // Pass snapshot A together with vectorsFromA - they must stay consistent regardless of the live field.
-      index.bruteForceScan(query, 5, null, results, vectorsFromA, ordinalA);
+      index.exactScan().bruteForceScan(query, 5, null, results, vectorsFromA, ordinalA);
 
       assertThat(results).isNotEmpty();
       final Pair<RID, Float> top = results.getFirst();

@@ -155,7 +155,7 @@ class ProductQuantizationTest {
       // The graph numbers its nodes by ordinal; the vid of an ordinal is found by the vector it holds
       final int[] ordinalToVectorId = index.getOrdinalToVectorIdForTest();
       assertThat(ordinalToVectorId).hasSize(VECTORS);
-      final RandomAccessVectorValues stored = index.searchVectorValues(ordinalToVectorId);
+      final RandomAccessVectorValues stored = index.scorers().searchVectorValues(ordinalToVectorId);
       final java.util.Map<Integer, Integer> vidOfHash = new java.util.HashMap<>();
       for (int vid = 0; vid < VECTORS; vid++)
         vidOfHash.put(java.util.Arrays.hashCode(base[vid]), vid);

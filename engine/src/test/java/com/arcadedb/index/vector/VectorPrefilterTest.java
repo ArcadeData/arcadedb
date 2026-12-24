@@ -488,7 +488,7 @@ class VectorPrefilterTest {
    * pathology as #6502, no pre-filter equivalent before this fix.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY}
-   * directly against the PQ score function (via {@code LSMVectorIndex#preFilterApproximate}), never touching a raw
+   * directly against the PQ score function (via {@code VectorExactScan#preFilterApproximate}), never touching a raw
    * vector, so it stays zero-disk-I/O like the graph-walk path it replaces. Since the graph walk's own final score for
    * a node is that same PQ function (the reranker forwards to it - see {@code findNeighborsFromVectorApproximate}),
    * the two plans must agree exactly on both ranking and score for any candidate they can both reach.
@@ -723,7 +723,7 @@ class VectorPrefilterTest {
    * passes to fill groups that barely exist under the filter.
    * <p>
    * The fix scores an allow-list narrower than {@link GlobalConfiguration#VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY}
-   * directly (via {@code LSMVectorIndex#preFilterGrouped}) instead of walking the graph, applying the same
+   * directly (via {@code VectorGroupedSearch#preFilterGrouped}) instead of walking the graph, applying the same
    * {@code GroupAdmissionState} cap the graph-walk path applies to its own output. The tests below pin:
    * <ul>
    *   <li>{@link #aNarrowAllowListTakesThePreFilterPlanAndMatchesTheGraphAnswer} - the plan switches on below the
@@ -1541,7 +1541,7 @@ class VectorPrefilterTest {
     private void invokeBruteForceScan(final LSMVectorIndex index, final float[] query, final int k,
         final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final RandomAccessVectorValues vectors,
         final int[] ordinalMap) throws Exception {
-      index.bruteForceScan(VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
+      index.exactScan().bruteForceScan(VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
     }
 
     /**

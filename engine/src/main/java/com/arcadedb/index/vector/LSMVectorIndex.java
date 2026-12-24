@@ -61,10 +61,13 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
+import com.arcadedb.index.vector.VectorExactScan.PreFilterPlan;
 import com.arcadedb.index.vector.VectorGraphLoader.GraphToPublish;
 import com.arcadedb.index.vector.VectorGraphLoader.PersistedGraphCheck;
 import com.arcadedb.index.vector.VectorGraphLoader.QueuedEntries;
 import com.arcadedb.index.vector.VectorGraphLoader.ReuseCandidate;
+import com.arcadedb.index.vector.VectorScorers.BinaryQueryScorer;
+import com.arcadedb.index.vector.VectorScorers.CandidateScorer;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.BucketLSMVectorIndexBuilder;
@@ -94,12 +97,10 @@ import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
-import io.github.jbellis.jvector.quantization.ImmutablePQVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
-import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
@@ -118,7 +119,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
-import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
@@ -230,16 +230,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * came back short. A threshold that is not above 0 also keeps JVector off its threshold early-termination path, as 0 did.
    */
   static final float NO_SCORE_FLOOR = Float.NEGATIVE_INFINITY;
-
-  // Ceiling on how far findNeighborsFromVectorGrouped will resume a search that has not yet opened `limit` distinct
-  // groups, expressed in beams (issue #5761). How far it *needs* to go is a property of the data - a group whose
-  // members are all closer to the query than any other group's nearest member has to be walked past before a second
-  // group appears - so the choice is between a bound that under-answers on pathological data and an unbounded walk
-  // that degenerates to a full scan on a low-cardinality group key. Sixteen beams is ~1,600 candidates at the default
-  // efSearch: it covers group densities into the low thousands, and costs well under a millisecond even when it is
-  // all spent. A query that exhausts it returns fewer than `limit` groups and is counted in
-  // groupedSearchesShortOfLimit, which is the operator's cue to raise efSearch.
-  private static final int GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR = 16;
 
   // Not final: a compaction swaps in a new data file, and this index is named after its component - see
   // getMostRecentFileName(). Every node names the index after the file it holds, so the leader has to
@@ -409,6 +399,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private final VectorGraphBuilder graphBuilder;
   /** Loads the persisted graph, or decides that it has to be rebuilt (#15592). */
   private final VectorGraphLoader graphLoader;
+  /** Scores the candidates of every search: exact, PQ and BINARY (#15592). */
+  private final VectorScorers scorers;
+  /** The delta scan, the brute-force scan and the pre-filter plan (#15592). */
+  private final VectorExactScan exactScan;
+  /** The grouped search (#15592). */
+  private final VectorGroupedSearch groupedSearch;
 
   // The heap the cache of the graph build running on this index plans on, 0 when none runs (issue #12544): the float build
   // cache, or the quantized rows and the small float cache next to them. The cache is local to the build and preloaded in
@@ -1330,6 +1326,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     this.rebuildScheduler = new VectorRebuildScheduler(this);
     this.graphBuilder = new VectorGraphBuilder(this);
     this.graphLoader = new VectorGraphLoader(this);
+    this.scorers = new VectorScorers(this);
+    this.exactScan = new VectorExactScan(this, scorers);
+    this.groupedSearch = new VectorGroupedSearch(this, scorers, exactScan);
     try {
       this.indexName = name;
 
@@ -1388,6 +1387,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     this.rebuildScheduler = new VectorRebuildScheduler(this);
     this.graphBuilder = new VectorGraphBuilder(this);
     this.graphLoader = new VectorGraphLoader(this);
+    this.scorers = new VectorScorers(this);
+    this.exactScan = new VectorExactScan(this, scorers);
+    this.groupedSearch = new VectorGroupedSearch(this, scorers, exactScan);
     this.indexName = name;
 
     this.metadata = new LSMVectorIndexMetadata(null, new String[0], -1);
@@ -2739,18 +2741,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       return;
     compactionFileLock = -1;
     getDatabase().getTransactionManager().unlockFile(fileId, Thread.currentThread());
-  }
-
-  /**
-   * The memory-resident PQ score function of {@code query} over {@code codes}, on the engine's scale: jvector's
-   * {@link PQVectors#precomputedScoreFunctionFor} for every similarity but EUCLIDEAN, whose scores already are the engine's,
-   * and {@link EuclideanPQScores#scoreFunctionFor} for that one, which scores {@code 1 / d^2} rather than jvector's saturating
-   * {@code 1 / (1 + d^2)} (issue #15216). Every score it gives is read back with {@link #scoreToDistance}.
-   */
-  private ScoreFunction.ApproximateScoreFunction pqScoreFunction(final PQVectors codes, final VectorFloat<?> query) {
-    if (metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN)
-      return codes.precomputedScoreFunctionFor(query, metadata.similarityFunction);
-    return EuclideanPQScores.scoreFunctionFor(codes, query);
   }
 
   /**
@@ -4482,15 +4472,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * The similarity handed to a graph node whose vector can no longer be read. Every score the engine hands out has
-   * {@code 0} as its floor: {@code (1 + cosine) / 2} bottoms out there at {@code cosine = -1}, the EUCLIDEAN
-   * {@code 1 / d^2} (issue #14155) approaches it from above as the squared distance grows, and {@code (1 + dot) / 2}
-   * bottoms out there for the unit-length vectors JVector documents as the precondition for using
-   * {@code DOT_PRODUCT} at all. A node scored this way therefore sorts at or behind every real candidate.
-   */
-  private static final float UNREADABLE_NODE_SCORE = 0.0f;
-
-  /**
    * How much a BINARY search widens its candidates when its rerank came up short (issue #9396), and how many groups and
    * members per group the grouped one fetches per requested one (issue #9633). The ungrouped search starts from
    * {@code k * rerankOversample} candidates (issue #10968).
@@ -4512,224 +4493,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
   /** How many times a BINARY search whose rerank came up short of k widens its candidate budget and asks again. */
   static final int   BINARY_RERANK_MAX_ATTEMPTS = 6;
-
-  /**
-   * The scoring function used to walk the graph: the configured similarity for a vector that can be read, and
-   * {@link #UNREADABLE_NODE_SCORE} for one that cannot.
-   * <p>
-   * A deleted vector stays in the graph until the next rebuild and its pages are released as soon as it is
-   * tombstoned, so {@link ArcadePageVectorValues} hands back a placeholder rather than null (issue #3715).
-   * Scoring that placeholder is meaningless, and for
-   * {@code COSINE} it is worse than meaningless: the placeholder's squared magnitude underflows to zero in float,
-   * so the similarity comes back {@code Infinity}. That made every tombstone the <i>best</i> candidate in the beam -
-   * it displaced the real neighbours a query near deleted data was looking for, and tripped JVector's own
-   * {@code 0 <= score <= 1} assertion when they were enabled (issue #5558).
-   */
-  ScoreFunction.ExactScoreFunction liveOnlyScoreFunction(final VectorFloat<?> queryVector,
-      final RandomAccessVectorValues vectors) {
-    final VectorSimilarityFunction function = metadata.similarityFunction;
-    if (vectors instanceof final ArcadePageVectorValues pageValues) {
-      // Scored where the vector lies, without materializing it (issue #11003), against a query whose norm is worked out once
-      final FlatVectorCache.Query query = FlatVectorCache.Query.of(queryVector);
-      return node -> {
-        final float similarity = pageValues.similarity(node, query, function);
-        return Float.isNaN(similarity) ? UNREADABLE_NODE_SCORE : similarity;
-      };
-    }
-    return node -> {
-      final VectorFloat<?> vector = vectors.getVector(node);
-      if (vector == null)
-        return UNREADABLE_NODE_SCORE;
-      return FlatVectorCache.similarity(function, queryVector, vector);
-    };
-  }
-
-  /**
-   * How a search scores the candidates it ranks against each other before it answers: a graph ordinal (the brute-force
-   * completion, the pre-filter plan) and a row of the delta buffer. Every candidate of one search goes through the same
-   * scorer, so the rows a graph walk, a scan and the delta buffer contribute are ranked on one scale (issue #10968).
-   */
-  private interface CandidateScorer {
-    /** @return the similarity of the vector at {@code ordinal}, or {@code NaN} when it cannot be read. */
-    float ordinal(int ordinal);
-
-    /** @return the similarity of the vector of {@code entry}, or {@code NaN} when it cannot be read. */
-    float delta(DeltaVectorEntry entry);
-  }
-
-  /** The scorer of every search but a BINARY one: the configured similarity against the vectors {@code vectors} reads. */
-  private CandidateScorer exactScorer(final VectorFloat<?> queryVector, final RandomAccessVectorValues vectors) {
-    final ArcadePageVectorValues pageValues = vectors instanceof final ArcadePageVectorValues p ? p : null;
-    final FlatVectorCache.Query query = pageValues != null ? FlatVectorCache.Query.of(queryVector) : null;
-    return new CandidateScorer() {
-      @Override
-      public float ordinal(final int ordinal) {
-        // The location says the vector is live, but the read can still fail - a document whose vector property was
-        // removed or has the wrong type comes back as the placeholder, not as a vector. Scoring it would pair a real
-        // RID with a meaningless distance, and under COSINE with a distance of minus infinity, i.e. first place.
-        if (pageValues != null)
-          return pageValues.similarity(ordinal, query, metadata.similarityFunction);
-        final VectorFloat<?> vector = vectors != null ? vectors.getVector(ordinal) : null;
-        if (vector == null)
-          return Float.NaN;
-        return FlatVectorCache.similarity(metadata.similarityFunction, queryVector, vector);
-      }
-
-      @Override
-      public float delta(final DeltaVectorEntry entry) {
-        // Read back when the buffer declined to keep the payload (issue #7357), skipped when even that fails
-        final VectorFloat<?> vector = deltaVectorOf(entry);
-        return vector == null ? Float.NaN : FlatVectorCache.similarity(metadata.similarityFunction, queryVector, vector);
-      }
-    };
-  }
-
-  /**
-   * The scorer of the graph ordinals of a PQ search without a re-rank (issue #14506): the walk's own memory-resident PQ score
-   * function, so the rows a {@link #bruteForceScan} adds to the walk's answer are on the walk's scale and read no vector. Graph
-   * ordinals only: the delta rows of a PQ search are put on the PQ scale by {@link #mergeWithDeltaScanApproximate}, which
-   * quantizes them through the codebook pinned with the codes, and the scan never scores the buffer.
-   */
-  private static CandidateScorer approximateScorer(final ScoreFunction.ApproximateScoreFunction scoreFunction) {
-    return new CandidateScorer() {
-      @Override
-      public float ordinal(final int ordinal) {
-        return scoreFunction.similarityTo(ordinal);
-      }
-
-      @Override
-      public float delta(final DeltaVectorEntry entry) {
-        throw new IllegalStateException("The PQ scorer of a graph scan scores graph ordinals only");
-      }
-    };
-  }
-
-  /**
-   * The scorer of a search: the BINARY one for a BINARY index, else {@link #exactScorer}.
-   *
-   * @param ordinalMap the ordinals the scorer resolves, the snapshot the search pins with its graph
-   */
-  private CandidateScorer candidateScorer(final float[] queryVector, final VectorFloat<?> queryVectorFloat,
-      final RandomAccessVectorValues vectors, final int[] ordinalMap) {
-    return metadata.quantizationType == VectorQuantizationType.BINARY ?
-        new BinaryQueryScorer(queryVector, ordinalMap) :
-        exactScorer(queryVectorFloat, vectors);
-  }
-
-  /**
-   * Scores a BINARY search on the one-bit codes the index pages store, as a Hamming distance between the code of the
-   * query and the code of each candidate (issue #10968), where the search used to rebuild every candidate as a float
-   * vector and score that.
-   * <p>
-   * The query is quantized by the same rule as the rows, so the number is exactly what the configured similarity gives
-   * the two reconstructions ({@link BinaryCodeCache#similarity}, the engine's scale, so the reciprocal squared distance
-   * for EUCLIDEAN, issue #14155): every path that still scores reconstructions (a delta row read back from its page,
-   * {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta buffer rank their rows on
-   * one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
-   * reranks what this scorer selected on the stored vectors, and that rerank is the answer.
-   * <p>
-   * Codes come from the index-scoped {@link BinaryCodeCache}, and a miss reads the row from its page into a scratch this
-   * scorer owns, so a search allocates nothing per candidate. One instance per search, used by one thread.
-   */
-  private final class BinaryQueryScorer implements CandidateScorer, ScoreFunction.ExactScoreFunction {
-    private final long[]              query;
-    private final int[]               ordinalMap;
-    private final VectorLocationIndex locations;
-    private final BinaryCodeCache     cache;
-    private final int                 words;
-    private final long[]              code;
-    private final byte[]              row;
-    private final float[]             scales = new float[2];
-
-    private BinaryQueryScorer(final float[] queryVector, final int[] ordinalMap) {
-      this.words = BinaryCodeCache.wordsFor(metadata.dimensions);
-      this.query = new long[words];
-      this.code = new long[words];
-      this.row = new byte[QuantizedBuildVectors.rowBytes(VectorQuantizationType.BINARY, metadata.dimensions)];
-      this.ordinalMap = ordinalMap;
-      this.locations = vectorIndex();
-      this.cache = searchCaches.getSearchBinaryCodes();
-      encode(queryVector, query);
-    }
-
-    /** The graph walk: an unreadable node scores {@link #UNREADABLE_NODE_SCORE}, as {@link #liveOnlyScoreFunction} has it. */
-    @Override
-    public float similarityTo(final int node) {
-      final float similarity = ordinal(node);
-      return Float.isNaN(similarity) ? UNREADABLE_NODE_SCORE : similarity;
-    }
-
-    @Override
-    public float ordinal(final int ordinal) {
-      if (ordinalMap == null || ordinal < 0 || ordinal >= ordinalMap.length)
-        return Float.NaN;
-      return similarity(distanceTo(ordinalMap[ordinal]));
-    }
-
-    @Override
-    public float delta(final DeltaVectorEntry entry) {
-      // A committed row has its code on its page; one of the calling transaction's own rows has none yet (issue #7378),
-      // so its vector is quantized here exactly as the page will store it
-      if (entry.vectorId != TransactionVectorOverlay.PENDING_VECTOR_ID)
-        return similarity(distanceTo(entry.vectorId));
-      final VectorFloat<?> vector = deltaVectorOf(entry);
-      if (vector == null)
-        return Float.NaN;
-      final float[] components = new float[vector.length()];
-      for (int i = 0; i < components.length; i++)
-        components[i] = vector.get(i);
-      encode(components, code);
-      return similarity(BinaryCodeCache.hammingDistance(query, code, words));
-    }
-
-    /** @return the Hamming distance to the code of {@code vectorId}, or {@code -1} when it cannot be read. */
-    private int distanceTo(final int vectorId) {
-      // A map a renumbering compaction translated holds -1 for the vectors that are gone (issue #9241)
-      if (vectorId < 0)
-        return -1;
-      if (cache != null) {
-        final int distance = cache.hammingDistance(vectorId, query);
-        if (distance >= 0)
-          return distance;
-      }
-      final long offsetAndFlag = locations.getOffsetAndFlag(vectorId);
-      if (offsetAndFlag == VectorLocationIndex.ABSENT)
-        return -1;
-      if (readQuantizedRowFromOffset(VectorLocationIndex.offsetOf(offsetAndFlag), VectorLocationIndex.isCompactedOf(offsetAndFlag),
-          row, 0, scales) != ROW_OK)
-        return -1;
-      BinaryCodeCache.pack(row, 0, metadata.dimensions, scales[0], code, 0);
-      if (cache != null)
-        cache.put(vectorId, code, 0);
-      return BinaryCodeCache.hammingDistance(query, code, words);
-    }
-
-    private float similarity(final int distance) {
-      return distance < 0 ? Float.NaN : BinaryCodeCache.similarity(metadata.similarityFunction, distance, metadata.dimensions);
-    }
-
-    /** The code of a float vector: {@link VectorQuantizer#quantizeToBinary}, the rule the pages are written with, packed. */
-    private void encode(final float[] vector, final long[] destination) {
-      final VectorQuantizationMetadata.BinaryQuantizationMetadata quantized = VectorQuantizer.quantizeToBinary(vector);
-      BinaryCodeCache.pack(quantized.packed, 0, metadata.dimensions, quantized.median, destination, 0);
-    }
-  }
-
-  /**
-   * The vector values a search scores against: the page-backed reader, handed the index-scoped cache so a working
-   * set survives across queries (issue #5412).
-   * <p>
-   * There is only one source, and that is what the callers rely on: {@code graphIndex} is only ever assigned a graph
-   * loaded from disk or one built by a from-scratch build, and both publish the {@code ordinalMap} that describes
-   * them in the same write lock - so the map a caller passes always means what the graph it scores against means,
-   * the pairing issue #4581 exists to keep intact.
-   */
-  RandomAccessVectorValues searchVectorValues(final int[] ordinalMap) {
-    final String vectorProp =
-        vectorPropertyName();
-    return ArcadePageVectorValues.forSearch(getDatabase(), metadata.dimensions, vectorProp, vectorIndex(), ordinalMap,
-        this, searchCaches.getSearchVectorCache());
-  }
 
   /** Visible for tests: the ordinal-to-vector-id map the next search would capture. */
   int[] getOrdinalToVectorIdForTest() {
@@ -5116,7 +4879,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     lock.writeLock().lock();
     try {
       final int[] ordinalMap = ordinalToVectorId;
-      final RandomAccessVectorValues values = searchVectorValues(ordinalMap);
+      final RandomAccessVectorValues values = scorers.searchVectorValues(ordinalMap);
       for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
         final int vectorId = ordinalMap[ordinal];
         if (!rid.equals(vectorIndex().getRid(vectorId)))
@@ -5140,572 +4903,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * whatever it scored.
    */
   float scoreOrdinalForTest(final float[] queryVector, final int ordinal) {
-    return liveOnlyScoreFunction(vts.createFloatVector(queryVector), searchVectorValues(ordinalToVectorId))
+    return scorers.liveOnlyScoreFunction(vts.createFloatVector(queryVector), scorers.searchVectorValues(ordinalToVectorId))
         .similarityTo(ordinal);
-  }
-
-  /**
-   * Whether {@code vectorId} is a tombstoned id of the committed index.
-   * <p>
-   * A row the calling transaction has queued but not yet committed carries {@code PENDING_VECTOR_ID}: ids are
-   * minted by {@code allocateVectorId()} during commit replay, so it has none, and asking the tombstone set about
-   * a placeholder would be asking the committed index about a row it has never seen (issue #7378).
-   */
-  private static boolean isTombstoned(final int vectorId, final VectorLocationIndex locations) {
-    return vectorId != TransactionVectorOverlay.PENDING_VECTOR_ID && locations.isDeleted(vectorId);
-  }
-
-  /**
-   * Brute-force scan of delta vectors (inserted since last graph rebuild) and merge with graph search results.
-   * <p>
-   * The delta buffer holds every vector ingested since the last graph rebuild, so under sustained ingestion it
-   * can grow to hundreds of thousands of entries. The scan therefore keeps a bounded top-k heap and prunes on
-   * the current k-th distance instead of appending every candidate and sorting the whole list: allocation is
-   * O(k) per query rather than O(delta), and the sort is O(delta log k) rather than O(delta log delta)
-   * (issue #5391). Scoring an entry that still carries its payload allocates nothing at all; one whose payload
-   * the buffer's heap budget declined costs a page read and one conversion here instead (issue #7357).
-   * <p>
-   * The scan honours the search's {@code guard} (issue #11110), as the graph walk does through
-   * {@link LiveVectorBitsFilter}: it tests the allow-list once per buffered entry, and the buffer is not only the
-   * vectors written since the last build but also every vector a build left unreachable, so a walk that ends early
-   * hands the rest of the search to this loop. {@code null} for a scan nothing can stop.
-   */
-  private void mergeWithDeltaScan(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final TransactionVectorOverlay overlay,
-      final WorkGuard guard) {
-    // The buffer as the calling transaction sees it: its own uncommitted rows appended, the rows it superseded
-    // dropped (issue #7378). Without an overlay this is the plain volatile snapshot and costs nothing extra.
-    mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, mergedDelta(overlay), guard);
-  }
-
-  /** {@link #mergeWithDeltaScan} scoring the buffer with {@code scorer}, the scorer of the search it merges into. */
-  private void mergeWithDeltaScan(final CandidateScorer scorer, final int k, final Set<RID> allowedRIDs,
-      final List<Pair<RID, Float>> results, final TransactionVectorOverlay overlay, final WorkGuard guard) {
-    mergeWithDeltaScan(scorer, k, allowedRIDs, results, mergedDelta(overlay), guard);
-  }
-
-  /**
-   * {@link #mergeWithDeltaScan}'s body, over a buffer view the caller has already merged. Separate so a caller
-   * that needs the merged list for itself - {@link #mergeWithDeltaScanApproximate}, which walks it again to resolve
-   * the rows this scan admitted - does not pay for {@code augment()} twice per search: it is a pass over the whole
-   * committed buffer plus an allocation sized to it, on the path whose contract is microseconds.
-   */
-  private void mergeWithDeltaScan(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final List<DeltaVectorEntry> currentDelta,
-      final WorkGuard guard) {
-    mergeWithDeltaScan(exactScorer(queryVectorFloat, null), k, allowedRIDs, results, currentDelta, guard);
-  }
-
-  private void mergeWithDeltaScan(final CandidateScorer scorer, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final List<DeltaVectorEntry> currentDelta,
-      final WorkGuard guard) {
-    if (currentDelta.isEmpty() || k <= 0)
-      return;
-
-    // Collect already-seen RIDs from graph results to avoid duplicates
-    final RidHashSet seenRIDs = new RidHashSet(results.size());
-    for (final Pair<RID, Float> r : results)
-      seenRIDs.add(r.getFirst());
-
-    // Max-heap on distance: the head is the current worst kept candidate, so the k-th best distance is O(1)
-    // to read and the worst entry is O(log k) to evict.
-    final PriorityQueue<Pair<RID, Float>> best = new PriorityQueue<>(Math.max(1, k),
-        (a, b) -> Float.compare(b.getSecond(), a.getSecond()));
-    best.addAll(results);
-    while (best.size() > k)
-      best.poll();
-
-    // Hoisted out of the loop, all three of them, because this loop runs once per buffered vector per query and
-    // the buffer reaches tens of thousands of entries (issue #6797):
-    //  - vectorIndex() is a volatile read behind a materialization check, and one snapshot is also more correct
-    //    than one read per entry - the tombstone question has to be asked of a single generation;
-    //  - an index with no tombstones at all cannot answer isDeleted() true for anything, so the per-entry hash
-    //    lookup can be skipped outright rather than performed and discarded;
-    //  - the allow-list test is two branches when there is no allow-list, which is the common case.
-    final VectorLocationIndex locations = vectorIndex();
-    final boolean anyDeleted = locations.getDeletedCount() > 0;
-    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
-    final VectorSimilarityFunction similarity = metadata.similarityFunction;
-
-    // The k-th best distance, kept unboxed. Reading it off the heap head per entry costs a pointer chase into a
-    // Pair plus a Float unbox, which on a scan this long is not free.
-    boolean heapFull = best.size() >= k;
-    float worst = heapFull ? best.peek().getSecond() : Float.POSITIVE_INFINITY;
-
-    boolean added = false;
-    int compared = 0;
-    int scanned = 0;
-    for (final DeltaVectorEntry delta : currentDelta) {
-      if (guard != null)
-        guard.checkPeriodically(++scanned);
-      if (filtered && !allowedRIDs.contains(delta.rid))
-        continue;
-
-      // An entry that still carries its payload takes exactly the path it always did. One whose payload the heap
-      // budget declined costs a page read to score (issue #7357), which inverts the ordering argument below: a
-      // read is orders of magnitude dearer than the two hash lookups, so for THAT entry they are worth asking
-      // first even though they cannot change the admitted set. An entry that cannot be read back at all is
-      // skipped like a tombstoned one, rather than scored against a vector that is not its own.
-      if (delta.vector == null && (seenRIDs.contains(delta.rid) || (anyDeleted && isTombstoned(delta.vectorId, locations))))
-        continue;
-      final float score = scorer.delta(delta);
-      if (Float.isNaN(score))
-        continue;
-
-      compared++;
-      final float distance = scoreToDistance(similarity, score);
-
-      // Prune before allocating: a candidate no better than the current k-th best cannot make the result set.
-      // This is also why the two hash lookups below sit AFTER the prune rather than before it, where they used to
-      // be: they are per-entry random memory accesses that only matter for a candidate that is actually going to
-      // be admitted, and the prune rejects all but a handful of entries. The admitted set is identical either way
-      // - the heap only advances when an entry is added, and neither check can make an entry admissible.
-      if (heapFull && distance >= worst)
-        continue;
-
-      // Already returned by the graph walk. Reachable: a rebuild that leaves a node unreachable re-queues its
-      // vector into the buffer while the node itself stays in the graph (see buildGraphFromScratch), so the same
-      // RID can be offered by both sides of this merge.
-      if (seenRIDs.contains(delta.rid))
-        continue;
-
-      // Check if deleted after being added to delta.
-      //
-      // Asked of the tombstone set, because a resident location cannot answer it: since issue #5516 a tombstoned
-      // id keeps no location at all, so the `getLocation(id) != null && loc.deleted` this replaces was
-      // permanently false and this guard did nothing at all.
-      //
-      // It is unreachable today for a second, better reason: remove() purges the delta buffer of every entry for
-      // the RID it deletes, so no delta entry survives its own deletion on any path a test can drive - forcing a
-      // tombstone in behind the buffer only makes the next rebuild republish the live entry the pages still
-      // carry. It stays anyway, at the price of one bit, because it is what the line above says it does and
-      // because the buffer and the tombstone set are maintained by different code paths.
-      if (anyDeleted && isTombstoned(delta.vectorId, locations))
-        continue;
-
-      best.add(scoredNeighbor(delta.rid, delta.vectorId, locations, distance));
-      if (best.size() > k)
-        best.poll();
-      heapFull = best.size() >= k;
-      if (heapFull)
-        worst = best.peek().getSecond();
-      added = true;
-    }
-
-    // Counted, not assumed to be the buffer size: an allow-list rejects entries before they are ever compared,
-    // and charging the amortization guard for work no core performed would make it rebuild sooner than the CPU
-    // it is trading against justifies. The prune above is not subtracted - it skips the allocation, not the
-    // comparison, which is the expensive half.
-    rebuildPolicy.recordDeltaScanWork(compared);
-
-    if (added) {
-      results.clear();
-      results.addAll(best);
-      results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
-    }
-  }
-
-  /**
-   * The {@link #findNeighborsFromVectorApproximate} counterpart of {@link #mergeWithDeltaScan}: same merge, but the
-   * rows it contributes are scored on the <em>same PQ scale</em> as the graph rows they are ranked against (issue
-   * #6559 item 2).
-   * <p>
-   * <b>The defect.</b> The PQ path scores every graph candidate from the in-memory PQ codes - approximately, by
-   * design, that being the whole point of a search that never touches a page. {@code mergeWithDeltaScan} scores the
-   * delta buffer <em>exactly</em>. Merging the two and sorting them against each other ranked two different
-   * measurements in one list: a delta row and a graph row at the same true distance did not get the same number, and
-   * which of them won was decided by the graph row's quantization error rather than by the data - systematically,
-   * since PQ error has structure, not as random noise that averages out. A caller thresholding on distance
-   * ({@code maxDistance}, or its own cut-off) was applying one bar to two scales.
-   * <p>
-   * <b>The fix, and why it is shaped this way.</b> Both sides must carry the same error, and only the delta side can
-   * be moved: making the graph side exact means reading the real vectors, which is precisely the disk I/O this path
-   * exists to avoid. So a delta row is quantized with the index's own codebooks and then scored through the
-   * <em>same</em> {@link #pqScoreFunction} decoder the graph rows were scored by, over a scratch store holding just
-   * those rows. Going through that decoder rather than reconstructing the vector and
-   * comparing it directly is deliberate: the two are the same quantity in exact arithmetic, but the decoder
-   * assembles it from a partial-sums table in a different order and - for {@code COSINE}, against the global
-   * centroid - so a hand-rolled equivalent lands a few parts in ten thousand away and puts the two sides back on
-   * measurably different scales, which is the whole defect.
-   * <p>
-   * <b>Why the exact scan still runs first.</b> Encoding costs a comparison against all {@code clusterCount}
-   * centroids of every subspace - order 256x one exact comparison - so quantizing the whole buffer would cost more
-   * than the search it feeds, on the one path whose contract is microseconds, and would scale with a buffer that
-   * runs to hundreds of thousands of entries under sustained ingestion. The cheap exact scan is therefore kept as a
-   * <em>pruner</em> - it already ran here before this fix, at the same cost - and only the at-most-{@code k}
-   * survivors are re-scored on the PQ scale.
-   * <p>
-   * <b>What that costs.</b> The <em>quantization</em> - the expensive part - is bounded by {@code k} and does not
-   * grow with the buffer. Resolving those survivors back to their buffer entries adds one more walk of the buffer,
-   * so the stage as a whole is O(buffer + k) on top of the O(buffer) scan stage 1 already performed; it is
-   * emphatically not a buffer search per row, which would be O(k * buffer) and would reintroduce exactly the
-   * scaling this design exists to avoid. The whole method returns before allocating anything when the buffer is
-   * empty, which is the steady state this path is built for.
-   * <p>
-   * <b>The residue.</b> Selecting the head exactly and then ranking it approximately can admit a row that the PQ
-   * scale would have placed just outside {@code k}, or drop one it would have placed just inside. That window is
-   * bounded by the PQ error already present in every graph candidate on this path, and it moves rows between
-   * adjacent ranks rather than between right and wrong - which is the trade an approximate search is, by contract.
-   * The alternative - quantizing every candidate to remove it - costs the buffer scan described above.
-   */
-  private void mergeWithDeltaScanApproximate(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final TransactionVectorOverlay overlay,
-      final ProductQuantization pq, final WorkGuard guard) {
-    // pq is the codebook of the codes the caller's graph beam is scored with, pinned with them (issue #10786): every row
-    // below has to be scored through the same codebook, and re-reading it here could pick up a rebuild's.
-    if (pq == null) {
-      // Not reached from the PQ search, which always has a codebook beside its codes. Exact scoring is the honest
-      // fallback: it is what the graph side degrades to as well once PQ is gone, so the two stay on one scale.
-      mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, mergedDelta(overlay), guard);
-      return;
-    }
-
-    // Nothing in the buffer means nothing to rescore, and this has to be checked before anything is allocated: on
-    // the pre-filter branch `results` arrives empty and every structure below would be built only to be thrown
-    // away. mergeWithDeltaScan makes the same early return on the same condition, so skipping it changes nothing.
-    //
-    // One snapshot, used for both the guard and the resolve pass below. mergeWithDeltaScan takes its own, so a
-    // rebuild landing between the two can leave it merging rows this one no longer holds; that is the case the
-    // unresolved-row branch below already covers, and it degrades to an exact score rather than a wrong one.
-    // Same view of the buffer stage 1 will scan, so the resolve pass below can find every row it admitted -
-    // including the calling transaction's own pending rows (issue #7378). Built once and handed to stage 1 rather
-    // than letting it build its own, which used to run augment() twice per search on this path.
-    final List<DeltaVectorEntry> currentDelta = mergedDelta(overlay);
-    if (currentDelta.isEmpty())
-      return;
-
-    // The graph rows, captured BEFORE the merge: mergeWithDeltaScan rebuilds `results` from its own heap, so a
-    // position - or a prefix length - taken now means nothing afterwards. Identity by RID is what survives it.
-    final RidHashSet graphRIDs = new RidHashSet(results.size());
-    for (final Pair<RID, Float> row : results)
-      graphRIDs.add(row.getFirst());
-
-    // Stage 1 - the cheap exact prune, unchanged. Whatever it contributes is a superset of the rows that can matter.
-    mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, currentDelta, guard);
-    if (results.isEmpty())
-      return;
-
-    // Stage 2 - re-score, on the PQ scale, only the rows stage 1 admitted from the buffer. The graph rows already
-    // carry PQ scores and must be left exactly as they are.
-    //
-    // Resolved by walking the buffer ONCE against a map of the rows that still need an entry, rather than searching
-    // the buffer per row. The buffer has no index by RID, so a per-row search is a full scan of it, and doing that
-    // for each of up-to-k rows would cost O(k * buffer) - which under the sustained ingestion this method's javadoc
-    // describes is precisely the scaling the "prune first, quantize only the survivors" design exists to avoid.
-    // One pass keeps the whole stage O(buffer + k), on top of the O(buffer) scan stage 1 already paid.
-    //
-    // Keyed on RID across the two forms deliberately: `results` holds bound RIDs and the buffer holds raw ones, and
-    // RID's equals/hashCode are decided on bucket and offset alone, which binding does not change.
-    final Map<RID, Integer> unresolved = new HashMap<>();
-    for (int i = 0; i < results.size(); i++) {
-      final RID rid = results.get(i).getFirst();
-      if (!graphRIDs.contains(rid))
-        unresolved.put(rid, i);
-    }
-    if (unresolved.isEmpty())
-      return;
-
-    // Parallel primitive/reference arrays rather than a list of holder objects: this runs on the microsecond path,
-    // and both are at most `unresolved.size()` long.
-    final int[] positions = new int[unresolved.size()];
-    int rescored = 0;
-
-    // The vectors, not the entries: an entry whose payload the buffer declined is read back here (issue #7357),
-    // once, rather than at the encode loop below where the array index no longer says which entry it came from.
-    // One that cannot be read back keeps the exact score the first stage gave it - see the note above on why a
-    // row missing from the buffer is better left mis-scaled than dropped.
-    final VectorFloat<?>[] vectors = new VectorFloat<?>[unresolved.size()];
-    for (final DeltaVectorEntry entry : currentDelta) {
-      final Integer position = unresolved.remove(entry.rid);
-      if (position == null)
-        continue;
-      final VectorFloat<?> vector = deltaVectorOf(entry);
-      if (vector == null)
-        continue;
-      positions[rescored] = position;
-      vectors[rescored] = vector;
-      rescored++;
-      if (unresolved.isEmpty())
-        break;
-    }
-
-    // Anything still unresolved is a row the buffer no longer holds - a rebuild drained it between the two stages.
-    // Its exact score is the best information left and it is still a live row, so it keeps that score rather than
-    // being dropped; only its scale is off, which is strictly better than losing the row.
-    if (rescored == 0)
-      return;
-
-    // A scratch PQ store holding exactly these rows, so the decoder below is the same class, over the same
-    // codebooks, assembling the same partial sums as the one that scored the graph beam - which is what makes the
-    // two sides genuinely one scale rather than merely two similar ones. Sized to `rescored`, with every row in a
-    // single chunk, so the allocation is `rescored * compressedVectorSize()` bytes: the MutablePQVectors used on
-    // the build path (see buildAndPersistPQ) is the higher-level way to do this, but it rounds its backing store up
-    // to 1024 vectors per chunk, which for the handful of rows here is the larger cost by far.
-    final ByteSequence<?>[] chunk = { vts.createByteSequence(rescored * pq.compressedVectorSize()) };
-    final PQVectors scratch = new ImmutablePQVectors(pq, chunk, rescored, rescored);
-    for (int j = 0; j < rescored; j++)
-      pq.encodeTo(vectors[j], scratch.get(j));
-
-    final ScoreFunction.ApproximateScoreFunction pqScore = pqScoreFunction(scratch, queryVectorFloat);
-    for (int j = 0; j < rescored; j++) {
-      final int position = positions[j];
-      results.set(position, rescored(results.get(position), scoreToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
-    }
-
-    // Re-sort: rescoring moved rows on the axis the list is ordered by, so the ascending-distance contract this
-    // method inherits from mergeWithDeltaScan has to be re-established before the caller sees it.
-    results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
-  }
-
-  /**
-   * The scan with no transaction overlay to account for - every candidate the committed index holds is eligible.
-   * This is the signature the method had before issue #7378 added the overlay, kept because it is the meaningful
-   * "nothing uncommitted" call and because {@code VectorPrefilterTest.AllowListBruteForceScan} and
-   * {@code LSMVectorIndexBruteForceScanTest} call the scan by it.
-   */
-  void bruteForceScan(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results,
-      final RandomAccessVectorValues vectors, final int[] ordinalMap) {
-    bruteForceScan(queryVectorFloat, k, allowedRIDs, results, vectors, ordinalMap, null, WorkGuard.forCommandDeadline(null));
-  }
-
-  /**
-   * @param guard checked every 1024 ordinals: the scan reads one vector per ordinal, so it is O(index) reads long
-   *              (issue #9896)
-   */
-  private void bruteForceScan(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results,
-      final RandomAccessVectorValues vectors, final int[] ordinalMap, final TransactionVectorOverlay overlay,
-      final WorkGuard guard) {
-    bruteForceScan(exactScorer(queryVectorFloat, vectors), k, allowedRIDs, results, ordinalMap, overlay, guard);
-  }
-
-  /**
-   * Brute-force scan of all indexed vectors to supplement graph search results.
-   * Called as a fallback when graph search returns too few results (issue #3722),
-   * e.g., after a rebuild with corrupted pages produced a poorly connected graph.
-   * Scores every candidate with {@code scorer}, the scorer of the search it completes.
-   */
-  private void bruteForceScan(final CandidateScorer scorer, final int k, final Set<RID> allowedRIDs,
-      final List<Pair<RID, Float>> results, final int[] ordinalMap, final TransactionVectorOverlay overlay,
-      final WorkGuard guard) {
-    // Collect already-seen RIDs to avoid duplicates
-    final RidHashSet seenRIDs = new RidHashSet(results.size());
-    for (final Pair<RID, Float> r : results)
-      seenRIDs.add(r.getFirst());
-
-    // Use the ordinal->vectorId snapshot captured together with the vectors snapshot by the caller.
-    // Re-reading the volatile this.ordinalToVectorId here would risk indexing into an array that was
-    // reassigned by a concurrent rebuild, pairing each ordinal's RID with a vector from a different
-    // mapping (issue #4581).
-    boolean added = false;
-
-    if (allowedRIDs != null && !allowedRIDs.isEmpty() && allowedRIDs.size() < ordinalMap.length) {
-      // Walk the allow-list instead of every ordinal (issue #5748). An allow-list narrower than k never meets the
-      // caller's expected-result threshold, so the fallback fires on every query and the full ordinal walk costs
-      // O(index) each time. Resolving each allowed RID to its ordinals costs O(allow-list * log index) and reads
-      // only the vectors that can actually make the result set, which is where the time goes.
-      // The guard on size() is the crossover: an allow-list wider than the index would pay more reverse lookups
-      // than the plain scan pays ordinal steps, for the same answer.
-      final int[] candidates = collectAllowedOrdinals(allowedRIDs, ordinalMap);
-      for (int i = 0; i < candidates.length; i++) {
-        guard.checkPeriodically(i);
-        added |= scoreOrdinal(candidates[i], scorer, allowedRIDs, results, ordinalMap, seenRIDs, overlay);
-      }
-    } else {
-      for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
-        guard.checkPeriodically(ordinal);
-        added |= scoreOrdinal(ordinal, scorer, allowedRIDs, results, ordinalMap, seenRIDs, overlay);
-      }
-    }
-
-    if (added) {
-      results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
-      if (results.size() > k)
-        results.subList(k, results.size()).clear();
-    }
-  }
-
-  /**
-   * Resolve an allow-list to the ordinals it occupies in {@code ordinalMap}, ascending.
-   * <p>
-   * {@code ordinalMap} is sorted ascending - every producer of {@code ordinalToVectorId} builds it with
-   * {@code sorted()} because the ordinal order has to match the order the graph was persisted in - so the reverse
-   * lookup is a binary search and needs no per-query map. The exception is the map a renumbering compaction translated
-   * while the old graph is resident, which holds -1 entries: it is resolved through its {@link OrdinalLookup}
-   * (issue #9241). A RID with no live vector id, or one whose vector was
-   * ingested after the last rebuild and is therefore only in the delta buffer, simply contributes no ordinal.
-   * <p>
-   * The result is sorted so the caller scores in ordinal order, exactly the order the full scan uses. Distance ties
-   * would otherwise be broken by the allow-list's iteration order and the two paths could truncate to different
-   * RIDs at k.
-   */
-  private int[] collectAllowedOrdinals(final Set<RID> allowedRIDs, final int[] ordinalMap) {
-    // Start small and grow: the allow-list can be much larger than the number of RIDs actually resident in this
-    // index, and sizing the array for it up front would allocate for entries that never materialize.
-    int[] ordinals = new int[Math.min(allowedRIDs.size(), 256)];
-    int count = 0;
-    final VectorLocationIndex locations = vectorIndex();
-    // A map translated by a renumbering compaction holds -1 for the vectors that are gone and is not sorted: it is resolved
-    // through its lookup for as long as that graph is the resident one
-    final OrdinalLookup lookup = ordinalLookupOf(ordinalMap);
-    // A member of another bucket has no vector in this sub-index (issue #11765)
-    final int bucketId = metadata.associatedBucketId;
-    for (final RID rid : allowedRIDs) {
-      if (bucketId >= 0 && rid.getBucketId() != bucketId)
-        continue;
-      for (final int vectorId : locations.getVectorIdsForRid(rid)) {
-        final int ordinal =
-            lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId);
-        if (ordinal < 0)
-          continue;
-        if (count == ordinals.length)
-          ordinals = Arrays.copyOf(ordinals, count * 2);
-        ordinals[count++] = ordinal;
-      }
-    }
-    if (count < ordinals.length)
-      ordinals = Arrays.copyOf(ordinals, count);
-    Arrays.sort(ordinals);
-    return ordinals;
-  }
-
-  /**
-   * Score one ordinal into {@code results}, returning whether it was added. Both brute-force paths funnel through
-   * here so the allow-list walk and the full scan cannot drift apart on the deleted, duplicate and unreadable-vector
-   * guards.
-   */
-  private boolean scoreOrdinal(final int ordinal, final CandidateScorer scorer, final Set<RID> allowedRIDs,
-      final List<Pair<RID, Float>> results, final int[] ordinalMap, final RidHashSet seenRIDs,
-      final TransactionVectorOverlay overlay) {
-    final int vectorId = ordinalMap[ordinal];
-    final VectorLocationIndex locations = vectorIndex();
-    final RID rid = locations.getRid(vectorId);
-    if (rid == null)
-      return false;
-    if (seenRIDs.contains(rid))
-      return false;
-    // The committed vector of a row the calling transaction has removed or re-embedded (issue #7378). The overlay
-    // contributes the pending version, if there is one, through the delta merge instead.
-    if (overlay != null && overlay.supersedes(rid))
-      return false;
-    // Redundant on the allow-list walk, which only ever resolves allowed RIDs, but it is what keeps the full scan
-    // filtered when the crossover guard sends a wide allow-list here, and it is the single place the membership rule
-    // lives for both paths.
-    if (allowedRIDs != null && !allowedRIDs.isEmpty() && !allowedRIDs.contains(rid))
-      return false;
-
-    // An unreadable vector (see exactScorer) is skipped rather than scored
-    final float score = scorer.ordinal(ordinal);
-    if (Float.isNaN(score))
-      return false;
-
-    results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, score)));
-    return true;
-  }
-
-  /**
-   * The {@link ScoreFunction.ApproximateScoreFunction}-scored counterpart of {@link #scoreOrdinal}, for
-   * {@link #preFilterApproximate} (issue #6514). Scores an ordinal via the caller's precomputed PQ score function
-   * instead of {@link #metadata}'s exact similarity function, and so needs no {@link RandomAccessVectorValues} - the
-   * whole point of the PQ approximate path is answering without reading a single vector from disk or document, and a
-   * pre-filter plan that fell back to exact per-candidate scoring here would quietly defeat that.
-   */
-  private boolean scoreOrdinalApproximate(final int ordinal, final ScoreFunction.ApproximateScoreFunction scoreFunction,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final int[] ordinalMap, final RidHashSet seenRIDs,
-      final TransactionVectorOverlay overlay) {
-    final int vectorId = ordinalMap[ordinal];
-    final VectorLocationIndex locations = vectorIndex();
-    final RID rid = locations.getRid(vectorId);
-    if (rid == null)
-      return false;
-    if (seenRIDs.contains(rid))
-      return false;
-    // See scoreOrdinal (issue #7378).
-    if (overlay != null && overlay.supersedes(rid))
-      return false;
-    if (allowedRIDs != null && !allowedRIDs.isEmpty() && !allowedRIDs.contains(rid))
-      return false;
-
-    final float score = scoreFunction.similarityTo(ordinal);
-    results.add(scoredNeighbor(rid, vectorId, locations, scoreToDistance(metadata.similarityFunction, score)));
-    return true;
-  }
-
-  /**
-   * Pre-filter plan for {@link #findNeighborsFromVectorApproximate} (issue #6514), the PQ-scored counterpart of the
-   * issue #6502 plan in {@link #findNeighborsFromVector}: below the same selectivity threshold, resolve the
-   * allow-list to its ordinals and score them directly instead of paying for a {@code Bits}-filtered HNSW walk that
-   * gets more expensive, not less, as the allow-list narrows.
-   * <p>
-   * Not a call to {@link #bruteForceScan}: that method scores through {@link #scoreOrdinal}, which reads the real
-   * vector (from the graph file, a quantized page, or the document) to compute an exact score - exactly the
-   * disk/document I/O this search path exists to avoid. {@link #scoreOrdinalApproximate} scores from the
-   * already-in-memory PQ codes instead, the same way the caller's graph-walk beam does, so a query routed to this
-   * plan by a narrow allow-list pays the same zero-I/O cost per candidate the graph walk would have, not the exact
-   * path's.
-   */
-  private void preFilterApproximate(final ScoreFunction.ApproximateScoreFunction scoreFunction, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final int[] ordinalMap,
-      final TransactionVectorOverlay overlay, final WorkGuard guard) {
-    final RidHashSet seenRIDs = new RidHashSet(results.size());
-    for (final Pair<RID, Float> r : results)
-      seenRIDs.add(r.getFirst());
-
-    final int[] candidates = collectAllowedOrdinals(allowedRIDs, ordinalMap);
-    boolean added = false;
-    // Checked as bruteForceScan checks its own candidates (issue #11110)
-    for (int i = 0; i < candidates.length; i++) {
-      guard.checkPeriodically(i);
-      added |= scoreOrdinalApproximate(candidates[i], scoreFunction, allowedRIDs, results, ordinalMap, seenRIDs, overlay);
-    }
-
-    if (added) {
-      results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
-      if (results.size() > k)
-        results.subList(k, results.size()).clear();
-    }
-  }
-
-  /**
-   * The pre-filter plan of {@code allowedRIDs} when it is narrow enough, relative to {@code selectivitySetting}, to take
-   * one instead of paying for a {@code Bits}-filtered HNSW walk (issue #6502, extended to the groupBy and
-   * PQ-approximate paths by issue #6514), or null for the walk. Shared by all three call sites - {@link #findNeighborsFromVector},
-   * {@link #findNeighborsFromVectorGrouped} and {@link #findNeighborsFromVectorApproximate} - each gated on its own
-   * {@code selectivitySetting}, so the clamp-to-1.0 and persisted-vectors-only reasoning below only has to be
-   * right once instead of three times in step.
-   * <p>
-   * A {@link PredicateRidSet} (the {@code where} option) has no size of its own (issue #10921). One restricted by a short
-   * {@code filter} lists the filter, so its members are scored before they are tested. Any other one is listed only when the
-   * caller passes a {@code listingCap}: the walk found the predicate selective (see {@link LiveVectorBitsFilter}), and an index
-   * lists no more than that many candidates of it. It is not listed up front, because an index lookup of a key reads every
-   * value the key holds on a page before it applies a limit: a probe of a broad key costs as much as the walk it would decide.
-   */
-  private PreFilterPlan preFilterPlan(final Set<RID> allowedRIDs, final int[] ordinalMap,
-      final GlobalConfiguration selectivitySetting, final int listingCap) {
-    if (allowedRIDs == null || allowedRIDs.isEmpty())
-      return null;
-    // Clamped to 1.0: the setting is documented as a fraction of the index, and an operator-supplied value above
-    // that would route every allow-list query - however wide - through the ordinal-resolution walk instead of the
-    // graph, which is exactly the pathology this plan exists to avoid on the OTHER side of the crossover.
-    final float maxSelectivity = Math.min(1f, getDatabase().getConfiguration().getValueAsFloat(selectivitySetting));
-    if (maxSelectivity <= 0f)
-      return null;
-    // Persisted/graph vectors only, same as findNeighborsFromVector's issue #3722 shortfall-budget calculation -
-    // the delta buffer is not in this count. Under a large buffer relative to the graph this can overstate the
-    // allow-list's selectivity against the true live set and bias toward the graph walk; per that calculation's
-    // own reasoning, that only ever costs a missed optimization, never a wrong answer.
-    final int availableVectors = Math.min(ordinalMap.length, vectorIndex().size());
-    final float maxCandidates = availableVectors * maxSelectivity;
-    if (allowedRIDs instanceof PredicateRidSet predicate) {
-      final int cap = allowedRIDs.size() <= maxCandidates ? (int) maxCandidates : (int) Math.min(maxCandidates, listingCap);
-      if (cap > 0) {
-        final PredicateRidSet.Candidates candidates = predicate.listCandidates(getAssociatedBucketId(), cap);
-        if (candidates != null)
-          return new PreFilterPlan(candidates.rids(), candidates.exact() ? candidates.rids() : allowedRIDs);
-      }
-    }
-    return allowedRIDs.size() <= maxCandidates ? new PreFilterPlan(allowedRIDs, allowedRIDs) : null;
   }
 
   /**
@@ -5780,69 +4979,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * Whether the full answer of a walk over {@code ordinalMap} is completed by an exact scan (issues #14272, #15423): on a graph of
-   * at most {@link #EXACT_SCAN_MAX_VECTORS} ordinals, when neither the query nor the index sets {@code efSearch}. Shared by the
-   * plain, the PQ and the grouped search so the three decide alike. A predicate is not scanned: it decides its members one record
-   * at a time, and the scan would load every record of the index to evaluate it.
-   */
-  private boolean completesWithExactScan(final int efSearch, final int[] ordinalMap, final Set<RID> allowedRIDs) {
-    return efSearch <= 0 && !metadata.efSearchConfigured && ordinalMap.length <= EXACT_SCAN_MAX_VECTORS
-        && !(allowedRIDs instanceof PredicateRidSet);
-  }
-
-  /**
-   * Answers a plain k-NN search by its pre-filter plan: the allow-list scored directly, merged with the delta buffer.
-   */
-  private List<Pair<RID, Float>> answerByPreFilter(final PreFilterPlan preFilter, final CandidateScorer scorer, final int k,
-      final int[] ordinalMap, final TransactionVectorOverlay overlay, final WorkGuard guard) {
-    metrics.incrementPreFilterSearches();
-    if (preFilter.scored().isEmpty())
-      return new ArrayList<>(0);
-    final int scoredRows = preFilter.scoredRows(k);
-    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(scoredRows, preFilter.scored().size() + 1));
-    mergeWithDeltaScan(scorer, scoredRows, preFilter.scored(), results, overlay, guard);
-    bruteForceScan(scorer, scoredRows, preFilter.scored(), results, ordinalMap, overlay, guard);
-    return preFilter.nearestMembers(results, k);
-  }
-
-  /**
-   * Answers a grouped search by its pre-filter plan (issue #6514).
-   */
-  private List<Pair<RID, Float>> answerGroupedByPreFilter(final PreFilterPlan preFilter, final CandidateScorer scorer,
-      final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance, final int maxRows,
-      final Function<RID, Object> groupKeyResolver, final int[] ordinalMap,
-      final List<DeltaVectorEntry> deltaSnapshot, final TransactionVectorOverlay overlay, final GroupedCandidates candidates,
-      final WorkGuard guard) {
-    metrics.incrementPreFilterSearches();
-    if (preFilter.scored().isEmpty())
-      return Collections.emptyList();
-    return preFilterGrouped(scorer, limit, groupSize, onlyGroups, maxDistance, maxRows, preFilter, groupKeyResolver,
-        ordinalMap, deltaSnapshot, overlay, candidates, guard);
-  }
-
-  /**
-   * Answers a PQ search by its pre-filter plan: re-ranked, the exact path's (the PQ-scaled one returns PQ distances, issue
-   * #6502); otherwise the PQ-scored one of issue #6514.
-   */
-  private List<Pair<RID, Float>> answerApproximateByPreFilter(final PreFilterPlan preFilter, final boolean rerank,
-      final VectorFloat<?> queryVectorFloat, final int k, final ScoreFunction.ApproximateScoreFunction scoreFunction,
-      final RandomAccessVectorValues exactVectors, final int[] ordinalMap, final VectorProductQuantization.PQCodes codes,
-      final TransactionVectorOverlay overlay, final WorkGuard guard) {
-    if (rerank)
-      return answerByPreFilter(preFilter, exactScorer(queryVectorFloat, exactVectors), k, ordinalMap, overlay, guard);
-    metrics.incrementPreFilterSearches();
-    if (preFilter.scored().isEmpty())
-      return new ArrayList<>(0);
-    final int scoredRows = preFilter.scoredRows(k);
-    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(scoredRows, preFilter.scored().size() + 1));
-    // PQ-scaled, not exact (issue #6559 item 2): preFilterApproximate scores its ordinals from the PQ codes, so delta rows
-    // merged here are ranked against - and returned alongside - approximate scores.
-    mergeWithDeltaScanApproximate(queryVectorFloat, scoredRows, preFilter.scored(), results, overlay, codes.quantization(), guard);
-    preFilterApproximate(scoreFunction, scoredRows, preFilter.scored(), results, ordinalMap, overlay, guard);
-    return preFilter.nearestMembers(results, k);
-  }
-
-  /**
    * One walk of the PQ graph, on a searcher borrowed from the index-scoped pool and discarded rather than handed to the next
    * query when the walk stops halfway (issue #9896). A graph file written with the fusedPQ setting is walked on the codes
    * fused into its nodes, through the view of this searcher; any other graph on the memory-resident codes. The reranker is the
@@ -5896,37 +5032,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         pool.release(searcher, pooledGraph, poolEpoch);
       else
         pool.discard(searcher);
-    }
-  }
-
-  /**
-   * The allow-list a pre-filter plan scores, and the one its answer must belong to (issue #10921). They are the same set but
-   * for the candidates an index listed for a predicate it does not answer whole: those are all scored, which reads no
-   * record, and then tested nearest first until the plan holds enough members, so a record is loaded only for a candidate
-   * that could make the answer. An empty {@code scored} set has no member: the plan answers nothing.
-   */
-  private record PreFilterPlan(Set<RID> scored, Set<RID> members) {
-    boolean testsMembers() {
-      return members != scored;
-    }
-
-    /** How many rows the scan keeps: every candidate when they are tested afterwards, else {@code k}. */
-    int scoredRows(final int k) {
-      return testsMembers() ? (int) Math.min(Integer.MAX_VALUE, (long) scored.size() + k) : k;
-    }
-
-    /** The nearest {@code k} members of {@code ranked}, which is sorted nearest first. */
-    List<Pair<RID, Float>> nearestMembers(final List<Pair<RID, Float>> ranked, final int k) {
-      if (!testsMembers())
-        return ranked;
-      final List<Pair<RID, Float>> kept = new ArrayList<>(Math.min(k, ranked.size()));
-      for (final Pair<RID, Float> candidate : ranked) {
-        if (kept.size() >= k)
-          break;
-        if (members.contains(candidate.getFirst()))
-          kept.add(candidate);
-      }
-      return kept;
     }
   }
 
@@ -6356,7 +5461,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // The counts of this index cannot change under the read lock, so the k of the search is exact here (issue #13262)
         final int k = addressableRows(requestedK, overlay);
         if (scansWithoutGraph())
-          return scanWithoutGraph(queryVector, k, allowedRIDs, guard);
+          return exactScan.scanWithoutGraph(queryVector, k, allowedRIDs, guard);
 
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
@@ -6365,7 +5470,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           if (!deltaBuffer.isDeltaEmpty() || pendingCount(overlay) > 0) {
             final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
-            mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
+            exactScan.mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
             return results;
           }
           return Collections.emptyList();
@@ -6381,13 +5486,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // against the wrong vector (issue #4581).
         final int[] ordinalMap = this.ordinalToVectorId;
 
-        final RandomAccessVectorValues vectors = searchVectorValues(ordinalMap);
+        final RandomAccessVectorValues vectors = scorers.searchVectorValues(ordinalMap);
         // Scores every candidate of this search, whichever plan it takes: a BINARY index on its one-bit codes, so the
         // walk, the scans and the delta buffer rank their rows on one scale (issue #10968)
-        final CandidateScorer scorer = candidateScorer(queryVector, queryVectorFloat, vectors, ordinalMap);
+        final CandidateScorer scorer = scorers.candidateScorer(queryVector, queryVectorFloat, vectors, ordinalMap);
         final ScoreFunction.ExactScoreFunction walkScore = scorer instanceof final BinaryQueryScorer binary ?
             binary :
-            liveOnlyScoreFunction(queryVectorFloat, vectors);
+            scorers.liveOnlyScoreFunction(queryVectorFloat, vectors);
 
         // The beam: an explicit efSearch (the query's or the index's), else sized to the graph (issue #3722). A short walk
         // is kept as it is: there used to be a second pass here - `if (firstPass.getNodes().length < k) searchResult =
@@ -6406,9 +5511,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // graph walk gets more expensive, not less, as the allow-list narrows), score the allow-list directly via
         // collectAllowedOrdinals/scoreOrdinal/bruteForceScan - the same walk the issue #3722 shortfall fallback
         // already uses - instead of duplicating it.
-        final PreFilterPlan preFilter = preFilterPlan(allowedRIDs, ordinalMap, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0);
+        final PreFilterPlan preFilter = exactScan.preFilterPlan(allowedRIDs, ordinalMap,
+            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0);
         if (preFilter != null)
-          return answerByPreFilter(preFilter, scorer, k, ordinalMap, overlay, guard);
+          return exactScan.answerByPreFilter(preFilter, scorer, k, ordinalMap, overlay, guard);
 
         // Only live vectors may enter the result heap. Accepting tombstones lets a query aimed at a deleted
         // neighbourhood fill its beam with them and stop, which is what returned an empty list (issue #5558).
@@ -6419,10 +5525,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           searchResult = walkGraph(queryVectorFloat, walkScore, k, beam,
               walkFilter(allowedRIDs, ordinalMap, overlay, guard, beam, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY));
         } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
-          final PreFilterPlan listed = preFilterPlan(allowedRIDs, ordinalMap, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
-              e.listingCap);
+          final PreFilterPlan listed = exactScan.preFilterPlan(allowedRIDs, ordinalMap,
+              GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, e.listingCap);
           if (listed != null)
-            return answerByPreFilter(listed, scorer, k, ordinalMap, overlay, guard);
+            return exactScan.answerByPreFilter(listed, scorer, k, ordinalMap, overlay, guard);
           // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
           searchResult = walkGraph(queryVectorFloat, walkScore, k, beam,
               new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard));
@@ -6465,7 +5571,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // Merge with delta vectors inserted since last graph rebuild. The buffer is taken once: the shortfall check below
         // counts its rows again, and has to count the ones this merge saw
         final List<DeltaVectorEntry> deltaView = mergedDelta(overlay);
-        mergeWithDeltaScan(scorer, k, allowedRIDs, results, deltaView, guard);
+        exactScan.mergeWithDeltaScan(scorer, k, allowedRIDs, results, deltaView, guard);
 
         // Issue #3722: if graph search + delta merge could not fill the request, fall back to a brute-force scan.
         // This handles degraded graph quality after rebuilds with corrupted pages. What the answer is short of is worked out by
@@ -6475,11 +5581,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
               budget.answerableMembers());
           metrics.incrementBruteForceScans();
-          bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
-        } else if (completesWithExactScan(efSearch, ordinalMap, allowedRIDs)) {
+          exactScan.bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
+        } else if (exactScan.completesWithExactScan(efSearch, ordinalMap, allowedRIDs)) {
           // The answer is full, but the walk may have left out a row nearer than one it kept (issue #14272). Not counted as a
           // shortfall scan: nothing was short
-          bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
+          exactScan.bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
 
         LogManager.instance()
@@ -6650,7 +5756,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * <b>The budget, and the one case that still under-answers.</b> Finding the {@code limit}-th
    * nearest group costs however many candidates separate the query from it, which the data decides -
    * a group with a million members closer than anything else needs a million candidates. The pool is
-   * therefore capped at {@link #GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR} times the beam; hitting that
+   * therefore capped at {@link VectorGroupedSearch#GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR} times the beam; hitting that
    * cap returns fewer than {@code limit} groups and increments {@code groupedSearchesShortOfLimit} in
    * {@link #getStats()}. Raise {@code efSearch} when that counter moves.
    * <p>
@@ -6710,7 +5816,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     checkIsValid();
     if (limit <= 0 || groupSize <= 0)
       return Collections.emptyList();
-    return groupedSearch(queryVector, limit, groupSize, efSearch, allowedRIDs, groupKeyResolver, null,
+    return groupedSearch.groupedSearch(queryVector, limit, groupSize, efSearch, allowedRIDs, groupKeyResolver, null,
         Float.POSITIVE_INFINITY, guard);
   }
 
@@ -6744,901 +5850,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     checkIsValid();
     if (groupKeys == null || groupKeys.isEmpty() || groupSize <= 0)
       return Collections.emptyList();
-    return groupedSearch(queryVector, groupKeys.size(), groupSize, efSearch, allowedRIDs, groupKeyResolver, groupKeys,
-        maxDistance, guard);
-  }
-
-  /**
-   * Both grouped searches: {@code onlyGroups == null} is {@link #findNeighborsFromVectorGrouped}, anything else is
-   * {@link #findNeighborsFromVectorForGroups} with {@code limit == onlyGroups.size()}.
-   */
-  private List<Pair<RID, Float>> groupedSearch(final float[] queryVector, final int limit, final int groupSize,
-      final int efSearch, final Set<RID> allowedRIDs, final Function<RID, Object> groupKeyResolver,
-      final Set<Object> onlyGroups, final float maxDistance, final WorkGuard guard) {
-    if (metadata.quantizationType == VectorQuantizationType.BINARY && queryVector != null && groupKeyResolver != null)
-      return rerankedGroupedSearch(queryVector, limit, groupSize, efSearch, allowedRIDs, groupKeyResolver, onlyGroups,
-          maxDistance, guard);
-    return groupedSearch(queryVector, limit, groupSize, efSearch, allowedRIDs, groupKeyResolver, onlyGroups, maxDistance,
-        null, guard);
-  }
-
-  /**
-   * The grouped twin of the BINARY rerank in {@link #findNeighborsFromVector} (issue #9633). The graph scores the
-   * one-bit codes of the vectors (issue #10968), so its distances can neither order the candidates nor be
-   * reported: a record queried by its own vector comes back at a non-zero distance, and a {@code maxDistance} bound
-   * applied to that number drops the exact match.
-   * <p>
-   * Reranking what the cap already admitted would fix the reported distance but not the answer, because the cap is
-   * first-come-first-served and the wrong members would already hold the slots. So the walk runs with both caps
-   * widened - more members per group by {@link #BINARY_RERANK_OVERSAMPLE}, and enough groups to hold at least the rows the
-   * ungrouped search would rerank for {@code limit * groupSize} neighbours ({@code rerankOversample} per neighbour, or the
-   * efSearch beam), and never fewer than {@code limit * BINARY_RERANK_OVERSAMPLE} - and with no distance bound, since an
-   * approximate distance cannot be compared with an exact one. Every candidate is then rescored on its stored float vector, and
-   * the real cap and the real bound are applied to that rank-ordered list. The group key of each candidate is the one
-   * the walk already resolved, so no record is resolved twice for it, and the exact distances are ranked in primitive
-   * arrays through a {@link ScoredCandidateCursor}, which allocates nothing per candidate.
-   * <p>
-   * The widened caps alone still pick the wrong members when a group holds many more candidates than its widened cap: they
-   * are admitted first-come in the one-bit order, which is a poor order, so the nearest member of all could be turned away
-   * (issue #14916). So the candidates the widened caps turn away are kept too, up to the rows the ungrouped search reranks,
-   * and the walk does not stop on filled caps before it was offered that many ({@link GroupedCandidates#minRows}), which
-   * a restricted search with its few groups would otherwise do: the candidates then hold the rows the ungrouped search
-   * would rerank, plus the widened members of each group past them, so grouping costs no recall the plain search has on
-   * the rows the walk reaches (only the plain search falls back to a scan for a row the graph leaves unreachable, issue
-   * #3722).
-   * <p>
-   * A restricted search (issue #8002) is asked to fill a fixed set of groups, so there is no group count to widen: only
-   * the members per group are.
-   * <p>
-   * Cost: one stored-vector read per candidate, at most {@code BINARY_RERANK_OVERSAMPLE + 1} times the rows the ungrouped
-   * search reranks, and {@code limit * groupSize * BINARY_RERANK_OVERSAMPLE^2} at the least, on the first attempt (the walk
-   * clamps its rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened. A restricted
-   * search also walks, and resolves the group key of, at least the rows the ungrouped search reranks.
-   * <p>
-   * A candidate whose record is gone by the time it is rescored is dropped, and when that leaves the answer short of
-   * its groups while the widened walk stopped before it had seen everything it could reach (see
-   * {@link GroupedCandidates#truncated}), the walk is asked again with a wider budget, for the reason issue #9396 gives
-   * in {@link #findNeighborsFromVector}.
-   */
-  private List<Pair<RID, Float>> rerankedGroupedSearch(final float[] queryVector, final int limit, final int groupSize,
-      final int efSearch, final Set<RID> allowedRIDs, final Function<RID, Object> groupKeyResolver,
-      final Set<Object> onlyGroups, final float maxDistance, final WorkGuard guard) {
-    final VectorFloat<?> query = vts.createFloatVector(queryVector);
-    // The rows the ungrouped search would rerank for limit * groupSize neighbours, held at groupSize rows a group
-    final long rows = Math.max((long) limit * groupSize * Math.max(1, metadata.rerankOversample),
-        efSearch > 0 ? efSearch : metadata.efSearchConfigured ? metadata.efSearch : 0);
-    final long groupsForRows = Math.max((long) limit * BINARY_RERANK_OVERSAMPLE, (rows + groupSize - 1) / groupSize);
-    long oversample = BINARY_RERANK_OVERSAMPLE;
-    List<Pair<RID, Float>> answer = Collections.emptyList();
-    for (int attempt = 0; attempt < BINARY_RERANK_MAX_ATTEMPTS; attempt++) {
-      // A restricted search (issue #8002) fills a fixed set of groups: only the members per group can be widened.
-      final long widening = oversample / BINARY_RERANK_OVERSAMPLE;
-      final int candidateGroups = onlyGroups != null ? limit : saturatedIntProduct(groupsForRows, widening);
-      final int candidateGroupSize = (int) Math.min(Integer.MAX_VALUE, groupSize * oversample);
-
-      final GroupedCandidates candidates = new GroupedCandidates(limit, saturatedIntProduct(rows, widening));
-      // In admission order, aligned with candidates.groupKeys: the walk leaves them unsorted for this caller
-      final List<Pair<RID, Float>> approximate = groupedSearch(queryVector, candidateGroups, candidateGroupSize, efSearch,
-          allowedRIDs, groupKeyResolver, onlyGroups, Float.POSITIVE_INFINITY, candidates, guard);
-
-      final int total = approximate.size();
-      final float[] distances = new float[total];
-      final int[] positions = new int[total];
-      // Read in place into one reused array, under one acquisition of the read lock, as the ungrouped rerank (issue #11298)
-      final StoredVectorReader reader = storedVectorReader();
-      final float[] scratch = new float[metadata.dimensions];
-      final boolean[] rankAgain = new boolean[1];
-      final int rescored = getDatabase().executeInReadLock(() -> {
-        int scored = 0;
-        for (int i = 0; i < total; i++) {
-          guard.checkPeriodically(i);
-          final float[] stored = readRecordVectorArray(reader, approximate.get(i).getFirst(), scratch);
-          // the record is gone, or its vector is one the index never scores (see rerankOnStoredVectors): its approximate distance
-          // cannot be ranked against the exact ones. Nor can that of a record that took the RID since the walk scored the
-          // candidate (issue #15392)
-          if (stored == null || isUnscorable(stored))
-            continue;
-          final Pair<RID, Float> ranked = followRankedRecord(approximate.get(i));
-          if (ranked == null) {
-            rankAgain[0] |= canBeRankedAgain(approximate.get(i));
-            continue;
-          }
-          if (ranked != approximate.get(i))
-            approximate.set(i, ranked);
-          distances[scored] = FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored));
-          positions[scored] = i;
-          scored++;
-        }
-        return scored;
-      });
-
-      final GroupAdmissionState groups =
-          onlyGroups == null ? new GroupAdmissionState(limit, groupSize) : new GroupAdmissionState(onlyGroups, groupSize);
-      answer = new ArrayList<>((int) Math.min(rescored, (long) limit * groupSize));
-      final ScoredCandidateCursor exact = new ScoredCandidateCursor(distances, positions, rescored);
-      while (!exact.isEmpty() && !groups.isFull()) {
-        final float distance = exact.peekDistance();
-        if (distance >= maxDistance)
-          break;
-        final int position = exact.poll();
-        if (groups.admit(candidates.groupKeys.get(position)))
-          answer.add(rescored(approximate.get(position), distance));
-      }
-
-      // Short only because rescoring dropped records the widened walk had found: ask again past them. A walk that saw
-      // everything it could reach already gave every candidate there is, and a wider cap would not add one.
-      final boolean dropped = rescored < total;
-      // A dropped candidate whose RID another record took is ranked by the vector of that one by the same walk again (issue #15392)
-      if (rankAgain[0] && attempt + 1 < BINARY_RERANK_MAX_ATTEMPTS)
-        continue;
-      if (groups.isFull() || !candidates.truncated || !dropped || oversample > Integer.MAX_VALUE / BINARY_RERANK_OVERSAMPLE)
-        break;
-      // Caps that already cover every vector of the index cannot be widened into more candidates, as in findNeighborsFromVector
-      if ((long) candidateGroups * candidateGroupSize >= (long) vectorIndex().size() + deltaBuffer.deltaSize())
-        break;
-      oversample *= BINARY_RERANK_OVERSAMPLE;
-    }
-    return answer;
-  }
-
-  /** {@code a * b} for non-negative operands, saturated at {@link Integer#MAX_VALUE} instead of overflowing. */
-  private static int saturatedIntProduct(final long a, final long b) {
-    return (int) Math.min(Integer.MAX_VALUE, b != 0 && a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b);
-  }
-
-  /**
-   * What the widened walk of {@link #rerankedGroupedSearch} hands back besides its rows. {@code requestedGroups} is the
-   * caller's own {@code limit}, the one the "short of limit" metrics are about, not the widened cap the walk ran with.
-   */
-  private static final class GroupedCandidates {
-    private final int          requestedGroups;
-    /** The group key of each row the walk admitted, in admission order: the walk's rows are left in that order too. */
-    private final List<Object> groupKeys = new ArrayList<>();
-    /**
-     * Whether the walk stopped before it had seen every candidate it could reach: a widened cap turned away a candidate
-     * of a group it could have held once the {@link #spareRows} ran out, the caps filled, or the candidate budget ended
-     * the walk. Only then can a wider walk find candidates this one did not offer. Not set by a cap alone that is not
-     * the reason: a key outside the groups of a restricted search is refused whatever the cap.
-     */
-    private       boolean      truncated;
-    /**
-     * The rows the ungrouped search reranks (issue #14916). The walk is offered at least as many before it stops on
-     * filled caps, and keeps up to as many of the candidates the widened caps turn away, so that a group whose nearest
-     * members come late in the one-bit order still has them reranked.
-     */
-    private final int          minRows;
-    /** What is left of {@link #minRows} for candidates the widened caps turn away. */
-    private       int          spareRows;
-
-    private GroupedCandidates(final int requestedGroups, final int minRows) {
-      this.requestedGroups = requestedGroups;
-      this.minRows = minRows;
-      this.spareRows = minRows;
-    }
-  }
-
-  /**
-   * The grouped walk itself. {@code candidates} is null for an ordinary search; the BINARY rerank passes one to collect
-   * the group keys and the fill state of a walk it ran with widened caps.
-   */
-  private List<Pair<RID, Float>> groupedSearch(final float[] queryVector, final int limit, final int groupSize,
-      final int efSearch, final Set<RID> allowList, final Function<RID, Object> groupKeyResolver,
-      final Set<Object> onlyGroups, final float maxDistance, final GroupedCandidates candidates, final WorkGuard guard) {
-    if (groupKeyResolver == null)
-      throw new IllegalArgumentException("groupKeyResolver must not be null");
-
-    final long startTime = System.currentTimeMillis();
-    metrics.incrementSearchOperations();
-
-    try {
-      if (queryVector == null)
-        throw new IllegalArgumentException("Query vector cannot be null");
-
-      if (queryVector.length != dimensionsForQuery(queryVector.length))
-        throw new IllegalArgumentException(
-            "Query vector dimension " + queryVector.length + " does not match index dimension " + metadata.dimensions);
-
-      checkQueryVector(queryVector);
-
-      // What this search can answer from memory, before it loads or builds anything (issue #13296)
-      final ImmutableGraphIndex fromMemory = graphAnsweringFromMemory();
-
-      // A statement already terminated, or already past its deadline, gets no search at all (issue #9896)
-      guard.check();
-      ensureGraphAvailable(guard);
-      rebuildScheduler.rebuildGraphBeforeSearch(guard);
-
-      // Rows the caller can receive at most: limit groups of groupSize each. Used as the floor on the
-      // beam exactly the way the ungrouped path uses k, so the two efSearch policies stay in step.
-      //
-      // Issue #6066: the product is taken in long and clamped to the candidates this index can address, for
-      // the same reason the ungrouped path clamps k (issue #5924). Neither factor is bounded anywhere on the
-      // way in - this method is public API and the SQL layer's over-fetch cap only guards the
-      // `vector.neighbors` entry point - and maxRows is an eager allocation size (`new ArrayList<>(maxRows)`
-      // below). A plain int multiplication fails in both directions: limit=groupSize=50_000 is 2.5e9, which
-      // wraps to a negative capacity and kills the search with an "Illegal Capacity" that names neither
-      // input, and a product that does not wrap is still a capacity no heap can serve. The clamp cannot cost
-      // a row - a grouped search cannot return more rows than the index holds vectors, and a beam wider than
-      // the graph has nothing extra to look at. A stale read of vectorIndex.size()/deltaVectors.size() here
-      // only makes it slightly conservative, never unsafe, which is why it is taken outside the read lock
-      // below exactly as the ungrouped clamp is.
-      // What the calling transaction has written to this index and not yet committed (issue #7378); see
-      // findNeighborsFromVector for why it is resolved here rather than under the read lock, and why its rows
-      // count toward the clamp below.
-      final TransactionVectorOverlay overlay = transactionOverlay();
-
-      final int maxRows = (int) Math.min((long) limit * groupSize,
-          Math.max(vectorIndex().size(), 0) + (long) deltaBuffer.deltaSize() + pendingCount(overlay));
-      // The members of the allow-list in this bucket (issue #11765); see searchNeighbors
-      final Set<RID> allowedRIDs = allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
-          guard);
-      if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
-        return Collections.emptyList();
-      return underSearchLocks("Error performing grouped vector search", fromMemory, () -> {
-        final VectorFloat<?> queryVectorFloat = vts.createFloatVector(queryVector);
-
-        // Volatile read pinned for the whole query, taken under the read lock because writers mutate this list in
-        // place under the write lock. Every candidate the cursor built below points back into it by position.
-        // The buffer as this transaction sees it, taken once and used by every plan below: the cursors the
-        // GroupedSearchState builds point back into it by position, so the two must be the same list.
-        final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaBuffer.deltaEntries() : overlay.augment(deltaBuffer.deltaEntries());
-
-        if (scansWithoutGraph()) {
-          // The read-only database has no writes, so no delta row or overlay is left out of the ordinal map the scan reads
-          final GroupedSearchState scanned = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
-              allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), deltaSnapshot, candidates,
-              guard);
-          scanGroupedWithoutGraph(scanned, queryVector, allowedRIDs, maxDistance, guard);
-          return scanned.finish();
-        }
-
-        if (getGraphIndex() == null || vectorIndex().size() == 0) {
-          // No graph to walk yet - but the delta buffer can still answer, which is the same courtesy
-          // findNeighborsFromVector extends. Before issue #6501 this returned an empty list even when every vector
-          // in the index was sitting in the buffer.
-          final GroupedSearchState deltaOnly = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
-              allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), deltaSnapshot, candidates, guard);
-          if (!deltaOnly.mergesDelta())
-            return Collections.emptyList();
-          deltaOnly.drainDelta();
-          if (deltaOnly.mergedFromDelta() > 0)
-            metrics.incrementGroupedSearchesMergingDelta();
-          return deltaOnly.finish();
-        }
-
-        // Snapshotted once and reused for the prefilter check, the vectors accessor and the Bits filter below, for
-        // the same issue #4581 reason findNeighborsFromVector snapshots it: a concurrent rebuild must not pair an
-        // ordinal from one mapping with a vector read through another.
-        final int[] ordinalMap = ordinalToVectorId();
-
-        final RandomAccessVectorValues vectors = searchVectorValues(ordinalMap);
-        // One scorer for the walk, the pre-filter plan and the delta buffer, as on the ungrouped path (issue #10968)
-        final CandidateScorer scorer = candidateScorer(queryVector, queryVectorFloat, vectors, ordinalMap);
-
-        // Issue #6514 pre-filter plan: the grouped counterpart of the issue #6502 plan in findNeighborsFromVector -
-        // see preFilterGrouped's javadoc for why it cannot simply call bruteForceScan.
-        final int graphSize = getGraphIndex().size();
-        // Beam width is chosen exactly the way the ungrouped path chooses it, with maxRows in place of k.
-        final int effectiveEfSearch;
-        if (efSearch > 0)
-          effectiveEfSearch = Math.max(maxRows, efSearch);
-        else if (metadata.efSearchConfigured)
-          effectiveEfSearch = Math.max(maxRows, metadata.efSearch);
-        else
-          // The doubling is the second multiplication issue #6066 covers. maxRows is already clamped to the
-          // index's own vector count, so it can only overflow on an index past ~1.07e9 vectors in one
-          // bucket, but the long is free and the alternative is a negative beam width.
-          effectiveEfSearch = graphSize < 10_000 ?
-              Math.max(maxRows, DEFAULT_SEARCH_BEAM_FLOOR) :
-              (int) Math.min(Integer.MAX_VALUE, Math.max((long) maxRows * 2, DEFAULT_SEARCH_BEAM_FLOOR));
-
-        final PreFilterPlan preFilter = preFilterPlan(allowedRIDs, ordinalMap, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0);
-        if (preFilter != null)
-          return answerGroupedByPreFilter(preFilter, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
-              groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
-
-        // On a small graph at the default beam the walk is replaced by an exact scan of every ordinal, offered to the group cap
-        // nearest first (issue #15423): the cap is first-come-first-served, so a walk that leaves out a row nearer than one it
-        // offers (exact copies of the query, issue #14272) hands that row's slot to a farther one, and no completion after the
-        // walk can take the slot back
-        if (completesWithExactScan(efSearch, ordinalMap, allowedRIDs)) {
-          final int[] everyOrdinal = allowedRIDs != null && !allowedRIDs.isEmpty() && allowedRIDs.size() < ordinalMap.length ?
-              collectAllowedOrdinals(allowedRIDs, ordinalMap) :
-              allOrdinals(ordinalMap.length);
-          return scanGrouped("exact-scan", scorer, limit, groupSize, onlyGroups, maxDistance, maxRows, everyOrdinal, allowedRIDs,
-              allowedRIDs, groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
-        }
-
-        // Liveness-only Bits filter. Unlike the first grouped implementation, we do NOT apply
-        // group-aware filtering during traversal: Bits is score-blind, so doing so lets the HNSW walk
-        // hand the per-group budget to whatever cluster the entry-point descent happened to land in
-        // (issue #5761). The group cap is applied to the score-ordered output below instead.
-        // The first pass of a predicate an index can list is given up for the listing once it proves the predicate selective,
-        // as on the ungrouped path (issue #10921)
-        LiveVectorBitsFilter bitsFilter = walkFilter(allowedRIDs, ordinalMap, overlay, guard, effectiveEfSearch,
-            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY);
-
-        final ScoreFunction.ExactScoreFunction exactScoreFunction = scorer instanceof final BinaryQueryScorer binary ?
-            binary :
-            liveOnlyScoreFunction(queryVectorFloat, vectors);
-        final DefaultSearchScoreProvider ssp = new DefaultSearchScoreProvider(exactScoreFunction, exactScoreFunction);
-
-        final GraphSearcherPool pool = searchCaches.getSearcherPool();
-        final long poolEpoch = searcherPoolEpoch();
-        // Pin the graph reference: a concurrent rebuild may swap the volatile field, and borrow/release must
-        // agree on which graph the searcher belongs to.
-        final ImmutableGraphIndex pooledGraph = getGraphIndex();
-        GraphSearcher searcher = pool.borrow(pooledGraph, poolEpoch);
-
-        // topK is the whole beam, not maxRows: it is candidates, not rows, that the group cap consumes, and a
-        // narrower topK would throw away scored candidates the cap still has a use for. It costs nothing to keep
-        // them - topK never reaches the layer-0 traversal (searchLayer0 passes only rerankK to searchOneLayer) and
-        // reranking is driven by rerankK too, so every one of these was already scored and reranked.
-        SearchResult firstPass = null;
-        if (bitsFilter.givesUpForTheListing()) {
-          // Only the first pass may be given up: it has admitted nothing yet, and the passes that resume it walk a predicate
-          // the first pass found broad enough
-          try {
-            firstPass = searcher.search(ssp, effectiveEfSearch, effectiveEfSearch, 0.0f, 0.0f, bitsFilter);
-            bitsFilter.disarm();
-          } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
-            pool.discard(searcher);
-            final PreFilterPlan listed = preFilterPlan(allowedRIDs, ordinalMap,
-                GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, e.listingCap);
-            if (listed != null)
-              return answerGroupedByPreFilter(listed, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
-                  groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
-            // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
-            bitsFilter = new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard);
-            searcher = pool.borrow(pooledGraph, poolEpoch);
-          } catch (final RuntimeException | Error e) {
-            pool.discard(searcher);
-            throw e;
-          }
-        }
-
-        final GroupedSearchState state;
-        int passes = 1;
-        // Issue #6559 item 1: whether a short answer is actionable depends on whether the candidate budget cut the
-        // walk short while the graph still had more to give - the case raising efSearch actually fixes - or the
-        // walk simply ran out of graph to visit, whether because the corpus genuinely holds fewer than `limit`
-        // distinct groupBy values (the common, expected case) or because the graph is degraded (issue #3722's case,
-        // for which the plain k-NN path self-heals via bruteForceScan but the grouped path deliberately does not -
-        // see this method's javadoc for why). Either way "raise efSearch" is the wrong advice there.
-        //
-        // Two independent signals feed that, both needed:
-        //  - a pass that came back short of the beam (returned < effectiveEfSearch) means the walk hit dead ends -
-        //    true even with plenty of candidateBudget left, e.g. a graph with unreachable islands (issue #3722);
-        //  - examined >= graphSize after the loop, because candidateBudget is capped at graphSize (Math.min below):
-        //    whenever the corpus is small enough that graphSize is the binding constraint, hitting the budget and
-        //    exhausting the graph are the same event, and the last pass can still return a full beam if graphSize
-        //    happens to be an exact multiple of the beam width - so a short final pass is not reliable on its own.
-        boolean walkRanDry = false;
-        int examined = 0;
-        int visited = 0;
-        boolean walked = false;
-        try {
-          state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, allowedRIDs, groupKeyResolver,
-              scorer, deltaSnapshot, candidates, guard);
-
-          final int candidateBudget = Math.min(graphSize,
-              (int) Math.min(Integer.MAX_VALUE, (long) effectiveEfSearch * GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR));
-
-          SearchResult searchResult = firstPass != null ?
-              firstPass :
-              searcher.search(ssp, effectiveEfSearch, effectiveEfSearch, 0.0f, 0.0f, bitsFilter);
-          while (true) {
-            final int returned = searchResult.getNodes().length;
-            examined += returned;
-            // Summed over the passes, not read off the last one: resume() continues the same walk, and it is the
-            // whole walk this query paid for that the delta budget is measured against (issue #6797).
-            visited += searchResult.getVisitedCount();
-            admitGroupedCandidates(searchResult, ordinalMap, state, overlay);
-
-            if (state.isFull())
-              break;
-            // A restricted search (issue #8002) has nothing to gain past its distance bound. Tested on the NEAREST
-            // candidate of the pass, not its farthest: a resumed pass mostly moves outward, but it expands nodes the
-            // previous one left on the frontier and can surface a candidate nearer than that pass's tail (see
-            // finish()). Once even a pass's best is past the bound, the walk has moved beyond it.
-            if (returned > 0 && maxDistance != Float.POSITIVE_INFINITY
-                && scoreToDistance(metadata.similarityFunction, searchResult.getNodes()[0].score) >= maxDistance)
-              break;
-            // A pass that could not fill its beam ran the candidate queue dry: the reachable graph is
-            // exhausted and no further pass can add anything. This is also what makes the loop terminate -
-            // every pass that does not break here grew `examined` by a full beam.
-            if (returned < effectiveEfSearch) {
-              walkRanDry = true;
-              break;
-            }
-            if (examined >= candidateBudget)
-              break;
-
-            // Each pass resolves the group key of a whole beam, one record read per candidate (issue #9896)
-            guard.check();
-
-            // resume() continues this same walk - the visited set and the candidate queue survive - so the
-            // next pass returns strictly new nodes, further from the query than everything already seen.
-            searchResult = searcher.resume(effectiveEfSearch, effectiveEfSearch);
-            passes++;
-          }
-          walked = true;
-        } finally {
-          // Not handed to the next query when the guard stopped the walk halfway, see searchNeighbors
-          if (walked)
-            pool.release(searcher, pooledGraph, poolEpoch);
-          else
-            pool.discard(searcher);
-        }
-        rebuildPolicy.recordGraphWalkCost(visited);
-        // examined can never exceed graphSize - every pass contributes only nodes resume() had not already visited -
-        // so reaching it here means every reachable node was walked, whichever break fired.
-        final boolean graphExhausted = walkRanDry || examined >= graphSize;
-
-        // The walk is over - the groups filled, the reachable graph ran out, or the candidate budget did. Whatever
-        // is left in the cursor is further from the query than every graph candidate examined, so it is exactly what
-        // a merged stream would offer next, and it takes whatever the cap still has free (issue #6501).
-        state.drainDelta();
-        if (state.mergedFromDelta() > 0)
-          metrics.incrementGroupedSearchesMergingDelta();
-
-        final List<Pair<RID, Float>> results = state.finish();
-        if (candidates != null && !graphExhausted)
-          candidates.truncated = true;
-
-        // A restricted search is asked about groups this index may not hold at all, so coming back short is its normal
-        // outcome and says nothing about efSearch. A walk widened for the BINARY rerank is measured against the groups
-        // the caller asked for, not against its widened cap.
-        final int requestedGroups = candidates == null ? limit : candidates.requestedGroups;
-        if (onlyGroups == null && state.distinctGroups() < requestedGroups) {
-          if (graphExhausted) {
-            // Issue #6559 item 1/4: the walk ran the reachable graph dry rather than hitting the candidate budget -
-            // raising efSearch cannot add candidates that do not exist. Counted separately so it does not pin the
-            // actionable counter high on ordinary low-cardinality groupBy data, and so a degraded graph (issue
-            // #3722) that quietly starves a grouped query leaves a trace instead of none at all.
-            metrics.incrementGroupedSearchesGroupsUnavailable();
-            LogManager.instance()
-                .log(this, Level.FINE,
-                    "Vector grouped search on index %s filled only %d of %d groups after %d pass(es) - the reachable graph ran out of candidates rather than the candidate budget, so raising efSearch will not help; either the corpus/allow-list has fewer than %d distinct groups, or REBUILD INDEX if that is unexpected",
-                    indexName, state.distinctGroups(), requestedGroups, passes, requestedGroups);
-          } else {
-            metrics.incrementGroupedSearchesShortOfLimit();
-            LogManager.instance()
-                .log(this, Level.FINE,
-                    "Vector grouped search on index %s filled only %d of %d groups after %d pass(es) - raise efSearch for wider group coverage",
-                    indexName, state.distinctGroups(), requestedGroups, passes);
-          }
-        }
-
-        LogManager.instance()
-            .log(this, Level.FINE,
-                """
-                Vector grouped search returned %d results in %d group(s) over %d pass(es) (graphSize=%d, limit=%d, \
-                groupSize=%d, %d row(s) merged from a %d-entry delta buffer, skipped: %d out of bounds, \
-                %d deleted/null, %d group full, %d unresolved group, %d duplicate)""",
-                results.size(), state.distinctGroups(), passes, graphSize, limit, groupSize, state.mergedFromDelta(),
-                deltaSnapshot.size(), state.outOfBounds, state.deletedOrNull, state.groupFull, state.unresolvedGroup,
-                state.duplicates);
-        return results;
-      });
-    } finally {
-      final long elapsed = System.currentTimeMillis() - startTime;
-      metrics.addSearchLatency(elapsed);
-    }
-  }
-
-  /**
-   * Offers one pass of {@link #findNeighborsFromVectorGrouped}'s search output to the group cap, interleaved with
-   * whatever the delta buffer has that is at least as near (issue #6501). The nodes arrive in descending score order
-   * and every pass is strictly worse than the one before it, so feeding successive passes into the same
-   * {@link GroupedSearchState} keeps the whole walk in rank order: the {@code groupSize} members admitted for a group
-   * really are its best, and the {@code limit} groups admitted really are the nearest.
-   */
-  private void admitGroupedCandidates(final SearchResult searchResult, final int[] ordinalToVectorId,
-      final GroupedSearchState state, final TransactionVectorOverlay overlay) {
-    for (final SearchResult.NodeScore nodeScore : searchResult.getNodes()) {
-      if (state.isFull())
-        return;
-      final int ordinal = nodeScore.node;
-      if (ordinal < 0 || ordinal >= ordinalToVectorId.length) {
-        state.outOfBounds++;
-        continue;
-      }
-      final int vectorId = ordinalToVectorId[ordinal];
-      final RID rid = vectorIndex().getRid(vectorId);
-      if (rid == null) {
-        state.deletedOrNull++;
-        continue;
-      }
-      // The committed vector of a row the calling transaction superseded (issue #7378). Counted with the deleted
-      // rows because that is what it is from this walk's point of view: a node whose row the answer must not carry.
-      if (overlay != null && overlay.supersedes(rid)) {
-        state.deletedOrNull++;
-        continue;
-      }
-      final float distance = scoreToDistance(metadata.similarityFunction, nodeScore.score);
-
-      // Everything in the delta buffer at least as near as this graph candidate outranks it, so it goes first. Ties
-      // go to the buffer, which is also what makes the duplicate check inside admit() see the pair adjacently.
-      state.drainDeltaUpTo(distance);
-      if (state.isFull())
-        return;
-
-      // Defensive post-filter: JVector may include the entry node despite Bits, and the LiveVectorBitsFilter has
-      // already enforced the liveness + RID-whitelist contract, so we only need to re-check the RID whitelist here
-      // for parity with findNeighborsFromVector.
-      state.admit(rid, vectorId, distance);
-    }
-  }
-
-  /**
-   * Pre-filter plan for {@link #findNeighborsFromVectorGrouped} (issue #6514), the group-aware counterpart of the
-   * issue #6502 plan in {@link #findNeighborsFromVector}: below the same selectivity threshold, resolve the
-   * allow-list to its ordinals and score them directly instead of paying for a {@code Bits}-filtered HNSW walk that
-   * gets more expensive, not less, as the allow-list narrows.
-   * <p>
-   * This cannot be a call to {@link #bruteForceScan} - that method is exact-score/ungrouped-only, and truncates to
-   * {@code k} before the caller ever sees which group a row belongs to, which is exactly the information the group
-   * cap needs. So every allow-listed candidate is scored and dedup'd through {@link #scoreOrdinal} (unbounded, no
-   * {@code k} truncation), sorted once, and then walked in rank order through the same
-   * {@link GroupedSearchState#admit} bookkeeping {@link #admitGroupedCandidates} applies to graph-walk output - the
-   * two plans can therefore never disagree about which candidates the group cap keeps.
-   * <p>
-   * Like the graph-walk path it merges the delta buffer into the same rank-ordered stream (issue #6501) and skips
-   * the issue #3722 brute-force fallback; see {@link #findNeighborsFromVectorGrouped}'s javadoc for why the two are
-   * decided differently. Merging matters more here, not less: an allow-list is usually a set of records the caller
-   * just wrote, so "narrow enough to reach this plan" and "still in the delta buffer" are the same query, and this
-   * plan used to answer it empty.
-   * <p>
-   * The candidates an index listed for a predicate it does not answer whole are scored without a test, and admitted as
-   * members only: {@link GroupedSearchState#admit} tests each in rank order, so a record is loaded only for a candidate the
-   * walk reaches (issue #10921).
-   */
-  private List<Pair<RID, Float>> preFilterGrouped(final CandidateScorer scorer, final int limit, final int groupSize,
-      final Set<Object> onlyGroups, final float maxDistance, final int maxRows, final PreFilterPlan preFilter,
-      final Function<RID, Object> groupKeyResolver, final int[] ordinalMap, final List<DeltaVectorEntry> deltaSnapshot,
-      final TransactionVectorOverlay overlay, final GroupedCandidates rerankCandidates, final WorkGuard guard) {
-    return scanGrouped("pre-filter", scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
-        collectAllowedOrdinals(preFilter.scored(), ordinalMap), preFilter.scored(), preFilter.members(), groupKeyResolver, ordinalMap,
-        deltaSnapshot, overlay, rerankCandidates, guard);
-  }
-
-  /** The ordinals {@code 0..count-1}, ascending: the candidates of a scan of the whole graph. */
-  private static int[] allOrdinals(final int count) {
-    final int[] ordinals = new int[count];
-    for (int i = 0; i < count; i++)
-      ordinals[i] = i;
-    return ordinals;
-  }
-
-  /**
-   * The grouped search answered by scoring {@code candidates} directly instead of walking the graph, shared by the pre-filter
-   * plan ({@link #preFilterGrouped}) and the exact scan of a small graph (issue #15423): every candidate in {@code scored} is
-   * scored, the rows are sorted once, and offered nearest first to the group cap, with the delta buffer merged into the same
-   * stream. {@code members} is the set a row must belong to to be admitted.
-   *
-   * @param plan the name of the plan, for the log
-   */
-  private List<Pair<RID, Float>> scanGrouped(final String plan, final CandidateScorer scorer, final int limit, final int groupSize,
-      final Set<Object> onlyGroups, final float maxDistance, final int maxRows, final int[] candidates, final Set<RID> scoredRIDs,
-      final Set<RID> members, final Function<RID, Object> groupKeyResolver, final int[] ordinalMap,
-      final List<DeltaVectorEntry> deltaSnapshot, final TransactionVectorOverlay overlay, final GroupedCandidates rerankCandidates,
-      final WorkGuard guard) {
-    final RidHashSet seenRIDs = new RidHashSet(candidates.length);
-    final List<Pair<RID, Float>> scored = new ArrayList<>(candidates.length);
-    for (int i = 0; i < candidates.length; i++) {
-      guard.checkPeriodically(i);
-      scoreOrdinal(candidates[i], scorer, scoredRIDs, scored, ordinalMap, seenRIDs, overlay);
-    }
-    scored.sort(Comparator.comparing(Pair::getSecond));
-
-    final GroupedSearchState state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, members,
-        groupKeyResolver, scorer, deltaSnapshot, rerankCandidates, guard);
-    for (final Pair<RID, Float> candidate : scored) {
-      if (state.isFull() || candidate.getSecond() >= maxDistance)
-        break;
-      state.drainDeltaUpTo(candidate.getSecond());
-      if (state.isFull())
-        break;
-      state.admit(candidate.getFirst(), scoredVectorIdOf(candidate), candidate.getSecond());
-    }
-    // Whatever the allow-list still has in the delta buffer is further away than every ordinal scored above, so it
-    // comes last - the same place the graph-walk plan puts it.
-    state.drainDelta();
-    if (state.mergedFromDelta() > 0)
-      metrics.incrementGroupedSearchesMergingDelta();
-
-    final int requestedGroups = rerankCandidates == null ? limit : rerankCandidates.requestedGroups;
-    if (onlyGroups == null && state.distinctGroups() < requestedGroups) {
-      // Issue #6559 item 1: this plan has no efSearch/candidate-budget concept at all - every allow-listed candidate
-      // is scored up front - so a shortfall here is never the "raise efSearch" case groupedSearchesShortOfLimit
-      // means on the graph-walk plan. It counts under groupedSearchesGroupsUnavailable instead, alongside that
-      // plan's own non-actionable exhaustion case.
-      metrics.incrementGroupedSearchesGroupsUnavailable();
-      // Deliberately not claiming this is "expected": that is only true when the scored set itself is under limit.
-      // An allow-list wide enough to clear limit can still land here if its candidates cluster into fewer than
-      // limit distinct groups, or enough of them fail group-key resolution - the summary log line below breaks the
-      // candidate count out against groupFull/unresolvedGroup, which is what actually tells the two apart.
-      LogManager.instance()
-          .log(this, Level.FINE,
-              """
-              Vector grouped %s search on index %s filled only %d of %d groups from %d \
-              candidate(s) (%d scored from the graph, %d from the delta buffer) - either the candidates themselves are \
-              fewer than %d distinct groups, or they cluster into fewer than %d groups; see the result \
-              summary below for which""",
-              plan, indexName, state.distinctGroups(), requestedGroups, scored.size() + state.deltaCandidates(), scored.size(),
-              state.deltaCandidates(), requestedGroups, requestedGroups);
-    }
-
-    LogManager.instance()
-        .log(this, Level.FINE,
-            """
-            Vector grouped %s search returned %d results in %d group(s) over %d graph candidate(s) and \
-            %d delta candidate(s) (limit=%d, groupSize=%d, %d row(s) merged from the delta buffer, skipped: \
-            %d group full, %d unresolved group, %d duplicate)""",
-            plan, state.results().size(), state.distinctGroups(), scored.size(), state.deltaCandidates(), limit, groupSize,
-            state.mergedFromDelta(), state.groupFull, state.unresolvedGroup, state.duplicates);
-    return state.finish();
-  }
-
-  /**
-   * Everything one grouped query accumulates: the per-group cap, the rows admitted so far, the delta buffer merged
-   * into the candidate stream (issue #6501), and the per-query skip counters.
-   * <p>
-   * One object rather than eight parameters because the two plans that can answer a grouped query - the graph walk
-   * of {@link #findNeighborsFromVectorGrouped} and the narrow-allow-list plan of {@link #preFilterGrouped} - have to
-   * agree on every one of them, and while they travelled positionally the two call sites could drift apart in
-   * silence. The only thing a plan now chooses is the order it offers candidates in; what "admit" means is here, and
-   * is the same for both.
-   * <p>
-   * Candidates must be offered in ascending distance order, for the reason {@link GroupAdmissionState} documents:
-   * the cap is first-come-first-served, so only a rank-ordered stream makes "first" mean "nearest".
-   * <p>
-   * Query-scoped, never shared, never thread-safe.
-   */
-  private final class GroupedSearchState {
-    private final Set<RID>               allowedRIDs;
-    private final Function<RID, Object>  groupKeyResolver;
-    private final GroupAdmissionState    groups;
-    private final Set<Object>            onlyGroups;
-    /** Rows at or beyond this distance are never admitted (issue #8002); positive infinity for no bound. */
-    private final float                  maxDistance;
-    private final List<Pair<RID, Float>> results;
-
-    // The delta buffer, scored once and drained in rank order. The cursor's payloads are positions in the snapshot,
-    // which is pinned for the life of the query. Null when the buffer held nothing this query could use.
-    private final List<DeltaVectorEntry> deltaSnapshot;
-    private final ScoredCandidateCursor  deltaCursor;
-    private final int                    deltaCandidates;
-
-    // Only allocated when a delta merge is actually running. The merge is the one thing that can offer the same RID
-    // twice - a vector left unreachable by a rebuild is re-queued into the buffer while its graph node survives (see
-    // buildGraphFromScratch) - and a query with nothing to merge should not pay for a set that can never fire.
-    private final RidHashSet admitted;
-
-    // Null unless the walk feeds the BINARY rerank (issue #9633), which needs the group key of every admitted row.
-    private final GroupedCandidates rerankCandidates;
-
-    private int outOfBounds;
-    private int deletedOrNull;
-    private int groupFull;
-    private int unresolvedGroup;
-    private int duplicates;
-    private int fromDelta;
-    /** Candidates with a resolved group key offered to the cap, admitted or not. */
-    private int offered;
-
-    private GroupedSearchState(final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance,
-        final int maxRows, final Set<RID> allowedRIDs, final Function<RID, Object> groupKeyResolver,
-        final CandidateScorer scorer, final List<DeltaVectorEntry> deltaSnapshot, final GroupedCandidates rerankCandidates,
-        final WorkGuard guard) {
-      this.allowedRIDs = allowedRIDs;
-      this.onlyGroups = onlyGroups;
-      this.rerankCandidates = rerankCandidates;
-      this.groupKeyResolver = groupKeyResolver;
-      this.groups = onlyGroups == null ? new GroupAdmissionState(limit, groupSize) : new GroupAdmissionState(onlyGroups, groupSize);
-      this.maxDistance = maxDistance;
-      // maxRows, not limit * groupSize: the caller has already clamped that product in long and to what the index
-      // can address (issue #6066) - recomputing it here in int would reopen the same overflow the caller closed.
-      this.results = new ArrayList<>(maxRows);
-      this.deltaSnapshot = deltaSnapshot;
-      this.deltaCursor = scoreDeltaCandidates(scorer, allowedRIDs, deltaSnapshot, guard);
-      this.deltaCandidates = deltaCursor == null ? 0 : deltaCursor.size();
-      this.admitted = deltaCursor == null ? null : new RidHashSet(maxRows);
-    }
-
-    private boolean isFull() {
-      // The BINARY rerank walks on past filled caps until it was offered the rows the ungrouped search would rerank: a
-      // restricted search fills its few groups long before that (issue #14916)
-      return groups.isFull() && (rerankCandidates == null || offered >= rerankCandidates.minRows);
-    }
-
-    private int distinctGroups() {
-      return groups.distinctGroups();
-    }
-
-    private boolean mergesDelta() {
-      return deltaCursor != null;
-    }
-
-    /** Delta candidates this query could have used, before the cap decided how many of them it actually wanted. */
-    private int deltaCandidates() {
-      return deltaCandidates;
-    }
-
-    /** Rows of the answer that came out of the delta buffer rather than the graph. */
-    private int mergedFromDelta() {
-      return fromDelta;
-    }
-
-    private List<Pair<RID, Float>> results() {
-      return results;
-    }
-
-    /**
-     * Offers one candidate to the cap. Both plans reach the cap through here - the RID-whitelist re-check, the
-     * duplicate check, the group-key resolution and its failure handling, and the cap itself - so the graph-walk and
-     * pre-filter plans cannot answer the same grouped query differently depending only on which one a narrow
-     * allow-list happened to route to.
-     */
-    private void admit(final RID rid, final int vectorId, final float distance) {
-      if (distance >= maxDistance)
-        return;
-      // Redundant for two of the three sources - scoreDeltaCandidates filters the cursor on the way in, and
-      // preFilterGrouped's scoreOrdinal filtered before it sorted - and kept anyway, at one hash lookup per
-      // candidate. Making it conditional on where the candidate came from is how the whitelist ends up enforced on
-      // some paths and not others, which is the class of divergence this whole object exists to prevent.
-      if (allowedRIDs != null && !allowedRIDs.isEmpty() && !allowedRIDs.contains(rid))
-        return;
-
-      // Caught before the cap sees it, so a row offered by both sides of the merge never spends two group slots. A
-      // candidate the cap REJECTED is deliberately not remembered: the cap only ever gets fuller, so a second offer
-      // of it is rejected again anyway, and remembering it would cost a set entry per skipped row.
-      if (admitted != null && admitted.contains(rid)) {
-        duplicates++;
-        return;
-      }
-
-      final Object groupKey;
-      try {
-        groupKey = groupKeyResolver.apply(rid);
-      } catch (final RuntimeException e) {
-        // Same verdict the traversal-integrated filter gave an unresolvable candidate: drop it. Counted apart from
-        // the cap hits so the log does not read a resolver fault as a full group.
-        unresolvedGroup++;
-        return;
-      }
-      // A record the resolver could not read right now (issue #10002) gets the same verdict, and must not reach the cap
-      // below: it would read there as a full group and mark a BINARY rerank walk truncated for nothing.
-      if (groupKey == GroupAdmissionState.UNRESOLVED) {
-        unresolvedGroup++;
-        return;
-      }
-      offered++;
-      if (!groups.admit(groupKey)) {
-        // A cap, not the restriction to a group set, turned the candidate away: a wider cap would have kept it. The BINARY
-        // rerank keeps it while it has spare rows, since the one-bit order may have sent a group's nearest members past
-        // its widened cap (issue #14916)
-        final boolean capped = rerankCandidates != null && (onlyGroups == null || onlyGroups.contains(groupKey));
-        if (!capped || rerankCandidates.spareRows == 0) {
-          groupFull++;
-          if (capped)
-            rerankCandidates.truncated = true;
-          return;
-        }
-        rerankCandidates.spareRows--;
-      }
-
-      if (admitted != null)
-        admitted.add(rid);
-      results.add(scoredNeighbor(rid, vectorId, vectorIndex(), distance));
-      if (rerankCandidates != null)
-        rerankCandidates.groupKeys.add(groupKey);
-    }
-
-    /**
-     * Offers every delta candidate at least as near as {@code distance} to the cap, in rank order. Called just
-     * before each graph candidate, so the two streams interleave by distance rather than one being appended to the
-     * other - which is the whole point: the cap is first-come-first-served, so appending in either direction hands
-     * a group slot to a row that did not earn it.
-     */
-    private void drainDeltaUpTo(final float distance) {
-      if (deltaCursor == null)
-        return;
-      while (!deltaCursor.isEmpty() && deltaCursor.peekDistance() <= distance) {
-        if (isFull())
-          return;
-        final float candidateDistance = deltaCursor.peekDistance();
-        final int before = results.size();
-        final DeltaVectorEntry entry = deltaSnapshot.get(deltaCursor.poll());
-        admit(entry.rid, entry.vectorId, candidateDistance);
-        if (results.size() > before)
-          fromDelta++;
-      }
-    }
-
-    /** Drains the rest of the buffer, for the point at which no graph candidate can outrank what is left. */
-    private void drainDelta() {
-      drainDeltaUpTo(Float.POSITIVE_INFINITY);
-    }
-
-    /**
-     * Sorts the admitted rows and hands them over. The passes of a resumed walk are each score-ordered and start
-     * below where the previous one stopped, so the rows are collected in rank order already - with one exception: a
-     * resumed pass expands nodes the previous one left on the frontier, and a neighbour of a mediocre node can
-     * outrank the worst row already admitted. That is the same greedy-stop approximation the ungrouped path lives
-     * with, and it is far too rare to justify buffering every candidate and sorting before the cap; but the return
-     * contract says "ascending by distance", so make it true. At most {@code limit * groupSize} entries, so the sort
-     * is free.
-     */
-    private List<Pair<RID, Float>> finish() {
-      if (rerankCandidates != null) {
-        if (isFull())
-          rerankCandidates.truncated = true;
-        // Left in admission order, aligned with rerankCandidates.groupKeys: the rerank orders them on exact distances
-        return results;
-      }
-      results.sort(Comparator.comparing(Pair::getSecond));
-      return results;
-    }
-  }
-
-  /**
-   * Scores the delta buffer for one grouped query and returns it as a rank-ordered cursor, or {@code null} when
-   * there is nothing in it this query can use (issue #6501).
-   * <p>
-   * The whole buffer is scored, not a top-k slice of it: see {@link ScoredCandidateCursor}'s javadoc for why the
-   * group cap makes a bounded heap lose rows the answer needs. Scoring an entry that still carries its payload
-   * allocates nothing - delta entries are stored already converted to {@link VectorFloat} for exactly this reason
-   * (issue #5391) - and the two arrays handed to the cursor are the only per-query allocation, at 8 bytes per
-   * buffered vector. An entry whose payload the heap budget declined costs a page read and one conversion of its
-   * own (issue #7357).
-   */
-  private ScoredCandidateCursor scoreDeltaCandidates(final CandidateScorer scorer, final Set<RID> allowedRIDs,
-      final List<DeltaVectorEntry> deltaSnapshot, final WorkGuard guard) {
-    // No overlay parameter here on purpose: `deltaSnapshot` is already the merged view. The grouped search takes it
-    // once, at the top of findNeighborsFromVectorGrouped, and hands the same list to every plan and to the
-    // GroupedSearchState that indexes back into it by position - so the calling transaction's own pending rows
-    // arrive here as ordinary entries (issue #7378), carrying PENDING_VECTOR_ID, which is what the isTombstoned()
-    // guard below is for.
-    final int buffered = deltaSnapshot.size();
-    if (buffered == 0)
-      return null;
-
-    final float[] distances = new float[buffered];
-    final int[] positions = new int[buffered];
-    // Hoisted for the same reason mergeWithDeltaScan hoists them (issue #6797): this loop runs once per buffered
-    // vector per grouped query, and vectorIndex() is a volatile read behind a materialization check while
-    // isDeleted() is a hash lookup that an index carrying no tombstones can never answer true.
-    final VectorLocationIndex locations = vectorIndex();
-    final boolean anyDeleted = locations.getDeletedCount() > 0;
-    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
-    final VectorSimilarityFunction similarity = metadata.similarityFunction;
-    int kept = 0;
-    for (int i = 0; i < buffered; i++) {
-      // The search's bound, as in mergeWithDeltaScan (issue #11110)
-      if (guard != null)
-        guard.checkPeriodically(i + 1);
-      final DeltaVectorEntry entry = deltaSnapshot.get(i);
-      if (filtered && !allowedRIDs.contains(entry.rid))
-        continue;
-      // The same tombstone check mergeWithDeltaScan applies, asked of the tombstone set for the same reason - see
-      // its javadoc for why a resident location cannot answer it and why it stays despite being unreachable today.
-      if (anyDeleted && isTombstoned(entry.vectorId, locations))
-        continue;
-      // Read back when the buffer declined to keep the payload, skipped when even that fails - the same answer
-      // mergeWithDeltaScan gives, for the same reason (issue #7357).
-      final float score = scorer.delta(entry);
-      if (Float.isNaN(score))
-        continue;
-      distances[kept] = scoreToDistance(similarity, score);
-      positions[kept] = i;
-      kept++;
-    }
-    // `kept`, not `buffered`: the entries an allow-list or a tombstone rejected were never compared, and the
-    // amortization guard has to be charged for comparisons actually performed - see mergeWithDeltaScan.
-    rebuildPolicy.recordDeltaScanWork(kept);
-    return kept == 0 ? null : new ScoredCandidateCursor(distances, positions, kept);
+    return groupedSearch.groupedSearch(queryVector, groupKeys.size(), groupSize, efSearch, allowedRIDs, groupKeyResolver,
+        groupKeys, maxDistance, guard);
   }
 
   /**
@@ -7841,7 +6054,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       final List<Pair<RID, Float>> answered = underSearchLocks("Error performing PQ approximate search", fromMemory, () -> {
         final int k = addressableRows(requestedK, overlay);
         if (scansWithoutGraph())
-          return scanWithoutGraph(queryVector, k, allowedRIDs, guard);
+          return exactScan.scanWithoutGraph(queryVector, k, allowedRIDs, guard);
 
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet - still return delta-only results if available.
@@ -7853,7 +6066,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           if (!deltaBuffer.isDeltaEmpty() || pendingCount(overlay) > 0) {
             final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
-            mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
+            exactScan.mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
             return results;
           }
           return Collections.emptyList();
@@ -7902,14 +6115,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
           // Build the memory-resident PQ score function (uses SIMD/Panama if available). It scores the walk unless the graph file
           // carries the fused codes (scoreProviderFor below), and it is what the PQ-scores-only reranker and the pre-filter plan read
-          final ScoreFunction.ApproximateScoreFunction scoreFunction = pqScoreFunction(pinnedPq, queryVectorFloat);
+          final ScoreFunction.ApproximateScoreFunction scoreFunction = scorers.pqScoreFunction(pinnedPq, queryVectorFloat);
 
           // Without a re-rank, a ReRanker that does NOT pull from disk - just returns PQ similarity. With one (issue
           // #10514) the walk is still steered by the PQ codes, and JVector scores the best rerankK of them with the
           // stored vectors, the way the exact path does, and keeps the nearest k of those.
-          final RandomAccessVectorValues exactVectors = rerank ? searchVectorValues(pinnedOrdinalMap) : null;
+          final RandomAccessVectorValues exactVectors = rerank ? scorers.searchVectorValues(pinnedOrdinalMap) : null;
           final ScoreFunction.ExactScoreFunction reranker = rerank ?
-              liveOnlyScoreFunction(queryVectorFloat, exactVectors) :
+              scorers.liveOnlyScoreFunction(queryVectorFloat, exactVectors) :
               ordinal -> scoreFunction.similarityTo(ordinal);
 
           // The beam: JVector keeps rerankK candidates and returns the best k of them after the reranker has scored them
@@ -7926,10 +6139,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY :
               GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY;
 
-          final PreFilterPlan preFilter = preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, 0);
+          final PreFilterPlan preFilter = exactScan.preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, 0);
           if (preFilter != null)
-            return answerApproximateByPreFilter(preFilter, rerank, queryVectorFloat, k, scoreFunction, exactVectors, pinnedOrdinalMap,
-                pinnedCodes, overlay, guard);
+            return exactScan.answerApproximateByPreFilter(preFilter, rerank, queryVectorFloat, k, scoreFunction, exactVectors,
+                pinnedOrdinalMap, pinnedCodes, overlay, guard);
 
           // A small graph at the default beam is scanned instead of walked (issue #15423), for the reason the exact path completes
           // its walk with a scan there (issue #14272): the walk can leave out rows nearer than the ones it keeps, exact copies of
@@ -7937,9 +6150,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           final List<Pair<RID, Float>> results;
           int skippedOutOfBounds = 0;
           int skippedDeletedOrNull = 0;
-          if (completesWithExactScan(efSearch, pinnedOrdinalMap, allowedRIDs)) {
-            results = scanApproximateGraph(approximateScorer(scoreFunction),
-                rerank ? exactScorer(queryVectorFloat, exactVectors) : null, k, rerankK, allowedRIDs, pinnedOrdinalMap, overlay, guard);
+          if (exactScan.completesWithExactScan(efSearch, pinnedOrdinalMap, allowedRIDs)) {
+            results = exactScan.scanApproximateGraph(VectorScorers.approximateScorer(scoreFunction),
+                rerank ? scorers.exactScorer(queryVectorFloat, exactVectors) : null, k, rerankK, allowedRIDs, pinnedOrdinalMap,
+                overlay, guard);
           } else {
             // Live-only (plus the optional RID allow-list): PQ scores a tombstone as happily as a live vector, so
             // without this the beam fills with nodes the post-filter below then drops (issue #5558).
@@ -7953,10 +6167,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
                   rerank || efSearch > k,
                   walkFilter(allowedRIDs, pinnedOrdinalMap, overlay, guard, rerank || efSearch > k ? rerankK : k, selectivitySetting));
             } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
-              final PreFilterPlan listed = preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, e.listingCap);
+              final PreFilterPlan listed = exactScan.preFilterPlan(allowedRIDs, pinnedOrdinalMap, selectivitySetting, e.listingCap);
               if (listed != null)
-                return answerApproximateByPreFilter(listed, rerank, queryVectorFloat, k, scoreFunction, exactVectors, pinnedOrdinalMap,
-                    pinnedCodes, overlay, guard);
+                return exactScan.answerApproximateByPreFilter(listed, rerank, queryVectorFloat, k, scoreFunction, exactVectors,
+                    pinnedOrdinalMap, pinnedCodes, overlay, guard);
               // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
               searchResult = walkApproximateGraph(pinnedGraph, queryVectorFloat, scoreFunction, reranker, k, rerankK,
                   rerank || efSearch > k, new LiveVectorBitsFilter(allowedRIDs, pinnedOrdinalMap, vectorIndex(), supersededRIDs(overlay),
@@ -7996,9 +6210,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // above rather than exactly (issue #6559 item 2) - see mergeWithDeltaScanApproximate for why ranking the two
           // against each other on different scales let quantization error, not the data, decide which row won.
           if (rerank)
-            mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, overlay, guard);
+            exactScan.mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, overlay, guard);
           else
-            mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, overlay, pinnedCodes.quantization(), guard);
+            exactScan.mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, overlay, pinnedCodes.quantization(), guard);
 
           // A walk that does not reach every node leaves the answer short of the rows the index holds (a graph over many identical
           // vectors has nodes a beam as wide as the graph still does not return). The exact search completes such an answer with
@@ -8013,8 +6227,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
                 budget.answerableMembers());
             metrics.incrementBruteForceScans();
-            bruteForceScan(rerank ? exactScorer(queryVectorFloat, exactVectors) : approximateScorer(scoreFunction), k, allowedRIDs,
-                results, pinnedOrdinalMap, overlay, guard);
+            exactScan.bruteForceScan(
+                rerank ? scorers.exactScorer(queryVectorFloat, exactVectors) : VectorScorers.approximateScorer(scoreFunction), k,
+                allowedRIDs, results, pinnedOrdinalMap, overlay, guard);
           }
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is
@@ -10307,131 +8522,6 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return graphIndex == null && ordinalToVectorId.length > 0 && isDatabaseReadOnly();
   }
 
-  /** The nearest {@code k} of all the vectors, nearest first. */
-  private List<Pair<RID, Float>> scanWithoutGraph(final float[] queryVector, final int k, final Set<RID> allowedRIDs,
-      final WorkGuard guard) {
-    final int[] ordinalMap = ordinalToVectorId();
-    final VectorLocationIndex locations = vectorIndex();
-    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
-    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(k, nearest.size()));
-    while (results.size() < k && !nearest.isEmpty()) {
-      final float distance = nearest.peekDistance();
-      final int vectorId = ordinalMap[nearest.poll()];
-      final RID rid = locations.getRid(vectorId);
-      if (rid != null)
-        results.add(scoredNeighbor(rid, vectorId, locations, distance));
-    }
-    return results;
-  }
-
-  /**
-   * Offers every vector to the group cap, nearest first. A full group turns rows away, so no number of nearest rows is known to
-   * be enough: the cap decides how far into them the search walks.
-   */
-  private void scanGroupedWithoutGraph(final GroupedSearchState state, final float[] queryVector, final Set<RID> allowedRIDs,
-      final float maxDistance, final WorkGuard guard) {
-    final int[] ordinalMap = ordinalToVectorId();
-    final VectorLocationIndex locations = vectorIndex();
-    final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
-    for (int polled = 0; !nearest.isEmpty() && !state.isFull(); polled++) {
-      guard.checkPeriodically(polled);
-      final float distance = nearest.peekDistance();
-      if (distance >= maxDistance)
-        break;
-      final int vectorId = ordinalMap[nearest.poll()];
-      final RID rid = locations.getRid(vectorId);
-      if (rid != null)
-        state.admit(rid, vectorId, distance);
-    }
-  }
-
-  /**
-   * The PQ search of a graph small enough to be scanned (issue #15423): every live ordinal is scored on its PQ codes, which reads
-   * no stored vector, and the nearest are answered the way the walk answers its candidates. Without {@code reranker} they are
-   * the nearest {@code k} on the PQ scale; with it the nearest {@code rerankK} are scored again by it and the nearest {@code k}
-   * of those are kept, so the scan reads no more stored vectors than the walk re-ranks. Identical vectors have identical codes,
-   * so rows that tie with the query on the PQ scale are offered ahead of every farther row, which a walk does not guarantee
-   * (issue #14272).
-   *
-   * @param reranker the exact scorer of a re-ranked search, or null for the PQ scores alone
-   */
-  private List<Pair<RID, Float>> scanApproximateGraph(final CandidateScorer pqScorer, final CandidateScorer reranker, final int k,
-      final int rerankK, final Set<RID> allowedRIDs, final int[] ordinalMap, final TransactionVectorOverlay overlay,
-      final WorkGuard guard) {
-    final VectorLocationIndex locations = vectorIndex();
-    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
-    final float[] distances = new float[ordinalMap.length];
-    final int[] ordinals = new int[ordinalMap.length];
-    int size = 0;
-    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
-      guard.checkPeriodically(ordinal);
-      final RID rid = locations.getRid(ordinalMap[ordinal]);
-      if (rid == null || (overlay != null && overlay.supersedes(rid)) || (filtered && !allowedRIDs.contains(rid)))
-        continue;
-      final float score = pqScorer.ordinal(ordinal);
-      if (Float.isNaN(score))
-        continue;
-      distances[size] = scoreToDistance(metadata.similarityFunction, score);
-      ordinals[size++] = ordinal;
-    }
-    final ScoredCandidateCursor nearest = new ScoredCandidateCursor(distances, ordinals, size);
-
-    final int candidates = reranker != null ? Math.max(k, rerankK) : k;
-    final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(candidates, size));
-    while (results.size() < candidates && !nearest.isEmpty()) {
-      float distance = nearest.peekDistance();
-      final int ordinal = nearest.poll();
-      if (reranker != null) {
-        // An unreadable vector (see exactScorer) is skipped rather than scored
-        final float score = reranker.ordinal(ordinal);
-        if (Float.isNaN(score))
-          continue;
-        distance = scoreToDistance(metadata.similarityFunction, score);
-      }
-      final int vectorId = ordinalMap[ordinal];
-      final RID rid = locations.getRid(vectorId);
-      if (rid != null)
-        results.add(scoredNeighbor(rid, vectorId, locations, distance));
-    }
-    if (reranker != null) {
-      results.sort((a, b) -> Float.compare(a.getSecond(), b.getSecond()));
-      if (results.size() > k)
-        results.subList(k, results.size()).clear();
-    }
-    return results;
-  }
-
-  /**
-   * The distance of every vector from the query, payload being the ordinal. Kept in primitive arrays, so a row is built only for
-   * the candidates a search takes off the cursor.
-   */
-  private ScoredCandidateCursor scoreAllVectors(final float[] queryVector, final int[] ordinalMap, final Set<RID> allowedRIDs,
-      final WorkGuard guard) {
-    metrics.incrementBruteForceScans();
-    final VectorLocationIndex locations = vectorIndex();
-    final CandidateScorer scorer = candidateScorer(queryVector, vts.createFloatVector(queryVector), searchVectorValues(ordinalMap),
-        ordinalMap);
-    final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
-    final float[] distances = new float[ordinalMap.length];
-    final int[] ordinals = new int[ordinalMap.length];
-    int size = 0;
-    for (int ordinal = 0; ordinal < ordinalMap.length; ordinal++) {
-      guard.checkPeriodically(ordinal);
-      if (filtered) {
-        final RID rid = locations.getRid(ordinalMap[ordinal]);
-        if (rid == null || !allowedRIDs.contains(rid))
-          continue;
-      }
-      // An unreadable vector (see exactScorer) is skipped rather than scored
-      final float score = scorer.ordinal(ordinal);
-      if (Float.isNaN(score))
-        continue;
-      distances[size] = scoreToDistance(metadata.similarityFunction, score);
-      ordinals[size++] = ordinal;
-    }
-    return new ScoredCandidateCursor(distances, ordinals, size);
-  }
-
   /**
    * {@code true} when the graph is behind the live vector set and a build has not been persisted for it yet.
    * Shared between {@link #flush()} and {@link #releaseBackgroundResources()} (issue #6657's post-cancellation
@@ -11653,6 +9743,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   /** The load and reuse of the persisted graph (#15592). */
   VectorGraphLoader graphLoader() {
     return graphLoader;
+  }
+
+  /** The scorers of the searches (#15592). */
+  VectorScorers scorers() {
+    return scorers;
+  }
+
+  /** The scans that compare the query with candidates one by one (#15592). */
+  VectorExactScan exactScan() {
+    return exactScan;
   }
 
   LSMVectorIndexCompacted compactedSubIndex() {
