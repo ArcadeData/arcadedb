@@ -72,7 +72,10 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   // begin sequence (the context is reused): an iterator kept across a commit resolves the image of the next transaction
   private MutablePage currentPageImage;
   private long        currentPageImageTransaction = -1;
-  short    recordCountInCurrentPage;
+  // #15892: the committed page the slots without a record of the page in hand are read from, when that page is the transaction's own image
+  // and hides what others committed there since; null otherwise, see LocalBucket.committedPageHiddenByImage
+  private BasePage currentCommittedPage;
+  int      recordCountInCurrentPage;
   int      totalPages;
   int      currentRecordInPage;
   private int  writeIndex     = 0;
@@ -181,7 +184,6 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
     // stale image of it, which its commit has to know
     bindCurrentPageImage(database.getTransaction().getBeginSequence());
     database.getTransaction().trackScanOfPage(currentPageImage);
-    recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
   }
 
   /**
@@ -219,12 +221,13 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
   /**
    * Builds the record over its content and runs the after-read events on it.
    *
-   * @param pageVersion version of the page the content was read from when it was read whole from the record's own page,
-   *                    -1 otherwise
+   * @param pageVersion  version of the page the content was read from when it was read whole from the record's own page,
+   *                     -1 otherwise
+   * @param fromOwnImage whether the slot of the record was read from the transaction's own image of its page
    *
    * @return the record, or {@code null} if an after-read event filtered it away
    */
-  private Record newRecord(final RID rid, final Binary content, final long pageVersion) {
+  private Record newRecord(final RID rid, final Binary content, final long pageVersion, final boolean fromOwnImage) {
     final Record record = database.getRecordFactory().newImmutableRecord(recordDatabase, type, rid, content, null);
     if (record instanceof ImmutableDocument document) {
       if (pageVersion > -1)
@@ -232,7 +235,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       document.setReadInTransaction(readInTransaction);
     }
     // #12320: a vertex read from the transaction's own image of its page carries the heads of that image
-    if (currentPageImage != null && record instanceof ImmutableVertex vertex)
+    if (fromOwnImage && record instanceof ImmutableVertex vertex)
       vertex.markReadFromOwnImage();
     return database.invokeAfterReadEvents(record);
   }
@@ -269,12 +272,18 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
    */
   private void readSlot() {
     try {
-      final int recordPositionInPage;
+      // #15892: THE PAGE THE SLOT IS READ FROM: THE COMMITTED ONE FOR A RECORD THE TRANSACTION'S OWN IMAGE OF THE PAGE HIDES
+      BasePage slotPage = currentPage;
+      int recordPositionInPage;
       final long recordSize;
       final int recordHeaderSize;
       try {
-        recordPositionInPage = (int) currentPage.readUnsignedInt(
-            LocalBucket.PAGE_RECORD_TABLE_OFFSET + currentRecordInPage * INT_SERIALIZED_SIZE);
+        if (currentCommittedPage != null && bucket.isSlotUnused(currentPage, currentRecordInPage)) {
+          slotPage = currentCommittedPage;
+          recordPositionInPage = bucket.hiddenRecordPosition(currentCommittedPage, currentRecordInPage);
+        } else
+          recordPositionInPage = (int) currentPage.readUnsignedInt(
+              LocalBucket.PAGE_RECORD_TABLE_OFFSET + currentRecordInPage * INT_SERIALIZED_SIZE);
         if (recordPositionInPage == 0)
           // DELETED RECORD (>= 24.1.1; it was "cleaned corrupted record" before), not corruption - a plain
           // delete zeroes the slot. Skip it silently like RecordNotFoundException below, not counted by
@@ -283,9 +292,9 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
           return;
 
         // ALLOCATION-FREE: ONE long[2] PER SCANNED SLOT WAS 7.7% OF A FILTERED SCAN'S BYTES (#10656)
-        recordSize = currentPage.readNumber(recordPositionInPage);
-        recordHeaderSize = currentPage.readNumberSize(recordPositionInPage);
-      } catch (final RuntimeException e) {
+        recordSize = slotPage.readNumber(recordPositionInPage);
+        recordHeaderSize = slotPage.readNumberSize(recordPositionInPage);
+      } catch (final RuntimeException | IOException e) {
         // CORRUPTED SLOT-TABLE ENTRY OR RECORD HEADER: these two calls only ever touch raw page bytes (no
         // application/listener code runs here), so an out-of-bounds read (IndexOutOfBoundsException /
         // IllegalArgumentException / BufferUnderflowException depending on which Binary accessor caught it
@@ -296,6 +305,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
         return;
       }
 
+      final boolean hiddenByOwnImage = slotPage != currentPage;
       final boolean inPage = recordSize > 0;
       if (!inPage && recordSize != LocalBucket.FIRST_CHUNK && recordSize != LocalBucket.RECORD_PLACEHOLDER_POINTER)
         // DELETED, OR THE CONTENT/CHUNK OF ANOTHER RECORD: NOT A RECORD OF ITS OWN
@@ -324,13 +334,19 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       if (inPage) {
         if (!bucket.fireBeforeReadEvents(rid))
           return;
-        content = currentPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
-        // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE
-        pageVersion = currentPage.getVersion();
+        content = slotPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
+        // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE. A RECORD THE TRANSACTION'S OWN IMAGE HIDES IS NOT
+        // ON THE PAGE modify() PINS
+        pageVersion = hiddenByOwnImage ? -1 : slotPage.getVersion();
       } else {
         final Binary loaded;
         try {
-          if (recordSize == LocalBucket.FIRST_CHUNK)
+          if (hiddenByOwnImage) {
+            // EVERY PAGE OF IT FROM THE COMMITTED STATE, AS lookupByRID() READS IT
+            if (!bucket.fireBeforeReadEvents(rid))
+              return;
+            loaded = bucket.getRecordFromCommittedPage(rid);
+          } else if (recordSize == LocalBucket.FIRST_CHUNK)
             // MULTI-PAGE RECORD: THE LOADER FIRES THE BEFORE-READ EVENTS AND WALKS THE CHUNK CHAIN
             loaded = bucket.getRecordInternal(rid, false);
           else {
@@ -374,7 +390,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
         pageVersion = -1;
       }
 
-      final Record record = newRecord(rid, content, pageVersion);
+      final Record record = newRecord(rid, content, pageVersion, currentPageImage != null && !hiddenByOwnImage);
       if (record != null) {
         nextBatch[writeIndex++] = record;
         // A RECORD THE TRANSACTION ALREADY HOLDS IS ANSWERED FROM IT ABOVE AND COUNTS FOR NOTHING
@@ -425,13 +441,13 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       nextPageNumber = pageNumber;
       currentPage = database.getTransaction().getPageForAbsoluteReads(new PageId(database, bucket.file.getFileId(), pageNumber), bucket.pageSize);
       bindCurrentPageImage(readInTransaction);
-      recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
     }
 
     ++positionIndex;
     currentRecordInPage = (int) (position % bucket.getMaxRecordsInPage());
-    // #11590: a record looked for in the transaction's own image of the page, found or not, see LocalBucket.getRecordInternal
-    if (currentPageImage != null)
+    // #11590: a record looked for in the transaction's own image of the page, found or not, see LocalBucket.getRecordInternal. Not one read
+    // from the committed page (#15892)
+    if (currentPageImage != null && !isHiddenByOwnImage(currentRecordInPage))
       database.getTransaction().trackReadFromPage(currentPageImage, currentRecordInPage);
     if (currentRecordInPage < recordCountInCurrentPage)
       readSlot();
@@ -503,13 +519,30 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       currentPageImage.markReadAtAnOlderVersion();
     if (positions == null)
       // a scan of the page: positions mode records each slot it reads instead
-      database.getTransaction().trackScanOfPage(currentPageImage);
+      database.getTransaction().trackScanOfKeptPage(currentPageImage);
   }
 
-  /** The page just taken is the transaction's own image when it is a written one (#11590). */
-  private void bindCurrentPageImage(final long transaction) {
+  /**
+   * The page just taken is the transaction's own image when it is a written one (#11590), and then the committed page may have records
+   * that image hides (#15892). Resolved once per page, and before the reads of the page are recorded, see
+   * {@code TransactionContext.trackScanOfPage}.
+   */
+  private void bindCurrentPageImage(final long transaction) throws IOException {
     currentPageImage = currentPage instanceof MutablePage image ? image : null;
     currentPageImageTransaction = transaction;
+    currentCommittedPage = bucket.committedPageHiddenByImage(currentPage);
+    recordCountInCurrentPage = bucket.getSlotCountToScan(currentPage, currentCommittedPage);
+  }
+
+  /** Whether the slot holds a record the page in hand, the transaction's own image, does not have and the committed page does (#15892). */
+  private boolean isHiddenByOwnImage(final int slot) {
+    try {
+      return currentCommittedPage != null && bucket.isSlotUnused(currentPage, slot)
+          && bucket.hiddenRecordPosition(currentCommittedPage, slot) != 0;
+    } catch (final RuntimeException | IOException e) {
+      // A CORRUPTED SLOT: readSlot() REPORTS IT
+      return false;
+    }
   }
 
   private void fetchNext() {
@@ -569,7 +602,6 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
             // #11590: see setPosition
             bindCurrentPageImage(readInTransaction);
             database.getTransaction().trackScanOfPage(currentPageImage);
-            recordCountInCurrentPage = currentPage.readShort(LocalBucket.PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
 
             if (!forwardDirection && currentRecordInPage == Integer.MAX_VALUE)
               currentRecordInPage = recordCountInCurrentPage - 1;
@@ -588,7 +620,7 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
                 currentRecordInPage--;
             }
 
-          } else if (forwardDirection && currentRecordInPage == recordCountInCurrentPage) {
+          } else if (forwardDirection && currentRecordInPage >= recordCountInCurrentPage) {
             currentRecordInPage = 0;
             currentPage = null;
             nextPageNumber++;

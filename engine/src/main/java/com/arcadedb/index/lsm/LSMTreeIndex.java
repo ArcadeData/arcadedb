@@ -38,6 +38,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.EmptyIndexCursor;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -166,15 +167,19 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * Called by the factory handler, before any file is created, as {@code HashIndexBucket.checkSupportedKeyTypes} is for HASH.
    * The load path deliberately does not call it: an index already on disk keeps opening, so it can still be dropped. Every
    * NEW sub-index of such an index (a bucket added to its type, a rebuild) is refused by the same check.
+   * <p>
+   * The refusal is an {@link IndexBuildRefusedException}, an {@link IndexException}: the definition is the caller's to correct
+   * (HTTP 400), not a server fault (issue #15439).
    */
   static void checkSupportedKeyTypes(final String indexName, final Type[] keyTypes) {
     if (keyTypes == null)
       return;
     for (final Type keyType : keyTypes)
       if (keyType == Type.EMBEDDED)
-        throw new IndexException("Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
-            + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
-            + " such as 'p.x') instead");
+        throw new IndexBuildRefusedException(
+            "Cannot create index '" + indexName + "' of type LSM_TREE because the key type " + keyType.name()
+                + " cannot be used as an LSM_TREE index key: an embedded document has no order. Index a field of it (a nested path"
+                + " such as 'p.x') instead");
   }
 
   /**
@@ -551,14 +556,20 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     if (database.getMode() == ComponentFile.MODE.READ_ONLY)
       throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
 
-    if (database.getPageManager().isPageFlushingSuspended(database))
-      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?)
+    if (database.getPageManager().isPageFlushingSuspended(database)) {
+      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?). The reservation is given back, or nothing could schedule this index again
+      // until the database is reopened (issue #15871)
+      if (status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE))
+        ((LocalDatabase) database.getEmbedded()).postponeCompaction(this);
       return false;
+    }
 
     if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
       // COMPACTION NOT SCHEDULED
       return false;
 
+    // A mark left on this thread by a compaction that did not take it: before any exit, the finally below reads it
+    ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
     try {
       if (mutable.getDetachedSubIndex() != null) {
         // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
@@ -567,8 +578,6 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
         return false;
       }
-      // A mark left on this thread by a compaction that did not take it
-      ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
       return database.getWrappedDatabaseInstance().runWithCompactionReplication(
           () -> new LSMTreeIndexCompactor().compact(this));
     } catch (final TimeoutException e) {
@@ -1156,8 +1165,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    putConverted(convertKeys(keys), rids);
+  }
 
+  private void putConverted(final Object[] convertedKeys, final RID[] rids) {
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN) {
       // KEY ADDED AT COMMIT TIME (IN A LOCK)
       final TransactionContext tx = getDatabase().getTransaction();
@@ -1583,7 +1594,13 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
       db.scanBucket(db.getSchema().getBucketById(metadata.associatedBucketId).getName(), record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
-        db.getIndexer().addToIndex(LSMTreeIndex.this, record.getIdentity(), source);
+        // what DocumentIndexer#addToIndex and put() do, with the keys converted as the ones of a stored record (issue #15035). The
+        // isMaintainedInTransaction guard of addToIndex only turns away a COLUMNAR index, which this class never is
+        final RID rid = record.getIdentity();
+        db.getIndexer().forEachIndexKey(LSMTreeIndex.this, source, keys -> {
+          checkIsValid();
+          putConverted(normalizeKeysForBulkBuild(keys, rid), new RID[] { rid });
+        });
         total.incrementAndGet();
         IndexBuildTestHooks.recordIndexed(LSMTreeIndex.this, record.getIdentity());
 
@@ -1622,8 +1639,14 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return total.get();
   }
 
-  Object[] normalizeKeysForBulkBuild(final Object[] keys) {
-    return convertKeys(keys);
+  /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
+  Object[] normalizeKeysForBulkBuild(final Object[] keys, final RID rid) {
+    try {
+      return convertKeys(keys);
+    } catch (final IllegalArgumentException e) {
+      // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
+      throw IndexInternal.unreadableStoredKey(this, rid, e);
+    }
   }
 
   @Override

@@ -19,6 +19,7 @@
 
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.server.ArcadeDBServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -27,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Issue #6125 item 3: {@code SnapshotHttpHandler} used to take its {@code /checksums} branch BEFORE the block that
- * rejects {@code ..}, separators, NUL and non-ASCII in the database name. It was not exploitable - the checksums
+ * rejects {@code ..}, separators and NUL in the database name. It was not exploitable - the checksums
  * path gates on {@code existsDatabase}, an exact-match lookup over the already-open databases, so a traversal string
  * simply 404'd and the database was never resolved - but the guarantee lived two calls away from the handler that
  * needed it.
@@ -66,16 +67,40 @@ class SnapshotRouteValidationTest {
   // Regression for #6125: a malformed name is refused on the checksums route too
   /**
    * The regression itself: every one of these was refused on the download route and waved through the validation on
-   * the checksums route.
+   * the checksums route. The names are the ones the server refuses for every database ({@code ArcadeDBServer
+   * .checkDatabaseNameIsWellFormed}): what could escape the databases directory, a null byte and a {@code *}.
    */
   @ParameterizedTest
-  @ValueSource(strings = { "../../etc/passwd", "..", "a/b", "a\\b", "sub/dir/db", "db\u0000x", "caf\u00e9",
-      "bell\u0007" })
+  @ValueSource(strings = { "../../etc/passwd", "..", ".", "a..b", "a/b", "a\\b", "sub/dir/db", "db\u0000x", "a*b", "   " })
   void aMalformedNameIsRefusedOnTheChecksumsRouteToo(final String malformed) {
+    assertThat(ArcadeDBServer.isDatabaseNameWellFormed(malformed)).as("the server refuses '%s'", malformed).isFalse();
     assertThat(SnapshotHttpHandler.resolveRoute("/" + malformed + "/checksums").error())
         .as("checksums route must refuse '%s'", malformed).isEqualTo("Invalid database name");
     assertThat(SnapshotHttpHandler.resolveRoute("/" + malformed).error())
         .as("download route must refuse '%s' as it always did", malformed).isEqualTo("Invalid database name");
+  }
+
+  // Regression: #15643 the snapshot route refused names the server accepts
+  /**
+   * Issue #15643: the route refused every character outside printable ASCII, so a follower could never download the copy
+   * of a database the server had let a user create under such a name, on either route. The rule is the server's own now,
+   * control characters other than the null byte included: a database that exists is one a follower can reinstall.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "caf\u00e9", "caff\u00e8", "\u65e5\u672c", "a b", "a#b", "a;b", "x%20y", "a+b", "db?q=1", " a", "tab\there",
+      "bell\u0007" })
+  void aNameTheServerAcceptsRoutesOnBothRoutes(final String name) {
+    assertThat(ArcadeDBServer.isDatabaseNameWellFormed(name)).as("the server accepts '%s'", name).isTrue();
+
+    final SnapshotHttpHandler.Route download = SnapshotHttpHandler.resolveRoute("/" + name);
+    assertThat(download.error()).as("download route for '%s'", name).isNull();
+    assertThat(download.databaseName()).isEqualTo(name);
+    assertThat(download.checksums()).isFalse();
+
+    final SnapshotHttpHandler.Route checksums = SnapshotHttpHandler.resolveRoute("/" + name + "/checksums");
+    assertThat(checksums.error()).as("checksums route for '%s'", name).isNull();
+    assertThat(checksums.databaseName()).as("the name is the one sent, never trimmed").isEqualTo(name);
+    assertThat(checksums.checksums()).isTrue();
   }
 
   // Regression for #6125: an empty name is refused on both routes

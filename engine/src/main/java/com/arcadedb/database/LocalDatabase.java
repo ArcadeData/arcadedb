@@ -241,6 +241,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   /** The indexes whose compaction gave up because another thread had the exclusive lock, see {@link #retryCompaction}. */
   private final        Queue<IndexInternal> refusedCompactions = new ConcurrentLinkedQueue<>();
+  /** The indexes a commit found due for a compaction that could not be scheduled, see {@link #postponeCompaction}. */
+  private final        Set<IndexInternal>   postponedCompactions = ConcurrentHashMap.newKeySet();
   /** Set on the thread whose index compaction an HA leader deferred for a recording session in progress, see {@link #deferCompactionToTheSessionEnd}. */
   private final        ThreadLocal<Boolean> compactionDeferredToTheSessionEnd = new ThreadLocal<>();
 
@@ -448,11 +450,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   protected void open() {
-    if (!new File(databasePath).exists())
+    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE RULE DatabaseFactory.exists() AND create() APPLY TOO (ISSUE #14365): A
+    // READ-WRITE OPEN OF IT USED TO SUCCEED AND WRITE A DICTIONARY, A WAL AND A LOCK FILE INTO WHATEVER DIRECTORY THE PATH NAMED, AN
+    // EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE, AND A READ_ONLY OPEN FAILED ON THE MISSING DICTIONARY WITH A
+    // DatabaseMetadataException INSTEAD OF SAYING THAT NO DATABASE IS THERE
+    final File databaseDirectory = new File(databasePath);
+    if (!DatabaseFactory.holdsDatabase(databaseDirectory))
       // The narrower type, not the generic DatabaseOperationException: "you named a database that is not here" is
       // permanent and the caller's, and a protocol that can say so - HTTP's 404, Bolt's DatabaseNotFound - could
       // otherwise tell it apart only by matching on this message's wording (issue #7874).
-      throw new DatabaseNotFoundException("Database '" + databasePath + "' does not exist");
+      throw new DatabaseNotFoundException(
+          "Database '" + databasePath + "' does not exist" + (databaseDirectory.exists() ? ": the directory holds no database" : ""));
 
     if (configurationFile.exists()) {
       try {
@@ -486,8 +494,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   protected void create() {
     final File databaseDirectory = new File(databasePath);
-    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists() || new File(databaseDirectory,
-        LocalSchema.SCHEMA_PREV_FILE_NAME).exists())
+    if (DatabaseFactory.holdsDatabase(databaseDirectory))
       throw new DatabaseOperationException("Database '" + databasePath + "' already exists");
 
     if (!databaseDirectory.exists() && !databaseDirectory.mkdirs())
@@ -1331,7 +1338,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // need not write at all - BACKUP DATABASE, LOAD CSV, running a polyglot script - and whatever one of them does
     // write (IMPORT DATABASE, JS function and trigger definitions, a script's own transaction) reaches a commit,
     // recordFileChanges() or an UPDATE_SCHEMA check as well, each of which is refused.
-    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY)
+    // BACKUP_DATABASE is exempt for the same reason: a backup writes nothing to the database.
+    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY
+        && access != SecurityDatabaseUser.DATABASE_ACCESS.BACKUP_DATABASE)
       checkWritesAccepted();
 
     if (security == null)
@@ -2522,7 +2531,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       if (!indexes.isEmpty()) {
         // UPDATE THE INDEXES TOO
-        final Document originalRecord = getOriginalDocument(record);
+        final Document original = getOriginalDocument(record);
+        // #15897: AN EXTERNAL VALUE IS OVERWRITTEN IN ITS SLOT BY THE WRITE BELOW, SO THE ONE THE INDEX HOLDS IS READ BEFORE IT
+        final Document originalRecord =
+            DocumentIndexer.isAnyIndexed(indexes, serializer.findExistingExternalRids(this, original).keySet()) ?
+                DocumentIndexer.withValuesLoaded(original) :
+                original;
 
         schema.getBucketById(record.getIdentity().getBucketId()).updateRecord(record, discardRecordAfter);
 
@@ -2990,6 +3004,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             externalBucket.retractRecord(extRid);
           else
             externalBucket.deleteRecord(extRid);
+          getTransaction().trackExternalValueWrite(extRid);
         } catch (final RuntimeException e) {
           // A retraction takes back as many external records as it can, so one failure does not strand the others
           if (!retract)
@@ -3981,6 +3996,40 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Keeps an index whose compaction found the queue of the workers full, or the page flushing suspended by a backup (issue #15871): a
+   * worker asks again with {@link #schedulePostponedCompactions()} when it has nothing to do.
+   */
+  public void postponeCompaction(final IndexInternal index) {
+    postponedCompactions.add(index);
+  }
+
+  /**
+   * Schedules the compactions that had no room in the queue of the workers, or met a suspended flush, when that is over. Called by an idle
+   * worker of the asynchronous executor. A postponed index decides again whether it is due, as after a commit: it can have been compacted
+   * meanwhile.
+   */
+  public void schedulePostponedCompactions() {
+    if ((postponedCompactions.isEmpty() && refusedCompactions.isEmpty()) || getPageManager().isPageFlushingSuspended(this))
+      return;
+
+    // Not while a writer has the exclusive lock: the swap would be refused again
+    if (!refusedCompactions.isEmpty() && tryReadLock()) {
+      releaseReadLock();
+      scheduleRefusedCompactions();
+    }
+
+    for (final IndexInternal index : postponedCompactions)
+      if (postponedCompactions.remove(index))
+        try {
+          if (index.isValid())
+            index.getComponent().onAfterCommit();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.FINE, "Cannot schedule the postponed compaction of index '%s': %s", null, index.getName(),
+              e.getMessage());
+        }
+  }
+
+  /**
    * Schedules the compactions that gave up because a thread had the exclusive lock. Called when that lock is released and, by an HA
    * leader, when a recording session ends: a compaction is skipped while another session is open, and the one of a schema change
    * outlives its exclusive lock.
@@ -4001,7 +4050,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       try {
         if (index.isValid() && !DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index))
           // No room in the queue of the worker, or a backup suspends the flush: kept for the next end of an exclusive lock or of a
-          // recording session rather than waited for here, on the thread of the schema change
+          // recording session, or for an idle worker, rather than waited for here, on the thread of the schema change
           refusedCompactions.add(index);
       } catch (final RuntimeException e) {
         // Dropped meanwhile, or the database is closing: never a failure of the schema change that just ended

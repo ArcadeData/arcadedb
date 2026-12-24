@@ -81,11 +81,12 @@
 
 **Files:**
 - Create: `engine/src/test/java/com/arcadedb/index/vector/VectorGraphBuildPhasesTest.java`
-- Modify: `engine/src/test/java/com/arcadedb/index/vector/VectorRebuildPolicyTest.java` (`IndexLogCapture` gains `List<String> messages()`, the message templates in the order logged)
+- Create: `engine/src/test/java/com/arcadedb/index/vector/VectorHeapWalk.java`, the reference walk of `VectorGraphHeapReleaseTest`
+- Modify: `engine/src/test/java/com/arcadedb/index/vector/VectorGraphHeapReleaseTest.java`
 
 **Interfaces:**
 - Consumes: `buildVectorGraphNow(GraphBuildCallback)`, `compact()`, `setAfterPagesParsedForTest`, `setAfterLiveSetReadForTest`, `setAfterBuildPoolTakenForTest`, `setBeforeOnDiskGraphSwapForTest`, `getStats()`.
-- Produces: `static List<String> phasesOf(LSMVectorIndex index, Runnable build)`: one ordered, synchronized list fed by the four hooks (`pages`, `live-set`, `pool`, `disk-swap`), by the callback phases with repeats collapsed (`validating`, `building`, `optimizing`, `persisting`) and by the capture, limited to the templates that start with `Building graph with`, `Building JVector graph index`, `PQ-accelerated graph build`, `Graph insertion completed`, `Graph optimization completed`, `Built graph for index`, `No vectors to index`.
+- Produces: `List<String> phasesOf(LSMVectorIndex index, Consumer<GraphBuildCallback> build)`: one ordered list of what the building thread does, fed by the four hooks (`pages`, `live-set`, `pool`, `disk-swap`), by the callback phases with repeats collapsed (`validating`, `building`, `optimizing`, `persisting`) and by a log handler of the test itself (`IndexLogCapture` keeps a list of its own, which would not give one order over the three sources), limited to the messages that contain `Building graph with`, `Building JVector graph index`, `PQ-accelerated graph build`, `Graph insertion completed`, `Graph optimization completed`, `Built graph for index`, `No vectors to index`.
 
 - [ ] **Step 1: Record the baselines.** Twice, on an idle machine, the insert and build figures of `LSMVectorIndexStorageBenchmark` and `VectorSearchLatencyBenchmark` (`-Dgroups=benchmark -DexcludedGroups=`). The nightly run is the gate; these catch a gross error early.
 
@@ -113,7 +114,7 @@
 - Produces: `GraphBuildRun` with every field listed above, and methods 0 to 6 with the signatures of the table.
 
 - [ ] **Step 1:** Add `GraphBuildRun`. Extract phases 0, 1 and 1a. In the rest of the method, replace the locals by the fields of `run`.
-- [ ] **Step 2:** Extract phases 2 to 6. The live set stays a local of the orchestrator, in a block that ends before `validateAndPreload` is called.
+- [ ] **Step 2:** Extract phases 2 to 6. The live set stays a local of `readAndPublishLiveSet(run)`, which calls phases 2 to 6 and returns before `validateAndPreload` is called.
 - [ ] **Step 3:** Run `VectorGraphBuildPhasesTest`, `LSMVectorIndexRebuildRacingWritesTest`, `LSMVectorIndexEmptyRebuildLogTest`, `LSMVectorIndexRecoveryTest`, `DuplicateVectorIdGraphBuildTest`, `VectorReplicatedCompactionTest`, `CompactIndex*Test`, `VectorBuildMemoryTest`. Expected: PASS.
 - [ ] **Step 4: Commit** `refactor(#<sub-issue>): the live set of a vector graph build is read in phases of its own`
 

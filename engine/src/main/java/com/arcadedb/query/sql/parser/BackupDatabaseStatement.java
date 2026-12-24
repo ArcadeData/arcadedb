@@ -42,6 +42,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.reflect.InvocationTargetException;
@@ -81,10 +82,11 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
   @Override
   public ResultSet executeSimple(final CommandContext context) {
     // BACKUP DATABASE reads the ENTIRE database - every type and bucket - bypassing the per-type read grants the
-    // identity actually holds, and writes the archive to the server filesystem (data exfiltration). Like its sibling
-    // whole-database operation IMPORT DATABASE (which requires UPDATE_SECURITY), it is restricted to administrative
-    // users (GHSA / arcadedb-operations#654). In embedded mode (no security configured) this check is a no-op.
-    checkWholeDatabaseStatementAllowed(context, "BACKUP DATABASE");
+    // identity actually holds, and writes the archive to the server filesystem (data exfiltration), so it takes an explicit
+    // grant (GHSA / arcadedb-operations#654): BACKUP_DATABASE, which allows nothing else (issue #11334), or UPDATE_SECURITY,
+    // the one its sibling IMPORT DATABASE requires. In embedded mode (no security configured) this check is a no-op.
+    checkWholeDatabaseStatementAllowed(context, "BACKUP DATABASE", DATABASE_ACCESS.BACKUP_DATABASE,
+        DATABASE_ACCESS.UPDATE_SECURITY);
 
     final String targetUrl = this.url != null ? this.url.getUrlString() : null;
     final ResultInternal result = new ResultInternal(context.getDatabase());

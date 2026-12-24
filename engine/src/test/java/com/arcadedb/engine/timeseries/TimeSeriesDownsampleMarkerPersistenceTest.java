@@ -23,6 +23,7 @@ import com.arcadedb.engine.codec.DictionaryCodec;
 import com.arcadedb.engine.codec.GorillaXORCodec;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.ShortTransferFileChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
@@ -273,7 +275,67 @@ class TimeSeriesDownsampleMarkerPersistenceTest {
     }
   }
 
+  /**
+   * The header write that follows the swap fails, on each of the paths that swap a rewritten file in: the file is already stamped with
+   * the version its blocks ask for, so no older build takes it for one it can read and stops at the first TSB5 block.
+   */
+  @Test
+  void theFileIsStampedBeforeItIsInstalled() throws Exception {
+    final AtomicBoolean failHeader = new AtomicBoolean();
+    // the one-byte read of the version that opens the header write, which nothing else makes
+    TimeSeriesSealedStore.TEST_CHANNEL_DECORATOR = channel -> new ShortTransferFileChannel(channel, Integer.MAX_VALUE) {
+      @Override
+      public int read(final ByteBuffer dst, final long position) throws IOException {
+        if (failHeader.get() && position == 4 && dst.remaining() == 1)
+          throw new IOException("injected header write failure");
+        return super.read(dst, position);
+      }
+    };
+    try {
+      for (final String path : List.of("downsample", "retention", "truncate")) {
+        FileUtils.deleteRecursively(new File(BASE_DIR));
+        new File(BASE_DIR).mkdirs();
+        final AtomicBoolean recordAllowed = new AtomicBoolean("downsample".equals(path));
+        try (final TimeSeriesSealedStore store = new TimeSeriesSealedStore(STORE_PATH, COLUMNS)) {
+          store.setDownsampledGranularityWritable(recordAllowed::get);
+          appendBlock(store, List.of(new Sample(-5 * DAY, "a", 0)));
+          appendBlock(store, List.of(new Sample(OFF, "a", 1), new Sample(OFF + 10 * MINUTE, "a", 3)));
+          appendBlock(store, List.of(new Sample(OFF + 9 * DAY, "a", 5)));
+          store.flushHeader();
+          if (!"downsample".equals(path)) {
+            store.downsampleBlocks(OFF + 2 * DAY, DAY, OFF, 0, TAG_COLUMNS, NUMERIC_COLUMNS);
+            assertThat(fileVersion()).as(path).isEqualTo(TimeSeriesSealedStore.OWNED_HEADER_VERSION);
+            recordAllowed.set(true);
+          }
+
+          failHeader.set(true);
+          assertThatThrownBy(() -> {
+            switch (path) {
+            case "downsample" -> store.downsampleBlocks(OFF + 2 * DAY, DAY, OFF, 0, TAG_COLUMNS, NUMERIC_COLUMNS);
+            case "retention" -> store.truncateBefore(0L);
+            default -> store.truncateToBlockCount(2);
+            }
+          }).as(path).isInstanceOf(IOException.class).hasMessageContaining("injected");
+
+          assertThat(magics(store)).as(path).contains(TSB5);
+          assertThat(fileVersion()).as(path).isEqualTo(TimeSeriesSealedStore.CURRENT_VERSION);
+          assertThat(fileBlockCount()).as(path).isEqualTo(store.getBlockCount());
+          failHeader.set(false);
+        }
+      }
+    } finally {
+      TimeSeriesSealedStore.TEST_CHANNEL_DECORATOR = null;
+    }
+  }
+
   // ---- Helpers ----
+
+  private static int fileBlockCount() throws IOException {
+    try (final RandomAccessFile file = new RandomAccessFile(STORE_PATH + TimeSeriesSealedStore.FILE_EXTENSION, "r")) {
+      file.seek(7);
+      return file.readInt();
+    }
+  }
 
   /**
    * Two raw blocks of one series, then two daily passes on the 18:30 grid: the first downsamples the block that ends inside the

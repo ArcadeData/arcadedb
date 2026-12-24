@@ -561,6 +561,9 @@ public class FileManager {
    * On a thread that defers its drops ({@link #beginDeferringDrops()}) everything happens as usual but the deletion: the file
    * is forced to disk, since no later {@link #syncFiles()} reaches it, and queued for {@link #deletePendingDrops()}. A file
    * that cannot be forced is not dropped: it would be left incomplete if the drop is never published.
+   * <p>
+   * So the file can still be on disk when this returns, and also when an open snapshot window took it over. {@link #isPendingDrop(Path)}
+   * tells the first case.
    *
    * @return {@code true} if a file was there and this call removed it; {@code false} if the id already did not
    * resolve to anything, in which case this call did nothing
@@ -679,7 +682,9 @@ public class FileManager {
 
   /**
    * Deletes a file that belongs to a component but was never registered here, or queues it when the calling thread defers its
-   * drops. A file that does not exist is neither an error nor queued.
+   * drops: {@link #isPendingDrop(Path)} tells whether it is. A file that does not exist is neither an error nor queued.
+   *
+   * @throws IOException when the file cannot be deleted now. A queued one that cannot be deleted later is only logged and kept queued
    */
   public void deleteSideFile(final Path path) throws IOException {
     if (!isDeferringDrops())
@@ -732,9 +737,9 @@ public class FileManager {
 
   /**
    * Deletes the queued files. One that cannot be deleted stays queued for the next call, and so does one an open snapshot window
-   * took over, until the window has deleted it.
+   * took over, until the window has deleted it: {@link #isPendingDrop(Path)} tells which ones are left.
    *
-   * @return true when nothing is queued any more
+   * @return true when nothing is queued any more, whatever other threads queued meanwhile included
    */
   public boolean deletePendingDrops() {
     // One file per hold of the monitor, as dropFile() does, so a long queue does not block the other users of this manager

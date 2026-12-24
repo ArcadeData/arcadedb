@@ -28,11 +28,13 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 import com.arcadedb.utility.DateUtils;
 
 import java.io.File;
@@ -57,11 +59,13 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
-    // EXPORT DATABASE reads the ENTIRE database - every type and bucket - bypassing the per-type read grants the
-    // identity actually holds, and writes the dump to the server filesystem (data exfiltration). Like its sibling
-    // whole-database operation IMPORT DATABASE (which requires UPDATE_SECURITY), it is restricted to administrative
-    // users (GHSA / arcadedb-operations#654). In embedded mode (no security configured) this check is a no-op.
-    checkWholeDatabaseStatementAllowed(context, "EXPORT DATABASE");
+    // EXPORT DATABASE writes a dump of the whole database to the server filesystem (data exfiltration), so it takes an explicit
+    // grant (GHSA / arcadedb-operations#654): BACKUP_DATABASE, which allows nothing else (issue #11334), or UPDATE_SECURITY, the
+    // one its sibling IMPORT DATABASE requires. The records are then read through the per-type grants of the user, so
+    // BACKUP_DATABASE alone does not export a type the user cannot read. In embedded mode (no security configured) this check is a
+    // no-op.
+    checkWholeDatabaseStatementAllowed(context, "EXPORT DATABASE", DATABASE_ACCESS.BACKUP_DATABASE,
+        DATABASE_ACCESS.UPDATE_SECURITY);
 
     // THE DEFAULT NAME IS RESOLVED INTO A LOCAL, NEVER BACK INTO this.url. THE PARSED STATEMENT IS HELD IN
     // StatementCache AND THE SAME INSTANCE IS HANDED TO EVERY LATER EXECUTION OF THE SAME TEXT, SO ASSIGNING IT
@@ -143,6 +147,11 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
       } catch (final ClassNotFoundException | NoSuchMethodException | IllegalAccessException | InstantiationException e) {
         throw new CommandExecutionException("Error on exporting database, exporter libs not found in classpath", e);
       } catch (final InvocationTargetException e) {
+        // UNLIKE A BACKUP, AN EXPORT READS THE RECORDS THROUGH THE GRANTS OF THE USER: A TYPE THE USER CANNOT READ IS A REFUSAL, NOT A
+        // FAILURE OF THE EXPORT (issue #11334)
+        final SecurityException refused = CauseChain.find(e, SecurityException.class);
+        if (refused != null)
+          throw refused;
         throw new CommandExecutionException("Error on exporting database", e.getTargetException());
       } finally {
         OperationProgressRegistry.instance().unregister(progress);

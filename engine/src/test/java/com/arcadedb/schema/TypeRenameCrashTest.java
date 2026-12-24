@@ -24,13 +24,17 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.engine.Component;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.engine.PaginatedComponentFile;
 import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.StripedEdgeList;
 import com.arcadedb.index.CrashingChildJvm;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
@@ -200,6 +204,99 @@ class TypeRenameCrashTest extends TestHelper {
         FailPoints.TYPE_RENAME_BEFORE_SAVE);
     assertThat(CrashImages.describe(images.getFirst())).isEqualTo(before);
     assertThat(renamed(CrashImages.describe(CrashImages.now(database)))).isEqualTo(renamed(before));
+  }
+
+  /**
+   * A failure between the move of a file and the new name of its component left the component disagreeing with its file, which the rollback
+   * of the rename did not know had moved (issue #15871).
+   */
+  @ParameterizedTest
+  @EnumSource(Kind.class)
+  void aFailureRightAfterAFileMovedPutsEveryFileBack(final Kind kind) throws IOException {
+    create(kind, "Old");
+    final int[] moves = new int[1];
+    FailPoints.arm(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED, point -> ++moves[0]);
+    database.getSchema().getType("Old").rename("Renamed");
+    final int filesToMove = moves[0];
+    FailPoints.disarmAll();
+    database.getSchema().getType("Renamed").rename("Old");
+    final String before = CrashImages.describe(CrashImages.now(database));
+
+    for (final int failing : new int[] { 1, 2, filesToMove }) {
+      if (kind == Kind.TIMESERIES && failing == 2)
+        // A sealed file, which is not a component
+        continue;
+      moves[0] = 0;
+      FailPoints.arm(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED, point -> {
+        if (++moves[0] == failing)
+          throw new SchemaException("injected at " + point);
+      });
+
+      assertThatThrownBy(() -> database.getSchema().getType("Old").rename("Renamed")).as("move %d", failing)
+          .isInstanceOf(SchemaException.class).hasMessageNotContaining("corrupted");
+
+      FailPoints.disarmAll();
+      assertThat(CrashImages.files(Path.of(database.getDatabasePath()))).as("move %d", failing)
+          .noneMatch(name -> name.startsWith("Renamed"));
+      assertComponentsAgreeWithTheirFiles();
+      assertThat(CrashImages.describe(CrashImages.now(database))).as("move %d", failing).isEqualTo(before);
+    }
+
+    database.getSchema().getType("Old").rename("Renamed");
+    assertComponentsAgreeWithTheirFiles();
+    assertThat(renamed(CrashImages.describe(CrashImages.now(database)))).isEqualTo(renamed(before));
+  }
+
+  private void assertComponentsAgreeWithTheirFiles() {
+    final FileManager fileManager = ((DatabaseInternal) database).getFileManager();
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    for (final ComponentFile file : fileManager.getFiles()) {
+      if (file == null)
+        continue;
+      assertThat(Path.of(file.getFilePath())).exists();
+      assertThat(fileManager.getFileByComponentName(file.getComponentName())).isSameAs(file);
+      final Component component = schema.getFileByIdIfExists(file.getFileId());
+      if (component != null)
+        assertThat(component.getName()).isEqualTo(file.getComponentName());
+    }
+  }
+
+  /**
+   * The super-node stripe buckets carry the name of the type as it is, the others its encoded name: the moves of both are listed at once,
+   * and a stripe bucket of the new name dropped in the same schema change is gone before one is moved onto it (issue #15871).
+   */
+  @Test
+  void theStripeBucketsOfATypeWhoseNameIsEncodedAreRenamedAsTheOthers() {
+    final String encoded = "Citt\u00e0 nuova";
+    create(Kind.VERTEX, "Old");
+    database.getSchema().createBucket(StripedEdgeList.stripeBucketName("Old", 0));
+    final Bucket inTheWay = database.getSchema().createBucket(StripedEdgeList.stripeBucketName(encoded, 0));
+    final Path droppedFile = Path.of(((DatabaseInternal) database).getFileManager().getFile(inTheWay.getFileId()).getFilePath());
+    final Path manifest = Path.of(database.getDatabasePath(), RenamedFilesManifest.FILE_NAME).toAbsolutePath();
+    final int[] writes = new int[1];
+
+    final boolean fileSync = GlobalConfiguration.FILE_SYNC.getValueAsBoolean();
+    GlobalConfiguration.FILE_SYNC.setValue(true);
+    FileUtils.TEST_FILE_SYNC_HOOK = path -> {
+      if (path.equals(manifest))
+        ++writes[0];
+    };
+    try {
+      database.getSchema().bulkChange(() -> {
+        database.getSchema().dropBucket(inTheWay.getName());
+        assertThat(droppedFile).exists();
+        database.getSchema().getType("Old").rename(encoded);
+        assertThat(droppedFile).doesNotExist();
+      });
+    } finally {
+      FileUtils.TEST_FILE_SYNC_HOOK = null;
+      GlobalConfiguration.FILE_SYNC.setValue(fileSync);
+    }
+
+    assertThat(writes[0]).as("writes of the manifest of renamed files").isEqualTo(1);
+    assertThat(database.getSchema().existsBucket(StripedEdgeList.stripeBucketName(encoded, 0))).isTrue();
+    reopenDatabase();
+    assertThat(database.countType(encoded, false)).isEqualTo(RECORDS);
   }
 
   /** A READ_ONLY open moves no file, and must not answer a type without its records either. */
