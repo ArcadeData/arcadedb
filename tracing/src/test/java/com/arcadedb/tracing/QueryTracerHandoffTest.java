@@ -21,12 +21,14 @@ package com.arcadedb.tracing;
 import com.arcadedb.database.QueryTracer;
 import com.arcadedb.server.monitor.MicrometerQueryTracer;
 import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -102,6 +104,70 @@ class QueryTracerHandoffTest {
     } finally {
       plugin.stopService();
     }
+  }
+
+  /**
+   * A scope is the current one of its thread before the handlers hear it opened, and until after they hear it closed: a handler that
+   * throws at either end must not leave the request's observation current on the worker, where the commands of every other request
+   * would become its children.
+   */
+  @Test
+  void aHandlerFailingWhileTheScopeOpensOrClosesLeavesNoRequestSpanOnTheWorker() throws Exception {
+    final ObservationRegistry registry = ObservationRegistry.create();
+    final AtomicBoolean failOnOpen = new AtomicBoolean();
+    final AtomicBoolean failOnClose = new AtomicBoolean();
+    registry.observationConfig().observationHandler(new ObservationHandler<>() {
+      @Override
+      public void onScopeOpened(final Observation.Context context) {
+        if (failOnOpen.get())
+          throw new IllegalStateException("the handler failed while the scope was opened");
+      }
+
+      @Override
+      public void onScopeClosed(final Observation.Context context) {
+        if (failOnClose.get())
+          throw new IllegalStateException("the handler failed while the scope was closed");
+      }
+
+      @Override
+      public boolean supportsContext(final Observation.Context context) {
+        return true;
+      }
+    });
+
+    final MicrometerQueryTracer tracer = new MicrometerQueryTracer(registry);
+    final Observation request = Observation.createNotStarted("test.request", registry).start();
+    final QueryTracer.Handoff handoff;
+    try (final Observation.Scope ignored = request.openScope()) {
+      handoff = tracer.capture();
+    }
+    request.stop();
+    assertThat(handoff).isNotNull();
+
+    final boolean[] leftAfterFailedOpen = new boolean[1];
+    final boolean[] leftAfterFailedClose = new boolean[1];
+    final Throwable[] thrown = new Throwable[1];
+    final Thread worker = new Thread(() -> {
+      try {
+        failOnOpen.set(true);
+        handoff.attach().close();
+        leftAfterFailedOpen[0] = registry.getCurrentObservation() != null;
+        failOnOpen.set(false);
+
+        final QueryTracer.Scope attached = handoff.attach();
+        failOnClose.set(true);
+        attached.close();
+        leftAfterFailedClose[0] = registry.getCurrentObservation() != null;
+      } catch (final Throwable t) {
+        thrown[0] = t;
+      }
+    });
+    worker.start();
+    worker.join();
+
+    assertThat(thrown[0]).as("neither the attach nor the close lets the failure of a handler out").isNull();
+    assertThat(leftAfterFailedOpen[0]).as("a scope whose opening failed is not left current").isFalse();
+    assertThat(leftAfterFailedClose[0]).as("a scope whose closing failed is not left current").isFalse();
   }
 
   @Test

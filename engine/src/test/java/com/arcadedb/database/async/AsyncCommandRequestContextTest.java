@@ -50,6 +50,8 @@ class AsyncCommandRequestContextTest extends TestHelper {
 
   /** Makes the scope of the test tracer fail when it is closed, as a tracing handler that throws would. */
   private volatile boolean failOnDetach;
+  /** Makes the test tracer fail while the context is attached, with an Error as a tracing library that does not link would. */
+  private volatile boolean failOnAttach;
 
   @Override
   protected void beginTest() {
@@ -71,6 +73,8 @@ class AsyncCommandRequestContextTest extends TestHelper {
       public Handoff capture() {
         final String parent = TRACE.get();
         return parent == null ? null : () -> {
+          if (failOnAttach)
+            throw new LinkageError("the tracing library failed while the context was attached");
           final String previous = TRACE.get();
           TRACE.set(parent);
           return () -> {
@@ -139,7 +143,63 @@ class AsyncCommandRequestContextTest extends TestHelper {
     runAsync(false, "INSERT INTO Doc SET a = 1");
     assertThat(recordedProtocols).contains("command:http");
 
-    // A task that binds no protocol of its own sees what the command left on the worker
+    assertTheWorkerKeepsNothingOfTheSubmitter();
+  }
+
+  /** The same when the tracer fails while the context is attached, and with an Error: the command still runs, as what it is. */
+  @Test
+  @Timeout(60)
+  void aTracerFailingToAttachLeavesNothingOfTheSubmitterOnTheWorker() throws Exception {
+    failOnAttach = true;
+    ProtocolContext.set("http");
+    TRACE.set("request-1");
+    runAsync(false, "INSERT INTO Doc SET a = 1");
+    assertThat(recordedProtocols).as("the command runs without the trace it could not continue, under its protocol")
+        .contains("command:http");
+    assertThat(tracedParents).contains("command:null");
+    assertThat(database.countType("Doc", false)).isEqualTo(1);
+
+    assertTheWorkerKeepsNothingOfTheSubmitter();
+  }
+
+  /** A command that fails restores the worker like one that succeeds. */
+  @Test
+  @Timeout(60)
+  void aFailingCommandLeavesNothingOfTheSubmitterOnTheWorker() throws Exception {
+    ProtocolContext.set("http");
+    TRACE.set("request-1");
+    assertThat(runAsync(false, "INSERT INTO NoSuchType SET a = 1")).as("the command fails").isNotNull();
+
+    assertTheWorkerKeepsNothingOfTheSubmitter();
+  }
+
+  /**
+   * A DDL command does not run on a worker but on the pool of the asynchronous commands, through the same task: it is timed and
+   * traced as the request's too, and the pool thread keeps nothing of it for the DDL of the next submitter.
+   */
+  @Test
+  @Timeout(60)
+  void aDdlCommandRunsUnderTheProtocolAndTheTraceOfItsSubmitter() throws Exception {
+    ProtocolContext.set("http");
+    TRACE.set("request-1");
+    assertThat(runAsync(false, "CREATE DOCUMENT TYPE FromTheRequest")).isNull();
+    assertThat(database.getSchema().existsType("FromTheRequest")).isTrue();
+
+    assertThat(recordedProtocols).contains("command:http").doesNotContain("command:internal");
+    assertThat(tracedParents).contains("command:request-1").doesNotContain("command:null");
+
+    ProtocolContext.clear();
+    TRACE.remove();
+    recordedProtocols.clear();
+    tracedParents.clear();
+    assertThat(runAsync(false, "CREATE DOCUMENT TYPE FromTheEngine")).isNull();
+
+    assertThat(recordedProtocols).contains("command:internal").doesNotContain("command:http");
+    assertThat(tracedParents).contains("command:null").doesNotContain("command:request-1");
+  }
+
+  /** A task that binds no protocol of its own sees what the previous command left on the worker: there is one worker. */
+  private void assertTheWorkerKeepsNothingOfTheSubmitter() {
     ProtocolContext.clear();
     TRACE.remove();
     final AtomicReference<String> protocolOnTheWorker = new AtomicReference<>();
@@ -154,8 +214,10 @@ class AsyncCommandRequestContextTest extends TestHelper {
     assertThat(traceOnTheWorker.get()).isNull();
   }
 
-  private void runAsync(final boolean query, final String statement) throws Exception {
+  /** Runs the statement through the asynchronous API and waits for it. Answers the failure it reported, {@code null} for none. */
+  private Exception runAsync(final boolean query, final String statement) throws Exception {
     final CountDownLatch done = new CountDownLatch(1);
+    final AtomicReference<Exception> failure = new AtomicReference<>();
     final AsyncResultsetCallback callback = new AsyncResultsetCallback() {
       @Override
       public void onComplete(final ResultSet resultset) {
@@ -164,6 +226,7 @@ class AsyncCommandRequestContextTest extends TestHelper {
 
       @Override
       public void onError(final Exception exception) {
+        failure.set(exception);
         done.countDown();
       }
     };
@@ -174,5 +237,6 @@ class AsyncCommandRequestContextTest extends TestHelper {
 
     assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
     database.async().waitCompletion();
+    return failure.get();
   }
 }

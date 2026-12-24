@@ -77,16 +77,41 @@ public final class MicrometerQueryTracer implements QueryTracer {
       return null;
 
     return () -> {
-      final Observation.Scope scope = current.openScope();
-      return () -> {
-        // As for the span below: a failure detaching the optional context must never disturb the thread that ran the command.
-        try {
-          scope.close();
-        } catch (final Throwable t) {
-          LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error closing the query tracing handoff scope", t);
-        }
-      };
+      // A scope becomes the current one of its thread BEFORE the handlers are told it opened, and stops being it only AFTER they are
+      // told it closed. A handler that throws at either end therefore leaves the request's observation current on a worker that
+      // runs the commands of every request next, each of which would become a child of this one: what the thread had is put back
+      // by hand in both cases.
+      final Observation.Scope previous = observationRegistry.getCurrentObservationScope();
+      final Observation.Scope scope;
+      try {
+        scope = current.openScope();
+      } catch (final Throwable t) {
+        LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error opening the query tracing handoff scope", t);
+        detach(observationRegistry.getCurrentObservationScope(), previous);
+        return Scope.NO_OP;
+      }
+      return () -> detach(scope, previous);
     };
+  }
+
+  /**
+   * Closes the scope of a handoff and makes {@code previous} the current scope of the thread again, whatever the close did. Never
+   * throws: as for the span below, a failure detaching the optional context must not disturb the thread that ran the command.
+   */
+  private void detach(final Observation.Scope scope, final Observation.Scope previous) {
+    try {
+      if (scope != null && scope != previous)
+        scope.close();
+    } catch (final Throwable t) {
+      LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error closing the query tracing handoff scope", t);
+    } finally {
+      try {
+        if (observationRegistry.getCurrentObservationScope() != previous)
+          observationRegistry.setCurrentObservationScope(previous);
+      } catch (final Throwable t) {
+        LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error restoring the query tracing scope", t);
+      }
+    }
   }
 
   /**
