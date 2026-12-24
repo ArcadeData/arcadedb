@@ -23,6 +23,7 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ExternalValueRecord;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -36,6 +37,7 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeSegment;
+import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -3067,6 +3069,39 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     }
   }
 
+  /**
+   * {@link #fireBeforeReadEvents(RID)} for a caller that has the content of the record in hand: the listeners are promised
+   * documents, vertices and edges, so they are not asked about a record the engine keeps for itself (issue #14358).
+   */
+  boolean fireBeforeReadEvents(final RID rid, final Binary content) {
+    if (!hasBeforeReadListenersInDatabase())
+      return true;
+    return isEngineRecordOfUnownedBucket(content) || fireBeforeReadEvents(rid);
+  }
+
+  /**
+   * Whether the content is a record of the engine: a segment or the stripe directory of an edge list, or the value of an EXTERNAL
+   * property. Told by the type byte of the record and not by its bucket: a bucket that was the application's can be adopted for one
+   * of those uses with its records in it, and the edge lists of a detached vertex bucket belong to no type any more. A bucket a type
+   * owns holds none of them, so its records are not looked at.
+   */
+  private boolean isEngineRecordOfUnownedBucket(final Binary content) {
+    if (database.getSchema().getTypeByBucketId(fileId) != null || content.size() == 0)
+      return false;
+    final byte recordType = content.getByte(0);
+    return recordType == EdgeSegment.RECORD_TYPE || recordType == StripeDirectory.RECORD_TYPE
+        || recordType == ExternalValueRecord.RECORD_TYPE;
+  }
+
+  /** Whether a BEFORE READ listener exists and no type owns this bucket: only the content tells whose its records are. */
+  boolean firesBeforeReadEventsByContent() {
+    return hasBeforeReadListenersInDatabase() && database.getSchema().getTypeByBucketId(fileId) == null;
+  }
+
+  private boolean hasBeforeReadListenersInDatabase() {
+    return ((RecordEventsRegistry) database.getEvents()).hasBeforeReadListenersInDatabase();
+  }
+
   private boolean dispatchBeforeRead(final RID rid, final RecordEventsRegistry databaseEvents,
       final LocalDocumentType typeEvents) {
     // #11590: only reached when a before-read listener is registered. The listener is the application, so its reads inside an
@@ -3074,12 +3109,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     final TransactionContext tx = database.getTransactionIfExists();
     final int edgeAppend = tx != null ? tx.suspendEdgeAppend() : 0;
     try {
-      // A BUCKET NO TYPE OWNS AND A TYPE KEEPS FOR ITS OWN USE (THE EDGE LISTS OF A VERTEX BUCKET, THE STRIPE POOL OF A PROMOTED
-      // SUPER-NODE) IS NOT THE APPLICATION'S: ITS RECORDS ARE NO DOCUMENT, VERTEX OR EDGE, WHICH IS WHAT A LISTENER IS PROMISED.
-      // ASKED OF THE SCHEMA AND NOT OF THE BUCKET NAME: A BUCKET OF THE APPLICATION THAT IS ONLY NAMED LIKE ONE OF THOSE KEEPS
-      // ITS LISTENERS, WHICH MAY BE WHAT FILTERS ITS READS
-      final boolean engineBucket = typeEvents == null && database.getSchema().getInvolvedTypeByBucketId(rid.getBucketId()) != null;
-      if (!engineBucket && !databaseEvents.onBeforeRead(rid))
+      if (!databaseEvents.onBeforeRead(rid))
         return false;
       return typeEvents == null || typeEvents.fireBeforeRead(rid);
     } finally {
@@ -3120,8 +3150,15 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
     // INVOKE EVENT CALLBACKS
-    if (fireEvents && !fireBeforeReadEvents(rid))
-      return null;
+    if (fireEvents && hasBeforeReadListenersInDatabase()) {
+      if (firesBeforeReadEventsByContent()) {
+        // Loaded first, and handed out only if the listeners agree
+        final Binary content = getRecordInternal(rid, readPlaceHolderContent, false);
+        return content != null && fireBeforeReadEvents(rid, content) ? content : null;
+      }
+      if (!fireBeforeReadEvents(rid))
+        return null;
+    }
 
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);

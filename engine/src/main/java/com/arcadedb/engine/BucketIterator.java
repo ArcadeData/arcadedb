@@ -314,9 +314,9 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
       final Binary content;
       final long pageVersion;
       if (inPage) {
-        if (!bucket.fireBeforeReadEvents(rid))
-          return;
         content = currentPage.getImmutableView(recordPositionInPage + recordHeaderSize, (int) recordSize);
+        if (!bucket.fireBeforeReadEvents(rid, content))
+          return;
         // modify() CAN SKIP ITS RELOAD WHILE THIS PAGE VERSION IS STILL THE CURRENT ONE
         pageVersion = currentPage.getVersion();
       } else {
@@ -336,10 +336,13 @@ public class BucketIterator implements Iterator<Record>, ScanPressureReporter {
               logSkippedRecord(e);
               return;
             }
-            if (!bucket.fireBeforeReadEvents(rid))
+            final boolean eventsByContent = bucket.firesBeforeReadEventsByContent();
+            if (!eventsByContent && !bucket.fireBeforeReadEvents(rid))
               return;
-            // THE EVENTS JUST RAN FOR THE RECORD ITSELF: NOT AGAIN FOR THE INTERNAL POSITION OF ITS CONTENT
+            // THE EVENTS RUN FOR THE RECORD ITSELF: NOT AGAIN FOR THE INTERNAL POSITION OF ITS CONTENT
             loaded = bucket.getRecordInternal(new RID(bucket.fileId, placeholderTargetPosition), true, false);
+            if (eventsByContent && loaded != null && !bucket.fireBeforeReadEvents(rid, loaded))
+              return;
           }
         } catch (final BrokenChunkChainException e) {
           // THE LOADER ITSELF SAYS SO (#6258): a chain the read could not parse, confirmed broken against the

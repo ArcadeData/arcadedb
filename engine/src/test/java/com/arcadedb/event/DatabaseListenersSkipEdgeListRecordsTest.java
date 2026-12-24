@@ -22,12 +22,16 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.StripedEdgeList;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -199,8 +203,8 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
   }
 
   /**
-   * What makes a bucket the engine's is the schema, not its name: a bucket a type of the application owns holds the application's
-   * records whatever it is called, and a listener that filters the reads of the database must keep being asked about them.
+   * The name of a bucket does not make it the engine's: a bucket a type of the application owns holds the application's records
+   * whatever it is called, and a listener that filters the reads of the database must keep being asked about them.
    */
   @Test
   void aBucketOfTheApplicationNamedLikeAnInternalOneStillFiresItsListeners() {
@@ -235,6 +239,89 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
       });
     } finally {
       database.getEvents().unregisterListener(beforeRead).unregisterListener(refuseAll);
+    }
+  }
+
+  /** The value of an EXTERNAL property is a record of the engine: the listener is asked about the document that holds it. */
+  @Test
+  void readListenersAreNotToldOfTheValuesOfExternalProperties() {
+    final DocumentType article = database.getSchema().buildDocumentType().withName("Article").withTotalBuckets(1).create();
+    article.createProperty("body", Type.STRING).setExternal(true);
+    // The second one does not fit one page: its value is read as a chain of chunks
+    final String[] bodies = { "short", "x".repeat(600_000) };
+    final List<RID> rids = new ArrayList<>();
+    database.transaction(() -> {
+      for (final String body : bodies)
+        rids.add(database.newDocument("Article").set("body", body).save().getIdentity());
+    });
+    final int articleBucket = article.getBuckets(false).getFirst().getFileId();
+
+    final BeforeRecordReadListener onlyArticles = rid -> rid.getBucketId() == articleBucket;
+    database.getEvents().registerListener(onlyArticles);
+    try {
+      database.transaction(() -> {
+        for (int i = 0; i < bodies.length; i++)
+          assertThat(database.lookupByRID(rids.get(i), true).asDocument().getString("body")).isEqualTo(bodies[i]);
+      });
+    } finally {
+      database.getEvents().unregisterListener(onlyArticles);
+    }
+  }
+
+  /** The edge lists of a vertex bucket detached from its type belong to no type any more, and are still the engine's. */
+  @Test
+  void readListenersAreNotToldOfTheEdgeListsOfADetachedBucket() {
+    final VertexType place = database.getSchema().buildVertexType().withName("Place").withTotalBuckets(1).create();
+    final Bucket detached = place.getBuckets(false).getFirst();
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Place").set("name", "a").save();
+      a.newEdge("Knows", database.newVertex("Place").set("name", "b").save());
+    });
+    final Bucket outEdges = database.getSchema().getBucketByName(detached.getName() + "_out_edges");
+    place.removeBucket(detached);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(outEdges.getFileId())).isNull();
+
+    final List<RID> asked = Collections.synchronizedList(new ArrayList<>());
+    final BeforeRecordReadListener beforeRead = rid -> asked.add(rid) || true;
+    database.getEvents().registerListener(beforeRead);
+    try {
+      database.transaction(() -> {
+        assertThat(database.lookupByRID(new RID(outEdges.getFileId(), 0), true)).isInstanceOf(EdgeSegment.class);
+        assertThat(outEdges.iterator().next()).isInstanceOf(EdgeSegment.class);
+      });
+      assertThat(asked).noneMatch(rid -> rid.getBucketId() == outEdges.getFileId());
+    } finally {
+      database.getEvents().unregisterListener(beforeRead);
+    }
+  }
+
+  /** A bucket of the application a type adopts for its EXTERNAL values can still hold documents: a read filter keeps hiding them. */
+  @Test
+  void theDocumentsOfAnAdoptedBucketStillFireTheListeners() {
+    final DocumentType article = database.getSchema().buildDocumentType().withName("Article").withTotalBuckets(1).create();
+    final DocumentType notes = database.getSchema().buildDocumentType().withName("Notes").withTotalBuckets(0).create();
+    final Bucket adopted = database.getSchema().createBucket(article.getBuckets(false).getFirst().getName() + "_ext");
+    notes.addBucket(adopted);
+    final AtomicReference<RID> note = new AtomicReference<>();
+    database.transaction(() -> note.set(database.newDocument("Notes").set("name", "secret").save().getIdentity()));
+    notes.removeBucket(adopted);
+    article.createProperty("body", Type.STRING).setExternal(true);
+    assertThat(database.getSchema().getInvolvedTypeByBucketId(adopted.getFileId())).isEqualTo(article);
+
+    final List<RID> asked = Collections.synchronizedList(new ArrayList<>());
+    final BeforeRecordReadListener refuse = rid -> {
+      asked.add(rid);
+      return false;
+    };
+    database.getEvents().registerListener(refuse);
+    try {
+      database.transaction(() -> {
+        assertThatThrownBy(() -> database.lookupByRID(note.get(), true)).isInstanceOf(RecordNotFoundException.class);
+        assertThat(adopted.iterator().hasNext()).isFalse();
+      });
+      assertThat(asked).containsExactly(note.get(), note.get());
+    } finally {
+      database.getEvents().unregisterListener(refuse);
     }
   }
 }

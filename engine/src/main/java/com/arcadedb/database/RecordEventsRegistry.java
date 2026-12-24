@@ -268,11 +268,8 @@ public class RecordEventsRegistry implements RecordEvents {
   }
 
   /**
-   * Whether the record is one the listeners are told about. The listener interfaces promise "documents, vertices and edges": the
-   * records the engine keeps for its own bookkeeping (the segments and stripe directories of an edge list) are not any of those,
-   * and a listener that casts what it is handed to a {@link Document}, or refuses what it does not recognise, would fail every
-   * edge creation, or leave an edge connected to neither of its vertices, because the engine reads, creates and updates those
-   * records while it links an edge.
+   * Whether the listeners are told about the record: they are promised "documents, vertices and edges", not the records the
+   * engine keeps for itself while it links an edge (issue #14358).
    */
   private static boolean isListenedRecord(final Record record) {
     return record instanceof Document;
