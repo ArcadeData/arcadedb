@@ -96,8 +96,8 @@ public class BackupArchiveHandler extends AbstractServerHttpHandler {
     checkRootUser(user);
 
     // Read off the path, which Undertow decoded once, and not from the template parameters: their copy among the query parameters comes
-    // after what the client put there. An encoded slash
-    // is left encoded by Undertow, so every slash here is a separator; one too many stays in the archive name, which refuses it
+    // after what the client put there. An encoded slash is left encoded by Undertow, so every slash here is a separator; one too many
+    // stays in the archive name, which refuses it
     final String path = exchange.getRelativePath();
     final int separator = path.indexOf('/', PATH_PREFIX.length());
     if (!path.startsWith(PATH_PREFIX) || separator < 0)
