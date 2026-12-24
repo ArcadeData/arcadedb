@@ -202,6 +202,21 @@ class SQLFunctionVectorRerankTest extends TestHelper {
     assertThat(all).containsExactly("best", "far");
   }
 
+  /**
+   * Issue #15786: with a query vector that is not finite every candidate scores NaN, so skipping the NaN scores would answer
+   * an empty result for what is a mistake of the caller. The query is refused, as the vector index refuses it, whatever k is.
+   */
+  @Test
+  void nonFiniteQueryVectorIsRefused() {
+    for (final float component : new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY })
+      for (final int k : new int[] { 0, 3 })
+        assertThatThrownBy(() -> database.query("sql",
+            "SELECT expand(`vector.rerank`(?, ?, 'embedding', ?))",
+            List.of(), new float[] { 1.0f, component, 0.0f }, k))
+            .isInstanceOf(CommandSQLParsingException.class)
+            .hasMessageContaining("finite");
+  }
+
   // --- helpers ---
 
   private RID insert(final String name, final float[] embedding) {

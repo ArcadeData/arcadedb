@@ -54,7 +54,8 @@ import java.util.Set;
  * Options: {@code boosts} (required, non-empty), {@code limit} (optional, default unbounded).
  * Each boost entry is a map with {@code field} (string) and {@code weight} (number). Rows whose
  * boost field is missing or null contribute 0 for that term. A non-numeric boost-field value
- * throws (silently coercing strings to numbers would mask a data-quality issue).
+ * throws (silently coercing strings to numbers would mask a data-quality issue). A row whose boosted
+ * score is NaN (a NaN boost field) sorts after every row with a number.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
