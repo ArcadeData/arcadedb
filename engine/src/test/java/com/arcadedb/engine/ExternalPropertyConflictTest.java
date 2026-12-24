@@ -49,6 +49,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -410,6 +411,29 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
     database.rollback();
   }
 
+  /** The value served from the committed page is kept, also through a statement that deleted the record and was taken back. */
+  @Test
+  void aStatementTakenBackKeepsTheValueServedBefore() {
+    createType("none");
+    final String inline = "i".repeat(40 * 1024);
+    final RID neighbour = insert("neighbour", inline);
+    final RID rid = insert("A", inline);
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(read(neighbour).getString("v")).isEqualTo("neighbour");
+    inOtherThread(() -> update(rid, "v", "B"));
+    assertThat(read(rid).getString("v")).isEqualTo("B");
+    inOtherThread(() -> update(rid, "v", "C"));
+
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    final StatementSavepoint savepoint = tx.beginStatement();
+    read(rid).delete();
+    assertThat(tx.rollbackStatement(savepoint)).isTrue();
+    tx.endStatement(savepoint);
+
+    assertThat(read(rid).getString("v")).isEqualTo("B");
+    database.rollback();
+  }
+
   /** The endpoints of an edge are keys too, and the old entry is found by them. */
   @Test
   void anImmediateUpdateOfAnEdgeKeepsItsEndpointsInTheIndex() {
@@ -652,6 +676,14 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
       }
       assertThat(found).containsOnly(Map.entry("n", 7), Map.entry("v", value), Map.entry("inline", "after"));
     });
+  }
+
+  /** The hash is stored in the records, and in the hash indexes: other values would make every one written before a mismatch. */
+  @ParameterizedTest
+  @CsvSource({ "'',9ae1a2f7f8fd62c0", "a,91d13e353a59648f", "12345678,27b2d7e238092b41", "ArcadeDB external value,9e979647d6542c77" })
+  void theHashNeverChanges(final String content, final String expected) {
+    final byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+    assertThat(Long.toHexString(HashIndexBucket.murmurHash64(bytes, 0, bytes.length))).isEqualTo(expected);
   }
 
   /** The marker follows a pointer where a record without fingerprint has the type of its next property. */

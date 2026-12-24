@@ -2760,10 +2760,18 @@ public class TransactionContext implements Transaction {
   private void forgetSnapshotChunkChain(final RID rid) {
     if (rid == null)
       return;
-    if (snapshotChunkChains != null)
-      snapshotChunkChains.remove(rid);
-    if (snapshotRecordContents != null)
-      snapshotRecordContents.remove(rid);
+    final long[] chain = snapshotChunkChains != null ? snapshotChunkChains.remove(rid) : null;
+    final byte[] content = snapshotRecordContents != null ? snapshotRecordContents.remove(rid) : null;
+    if (statement != null && (chain != null || content != null))
+      statement.snapshotForgotten(rid, chain, content);
+  }
+
+  /** The statement that wrote or deleted the record was taken back: later reads answer what the earlier ones did (#15897). */
+  void restoreSnapshot(final RID rid, final long[] chain, final byte[] content) {
+    if (chain != null)
+      setSnapshotChunkChain(rid, chain);
+    if (content != null)
+      setSnapshotRecordContent(rid, content);
   }
 
   /**

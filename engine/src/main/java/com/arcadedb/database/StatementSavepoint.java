@@ -83,6 +83,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private static final byte OP_VERTEX_READ     = 12;
   private static final byte OP_EDGE_LIST_OWNER = 13;
   private static final byte OP_IMMEDIATE_WRITE = 14;
+  private static final byte OP_SNAPSHOT        = 15;
 
   /** Larger log buffers are not kept for the next statement. */
   static final         int  MAX_RETAINED_JOURNAL = 4096;
@@ -384,6 +385,11 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     add(OP_DELETED_ADDED, rid, null, null, 0, 0);
   }
 
+  /** The statement wrote or deleted a record the transaction kept the snapshot of. */
+  void snapshotForgotten(final RID rid, final long[] chain, final byte[] content) {
+    add(OP_SNAPSHOT, rid, chain, content, 0, 0);
+  }
+
   /** The statement is the first of the transaction to write the record at once. */
   void immediateWriteAdded(final RID rid) {
     add(OP_IMMEDIATE_WRITE, rid, null, null, 0, 0);
@@ -577,6 +583,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
           immediateWrites = new RidHashSet(16);
         immediateWrites.add((RID) a[i]);
       }
+      case OP_SNAPSHOT -> tx.restoreSnapshot((RID) a[i], (long[]) b[i], (byte[]) c[i]);
       case OP_CALLBACK_KEY -> tx.restoreCallbackKey((String) a[i]);
       case OP_CORPUS -> ((FullTextCorpusDeltas) a[i]).retract((FullTextIndexMetadata) b[i], (String) c[i], (int) n[i], m[i]);
       default -> throw new IllegalStateException("Unknown savepoint operation " + ops[i]);
