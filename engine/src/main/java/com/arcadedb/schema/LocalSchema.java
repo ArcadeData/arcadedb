@@ -28,6 +28,7 @@ import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ExternalValueRecord;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.Record;
@@ -4809,12 +4810,12 @@ public class LocalSchema implements Schema {
       // stays in the schema, and its records still point into its pair
       final Integer externalBucketId = type.externalBucketIdByPrimaryBucketId.remove(b.getFileId());
       type.removeBucket(b);
-      dropBucket(b.getName());
+      dropBucket(b.getName(), false);
 
       if (externalBucketId != null) {
         final LocalBucket external = getBucketByIdIfExists(externalBucketId);
         if (external != null)
-          dropBucket(external.getName());
+          dropBucket(external.getName(), false);
       }
     }
 
@@ -5670,6 +5671,14 @@ public class LocalSchema implements Schema {
 
   @Override
   public void dropBucket(final String bucketName) {
+    dropBucket(bucketName, true);
+  }
+
+  /**
+   * @param withExternalPair false when {@code DROP TYPE} drops the buckets of the type: it drops the pairs of the type itself, after it
+   *                         probed their files with every other one, so none is looked for here, half way through its changes
+   */
+  private void dropBucket(final String bucketName, final boolean withExternalPair) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     final Bucket bucket = getBucketByName(bucketName);
@@ -5710,6 +5719,9 @@ public class LocalSchema implements Schema {
         final List<Bucket> edgeListBuckets = edgeListBucketsToDropWith(bucket);
         for (final Bucket edgeList : edgeListBuckets)
           filesOfTheDrop.add(edgeList.getFileId());
+        final List<Bucket> externalBuckets = withExternalPair ? externalBucketsToDropWith(bucket) : List.of();
+        for (final Bucket external : externalBuckets)
+          filesOfTheDrop.add(external.getFileId());
 
         executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, bucketIndexes, () -> {
           for (final String indexName : indexNames)
@@ -5720,6 +5732,13 @@ public class LocalSchema implements Schema {
           // this one could be refused, and leave them behind a bucket that is gone
           for (final Bucket edgeList : edgeListBuckets)
             deleteBucketFile(edgeList);
+
+          // No type pairs a bucket that is gone (issue #13165): the type the bucket was detached from kept the entry for the
+          // records still in the bucket, and a file id is handed out again, so the entry would pair the next bucket that gets it
+          for (final LocalDocumentType type : typeMap().values())
+            type.externalBucketIdByPrimaryBucketId.remove(bucket.getFileId());
+          for (final Bucket external : externalBuckets)
+            deleteBucketFile(external);
 
           // it can be a bucket a type involves without owning it (an edge-list, external or stripe bucket)
           bucketMembershipChanged();
@@ -5760,16 +5779,70 @@ public class LocalSchema implements Schema {
       if (idx.getAssociatedBucketId() == edgeList.getFileId())
         return;
 
-    // One record tells: a bucket holds the records of one kind of owner, so the first one found is enough and the scan stops on it
+    // Every record is looked at, up to the first one of another kind: a type can be created on this bucket once nothing owns it, and
+    // its documents then follow the records the bucket already held
     final boolean[] holdsOtherRecords = new boolean[1];
     edgeList.scan((rid, view) -> {
       final byte recordType = view.size() > 0 ? view.getByte(0) : -1;
       holdsOtherRecords[0] = recordType != EdgeSegment.RECORD_TYPE && recordType != StripeDirectory.RECORD_TYPE;
+      return !holdsOtherRecords[0];
+    }, (rid, exception) -> {
+      // A record that cannot be read may be the user's
+      holdsOtherRecords[0] = true;
       return false;
-    }, null);
+    });
 
     if (!holdsOtherRecords[0])
       result.add(edgeList);
+  }
+
+  /**
+   * The paired external-property bucket of {@code bucket}, which goes with it (issue #13165): it holds the EXTERNAL values of the
+   * records of {@code bucket} only, so nothing reads it once the bucket is dropped. As {@code DROP TYPE} drops it for the buckets
+   * the type owns (issue #12995). Only a bucket no type owns can be dropped, so the pair is the one a type the bucket was detached
+   * from still maps to it, or, when that type is gone too and the mapping with it, the bucket with the name of the pair. One that
+   * a type owns, that another bucket is paired with, that an index is built on or that holds something else than EXTERNAL values
+   * is left alone, as an edge-list bucket is ({@link #edgeListBucketsToDropWith}): it is user data.
+   */
+  private List<Bucket> externalBucketsToDropWith(final Bucket bucket) {
+    final List<Bucket> result = new ArrayList<>(1);
+    for (final LocalDocumentType type : typeMap().values()) {
+      final Integer externalBucketId = type.getExternalBucketIdFor(bucket.getFileId());
+      if (externalBucketId != null)
+        addExternalBucketToDropWith(result, bucket, getBucketByIdIfExists(externalBucketId));
+    }
+    addExternalBucketToDropWith(result, bucket, lookupBucket(InternalBucketNaming.externalPropertyBucketName(bucket.getName())));
+    return result;
+  }
+
+  private void addExternalBucketToDropWith(final List<Bucket> result, final Bucket primary, final Bucket external) {
+    if (external == null || external.getFileId() == primary.getFileId() || result.contains(external)
+        || getBucketOwner(external.getFileId()) != null)
+      return;
+
+    for (final LocalDocumentType type : typeMap().values())
+      for (final Map.Entry<Integer, Integer> pair : type.externalBucketIdByPrimaryBucketId.entrySet())
+        if (pair.getValue() == external.getFileId() && pair.getKey() != primary.getFileId())
+          return;
+
+    for (final IndexInternal idx : indexMap.values())
+      if (idx.getAssociatedBucketId() == external.getFileId())
+        return;
+
+    // Every record is looked at, up to the first one of another kind: a type can be created on this bucket once nothing owns it, and
+    // its documents then follow the records the bucket already held
+    final boolean[] holdsOtherRecords = new boolean[1];
+    external.scan((rid, view) -> {
+      holdsOtherRecords[0] = view.size() == 0 || view.getByte(0) != ExternalValueRecord.RECORD_TYPE;
+      return !holdsOtherRecords[0];
+    }, (rid, exception) -> {
+      // A record that cannot be read may be the user's
+      holdsOtherRecords[0] = true;
+      return false;
+    });
+
+    if (!holdsOtherRecords[0])
+      result.add(external);
   }
 
   /** Deletes the file of {@code bucket} and takes the bucket out of the schema. The caller probed the file and holds what the drop needs. */

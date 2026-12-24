@@ -52,6 +52,7 @@ import java.time.temporal.TemporalQueries;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -89,8 +90,11 @@ public class DateUtils {
    * bound (issue #6388). Past the ceiling a formatter is still built and returned - it is simply not remembered.
    */
   private static final int                                          MAX_CACHED_FORMATTERS     = 1_000;
-  /** The read formatters of {@link #getFractionTolerantFormatter}, keyed and bounded as {@link #CACHED_FORMATTERS} is. */
-  private static final ConcurrentHashMap<String, DateTimeFormatter> CACHED_FRACTION_TOLERANT_FORMATTERS = new ConcurrentHashMap<>();
+  /**
+   * The read formatters of {@link #getFractionTolerantFormatter}, keyed and bounded as {@link #CACHED_FORMATTERS} is. Empty for a
+   * pattern that has no place for a fraction.
+   */
+  private static final ConcurrentHashMap<String, Optional<DateTimeFormatter>> CACHED_FRACTION_TOLERANT_FORMATTERS = new ConcurrentHashMap<>();
 
   /**
    * The built-in patterns, so a schema still on them can skip a walk whose answer {@link #SPACE_SEPARATED_DATE_TIME}
@@ -855,15 +859,13 @@ public class DateUtils {
    * lost its offset, and land on a different moment than the value named.
    */
   private static Temporal parseWithPattern(final String string, final String pattern) {
-    final DateTimeFormatter formatter = getFormatter(pattern);
-    final Temporal exact = parseWholeString(string, formatter);
+    final Temporal exact = parseWholeString(string, getFormatter(pattern));
     if (exact != null)
       return exact;
 
     // Issue #15444: the text may carry the fraction the JSON renderer adds to this very pattern. Tried second, so a text that
     // matches the pattern as written costs nothing more, and only where the pattern has a place for a fraction
-    final DateTimeFormatter fractionTolerant = getFractionTolerantFormatter(pattern);
-    return fractionTolerant != formatter ? parseWholeString(string, fractionTolerant) : null;
+    return parseWithFractionTolerantPattern(string, pattern);
   }
 
   /**
@@ -876,8 +878,8 @@ public class DateUtils {
    * {@link #parseWithPattern} does.
    */
   public static Temporal parseWithFractionTolerantPattern(final String text, final String pattern) {
-    final DateTimeFormatter fractionTolerant = getFractionTolerantFormatter(pattern);
-    return fractionTolerant != getFormatter(pattern) ? parseWholeString(text, fractionTolerant) : null;
+    final Optional<DateTimeFormatter> fractionTolerant = findFractionTolerantFormatter(pattern);
+    return fractionTolerant.isPresent() ? parseWholeString(text, fractionTolerant.get()) : null;
   }
 
   private static Temporal parseWholeString(final String string, final DateTimeFormatter formatter) {
@@ -1513,18 +1515,26 @@ public class DateUtils {
    *   second);</li>
    *   <li>a pattern with a seconds field and no sub-second field: an optional {@code .} and 1 to 9 digits after the seconds;</li>
    *   <li>anything else (no seconds field, or a sub-second field spelled {@code n} or {@code N}): the renderer adds nothing, and
-   *   the answer is the very instance {@link #getFormatter} answers, which a caller can test for by identity.</li>
+   *   the answer is what {@link #getFormatter} answers.</li>
    * </ul>
    * Only for reading: {@code format()} keeps the pattern as written. The rest is {@link #buildFormatter}'s, the strict resolver,
    * the {@code y} read as {@code u}, the pinned locale and the defaults included.
    */
   public static DateTimeFormatter getFractionTolerantFormatter(final String format) {
-    final DateTimeFormatter cached = CACHED_FRACTION_TOLERANT_FORMATTERS.get(format);
+    final Optional<DateTimeFormatter> fractionTolerant = findFractionTolerantFormatter(format);
+    return fractionTolerant.isPresent() ? fractionTolerant.get() : getFormatter(format);
+  }
+
+  /**
+   * The formatter of {@link #getFractionTolerantFormatter}, or empty when the pattern has no place for a fraction. Not told by comparing
+   * it with the one of {@link #getFormatter}: past the ceiling of the caches each call builds its own instance.
+   */
+  private static Optional<DateTimeFormatter> findFractionTolerantFormatter(final String format) {
+    final Optional<DateTimeFormatter> cached = CACHED_FRACTION_TOLERANT_FORMATTERS.get(format);
     if (cached != null)
       return cached;
 
-    final DateTimeFormatter built = buildFormatter(format, true);
-    final DateTimeFormatter formatter = built != null ? built : getFormatter(format);
+    final Optional<DateTimeFormatter> formatter = Optional.ofNullable(buildFormatter(format, true));
     // bounded as CACHED_FORMATTERS is, for the same reason
     if (CACHED_FRACTION_TOLERANT_FORMATTERS.size() < MAX_CACHED_FORMATTERS)
       CACHED_FRACTION_TOLERANT_FORMATTERS.putIfAbsent(format, formatter);

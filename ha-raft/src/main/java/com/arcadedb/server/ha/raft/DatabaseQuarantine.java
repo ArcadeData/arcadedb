@@ -92,14 +92,26 @@ final class DatabaseQuarantine {
       // The resync restored this database, so its read floor is satisfied (issue #6760). Dropped in the same write
       // as the quarantine, so the file never keeps one without the other (issue #8137)
       final boolean floorRemoved = sm.staleDatabaseAppliedFloors.remove(dbName) != null;
-      if (sm.divergedDatabases.remove(dbName) != null || floorRemoved)
+      final DivergenceCause cause = sm.divergedDatabases.remove(dbName);
+      if (cause != null || floorRemoved)
         sm.appliedIndexes.persistAppliedIndexFile();
+      releaseSchemaSessionMarker(dbName, cause);
     }
     lastDivergedResyncLogByDb.remove(dbName);
     // The resync brought the leader's copy, configuration.json included (issue #10086)
     sm.configurationEntries.releaseHeldConfiguration(dbName);
     if (sm.divergedDatabases.isEmpty())
       divergedSwallowedErrors.set(0);
+  }
+
+  /**
+   * Removes the marker a refused schema session left because its quarantine could not be written (issue #15900), now that the
+   * quarantine is lifted: an install removes it with the copy, but a quarantine is lifted without one too, and the marker would
+   * bring it back at the next start. For that cause only: under any other, the marker can be the one of a session still open.
+   */
+  private void releaseSchemaSessionMarker(final String dbName, final DivergenceCause lifted) {
+    if (lifted == DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE)
+      sm.appliedIndexes.closeSchemaSession(dbName);
   }
 
   /**
@@ -141,6 +153,7 @@ final class DatabaseQuarantine {
             + ", so the quarantine would come back at the next restart: check that the .raft directory is writable and "
             + "has free space");
       }
+      releaseSchemaSessionMarker(dbName, cause);
       final Long applied = sm.appliedIndexes.appliedIndexByDb.get(dbName);
       acceptance = new DivergedAcceptance(cause, floor != null ? floor : -1L, applied != null ? applied : -1L);
     }
@@ -202,20 +215,12 @@ final class DatabaseQuarantine {
       if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName))) {
         if (quarantineCopyLeftInsideASchemaSession(dbName))
           quarantined.add(dbName);
-        if (sm.isDatabaseDiverged(dbName) && !isQuarantineOnDisk())
+        if (sm.isDatabaseDiverged(dbName) && !sm.appliedIndexes.isQuarantineOnDisk(dbName))
           continue;
       }
       sm.appliedIndexes.closeSchemaSession(dbName);
     }
     return quarantined;
-  }
-
-  /** Writes the quarantines again and says whether the file took them: {@link #quarantineDatabase} does not report its write. */
-  private boolean isQuarantineOnDisk() {
-    synchronized (sm.appliedIndexes.appliedIndexFileLock) {
-      sm.appliedIndexes.ensureAppliedIndexLoaded();
-      return sm.appliedIndexes.persistAppliedIndexFile();
-    }
   }
 
   /**
