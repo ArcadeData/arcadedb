@@ -48,7 +48,6 @@ import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
-import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
@@ -58,7 +57,6 @@ import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
-import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
@@ -193,11 +191,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
   public static final String READ_ONLY_STATEMENT_KEY = "cypherReadOnlyStatement";
   /**
    * Context variable the plan sets to the {@link CypherStatement} it runs, space-prefixed so that no variable of a query can read or
-   * shadow it: what the statement writes decides how an index range is read, see {@link #statementWritesAColumnOf}.
+   * shadow it: what the statement writes decides how an index range is read, see {@link StatementPropertyWrites}.
    */
   public static final String STATEMENT_KEY = " cypherStatement";
-  // The properties the statement writes, worked out on the first partial key sought by a statement that writes
-  private       CypherEagernessAnalyzer propertyWrites;
+  private final StatementPropertyWrites propertyWrites;
   /**
    * Upper bound on the records a transient scan hash may hold, so it cannot outweigh the scans it replaces. Each
    * concurrent query, and each unindexed chained MATCH step in it, holds its own hash (tens of MB at the cap).
@@ -258,6 +255,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     this.lookup = new MultiTypeNodeLookup(context, "MatchNodeStep");
     this.variable = variable;
     this.pattern = pattern;
+    this.propertyWrites = new StatementPropertyWrites(context);
     this.idSeek = idSeek;
     this.evaluator = new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance()));
     this.dynamicIdExpression = whereFilter != null ? findIdValueExpression(whereFilter) : null;
@@ -996,7 +994,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       @SuppressWarnings("unchecked") final Iterator<Identifiable> labelled =
           (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels,
               pattern.isLabelDisjunction());
-      return labelled;
+      return lookup.trackScan(labelled);
     }
 
     // No label specified - iterate ALL vertex types, which is the same rule with nothing to satisfy.
@@ -1011,7 +1009,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
     @SuppressWarnings("unchecked") final Iterator<Identifiable> everyVertex =
         (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, false);
-    return everyVertex;
+    return lookup.trackScan(everyVertex);
   }
 
   /**
@@ -1097,7 +1095,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     usedPartitionBucket = bucketName;
     @SuppressWarnings("unchecked")
     final Iterator<Identifiable> iter = (Iterator<Identifiable>) (Object) context.getDatabase().iterateBucket(bucketName);
-    return iter;
+    return lookup.trackScan(iter);
   }
 
   private Iterator<Identifiable> tryFindAndUseIndex(final DocumentType type, final String label,
@@ -1184,13 +1182,16 @@ public class MatchNodeStep extends AbstractExecutionStep {
       final Object[] propertyValues) {
     final TypeIndex index = choice.index();
     if (choice.wholeKey()) {
-      usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
-      return lookup.lookupByKey(index, label, propertyNames, propertyValues);
+      final Iterator<Identifiable> found = lookup.lookupByKey(index, label, propertyNames, propertyValues);
+      // Only a lookup that answered is reported: a null leaves the scan in charge
+      if (found != null)
+        usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
+      return found;
     }
     // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
     // statement writes a column of the index, bound or not
-    final boolean readWhole = statementWritesAColumnOf(index);
-    final Iterator<Identifiable> seek = MultiTypeNodeLookup.hasLossyDecimalKey(index, propertyValues) ?
+    final boolean readWhole = propertyWrites.writesAColumnOf(index);
+    final Iterator<Identifiable> seek = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues) ?
         lookup.rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
             FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), readWhole) :
         lookup.prefixSeek(index, label, propertyValues, readWhole);
@@ -1198,23 +1199,6 @@ public class MatchNodeStep extends AbstractExecutionStep {
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
           + String.join(", ", propertyNames);
     return seek;
-  }
-
-  /**
-   * Whether the statement this step belongs to can write a property {@code index} is on, which moves entries along a range of the
-   * index while the step walks it (issue #15815). The writes of a subquery body are its own statement's: a body that only reads is
-   * run to its end before a clause of the enclosing statement writes. True when it cannot be told.
-   */
-  private boolean statementWritesAColumnOf(final TypeIndex index) {
-    if (Boolean.TRUE.equals(context.getVariable(READ_ONLY_STATEMENT_KEY)))
-      return false;
-    if (propertyWrites == null) {
-      if (!(context.getVariable(STATEMENT_KEY) instanceof CypherStatement statement) || statement instanceof UnionStatement)
-        return true;
-      propertyWrites = CypherEagernessAnalyzer.ofPropertyWrites(statement.getClausesInOrder());
-    }
-    final List<String> indexProperties = index.getPropertyNamesIfExactKeyLookup();
-    return indexProperties == null || propertyWrites.writesAnyPropertyOf(indexProperties);
   }
 
   /**

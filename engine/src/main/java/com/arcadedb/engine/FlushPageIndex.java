@@ -150,11 +150,14 @@ class FlushPageIndex {
       }
       counter.incrementAndGet();
       final MutablePage replaced = pages.put(pageId, page);
-      if (replaced != null)
+      if (replaced != null) {
+        if (replaced.isMissingFromFile())
+          page.markMissingFromFile();
         // REPLACED A COPY THAT WAS ALREADY COUNTED (A LATER TX SUPERSEDING A PAGE STILL QUEUED, ISSUE #4544) -
         // decrementing the REPLACED page's OWN counter, not necessarily this one (issue #6440 review): see
         // releaseReplacedCounter.
         releaseReplacedCounter(replaced, database, counter);
+      }
     }
   }
 
@@ -165,8 +168,11 @@ class FlushPageIndex {
     final AtomicInteger counter = counterOf(database);
     counter.incrementAndGet();
     final MutablePage replaced = pages.put(pageId, page);
-    if (replaced != null)
+    if (replaced != null) {
+      if (replaced.isMissingFromFile())
+        page.markMissingFromFile();
       releaseReplacedCounter(replaced, database, counter);
+    }
   }
 
   /**
@@ -324,6 +330,31 @@ class FlushPageIndex {
 
   boolean hasPendingOf(final BasicDatabase database) {
     return pendingOf(database) > 0;
+  }
+
+  /**
+   * Marks the indexed copy of a page whose write failed and could not be registered (issue #15919): the copy that failed, or a newer
+   * one that replaced it and is still to be written. In one step on the map, so a copy replacing it meanwhile inherits the mark.
+   */
+  void markMissingFromFile(final PageId pageId) {
+    pages.computeIfPresent(pageId, (id, indexed) -> {
+      indexed.markMissingFromFile();
+      return indexed;
+    });
+  }
+
+  /**
+   * Whether a page of the database could be neither written nor registered, and no newer image of it reached the file yet (issue
+   * #15919). It walks the index, but only when the database still has pending pages: its caller asks after a drain, which normally
+   * leaves none.
+   */
+  boolean hasMissingFromFileOf(final BasicDatabase database) {
+    if (!hasPendingOf(database))
+      return false;
+    for (final MutablePage page : pages.values())
+      if (page.isMissingFromFile() && page.getPageId().getDatabase() == database)
+        return true;
+    return false;
   }
 
   /**

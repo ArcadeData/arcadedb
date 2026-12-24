@@ -413,6 +413,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
      * ({@code QuorumNotReachedException} from {@code dispatchAware} on a PENDING or CANCELLED entry, from {@code stop()}
      * draining the queue, or from a send Ratis rejected synchronously) and one it never queued
      * ({@code ReplicationQueueFullException}). A dispatched entry with no answer is a {@code ReplicationDispatchedTimeoutException}.
+     * One more comes from {@code RaftTransactionBroker} (issue #15890): a chunk of a split change with no answer, after which the chunk
+     * that publishes the change was never sent.
      * <p>
      * Since issue #9558 also any other failure of an instalment's submit that is not indeterminate, such as a
      * {@code ReplicatedEntryTooLargeException} from the splitter: it leaves the instalment's pages just as unpublished,
@@ -3996,7 +3998,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * leader that dies in between keeps a file that lacks a change the log commits, and the replay after its restart takes the entry
    * for one this copy already applied. Writing the file before publishing would write it once per DDL instead of once per
    * transaction, so the marker stays instead while the schema is unsaved, and the save that writes it removes it: a crash in
-   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more.
+   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more,
+   * but only once it is on disk: its write is best effort, and until it took the marker is all a restart has to read, whether
+   * the schema is saved or not (issue #15900).
    */
   private boolean isSchemaSessionMarkerStillOwed() {
     final LocalSchema schema = embeddedSchemaOrNull();
@@ -4005,10 +4009,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   private boolean isSchemaSessionMarkerStillOwed(final LocalSchema schema) {
-    if (!schema.isDirty())
-      return false;
     final ArcadeStateMachine stateMachine = stateMachineOrNull();
-    return stateMachine == null || stateMachine.quarantineCause(getName()) == null;
+    if (stateMachine != null && stateMachine.quarantineCause(getName()) != null)
+      return !stateMachine.appliedIndexes.isQuarantineOnDisk(getName());
+    return schema.isDirty();
   }
 
   /** The schema of the proxied database, or {@code null} when it is closed. */
@@ -6665,9 +6669,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
     // truststore problem (PR #7554 review).
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader apply the write to another database.
     final String leaderUrl = (leaderHttpsAddress != null
         ? "https://" + leaderHttpsAddress
-        : "http://" + leaderHttpAddress) + "/api/v1/command/" + getName();
+        : "http://" + leaderHttpAddress) + "/api/v1/command/" + PeerRequest.pathSegment(getName());
 
     // Captured once, ahead of the deadline that depends on it, so the headroom below and the catch blocks further
     // down both use the connect timeout THIS forward actually dials with, not necessarily this instance's own

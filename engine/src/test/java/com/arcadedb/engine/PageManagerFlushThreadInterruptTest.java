@@ -23,11 +23,15 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.PageManagerFlushThread.PagesToFlush;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Follow-up to the #4924/#4938 "interrupt must throw, never silently skip I/O" fixes: the durability gap of the
@@ -205,5 +209,135 @@ class PageManagerFlushThreadInterruptTest extends TestHelper {
     assertThat(file.getSize()).as("deferred page must still be written despite the caller's interrupt")
         .isGreaterThanOrEqualTo((long) (pageNum + 1) * pageSize);
     assertThat(flush.pageIndex.isEmpty()).as("no page may leak in the flush index").isTrue();
+  }
+
+  /**
+   * Issue #15912: the retry after an interrupt fails with an unchecked exception. Raised inside a catch block, no sibling
+   * clause contains it, so it must be contained by the retry itself: the page stays readable, the rest of the batch is written.
+   */
+  @Test
+  void anUncheckedFailureOfTheRetryDoesNotAbortTheBatch() throws Exception {
+    final PageManagerFlushThread flush = flushThreadWithTwoPages();
+    final PageId broken = pageBeyondTheEnd(1);
+    PageManager.setPageWriteFaultInjector(
+        interruptedThenFailing(flush, broken, new IllegalArgumentException("simulated failure of the retry")));
+    try {
+      flush.start();
+      flush.join(10_000);
+    } finally {
+      PageManager.setPageWriteFaultInjector(null);
+    }
+
+    assertThat(flush.isAlive()).as("an interrupted flush thread shuts down after draining").isFalse();
+    assertOnlyTheBrokenPageIsLeft(flush, broken);
+  }
+
+  /** The same on an Error, which goes on to the top-level handler of the flush thread, but not at the price of the page. */
+  @Test
+  void anErrorOfTheRetryKeepsThePageReadable() throws Exception {
+    final PageManagerFlushThread flush = flushThreadWithTwoPages();
+    final PageId broken = pageBeyondTheEnd(1);
+    PageManager.setPageWriteFaultInjector(interruptedThenFailing(flush, broken, new AssertionError("simulated error of the retry")));
+    try {
+      flush.start();
+      flush.join(10_000);
+    } finally {
+      PageManager.setPageWriteFaultInjector(null);
+    }
+
+    assertThat(flush.isAlive()).isFalse();
+    assertThat(flush.getCachedPageFromMutablePageInQueue(broken)).as("the unwritten page must stay readable").isNotNull();
+  }
+
+  /** The resume of a suspended database has a retry of its own: the first page fails, the next batches are still written. */
+  @Test
+  void anUncheckedFailureOfTheRetryDoesNotAbandonTheDeferredBacklog() throws Exception {
+    theResumeSurvivesAFailureOfTheRetry(new IllegalArgumentException("simulated failure of the retry"));
+  }
+
+  @Test
+  void anErrorOfTheRetryDoesNotAbandonTheDeferredBacklog() throws Exception {
+    theResumeSurvivesAFailureOfTheRetry(new AssertionError("simulated error of the retry"));
+  }
+
+  private void theResumeSurvivesAFailureOfTheRetry(final Throwable failure) throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final PageManagerFlushThread flush = flushThreadWithTwoPages();
+    final PageId broken = pageBeyondTheEnd(1);
+
+    flush.setSuspended(db, true);
+    // Unstarted and driven by hand: the batch is deferred
+    flush.flushPagesFromQueueToDisk(null, 100L);
+    assertThat(flush.hasDeferredBatches(db)).isTrue();
+
+    PageManager.setPageWriteFaultInjector(interruptedThenFailing(Thread.currentThread(), broken, failure));
+    try {
+      assertThatThrownBy(() -> flush.setSuspended(db, false)).as("the caller must learn that the resume failed").isSameAs(failure);
+      assertThat(Thread.currentThread().isInterrupted()).as("caller interrupt must be preserved").isTrue();
+    } finally {
+      Thread.interrupted();
+      PageManager.setPageWriteFaultInjector(null);
+    }
+
+    assertOnlyTheBrokenPageIsLeft(flush, broken);
+    assertThat(flush.isSuspended(db)).isFalse();
+    assertThat(flush.getDeferredRAMBytesOf(db)).isZero();
+  }
+
+  /** A flush thread not started yet, with one batch of two pages: the one the tests break, then the one that must be written. */
+  private PageManagerFlushThread flushThreadWithTwoPages() throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    db.getSchema().createDocumentType("FlushDoc", 1);
+    db.transaction(() -> db.newDocument("FlushDoc").set("v", 1).save());
+    db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db);
+
+    final PageManagerFlushThread flush = new PageManagerFlushThread(PageManager.INSTANCE, db.getConfiguration());
+    final int pageSize = flushDocBucket().getPageSize();
+    final MutablePage broken = new MutablePage(pageBeyondTheEnd(1), pageSize, new byte[pageSize], 0, 0);
+    final MutablePage next = new MutablePage(pageBeyondTheEnd(0), pageSize, new byte[pageSize], 0, 0);
+    flush.pageIndex.put(broken);
+    flush.pageIndex.put(next);
+    flush.offerBatch(new PagesToFlush(List.of(broken, next)), false);
+    return flush;
+  }
+
+  private PaginatedComponent flushDocBucket() {
+    return (PaginatedComponent) database.getSchema().getType("FlushDoc").getBuckets(false).getFirst();
+  }
+
+  private PageId pageBeyondTheEnd(final int offset) {
+    final PaginatedComponent bucket = flushDocBucket();
+    return new PageId(database, bucket.getFileId(), bucket.getTotalPages() + offset);
+  }
+
+  private static PageManager.PageWriteFaultInjector interruptedThenFailing(final Thread writer, final PageId broken,
+      final Throwable failure) {
+    final AtomicInteger writes = new AtomicInteger();
+    return pageId -> {
+      if (Thread.currentThread() != writer || !broken.equals(pageId))
+        return;
+      switch (writes.incrementAndGet()) {
+      case 1 -> {
+        Thread.currentThread().interrupt();
+        throw new InterruptedIOException("simulated interrupt of the write");
+      }
+      case 2 -> {
+        if (failure instanceof final Error error)
+          throw error;
+        throw (RuntimeException) failure;
+      }
+      default -> throw new IOException("simulated disk failure of a later retry");
+      }
+    };
+  }
+
+  private void assertOnlyTheBrokenPageIsLeft(final PageManagerFlushThread flush, final PageId broken) throws IOException {
+    final PaginatedComponentFile file = (PaginatedComponentFile) ((DatabaseInternal) database).getFileManager()
+        .getFile(broken.getFileId());
+    // The broken page is the one after it, so the file ends right behind the page that must have been written
+    assertThat(file.getSize()).as("the rest of the batch must still be written")
+        .isEqualTo((long) broken.getPageNumber() * flushDocBucket().getPageSize());
+    assertThat(flush.pageIndex.isEmpty()).as("no page may leak in the flush index").isTrue();
+    assertThat(flush.getCachedPageFromMutablePageInQueue(broken)).as("the unwritten page must stay readable").isNotNull();
   }
 }

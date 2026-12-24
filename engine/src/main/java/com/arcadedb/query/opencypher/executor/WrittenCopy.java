@@ -21,6 +21,8 @@ package com.arcadedb.query.opencypher.executor;
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.GAVVertex;
@@ -64,7 +66,12 @@ public final class WrittenCopy {
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx == null || !tx.hasWrittenRecords())
       return document;
-    return tx.getWrittenRecord(rid) instanceof Document written ? written : document;
+    if (!(tx.getWrittenRecord(rid) instanceof Document written))
+      return document;
+    // #15831: the read the caller replaces is forgotten from here on, so what it tells about the copy is kept on the copy
+    if (written instanceof MutableDocument copy && document instanceof ImmutableDocument read)
+      read.markCopyBuiltOnNewerRead(copy);
+    return written;
   }
 
   /**

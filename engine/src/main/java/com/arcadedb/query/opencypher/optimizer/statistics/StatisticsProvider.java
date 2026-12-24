@@ -29,6 +29,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
@@ -309,8 +310,7 @@ public class StatisticsProvider {
 
   private long rowsPerKey(final String indexName, final int boundColumns) {
     final Schema schema = database.getSchema();
-    if (!schema.existsIndex(indexName) || !(schema.getIndexByName(indexName) instanceof TypeIndex index)
-        || !index.isReadyForQueries())
+    if (!(SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex index) || !index.isReadyForQueries())
       return -1L;
     if (index.isUnique() && boundColumns >= index.getPropertyNames().size())
       return 1L;

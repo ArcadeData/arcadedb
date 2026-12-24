@@ -2705,8 +2705,6 @@ public class ArcadeStateMachine extends BaseStateMachine {
       membershipHolder.invalidateFullTextCorpusDeltaCapability();
       // A peer that joins may predate the fixed-width float arrays: no record is written in that form until it answers (#10856)
       membershipHolder.invalidateFixedWidthFloatArraysCapability();
-      // Nor a sealed TimeSeries file with a block record it could not read (#12669)
-      membershipHolder.invalidateDownsampledGranularityCapability();
       // A consistent read waiting here asks again whether this node is still a member (issue #9606)
       membershipHolder.notifyMembershipChanged();
     }
@@ -4744,6 +4742,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
       }
     }
 
+    /**
+     * Whether {@code decoded} is the entry of this publication. None is while it has no identity (issue #15890): it is given one
+     * before its entry is dispatched, so what applies earlier belongs to another session, whose outcome may have been unknown.
+     */
     private boolean matches(final RaftLogEntryCodec.DecodedEntry decoded, final long entryTerm) {
       if (entryTerm != term || decoded.moreChunksFollow() || !databaseName.equals(decoded.databaseName()))
         return false;
@@ -4751,13 +4753,14 @@ public class ArcadeStateMachine extends BaseStateMachine {
       if (expectedDelta != null)
         return expectedDelta.equals(decoded.schemaDelta());
       final String expected = schemaJson;
-      return expected == null || decoded.schemaJson() == null || expected.equals(decoded.schemaJson());
+      return expected != null && decoded.schemaDelta() == null && expected.equals(decoded.schemaJson());
     }
   }
 
   /**
    * Registers a publication of {@code databaseName} its proposer may wait on, BEFORE the entry is dispatched, so an apply
    * that races the proposer's timeout is not missed (issue #11240). Forgotten with {@link #forgetPublication}.
+   * No entry settles it as committed until {@code identify} says what its entry carries, which must also come before the dispatch.
    */
   PendingPublication expectPublication(final String databaseName, final long term) {
     final PendingPublication pending = new PendingPublication(databaseName, term);

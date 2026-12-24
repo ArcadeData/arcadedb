@@ -42,6 +42,7 @@ const clusterJs = read("js/studio-cluster.js");
 const graphJs = read("js/studio-graph.js");
 const serverHtml = read("server.html");
 const css = read("css/studio.css");
+const tokensCss = read("css/arcadedb-tokens.css");
 
 const AA = 4.5;
 const WHITE = "#ffffff";
@@ -143,10 +144,14 @@ test("the danger, warning, info and success text tokens pass 4.5:1 on every back
   const light = cssRule(css, ":root");
   const dark = cssRule(css, '[data-theme="dark"]');
   for (const [theme, body] of [["light", light], ["dark", dark]]) {
+    // Studio's names point at the shared --adb-* tokens (css/arcadedb-tokens.css), so follow var() to a color.
+    const sharedBody = cssRule(tokensCss, theme === "light" ? ":root" : ':root[data-theme="dark"]');
     const resolve = (v) => {
-      const value = cssDeclaration(body, v);
+      const value = cssDeclaration(body, v) || cssDeclaration(light, v) || cssDeclaration(sharedBody, v);
       assert.ok(value, theme + " theme does not define " + v);
-      return value === "white" ? WHITE : value;
+      const ref = /^var\((--[\w-]+)\)$/.exec(value);
+      if (ref) return resolve(ref[1]);
+      return value === "white" ? WHITE : value.replace(/\s*\/\*.*$/, "");
     };
     for (const token of ["--text-danger", "--text-warning", "--text-info", "--text-success"])
       for (const bg of ["--bg-page", "--bg-card", "--bg-sidebar", "--bg-active-tab"])

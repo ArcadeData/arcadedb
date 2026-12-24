@@ -745,13 +745,13 @@ class PeerCapabilityRegistryTest {
     }
 
     @Test
-    void theRecordIsWrittenOnceEveryPeerAdvertisesItAndAMembershipChangeAsksAgain() {
+    void theRecordIsWrittenOnceEveryPeerAdvertisesItAndWithheldAsSoonAsOneNoLongerDoes() {
       new RaftReplicatedDatabase(null, database, raft);
       raft.returns("peersMissingCapability", List.of());
       assertThat(database.getWrappedDatabaseInstance().canWriteDownsampledGranularity()).isTrue();
 
-      raft.returns("peersMissingCapability", List.of("joined-peer"));
-      raft.invalidateDownsampledGranularityCapability();
+      // a peer that joined, or came back on an older build: no answer of a moment ago is served
+      raft.returns("peersMissingCapability", List.of("older-peer"));
       assertThat(database.getWrappedDatabaseInstance().canWriteDownsampledGranularity()).isFalse();
     }
   }

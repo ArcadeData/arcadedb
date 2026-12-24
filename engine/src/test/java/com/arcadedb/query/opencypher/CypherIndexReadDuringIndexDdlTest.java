@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.bucketselectionstrategy.RoundRobinBucketSelectionStrategy;
 import com.arcadedb.exception.CauseChain;
@@ -28,13 +29,17 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.steps.IndexMinMaxStep;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngineFactory;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
@@ -44,10 +49,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -136,6 +145,98 @@ class CypherIndexReadDuringIndexDdlTest {
         values.add(row.getProperty("v"));
       }
       return values;
+    }
+  }
+
+  /**
+   * Issue #15830: a concurrent {@code DROP INDEX} between the moment a statement learns that an index exists and the moment it looks
+   * the index up failed the statement with the {@code SchemaException} of the missing name. Deterministic: the statement runs against
+   * a schema that drops the index right before one given lookup of it, and each lookup the statement makes is the one in turn.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  // Regression: #15830
+  @Nested
+  class IndexDroppedBetweenTwoLookups extends TestHelper {
+    private static final int MAX_LOOKUPS = 20;
+
+    private int lookupsToDrop;
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createVertexType("L").createProperty("p", Type.INTEGER);
+      database.getSchema().createVertexType("K").createProperty("k", Type.INTEGER);
+      database.getSchema().createEdgeType("R").createProperty("w", Type.INTEGER);
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, 999) AS i CREATE (:L {id: i, p: i, body: 'text ' + i})");
+        database.command("opencypher", "UNWIND range(1, 3) AS i CREATE (:K {k: i})");
+        database.command("opencypher", "MATCH (a:L), (b:L) WHERE b.id = a.id + 1 CREATE (a)-[:R {w: a.id}]->(b)");
+      });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "CREATE INDEX i1 FOR (n:L) ON (n.p); MATCH (n:L {p: 5}) RETURN count(n) AS c; 1",
+        "CREATE INDEX i1 FOR (n:L) ON (n.p); MATCH (k:K), (n:L) WHERE n.p = k.k RETURN count(n) AS c; 3",
+        "CREATE INDEX i1 FOR ()-[r:R]-() ON (r.w); MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN count(r) AS c; 1",
+        "CREATE INDEX i1 FOR ()-[r:R]-() ON (r.w); PROFILE MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN count(r) AS c; 1",
+        "CREATE TEXT INDEX i1 FOR (n:L) ON (n.body); MATCH (n:L) WHERE n.body CONTAINS 'xt 77' RETURN count(n) AS c; 11" })
+    void theStatementAnswersWhicheverLookupMissesTheIndex(final String scenario) {
+      final String[] parts = scenario.split("; ");
+      final QueryEngine engine = new OpenCypherQueryEngineFactory().getInstance(databaseDroppingTheIndex());
+
+      int dropped = 0;
+      for (int lookup = 1; lookup <= MAX_LOOKUPS; lookup++) {
+        database.command("opencypher", parts[0]);
+        lookupsToDrop = lookup;
+        try (final ResultSet rs = engine.query(parts[1], null, Map.of())) {
+          assertThat(((Number) rs.next().getProperty("c")).longValue()).as("dropped before lookup " + lookup)
+              .isEqualTo(Long.parseLong(parts[2]));
+        }
+        if (database.getSchema().existsIndex("i1")) {
+          // the statement makes fewer lookups than this
+          database.command("opencypher", "DROP INDEX i1");
+          break;
+        }
+        ++dropped;
+      }
+      assertThat(dropped).as("lookups that missed the index").isBetween(1, MAX_LOOKUPS - 1);
+    }
+
+    @Test
+    void theEstimateOfADroppedIndexIsTheHeuristic() {
+      database.command("opencypher", "CREATE INDEX i1 FOR (n:L) ON (n.p)");
+      assertThat(new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey("i1", 1, 1_000)).isEqualTo(1);
+
+      lookupsToDrop = 1;
+      final StatisticsProvider statistics = new StatisticsProvider(databaseDroppingTheIndex());
+      assertThat(statistics.estimateRowsPerKey("i1", 1, 1_000)).isEqualTo(100);
+      assertThat(database.getSchema().existsIndex("i1")).isFalse();
+    }
+
+    private DatabaseInternal databaseDroppingTheIndex() {
+      final Schema schema = (Schema) Proxy.newProxyInstance(Schema.class.getClassLoader(), new Class<?>[] { Schema.class },
+          (proxy, method, args) -> {
+            if ("getIndexByName".equals(method.getName()) && "i1".equals(args[0]) && --lookupsToDrop == 0)
+              database.getSchema().dropIndex("i1");
+            return invoke(database.getSchema(), method, args);
+          });
+      return (DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+          new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "getSchema" -> schema;
+            // the query engine of the database is cached there, and it plans on the schema of the database itself
+            case "getWrappers" -> Map.of();
+            case "setWrapper" -> null;
+            default -> invoke(database, method, args);
+          });
+    }
+
+    private static Object invoke(final Object target, final Method method, final Object[] args) throws Throwable {
+      try {
+        return method.invoke(target, args);
+      } catch (final InvocationTargetException e) {
+        throw e.getCause();
+      }
     }
   }
 

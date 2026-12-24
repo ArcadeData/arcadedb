@@ -634,18 +634,23 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return entriesSequence;
   }
 
-  private void init(final BooleanExpression condition, final Database db) {
-    final long begin = context.isProfiling() ? System.nanoTime() : 0;
-    if (index == null) {
-      // Resolved again by name after a reset(): a point lookup that overlapped a commit restarts (issue #9369), and a
-      // concurrent DROP INDEX may have taken the index away by then. That is the IndexException the statement is planned
-      // again on (issue #9331), not the SchemaException of a name that was never there
+  /**
+   * Resolves the index again by name after a reset(): a point lookup that overlapped a commit restarts (issue #9369), and a concurrent
+   * DROP INDEX may have taken the index away by then. That is the IndexException the statement is planned again on (issue #9331), not the
+   * SchemaException of a name that was never there.
+   */
+  private void resolveIndex(final Database db) {
+    if (index == null)
       try {
         index = (RangeIndex) db.getSchema().getIndexByName(indexName);
       } catch (final SchemaException e) {
         throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
       }
-    }
+  }
+
+  private void init(final BooleanExpression condition, final Database db) {
+    final long begin = context.isProfiling() ? System.nanoTime() : 0;
+    resolveIndex(db);
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
     checkReadAccess((DatabaseInternal) db);
@@ -1125,7 +1130,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * {@link #keysSatisfyCondition} drops the others. An index with no key order (a hash one) cannot be widened, it keeps the rounded
    * key and its entries are checked all the same. A DECIMAL key read against a DOUBLE or FLOAT bound is widened the same way (issue
    * #14700): the scan calls every decimal of at most 17 digits that narrows to the bound equal to it, where the index converts the
-   * bound to one decimal. A hash index on a DECIMAL keeps that one key.
+   * bound to one decimal. A hash index cannot be read for such a bound: {@link #missesEqualDecimals} tells the steps that read this one
+   * to scan the type instead (issue #15853).
    *
    * @return true when a bound is one the key type cannot hold, and so the entries of the seek have to be checked
    */
@@ -1150,8 +1156,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       for (int i = 0; i < key.length && i < keyTypes.length; i++) {
         if (!FloatingKeyBound.isLossy(keyTypes[i], key[i]))
           continue;
-        // An index with no key order cannot hold the decimals around a bound, and what it reports back for a DECIMAL is the key it was
-        // asked for: it keeps the exact key the bound converts to
+        // An index with no key order cannot find the decimals around a bound: the type is scanned in place of this seek, see
+        // missesEqualDecimals(), and a seek made all the same reads the one key the bound converts to
         if (!ordered && keyTypes[i] == BinaryTypes.TYPE_DECIMAL)
           continue;
         lossy = true;
@@ -1170,6 +1176,48 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       }
     }
     return lossy;
+  }
+
+  /**
+   * Whether this search would miss rows a scan of the type returns, because a DOUBLE or FLOAT is looked up in a DECIMAL key of an index
+   * with no key order, a hash one (issue #15853): the value is equal to every decimal of at most 17 digits that narrows to it, each under a
+   * key of its own, and only the one the value converts to can be found. The caller reads the type in its place. Decided per run, as a
+   * cached plan is reused with other parameter values; it reads no entry of the index.
+   */
+  boolean missesEqualDecimals(final CommandContext context) {
+    resolveIndex(context.getDatabase());
+    if (index.supportsOrderedIterations() || !(index instanceof IndexInternal internalIndex) || !(condition instanceof AndBlock block))
+      return false;
+    final Type[] keyTypes = internalIndex.getKeyTypes();
+    if (!holdsDecimal(keyTypes))
+      return false;
+
+    // Refused as the search itself is, before the key is evaluated
+    checkReadAccess((DatabaseInternal) context.getDatabase());
+    // The key may read the variables a LET before the search sets, as the search itself does before its first entry
+    pullPrevious(context, DEFAULT_FETCH_RECORDS_PER_PULL);
+    final List<Expression> slots = indexKeyFrom(block, additionalRangeCondition).getExpressions();
+    final byte[] slotKinds = keySlotKinds(block, additionalRangeCondition, true);
+    // Slot by slot: whether a value is lossy does not depend on the other slots, so their combinations are not built
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      // An Iterator can be read once, and the search has to read it
+      if (keyTypes[i] != Type.DECIMAL || slots.get(i).execute((Result) null, context) instanceof Iterator)
+        continue;
+      final PCollection slot = new PCollection();
+      slot.add(slots.get(i));
+      for (final PCollection keyValue : cartesianProduct(slot, new byte[] { slotKinds[i] }))
+        if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, keyValue.getExpressions().getFirst().execute((Result) null, context)))
+          return true;
+    }
+    return false;
+  }
+
+  static boolean holdsDecimal(final Type[] keyTypes) {
+    if (keyTypes != null)
+      for (final Type keyType : keyTypes)
+        if (keyType == Type.DECIMAL)
+          return true;
+    return false;
   }
 
   /** The key types of the index when one of them is a whole LIST value, else null: the only case {@link #scalarsAsSingletonLists} rewrites. */

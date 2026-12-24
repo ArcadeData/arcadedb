@@ -29,7 +29,6 @@ import com.arcadedb.server.http.handler.LeaderDial;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
@@ -200,7 +199,7 @@ public final class SupportPeerQuery {
       }
 
       final HttpRequest request = PeerRequest.newRequest((https ? "https" : "http") + "://" + endpoint + "/api/v1/query/"
-              + URLEncoder.encode(database, StandardCharsets.UTF_8), cluster.useSsl(), SupportPeerQuery.class,
+              + PeerRequest.pathSegment(database), cluster.useSsl(), SupportPeerQuery.class,
               "asking a peer to run a support query", token, user)
           .version(HttpClient.Version.HTTP_1_1)
           .header("Content-Type", "application/json")

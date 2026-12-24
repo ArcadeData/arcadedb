@@ -45,10 +45,9 @@ import java.util.NoSuchElementException;
  * Each pull is a run of the plan over what the step before it answers to that pull, as the steps of the clauses it replaces do: the
  * chain a RETURN DISTINCT runs once per row pulls it again for every row. The plan is executed when the first row is asked for.
  * <p>
- * In a statement that writes, a run that has no more rows reads what its operators left of the input, and drops it: a join whose
- * other side is empty stops before the end of its input, and a WHERE that is always false never starts it. The steps read it all, so
- * an error of an input row refuses the statement, rather than being lost while the clauses after this one write (#15799). A consumer
- * that stops before the last row of the run reads no more.
+ * A run that has no more rows reads what its operators left of the input, and drops it: a join whose other side is empty stops before
+ * the end of its input, and a WHERE that is always false never starts it. The steps read it all, so an error of an input row fails the
+ * statement rather than being answered as no rows (#15850). A consumer that stops before the end of the run reads no more.
  * <p>
  * The run that starts the statement, whose plan is a scan of a label or of relationship types, can also hand its rows to the
  * aggregation of the WITH after it in the workers of a parallel scan, as the MATCH of a statement of one run does (issue #8797).
@@ -56,7 +55,6 @@ import java.util.NoSuchElementException;
 public class OptimizedSegmentStep extends AbstractExecutionStep implements ParallelRowSource {
   private final PhysicalPlan plan;
   private final int          segment;
-  private final boolean      readsInputToTheEnd;
   // The runs handed out and not closed yet, which a consumer may leave open: close() closes them, with the operators' cursors
   // (issue #7010). Not a latch: a step after this one may close the chain at the end of one run of a RETURN DISTINCT's chain, and
   // the next run pulls this step again, as it pulls the steps this one replaces
@@ -65,13 +63,11 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
   /**
    * @param plan    the plan of the run of MATCH clauses
    * @param segment the position of the run's first MATCH clause in the statement, which keys the input rows of its plan
-   * @param writes  whether the statement writes: the input is then read to its end, whatever the operators skip
    */
-  public OptimizedSegmentStep(final PhysicalPlan plan, final int segment, final boolean writes, final CommandContext context) {
+  public OptimizedSegmentStep(final PhysicalPlan plan, final int segment, final CommandContext context) {
     super(context);
     this.plan = plan;
     this.segment = segment;
-    this.readsInputToTheEnd = writes;
   }
 
   @Override
@@ -164,7 +160,7 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
           start();
         if (rows.hasNext())
           return true;
-        if (input != null && readsInputToTheEnd)
+        if (input != null)
           input.readToTheEnd(ctx);
         return false;
       } finally {
@@ -178,7 +174,7 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
 
     private void start() {
       if (prev != null) {
-        input = new InputOfARun(prev.syncPull(ctx, nRecords), readsInputToTheEnd);
+        input = new InputOfARun(prev.syncPull(ctx, nRecords));
         InputRows.feed(ctx, segment, input);
       }
       rows = plan.getRootOperator().execute(ctx, nRecords);
@@ -212,17 +208,15 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
   }
 
   /**
-   * The rows of the step before, closed once whether the plan or the run closes them first. Where the run reads them to the end, the
-   * plan does not close them: a join closes its input as soon as it knows it has no more rows.
+   * The rows of the step before, closed once and by the run alone: a join closes its input as soon as it knows it has no more rows,
+   * and the run still has to read the rest of it.
    */
   private static final class InputOfARun implements ResultSet {
     private final ResultSet rows;
-    private final boolean   closedByTheRunAlone;
     private       boolean   closed;
 
-    private InputOfARun(final ResultSet rows, final boolean closedByTheRunAlone) {
+    private InputOfARun(final ResultSet rows) {
       this.rows = rows;
-      this.closedByTheRunAlone = closedByTheRunAlone;
     }
 
     /** Reads the rows the plan left, holding none, and closes. */
@@ -249,10 +243,10 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
       return rows.next();
     }
 
+    /** Called by the plan, which may be done with its input before the run is: {@link #end} closes it. */
     @Override
     public void close() {
-      if (!closedByTheRunAlone)
-        end();
+      // The run closes the input
     }
 
     private void end() {
