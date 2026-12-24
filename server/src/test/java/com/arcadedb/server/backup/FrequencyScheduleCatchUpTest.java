@@ -47,7 +47,7 @@ class FrequencyScheduleCatchUpTest {
     final BackupScheduler scheduler = new BackupScheduler(null, "target/frequency-catch-up", null);
     scheduler.start();
     try {
-      // At or before the scheduler's own first slot, so each slot index computed here is a lower bound of the real one.
+      // Marginally before the scheduler's own first slot, so a slot index computed here is never below the real one.
       final long firstSlotNanos = System.nanoTime() + periodNanos;
       scheduler.scheduleFrequencyBased("db", () -> {
         final int run = runs.getAndIncrement();
