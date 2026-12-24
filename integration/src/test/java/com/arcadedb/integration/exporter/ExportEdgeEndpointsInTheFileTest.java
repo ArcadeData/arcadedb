@@ -182,4 +182,19 @@ class ExportEdgeEndpointsInTheFileTest {
     assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
     assertThat(report.<Object>getProperty("skippedEdges")).isNull();
   }
+
+  /**
+   * An entry of includeRecords that is not a RID names no record, so no vertex either: it neither fails the export nor turns an
+   * export of the edges alone into one that asks for their vertices.
+   */
+  @Test
+  void anEntryThatIsNotARidNamesNoVertex() {
+    createGraph();
+
+    final Result report = exportRecords("notARid," + edge);
+
+    assertThat(report.<Object>getProperty("vertices")).isNull();
+    assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
+    assertThat(report.<Object>getProperty("skippedEdges")).isNull();
+  }
 }
