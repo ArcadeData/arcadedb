@@ -3983,8 +3983,8 @@ public class LocalSchema implements Schema {
               passFailure.set(new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL"
                   + (upgrade ? " and carries the " + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that "
                   + "writes the link on every row failed" : ", but the full pass that applies the changes made meanwhile failed")
-                  + ": the view is in ERROR and owes a recovery full pass, which the next commit on a source type hands to the "
-                  + "scheduler, or run REFRESH MATERIALIZED VIEW " + viewName + ". Cause: " + e.getMessage(), e));
+                  + ": the view is in ERROR until its next full pass, which the next commit on a source type starts, or run "
+                  + "REFRESH MATERIALIZED VIEW " + viewName + ". Cause: " + e.getMessage(), e));
             }
           }
         } finally {
