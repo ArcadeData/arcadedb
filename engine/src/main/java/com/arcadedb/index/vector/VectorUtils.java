@@ -92,6 +92,44 @@ public final class VectorUtils {
     return norm >= 0x1p-63f && norm <= 0x1p63f;
   }
 
+  /**
+   * Whether a dot product against a vector of the same kind stays a finite float. {@code |a . b| <= |a| |b|}, so a squared norm
+   * (summed in double here, as JVector's float sum could already have overflowed) that fits a float keeps the product of two of
+   * them finite; a vector over it makes every score {@code (1 + dot) / 2} an Infinity or, between two of them, a NaN. Unlike
+   * {@link #hasCosineScorableNorm(float[])} there is no lower bound: a tiny vector has a well-defined (if flat) dot product.
+   */
+  public static boolean hasDotProductScorableNorm(final float[] vector) {
+    return squaredNorm(vector) <= Float.MAX_VALUE;
+  }
+
+  /**
+   * Whether DOT_PRODUCT can index this vector: not all-zero (DOT_PRODUCT requires unit vectors) and a squared norm within
+   * {@link #hasDotProductScorableNorm(float[])}, in one pass over the components (issue #15131). A NaN or Infinity component
+   * makes the norm NaN or Infinity, so it fails too.
+   */
+  public static boolean isDotProductScorable(final float[] vector) {
+    final double norm = squaredNorm(vector);
+    return norm > 0 && norm <= Float.MAX_VALUE;
+  }
+
+  /** {@link #isDotProductScorable(float[])} of a JVector vector, without a {@code float[]} copy. */
+  public static boolean isDotProductScorable(final VectorFloat<?> vector) {
+    double norm = 0;
+    for (int i = 0; i < vector.length(); i++) {
+      final double v = vector.get(i);
+      norm += v * v;
+    }
+    return norm > 0 && norm <= Float.MAX_VALUE;
+  }
+
+  /** The squared norm summed in double, which a float vector cannot overflow. */
+  private static double squaredNorm(final float[] vector) {
+    double norm = 0;
+    for (final float v : vector)
+      norm += (double) v * v;
+    return norm;
+  }
+
   /** {@link #hasCosineScorableNorm(float[])} of a JVector vector, without a {@code float[]} copy. */
   public static boolean hasCosineScorableNorm(final VectorFloat<?> vector) {
     float norm = 0f;
@@ -263,23 +301,27 @@ public final class VectorUtils {
       return result;
     }
     if (vectorObj instanceof String s) {
-      final String trimmed = s.trim();
-      final String inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.substring(1, trimmed.length() - 1) : trimmed;
-      final String cleaned = inner.trim();
-      if (cleaned.isEmpty())
-        return new float[0];
-      // Split on commas, semicolons and/or whitespace so every asString()/vector.toString() format
-      // round-trips: comma-separated (COMPACT/PYTHON/JULIA/NUMPY), space-separated (MATLAB),
-      // semicolon-separated (MATLAB_COLUMN) and multi-line (PRETTY). This is intentionally lenient: a
-      // string mixing separators (e.g. "1.0, 2.0; 3.0") is accepted even though no format emits one, so
-      // hand-written input parses without fuss.
-      final String[] parts = cleaned.split("[,;\\s]+");
+      final String[] parts = splitVectorString(s);
       final float[] result = new float[parts.length];
       for (int i = 0; i < parts.length; i++)
         result[i] = Float.parseFloat(parts[i]);
       return result;
     }
     throw new IllegalArgumentException("Vector must be an array or list, found: " + vectorObj.getClass().getSimpleName());
+  }
+
+  /**
+   * The elements of a vector written as a string ({@code "[1.0, 2.0]"}), unparsed, so a caller can read them at the precision it
+   * needs (issue #14997: a FLOAT64 vector() reads them as doubles). Splits on commas, semicolons and/or whitespace so every
+   * asString()/vector.toString() format round-trips: comma-separated (COMPACT/PYTHON/JULIA/NUMPY), space-separated (MATLAB),
+   * semicolon-separated (MATLAB_COLUMN) and multi-line (PRETTY). This is intentionally lenient: a string mixing separators
+   * (e.g. "1.0, 2.0; 3.0") is accepted even though no format emits one, so hand-written input parses without fuss.
+   */
+  public static String[] splitVectorString(final String s) {
+    final String trimmed = s.trim();
+    final String inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.substring(1, trimmed.length() - 1) : trimmed;
+    final String cleaned = inner.trim();
+    return cleaned.isEmpty() ? new String[0] : cleaned.split("[,;\\s]+");
   }
 
   /**
@@ -478,7 +520,14 @@ public final class VectorUtils {
     for (int i = 1; i < upper; i++)
       if (keys[i] > lower)
         lower = keys[i];
-    return (fromSortableKey(lower) + upperValue) / 2.0f;
+    final float lowerValue = fromSortableKey(lower);
+    final float sum = lowerValue + upperValue;
+    // Two large finite values of one sign overflow their sum, and the mean of two finite numbers was answered as an
+    // infinity, which no element reaches: every bit of the BINARY code came out clear. Halve first, only then, so every
+    // other input keeps the bits it always had.
+    if (Float.isInfinite(sum) && Float.isFinite(lowerValue) && Float.isFinite(upperValue))
+      return lowerValue / 2.0f + upperValue / 2.0f;
+    return sum / 2.0f;
   }
 
   /**
@@ -554,7 +603,20 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static float magnitude(final float[] vector) {
-    return (float) Math.sqrt(sumOfSquares(vector));
+    return (float) magnitudeAsDouble(vector);
+  }
+
+  /**
+   * Calculates the magnitude (L2 norm) of a float vector without narrowing it to a float (issue #13608): the magnitude of a float
+   * vector can be beyond Float.MAX_VALUE, and is otherwise more precise than its float rounding. The double sum of float squares
+   * can neither overflow nor underflow, so no scaling is needed.
+   *
+   * @param vector the vector
+   *
+   * @return the magnitude
+   */
+  public static double magnitudeAsDouble(final float[] vector) {
+    return Math.sqrt(sumOfSquares(vector));
   }
 
   /**
@@ -588,7 +650,7 @@ public final class VectorUtils {
     // The magnitude stays in double, and each component is divided by it (issue #12853): narrowed to a float, a magnitude beyond
     // Float.MAX_VALUE turned every component into 0, and one below ~2.9e-39 has a float reciprocal of Infinity. The double sum of
     // float squares can neither overflow nor underflow, so no scaling is needed here.
-    final double mag = Math.sqrt(sumOfSquares(vector));
+    final double mag = magnitudeAsDouble(vector);
     if (mag == 0.0)
       return vector;
 
@@ -700,7 +762,9 @@ public final class VectorUtils {
       final VectorizationProvider vp = VectorApiSupport.jvectorProvider();
       final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
-      return cosine(jv1, jv2);
+      // JVector forms the dot product and the two norms in float, so two vectors of the same (or the opposite) direction can come
+      // out a rounding step beyond 1 (or -1): the documented range is [-1, 1], and 1 - cosine is a distance that must not go negative
+      return Math.max(-1.0f, Math.min(1.0f, cosine(jv1, jv2)));
     } catch (final Exception e) {
       // Fallback to scalar implementation
       return scalarCosineSimilarity(v1, v2);
@@ -777,9 +841,14 @@ public final class VectorUtils {
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
       final float squaredDistance = squareL2Distance(jv1, jv2);
       // JVector squares and sums in float, so a difference beyond ~1.8e19 overflows the SQUARE although the distance
-      // itself is an ordinary float: only a non-finite answer can be that, and only it pays for the scalar pass (#12023)
-      if (Float.isFinite(squaredDistance))
-        return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
+      // itself is an ordinary float (#12023), and one below ~1e-19 underflows it into the subnormal range (below ~4e-23 to zero)
+      // although the distance is an ordinary float too (#14512). A subnormal square is rounded to a multiple of Float.MIN_VALUE,
+      // so the n squares of the sum carry up to n * MIN_VALUE / 2 of absolute error, and that error stays below float precision
+      // only when the sum is at least n * MIN_NORMAL: a fixed MIN_NORMAL floor would accept a long vector whose every square is
+      // subnormal but whose sum is not. Only an answer outside that range pays for the scalar pass, and two identical vectors,
+      // whose true distance is 0, pay for it as well
+      if (squaredDistance >= Float.MIN_NORMAL * v1.length && squaredDistance <= Float.MAX_VALUE)
+        return (float) Math.sqrt(squaredDistance);
     } catch (final Exception | AssertionError e) {
       // Fallback to scalar implementation. JVector asserts its answer is finite, so under -ea an overflow is an AssertionError
     }
@@ -928,7 +997,10 @@ public final class VectorUtils {
      * @param staleSkipped incremented once per candidate skipped because its record no longer exists, or because a filter
      *                     of the caller rejected it (the {@code SEARCH} clause, issue #10776): either way the answer is
      *                     short of a candidate the index could replace. Local to the search, no metric reads it
-     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more
+     * @param saturated    set to true when an index answered with all {@code fetchK} candidates, so it may hold more. Also when
+     *                     a candidate was skipped because its record is not the one the index ranked while the index holds a
+     *                     vector for its RID ({@link LSMVectorIndex#canBeRankedAgain}, issue #15392): a new pass ranks the record
+     *                     that is there by the vector it has
      */
     R run(int fetchK, int[] staleSkipped, boolean[] saturated);
   }

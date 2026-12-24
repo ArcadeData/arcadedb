@@ -116,7 +116,15 @@ public class RemoteSchema implements Schema {
     // The name must be compared against a string parameter: quoting it as an identifier resolved it as a (missing) property of the
     // record, so this always answered false. Index names routinely carry characters - the comma of the auto-derived
     // `Type[propA,propB]` form - that cannot be inlined unescaped either.
-    return remoteDatabase.commandUncounted("sql", "select from schema:indexes where name = :name", Map.of("name", indexName)).hasNext();
+    // The definition of an index a truncate dropped and did not create again is listed too (issue #14339): it is no index, as the
+    // embedded existsIndex answers
+    try (final ResultSet rows = remoteDatabase.commandUncounted("sql", "select from schema:indexes where name = :name",
+        Map.of("name", indexName))) {
+      while (rows.hasNext())
+        if (!RemoteTypeIndex.isPendingRebuildRow(rows.next()))
+          return true;
+    }
+    return false;
   }
 
   @Override

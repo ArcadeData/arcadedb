@@ -201,6 +201,12 @@ public class GraphBatch implements AutoCloseable {
    */
   private static final int DEFAULT_MAX_DEFERRED_INCOMING_EDGES = 5_000_000;
 
+  /**
+   * Edges the per-edge buffers have room for when the batch is built. They double from here up to the batch size, as edges
+   * are handed over.
+   */
+  private static final int INITIAL_EDGE_BUFFER_CAPACITY = 4_096;
+
   /** {@link #declaredPropertyFlags}: the edge type declares at least one property, own or inherited. */
   private static final int TYPE_DECLARES_PROPERTIES = 1;
 
@@ -259,7 +265,7 @@ public class GraphBatch implements AutoCloseable {
   private final AtomicInteger incomingEdgeCommitAttempt = new AtomicInteger(0);
 
   // --- Edge buffer: flat arrays for minimal GC pressure ---
-  // Each edge occupies one slot across these parallel arrays.
+  // Each edge occupies one slot across these parallel arrays. They grow up to batchSize, see growEdgeBuffers().
   private int[]      edgeSrcBucketIds;
   private long[]     edgeSrcPositions;
   private int[]      edgeDstBucketIds;
@@ -479,32 +485,23 @@ public class GraphBatch implements AutoCloseable {
     this.preAllocateEdgeChunks = preAllocateEdgeChunks;
     this.parallelFlush = parallelFlush;
 
-    // Allocate edge buffers
-    edgeSrcBucketIds = new int[batchSize];
-    edgeSrcPositions = new long[batchSize];
-    edgeDstBucketIds = new int[batchSize];
-    edgeDstPositions = new long[batchSize];
-    edgeTypeBucketIds = new int[batchSize];
-    edgeHasProperties = new boolean[batchSize];
-    edgeIsLightweight = new boolean[batchSize];
-    edgeIsBidirectional = new boolean[batchSize];
-    edgeEndpointHints = new byte[batchSize];
-    edgeProperties = new Object[batchSize][];
-    sortIndex = new int[batchSize];
-    mergeTmp = new int[batchSize / 2 + 1];
+    // Allocate edge buffers: the batch size is when to flush, not what to set aside before any edge has arrived
+    final int capacity = Math.min(batchSize, INITIAL_EDGE_BUFFER_CAPACITY);
+    edgeSrcBucketIds = new int[capacity];
+    edgeSrcPositions = new long[capacity];
+    edgeDstBucketIds = new int[capacity];
+    edgeDstPositions = new long[capacity];
+    edgeTypeBucketIds = new int[capacity];
+    edgeHasProperties = new boolean[capacity];
+    edgeIsLightweight = new boolean[capacity];
+    edgeIsBidirectional = new boolean[capacity];
+    edgeEndpointHints = new byte[capacity];
+    edgeProperties = new Object[capacity][];
+    sortIndex = new int[capacity];
+    mergeTmp = new int[capacity / 2 + 1];
     edgeCount = 0;
 
-    // Allocate deferred incoming edge buffers (start with batchSize, grows dynamically)
-    if (bidirectional) {
-      final int initialInCapacity = batchSize;
-      inEdgeBucketIds = new int[initialInCapacity];
-      inEdgePositions = new long[initialInCapacity];
-      inVertexBucketIds = new int[initialInCapacity];
-      inVertexPositions = new long[initialInCapacity];
-      inDstBucketIds = new int[initialInCapacity];
-      inDstPositions = new long[initialInCapacity];
-      inDstHasNoInEdges = new boolean[initialInCapacity];
-    }
+    // The deferred incoming edge buffers are allocated by the first flush that has something to defer
     inEdgeCount = 0;
 
     // Allocate temp arrays for vectorized segment writes
@@ -877,19 +874,10 @@ public class GraphBatch implements AutoCloseable {
           + "' does not declare LIGHTWEIGHT, so a batch built with withLightEdges(true) cannot store its property-less edges as light edges. "
           + "Declare the type with CREATE EDGE TYPE " + edgeTypeName + " LIGHTWEIGHT, or build the batch without withLightEdges(true)");
 
-    final int idx = edgeCount;
-    edgeSrcBucketIds[idx] = sourceVertexRID.getBucketId();
-    edgeSrcPositions[idx] = sourceVertexRID.getPosition();
-    edgeDstBucketIds[idx] = destVertexRID.getBucketId();
-    edgeDstPositions[idx] = destVertexRID.getPosition();
-    edgeTypeBucketIds[idx] = typeBucketId;
-
     // an empty Map is how a caller sends no properties, as on Vertex.newEdge() (issue #8934)
     final boolean hasProps = GraphEngine.describesProperties(edgeProperties);
     if (typeIsLightweight && hasProps)
-      throw new IllegalArgumentException("Edge type '" + edgeTypeName
-          + "' is declared LIGHTWEIGHT, so its edges cannot have properties. Use a regular edge type if the edge "
-          + "needs to carry data");
+      throw GraphEngine.lightweightEdgeCannotHaveProperties(edgeTypeName);
 
     // A LIGHTWEIGHT type is stored lightweight whatever the builder was told: the storage shape belongs to the
     // schema, and withLightEdges() is only the legacy per-batch override for types that do not declare one.
@@ -911,6 +899,16 @@ public class GraphBatch implements AutoCloseable {
     if (typeIsBidirectional && destVertexRID.getBucketId() != sourceVertexRID.getBucketId())
       database.checkPermissionsOnFile(destVertexRID.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
 
+    // After the check: only an edge that is going to be buffered makes the buffers grow
+    if (edgeCount == edgeSrcBucketIds.length)
+      growEdgeBuffers();
+
+    final int idx = edgeCount;
+    edgeSrcBucketIds[idx] = sourceVertexRID.getBucketId();
+    edgeSrcPositions[idx] = sourceVertexRID.getPosition();
+    edgeDstBucketIds[idx] = destVertexRID.getBucketId();
+    edgeDstPositions[idx] = destVertexRID.getPosition();
+    edgeTypeBucketIds[idx] = typeBucketId;
     edgeHasProperties[idx] = hasProps;
     this.edgeProperties[idx] = hasProps ? propertyPairs(edgeProperties) : null;
     edgeIsLightweight[idx] = isLightweight;
@@ -921,6 +919,33 @@ public class GraphBatch implements AutoCloseable {
 
     if (edgeCount >= batchSize)
       flush();
+  }
+
+  /**
+   * Doubles the per-edge buffers, up to {@link #batchSize}.
+   * <p>
+   * {@code edgeSrcBucketIds} is replaced last: its length is what {@link #newEdgeWithHints} compares against, so an
+   * allocation that fails leaves the capacity as it was.
+   */
+  private void growEdgeBuffers() {
+    final int capacity = (int) Math.min(batchSize, edgeSrcBucketIds.length * 2L);
+
+    edgeSrcPositions = Arrays.copyOf(edgeSrcPositions, capacity);
+    edgeDstBucketIds = Arrays.copyOf(edgeDstBucketIds, capacity);
+    edgeDstPositions = Arrays.copyOf(edgeDstPositions, capacity);
+    edgeTypeBucketIds = Arrays.copyOf(edgeTypeBucketIds, capacity);
+    edgeHasProperties = Arrays.copyOf(edgeHasProperties, capacity);
+    edgeIsLightweight = Arrays.copyOf(edgeIsLightweight, capacity);
+    edgeIsBidirectional = Arrays.copyOf(edgeIsBidirectional, capacity);
+    edgeEndpointHints = Arrays.copyOf(edgeEndpointHints, capacity);
+    edgeProperties = Arrays.copyOf(edgeProperties, capacity);
+
+    // Scratch space of a flush: nothing to carry over
+    sortIndex = new int[capacity];
+    if (mergeTmp.length < capacity / 2 + 1)
+      mergeTmp = new int[capacity / 2 + 1];
+
+    edgeSrcBucketIds = Arrays.copyOf(edgeSrcBucketIds, capacity);
   }
 
   /**
@@ -1743,6 +1768,20 @@ public class GraphBatch implements AutoCloseable {
     return null;
   }
 
+  /**
+   * Ends the batch: flushes the buffered edges, connects the deferred incoming side of every edge written, writes the head
+   * pointers of the vertices' edge lists and gives up the single-batch slot of the database.
+   * <p>
+   * Each of the three steps runs even when an earlier one failed (issue #13164), so what the batch did commit stays reachable:
+   * a failure of the incoming connect pass leaves at most half-edges, reachable from their source and missing from their
+   * target's incoming list, which {@code CHECK DATABASE FIX} relinks. A vertex that is gone by the time its head pointers are
+   * written (deleted after its edges were flushed, or a RID that never was a vertex) is skipped, and the head pointers of the
+   * other vertices are written. The first failure is thrown once every step ran and the database settings relaxed for the load
+   * are back, with the later ones attached as suppressed. An {@link Error} stops it at once.
+   *
+   * @throws IllegalStateException when called inside a transaction the caller opened with work still pending: nothing was
+   *                               written or released, the batch stays open
+   */
   @Override
   public void close() {
     // Refused BEFORE anything is released or discarded (#9242): the work still buffered, including the deferred incoming
@@ -1759,7 +1798,9 @@ public class GraphBatch implements AutoCloseable {
     // The guard release sits in the outermost finally on purpose: every other exit of this method throws,
     // and a guard left behind locks the database out of batching until the process restarts (issue #5666).
     try {
-      RuntimeException flushFailure = null;
+      // The first failure of the steps below, thrown once all of them ran and the settings are back; later ones are attached to
+      // it as suppressed
+      RuntimeException failure = null;
 
       try {
         // Flush any remaining outgoing edges. Capture rather than rethrow so we can still drain the
@@ -1774,7 +1815,7 @@ public class GraphBatch implements AutoCloseable {
         try {
           flush();
         } catch (final RuntimeException e) {
-          flushFailure = e;
+          failure = e;
         }
 
         // Connect all deferred incoming edges in one sorted pass. On a large load this is minutes of work and it
@@ -1782,17 +1823,36 @@ public class GraphBatch implements AutoCloseable {
         // and the integrity checker trips (see #4113 above). That is why a rejected batch can take a while to answer
         // (86 seconds of the timeline on issue #5470); connectDeferredIncomingEdges logs the pass and its duration
         // itself, so the wait is already accounted for.
+        //
+        // A failure of this pass (an endpoint that is not a vertex, a vertex deleted meanwhile, a failed commit) does not skip
+        // the head pointers below (issue #13164): the edges already flushed are linked to their source vertices only once
+        // those are written, so skipping them left every edge of the batch, the valid ones included, reachable from no vertex.
+        // Written anyway, an edge whose incoming side did not get connected is a half-edge, reachable from its source, which
+        // CHECK DATABASE FIX relinks. The same policy as abandon() (issue #13163)
         if (bidirectional && inEdgeCount > 0)
-          connectDeferredIncomingEdges();
+          try {
+            connectDeferredIncomingEdges();
+          } catch (final RuntimeException e) {
+            // The transaction a failed step began is the batch's own: rolled back before the next step begins its own
+            rollbackOpenTransaction(e);
+            failure = firstFailure(failure, e);
+          }
 
         // Batch-update all vertex head chunk pointers in one pass
         if (!deferredHeads.isEmpty())
-          batchUpdateVertexHeadChunks();
-      } catch (final RuntimeException | Error e) {
+          try {
+            batchUpdateVertexHeadChunks();
+          } catch (final RuntimeException e) {
+            rollbackOpenTransaction(e);
+            failure = firstFailure(failure, e);
+          }
+      } catch (final Error e) {
         // Whatever transaction a failed step above left open is the batch's own: close() refuses a caller's transaction
         // while anything is pending, and with nothing pending none of the steps above runs. Each step rolls back what
-        // it opened itself, this covers what they did not catch (an Error)
+        // it opened itself, this covers what they did not catch (an Error), which stops close() at once
         rollbackOpenTransaction(e);
+        if (failure != null)
+          e.addSuppressed(failure);
         throw e;
       } finally {
         // Restore database settings, even on an exceptional exit (issue #5378)
@@ -1806,33 +1866,126 @@ public class GraphBatch implements AutoCloseable {
           null, totalVerticesCreated, totalEdgesCreated, totalFlushes,
           totalFlushes > 0 ? (totalFlushTimeNs / totalFlushes) / 1_000_000.0 : 0.0);
 
-      if (flushFailure != null)
-        throw flushFailure;
+      if (failure != null)
+        throw failure;
+    } finally {
+      releaseBatchGuard();
+    }
+  }
+
+  /** The failure close() throws: the first one, with a later one attached to it as suppressed. */
+  private static RuntimeException firstFailure(final RuntimeException first, final RuntimeException later) {
+    if (first == null)
+      return later;
+    if (first != later)
+      first.addSuppressed(later);
+    return first;
+  }
+
+  /**
+   * Ends a failed batch without writing what is still buffered, and gives up the single-batch slot of the database.
+   * The buffered edges are dropped: they were never written, and {@link #getTotalEdgesCreated()} never counted them.
+   * Calling {@link #close()} afterwards remains safe and releases nothing twice.
+   * <p>
+   * What an earlier {@link #flush()} committed is finished first (issue #13163): its edges are linked to their source
+   * vertices, but their incoming side and the head pointers of the vertices' edge lists are deferred to the end of the
+   * batch, and dropping them would leave those committed edges reachable from no vertex in either direction. That is
+   * the connect pass {@link #close()} runs on a failed batch too, minus the final flush of the buffer, so it costs what
+   * the deferred work costs: the incoming edges still buffered and one write per vertex whose head moved. A failure
+   * of that pass is logged and does not propagate - the caller is already handling the failure the batch ended on - and
+   * the slot is given back whatever happens.
+   * <p>
+   * It may run on a thread other than the one that opened the batch. Its own transactions apply the batch's WAL policy
+   * to themselves and the calling thread's WAL flush setting is put back afterwards. On a thread that holds a
+   * transaction of its own on the database the pass cannot run (its writes would be committed with the caller's), so
+   * with such work pending the call is refused as {@link #close()} refuses it (#9242), before anything is dropped or
+   * released: the batch keeps the slot, because the head pointers it still has to write are only safe to write while no
+   * other batch moves the same vertices' edge lists. End the transaction and call abandon() again. A batch that flushed
+   * nothing has nothing to finish and is abandoned inside a caller's transaction as before.
+   * <p>
+   * The read-your-writes policy is database wide and was relaxed for the load, so it is put back here: a
+   * batch that ends this way is never closed and would otherwise leave every later reader on that database
+   * unable to see its own writes. The per-thread transaction WAL policy of the thread that opened the batch is not,
+   * because it lives on the {@code TransactionContext} of that thread. The async executor's WAL policy (issue #5665) IS
+   * restored here: unlike the per-thread one, it is database-wide and, when {@code parallelFlush} is true, was already
+   * relaxed at construction regardless of whether any flush ever ran - leaving it behind would permanently downgrade
+   * durability for every other async caller on this database.
+   *
+   * @throws IllegalStateException when the calling thread holds a transaction of its own and edges already flushed are
+   *                               still to be finished: nothing was dropped or released
+   */
+  public void abandon() {
+    if (database.isTransactionActive() && hasDeferredWork()) {
+      LogManager.instance().log(this, Level.WARNING,
+          "GraphBatch.abandon() was called inside a transaction the caller opened: %d deferred incoming edge(s) and the head pointers of %d vertices of the edges already committed are kept, the batch stays open until abandon() or close() is called again outside it",
+          null, inEdgeCount, deferredHeads.size());
+      throw callerTransactionRefusal("abandon");
+    }
+
+    // The guard release sits in the outermost finally, as in close(): a guard left behind locks the database out of
+    // batching until the process restarts (issue #5666)
+    try {
+      try {
+        // Before the settings are put back: the parallel connect pass runs on the async executor, under the relaxed
+        // policy the batch set for it
+        dropBufferedAndFinishFlushedEdges();
+      } finally {
+        database.setReadYourWrites(savedReadYourWrites);
+        restoreAsyncSettings();
+        maintenanceSuspension.close();
+        reportEdgesWritten();
+      }
     } finally {
       releaseBatchGuard();
     }
   }
 
   /**
-   * Gives up the single-batch slot of the database without flushing anything. For callers that abandon a
-   * failed batch on a thread that cannot afford the cost of a full {@link #close()}: whatever is still
-   * buffered is dropped. Calling {@link #close()} afterwards remains safe and releases nothing twice.
-   * <p>
-   * The read-your-writes policy is database wide and was relaxed for the load, so it is put back here: a
-   * batch that ends this way is never closed and would otherwise leave every later reader on that database
-   * unable to see its own writes. The per-thread transaction WAL policy is not, because it lives on the
-   * {@code TransactionContext} of the thread that opened the batch and this method is expected to run on
-   * another one. The async executor's WAL policy (issue #5665) IS restored here: unlike the per-thread
-   * one, it is database-wide and, when {@code parallelFlush} is true, was already relaxed at construction
-   * regardless of whether any flush ever ran - leaving it behind would permanently downgrade durability
-   * for every other async caller on this database.
+   * The part of {@link #abandon()} that writes (issue #13163): drops the buffered edges, then runs the two steps
+   * {@link #close()} ends a batch with, {@link #connectDeferredIncomingEdges()} and {@link #batchUpdateVertexHeadChunks()}.
+   * Each step is tried on its own, as in close() (issue #13164), so a failure of the first still writes the head pointers of
+   * the outgoing side. What differs from close(), which rethrows the first failure once every step ran, is that a failure is
+   * logged, because the caller is already handling the one the batch ended on. Never throws a RuntimeException.
    */
-  public void abandon() {
-    database.setReadYourWrites(savedReadYourWrites);
-    restoreAsyncSettings();
-    maintenanceSuspension.close();
-    reportEdgesWritten();
-    releaseBatchGuard();
+  private void dropBufferedAndFinishFlushedEdges() {
+    // Never written and never counted: dropped, so neither this pass nor a close() afterwards writes them
+    Arrays.fill(edgeProperties, 0, edgeProperties.length, null);
+    edgeCount = 0;
+
+    // Nothing deferred, or a caller's transaction with nothing deferred (abandon() refused the other case)
+    if (!hasDeferredWork())
+      return;
+
+    final WALFile.FlushType walFlushBefore = threadWalFlush();
+    try {
+      if (bidirectional && inEdgeCount > 0)
+        try {
+          connectDeferredIncomingEdges();
+        } catch (final RuntimeException e) {
+          // The transaction a failed step began is the batch's own: never left open on the caller's thread
+          rollbackOpenTransaction(e);
+          LogManager.instance().log(this, Level.WARNING,
+              "GraphBatch.abandon(): connecting the incoming side of the edges already committed failed, %d deferred incoming edge(s) are not connected (CHECK DATABASE FIX relinks them)",
+              e, inEdgeCount);
+        }
+
+      if (!deferredHeads.isEmpty())
+        try {
+          batchUpdateVertexHeadChunks();
+        } catch (final RuntimeException e) {
+          rollbackOpenTransaction(e);
+          LogManager.instance().log(this, Level.WARNING,
+              "GraphBatch.abandon(): writing the head pointers of %d vertices of the edges already committed failed (CHECK DATABASE FIX relinks the edges)",
+              e, deferredHeads.size());
+        }
+    } finally {
+      restoreThreadWalFlush(walFlushBefore);
+    }
+  }
+
+  /** Whether edges already committed still wait for their incoming side or for the head pointers of their vertices. */
+  private boolean hasDeferredWork() {
+    return (bidirectional && inEdgeCount > 0) || !deferredHeads.isEmpty();
   }
 
   /**
@@ -2033,25 +2186,47 @@ public class GraphBatch implements AutoCloseable {
     Arrays.parallelSort(sortedKeys);
 
     // Asked for every bucket before the first vertex is written, so a refusal leaves no vertex updated. The keys are sorted, and
-    // the bucket is their high part: the vertices of one bucket are consecutive
+    // the bucket is their high part: the vertices of one bucket are consecutive. A bucket that does not exist holds no vertex to
+    // write: its vertices are skipped below, as the other vertices that are gone (issue #13164)
     int askedBucket = -1;
     for (final long vertexKey : sortedKeys) {
       final int bucketId = (int) (vertexKey >>> 40);
       if (bucketId != askedBucket) {
         askedBucket = bucketId;
-        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+        if (database.getSchema().getBucketByIdIfExists(bucketId) != null)
+          database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
       }
     }
 
     beginTx();
     int updated = 0;
+    // A vertex that is gone (deleted after its edges were flushed, or a RID that never was a vertex: newEdge() takes its endpoints
+    // on trust) has no edge list to point at. It is skipped, so it does not cost every other vertex of the batch its head
+    // pointers, and reported once the others are written (issue #13164)
+    int skipped = 0;
+    RID firstSkipped = null;
 
     try {
       for (final long vertexKey : sortedKeys) {
         final int bucketId = (int) (vertexKey >>> 40);
         final long position = vertexKey & 0xFFFFFFFFFFL;
+        final RID vertexRID = new RID(bucketId, position);
 
-        MutableVertex vertex = ((Vertex) database.lookupByRID(new RID(bucketId, position), true)).modify();
+        final Record record;
+        try {
+          record = database.lookupByRID(vertexRID, true);
+        } catch (final RecordNotFoundException e) {
+          if (skipped++ == 0)
+            firstSkipped = vertexRID;
+          continue;
+        }
+        if (!(record instanceof Vertex)) {
+          if (skipped++ == 0)
+            firstSkipped = vertexRID;
+          continue;
+        }
+
+        final MutableVertex vertex = ((Vertex) record).modify();
 
         final RID outHead = deferredHeads.getOut(vertexKey);
         if (outHead != null)
@@ -2077,12 +2252,22 @@ public class GraphBatch implements AutoCloseable {
       rollbackOpenTransaction(e);
       throw e;
     }
+    // The skipped vertices are dropped too: there is nothing left to write for them, so a later close() does not fail on them again
     deferredHeads.clear();
     knownNewVertexKeys.clear();
 
     final double ms = (System.nanoTime() - startNs) / 1_000_000.0;
     LogManager.instance().log(this, Level.INFO,
         "Batch vertex update: %d vertices in %.1f ms", null, updated, ms);
+
+    if (skipped > 0) {
+      LogManager.instance().log(this, Level.WARNING,
+          "GraphBatch: %d vertices whose edges the batch wrote were not found when their head pointers were written (first: %s), their edges are reachable from no vertex on their side (CHECK DATABASE FIX repairs them)",
+          null, skipped, firstSkipped);
+      throw new RecordNotFoundException("GraphBatch: " + skipped + " vertices whose edges the batch wrote were not found when"
+          + " their head pointers were written (first: " + firstSkipped + "), the head pointers of the other " + updated
+          + " vertices were written", firstSkipped);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2320,10 +2505,10 @@ public class GraphBatch implements AutoCloseable {
       final boolean throughSortIndex) {
     if (from >= to)
       return;
-    // An earlier in-flush drain (issue #5664) frees these arrays at the end of connectDeferredIncomingEdges();
-    // re-allocate at the same initial size the constructor would have used.
+    // Allocated by the first flush, and again after a drain released them (issue #5664 frees these arrays at the end of
+    // connectDeferredIncomingEdges()): as big as the edge buffers, which hold every range a flush can pass here.
     if (inEdgeBucketIds == null) {
-      final int initialInCapacity = batchSize;
+      final int initialInCapacity = edgeSrcBucketIds.length;
       inEdgeBucketIds = new int[initialInCapacity];
       inEdgePositions = new long[initialInCapacity];
       inVertexBucketIds = new int[initialInCapacity];
@@ -3962,7 +4147,12 @@ public class GraphBatch implements AutoCloseable {
 
   public static class Builder {
     private static final int MIN_BATCH_SIZE = 100_000;
-    private static final int MAX_BATCH_SIZE = 5_000_000;
+
+    /**
+     * Largest batch size {@link #withExpectedEdgeCount(int)} picks, and the largest one the server protocols take from a
+     * client. An embedded application can ask for more with {@link #withBatchSize(int)}.
+     */
+    public static final int MAX_BATCH_SIZE = 5_000_000;
 
     private final DatabaseInternal database;
     private final LocalDatabase    guardOwner;
@@ -3991,7 +4181,8 @@ public class GraphBatch implements AutoCloseable {
 
     /**
      * Maximum number of edges buffered before an automatic flush. Default: 100,000.
-     * Overrides any auto-tuning from {@link #withExpectedEdgeCount(int)}.
+     * Overrides any auto-tuning from {@link #withExpectedEdgeCount(int)}. The buffers grow as edges arrive: a batch
+     * that receives fewer edges does not take the memory of this size.
      */
     public Builder withBatchSize(final int batchSize) {
       if (batchSize <= 0)
