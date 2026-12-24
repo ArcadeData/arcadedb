@@ -19,23 +19,27 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.bucketselectionstrategy.RoundRobinBucketSelectionStrategy;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ConcurrentModificationException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.steps.IndexMinMaxStep;
+import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngineFactory;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
@@ -45,10 +49,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -141,11 +149,104 @@ class CypherIndexReadDuringIndexDdlTest {
   }
 
   /**
+   * Issue #15830: a concurrent {@code DROP INDEX} between the moment a statement learns that an index exists and the moment it looks
+   * the index up failed the statement with the {@code SchemaException} of the missing name. Deterministic: the statement runs against
+   * a schema that drops the index right before one given lookup of it, and each lookup the statement makes is the one in turn.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  // Regression: #15830
+  @Nested
+  class IndexDroppedBetweenTwoLookups extends TestHelper {
+    private static final int MAX_LOOKUPS = 20;
+
+    private int lookupsToDrop;
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createVertexType("L").createProperty("p", Type.INTEGER);
+      database.getSchema().createVertexType("K").createProperty("k", Type.INTEGER);
+      database.getSchema().createEdgeType("R").createProperty("w", Type.INTEGER);
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, 999) AS i CREATE (:L {id: i, p: i, body: 'text ' + i})");
+        database.command("opencypher", "UNWIND range(1, 3) AS i CREATE (:K {k: i})");
+        database.command("opencypher", "MATCH (a:L), (b:L) WHERE b.id = a.id + 1 CREATE (a)-[:R {w: a.id}]->(b)");
+      });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "CREATE INDEX i1 FOR (n:L) ON (n.p); MATCH (n:L {p: 5}) RETURN count(n) AS c; 1",
+        "CREATE INDEX i1 FOR (n:L) ON (n.p); MATCH (k:K), (n:L) WHERE n.p = k.k RETURN count(n) AS c; 3",
+        "CREATE INDEX i1 FOR ()-[r:R]-() ON (r.w); MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN count(r) AS c; 1",
+        "CREATE INDEX i1 FOR ()-[r:R]-() ON (r.w); PROFILE MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN count(r) AS c; 1",
+        "CREATE TEXT INDEX i1 FOR (n:L) ON (n.body); MATCH (n:L) WHERE n.body CONTAINS 'xt 77' RETURN count(n) AS c; 11" })
+    void theStatementAnswersWhicheverLookupMissesTheIndex(final String scenario) {
+      final String[] parts = scenario.split("; ");
+      final QueryEngine engine = new OpenCypherQueryEngineFactory().getInstance(databaseDroppingTheIndex());
+
+      int dropped = 0;
+      for (int lookup = 1; lookup <= MAX_LOOKUPS; lookup++) {
+        database.command("opencypher", parts[0]);
+        lookupsToDrop = lookup;
+        try (final ResultSet rs = engine.query(parts[1], null, Map.of())) {
+          assertThat(((Number) rs.next().getProperty("c")).longValue()).as("dropped before lookup " + lookup)
+              .isEqualTo(Long.parseLong(parts[2]));
+        }
+        if (database.getSchema().existsIndex("i1")) {
+          // the statement makes fewer lookups than this
+          database.command("opencypher", "DROP INDEX i1");
+          break;
+        }
+        ++dropped;
+      }
+      assertThat(dropped).as("lookups that missed the index").isBetween(1, MAX_LOOKUPS - 1);
+    }
+
+    @Test
+    void theEstimateOfADroppedIndexIsTheHeuristic() {
+      database.command("opencypher", "CREATE INDEX i1 FOR (n:L) ON (n.p)");
+      assertThat(new StatisticsProvider((DatabaseInternal) database).estimateRowsPerKey("i1", 1, 1_000)).isEqualTo(1);
+
+      lookupsToDrop = 1;
+      final StatisticsProvider statistics = new StatisticsProvider(databaseDroppingTheIndex());
+      assertThat(statistics.estimateRowsPerKey("i1", 1, 1_000)).isEqualTo(100);
+      assertThat(database.getSchema().existsIndex("i1")).isFalse();
+    }
+
+    private DatabaseInternal databaseDroppingTheIndex() {
+      final Schema schema = (Schema) Proxy.newProxyInstance(Schema.class.getClassLoader(), new Class<?>[] { Schema.class },
+          (proxy, method, args) -> {
+            if ("getIndexByName".equals(method.getName()) && "i1".equals(args[0]) && --lookupsToDrop == 0)
+              database.getSchema().dropIndex("i1");
+            return invoke(database.getSchema(), method, args);
+          });
+      return (DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+          new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "getSchema" -> schema;
+            // the query engine of the database is cached there, and it plans on the schema of the database itself
+            case "getWrappers" -> Map.of();
+            case "setWrapper" -> null;
+            default -> invoke(database, method, args);
+          });
+    }
+
+    private static Object invoke(final Object target, final Method method, final Object[] args) throws Throwable {
+      try {
+        return method.invoke(target, args);
+      } catch (final InvocationTargetException e) {
+        throw e.getCause();
+      }
+    }
+  }
+
+  /**
    * Issue #14060: a read answered through an index while another thread drops and creates indexes of the type does not fail: the
    * statement is planned again when its index is gone by the time it reads it, as a SQL SELECT is (issues #9331, #9615). What such a
-   * read answers is not asserted here, only that it answers, or is refused as stale after the three attempts a statement gets.
+   * read answers is not asserted here, only that it answers: since issue #15397 the last of its three attempts reads the label
+   * without the key indexes, as the last attempt of a SQL SELECT does, so a DDL that never rests cannot refuse it any more.
    */
-  // Regression: #14060
+  // Regression: #14060, #15397
   @Nested
   @Tag("slow")
   class ReadWhileItsIndexIsDropped extends TestHelper {
@@ -173,11 +274,8 @@ class CypherIndexReadDuringIndexDdlTest {
                 rs.next();
               reads.incrementAndGet();
             } catch (final Throwable e) {
-              // Three attempts in all is the limit (StaleIndexRetryResultSet.MAX_ATTEMPTS), and the DDL below never rests, so a read can meet
-              // a dropped index on every one of them: that StaleIndexException is the documented answer, not a failure. Any other error
-              // is: a retry that does not apply to it, a refusal that is not a stale index.
-              if (CauseChain.find(e, StaleIndexException.class) == null)
-                failures.add(e);
+              // A stale index too: the DDL below never rests, but the last attempt reads no key index it could take away
+              failures.add(e);
             }
         }));
       threads.forEach(Thread::start);
@@ -207,11 +305,12 @@ class CypherIndexReadDuringIndexDdlTest {
    * through {@code TypeIndex.getForQuery} and refuses such an index, with the {@link IndexException} a statement answers by planning
    * again.
    * <p>
-   * What the readers may do, besides answering exactly: fail with a stale-index error ({@link IndexException}, or the "re-plan the
-   * query" refusal an operator raises when its index is gone). That is a visible answer, which a caller retries. What they may never
-   * do is complete with another answer than the one the data holds.
+   * A read meets a stale-index error ({@link IndexException}, or the "re-plan the query" refusal an operator raises when its index is
+   * gone) only on its way: the statement is planned again (issue #14060), and its last attempt reads the labels without their key
+   * indexes (issue #15397), so every read answers, and answers exactly. What they may never do is complete with another answer than the
+   * one the data holds, or fail.
    */
-  // Regression: #14062
+  // Regression: #14062, #15397
   @Nested
   @Tag("slow")
   class ReadWhileIndexesAreCreatedAndDropped extends TestHelper {
@@ -267,7 +366,6 @@ class CypherIndexReadDuringIndexDdlTest {
 
       final AtomicBoolean stop = new AtomicBoolean();
       final AtomicInteger completed = new AtomicInteger();
-      final AtomicInteger refused = new AtomicInteger();
       final List<String> wrong = new CopyOnWriteArrayList<>();
       final List<Throwable> failures = new CopyOnWriteArrayList<>();
       final List<Thread> threads = new ArrayList<>();
@@ -286,10 +384,7 @@ class CypherIndexReadDuringIndexDdlTest {
               else
                 wrong.add("[" + reader.name() + "] expected " + reader.expected() + " but was " + rows);
             } catch (final Throwable e) {
-              if (isStaleIndexRefusal(e))
-                refused.incrementAndGet();
-              else
-                failures.add(e);
+              failures.add(e);
             }
         }, "reader-" + reader.name()));
       threads.forEach(Thread::start);
@@ -311,10 +406,10 @@ class CypherIndexReadDuringIndexDdlTest {
           thread.join();
       }
 
-      assertThat(wrong).as("completed reads that answered another way than the data holds, beside " + completed.get() + " exact ones and "
-          + refused.get() + " refused as stale").isEmpty();
+      assertThat(wrong).as("completed reads that answered another way than the data holds, beside " + completed.get() + " exact ones")
+          .isEmpty();
       if (!failures.isEmpty())
-        throw new AssertionError(failures.size() + " read(s) failed with something else than a stale index, beside " + completed.get()
+        throw new AssertionError(failures.size() + " read(s) failed, beside " + completed.get()
             + " exact ones, distinct: " + failures.stream().map(e -> e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage())
             .replace('\n', ' ')).distinct().limit(8).toList(), failures.getFirst());
       assertThat(completed.get()).as("the readers must have answered").isGreaterThan(0);
@@ -325,21 +420,6 @@ class CypherIndexReadDuringIndexDdlTest {
       rows.addAll(Collections.nCopies(firstCount, first));
       rows.addAll(Collections.nCopies(secondCount, second));
       return rows;
-    }
-
-    /**
-     * A read refused because its index is gone or changing: visible to the caller, who runs it again. Whatever form the refusal takes
-     * (the stale-index error, the "re-plan the query" an operator raises when its index is gone, the schema refusing a name that was
-     * just dropped): the statement of issue #14060 plans these again, and this test is about what a read that completes answers.
-     */
-    private static boolean isStaleIndexRefusal(final Throwable e) {
-      if (CauseChain.contains(e, IndexException.class))
-        return true;
-      for (Throwable cause = e; cause != null; cause = cause.getCause())
-        if (cause.getMessage() != null && (cause.getMessage().contains("re-plan the query")
-            || cause instanceof SchemaException && cause.getMessage().startsWith("Index with name")))
-          return true;
-      return false;
     }
   }
 

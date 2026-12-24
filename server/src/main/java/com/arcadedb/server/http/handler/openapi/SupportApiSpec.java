@@ -70,7 +70,13 @@ public class SupportApiSpec implements OpenApiContributor {
 
     openAPI.getComponents().addSchemas("SupportStatus", createStatusSchema());
     openAPI.getComponents().addSchemas("SupportRegisterRequest", createRegisterRequestSchema());
+    openAPI.getComponents().addSchemas("SupportConnectRequest", createConnectRequestSchema());
+    openAPI.getComponents().addSchemas("SupportConnectCode", createConnectCodeSchema());
+    openAPI.getComponents().addSchemas("SupportConnectStatus", createConnectStatusSchema());
+    openAPI.getComponents().addSchemas("SupportPeers", createPeersSchema());
     openAPI.getComponents().addSchemas("SupportPeerQueryRequest", createPeerQueryRequestSchema());
+    openAPI.getComponents().addSchemas("SupportPeerQueryNode", createPeerQueryNodeSchema());
+    openAPI.getComponents().addSchemas("SupportPeerQueryResult", createPeerQueryResultSchema());
     openAPI.getComponents().addSchemas("SupportPreviewRequest", createPreviewRequestSchema());
     openAPI.getComponents().addSchemas("SupportPreview", createPreviewSchema());
     openAPI.getComponents().addSchemas("SupportBundleRequest", createBundleRequestSchema());
@@ -78,6 +84,7 @@ public class SupportApiSpec implements OpenApiContributor {
     openAPI.getComponents().addSchemas("SupportCommentRequest", createCommentRequestSchema());
     openAPI.getComponents().addSchemas("SupportScreenshotRequest", createScreenshotSchema());
     openAPI.getComponents().addSchemas("SupportAnswerRequest", createAnswerSchema(false));
+    openAPI.getComponents().addSchemas("SupportAnswerItem", createAnswerSchema(true));
     openAPI.getComponents().addSchemas("SupportAnswersRequest", createAnswersSchema());
     openAPI.getComponents().addSchemas("SupportSetOpenRequest", createSetOpenRequestSchema());
     openAPI.getComponents().addSchemas("SupportAttachRequest", createAttachRequestSchema());
@@ -127,7 +134,7 @@ public class SupportApiSpec implements OpenApiContributor {
             + "Client key, or completes the blank fields of the one it already has. Answers {status: created|updated|unchanged, "
             + "installationId, name, filled, differs}. Restricted to the root user." + ERRORS);
     final ApiResponses responses = new ApiResponses();
-    responses.addApiResponse("200", SpecBuilders.emptyResponse("What the portal did with the installation"));
+    responses.addApiResponse("200", SpecBuilders.jsonResponse("What the portal did with the installation, as it answers", null));
     responses.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: only the root user may register"));
     responses.addApiResponse("409", SpecBuilders.errorResponse("The server is not registered, or the portal refused the identity "
         + "it reported"));
@@ -151,8 +158,9 @@ public class SupportApiSpec implements OpenApiContributor {
             + "until status is no longer 'pending' (every 2 seconds is plenty); `curl -s -u root:PASSWORD -X DELETE "
             + "http://localhost:2480/api/v1/server/support/connect` stops waiting (204). The optional body field 'label' (up to 60 "
             + "characters) names the key in the portal." + ERRORS);
+    post.setRequestBody(SpecBuilders.jsonBody("How to name the key", "SupportConnectRequest", false));
     final ApiResponses created = new ApiResponses();
-    created.addApiResponse("200", SpecBuilders.emptyResponse("The code to show: {userCode, verifyUrl, expiresIn}"));
+    created.addApiResponse("200", SpecBuilders.jsonResponse("The code to show", "SupportConnectCode"));
     created.addApiResponse("403", SpecBuilders.errorResponse("Forbidden: only the root user may connect"));
     created.addApiResponse("404", SpecBuilders.errorResponse("The portal cannot connect servers from Studio yet"));
     created.addApiResponse("409", SpecBuilders.errorResponse("A connection is already waiting (connect_in_progress), the registration "
@@ -165,7 +173,7 @@ public class SupportApiSpec implements OpenApiContributor {
         "{status: none|pending|connected|expired|denied|error|cancelled}; pending carries userCode, verifyUrl and expiresOn; "
             + "connected carries workspaceName and registration (the outcome of registering the installation); error carries "
             + "{error, message}. Restricted to the root user.");
-    get.setResponses(SpecBuilders.standardResponses("200", SpecBuilders.emptyResponse("The state of the last connection"), "403"));
+    get.setResponses(SpecBuilders.standardResponses("200", SpecBuilders.jsonResponse("The state of the last connection", "SupportConnectStatus"), "403"));
 
     final Operation delete = SpecBuilders.operation("cancelSupportConnect", TAG, "Stop waiting for the approval",
         "Ends the wait. A key that was already received stays registered. Restricted to the root user.");
@@ -182,7 +190,7 @@ public class SupportApiSpec implements OpenApiContributor {
     final Operation get = SpecBuilders.operation("getSupportPeers", TAG, "The other members of the cluster, by name",
         "{ha: boolean, peers: [name]}: the names Studio offers as targets of a support request. No addresses are returned. "
             + "Empty and ha=false when this server is not part of a cluster. Restricted to the root user.");
-    get.setResponses(SpecBuilders.standardResponses("200", SpecBuilders.emptyResponse("The peer names"), "403"));
+    get.setResponses(SpecBuilders.standardResponses("200", SpecBuilders.jsonResponse("The peer names", "SupportPeers"), "403"));
     final PathItem item = new PathItem();
     item.setGet(get);
     return item;
@@ -199,11 +207,70 @@ public class SupportApiSpec implements OpenApiContributor {
             + "the peer with the permissions of the calling user. At most 16 peers, 8 at a time, 35 seconds and 4 MB each; "
             + "SQL and OpenCypher only. Restricted to the root user." + ERRORS);
     post.setRequestBody(SpecBuilders.jsonBody("What to run and where", "SupportPeerQueryRequest", true));
-    post.setResponses(SpecBuilders.standardResponses("200", SpecBuilders.emptyResponse("The result of every node asked"), "400",
-        "403"));
+    post.setResponses(SpecBuilders.standardResponses("200",
+        SpecBuilders.jsonResponse("The result of every node asked", "SupportPeerQueryResult"), "400", "403"));
     final PathItem item = new PathItem();
     item.setPost(post);
     return item;
+  }
+
+  private Schema<?> createConnectRequestSchema() {
+    final Schema<Object> schema = SpecBuilders.object("The connection to start");
+    schema.addProperty("label", SpecBuilders.string("Name of the key in the portal, at most 60 characters, optional"));
+    return schema;
+  }
+
+  private Schema<?> createConnectCodeSchema() {
+    final Schema<Object> schema = SpecBuilders.object("The code to approve in the portal");
+    schema.addProperty("userCode", SpecBuilders.string("The code to compare with the one the portal shows"));
+    schema.addProperty("verifyUrl", SpecBuilders.string("The portal page where the code is approved"));
+    schema.addProperty("expiresIn", SpecBuilders.integer("Seconds before the code expires"));
+    schema.setRequired(List.of("userCode", "verifyUrl", "expiresIn"));
+    return schema;
+  }
+
+  private Schema<?> createConnectStatusSchema() {
+    final Schema<Object> error = SpecBuilders.object("Why the connection failed");
+    error.addProperty("error", SpecBuilders.string("The code of the failure"));
+    error.addProperty("message", SpecBuilders.string("The failure in words"));
+
+    final Schema<Object> schema = SpecBuilders.object("The state of the last connection to the portal");
+    schema.addProperty("status", SpecBuilders.string("none, pending, connected, expired, denied, error or cancelled"));
+    schema.addProperty("userCode", SpecBuilders.string("pending only: the code to approve"));
+    schema.addProperty("verifyUrl", SpecBuilders.string("pending only: the portal page where the code is approved"));
+    schema.addProperty("expiresOn", SpecBuilders.integer("pending only: when the code expires, in milliseconds since the epoch"));
+    schema.addProperty("workspaceName", SpecBuilders.string("The workspace the server was connected to"));
+    schema.addProperty("registration", SpecBuilders.freeFormObject("The outcome of registering the installation"));
+    schema.addProperty("error", error);
+    schema.setRequired(List.of("status"));
+    return schema;
+  }
+
+  private Schema<?> createPeersSchema() {
+    final Schema<Object> schema = SpecBuilders.object("The other members of the cluster");
+    schema.addProperty("ha", SpecBuilders.bool("Whether this server has other members of a cluster to ask"));
+    schema.addProperty("peers", SpecBuilders.arrayOf(SpecBuilders.string("Name of a node"), "The names, without addresses"));
+    schema.setRequired(List.of("ha", "peers"));
+    return schema;
+  }
+
+  private Schema<?> createPeerQueryNodeSchema() {
+    final Schema<Object> schema = SpecBuilders.object("What one node answered");
+    schema.addProperty("node", SpecBuilders.string("Name of the node"));
+    schema.addProperty("status", SpecBuilders.string("ok or failed"));
+    schema.addProperty("records", SpecBuilders.arrayOf(SpecBuilders.freeFormObject("A record"), "ok only: the records of the query"));
+    schema.addProperty("truncated", SpecBuilders.bool("ok only: whether the records were cut at the row limit"));
+    schema.addProperty("error", SpecBuilders.string("failed only: why the node has no records"));
+    schema.setRequired(List.of("node", "status"));
+    return schema;
+  }
+
+  private Schema<?> createPeerQueryResultSchema() {
+    final Schema<Object> schema = SpecBuilders.object("The query on every node asked");
+    schema.addProperty("ha", SpecBuilders.bool("Whether this server has other members of a cluster to ask"));
+    schema.addProperty("nodes", SpecBuilders.arrayOf(SpecBuilders.ref("SupportPeerQueryNode"), "One entry per node asked"));
+    schema.setRequired(List.of("ha", "nodes"));
+    return schema;
   }
 
   private Schema<?> createPeerQueryRequestSchema() {
@@ -212,6 +279,7 @@ public class SupportApiSpec implements OpenApiContributor {
     schema.addProperty("language", SpecBuilders.string("sql or opencypher"));
     schema.addProperty("statement", SpecBuilders.string("The statement (1 to 2000 characters)"));
     schema.addProperty("nodes", SpecBuilders.string("'all' or the name of one cluster node (default all)"));
+    schema.setRequired(List.of("database", "language", "statement"));
     return schema;
   }
 
@@ -361,7 +429,7 @@ public class SupportApiSpec implements OpenApiContributor {
     final Operation post = SpecBuilders.operation("attachToSupportIssue", TAG, "Send more files to a support issue",
         "Sends the files of a preview to an existing issue. Restricted to the root user." + ERRORS);
     post.addParametersItem(SpecBuilders.pathParam("number", "Issue number"));
-    post.setRequestBody(SpecBuilders.jsonBody("The preview to send", "SupportAttachRequest", true));
+    post.setRequestBody(SpecBuilders.jsonBody("What to send", "SupportAttachRequest", true));
     post.setResponses(portalResponses("200", SpecBuilders.jsonResponse("The attachments, as the portal answers", null)));
     final PathItem item = new PathItem();
     item.setPost(post);
@@ -448,18 +516,24 @@ public class SupportApiSpec implements OpenApiContributor {
     schema.addProperty("previewId", SpecBuilders.string("Preview whose files are attached, optional"));
     schema.addProperty("title", SpecBuilders.string("1 to 200 characters"));
     schema.addProperty("body", SpecBuilders.string("At most 20000 characters"));
-    schema.addProperty("severity", SpecBuilders.string("S1, S2, S3 or S4"));
+    schema.addProperty("severity", SpecBuilders.string("S1, S2, S3 or S4 (default S3)"));
     schema.addProperty("kind", SpecBuilders.string("bug, question, performance or other, optional"));
-    schema.setRequired(List.of("title", "severity"));
+    schema.addProperty("screenshots", createScreenshotIdsSchema("Ids of held screenshots (at most 5) to attach, optional"));
+    schema.setRequired(List.of("title"));
     return schema;
   }
 
   private Schema<?> createCommentRequestSchema() {
     final Schema<Object> schema = SpecBuilders.object("A reply");
     schema.addProperty("body", SpecBuilders.string("At most 20000 characters"));
-    schema.addProperty("screenshots", SpecBuilders.object("Ids of held screenshots (at most 5) the reply shows: they are attached to the issue first"));
+    schema.addProperty("screenshots", createScreenshotIdsSchema("Ids of held screenshots (at most 5) the reply shows: they are "
+        + "attached to the issue first"));
     schema.setRequired(List.of("body"));
     return schema;
+  }
+
+  private Schema<?> createScreenshotIdsSchema(final String description) {
+    return SpecBuilders.arrayOf(SpecBuilders.string("Id of a held screenshot"), description);
   }
 
   private Schema<?> createScreenshotSchema() {
@@ -474,9 +548,7 @@ public class SupportApiSpec implements OpenApiContributor {
     if (withRequestId)
       schema.addProperty("requestId", SpecBuilders.string("The request being answered (rq_ and 8 hex digits)"));
     schema.addProperty("outcome", SpecBuilders.string("answered, declined or failed"));
-    schema.addProperty("result", SpecBuilders.object("answered only: {columns: [{name, type}], rows: [[...]], truncated, masked: "
-        + "{cells: [[row, column]], columns: [name], mode: redact|hash}}. Masked values are replaced before they are sent; "
-        + "either result or text, not both"));
+    schema.addProperty("result", createAnswerResultSchema());
     schema.addProperty("text", SpecBuilders.string("answered only: pasted text instead of a result, at most 20000 characters"));
     schema.addProperty("reason", SpecBuilders.string("declined, or failed: why, at most 500 characters"));
     schema.addProperty("durationMs", SpecBuilders.integer("How long the query ran"));
@@ -484,9 +556,30 @@ public class SupportApiSpec implements OpenApiContributor {
     return schema;
   }
 
+  private Schema<?> createAnswerResultSchema() {
+    final Schema<Object> column = SpecBuilders.object("A column");
+    column.addProperty("name", SpecBuilders.string("Column name"));
+    column.addProperty("type", SpecBuilders.string("Type of the values"));
+
+    final Schema<Object> masked = SpecBuilders.object("What was masked");
+    masked.addProperty("cells", SpecBuilders.arrayOf(SpecBuilders.arrayOf(SpecBuilders.integer("Row, then column, from 0"), "[row, column]"),
+        "Cells masked one by one"));
+    masked.addProperty("columns", SpecBuilders.arrayOf(SpecBuilders.string("Column name"), "Columns masked whole"));
+    masked.addProperty("mode", SpecBuilders.string("redact or hash"));
+
+    final Schema<Object> schema = SpecBuilders.object("answered only: the rows of the query. Masked values are replaced before they are "
+        + "sent; either result or text, not both");
+    schema.addProperty("columns", SpecBuilders.arrayOf(column, "The columns, in the order of the values of a row"));
+    schema.addProperty("rows", SpecBuilders.arrayOf(SpecBuilders.arrayOf(SpecBuilders.anyValue("A value"), "The values of one row"),
+        "The rows"));
+    schema.addProperty("truncated", SpecBuilders.bool("Whether the query had more rows than are sent"));
+    schema.addProperty("masked", masked);
+    return schema;
+  }
+
   private Schema<?> createAnswersSchema() {
     final Schema<Object> schema = SpecBuilders.object("Several answers, written as one comment");
-    schema.addProperty("responses", SpecBuilders.object("A list of 1 to 20 answers, each as SupportAnswerRequest with its requestId"));
+    schema.addProperty("responses", SpecBuilders.arrayOf(SpecBuilders.ref("SupportAnswerItem"), "1 to 20 answers"));
     schema.setRequired(List.of("responses"));
     return schema;
   }
@@ -499,9 +592,9 @@ public class SupportApiSpec implements OpenApiContributor {
   }
 
   private Schema<?> createAttachRequestSchema() {
-    final Schema<Object> schema = SpecBuilders.object("The preview to send to the issue");
-    schema.addProperty("previewId", SpecBuilders.string("Identifier returned by the preview"));
-    schema.setRequired(List.of("previewId"));
+    final Schema<Object> schema = SpecBuilders.object("What to send to the issue: a preview, screenshots or both");
+    schema.addProperty("previewId", SpecBuilders.string("Identifier returned by the preview; optional with screenshots"));
+    schema.addProperty("screenshots", createScreenshotIdsSchema("Ids of held screenshots (at most 5); optional with a preview"));
     return schema;
   }
 }

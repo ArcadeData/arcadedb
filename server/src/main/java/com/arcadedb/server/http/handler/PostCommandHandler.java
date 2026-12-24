@@ -364,8 +364,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // The text as it came, for the log and the running query (the script gets its closing semicolon below)
     final String originalCommand = command;
 
-    if ("sqlScript".equalsIgnoreCase(language) && !command.endsWith(";"))
+    if ("sqlScript".equalsIgnoreCase(language) && !command.endsWith(";")) {
       command += ";";
+      // What the engine compiles from now on: a refusal of this script names it, and it is still the caller's script (issue #15765)
+      exchange.putAttachment(ENGINE_COMMAND_TEXT, command);
+    }
 
     if ("detailed".equalsIgnoreCase(profileExecution))
       paramMap.put("$profileExecution", true);

@@ -313,6 +313,53 @@ class OptimizerFailureTest extends TestHelper {
     }).isSameAs(FAILURE);
   }
 
+  /**
+   * A run of MATCH clauses with a part of its pattern that holds no node of the input rows is the optimizer's (#15778), as a run whose
+   * every part holds one: what the optimizer throws on it, planning it or running its plan, reaches the user, and the steps do not
+   * answer instead. So does a run with no node of the input rows at all.
+   */
+  @Test
+  void aFailureOnASegmentWithAFreePartReachesTheUser() {
+    final long before = OptimizerFailures.getCount();
+    for (final String query : List.of(//
+        "UNWIND ['Alice'] AS n MATCH (p:Person {name: n}) RETURN p.name",//
+        "MATCH (q:Person {name: 'Bob'}) WITH q MATCH (q)-[:KNOWS]->(r), (p:Person {name: q.name}) RETURN p.name",//
+        "WITH 1 AS x MATCH (p:Person) RETURN p.name")) {
+      final List<Integer> planned = new ArrayList<>();
+      final CypherExecutionPlanner failingWhilePlanning = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(),
+          evaluator(), query) {
+        @Override
+        protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+          planned.add(segment.firstClause());
+          if (segment.firstClause() > 0)
+            throw FAILURE;
+          return super.optimizeSegment(segment);
+        }
+      };
+      assertThatThrownBy(() -> failingWhilePlanning.createExecutionPlan(database.getConfiguration())).as(query).isSameAs(FAILURE);
+      assertThat(planned).as(query).isNotEmpty();
+
+      final CypherExecutionPlan failingWhileRunning = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(),
+          evaluator(), query) {
+        @Override
+        protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
+          final PhysicalPlan real = super.optimizeSegment(segment);
+          if (segment.firstClause() == 0)
+            return real;
+          return new PhysicalPlan(real.getLogicalPlan(), real.getAnchor(), new FailingOperator(), 0, 0);
+        }
+      }.createExecutionPlan(database.getConfiguration());
+      assertThatThrownBy(() -> {
+        try (final ResultSet result = failingWhileRunning.execute()) {
+          while (result.hasNext())
+            result.next();
+        }
+      }).as(query).isSameAs(FAILURE);
+    }
+    assertThat(OptimizerFailures.getCount()).isEqualTo(before);
+    assertThat(warnings).isEmpty();
+  }
+
   /** A run the optimizer declines is not a failure: it keeps its steps, beside the runs the optimizer planned. */
   @Test
   void aDeclinedRunOfMatchClausesKeepsItsSteps() {
@@ -336,7 +383,9 @@ class OptimizerFailureTest extends TestHelper {
   /** A run its route keeps on the steps is never given to the optimizer, so the optimizer cannot fail on it. */
   @Test
   void aRunOfMatchClausesTheStepsKeepNeverReachesTheOptimizer() {
-    final String query = "UNWIND ['Alice'] AS name MATCH (p:Person {name: name}) RETURN p.name";
+    // a CALL before the run, whose bindings a segment does not model (a MATCH that looks a node up by a value of the row is planned
+    // by the optimizer since #15778)
+    final String query = "CALL { RETURN 'Alice' AS name } MATCH (p:Person {name: name}) RETURN p.name";
     final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, parse(query), Map.of(), evaluator(), query) {
       @Override
       protected PhysicalPlan optimizeSegment(final MatchSegment segment) {

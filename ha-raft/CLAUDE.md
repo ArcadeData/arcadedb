@@ -44,6 +44,23 @@ A drop followed by a create of the same name leaves the log with two incarnation
 - **It is read under the install gate.** An entry that waited for an install of its database reads the boundary that install recorded; read before the wait, it would miss it.
 - **A restore (`forceSnapshot`) records no boundary** (`createdDatabase` leaves it out): the entries older than a restore are still replayed over the restored copy, and a replayed restore reinstalls it from the leader unless the persisted position says a previous session did (#7143). Whether those older entries should be skipped too is not settled here.
 
+## A database closed for idleness is still held by this node (#15621)
+
+`arcadedb.server.databaseIdleTimeout` and `arcadedb.server.maxOpenDatabases` close replicated databases too, each node on its own clock: nothing goes into the log, no peer is told, and the apply of the next entry reopens the copy through `databaseFor()`. So "not in the registry" has three meanings now, and `ArcadeDBServer.existsDatabase` / `getDatabaseNames` tell none of them apart:
+
+- **closed for idleness**: in service. Every entry for it has reopened it, so it is no more behind than an open copy;
+- **closed by an operator, restored or dropped** (`isDatabaseHeld`): out of service on purpose;
+- **on disk and never opened since the start** (`databaseLoadAtStartup=false`).
+
+**Anything that answers a peer, or decides what this node holds, asks `isDatabaseOpenOrIdle` / `getOpenOrIdleDatabaseNames`.** The one that hurts is the leader's 404: a follower that resyncs takes it for "the cluster does not hold this database" and marks its own closed copy unverified, which locks it out of that follower (#8589). `existsDatabase` stays right only where the question is whether an instance is open now (the installer's close and swap, the alerts and statistics that must not open a database to report on it).
+
+`IdleDatabaseClose` closes under the database's `InstallApplyGate`, the lock the apply thread holds for a whole entry and an install for its whole run, and only tries it. The order is gate first, `databasesLock` inside it, as on the apply path. Two things a new feature owes it:
+
+- state of a database that lives in memory only, or that a check of the open databases has to lift (a quarantine, a held configuration, a schema change delivered in part), goes into `mustStayOpen`;
+- work that uses a database for long and moves no activity count (shipping or hashing its files) takes `DatabaseIdleCloser.keepOpen` before it resolves the database.
+
+The reopen runs on the apply thread, so every database of the node waits for it: `arcadedb.ha.apply.database_reopen` is that time.
+
 ## `RaftHAServer.getLastAppliedIndex()` does not read ArcadeDB's counter
 
 It reads Ratis: `division.getInfo().getLastAppliedIndex()` -> `StateMachineUpdater.appliedIndex`, which Ratis seeds from `getLatestSnapshot().getIndex()` (in its constructor, and again in `reload()` right *after* `reinitialize()` returns). `ArcadeStateMachine.lastAppliedIndex`, the `AtomicLong`, feeds `takeSnapshot()` and the phase-2 replay floor and is **not** on that path.
@@ -124,6 +141,13 @@ window - `raft.stopCapabilityMonitor()` before the mutation, `raft.startCapabili
 `Issue6191FollowerForwardLoopIT`, `VerifyFanOutGuardIT` and `Issue6267AmbiguousAddressVisibilityIT` do. The
 fixture's server list declares placeholder HTTP ports (`2480 + i`), so an entry patched to a different bound port is not
 "in force" and can be learnt over.
+
+## A targeted leadership transfer deposes the leader even when the target cannot win (#15637)
+
+Ratis sends the target `StartLeaderElection`, the target raises its term, and the first reply carrying that term makes the old leader a follower. If the target then collects no majority, nothing gives the leadership back: the cluster waits on election timers, and a target that receives but cannot send keeps answering the other candidates with its higher term, which fails their elections too. Two things keep a transfer away from such a target:
+
+- **A named target is screened like a picked one.** `RaftHAServer.transferLeadership(String, long)` (the HTTP endpoint with a `peerId`, the Java API, `stepDown()`, the wedged-follower escalation, the bootstrap election) goes through `RaftClusterManager.transferLeadershipToNamedPeer`, which waits up to 3 s for the target to be in `followerContactPeers()` and otherwise throws `LeadershipTransferTargetUnreachableException` (HTTP 503) with nothing sent. The unscreened `RaftClusterManager.transferLeadership(String, long)` is for the candidate loop of the no-target `transferLeadership(long, boolean)`, whose peers `selectStepDownTargets` screened: that loop, not the named path, is what `/cluster/leave`, the shutdown hand-off and a leader replacing a database use.
+- **A node that does not lead rebuilds its channel to a peer whose address was replaced** (`StalePeerChannelDetector`, from the health tick). A follower uses its outbound Raft channels only to ask for votes, so nothing else notices that they point at the old address of every pod a rolling restart recreated after it. The leader's view of the target says nothing about this: it is the target's outbound side. The detector follows the JVM's name cache, so a transfer sent within that TTL of the restart can still meet a stale channel. The 503 above does not cover that window: the screen asks whether the leader reaches the target, so it passes, the transfer is sent and it can still cost the cluster its leader until the election timers settle it.
 
 ## Anything that commits must hold the WRAPPED database instance, not the inner one
 

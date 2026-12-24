@@ -99,15 +99,47 @@ class CypherPlanningObserverTest extends TestHelper {
   @Test
   void hearsTheRouteOfEachRunOfMatchClauses() {
     rows("MATCH (a:A) WITH a MATCH (a)-[:R]->(b) WITH b UNWIND [1] AS x MATCH (c:A) RETURN b, c");
-    assertThat(events).containsExactly("segment 0:null:null", "segment 2:null:null", "segment 5:MATCH_WITHOUT_BOUND_NODE:null",
-        "routed:null:null:true");
+    assertThat(events).containsExactly("segment 0:null:null", "segment 2:null:null", "segment 5:null:null", "routed:null:null:true");
   }
 
   /** None of its runs planned, the statement keeps the gate's route. */
   @Test
   void aStatementWithNoRunPlannedKeepsTheGateRoute() {
-    rows("UNWIND [1] AS x MATCH (c:A) RETURN c");
-    assertThat(events).containsExactly("segment 1:MATCH_WITHOUT_BOUND_NODE:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+    rows("UNWIND [1] AS x MATCH (c:A)-[:R]->(d), (c:B) RETURN d");
+    assertThat(events).containsExactly("segment 1:null:UNREPRESENTABLE_LABEL_SET", "routed:MATCH_AFTER_NON_MATCH:null:false");
+  }
+
+  /** A range the input row bounds on a property an ordered index covers keeps the steps, which read it in the index (#15778). */
+  @Test
+  void aRangeFromTheInputRowNamesItsRoute() {
+    database.command("sql", "CREATE PROPERTY A.id INTEGER");
+    database.command("sql", "CREATE INDEX ON A (id) NOTUNIQUE");
+    rows("UNWIND [0, 1] AS x MATCH (c:A) WHERE c.id > x RETURN c");
+    assertThat(events).containsExactly("segment 1:RANGE_FROM_THE_INPUT_ROW:null", "routed:MATCH_AFTER_NON_MATCH:null:false");
+
+    // without an ordered index the bound is a filter of the optimizer's join
+    events.clear();
+    rows("UNWIND [0, 1] AS x MATCH (c:B) WHERE c.id > x RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+  }
+
+  /**
+   * A part with no node of the input rows whose predicate may answer differently each time keeps the steps, which evaluate it once per
+   * candidate of each input row (#15778). A value computed from the row is evaluated once per row by the join.
+   */
+  @Test
+  void aFreePartWithAPredicateThatMayAnswerDifferentlyNamesTheDecline() {
+    rows("UNWIND [1, 2] AS x MATCH (c:A) WHERE c.id = toInteger(rand() * 3) RETURN c");
+    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART",
+        "routed:MATCH_AFTER_NON_MATCH:null:false");
+
+    events.clear();
+    rows("UNWIND [1, 2] AS x MATCH (c:A {id: toInteger(x)}) RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
+
+    events.clear();
+    rows("UNWIND [1, 2] AS x MATCH (c:A {id: x}) WHERE c.id = x RETURN c");
+    assertThat(events).containsExactly("segment 1:null:null", "routed:null:null:true");
   }
 
   @Test
