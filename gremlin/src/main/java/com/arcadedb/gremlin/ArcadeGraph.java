@@ -211,6 +211,8 @@ public class ArcadeGraph implements Graph, Closeable {
    */
   public static ArcadeGraph openForImport(final BasicDatabase database, final boolean inCallerTransaction,
       final UnaryOperator<Object> importedValue) {
+    // AS open() AND openInCallerTransaction() BUILD THEIRS: A GRAPH IN ITS CALLER'S TRANSACTION DECLARES NO TRANSACTION SUPPORT AND
+    // LEAVES THE DATABASE TO ITS CALLER ON close()
     return new ArcadeGraph(database, inCallerTransaction, new ArcadeGraphFeatures(!inCallerTransaction), importedValue);
   }
 

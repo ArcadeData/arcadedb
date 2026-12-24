@@ -531,8 +531,9 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    * {@code "@cat": "d"} that {@code toMap(true)} writes next to it, so a map the user stored with an {@code @type} key keeps it and
    * stays a map. The type must be one the target had before the import (a missing one was already made a plain map, and a label of
    * the file is no document type) and one an embedded document can be of: a map naming a vertex or an edge type, which no export
-   * writes, is left as it is rather than failing the import. A map with only an {@code @type} at a property value is still the
-   * engine's to convert.
+   * writes, is left as it is rather than failing the import, and so is a map the engine refuses to load as a document of the type
+   * (a property holding a map whose {@code @type} names no document type of the target, for one). A map with only an
+   * {@code @type} at a property value is still the engine's to convert.
    * <p>
    * The document is loaded as the JSONL import loads an exported record, so a property whose name starts with {@code @} comes back
    * with it.
@@ -565,9 +566,16 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         if (!"@type".equals(name) && !"@cat".equals(name))
           properties.put(name, entry.getValue());
       }
-      final MutableDocument document = database.newEmbeddedDocument(null, typeName);
-      ValueTypeHints.loadExportedProperties(document, properties);
-      return document;
+      try {
+        final MutableDocument document = database.newEmbeddedDocument(null, typeName);
+        ValueTypeHints.loadExportedProperties(document, properties);
+        return document;
+      } catch (final RuntimeException e) {
+        // THE ENGINE REFUSES ONE OF THE PROPERTIES, WHICH IT CONVERTS AS IT SETS THEM: A MAP WITH AN "@type" THAT NAMES NO DOCUMENT
+        // TYPE OF THE TARGET, A VALUE THE DECLARATION OF THE TYPE CANNOT TAKE. NO EXPORT WRITES SUCH A DOCUMENT, SO THE MAP STAYS THE
+        // MAP IT WAS STORED AS BEFORE THE DOCUMENTS WERE BUILT HERE, AND THE IMPORT GOES ON AS IT DID
+        return result;
+      }
     }
 
     if (value instanceof Collection<?> collection) {

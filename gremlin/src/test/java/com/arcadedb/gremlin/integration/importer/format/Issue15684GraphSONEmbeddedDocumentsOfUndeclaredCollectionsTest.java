@@ -171,6 +171,38 @@ class Issue15684GraphSONEmbeddedDocumentsOfUndeclaredCollectionsTest {
     }
   }
 
+  /**
+   * The engine converts the properties of a document as they are set: one it refuses (a map whose {@code @type} names a type the
+   * target lacks, or a vertex type) leaves the element the map it was, and the import goes on.
+   */
+  @Test
+  void anElementTheEngineRefusesAsADocumentStaysAMap() throws Exception {
+    final String missing = list(document("Emb", "\"payload\"," + typedMap("\"z\"," + int32(1) + ",\"@type\",\"UserTag\"")));
+    final String vertexType = list(document("Emb", "\"payload\"," + typedMap("\"z\"," + int32(1) + ",\"@type\",\"V1\"")));
+    final String fine = list(document("Emb", "\"x\"," + int32(3)));
+    final String properties = property("missing", missing) + "," + property("vertexType", vertexType) + "," + property("l", fine);
+
+    // BOTH PATHS: THE STRING IDS OF ANOTHER PRODUCER, AND THE RIDS THE TINKERPOP READER TAKES
+    for (final String id : List.of("a", "#1:0")) {
+      Files.writeString(HAND_WRITTEN.toPath(),
+          "{\"id\":\"" + id + "\",\"label\":\"V1\",\"properties\":{\"name\":[{\"id\":\"a-name\",\"value\":\"a\"}]," + properties + "}}\n",
+          StandardCharsets.UTF_8);
+      FileUtils.deleteRecursively(new File(TARGET_PATH));
+      try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+        createDocumentTypes(target);
+        target.command("sql", "CREATE VERTEX TYPE V1");
+        target.command("sql", "IMPORT DATABASE file://" + HAND_WRITTEN.getAbsolutePath());
+
+        final Vertex a = vertex(target, "a");
+        assertThat(a.get("missing")).as(id)
+            .isEqualTo(List.of(Map.of("@type", "Emb", "@cat", "d", "payload", Map.of("@type", "UserTag", "z", 1))));
+        assertThat(a.get("vertexType")).as(id)
+            .isEqualTo(List.of(Map.of("@type", "Emb", "@cat", "d", "payload", Map.of("@type", "V1", "z", 1))));
+        assertThat(plain(a.get("l"))).as(id).isEqualTo(List.of(Map.of(TYPE, "Emb", "x", 3)));
+      }
+    }
+  }
+
   /** A map naming a type no embedded document can be of is not one the export wrote: it stays the map it is. */
   @Test
   void aMapNamingAVertexTypeOrATypeOfTheImportStaysAMap() {
