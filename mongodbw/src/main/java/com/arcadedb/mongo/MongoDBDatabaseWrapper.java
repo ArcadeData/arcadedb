@@ -567,7 +567,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
     try {
-      final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap, false);
+      final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap, null);
 
       final List<Document> result = new ArrayList<>();
       stream.forEach(document -> {
@@ -633,12 +633,17 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * library, in the segments between them. The stages that are run here were validated by {@link #validateStages} before the first
    * document was read, or by the library when it parsed the pipeline.
    *
-   * @param whole        the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
-   * @param libraryMatch whether the {@code $match} and the {@code $sort} stages are left to the library: in the pipeline of a
-   *                     {@code $lookup}, whose queries were prepared for the library's matcher (see {@link MongoFilter#boundPipeline})
+   * @param whole     the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
+   * @param variables the variables of the {@code $lookup} whose pipeline this is, by the name of their field, or null for a pipeline
+   *                  that is not one of a {@code $lookup}. In such a pipeline the {@code $match} and the {@code $sort} stages are left
+   *                  to the library, whose matcher their queries were prepared for (see {@link MongoFilter#boundPipeline}). The
+   *                  variables are fields of the documents, where the library's expressions read them: a stage that answers
+   *                  documents of its own (an inclusion, a group, a new root) is given them back, for the stages after it
    */
   private Stream<Document> runPipeline(final Stream<Document> input, final List<Document> pipeline, final Aggregation whole,
-      final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap, final boolean libraryMatch) {
+      final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap, final Document variables) {
+    final boolean libraryMatch = variables != null;
+    final boolean bound = variables != null && !variables.isEmpty();
     Stream<Document> stream = input;
     List<Document> segment = new ArrayList<>();
     // whether a stage was run here: the library then runs what is left of the pipeline, and no longer the whole of it
@@ -676,8 +681,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           // a mutable list, as the library answers: its bytes are counted with the answer, the one document that holds it
           final List<Document> answered = new ArrayList<>();
           // the branches share the documents: no stage changes the ones it reads (an $addFields copies what it writes into)
-          runPipeline(held.stream(), stages, null, collection, oplog, heap, libraryMatch).forEach(document -> {
-            answered.add(document);
+          runPipeline(held.stream(), stages, null, collection, oplog, heap, variables).forEach(document -> {
+            // the variables of a lookup are no fields of the documents a branch answers
+            answered.add(bound ? withoutVariables(document, variables) : document);
             heap.check(answered.size());
           });
           answer.put(branch.getKey(), answered);
@@ -691,7 +697,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final Document group = new Document("_id", stage.get("$sortByCount")).append("count", new Document("$sum", 1));
         final Document order = new Document("count", -1).append("_id", 1);
         stream = runPipeline(stream, List.of(new Document("$group", group), new Document("$sort", order)), null, collection, oplog, heap,
-            libraryMatch);
+            variables);
       } else if (groupOf(stage) instanceof MongoGroupStage group) {
         stream = runSegment(segment, stream, collection, oplog);
         segment = new ArrayList<>();
@@ -708,6 +714,12 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           stream = sortedBy(heldBy(stream, heap), new MongoSortOrder(sort));
         } else
           segment.add(stage);
+      }
+      if (bound) {
+        // every stage on its own, so that the next one reads the variables whatever this one answered
+        stream = runSegment(segment, stream, collection, oplog).map(document -> withVariables(document, variables));
+        segment = new ArrayList<>();
+        split = true;
       }
     }
     return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
@@ -780,17 +792,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final OperationHeapLimit held = heap.child("MongoDB aggregation");
     final Stream<Document> input = from.queryAllAsStream();
     try {
-      final Stream<Document> bound = variables.isEmpty() ? input : input.map(document -> {
-        final Document withVariables = document.clone();
-        withVariables.putAll(variables);
-        return withVariables;
-      });
+      final Stream<Document> bound = variables.isEmpty() ? input : input.map(document -> withVariables(document, variables));
       final List<Document> result = new ArrayList<>();
-      runPipeline(bound, stages, null, from, oplog, held, true).forEach(document -> {
-        for (final String variable : variables.keySet())
-          document.remove(variable);
-        result.add(document);
-      });
+      runPipeline(bound, stages, null, from, oplog, held, variables).forEach(document -> result.add(withoutVariables(document, variables)));
       return result;
     } catch (final MongoServerError e) {
       throw planExecutorError(e);
@@ -798,6 +802,36 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       held.release();
       input.close();
     }
+  }
+
+  /**
+   * {@code document} with the variables of a {@code $lookup} as fields: a copy, unless it holds them all. A field of that name with
+   * another value is the variable of another join (a document that a variable of a nested {@code $lookup} holds): it is replaced.
+   */
+  private static Document withVariables(final Document document, final Document variables) {
+    Document result = document;
+    for (final Map.Entry<String, Object> variable : variables.entrySet())
+      if (document.get(variable.getKey()) != variable.getValue()) { // NOPMD: identity, the document one join binds a variable in
+        if (result == document) // NOPMD: identity, the document is copied once
+          result = document.clone();
+        result.put(variable.getKey(), variable.getValue());
+      }
+    return result;
+  }
+
+  /**
+   * {@code document} without the variables of a {@code $lookup}: a copy, unless it holds none. The document is not changed: it may be
+   * one that a stage still reads, as when the pipeline answers the document a variable holds.
+   */
+  private static Document withoutVariables(final Document document, final Document variables) {
+    Document result = document;
+    for (final String variable : variables.keySet())
+      if (document.containsKey(variable)) {
+        if (result == document) // NOPMD: identity, the document is copied once
+          result = document.clone();
+        result.remove(variable);
+      }
+    return result;
   }
 
   /**

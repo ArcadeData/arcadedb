@@ -84,6 +84,19 @@ class MongoExpressionTest {
   }
 
   @Test
+  void aDocumentWrittenAmongTheArgumentsOfAnOperatorHoldsNoMissingField() {
+    final Document written = new Document("a", "$nope").append("s", "$s").append("deep", new Document("b", "$nope").append("t", "$t"));
+
+    assertThat(evaluate(new Document("$cond", list(true, written, new Document())))).isEqualTo(
+        new Document("s", "$t").append("deep", new Document("t", 9)));
+    assertThat(evaluate(new Document("$cond", list(false, 1, new Document("a", "$nope"))))).isEqualTo(new Document());
+    assertThat(evaluate(new Document("$mergeObjects", list(written, new Document("$arrayElemAt", list("$docs", 0)))))).isEqualTo(
+        new Document("s", "$t").append("deep", new Document("t", 9)).append("k", "$t").append("n", 1));
+    // a value of the data is answered as it is: the same instance, only read
+    assertThat(evaluate(new Document("$cond", list(true, "$foo", new Document())))).isSameAs(DATA.get("foo"));
+  }
+
+  @Test
   void theRootIsTheDocumentOfTheStage() {
     assertThat(evaluate("$$ROOT")).isEqualTo(DATA);
     assertThat(evaluate(new Document("$mergeObjects", list("$$ROOT", new Document("extra", "$$ROOT.t"))))).isEqualTo(

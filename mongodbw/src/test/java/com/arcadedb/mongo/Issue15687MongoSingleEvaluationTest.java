@@ -187,6 +187,29 @@ class Issue15687MongoSingleEvaluationTest extends BaseMongoServerTest {
         "{$project: {_id: 0, o: 1}}")).containsExactly(Document.parse("{o: [{in: [{got: 3}], got: '$t'}]}"));
   }
 
+  /** The library keeps the variables in the documents, and lost them at the first stage that answers documents of its own. */
+  @Test
+  void aVariableOfALookupIsReadAfterAStageThatAnswersDocumentsOfItsOwn() {
+    final String lookup = "{$lookup: {from: 'other', let: {v: '$s'}, pipeline: [%s, {$addFields: {got: '$$v'}}], as: 'o'}}";
+    final String[][] cases = {//
+        { "{$project: {k: 1}}", "{_id: 7, k: '$t', got: '$t'}" },//
+        { "{$group: {_id: null, n: {$sum: 1}}}", "{_id: null, n: 1, got: '$t'}" },//
+        { "{$count: 'n'}", "{n: 1, got: '$t'}" },//
+        { "{$replaceRoot: {newRoot: {a: '$t'}}}", "{a: 3, got: '$t'}" },//
+        { "{$sortByCount: '$k'}", "{_id: '$t', count: 1, got: '$t'}" },//
+        // the documents a branch answers hold no variable
+        { "{$facet: {f: [{$limit: 1}]}}", "{f: [{_id: 7, k: '$t', t: 3}], got: '$t'}" } };
+    for (final String[] stage : cases)
+      assertThat(run(ONE, lookup.formatted(stage[0]), "{$project: {_id: 0, o: 1}}")).as(stage[0]).containsExactly(
+          new Document("o", List.of(Document.parse(stage[1]))));
+
+    // the pipeline of a nested lookup answers the document its variable holds, which is the one the outer pipeline still reads
+    assertThat(run(ONE, "{$lookup: {from: 'other', let: {v: '$s'}, pipeline: [{$lookup: {from: 'other', let: {v: '$$ROOT'}, "
+        + "pipeline: [{$replaceRoot: {newRoot: '$$v'}}, {$addFields: {inner: '$$v.k'}}, {$project: {_id: 1, inner: 1}}], as: 'in'}}, "
+        + "{$project: {_id: 0, in: 1, got: '$$v'}}], as: 'o'}}", "{$project: {_id: 0, o: 1}}")).containsExactly(
+        Document.parse("{o: [{in: [{_id: 7, inner: '$t'}], got: '$t'}]}"));
+  }
+
   @Test
   void aMatchExpressionThatAnswersADocumentIsTrue() {
     assertThat(run("{$match: {$expr: {$arrayElemAt: ['$docs', 0]}}}", "{$project: {_id: 1}}")).containsExactly(Document.parse("{_id: 1}"),
@@ -204,6 +227,11 @@ class Issue15687MongoSingleEvaluationTest extends BaseMongoServerTest {
   void aMissingValueIsStillLeftOut() {
     assertThat(run(ONE, "{$project: {x: '$nope', y: {$arrayElemAt: ['$docs', 5]}, z: {a: '$t', b: '$nope'}, n: null}}")).containsExactly(
         Document.parse("{_id: 1, z: {a: 9}, n: null}"));
+    // a document written among the arguments of an operator
+    assertThat(run(ONE, "{$project: {_id: 0, x: {$cond: [true, {a: '$nope', b: '$t', c: {d: '$nope'}}, {}]}, y: {$cond: [false, 1, {a: '$nope'}]}}}"))
+        .containsExactly(Document.parse("{x: {b: 9, c: {}}, y: {}}"));
+    assertThat(run(ONE, "{$replaceRoot: {newRoot: {$mergeObjects: [{a: '$nope', s: '$s'}, {$arrayElemAt: ['$docs', 0]}]}}}")).containsExactly(
+        Document.parse("{s: '$t', k: '$t', n: 1}"));
     assertThat(run(ONE, "{$addFields: {t: '$nope', x: '$nope'}}", "{$project: {docs: 0, sub: 0}}")).containsExactly(
         Document.parse("{_id: 1, s: '$t'}"));
     assertThat(run(ONE, "{$group: {_id: '$nope', all: {$push: '$nope'}, first: {$first: '$nope'}}}")).containsExactly(
