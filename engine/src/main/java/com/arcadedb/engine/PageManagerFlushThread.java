@@ -1031,17 +1031,21 @@ public class PageManagerFlushThread extends Thread {
                     // (issue #6440), mirroring removePagesOfFileFromBatch's existing policy for the same cause.
                     LogManager.instance().log(this, Level.WARNING, "Error on flushing page '%s' to disk", e2, page);
                     ackWalFileOfAbandonedPage(page);
-                  } catch (final IOException e2) {
-                    // Double fault: the retry failed too (a fresh interrupt broke the I/O-slot spin, or the disk
-                    // genuinely errored). Do NOT let it escape and abort the batch: the remaining pages must
-                    // still be flushed and released from pageIndex or the database close would hang. This page's
-                    // WAL entry was never acked (notifyPageFlushed not reached), so it is recovered from the WAL.
+                  } catch (final IOException | RuntimeException e2) {
+                    // Double fault: the retry failed too (a fresh interrupt broke the I/O-slot spin, the disk genuinely
+                    // errored, or an unchecked failure no sibling clause of this block contains, issue #15912). Do NOT let it
+                    // escape and abort the batch: the remaining pages must still be flushed and released from pageIndex
+                    // or the database close would hang. This page's WAL entry was never acked (notifyPageFlushed not reached), so it is recovered from the WAL.
                     LogManager.instance().log(this, Level.SEVERE,
                         "Error on flushing page '%s' to disk after interrupt, the page will be recovered from the WAL on restart",
                         e2, page);
                     registerFailedFlush(page);
                     // A re-interrupt set the flag again: clear it so the rest of the batch can reach the disk.
                     Thread.interrupted();
+                  } catch (final Error e2) {
+                    // Same as an Error of the first attempt, below
+                    keepIndexed = !tryRegisterFailedFlush(page);
+                    throw e2;
                   }
                 } catch (final DatabaseMetadataException e) {
                   // FILE DELETED, CONTINUE WITH THE NEXT PAGES. Unlike a genuine I/O failure, there is nothing
@@ -1080,11 +1084,7 @@ public class PageManagerFlushThread extends Thread {
                   // the index unwritten, so once the read cache evicted it the next read - and the next commit's version
                   // probe - got the stale file image, and that commit silently overwrote this one. Kept readable instead:
                   // as a failed flush when that can be recorded, and in the index when even that fails.
-                  try {
-                    registerFailedFlush(page);
-                  } catch (final Throwable registration) {
-                    keepIndexed = true;
-                  }
+                  keepIndexed = !tryRegisterFailedFlush(page);
                   throw e;
                 } finally {
                   // Remove from index AFTER flushing: the page is now on disk and will be
@@ -1581,23 +1581,16 @@ public class PageManagerFlushThread extends Thread {
               LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e2, page);
               registerFailedFlush(page);
               Thread.interrupted();
+            } catch (final Throwable e2) {
+              // No sibling clause of this block contains it (issue #15912)
+              containUnexpectedFailure(page, e2, outcome);
+              Thread.interrupted();
             }
           } catch (final IOException e) {
             LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e, page);
             registerFailedFlush(page);
           } catch (final Throwable e) {
-            // ONE PAGE'S UNEXPECTED FAILURE MUST NOT ABANDON THE REST OF THE BACKLOG (review of #6223). Letting
-            // it escape this loop left every page after it in the batch without the finally below: still in
-            // pageIndex, so this database's pending count stays above zero and the next close waits out the
-            // whole flushAllPagesTimeout before giving up. Contained like the I/O failures above - the page is
-            // recovered from the WAL, its ack was never given - and re-raised once the backlog is drained, so
-            // the caller still learns that the resume failed.
-            if (outcome.unexpected == null)
-              outcome.unexpected = e;
-            LogManager.instance().log(this, Level.SEVERE,
-                "Unexpected error on flushing deferred page '%s' to disk, the page will be recovered from the WAL on restart",
-                e, page);
-            registerFailedFlush(page);
+            containUnexpectedFailure(page, e, outcome);
           } finally {
             // The page leaves the deferred backlog (flushed to disk), so release its reserved RAM (issue #4728).
             addDeferredRAM(database, -page.getPhysicalSize());
@@ -1607,6 +1600,21 @@ public class PageManagerFlushThread extends Thread {
         }
       }
     }
+  }
+
+  /**
+   * ONE PAGE'S UNEXPECTED FAILURE MUST NOT ABANDON THE REST OF THE BACKLOG (review of #6223). Letting it escape the loop of
+   * {@link #writeDeferredBatches} left every page after it in {@code pageIndex}, so the database's pending count stayed above
+   * zero and the next close waited out the whole flushAllPagesTimeout before giving up. Contained like an I/O failure - the
+   * page is recovered from the WAL, its ack was never given - and re-raised once the backlog is drained, so the caller still
+   * learns that the resume failed.
+   */
+  private void containUnexpectedFailure(final MutablePage page, final Throwable e, final ResumeOutcome outcome) {
+    if (outcome.unexpected == null)
+      outcome.unexpected = e;
+    LogManager.instance().log(this, Level.SEVERE,
+        "Unexpected error on flushing deferred page '%s' to disk, the page will be recovered from the WAL on restart", e, page);
+    registerFailedFlush(page);
   }
 
   public boolean isSuspended(final Database database) {
@@ -1936,6 +1944,16 @@ public class PageManagerFlushThread extends Thread {
     if (page != null)
       return new CachedPage(page, true);
     return null;
+  }
+
+  /** @return {@code false} when even the registration failed (a starved heap): the page must then stay in {@link #pageIndex} */
+  private boolean tryRegisterFailedFlush(final MutablePage page) {
+    try {
+      registerFailedFlush(page);
+      return true;
+    } catch (final Throwable registration) {
+      return false;
+    }
   }
 
   /**
