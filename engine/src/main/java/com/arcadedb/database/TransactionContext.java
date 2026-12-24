@@ -2116,9 +2116,9 @@ public class TransactionContext implements Transaction {
    * failed: both fence the database) drops it, and so does a rollback run by another thread than the one that carries the
    * transaction - the registering one, or the one it was handed to with {@link #transferToCurrentThread()} - the sweep of a dead
    * thread. The one that ends a transaction on behalf of its carrier takes it instead, to run it elsewhere
-   * ({@link #rollbackTakingOwedCallbacks()}, issue #13430). A commit runs it on the thread that concludes the commit, as it runs the after-commit callbacks. Exceptions are
-   * logged and do not affect the outcome of the transaction or the other callbacks; an {@link Error} is not caught, as it is not by
-   * the after-commit callbacks.
+   * ({@link #rollbackTakingOwedCallbacks()}, issue #13430). A commit runs it on the thread that concludes the commit, as it runs
+   * the after-commit callbacks. Exceptions are logged and do not affect the outcome of the transaction or the other callbacks; an
+   * {@link Error} is not caught, as it is not by the after-commit callbacks.
    *
    * @return true if the callback was registered, false if one is registered under {@code key} already
    */

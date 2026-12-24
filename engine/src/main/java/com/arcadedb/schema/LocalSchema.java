@@ -672,6 +672,8 @@ public class LocalSchema implements Schema {
    * without this the advice would be repeated N times per reload forever.
    */
   private final       Set<String>                            reportedUpgradeWarnings       = ConcurrentHashMap.newKeySet();
+  // Issue #13430: the work handed to runOwedInBackground() that has not run yet
+  private final        AtomicInteger                          owedWorkInBackground = new AtomicInteger();
   private              MaterializedViewScheduler              materializedViewScheduler;
   /**
    * Warms, in the background, the indexes a reload re-created cold (issue #10021). Holds no thread until it is asked to.
@@ -4370,10 +4372,36 @@ public class LocalSchema implements Schema {
    * schema, so the work is either handed to a scheduler the close has not stopped yet, or refused. A scheduler created here
    * after the close would be a thread nothing stops.
    *
+   * <p>
+   * From here until the work has run, {@link #hasOwedWorkInBackground()} answers true: the work is queued on a thread that has
+   * not begun its transaction yet, so nothing else tells a server closing idle databases that this one is about to be written to.
+   *
    * @return whether the work was accepted. When it was not (the database is closed or closing), neither it nor {@code done} runs
    */
   public synchronized boolean runOwedInBackground(final Runnable work, final Runnable done) {
-    return database.isOpen() && getMaterializedViewScheduler().handOff(database.getWrappedDatabaseInstance(), work, done);
+    if (!database.isOpen())
+      return false;
+    owedWorkInBackground.incrementAndGet();
+    boolean accepted = false;
+    try {
+      accepted = getMaterializedViewScheduler().handOff(database.getWrappedDatabaseInstance(), work, () -> {
+        owedWorkInBackground.decrementAndGet();
+        if (done != null)
+          done.run();
+      });
+    } finally {
+      if (!accepted)
+        owedWorkInBackground.decrementAndGet();
+    }
+    return accepted;
+  }
+
+  /**
+   * Whether work handed to {@link #runOwedInBackground} has not run yet (issue #13430): the database is in use, although no
+   * transaction, statement or session says so. Work a close dropped stays counted, on a schema that is closed with it.
+   */
+  public boolean hasOwedWorkInBackground() {
+    return owedWorkInBackground.get() > 0;
   }
 
   public synchronized TimeSeriesMaintenanceScheduler getTimeSeriesMaintenanceScheduler() {

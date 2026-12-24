@@ -24,7 +24,6 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.security.ServerSecurityUser;
 
-import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
@@ -68,34 +67,8 @@ public class HttpSessionManager {
    * is not recognised. Guarded by its own monitor.
    */
   private final       LinkedHashMap<String, CommittedSession> committedSessions      = new LinkedHashMap<>();
-  /**
-   * The work the rolled back transactions of ended sessions owe and that has not run yet (issue #13430), see {@link #runOwedWork}.
-   * Until it has, its database counts as one a session is open on: the session is unregistered, its transaction is on no thread,
-   * and the work is queued on a thread that has not begun it, so nothing else tells a server closing idle databases that the
-   * database is about to be written to.
-   */
-  private final       Set<OwedWork>                           owedWork               = ConcurrentHashMap.newKeySet();
   private final       long                                    transactionTimeoutInMs;
   private final       Timer                                   timer;
-
-  /**
-   * Work owed on a database, by identity. The database is the embedded instance, which never reopens once closed, held weakly: an
-   * entry whose work the close of its database dropped answers for nothing and is forgotten at the next look.
-   */
-  private static final class OwedWork {
-    private final String                          databaseName;
-    private final WeakReference<DatabaseInternal> database;
-
-    private OwedWork(final DatabaseInternal database) {
-      this.databaseName = database.getName();
-      this.database = new WeakReference<>(database);
-    }
-
-    private boolean isPending() {
-      final DatabaseInternal instance = database.get();
-      return instance != null && instance.isOpen();
-    }
-  }
 
   private record CommittedSession(String userName, long committedAt) {
   }
@@ -323,7 +296,9 @@ public class HttpSessionManager {
    * (#7410, #10687). The callers are the idle sweep on the one timer thread that expires every session, a request ending the
    * session of another one ({@code terminate transaction}), and the thread applying a user change, which under HA can be inside
    * the replication layer (#12251). None of them may run a refresh, which begins and commits a transaction of its own, so it goes
-   * to the background thread of the database.
+   * to the background thread of the database. Until it has run there, the database reports it
+   * ({@code LocalSchema.hasOwedWorkInBackground()}) and a server closing idle databases leaves it open: the session is
+   * unregistered and the work has not begun its transaction yet, so nothing else would say the database is about to be written to.
    * <p>
    * The work runs with no user set, as the periodic maintenance of the database does: what it computes is fixed by the definition
    * of the aggregate, and the user of the session may be the one that was just dropped.
@@ -350,35 +325,14 @@ public class HttpSessionManager {
       return;
     }
 
-    final OwedWork pending = new OwedWork(database.getEmbedded());
-    owedWork.add(pending);
-    boolean accepted = false;
-    try {
-      accepted = database.getSchema().getEmbedded().runOwedInBackground(owed, () -> owedWork.remove(pending));
-    } finally {
-      if (!accepted) {
-        owedWork.remove(pending);
-        logDroppedOwedWork(database, "the database is closing");
-      }
-    }
+    if (!database.getSchema().getEmbedded().runOwedInBackground(owed, null))
+      logDroppedOwedWork(database, "the database is closing");
   }
 
   private void logDroppedOwedWork(final DatabaseInternal database, final String reason) {
     LogManager.instance().log(this, Level.INFO,
         "Dropping the work the rolled back transaction of a session of database '%s' owed (%s): the continuous aggregates it would "
             + "have refreshed catch up at their next refresh", null, database.getName(), reason);
-  }
-
-  /** Whether work owed by an ended session is still to run on {@code databaseName}. Forgets the work a close dropped. */
-  private boolean hasOwedWorkOn(final String databaseName) {
-    for (final Iterator<OwedWork> it = owedWork.iterator(); it.hasNext(); ) {
-      final OwedWork pending = it.next();
-      if (!pending.isPending())
-        it.remove();
-      else if (databaseName.equals(pending.databaseName))
-        return true;
-    }
-    return false;
   }
 
   /** A snapshot of the open transaction sessions (issue #9680). */
@@ -392,15 +346,13 @@ public class HttpSessionManager {
 
   /**
    * Whether a transaction session is open on {@code databaseName}. Its transaction lives in the session between two requests,
-   * attached to no thread, so a server closing idle databases asks here before it closes one (issue #11068). So does a database
-   * the transaction of an ended session still owes work on (issue #13430, see {@link #runOwedWork}).
+   * attached to no thread, so a server closing idle databases asks here before it closes one (issue #11068).
    */
   public boolean hasSessionOnDatabase(final String databaseName) {
     for (final HttpSession session : sessions.values())
       if (session.transaction != null && databaseName.equals(session.transaction.getDatabase().getName()))
         return true;
-    // AN ENDED SESSION WHOSE TRANSACTION STILL OWES WORK ON THE DATABASE KEEPS IT OPEN UNTIL THE WORK HAS RUN (issue #13430)
-    return hasOwedWorkOn(databaseName);
+    return false;
   }
 
   /** The names of the databases a transaction session is open on, read once for a whole idle check (issue #11068). */
@@ -409,14 +361,6 @@ public class HttpSessionManager {
     for (final HttpSession session : sessions.values())
       if (session.transaction != null)
         names.add(session.transaction.getDatabase().getName());
-    // ... AND THOSE AN ENDED SESSION STILL OWES WORK ON (issue #13430)
-    for (final Iterator<OwedWork> it = owedWork.iterator(); it.hasNext(); ) {
-      final OwedWork pending = it.next();
-      if (pending.isPending())
-        names.add(pending.databaseName);
-      else
-        it.remove();
-    }
     return names;
   }
 }

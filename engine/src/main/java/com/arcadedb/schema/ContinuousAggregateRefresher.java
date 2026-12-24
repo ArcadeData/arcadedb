@@ -25,6 +25,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
@@ -454,32 +455,46 @@ public class ContinuousAggregateRefresher {
       final String sourceTypeName, final boolean inTransaction) {
     final Runnable refresh = () -> {
       // run at the end of a transaction, which a close does not wait for: a closed database has nothing to refresh
-      if (!database.isOpen())
-        return;
-      try {
+      if (database.isOpen())
         incrementalRefresh(database, impl);
+    };
+    final Runnable inBackground = () -> {
+      try {
+        refresh.run();
       } catch (final Exception e) {
-        LogManager.instance().log(ContinuousAggregateRefresher.class, Level.WARNING,
-            "Error refreshing continuous aggregate '%s' after a change of its source type '%s': %s", e, impl.getName(),
-            sourceTypeName, e.getMessage());
+        logRefreshFailure(impl, sourceTypeName, e);
       }
     };
     // Issue #13430: a statement asked to stop (terminate query, a client that went away) fails, and what it appended before is
     // stored. The refresh those samples owe runs while the statement is still the current one of the thread, at the rollback of its
     // transaction or as it closes, and its own commit is refused as the commit of a terminated statement (#9680): it was logged and
-    // never run again. It runs on the background thread of the database instead, where no statement is current. One that cannot be
-    // handed over (the database is closing) is tried here, as before
+    // never run again. It runs on the background thread of the database instead, where no statement is current: when the statement
+    // is known to be stopping, and when the refresh finds out as it runs. One that cannot be handed over (the database is closing)
+    // is tried here, as before
     final Runnable owed = () -> {
       final RunningQuery statement = RunningQuery.current();
-      if (statement != null && statement.isTerminated() && !statement.isEnded()
-          && database.getSchema().getEmbedded().runOwedInBackground(refresh, null))
+      final LocalSchema schema = database.getSchema().getEmbedded();
+      if (statement != null && statement.isTerminated() && !statement.isEnded() && schema.runOwedInBackground(inBackground, null))
         return;
-      refresh.run();
+      try {
+        refresh.run();
+      } catch (final QueryTerminatedException e) {
+        if (!schema.runOwedInBackground(inBackground, null))
+          logRefreshFailure(impl, sourceTypeName, e);
+      } catch (final Exception e) {
+        logRefreshFailure(impl, sourceTypeName, e);
+      }
     };
     if (inTransaction)
       database.getTransaction().addAfterCompletionCallbackIfAbsent(refreshCallbackKey(impl.getName()), owed);
     else
       owed.run();
+  }
+
+  private static void logRefreshFailure(final ContinuousAggregateImpl impl, final String sourceTypeName, final Exception e) {
+    LogManager.instance().log(ContinuousAggregateRefresher.class, Level.WARNING,
+        "Error refreshing continuous aggregate '%s' after a change of its source type '%s': %s", e, impl.getName(), sourceTypeName,
+        e.getMessage());
   }
 
   /**

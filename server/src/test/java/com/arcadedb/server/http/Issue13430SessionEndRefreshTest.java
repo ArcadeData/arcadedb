@@ -33,6 +33,7 @@ import com.arcadedb.server.security.ServerSecurityUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -43,8 +44,8 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -105,63 +106,30 @@ class Issue13430SessionEndRefreshTest extends BaseGraphServerTest {
   /** The issue's repro: a client begins a session, inserts a sample and goes away. The session times out on the timer thread. */
   @Test
   void aSessionExpiredByTheIdleTimeoutRefreshesTheAggregate() throws Exception {
-    // a manager of its own, with a timeout the test can wait out: its timer expires the session as the server's does
-    final HttpSessionManager manager = new HttpSessionManager(300);
+    // a manager of its own, with a timeout the test can wait out: its timer expires the session as the server's does. Not before
+    // the session has written its sample, however long that takes on a busy machine
+    final AtomicBoolean mayExpire = new AtomicBoolean();
+    final HttpSessionManager manager = new HttpSessionManager(100) {
+      @Override
+      boolean isIdleBeyondTimeout(final HttpSession session) {
+        return mayExpire.get() && super.isIdleBeyondTimeout(session);
+      }
+    };
     try {
       final ServerSecurityUser user = rootUser();
       final HttpSession session = beginSession(manager, user);
       onWorker("issue13430-insert", () -> request(session, user, () -> database().command("sql", insertSample(2000, 10.0))));
       assertThat(aggregateTotals()).as("the refresh waits for the end of the transaction").isEqualTo(BEFORE);
 
+      mayExpire.set(true);
       await().atMost(30, TimeUnit.SECONDS).until(() -> !manager.isSessionRegistered(session.id));
 
       assertThat(session.transaction.isActive()).isFalse();
       assertThat(definingQueryTotals()).isEqualTo(AFTER);
       awaitAggregate("the idle timeout");
-      await().atMost(30, TimeUnit.SECONDS).until(() -> !manager.hasSessionOnDatabase(getDatabaseName()));
+      // the database is reported in use for as long as the refresh is owed, and no longer
+      await().atMost(30, TimeUnit.SECONDS).until(() -> !database().getSchema().getEmbedded().hasOwedWorkInBackground());
     } finally {
-      manager.close();
-    }
-  }
-
-  /**
-   * Until the refresh has run, the database of the expired session still counts as one a session is open on: the session is
-   * unregistered and the refresh has not begun its transaction yet, so nothing else would keep a server closing idle databases
-   * from closing it under the refresh.
-   */
-  @Test
-  void theDatabaseOfAnExpiredSessionStaysInUseUntilTheRefreshHasRun() throws Exception {
-    final HttpSessionManager manager = new HttpSessionManager(300);
-    final CountDownLatch release = new CountDownLatch(1);
-    try {
-      // keeps the background thread of the database busy, so the refresh queues behind it
-      final CountDownLatch busy = new CountDownLatch(1);
-      assertThat(database().getSchema().getEmbedded().runOwedInBackground(() -> {
-        busy.countDown();
-        try {
-          release.await(60, TimeUnit.SECONDS);
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
-      }, null)).isTrue();
-      assertThat(busy.await(30, TimeUnit.SECONDS)).isTrue();
-
-      final ServerSecurityUser user = rootUser();
-      final HttpSession session = beginSession(manager, user);
-      onWorker("issue13430-insert", () -> request(session, user, () -> database().command("sql", insertSample(2000, 10.0))));
-
-      await().atMost(30, TimeUnit.SECONDS).until(() -> !manager.isSessionRegistered(session.id));
-
-      assertThat(aggregateTotals()).as("the refresh is queued").isEqualTo(BEFORE);
-      assertThat(manager.hasSessionOnDatabase(getDatabaseName())).as("the refresh owed keeps the database in use").isTrue();
-      assertThat(manager.getSessionDatabaseNames()).contains(getDatabaseName());
-
-      release.countDown();
-      awaitAggregate("the idle timeout");
-      await().atMost(30, TimeUnit.SECONDS).until(() -> !manager.hasSessionOnDatabase(getDatabaseName()));
-      assertThat(manager.getSessionDatabaseNames()).doesNotContain(getDatabaseName());
-    } finally {
-      release.countDown();
       manager.close();
     }
   }
@@ -231,13 +199,16 @@ class Issue13430SessionEndRefreshTest extends BaseGraphServerTest {
   @Test
   void aSessionEndedByTheServerStoppingRefreshesTheAggregateBeforeTheDatabasesClose() throws Exception {
     final HttpSessionManager manager = new HttpSessionManager(600_000);
-    final ServerSecurityUser user = rootUser();
-    final HttpSession session = beginSession(manager, user);
-    onWorker("issue13430-insert", () -> request(session, user, () -> database().command("sql", insertSample(2000, 10.0))));
-    assertThat(aggregateTotals()).isEqualTo(BEFORE);
-
-    // what HttpServer.stopService() does with the server's own manager
-    manager.close();
+    final HttpSession session;
+    try {
+      final ServerSecurityUser user = rootUser();
+      session = beginSession(manager, user);
+      onWorker("issue13430-insert", () -> request(session, user, () -> database().command("sql", insertSample(2000, 10.0))));
+      assertThat(aggregateTotals()).isEqualTo(BEFORE);
+    } finally {
+      // what HttpServer.stopService() does with the server's own manager
+      manager.close();
+    }
 
     assertThat(session.transaction.isActive()).isFalse();
     assertThat(definingQueryTotals()).isEqualTo(AFTER);
@@ -248,6 +219,8 @@ class Issue13430SessionEndRefreshTest extends BaseGraphServerTest {
    * A statement of the session asked to stop: its failure rolls the session's transaction back on its worker while the statement
    * is still the current one of the thread, and the commit of the refresh was refused as the commit of a terminated statement.
    */
+  // A hang detector, not a latency bound: a terminate that did not reach the statement would leave it running to its end
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
   @Test
   void aSessionWhoseStatementIsTerminatedRefreshesTheAggregate() throws Exception {
     final String sessionId = begin("root", DEFAULT_PASSWORD_FOR_TESTS);

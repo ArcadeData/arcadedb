@@ -83,10 +83,18 @@ class Issue13430OwedRefreshTest extends TestHelper {
     assertThat(owed.get()).isNotNull();
     assertThat(aggregateTotals()).as("not refreshed by the thread that rolled back").isEqualTo(new Totals(1, 1.0));
 
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    assertThat(schema.hasOwedWorkInBackground()).isFalse();
+    final AtomicBoolean owedWhileRunning = new AtomicBoolean();
     final AtomicBoolean done = new AtomicBoolean();
-    assertThat(((LocalSchema) database.getSchema().getEmbedded()).runOwedInBackground(owed.get(), () -> done.set(true))).isTrue();
+    assertThat(schema.runOwedInBackground(() -> {
+      owedWhileRunning.set(schema.hasOwedWorkInBackground());
+      owed.get().run();
+    }, () -> done.set(true))).isTrue();
 
     await().atMost(30, TimeUnit.SECONDS).untilTrue(done);
+    assertThat(owedWhileRunning).as("the database says work is owed until it has run").isTrue();
+    assertThat(schema.hasOwedWorkInBackground()).isFalse();
     assertThat(definingQueryTotals()).isEqualTo(new Totals(2, 11.0));
     assertThat(aggregateTotals()).as("the sample the rollback left stored is counted").isEqualTo(new Totals(2, 11.0));
   }

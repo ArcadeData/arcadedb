@@ -213,8 +213,8 @@ public class HttpSession implements QuerySession {
    * ({@link HttpSessionManager#hasSessionOnDatabase}) that the database is still in use. Unregistering first would let it close
    * the database while this rollback is still running on it. The session goes in a {@code finally}, so one whose rollback
    * fails is not left registered either. The work the transaction owes (the refresh of a continuous aggregate, issue #13430) runs
-   * in the background after this returns: the manager counts the database as in use until it has
-   * ({@link HttpSessionManager#runOwedWork}), and is told before the session is unregistered.
+   * in the background after this returns: the database reports itself in use until it has
+   * ({@link HttpSessionManager#runOwedWork}), from before the session is unregistered.
    *
    * @return what was done with the session:
    * <ul>
@@ -304,7 +304,8 @@ public class HttpSession implements QuerySession {
         return true;
       }
     } catch (Exception e) {
-      // IGNORE IT
+      // THE SESSION IS ENDING: NOTHING MORE CAN BE DONE HERE, BUT A ROLLBACK THAT FAILED HANDED NO OWED WORK OVER EITHER (issue #13430)
+      LogManager.instance().log(this, Level.FINE, "Session %s could not roll back its transaction", e, id);
     }
     return false;
   }
