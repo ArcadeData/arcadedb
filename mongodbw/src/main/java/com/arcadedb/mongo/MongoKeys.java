@@ -135,6 +135,35 @@ final class MongoKeys {
       return changed;
     }
 
+    /**
+     * Removes the keys that are not the ones the content of the record gives, and tells whether there was one. A key the content cannot
+     * have (parallel arrays) is removed too.
+     */
+    boolean removeWrong(final MutableDocument record) {
+      boolean changed = false;
+      if (id)
+        changed = removeUnless(record, ID_KEY,
+            record.has("_id") ? key(MongoDBToSqlTranslator.convertIdToMongoDB(record.get("_id"))) : null);
+      if (!unique.isEmpty()) {
+        final Document bson = MongoDBToSqlTranslator.toMatchDocument(record, properties);
+        for (final UniqueKey key : unique) {
+          Object right = null;
+          try {
+            right = key.multikey() ? keys(bson, key.paths()) : key(bson, key.paths());
+          } catch (final MongoServerError e) {
+            // no key at all
+          }
+          changed |= removeUnless(record, key.property(), right);
+        }
+      }
+      return changed;
+    }
+
+    private static boolean removeUnless(final MutableDocument record, final String property, final Object right) {
+      final Object key = record.get(property);
+      return key != null && !key.equals(right) && record.remove(property) != null;
+    }
+
     private static boolean setKey(final MutableDocument record, final String property, final Object key) {
       if (key.equals(record.get(property)))
         return false;

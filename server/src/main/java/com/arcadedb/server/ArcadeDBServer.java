@@ -1937,6 +1937,7 @@ public class ArcadeDBServer {
       serverDatabase = new ServerDatabase(this, embeddedDatabase);
 
       // FORCE LOADING INTO THE SERVER
+      notifyOpening(databaseName, embeddedDatabase);
       databases.put(databaseName, serverDatabase);
       closedByCommand.remove(databaseName);
     }
@@ -2053,11 +2054,8 @@ public class ArcadeDBServer {
     return Collections.unmodifiableSet(names);
   }
 
-  /**
-   * The instance registered under {@code databaseName}, open or not, or {@code null}: never opens anything. Internal, for the server
-   * and its plugins (a {@link ServerPlugin#onDatabaseRegistered}): a listener serving a client calls {@link #getDatabaseForClient}.
-   */
-  public ServerDatabase getRegisteredDatabase(final String databaseName) {
+  /** The instance registered under {@code databaseName}, open or not, or {@code null}: never opens anything. */
+  ServerDatabase getRegisteredDatabase(final String databaseName) {
     return databases.get(databaseName);
   }
 
@@ -2320,6 +2318,7 @@ public class ArcadeDBServer {
       serverDatabase = new ServerDatabase(this, wrapForHA(database));
       if (restoringDatabaseNames.contains(databaseName))
         refuseWritesWhileRestoring(serverDatabase);
+      notifyOpening(databaseName, database);
       databases.put(databaseName, serverDatabase);
       closedByCommand.remove(databaseName);
     }
@@ -2441,6 +2440,23 @@ public class ArcadeDBServer {
 
     if (removed != null)
       notifyUnregistered(databaseName);
+  }
+
+  /**
+   * Hands every discovered plugin, configured yet or not, a database that is about to enter the registry (issue #12592): nobody can
+   * reach it through this server before the plugins return. Runs under {@link #databasesLock}.
+   */
+  private void notifyOpening(final String databaseName, final DatabaseInternal database) {
+    if (pluginManager == null)
+      return;
+
+    for (final ServerPlugin plugin : pluginManager.getPlugins())
+      try {
+        plugin.onDatabaseOpening(database);
+      } catch (final Exception e) {
+        LogManager.instance().log(this, Level.SEVERE, "Error on notifying plugin '%s' that database '%s' is opening", e, plugin.getName(),
+            databaseName);
+      }
   }
 
   /**
@@ -2948,6 +2964,7 @@ public class ArcadeDBServer {
         if (restoringDatabaseNames.contains(databaseName))
           refuseWritesWhileRestoring(db);
 
+        notifyOpening(databaseName, embDatabase);
         databases.put(databaseName, db);
         closedByCommand.remove(databaseName);
         loaded = true;

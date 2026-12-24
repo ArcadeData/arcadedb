@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphBatch;
@@ -39,6 +40,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -257,6 +259,52 @@ class Issue12592MongoKeysOnEveryWriteTest {
     // once it has an _id of its own it is found by it
     sql("UPDATE Twice SET _id = 9 WHERE k = 'duplicate'");
     assertThat(ks("Twice", new Document("_id", 9))).containsExactly("duplicate");
+  }
+
+  @Test
+  void recordsOfAnEarlierReleaseThatHoldTheKeysOfEachOtherAreCorrected() {
+    insert("Swapped", new Document("_id", 1).append("k", "keyed"));
+    asAnEarlierRelease("Swapped", () -> {
+      database.newDocument("Swapped").set("_id", 2).set("k", "two").set(MongoKeys.ID_KEY, MongoKeys.key(3)).save();
+      database.newDocument("Swapped").set("_id", 3).set("k", "three").set(MongoKeys.ID_KEY, MongoKeys.key(2)).save();
+      // makes the batch fail, so that each record is corrected in a transaction of its own
+      database.newDocument("Swapped").set("_id", 1).set("k", "duplicate").save();
+    });
+
+    insert("Swapped", new Document("_id", 4));
+
+    assertThat(ks("Swapped", new Document("_id", 1))).containsExactly("keyed");
+    assertThat(ks("Swapped", new Document("_id", 2))).containsExactly("two");
+    assertThat(ks("Swapped", new Document("_id", 3))).containsExactly("three");
+  }
+
+  @Test
+  void theCorrectionOfTheKeysFiresNoEventAndIsNotVetoed() {
+    insert("Quiet", new Document("_id", 1));
+    asAnEarlierRelease("Quiet", () -> database.newDocument("Quiet").set("_id", 2).set("k", "sql").save());
+    final AtomicInteger updates = new AtomicInteger();
+    database.getSchema().getType("Quiet").getEvents().registerListener((BeforeRecordUpdateListener) record -> {
+      updates.incrementAndGet();
+      return false;
+    });
+
+    insert("Quiet", new Document("_id", 3));
+
+    assertThat(updates.get()).isZero();
+    assertThat(ks("Quiet", new Document("_id", 2))).containsExactly("sql");
+  }
+
+  @Test
+  void aReplacementThatChangesNothingKeepsTheKeys() {
+    insert("Same", new Document("_id", 1).append("x", 0));
+    // one transaction: the second update receives the very instance the first one queued
+    database.transaction(() -> {
+      update("Same", new Document("_id", 1), new Document("$set", new Document("x", 1).append("k", "kept")));
+      assertThat(update("Same", new Document("_id", 1), new Document("_id", 1).append("x", 1).append("k", "kept")).get("nModified")).isEqualTo(0);
+    });
+
+    assertThat(ks("Same", new Document("_id", 1))).containsExactly("kept");
+    assertThatThrownBy(() -> sql("INSERT INTO Same SET _id = 1")).isInstanceOf(DuplicatedKeyException.class);
   }
 
   @Test

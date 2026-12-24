@@ -31,6 +31,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.WALFile;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -1683,7 +1684,10 @@ public class GraphBatch implements AutoCloseable {
         final MutableEdge edge = new MutableEdge(database, edgeType, srcRID, dstRID);
         if (edgeHasProperties[i])
           GraphEngine.setProperties(edge, edgeProperties[i]);
-        edge.save();
+        // an edge a listener refused has no identity to connect the vertices to
+        if (!edge.saveReportingVeto())
+          throw new DatabaseOperationException(
+              "The creation of an edge of type '" + edgeType.getName() + "' was refused by a before-create listener");
         edgeRIDs[i] = edge.getIdentity();
       }
     }

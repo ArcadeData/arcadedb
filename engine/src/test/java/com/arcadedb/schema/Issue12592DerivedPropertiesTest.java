@@ -23,6 +23,9 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.event.BeforeRecordCreateListener;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.index.TypeIndex;
 import org.junit.jupiter.api.Test;
 
@@ -97,6 +100,50 @@ class Issue12592DerivedPropertiesTest extends TestHelper {
     assertThat(read(sub[0]).getString("upper")).isEqualTo("SUB");
     database.command("sql", "DROP INDEX `Doc[upper]`");
     assertThat(read(create("dropped")).has("upper")).isFalse();
+  }
+
+  @Test
+  void whatIsAssignedAfterTheSaveCountsToo() {
+    installProvider();
+    database.getSchema().createDocumentType("Doc").createProperty("upper", Type.STRING);
+    database.command("sql", "CREATE INDEX ON Doc (upper) UNIQUE");
+    final RID rid = create("one");
+    create("taken");
+
+    database.transaction(() -> {
+      final MutableDocument record = rid.asDocument().modify();
+      record.set("name", "two").save();
+      record.set("name", "three");
+    });
+    assertThat(read(rid).getString("upper")).isEqualTo("THREE");
+    assertThat(database.query("sql", "SELECT FROM Doc WHERE upper = 'THREE'").stream()).hasSize(1);
+    assertThat(database.query("sql", "SELECT FROM Doc WHERE upper = 'TWO'").stream()).isEmpty();
+
+    assertThatThrownBy(() -> database.transaction(() -> {
+      final MutableDocument record = rid.asDocument().modify();
+      record.set("name", "four").save();
+      record.set("name", "taken");
+    })).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  @Test
+  void aBulkLoadedEdgeAListenerRefusesIsReportedAsThat() {
+    installProvider();
+    database.getSchema().createVertexType("Node");
+    database.getSchema().buildEdgeType().withName("Link").withTotalBuckets(1).create().createProperty("upper", Type.STRING);
+    database.command("sql", "CREATE INDEX ON Link (upper) UNIQUE");
+    final RID[] nodes = new RID[2];
+    database.transaction(() -> {
+      for (int i = 0; i < nodes.length; i++)
+        nodes[i] = database.newVertex("Node").save().getIdentity();
+    });
+    database.getSchema().getType("Link").getEvents().registerListener((BeforeRecordCreateListener) record -> false);
+
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdge(nodes[0], "Link", nodes[1], "name", "a");
+      }
+    }).hasStackTraceContaining("refused by a before-create listener");
   }
 
   private RID create(final String name) {

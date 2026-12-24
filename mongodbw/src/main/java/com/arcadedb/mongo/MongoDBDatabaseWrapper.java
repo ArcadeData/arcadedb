@@ -2000,11 +2000,20 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       final boolean changed;
       if (replacement) {
         // the replacement removes the derived keys with every other property, and the save writes the ones of the new fields: they are
-        // no part of what changed
+        // no part of what changed, and a record left as it was is not saved, so it takes them back
         final Map<String, Object> before = record.toMap(false);
-        before.keySet().removeIf(MongoKeys::isKeyProperty);
+        final Map<String, Object> keys = new HashMap<>();
+        for (final Iterator<Map.Entry<String, Object>> it = before.entrySet().iterator(); it.hasNext(); ) {
+          final Map.Entry<String, Object> property = it.next();
+          if (MongoKeys.isKeyProperty(property.getKey())) {
+            keys.put(property.getKey(), property.getValue());
+            it.remove();
+          }
+        }
         replaceContent(record, u);
         changed = !sameValue(before, record.propertiesAsMap());
+        if (!changed)
+          keys.forEach(record::set);
       } else {
         final Object storedId = checkIdUntouched(record, u) ? record.get("_id") : null;
         final Object[] before = new Object[touched.length];

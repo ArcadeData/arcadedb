@@ -64,6 +64,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiPredicate;
 import java.util.logging.Level;
 import java.util.stream.Stream;
 
@@ -777,7 +778,11 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         }
       }
 
-      // a key refused for the old key of a record that came later in the scan is free now
+      // A key was refused because another record holds it. When it is an old key of that record (two records that exchanged their _id
+      // hold the key of each other), it has to go before either can have its own: nobody keeps a wrong one
+      for (int from = 0; from < refused.size(); from += BACKFILL_BATCH)
+        writeKeysOf(database, refused.subList(from, Math.min(from + BACKFILL_BATCH, refused.size())), MongoKeys.TypeKeys::removeWrong);
+      // what is still refused after a whole round is a value two records have
       for (int before = Integer.MAX_VALUE; !refused.isEmpty() && refused.size() < before; ) {
         before = refused.size();
         final List<RID> again = new ArrayList<>();
@@ -804,26 +809,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
   /** Corrects the keys of {@code rids} in one transaction or, when a record cannot have its own, each in one, adding those to {@code refused}. */
   private static void reconcileKeysOf(final Database database, final List<RID> rids, final List<RID> refused) {
     try {
-      MongoWriteConflicts.retry(database, null, false, () -> {
-        final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
-        try {
-          for (final RID rid : rids) {
-            final MutableDocument record;
-            try {
-              record = rid.asDocument().modify();
-            } catch (final RecordNotFoundException e) {
-              continue;
-            }
-            final MongoKeys.TypeKeys keys = MongoKeys.keysOf(record.getType());
-            if (keys != null && keys.update(record))
-              MongoKeys.save(record);
-          }
-          tx.commit();
-          return null;
-        } finally {
-          tx.rollbackIfMine();
-        }
-      });
+      writeKeysOf(database, rids, MongoKeys.TypeKeys::update);
     } catch (final MongoServerError e) {
       reconcileOneByOne(database, rids, refused);
     } catch (final RuntimeException e) {
@@ -832,6 +818,34 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
         throw e;
       reconcileOneByOne(database, rids, refused);
     }
+  }
+
+  /**
+   * Writes the records whose keys {@code change} changes, in one transaction. No event is fired: nothing a listener or a trigger of the
+   * application looks at changes, and none of them can refuse the keys.
+   */
+  private static void writeKeysOf(final Database database, final List<RID> rids,
+      final BiPredicate<MongoKeys.TypeKeys, MutableDocument> change) {
+    MongoWriteConflicts.retry(database, null, false, () -> {
+      final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+      try {
+        for (final RID rid : rids) {
+          final MutableDocument record;
+          try {
+            record = rid.asDocument().modify();
+          } catch (final RecordNotFoundException e) {
+            continue;
+          }
+          final MongoKeys.TypeKeys keys = MongoKeys.keysOf(record.getType());
+          if (keys != null && change.test(keys, record))
+            ((DatabaseInternal) database).updateRecordWithoutEvents(record);
+        }
+        tx.commit();
+        return null;
+      } finally {
+        tx.rollbackIfMine();
+      }
+    });
   }
 
   private static void reconcileOneByOne(final Database database, final List<RID> rids, final List<RID> refused) {
