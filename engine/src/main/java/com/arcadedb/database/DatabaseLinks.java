@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
@@ -37,6 +38,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -89,8 +91,10 @@ public final class DatabaseLinks {
     // ASKED FIRST: WITHOUT IT THE REFUSALS BELOW TELL WHICH DATABASES EXIST
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
-    if (source.getSchema().getEmbedded().isReplicatedNode())
-      throw notInReplicated(source.getName());
+    final DatabaseInternal served = database.getEmbedded().getWrappedDatabaseInstance();
+    if (source.getSchema().getEmbedded().isReplicatedNode() && !served.isReplicated())
+      throw new DatabaseLinkException("Database '" + source.getName() + "' is not part of the cluster yet. Please retry");
+    served.checkDatabaseLinksCanBeCreated();
     if (name.isBlank())
       throw new IllegalArgumentException("The name of a database link cannot be empty");
     if (targetDatabaseName.isBlank() || targetDatabaseName.contains("/") || targetDatabaseName.contains("\\") || targetDatabaseName.contains(".."))
@@ -390,8 +394,6 @@ public final class DatabaseLinks {
   static DatabaseInternal targetOfDelete(final DatabaseInternal source, final int link) {
     if (exists(source, link))
       return target(source, link);
-    if (source.getWrappedDatabaseInstance().isReplicated())
-      throw notInReplicated(source.getName());
     final JSONObject extension = source.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
     final JSONObject dropped = extension != null ? extension.getJSONObject(DROPPED, null) : null;
     final String name = dropped != null ? dropped.getString(String.valueOf(link), null) : null;
@@ -447,10 +449,6 @@ public final class DatabaseLinks {
 
   static DatabaseInternal target(final DatabaseInternal source, final int link) {
     final String name = databaseName(source, link);
-
-    // A DATABASE THAT GOT ITS LINKS ELSEWHERE, FOR EXAMPLE RESTORED INTO A CLUSTER
-    if (source.getWrappedDatabaseInstance().isReplicated())
-      throw notInReplicated(source.getName());
 
     final Database target = targetOrNull(source, name);
     if (target == null)
@@ -512,8 +510,32 @@ public final class DatabaseLinks {
     return target != null && target.isOpen() ? target : null;
   }
 
-  private static DatabaseLinkException notInReplicated(final String databaseName) {
-    return new DatabaseLinkException("Database links are not supported in a replicated database yet: '" + databaseName + "' is in a cluster");
+  /** The open database {@code name} next to {@code source}, as its records are accessed, or null. */
+  static DatabaseInternal openDatabase(final Database source, final String name) {
+    return targetOrNull(source, name) instanceof DatabaseInternal target ? target : null;
+  }
+
+  /**
+   * Whether {@code database} has a link, or an open database next to it has one to it: closing it would make the queries that follow the link
+   * fail, and nothing they do opens it again.
+   */
+  public static boolean isLinked(final Database database) {
+    if (linksOf(database, null))
+      return true;
+    final String folder = new File(database.getDatabasePath()).getParent();
+    for (final Database other : DatabaseFactory.getActiveDatabaseInstances())
+      if (Objects.equals(folder, new File(other.getDatabasePath()).getParent()) && linksOf(other, database.getName()))
+        return true;
+    return false;
+  }
+
+  /** Whether {@code database} has a link, to {@code target} if not null. One that another thread closes meanwhile keeps nothing open. */
+  private static boolean linksOf(final Database database, final String target) {
+    try {
+      return hasLinks(database) && (target == null || linkTo(database, target) > 0);
+    } catch (final DatabaseIsClosedException e) {
+      return false;
+    }
   }
 
   /**

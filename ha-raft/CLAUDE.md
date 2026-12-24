@@ -331,6 +331,16 @@ Nothing in the tree can catch it, and it is worth being precise about why, becau
 
 **So the rule is operational: a cluster whose Raft log has ever carried a schema-delta entry cannot be rolled back past #7211.** A node that must go back that far is rebuilt from a snapshot (its databases reinstalled from a current leader, its Raft storage discarded) rather than restarted on its retained log. The same reasoning covers every optional section added after this one, which is the general form worth remembering: **the capability ratchet makes an upgrade safe and says nothing about a downgrade.**
 
+## A transaction over linked databases is one entry PER DATABASE, and the leader settles what lies between them (#15819)
+
+An edge between two linked databases is written in both. `RaftReplicatedDatabase.commit()` hands such a transaction to `LinkedCommit.commitReplicated`, which drives the pieces of a normal commit through `LinkedCommit.Replication`: the recording-session gate of every database in path order, phase 1 on all of them, then one ordinary `TX_ENTRY` per database, the one of the transaction first. That entry carries a note (a record of type `DatabaseLinkPending`), so a log that ends between two entries still says what is missing.
+
+- **No new entry type and no new section.** The entries are plain transactions. What an older build cannot read is the RID inside the pages, so the capability (`PeerCapabilities.DATABASE_LINKS`) gates `CREATE DATABASE LINK`, before any such RID exists.
+- **The leader completes an interrupted commit**, in `LinkedCommitRecovery` (its own daemon thread, on leader ready and then periodically), never in the request path: a request can hold a lock the replicated commit of the repair waits for. A replica only follows links.
+- **Leader only.** An edge change across a link in a transaction that runs on a replica is refused at the statement with `ServerIsNotTheLeaderException`. A statement forwarded to the leader works.
+- **A note's RID is only good in the leadership that wrote it, and never after an attempt to delete it with an unknown outcome**: another note can have the slot. `State.enterTerm` and the failure path of the commit forget the RIDs, and the periodic pass finds the notes by scanning.
+- A database with links, or linked from an open one, is never closed for idleness (`DatabaseLinks.isLinked`): a query that follows the link does not open the target.
+
 ## A snapshot restore that fails part way must not depend on the filesystem's listing order (#10426)
 
 `Files.newDirectoryStream` lists a directory in whatever order the filesystem keeps: APFS sorts it, ext4 (hashed), overlayfs and tmpfs do not. `RestoreAndBackupProtectionTest.RetainedBackupNotDestroyed` was green on every macOS laptop and red on every Linux runner for a week because `restoreBackup` moved the entries back in listing order and the test failed the restore on `bucket`: on macOS `bucket` came before `schema.json`, on Linux after, so `schema.json` had already left `.snapshot-backup`.

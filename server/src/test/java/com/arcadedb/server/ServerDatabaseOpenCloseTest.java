@@ -405,6 +405,19 @@ class ServerDatabaseOpenCloseTest {
       assertThat(closer.check()).isZero();
     }
 
+    /** A query that follows a link does not open the database it leads to (issue #15819). */
+    @Test
+    void linkedDatabasesStayOpen() throws Exception {
+      final ArcadeDBServer server = getServer(0);
+      server.createDatabase(SECOND, ComponentFile.MODE.READ_WRITE);
+      command("CREATE DATABASE LINK other TO " + SECOND);
+      idleTimeout(1);
+
+      assertThat(closeIdle()).isZero();
+      assertThat(server.existsDatabase(getDatabaseName())).as("has a link").isTrue();
+      assertThat(server.existsDatabase(SECOND)).as("is linked").isTrue();
+    }
+
     @Test
     void oneCheckClosesAtMostItsBudget() throws Exception {
       final ArcadeDBServer server = getServer(0);

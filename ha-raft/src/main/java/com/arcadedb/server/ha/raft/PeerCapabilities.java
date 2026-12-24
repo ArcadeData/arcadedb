@@ -167,13 +167,23 @@ public final class PeerCapabilities {
   public static final String TS_DOWNSAMPLED_GRANULARITY = "ts-downsampled-granularity";
 
   /**
+   * This node reads the RID of a record of a linked database (issue #15819), which carries the number of the link in the high bits of its
+   * bucket id.
+   * <p>
+   * Not a Raft section: the RIDs live in the bytes of the edges and of the edge lists, in the pages a transaction replicates, and a build
+   * that predates them applies the pages and then takes such a RID for one of a bucket that does not exist. So
+   * {@code CREATE DATABASE LINK} is refused while any peer has not advertised this token: without a link no such RID is ever written.
+   */
+  public static final String DATABASE_LINKS = "database-links";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
    */
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
-      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY);
+      TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY, DATABASE_LINKS);
 
   private PeerCapabilities() {
     // utility class

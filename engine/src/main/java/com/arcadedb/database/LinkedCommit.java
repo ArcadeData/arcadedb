@@ -39,8 +39,10 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -59,6 +61,10 @@ import java.util.logging.Level;
  * transaction wrote in its own database with the edges it touched. When both databases are open again, {@link #settle} reads the notes and
  * makes the pointers agree with the edges. It compares states and repeats nothing, so a note that outlived a complete commit is harmless:
  * the notes of complete commits are deleted by the commits that follow.
+ * <p>
+ * In a cluster only the leader runs such a commit ({@link #commitReplicated}). Each database publishes an entry of its own in the replicated
+ * log, the one of the database of the transaction first, with the note in it: no node can have the other entries without the first one. When
+ * the leader fails between them, the next one finds the note, as an ordinary replicated record, and settles it ({@link #settleInterrupted}).
  */
 public final class LinkedCommit {
   public static final String PENDING_TYPE = "DatabaseLinkPending";
@@ -78,6 +84,38 @@ public final class LinkedCommit {
   private static final ReentrantReadWriteLock COMMITS = new ReentrantReadWriteLock();
 
   private LinkedCommit() {
+  }
+
+  /**
+   * The phases of a commit on a replicated database, for {@link #commitReplicated}. All of them act on the transaction the calling thread has
+   * on the database.
+   */
+  public interface Replication {
+    /** Refuses, before anything is written, on a node that cannot commit: one that is not the leader, or whose copy is being replaced. */
+    void checkCanCommit();
+
+    /** Waits for the schema changes in progress, and makes the next ones wait until {@link #leave()}. */
+    void enter();
+
+    void leave();
+
+    /**
+     * The first phase. Ends the transaction, rolled back, when it fails.
+     *
+     * @return what {@link #publish} takes, or null when there was nothing to write and the transaction is ended
+     */
+    Object prepare();
+
+    /**
+     * Replicates what was prepared, and ends the transaction whatever happens. An exception means the cluster did not commit it, as far as
+     * this node knows.
+     *
+     * @return null, or the error to report for a transaction the cluster did commit
+     */
+    RuntimeException publish(Object prepared);
+
+    /** Rolls back what was prepared and not published. */
+    void abandon(Object prepared);
   }
 
   enum Operation {
@@ -108,6 +146,20 @@ public final class LinkedCommit {
     private final Map<String, Settled>       settled = new ConcurrentHashMap<>();
     // THE NOTES OF COMPLETE COMMITS, FOR THE NEXT ONES TO DELETE
     private final ConcurrentLinkedQueue<RID> done    = new ConcurrentLinkedQueue<>();
+    // IN A CLUSTER, THE LEADERSHIP THEY WERE WRITTEN IN: ANOTHER LEADER CAN DELETE THEM, AND GIVE THEIR RIDS TO OTHER NOTES
+    private       long                       doneTerm;
+
+    private synchronized void enterTerm(final long term) {
+      if (doneTerm != term) {
+        doneTerm = term;
+        done.clear();
+      }
+    }
+
+    private synchronized void completed(final long term, final List<RID> notes) {
+      if (doneTerm == term)
+        done.addAll(notes);
+    }
 
     private boolean isSettled(final DatabaseInternal other) {
       final Settled known = settled.get(other.getDatabasePath());
@@ -174,10 +226,23 @@ public final class LinkedCommit {
   private static void register(final DatabaseInternal database, final Change change) {
     if (!(database.getTransactionIfExists() instanceof TransactionContext tx) || !tx.isActive())
       throw new TransactionException("An edge into a linked database can be changed only in a transaction");
+    final Replication replication = replicationOf(database);
+    if (replication != null)
+      // SAID NOW, NOT AT THE COMMIT: THE CLIENT CAN STILL TAKE THE WHOLE TRANSACTION TO THE LEADER
+      replication.checkCanCommit();
     if (!database.getSchema().existsType(PENDING_TYPE))
       // DROPPED BY HAND
       createPendingType(database);
     tx.addLinkedChange(change);
+  }
+
+  private static Replication replicationOf(final DatabaseInternal database) {
+    return served(database).getLinkedCommitReplication();
+  }
+
+  /** The instance whose commits are replicated, when they are. */
+  private static DatabaseInternal served(final DatabaseInternal database) {
+    return database.getEmbedded().getWrappedDatabaseInstance();
   }
 
   static void createPendingType(final Database database) {
@@ -256,15 +321,65 @@ public final class LinkedCommit {
     return result;
   }
 
+  /** Whether the commit of {@code tx} has to write in linked databases too. */
+  public static boolean isNeededBy(final TransactionContext tx) {
+    return tx != null && tx.getLinkedChanges() != null;
+  }
+
+  /**
+   * Commits {@code tx}, of the replicated {@code database}, and what it owes to the linked databases. No lock of a database is held while
+   * an entry is replicated: the transactions keep the locks of their files, as any replicated commit does.
+   */
+  public static void commitReplicated(final DatabaseInternal database, final TransactionContext tx) {
+    final Set<DatabaseInternal> others = changesPerDatabase(database, tx).keySet();
+    final List<DatabaseInternal> participants = new ArrayList<>(others);
+    participants.add(database);
+    participants.sort(Comparator.comparing(DatabaseInternal::getDatabasePath));
+    final List<Replication> replications = new ArrayList<>(participants.size());
+    for (final DatabaseInternal participant : participants) {
+      final Replication replication = replicationOf(participant);
+      if (replication == null)
+        throw new DatabaseLinkException("Database '" + participant.getName() + "' is not replicated, so its edges cannot be changed together with "
+            + "the ones of a replicated database");
+      replication.checkCanCommit();
+      replications.add(replication);
+    }
+
+    final List<DatabaseInternal> incomplete = new ArrayList<>(1);
+    int entered = 0;
+    COMMITS.readLock().lock();
+    try {
+      for (final Replication replication : replications) {
+        replication.enter();
+        ++entered;
+      }
+      commit(database, tx, true, incomplete);
+    } finally {
+      while (entered > 0)
+        replications.get(--entered).leave();
+      COMMITS.readLock().unlock();
+      for (final DatabaseInternal other : incomplete)
+        settleNow(database, other);
+    }
+  }
+
   /** Commits {@code tx}, of {@code database}, and what it owes to the linked databases. */
   static Binary commit(final DatabaseInternal database, final TransactionContext tx) {
+    return commit(database, tx, false, null);
+  }
+
+  /** @param incomplete in a cluster, gets the databases whose changes were not committed after the ones of {@code database} were */
+  private static Binary commit(final DatabaseInternal database, final TransactionContext tx, final boolean replicated,
+      final List<DatabaseInternal> incomplete) {
     final int size = tx.getLinkedChanges().size();
     final Map<DatabaseInternal, List<Change>> changes = changesPerDatabase(database, tx);
     final State state = stateOf(database);
     final List<RID> deletedNotes = new ArrayList<>();
     final List<RID> notes = new ArrayList<>(changes.size());
     final Map<DatabaseInternal, TransactionContext> others = new LinkedHashMap<>();
-    final Map<DatabaseInternal, TransactionContext.TransactionPhase1> prepared = new LinkedHashMap<>();
+    final Map<DatabaseInternal, Object> prepared = new LinkedHashMap<>();
+    final long term = served(database).getLeadershipTerm();
+    state.enterTerm(term);
     boolean committed = false;
     try {
       lockNotes(database, tx);
@@ -287,16 +402,20 @@ public final class LinkedCommit {
       tx.setLinkedChangesCoordinated(true);
       for (final DatabaseInternal participant : all)
         prepared.put(participant, participant == database ?
-            tx.commit1stPhase(true) :
-            asEngine(participant, () -> others.get(participant).commit1stPhase(true)));
+            prepare(database, tx, replicated) :
+            asEngine(participant, () -> prepare(participant, others.get(participant), replicated)));
 
       if (tx.getLinkedChanges() == null || tx.getLinkedChanges().size() != size)
         throw new TransactionException("An edge into a linked database was changed while the transaction was being committed");
 
       // THE COMMIT POINT: AFTER IT THE NOTE IS THERE, AND WHAT IS MISSING IN THE OTHER DATABASES CAN BE COMPLETED
-      final TransactionContext.TransactionPhase1 own = prepared.get(database);
+      final Object own = prepared.remove(database);
+      RuntimeException failure = null;
       try {
-        tx.commit2ndPhaseAsConfigured(own);
+        if (replicated)
+          failure = replicationOf(database).publish(own);
+        else
+          tx.commit2ndPhaseAsConfigured((TransactionContext.TransactionPhase1) own);
         committed = true;
       } finally {
         if (!committed)
@@ -306,14 +425,27 @@ public final class LinkedCommit {
 
       boolean complete = true;
       for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-        complete &= commitOther(database, other.getKey(), other.getValue(), prepared.get(other.getKey()));
+        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated)) {
+          complete = false;
+          if (replicated)
+            incomplete.add(other.getKey());
+        }
       if (complete)
-        state.done.addAll(notes);
-      return own.result;
+        state.completed(term, notes);
+      if (failure != null)
+        throw failure;
+      return replicated ? null : ((TransactionContext.TransactionPhase1) own).result;
 
     } finally {
       if (!committed) {
-        state.done.addAll(deletedNotes);
+        if (!replicated)
+          state.completed(term, deletedNotes);
+        else
+          // THE CLUSTER CAN HAVE COMMITTED IT ALL THE SAME, AND THE RIDS OF THE NOTES BE THE ONES OF OTHER NOTES BY NOW: THE NOTES STILL
+          // THERE ARE LEFT TO settleInterrupted
+          for (final Map.Entry<DatabaseInternal, Object> entry : prepared.entrySet())
+            if (entry.getValue() != null)
+              replicationOf(entry.getKey()).abandon(entry.getValue());
         for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
           end(other.getKey(), other.getValue(), true);
         if (tx.isActive())
@@ -336,13 +468,23 @@ public final class LinkedCommit {
             "Another transaction of database '" + database.getName() + "' is changing edges into a linked database. Please retry the operation");
   }
 
+  private static Object prepare(final DatabaseInternal database, final TransactionContext tx, final boolean replicated) {
+    return replicated ? replicationOf(database).prepare() : tx.commit1stPhase(true);
+  }
+
   private static boolean commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
-      final TransactionContext.TransactionPhase1 prepared) {
+      final Object prepared, final boolean replicated) {
     try {
-      asEngine(other, () -> {
-        tx.commit2ndPhaseAsConfigured(prepared);
+      final RuntimeException failure = asEngine(other, () -> {
+        if (replicated)
+          return prepared == null ? null : replicationOf(other).publish(prepared);
+        tx.commit2ndPhaseAsConfigured((TransactionContext.TransactionPhase1) prepared);
         return null;
       });
+      if (failure != null)
+        // COMMITTED IN THE CLUSTER, WHICH IS WHAT COUNTS HERE
+        LogManager.instance().log(LinkedCommit.class, Level.WARNING, "The changes to the edges of the linked database '%s' are committed, with an error",
+            failure, other.getName());
       ((LocalDatabase) other.getEmbedded()).incrementStatsWriteTx();
       return true;
     } catch (final RuntimeException e) {
@@ -350,7 +492,7 @@ public final class LinkedCommit {
       unsettle(database, List.of(other));
       LogManager.instance().log(LinkedCommit.class, Level.SEVERE,
           "The transaction is committed in database '%s', but its changes to the edges of the linked database '%s' failed: they are completed when "
-              + "the link is used again", e, database.getName(), other.getName());
+              + "%s", e, database.getName(), other.getName(), replicated ? "by the leader in a moment" : "when the link is used again");
       return false;
     } finally {
       end(other, tx, false);
@@ -392,7 +534,7 @@ public final class LinkedCommit {
   }
 
   private static TransactionContext begin(final DatabaseInternal database) {
-    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    served(database).begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
     final TransactionContext tx = (TransactionContext) database.getTransactionIfExists();
     tx.setApplyingLinkedChanges(true);
     return tx;
@@ -525,6 +667,9 @@ public final class LinkedCommit {
    * cost a lookup in a map.
    */
   static void settle(final DatabaseInternal database, final DatabaseInternal other) {
+    if (served(database).isReplicated())
+      // THE LEADER DOES IT, IN A THREAD OF ITS OWN: THE CALLER CAN HOLD LOCKS A REPLICATED COMMIT WAITS FOR
+      return;
     final State state = stateOf(database);
     if (state.isSettled(other))
       return;
@@ -553,6 +698,55 @@ public final class LinkedCommit {
       }
       return null;
     });
+  }
+
+  /**
+   * Completes, on the leader of a cluster, the commits of {@code database} a previous leader, or a failure, interrupted. To be called with no
+   * lock of a database held.
+   *
+   * @param minAgeMs the pairs of databases that have no note as old as this are left alone: the commits under way have notes too
+   *
+   * @return false when a linked database is not open here, or the leadership was lost, and there is more to do
+   */
+  public static boolean settleInterrupted(final DatabaseInternal database, final long minAgeMs) {
+    if (!database.getSchema().existsType(PENDING_TYPE) || database.countType(PENDING_TYPE, true) == 0)
+      return true;
+    final long newest = System.currentTimeMillis() - minAgeMs;
+    final Set<String> names = new LinkedHashSet<>();
+    inTransaction(database, () -> {
+      for (final Iterator<Record> it = database.iterateType(PENDING_TYPE, true); it.hasNext(); ) {
+        final Document note = it.next().asDocument();
+        if (note.getLong(TIME) <= newest)
+          names.add(note.getString(DATABASE));
+      }
+      return null;
+    });
+    boolean complete = true;
+    for (final String name : names) {
+      final DatabaseInternal other = DatabaseLinks.openDatabase(database, name);
+      complete &= other != null && settleNow(database, other);
+    }
+    return complete;
+  }
+
+  private static boolean settleNow(final DatabaseInternal database, final DatabaseInternal other) {
+    if (COMMITS.getReadHoldCount() > 0)
+      // NESTED IN ANOTHER COMMIT
+      return false;
+    COMMITS.writeLock().lock();
+    try {
+      if (served(database).getLeadershipTerm() < 0)
+        return false;
+      settleNotes(database, other);
+      return true;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(LinkedCommit.class, Level.WARNING,
+          "Cannot complete the interrupted commits over the linked databases '%s' and '%s' yet: some edges between them can be missing from one side",
+          e, database.getName(), other.getName());
+      return false;
+    } finally {
+      COMMITS.writeLock().unlock();
+    }
   }
 
   private static void settleNotes(final DatabaseInternal database, final DatabaseInternal other) {
@@ -607,12 +801,13 @@ public final class LinkedCommit {
           return null;
         });
     } else if (!Boolean.TRUE.equals(present)) {
-      if (!fromHolder)
+      if (!fromHolder || present == null)
+        // THE VERTEX WAS DELETED: BY THE COMMIT THAT WAS INTERRUPTED, OR BY ONE THAT CAME BEFORE THE EDGE GOT TO IT
         inTransaction(noted.holder(), () -> {
           deleteEdge(noted.holder(), noted.edge(), destination);
           return null;
         });
-      else if (present != null)
+      else
         inTransaction(noted.other(), () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source)));
     }
   }
@@ -640,13 +835,13 @@ public final class LinkedCommit {
   private static void deleteNotes(final DatabaseInternal database, final List<RID> notes) {
     if (notes.isEmpty())
       return;
+    // FIRST: A FREED RID IS GIVEN TO ANOTHER NOTE, AND A DELETE THAT FAILS CAN BE COMMITTED ALL THE SAME
+    stateOf(database).done.removeAll(notes);
     inTransaction(database, () -> {
       for (final RID note : notes)
         deleteNote(database, note);
       return null;
     });
-    // A FREED RID IS GIVEN TO ANOTHER NOTE
-    stateOf(database).done.removeAll(notes);
   }
 
   /** Runs in a transaction of its own, with the rights of the engine, again after a conflict. */
@@ -656,7 +851,7 @@ public final class LinkedCommit {
         final TransactionContext tx = begin(database);
         try {
           final T result = block.get();
-          database.commit();
+          served(database).commit();
           return result;
         } catch (final NeedRetryException e) {
           if (attempt == SETTLE_ATTEMPTS)

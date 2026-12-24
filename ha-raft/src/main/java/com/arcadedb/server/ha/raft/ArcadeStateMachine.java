@@ -823,6 +823,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
   final CriticalHaltHandler criticalHalt = new CriticalHaltHandler(this);
   final MaterializedViewRecovery viewRecovery = new MaterializedViewRecovery(this);
   final PendingIndexRebuildRecovery indexRecovery = new PendingIndexRebuildRecovery(this);
+  final LinkedCommitRecovery        linkedCommitRecovery = new LinkedCommitRecovery(this);
 
   public void setServer(final ArcadeDBServer server) {
     this.server = server;
@@ -2626,6 +2627,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
       // again by this leader once it is ready. On a thread of their own, not the lifecycleExecutor: a build is as long as the type
       // is large, and the snapshot downloads queued there would wait for it
       indexRecovery.recoverAsNewLeader(raftHA);
+      linkedCommitRecovery.recoverAsNewLeader();
     }
 
     if (needsSnapshotDownload.compareAndSet(true, false)) {
@@ -5081,6 +5083,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     lifecycleExecutor.shutdownNow();
     snapshotInstallExecutor.shutdownNow();
     indexRecovery.shutdown();
+    linkedCommitRecovery.shutdown();
     seeder.close();
     securityCatchUp.close();
     deleter.close();
@@ -5091,8 +5094,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // the same directory in production. The helpers' single workers are waited for too (issue #8364): the deleter
     // goes on removing entries under the database directory, the seeder on submitting security documents
     // cluster-wide and the catch-up on applying them locally, and the rebuild of the indexes a truncate dropped (issue #14339) on
-    // committing an index through the replicated schema. One deadline for all six, so the bound is the whole
-    // wait.
+    // committing an index through the replicated schema, and the one of the linked commits (issue #15819) on commits of its
+    // own. One deadline for all of them, so the bound is the whole wait.
     //
     // shutdownNow() also interrupts the caller when the caller is one of those workers (a task closing its own state
     // machine). That interrupt is taken off for the waits and put back only after the LAST one: left on, or restored
@@ -5109,6 +5112,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     waitInterrupted |= !ExecutorTermination.await(this, snapshotInstallExecutor, snapshotInstallWorker,
         SNAPSHOT_INSTALL_THREAD_NAME, deadline, DATABASE_DIRECTORY_WRITES);
     waitInterrupted |= !indexRecovery.awaitTermination(deadline);
+    waitInterrupted |= !linkedCommitRecovery.awaitTermination(deadline);
     waitInterrupted |= !seeder.awaitTermination(deadline);
     waitInterrupted |= !securityCatchUp.awaitTermination(deadline);
     waitInterrupted |= !deleter.awaitTermination(deadline);

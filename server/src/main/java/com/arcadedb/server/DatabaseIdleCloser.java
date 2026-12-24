@@ -21,6 +21,7 @@ package com.arcadedb.server;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.server.http.HttpServer;
@@ -368,6 +369,8 @@ public class DatabaseIdleCloser {
     if (keptOpen.containsKey(name))
       return true;
     final DatabaseInternal embedded = database.getEmbedded();
+    if (DatabaseLinks.isLinked(embedded))
+      return true;
     if (embedded instanceof LocalDatabase local && (local.hasActiveTransactionOnAnyThread() || local.isAsyncProcessing()))
       return true;
     return server.getRunningQueries().isRunningOn(name);
