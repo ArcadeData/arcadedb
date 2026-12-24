@@ -692,7 +692,7 @@ final class VectorProductQuantization {
    * session its approximate search.
    * <p>
    * Both callers run under {@link LSMVectorIndex#graphBuildLock} (the post-load PQ build inside
-   * {@link LSMVectorIndex#loadPersistedGraphOrDecidePrefix()}, and the persist at the end of a build), which is what keeps two
+   * {@link VectorGraphLoader#loadPersistedGraphOrDecidePrefix()}, and the persist at the end of a build), which is what keeps two
    * writers of the same PQ file from racing on its temporary and its rename.
    *
    * @param ordinalMap       the ordinal map the codes were encoded with, which they are published bound to (issue
