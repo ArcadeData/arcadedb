@@ -25,7 +25,6 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.FloatingKeyBound;
-import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.StaleIndexException;
@@ -34,8 +33,9 @@ import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.executor.ReadFirstIndexCursor;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.sql.executor.CommandContext;
-import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -45,7 +45,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
-import com.arcadedb.utility.RidHashSet;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -58,7 +58,8 @@ import java.util.NoSuchElementException;
  * Joins a node pattern onto the rows of the rest of the pattern by seeking an index for each row: {@code MATCH (a:T),
  * (b:T) WHERE b.y = a.x} with an index on {@code T.y} looks up, for every {@code a}, the {@code b} whose {@code y} is
  * {@code a.x}, instead of crossing every {@code a} with every {@code b} (issue #8584). Nothing is buffered: the memory
- * the join holds does not grow with either side.
+ * the join holds does not grow with either side, except for a statement that writes the key it seeks, see
+ * {@link #setStatementWritesKey}.
  * <p>
  * The key columns cover a leading prefix of the index, each from a conjunct {@code b.p = expression}: an expression of
  * the left row, or a literal or a parameter. The rest of the WHERE is still evaluated above the join, and the
@@ -105,10 +106,10 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
 
   /**
    * Tells the join that the statement can write a key of the index it seeks (issue #10251, the Halloween problem): a key
-   * shorter than the index walks the entries sharing that prefix, and a write of a trailing key moves the entry ahead of
-   * the cursor, so each left row then serves each vertex once. That holds the vertices of one left row's prefix as RIDs,
-   * forgotten at the next row. The keys around a DOUBLE or FLOAT sought in a DECIMAL key are such a walk too, whole key or not
-   * (#15794). An exact whole key is answered at once and needs nothing.
+   * shorter than the index walks the entries sharing that prefix, and a write of a trailing key moves an entry ahead of
+   * the cursor, or behind it before it was reached, so the entries of each left row's prefix are read before the first is
+   * served ({@link ReadFirstIndexCursor}, issue #15815). The keys around a DOUBLE or FLOAT sought in a DECIMAL key are such
+   * a walk too, whole key or not (#15794). An exact whole key is answered at once and needs nothing.
    */
   public void setStatementWritesKey(final boolean statementWritesKey) {
     this.statementWritesKey = statementWritesKey;
@@ -141,8 +142,6 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       private TypeIndex index;
       private boolean   inheritedIndex;
       private boolean   wholeKey;
-      // Whether the cursor of the current left row walks a range of the index, which a write of the statement can move entries along
-      private boolean   walksRange;
       private Type[]    keyTypes;
       // Per key: the indexed property's declaration, which reads a text written into it as its own type, and stores a boolean
       // written into a STRING as its text
@@ -152,10 +151,6 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       private Result                         currentLeft;
       private IndexCursor                    cursor;
       private Iterator<? extends Identifiable> scan;
-      // The vertices the range of the current left row served, when the statement writes a key of the index
-      private RidHashSet                     servedForLeftRow;
-      // ... charged to the heap budget all queries share (issue #9792), and given back at the next left row
-      private OperationHeapLimit             servedHeapLimit;
       private Result                         pending;
       // The row handed on next, when the join decides its keys and so merged it to test them
       private Result                         pendingMerged;
@@ -269,13 +264,6 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
           if (cursor != null && inheritedIndex && !Labels.carriesLabel(schema, identifiable, label))
             continue;
 
-          // An entry the statement moved further along the range it walks: the vertex was served already (issue #10251)
-          if (cursor != null && servedForLeftRow != null && walksRange) {
-            if (!servedForLeftRow.add(identifiable.getIdentity()))
-              continue;
-            servedHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
-          }
-
           final Vertex vertex;
           try {
             vertex = identifiable.asVertex();
@@ -343,8 +331,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
       // The index the planner chose, by name and properties: one dropped and created again with other properties since the plan
       // was made is not it
       private TypeIndex namedIndex() {
-        final Index named = schema.existsIndex(indexName) ? schema.getIndexByName(indexName) : null;
-        return named instanceof TypeIndex typeIndex && typeIndex.getPropertyNames().equals(indexProperties) ? typeIndex : null;
+        return SchemaIndexes.findByName(schema, indexName) instanceof TypeIndex typeIndex
+            && indexProperties.equals(SchemaIndexes.propertyNamesOf(typeIndex)) ? typeIndex : null;
       }
 
       // After the index went stale under the statement: whether an index of that name is ready again, a rebuilt one
@@ -366,22 +354,13 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         final boolean aroundDecimal = FloatingKeyBound.hasLossyDecimal(keyTypes, key);
         if (aroundDecimal && !index.supportsOrderedIterations())
           return null;
-        walksRange = aroundDecimal || !wholeKey;
-        if (!walksRange)
+        if (wholeKey && !aroundDecimal)
           return ConsistentKeyLookup.getForQuery(context.getDatabase(), index, key);
-        if (statementWritesKey)
-          // Each left row walks its range afresh, so what it has served is forgotten with the row before
-          if (servedForLeftRow == null) {
-            servedForLeftRow = new RidHashSet();
-            servedHeapLimit = OperationHeapLimit.of(context, "record addresses", "IndexNestedLoopJoin");
-          } else {
-            servedForLeftRow.clear();
-            servedHeapLimit.release();
-          }
-        return aroundDecimal ?
+        final IndexCursor range = aroundDecimal ?
             index.rangeForQuery(true, FloatingKeyBound.widenedDecimals(keyTypes, key, false), true,
                 FloatingKeyBound.widenedDecimals(keyTypes, key, true), true) :
             index.rangeForQuery(true, key, true, key, true);
+        return statementWritesKey ? ReadFirstIndexCursor.of(context, "IndexNestedLoopJoin", range) : range;
       }
 
       private void closeRight() {
@@ -390,6 +369,8 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
           cursor.close();
           cursor = null;
         }
+        // A LIMIT CAN STOP THE JOIN IN THE MIDDLE OF THE SCAN
+        ScanPressureReporter.release(scan);
         scan = null;
       }
 
@@ -398,11 +379,6 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
         currentLeft = null;
         rejectedRight = null;
         closeRight();
-        servedForLeftRow = null;
-        if (servedHeapLimit != null) {
-          servedHeapLimit.release();
-          servedHeapLimit = null;
-        }
         if (leftResults != null) {
           leftResults.close();
           leftResults = null;

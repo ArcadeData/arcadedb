@@ -81,7 +81,7 @@ class VectorRebuildSchedulerTest extends TestHelper {
   @AfterEach
   void noBuildLeftBehind() {
     for (final LSMVectorIndex index : touched) {
-      index.setAfterBuildPoolTakenForTest(null);
+      index.graphBuilder().setAfterBuildPoolTakenForTest(null);
       Awaitility.await("the rebuild of " + index.getName() + " ends").atMost(BUILDS)
           .untilAsserted(() -> assertThat(index.getStats().get("asyncRebuildInProgress")).isZero());
     }
@@ -121,7 +121,7 @@ class VectorRebuildSchedulerTest extends TestHelper {
     final LSMVectorIndex index = index(database, LARGE);
     final long builds = stat(index, "graphRebuildCount");
     try (final IndexLogCapture log = new IndexLogCapture(); final PausedBuild build = new PausedBuild(true)) {
-      index.setAfterBuildPoolTakenForTest(build);
+      index.graphBuilder().setAfterBuildPoolTakenForTest(build);
       index.rebuildScheduler().startAsyncGraphRebuild();
       assertThat(build.awaitReached(BUILDS)).as("the async rebuild reaches the build").isTrue();
 
@@ -183,7 +183,7 @@ class VectorRebuildSchedulerTest extends TestHelper {
     withOwnDatabase(testInfo, db -> {
       final LSMVectorIndex index = index(db, LARGE);
       try (final PausedBuild build = new PausedBuild(true)) {
-        index.setAfterBuildPoolTakenForTest(build);
+        index.graphBuilder().setAfterBuildPoolTakenForTest(build);
         insert(db, 10);
         index.findNeighborsFromVector(query(), 5);
         assertThat(build.awaitReached(BUILDS)).as("the search started the async rebuild").isTrue();

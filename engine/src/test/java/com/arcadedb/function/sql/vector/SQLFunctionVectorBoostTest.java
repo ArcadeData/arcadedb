@@ -170,6 +170,33 @@ class SQLFunctionVectorBoostTest extends TestHelper {
     assertThat(only.get("name")).isEqualTo("A");
   }
 
+  /**
+   * Issue #15786: a NaN boost field makes the boosted score NaN, and {@code Float.compare}
+   * orders NaN above every number, so the row used to rank first and, under a limit, evict the
+   * real best rows. NaN rows must sort last and still be returned when the limit reaches them.
+   */
+  @Test
+  void nanBoostedScoreSortsLastInsteadOfRankingFirst() {
+    final List<Map<String, Object>> candidates = List.of(
+        row("nan", 0.99f, Float.NaN),
+        row("best", 0.90f, 1.0f),
+        row("far", 0.10f, 0.0f));
+
+    final List<String> all = boost(candidates, "popularity", 0.1f);
+    assertThat(all).containsExactly("best", "far", "nan");
+
+    // At limit 1 the NaN row used to be the only row returned.
+    final ResultSet rs = database.query("sql",
+        """
+        SELECT name FROM (SELECT expand(`vector.boost`(?, \
+        { boosts: [{ field: 'popularity', weight: 0.1 }], limit: 1 })))""",
+        candidates);
+    final List<String> top = new ArrayList<>();
+    while (rs.hasNext()) top.add(rs.next().getProperty("name"));
+    rs.close();
+    assertThat(top).containsExactly("best");
+  }
+
   // --- helpers ---
 
   private static Map<String, Object> row(final String name, final float score, final float popularity) {

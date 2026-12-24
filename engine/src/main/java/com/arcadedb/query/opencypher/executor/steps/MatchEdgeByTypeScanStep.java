@@ -43,6 +43,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -94,6 +95,8 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
   private Runnable onParallelScan;
   /** The rows of the parallel scan a result set of this step is reading, null when none is open. */
   private ResultSet openParallelRows;
+  // The sequential scan in progress
+  private Iterator<Record> openRecords;
 
   /**
    * The single-hop pattern the scan binds: what the step-by-step plan and the cost-based plan's {@code EdgeTypeScan} both hand
@@ -206,6 +209,7 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
               return;
             }
             records = context.getDatabase().iterateType(edgeTypes.get(typeIndex), true);
+            openRecords = records;
             continue;
           }
 
@@ -249,6 +253,9 @@ public class MatchEdgeByTypeScanStep extends AbstractExecutionStep implements Pa
       openParallelRows = null;
       open.close();
     }
+    // A sequential scan stopped the same way gives its read-ahead back to the pool now, not when it is collected
+    ScanPressureReporter.release(openRecords);
+    openRecords = null;
     super.close();
   }
 

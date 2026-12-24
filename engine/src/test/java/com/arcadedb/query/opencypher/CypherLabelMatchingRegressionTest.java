@@ -273,14 +273,18 @@ class CypherLabelMatchingRegressionTest {
     }
 
     // Regression: #13156
-    @Test
-    void aWriteAfterTheMatchDoesNotReachARecordOfAnotherType() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void aWriteAfterTheMatchDoesNotReachARecordOfAnotherType(final String clauseBefore) {
+      // a CALL in front keeps the statements on the steps; without it the optimizer plans the MATCH
       final Map<String, Object> params = Map.of("rids", List.of(entityRid));
       database.transaction(() -> {
-        database.command("opencypher", "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid SET n.touched = true", params);
+        database.command("opencypher",
+            clauseBefore + "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid SET n.touched = true", params);
         assertThat(seqs("MATCH (e:Entity) WHERE e.touched IS NOT NULL RETURN e.seq AS seq", Map.of())).isEmpty();
 
-        database.command("opencypher", "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid DETACH DELETE n", params);
+        database.command("opencypher",
+            clauseBefore + "UNWIND $rids AS rid MATCH (n:Chunk) WHERE elementId(n) = rid DETACH DELETE n", params);
         assertThat(seqs("MATCH (e:Entity) RETURN e.seq AS seq ORDER BY seq", Map.of())).containsExactly(5, 9);
       });
     }
