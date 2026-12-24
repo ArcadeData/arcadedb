@@ -30,6 +30,7 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -1231,7 +1232,8 @@ public class ServerControlPlane {
   /**
    * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
    * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
-   * replicated log to tell.
+   * replicated log to tell. The same for what an earlier drop that could not delete every file left: see
+   * {@link #isLeftOverOfAFailedDrop}.
    * <p>
    * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
    * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
@@ -1249,9 +1251,30 @@ public class ServerControlPlane {
         server.dropUnreadableDatabase(databaseName);
         return;
       }
+      if (e instanceof DatabaseNotFoundException && isLeftOverOfAFailedDrop(databaseName)) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Dropping what is left of database '%s': its directory holds no database anymore, as a drop that could not delete "
+                + "every file leaves it", null, databaseName);
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
       throw e;
     }
     dropDatabaseClusterWide(database, databaseName);
+  }
+
+  /**
+   * Whether {@code databaseName} is what a drop that could not delete every file left: a name the server still registers, whose
+   * directory holds no database anymore. The schema went with the files the drop did delete, so there is nothing to open, and
+   * the open refuses the directory instead of creating an empty database in it, which is how the retry of such a drop went
+   * through before (issue #14365). The retry deletes what is left instead.
+   * <p>
+   * Only a registered name: a directory of the database directory that never was a database is not the server's to delete. And
+   * only without HA, as for a database that cannot be read.
+   */
+  private boolean isLeftOverOfAFailedDrop(final String databaseName) {
+    return server.getHA() == null && !server.isHARequested() && server.existsDatabase(databaseName) && !ArcadeDBServer.holdsDatabase(
+        new File(databaseDirectory(databaseName)));
   }
 
   /**
