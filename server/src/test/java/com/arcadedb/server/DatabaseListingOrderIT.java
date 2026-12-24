@@ -49,8 +49,10 @@ class DatabaseListingOrderIT extends BaseGraphServerTest {
       assertThat(overHttp).contains(NAMES).isSorted();
       assertThat(overHttp).isEqualTo(listed);
     } finally {
+      // Only what was created: dropping a database a failed create never made would throw and hide the failure that matters
       for (final String name : NAMES)
-        controlPlane.dropDatabase(name);
+        if (getServer(0).existsDatabase(name))
+          controlPlane.dropDatabase(name);
     }
   }
 
