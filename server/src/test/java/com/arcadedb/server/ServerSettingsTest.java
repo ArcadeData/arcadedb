@@ -152,7 +152,8 @@ class ServerSettingsTest {
       final HttpResponse<String> response = executeServerCommand("set server setting arcadedb.server.mode production");
 
       assertThat(response.statusCode()).isEqualTo(400);
-      assertThat(response.body()).contains(ServerSettingVetoTestPlugin.REFUSAL);
+      // The refusal is the error label, not only the detail production mode conceals (issue #15046)
+      assertThat(new JSONObject(response.body()).getString("error")).isEqualTo(ServerSettingVetoTestPlugin.REFUSAL);
       assertThat(getServer(0).getMode()).isEqualTo(before);
       assertThat(getServer(0).isProductionMode()).isFalse();
       assertThat(getServer(0).getOperatorSettingSource(GlobalConfiguration.SERVER_MODE.getKey()))
