@@ -42,7 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * cast.
  * <p>
  * The invariant: the security manager a database hands out exposes the {@link SecurityManager} interface and nothing
- * else of {@link ServerSecurity}, while the interface methods keep working through it.
+ * else of {@link ServerSecurity}, the interface methods keep working through it for Java callers, and a script reaches none.
  */
 class HostCodeSecurityViewIT extends BaseGraphServerTest {
 
@@ -100,36 +100,15 @@ class HostCodeSecurityViewIT extends BaseGraphServerTest {
       }
   }
 
+  /** Users belong to the server: a script works with its database and reaches none of the members of the interface either. */
   @Test
-  void hostCodeStillReachesTheSecurityManagerInterface() {
+  void scriptCannotReachTheSecurityManagerInterface() {
     final Database database = getServer(0).getDatabaseForOperator(getDatabaseName());
-    final ServerSecurity serverSecurity = getServer(0).getSecurity();
-    final String user = "u8405host";
 
-    try {
-      try (final ResultSet rs = database.command("js",
-          "database.getSecurity().createUser('" + user + "', 'pwd8405host'); database.getSecurity().existsUser('" + user
-              + "')")) {
-        assertThat(rs.next().<Boolean>getProperty("value")).isTrue();
+    for (final Method method : SecurityManager.class.getMethods())
+      try (final ResultSet rs = database.command("js", "typeof database.getSecurity()." + method.getName())) {
+        assertThat(rs.next().<String>getProperty("value")).as(method.getName()).isEqualTo("undefined");
       }
-      assertThat(serverSecurity.existsUser(user)).isTrue();
-
-      try (final ResultSet rs = database.command("js", "database.getSecurity().getUsers().contains('" + user + "')")) {
-        assertThat(rs.next().<Boolean>getProperty("value")).isTrue();
-      }
-
-      final String previousHash = serverSecurity.getUser(user).getPassword();
-      database.command("js", "database.getSecurity().setUserPassword('" + user + "', 'pwd8405other'); true").close();
-      assertThat(serverSecurity.getUser(user).getPassword()).isNotEqualTo(previousHash);
-
-      try (final ResultSet rs = database.command("js", "database.getSecurity().dropUser('" + user + "')")) {
-        assertThat(rs.next().<Boolean>getProperty("value")).isTrue();
-      }
-      assertThat(serverSecurity.existsUser(user)).isFalse();
-    } finally {
-      if (serverSecurity.existsUser(user))
-        serverSecurity.dropUser(user);
-    }
   }
 
   /**

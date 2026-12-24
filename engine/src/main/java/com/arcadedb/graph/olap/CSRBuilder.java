@@ -203,6 +203,8 @@ public class CSRBuilder {
     final long uncoveredMark = uncoveredEdgeWrites != null ? uncoveredEdgeWrites.get() : -1L;
     final Map<Integer, String> bucketToEdgeType = buildBucketToEdgeTypeMap(edgeTypes);
     final Set<String> scannedEdgeTypes = Set.copyOf(bucketToEdgeType.values());
+    // WHAT EACH SLICE IS SCANNED FROM: A TYPE OF THE SAME NAME THAT OWNS OTHER BUCKETS LATER IS NOT THE ONE THE SLICE HOLDS (#12507)
+    final Map<String, int[]> edgeTypeBuckets = bucketsPerEdgeType(bucketToEdgeType);
     boolean uncoveredEdgesSeen = false;
     // THE BUCKETS OF THE UNCOVERED EDGES MET: A TYPE THAT JOINS THE FILTER LATER HELD EDGES THE CSR DOES NOT HAVE (#10214)
     final IntHashSet uncoveredEdgeBuckets = new IntHashSet();
@@ -222,7 +224,7 @@ public class CSRBuilder {
       final long elapsedMs = System.currentTimeMillis() - startTime;
       LogManager.instance().log(this, Level.INFO, "CSR built: 0 nodes, 0 edges, 0.0 MB, %d ms", elapsedMs);
       return new CSRResult(new HashMap<>(), mapping, createEmptyBucketColumns(mapping)).withScanCoverage(uncoveredMark,
-          scannedEdgeTypes, uncoveredMark, uncoveredEdgeBuckets);
+          scannedEdgeTypes, uncoveredMark, uncoveredEdgeBuckets, edgeTypeBuckets);
     }
 
     // Detect property types from schema (instant, no scanning needed).
@@ -390,7 +392,8 @@ public class CSRBuilder {
 
       int[] bwdToFwd = null;
       if (insertionPositions != null) {
-        edgeColumnStores.put(edgeTypeName, edgePropertiesInForwardOrder(typeScan.edgeProperties, edgePropTypes, insertionPositions));
+        edgeColumnStores.put(edgeTypeName,
+            edgePropertiesInForwardOrder(edgeTypeName, typeScan.edgeProperties, edgePropTypes, insertionPositions));
         if (!reorder)
           bwdToFwdMap.put(edgeTypeName, bwdToFwd = new int[edgeCount]);
       }
@@ -443,7 +446,7 @@ public class CSRBuilder {
         totalMemory / (1024.0 * 1024.0), elapsedMs);
 
     return new CSRResult(csrPerType, mapping, bucketColumns, edgeColumnStores, bwdToFwdMap).withScanCoverage(
-        uncoveredEdgesSeen ? -1L : uncoveredMark, scannedEdgeTypes, uncoveredMark, uncoveredEdgeBuckets);
+        uncoveredEdgesSeen ? -1L : uncoveredMark, scannedEdgeTypes, uncoveredMark, uncoveredEdgeBuckets, edgeTypeBuckets);
   }
 
   private void registerVertexBuckets(final NodeIdMapping mapping, final Set<String> concreteVertexTypes) {
@@ -580,6 +583,24 @@ public class CSRBuilder {
       for (final int bucketId : database.getSchema().getType(name).getBucketIds(false))
         map.put(bucketId, name);
     return map;
+  }
+
+  /**
+   * The buckets of each concrete edge type of {@code bucketToEdgeType}, by the type's name, sorted (issue #12507). A bucket is what
+   * a slice is made of, and what tells the type it was scanned from from another that took its name: file ids are not reused, so a
+   * type dropped and created again, or one renamed over another, owns other buckets.
+   */
+  private static Map<String, int[]> bucketsPerEdgeType(final Map<Integer, String> bucketToEdgeType) {
+    final Map<String, int[]> buckets = new HashMap<>();
+    for (final Map.Entry<Integer, String> entry : bucketToEdgeType.entrySet()) {
+      final int[] known = buckets.get(entry.getValue());
+      final int[] grown = known == null ? new int[1] : Arrays.copyOf(known, known.length + 1);
+      grown[grown.length - 1] = entry.getKey();
+      buckets.put(entry.getValue(), grown);
+    }
+    for (final int[] ids : buckets.values())
+      Arrays.sort(ids);
+    return buckets;
   }
 
   /** The requested edge types and all their sub-types, or every edge type of the schema when none is requested. */
@@ -731,44 +752,6 @@ public class CSRBuilder {
     return missing;
   }
 
-  private void fillEdgeProperties(final Document edgeDoc, final ColumnStore store, final int edgeIdx,
-      final Map<String, Column.Type> detectedTypes) {
-    for (final Map.Entry<String, Column.Type> entry : detectedTypes.entrySet()) {
-      final String propName = entry.getKey();
-      final Object value = edgeDoc.get(propName);
-      if (value == null)
-        continue;
-
-      final Column column = store.getColumn(propName);
-      if (column == null)
-        continue;
-
-      switch (entry.getValue()) {
-      case INT:
-      case LONG:
-      case DOUBLE:
-        if (!(value instanceof Number))
-          continue;
-        break;
-      }
-
-      switch (entry.getValue()) {
-      case INT:
-        column.setInt(edgeIdx, ((Number) value).intValue());
-        break;
-      case LONG:
-        column.setLong(edgeIdx, ((Number) value).longValue());
-        break;
-      case DOUBLE:
-        column.setDouble(edgeIdx, ((Number) value).doubleValue());
-        break;
-      case STRING:
-        column.setString(edgeIdx, value.toString());
-        break;
-      }
-    }
-  }
-
   /**
    * Maps every edge bucket id the view materializes to the index of its type in {@code edgeTypeNames}, -1 for any other
    * bucket: the scan resolves the type of each edge it reads with one array read instead of a boxed map lookup.
@@ -876,15 +859,25 @@ public class CSRBuilder {
 
   /**
    * Copies the edge properties collected in scan order into a store in forward CSR order: {@code insertionPositions[pos]}
-   * is the scan position of the edge at forward position {@code pos}.
+   * is the scan position of the edge at forward position {@code pos}. A property whose collected values the column cannot hand back
+   * as they are gets no column in this slice (issue #13188): the column type comes from the edge types that declare the property,
+   * and a type that does not declare it can hold a 2.5 beside an INTEGER column. Every reader treats a slice without the column as
+   * one it cannot price, and reads the edge records.
    */
-  private static ColumnStore edgePropertiesInForwardOrder(final Map<String, GrowingPropertyArray> collected,
-      final Map<String, Column.Type> edgePropTypes, final int[] insertionPositions) {
+  private static ColumnStore edgePropertiesInForwardOrder(final String edgeTypeName,
+      final Map<String, GrowingPropertyArray> collected, final Map<String, Column.Type> edgePropTypes,
+      final int[] insertionPositions) {
     final int edgeCount = insertionPositions.length;
     final ColumnStore store = new ColumnStore(edgeCount);
     for (final Map.Entry<String, Column.Type> pt : edgePropTypes.entrySet()) {
-      store.createColumn(pt.getKey(), pt.getValue());
       final GrowingPropertyArray source = collected.get(pt.getKey());
+      if (source != null && source.isLossy()) {
+        LogManager.instance().log(CSRBuilder.class, Level.WARNING,
+            "Edge property '%s' of edge type '%s' has no column: a value of it does not fit the %s column of the types that declare it,"
+                + " so the edge records are read instead", pt.getKey(), edgeTypeName, pt.getValue());
+        continue;
+      }
+      store.createColumn(pt.getKey(), pt.getValue());
       final Column column = store.getColumn(pt.getKey());
       if (source == null || column == null)
         continue;
@@ -1387,6 +1380,8 @@ public class CSRBuilder {
     // SEE GraphAnalyticalView.Snapshot.uncoveredWritesMark AND uncoveredEdgeBuckets (ISSUE #10214)
     private       long                           uncoveredWritesMark   = -1L;
     private       IntHashSet                     uncoveredEdgeBuckets;
+    // SEE GraphAnalyticalView.Snapshot.edgeTypeBuckets (ISSUE #12507)
+    private       Map<String, int[]>             edgeTypeBuckets;
 
     public CSRResult(final Map<String, CSRAdjacencyIndex> csrPerType, final NodeIdMapping mapping,
         final ColumnStore[] bucketColumns) {
@@ -1404,16 +1399,18 @@ public class CSRBuilder {
     }
 
     CSRResult withScanCoverage(final long uncoveredEdgeFreeAsOf, final Set<String> scannedEdgeTypes, final long uncoveredWritesMark,
-        final IntHashSet uncoveredEdgeBuckets) {
+        final IntHashSet uncoveredEdgeBuckets, final Map<String, int[]> edgeTypeBuckets) {
       this.uncoveredEdgeFreeAsOf = uncoveredEdgeFreeAsOf;
       this.scannedEdgeTypes = scannedEdgeTypes;
       this.uncoveredWritesMark = uncoveredWritesMark;
       this.uncoveredEdgeBuckets = uncoveredEdgeBuckets;
+      this.edgeTypeBuckets = edgeTypeBuckets;
       return this;
     }
 
     long getUncoveredEdgeFreeAsOf() { return uncoveredEdgeFreeAsOf; }
     Set<String> getScannedEdgeTypes() { return scannedEdgeTypes; }
+    Map<String, int[]> getEdgeTypeBuckets() { return edgeTypeBuckets; }
     long getUncoveredWritesMark() { return uncoveredWritesMark; }
     IntHashSet getUncoveredEdgeBuckets() { return uncoveredEdgeBuckets; }
     public Map<String, CSRAdjacencyIndex> getCsrPerType() { return csrPerType; }
@@ -1436,6 +1433,7 @@ public class CSRBuilder {
     private long[]   nullBitset;
     private int      count;
     private int      capacity;
+    private boolean  lossy;
 
     GrowingPropertyArray(final Column.Type type) {
       this.type = type;
@@ -1465,13 +1463,20 @@ public class CSRBuilder {
         switch (type) {
         case INT:
           if (value instanceof Number n) {
-            intData[count] = n.intValue();
+            final int stored = n.intValue();
+            // a 2.5 stored as 2, a NaN as 0, a long past the int range as its low bits: the column would serve another weight
+            if ((double) stored != n.doubleValue())
+              lossy = true;
+            intData[count] = stored;
             clearNull(count);
           }
           break;
         case LONG:
           if (value instanceof Number n) {
-            longData[count] = n.longValue();
+            final long stored = n.longValue();
+            if ((double) stored != n.doubleValue())
+              lossy = true;
+            longData[count] = stored;
             clearNull(count);
           }
           break;
@@ -1482,12 +1487,25 @@ public class CSRBuilder {
           }
           break;
         case STRING:
+          // the weight of a STRING column is the default one, so a number in it would be served as if the edge had none
+          if (value instanceof Number)
+            lossy = true;
           stringData[count] = value.toString();
           clearNull(count);
           break;
         }
       }
       count++;
+    }
+
+    /**
+     * True when a value added to this array is one its column cannot hand back as the weight the edge record gives (issue #13188):
+     * the column type is the one the edge types that declare the property have, and the edges of a type that does not declare it
+     * hold whatever was written. A value that is not a number is not lossy: its slot stays empty and weighs the default, as the
+     * record's does.
+     */
+    boolean isLossy() {
+      return lossy;
     }
 
     void addNull() {

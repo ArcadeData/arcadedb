@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.traversal;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.TargetLabels;
 
 import java.util.BitSet;
 import java.util.HashSet;
@@ -69,10 +70,10 @@ public final class DistinctVertexCounter {
    *
    * @return false when there is no view or it does not map {@code start}, and the caller has to walk the records
    */
-  public boolean countThroughView(final Vertex start, final boolean excludeStart, final String targetLabel) {
+  public boolean countThroughView(final Vertex start, final boolean excludeStart, final TargetLabels targetLabels) {
     if (view == null)
       return false;
-    final long added = view.countInto(start, excludeStart, targetLabel, ids);
+    final long added = view.countInto(start, excludeStart, targetLabels, ids);
     if (added < 0)
       return false;
     count += added;

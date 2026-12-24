@@ -86,14 +86,15 @@ final class TruncateRecordDeleter {
    * @return the failure that stopped the scan, or {@code null} when every record was deleted.
    */
   static RuntimeException deleteAll(final Database db, final int batchSize, final RecordScan scan) {
-    return deleteAll(db, batchSize, scan, null);
+    return deleteAll(db, batchSize, scan, null, null, null);
   }
 
   /**
    * @param own the transaction the statement owns, swapped for the next one at every batch commit; {@code null} when the deletes
    *            run in the caller's transaction, which is never committed here.
    */
-  private static RuntimeException deleteAll(final Database db, final int batchSize, final RecordScan scan, final OwnTransaction[] own) {
+  private static RuntimeException deleteAll(final Database db, final int batchSize, final RecordScan scan, final OwnTransaction[] own,
+      final Runnable beforeCommit, final Runnable afterBatch) {
     // LocalBucket.scan wraps every callback in a try/catch that logs any exception as a per-record "Error on loading
     // record" and keeps scanning - so a failure here (an HA leader change interrupting a mid-scan commit, a
     // BeforeRecordDelete listener refusing) used to be silently turned into a partial truncate reported as success,
@@ -105,22 +106,30 @@ final class TruncateRecordDeleter {
     final long[] readIn = { beginSequence(db) };
     scan.run(record -> {
       try {
-        // The scan read this record from its bucket in the transaction the delete runs in, and says so: scanType and scanBucket
-        // leave the read marker unset, so a record a concurrent transaction deleted and committed after the scan found it
-        // failed the statement with a RecordNotFoundException naming a record the statement never named, which nothing
-        // retries (issue #11731). Marked, its delete raises the retryable ConcurrentModificationException a DELETE FROM
-        // gets in the same position (#8984, #10263 for an edge). It is not skipped instead: by the time the slot is found
-        // empty the before-delete listeners ran and the index removals of the record are in the transaction, and a skip
-        // would commit them for a record this transaction did not delete
+        // The scan read this record from its bucket in the transaction the delete runs in, and says so. Unmarked, a record a
+        // concurrent transaction deleted and committed after the scan found it failed the statement with a
+        // RecordNotFoundException naming a record the statement never named, which nothing retries (issue #11731). Marked, its
+        // delete raises the retryable ConcurrentModificationException a DELETE FROM gets in the same position (#8984, #10263
+        // for an edge). It is not skipped instead: by the time the slot is found empty the before-delete listeners ran and the
+        // index removals of the record are in the transaction, and a skip would commit them for a record this transaction did
+        // not delete.
+        // scanType and scanBucket mark their records too (#12575), but with the transaction that read the PAGE: after a batch
+        // commit below, the rest of that page still carries the committed one, and this re-marks it with the new transaction
         if (record instanceof ImmutableDocument document)
           document.setReadInTransaction(readIn[0]);
         record.delete();
         if (own != null && batchSize > 0 && ++count[0] % batchSize == 0) {
+          // asked while the batch is still the statement's: a refusal here leaves it to the rollback of deleteAllInOwnTransaction
+          if (beforeCommit != null)
+            beforeCommit.run();
           // ownership is dropped BEFORE the commit and taken back after it, as RepairTransaction does: a commit that throws has
           // already disposed of its context, and what is left on the thread then belongs to the caller (issue #9977)
           final OwnTransaction inFlight = own[0];
           own[0] = null;
           inFlight.commit();
+          // between two transactions of the statement: a failure here stops the deletion as one of a delete does
+          if (afterBatch != null)
+            afterBatch.run();
           own[0] = OwnTransaction.begin((DatabaseInternal) db);
           readIn[0] = beginSequence(db);
         }
@@ -152,6 +161,22 @@ final class TruncateRecordDeleter {
    */
   static RuntimeException deleteAllInOwnTransaction(final Database db, final int batchSize, final RecordScan scan,
       final AfterDeletion afterDeletion, final String what) {
+    return deleteAllInOwnTransaction(db, batchSize, scan, null, null, afterDeletion, what);
+  }
+
+  /**
+   * As {@link #deleteAllInOwnTransaction(Database, int, RecordScan, AfterDeletion, String)}, and runs {@code afterBatch} every time a
+   * batch has committed, before the next one begins: no transaction of the statement is open while it runs. Not run after the commit
+   * of the last, partial, batch, which {@code afterDeletion} follows.
+   *
+   * @param beforeCommit work to run before the first record is deleted and before every commit of a batch, the last one included,
+   *                     while the batch is still open, or {@code null} for none. What it throws ends the deletion, as the failure of a
+   *                     delete does, and the open batch is rolled back: no batch is committed once it has refused one (issue #14339).
+   * @param afterBatch   work to run between two batches, or {@code null} for none. What it throws ends the deletion, as the failure
+   *                     of a delete does.
+   */
+  static RuntimeException deleteAllInOwnTransaction(final Database db, final int batchSize, final RecordScan scan,
+      final Runnable beforeCommit, final Runnable afterBatch, final AfterDeletion afterDeletion, final String what) {
     // Without this every delete below would fail with "Transaction not begun" unless the database happens to run
     // with autoTransaction on, which is what made this whole path unreachable before issue #6220 - the batching and
     // the index drop/rebuild only ever ran on a caller's transaction, which is precisely where they must not.
@@ -164,7 +189,9 @@ final class TruncateRecordDeleter {
     RuntimeException failure = null;
     try {
       try {
-        failure = deleteAll(db, batchSize, scan, own);
+        if (beforeCommit != null)
+          beforeCommit.run();
+        failure = deleteAll(db, batchSize, scan, own, beforeCommit, afterBatch);
       } catch (final RuntimeException e) {
         // Not a duplicate of deleteAll's own handling: that one catches what the per-record callback raises and
         // hands it back as a value, this one catches what the SCAN raises around the callback - resolving buckets,
@@ -179,6 +206,12 @@ final class TruncateRecordDeleter {
       own[0] = null;
       if (held != null) {
         try {
+          if (failure == null && beforeCommit != null)
+            try {
+              beforeCommit.run();
+            } catch (final RuntimeException e) {
+              failure = e;
+            }
           if (failure == null)
             held.commit();
           else

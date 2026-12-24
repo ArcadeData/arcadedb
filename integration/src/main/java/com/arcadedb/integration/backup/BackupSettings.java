@@ -18,6 +18,7 @@
  */
 package com.arcadedb.integration.backup;
 
+import com.arcadedb.integration.backup.format.FullBackupFormat;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 
@@ -65,6 +66,12 @@ public class BackupSettings {
    * {@link com.arcadedb.GlobalConfiguration#BACKUP_MAX_MB_PER_SECOND}.
    */
   public       Integer             maxMBPerSecond;
+  /**
+   * Run before every chunk read from the database files and between two archive entries, or {@code null} for none. It ends the
+   * backup by throwing: the partial archive is removed and the caller sees that exception. Set by the SQL statement, which hands
+   * over the check of the statement it runs for, so a backup that was asked to stop does not run to its end.
+   */
+  public       Runnable            abortCheck;
 
   protected void parseParameters(final String[] args) {
     if (args != null)
@@ -98,6 +105,20 @@ public class BackupSettings {
       } catch (final IOException e) {
         throw new IllegalArgumentException("Backup file cannot contain path change because the directory is specified", e);
       }
+    }
+
+    // THE NAME FullBackupFormat PUBLISHES UNDER: java.io.File DROPS A TRAILING SEPARATOR, SO "weekly.partial/" BECOMES "weekly.partial"
+    if (file != null) {
+      final String name = new File(file.startsWith("file://") ? file.substring("file://".length()) : file).getName();
+      if (name.endsWith(FullBackupFormat.PARTIAL_SUFFIX))
+        throw new IllegalArgumentException(
+            "Backup file name cannot end in '%s': that suffix marks an incomplete backup, which is deleted when stale".formatted(
+                FullBackupFormat.PARTIAL_SUFFIX));
+      // THE BACKUP OF "x" WRITES "x.sha256": AN ARCHIVE OF THAT NAME WOULD BE REPLACED BY IT (ISSUE #15629)
+      if (name.endsWith(FullBackupFormat.DIGEST_SUFFIX))
+        throw new IllegalArgumentException(
+            "Backup file name cannot end in '%s': that suffix marks the file with the digest of a backup".formatted(
+                FullBackupFormat.DIGEST_SUFFIX));
     }
 
     if (file == null)

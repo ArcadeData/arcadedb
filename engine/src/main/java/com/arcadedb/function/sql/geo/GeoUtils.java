@@ -22,6 +22,7 @@ import com.arcadedb.log.LogManager;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryCollection;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.util.AffineTransformation;
@@ -29,6 +30,7 @@ import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
 import org.locationtech.jts.io.WKTWriter;
 import org.locationtech.jts.operation.distance.DistanceOp;
+import org.locationtech.jts.operation.union.UnaryUnionOp;
 import org.locationtech.spatial4j.context.SpatialContext;
 import org.locationtech.spatial4j.context.SpatialContextFactory;
 import org.locationtech.spatial4j.context.jts.DatelineRule;
@@ -39,9 +41,12 @@ import org.locationtech.spatial4j.shape.Circle;
 import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
+import org.locationtech.spatial4j.shape.ShapeCollection;
+import org.locationtech.spatial4j.shape.SpatialRelation;
 import org.locationtech.spatial4j.shape.jts.JtsGeometry;
 import org.locationtech.spatial4j.shape.jts.JtsShapeFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -184,15 +189,13 @@ public class GeoUtils {
 
     try {
       final GeometryFactory factory = geometry.getFactory();
-      Geometry result = null;
-      for (int shift = -360; shift <= 360; shift += 360) {
+      final List<Geometry> parts = new ArrayList<>(3);
+      for (int shift = -360; shift <= 360; shift += 360)
         // the part that lands inside [-180, 180] once moved by 'shift'
-        final Geometry part = geometry.intersection(factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)));
-        if (part.isEmpty())
-          continue;
-        final Geometry moved = AffineTransformation.translationInstance(shift, 0).transform(part);
-        result = result == null ? moved : result.union(moved);
-      }
+        addPartInStrip(geometry, factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)),
+            AffineTransformation.translationInstance(shift, 0), factory, parts);
+      // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
+      final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
     } catch (final RuntimeException e) {
       // an invalid shape (a self-intersecting polygon) fails in the overlay: not a geometry, like any other unreadable one
@@ -200,6 +203,99 @@ public class GeoUtils {
           e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * Adds to {@code parts} what lies of {@code geometry} inside {@code strip}, moved by {@code move}. A GEOMETRYCOLLECTION is cut
+   * member by member, so each member is held to its own dimension: a polygon of a collection that touches the cut from beyond
+   * leaves no line at the antimeridian, as it leaves none in a MULTIPOLYGON.
+   */
+  private static void addPartInStrip(final Geometry geometry, final Geometry strip, final AffineTransformation move,
+      final GeometryFactory factory, final List<Geometry> parts) {
+    if (geometry.getClass() == GeometryCollection.class) {
+      for (int i = 0; i < geometry.getNumGeometries(); i++)
+        addPartInStrip(geometry.getGeometryN(i), strip, move, factory, parts);
+      return;
+    }
+    final Geometry part = sameDimension(geometry.intersection(strip), geometry.getDimension(), factory);
+    if (!part.isEmpty())
+      parts.add(move.transform(part));
+  }
+
+  /**
+   * What is left of a shape cut at the antimeridian that is still the kind of shape it was: a polygon that lies beyond the cut and
+   * touches it leaves a line (or a point) on it, which is its edge seen from the other side, not a part of the shape.
+   */
+  private static Geometry sameDimension(final Geometry part, final int dimension, final GeometryFactory factory) {
+    if (part.getDimension() == dimension && part.getClass() != GeometryCollection.class)
+      return part;
+    final List<Geometry> kept = new ArrayList<>();
+    for (int i = 0; i < part.getNumGeometries(); i++) {
+      final Geometry member = part.getGeometryN(i);
+      if (member.getDimension() == dimension)
+        kept.add(member);
+    }
+    return factory.buildGeometry(kept);
+  }
+
+  /**
+   * Whether {@code a} covers {@code b}: every point of {@code b} is a point of {@code a}, so a shape contains itself, as
+   * OGC {@code ST_Contains}, JTS and PostGIS answer. The relation {@code geo.contains} answers; {@link #within} is its
+   * converse.
+   * <p>
+   * Spatial4j's {@code relate} returns a single relation, in which CONTAINS and WITHIN are OGC's covers and covered-by.
+   * For two equal shapes it answers one of the two, which one depending on the kinds of shape and their order (CONTAINS
+   * for a polygon against itself, WITHIN for a box read as a rectangle against the same box written with an extra vertex),
+   * and INTERSECTS for two equal points or two equal collections of shapes. Reading CONTAINS alone, and WITHIN alone for
+   * {@code geo.within}, left a shape out of itself, and an indexed {@code geo.within(coords, <shape>)} missed the record
+   * holding that very shape (issue #12271).
+   */
+  public static boolean contains(final Shape a, final Shape b) {
+    final SpatialRelation relation = a.relate(b);
+    if (relation == SpatialRelation.CONTAINS)
+      return true;
+    return relation == SpatialRelation.WITHIN ? sameSet(a, b) : equalShapes(relation, a, b);
+  }
+
+  /**
+   * Whether {@code a} lies inside {@code b}: {@code within(a, b) == contains(b, a)}, so a shape is within itself. The
+   * relation {@code geo.within} and the {@code isWithin()} method answer.
+   */
+  public static boolean within(final Shape a, final Shape b) {
+    final SpatialRelation relation = a.relate(b);
+    if (relation == SpatialRelation.WITHIN)
+      return true;
+    return relation == SpatialRelation.CONTAINS ? sameSet(a, b) : equalShapes(relation, a, b);
+  }
+
+  /**
+   * Spatial4j answers INTERSECTS for two points that are equal (DISJOINT otherwise), and for two equal collections of
+   * shapes (a mixed GEOMETRYCOLLECTION, a BUFFER of a line), which combine the relations of their members: a member
+   * contained and another disjoint make INTERSECTS, where any other kind of shape answers CONTAINS for the same set of
+   * points. Such a collection has no JTS form to compare, so it is the same set when it is the same shape as written.
+   */
+  private static boolean equalShapes(final SpatialRelation relation, final Shape a, final Shape b) {
+    return relation == SpatialRelation.INTERSECTS && ((a instanceof Point && b instanceof Point) || a.equals(b));
+  }
+
+  /**
+   * Whether two shapes, one of which covers the other, are the same set of points. A circle is compared as written, the
+   * polygon JTS would make of it being an approximation, and so is a shape JTS has no geometry for (a collection of mixed
+   * shapes, a buffered line): {@code getGeometryFrom} throws for it, where {@code geo.within} and {@code geo.contains}
+   * answered false before shapes were compared.
+   */
+  private static boolean sameSet(final Shape a, final Shape b) {
+    if (a.equals(b))
+      return true;
+    if (!hasJtsForm(a) || !hasJtsForm(b))
+      return false;
+    final JtsShapeFactory shapeFactory = SPATIAL_CONTEXT.getShapeFactory();
+    return shapeFactory.getGeometryFrom(a).equalsTopo(shapeFactory.getGeometryFrom(b));
+  }
+
+  /** The shapes {@link JtsShapeFactory#getGeometryFrom} makes a geometry of, a circle excepted (it is only approximated). */
+  private static boolean hasJtsForm(final Shape shape) {
+    return shape instanceof JtsGeometry || shape instanceof Point || shape instanceof Rectangle;
   }
 
   /**
@@ -228,9 +324,9 @@ public class GeoUtils {
     if (a.relate(b).intersects())
       return 0.0;
 
-    final JtsShapeFactory shapeFactory = SPATIAL_CONTEXT.getShapeFactory();
-    final Geometry ga = shapeFactory.getGeometryFrom(a);
-    final Geometry gb = shapeFactory.getGeometryFrom(b);
+    // a GEOMETRYCOLLECTION of mixed members is a ShapeCollection, which getGeometryFrom refuses (issue #15440)
+    final Geometry ga = shapeToJts(a, true);
+    final Geometry gb = shapeToJts(b, true);
     double min = Double.MAX_VALUE;
     for (int shift = -360; shift <= 360; shift += 360) {
       final Geometry moved = shift == 0 ? gb : AffineTransformation.translationInstance(shift, 0).transform(gb);
@@ -249,8 +345,11 @@ public class GeoUtils {
   public static double haversineRadians(final double lon1, final double lat1, final double lon2, final double lat2) {
     final double deltaLat = Math.toRadians(lat2 - lat1);
     final double deltaLon = Math.toRadians(lon2 - lon1);
-    final double h = Math.pow(Math.sin(deltaLat / 2), 2)
-        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.pow(Math.sin(deltaLon / 2), 2);
+    // h is a squared sine, so it belongs to [0, 1], but the sum rounds a few ULPs outside: above 1 near the antipodes, and below 0
+    // for a latitude past a pole (a raw map reaches here without the check point() makes). sqrt(h) or sqrt(1 - h) is NaN
+    // there (issue #12972). Math.min and Math.max keep a NaN coordinate NaN, which is what an empty geometry answers (#12277)
+    final double h = Math.max(0.0, Math.min(1.0, Math.pow(Math.sin(deltaLat / 2), 2)
+        + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.pow(Math.sin(deltaLon / 2), 2)));
     return 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
   }
 
@@ -283,26 +382,18 @@ public class GeoUtils {
    * Parse a WKT string or Shape into a JTS Geometry for advanced operations (buffer, envelope, etc.).
    * Returns null if the value is null.
    * <p>
-   * When the input is a {@link JtsGeometry}, the underlying JTS geometry is returned directly to
-   * avoid lossy WKT round-trips. A {@link Rectangle}, and Spatial4j's {@code ENVELOPE} text (which the JTS WKT reader
-   * does not understand), are converted by {@link #rectangleToJts}.
+   * A {@link Shape} is converted as it is by {@link #shapeToJts}, with no WKT round-trip. A WKT text is read by the JTS
+   * reader, but for Spatial4j's {@code ENVELOPE} text (which the JTS WKT reader does not understand), converted by
+   * {@link #rectangleToJts}, also as a member of a GEOMETRYCOLLECTION.
    * </p>
    */
   public static Geometry parseJtsGeometry(final Object value) {
     if (value == null)
       return null;
-    // Fast path: JtsGeometry wraps the JTS Geometry directly — no WKT round-trip needed
-    if (value instanceof JtsGeometry jtsShape)
-      return jtsShape.getGeom();
-    // A Rectangle (bounding box shape) is converted as it is: written as WKT it would be ENVELOPE, which JTS cannot read
-    if (value instanceof Rectangle rect)
-      return rectangleToJts(rect);
-    final String wkt;
     if (value instanceof Shape shape)
-      wkt = toWKT(shape);
-    else
-      wkt = value.toString().trim();
-    if (wkt == null || wkt.isEmpty())
+      return shapeToJts(shape, false);
+    final String wkt = value.toString().trim();
+    if (wkt.isEmpty())
       return null;
     // Spatial4j's ENVELOPE (minX, maxX, maxY, minY), which JTS cannot read: read as the Rectangle it is
     if (wkt.startsWith("ENVELOPE")) {
@@ -312,7 +403,59 @@ public class GeoUtils {
     }
     try {
       return WKT_READER.get().read(wkt);
-    } catch (ParseException e) {
+    } catch (final ParseException e) {
+      // an ENVELOPE member of a GEOMETRYCOLLECTION, which only Spatial4j reads: converted as the collection it is
+      final Shape shape = parseShapeOrNull(wkt);
+      if (shape instanceof ShapeCollection<?>)
+        return shapeToJts(shape, false);
+      throw new IllegalArgumentException("Cannot parse JTS geometry from WKT: " + wkt, e);
+    }
+  }
+
+  private static Shape parseShapeOrNull(final String wkt) {
+    try {
+      return parseGeometry(wkt);
+    } catch (final IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /**
+   * The JTS geometry of a Spatial4j shape, converted as it is: a {@link JtsGeometry} is the geometry it wraps, a
+   * {@link Point} the JTS point of its coordinates, a {@link Rectangle} goes through {@link #rectangleToJts}, and a
+   * {@link ShapeCollection} (what Spatial4j makes of a GEOMETRYCOLLECTION of mixed members) is the GEOMETRYCOLLECTION of
+   * its members, each converted the same way. Written as WKT, a rectangle is {@code ENVELOPE}, which the JTS reader cannot
+   * read, so a collection holding an axis-aligned box was refused (issue #15440); and the Spatial4j WKT writer keeps 6
+   * decimals, so a point read back from it had moved.
+   * <p>
+   * Any other shape (a circle, a buffered line) has no exact JTS form: with {@code approximate} it is the polygon
+   * {@link JtsShapeFactory#getGeometryFrom} approximates it with, which throws for a shape it has none for; without, it is
+   * read back from its WKT, which the JTS reader refuses.
+   */
+  static Geometry shapeToJts(final Shape shape, final boolean approximate) {
+    if (shape instanceof JtsGeometry jtsShape)
+      return jtsShape.getGeom();
+    if (shape instanceof Rectangle rect)
+      return rectangleToJts(rect);
+    if (shape instanceof Point point)
+      return point.isEmpty() ?
+          SPATIAL_CONTEXT.getGeometryFactory().createPoint() :
+          SPATIAL_CONTEXT.getShapeFactory().getGeometryFrom(point);
+    if (shape instanceof ShapeCollection<?> collection) {
+      final Geometry[] members = new Geometry[collection.size()];
+      for (int i = 0; i < members.length; i++)
+        members[i] = shapeToJts(collection.get(i), approximate);
+      return SPATIAL_CONTEXT.getGeometryFactory().createGeometryCollection(members);
+    }
+    if (approximate)
+      return SPATIAL_CONTEXT.getShapeFactory().getGeometryFrom(shape);
+    return readJts(toWKT(shape));
+  }
+
+  private static Geometry readJts(final String wkt) {
+    try {
+      return WKT_READER.get().read(wkt);
+    } catch (final ParseException e) {
       throw new IllegalArgumentException("Cannot parse JTS geometry from WKT: " + wkt, e);
     }
   }

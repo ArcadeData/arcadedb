@@ -27,6 +27,7 @@ import java.net.http.HttpClient;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 /**
  * Public interface for the High Availability server plugin. Consumed by HTTP handlers,
@@ -450,6 +451,21 @@ public interface HAServerPlugin extends ServerPlugin {
     return -1L;
   }
 
+  /**
+   * Closes a replicated database nobody uses on this node (issue #15621), by running {@code close}, which closes and deregisters
+   * {@code database} unless it was used meanwhile and answers whether it did. The implementation runs it only while no entry of
+   * the cluster's log is being applied to the database and none can start, and refuses when it needs the database open. It must
+   * not wait for either: the check that asks has other databases to look at, and asks again.
+   * <p>
+   * The close is this node's own: it is not replicated, and an entry applied later reopens the database.
+   *
+   * @return whether the database was closed; {@code false} when this HA implementation has no such support, which keeps every
+   * replicated database open
+   */
+  default boolean closeIdleDatabase(final String databaseName, final ServerDatabase database, final BooleanSupplier close) {
+    return false;
+  }
+
   String getClusterName();
 
   Map<String, Object> getStats();
@@ -672,9 +688,27 @@ public interface HAServerPlugin extends ServerPlugin {
   void shutdownRemoteServer(String serverName);
 
   /**
-   * Disconnects this node from the cluster (closes Raft server and client).
+   * Disconnects this node from the cluster (closes Raft server and client). On the leader this first hands the
+   * leadership to a follower, as a graceful shutdown does ({@code arcadedb.ha.leaderHandOffOnShutdown}).
    */
   void disconnectCluster();
+
+  /**
+   * Asked by {@code ArcadeDBServer.stopInternal()} as the very first step of a server shutdown, before any plugin is
+   * stopped (issue #15238). {@code PluginManager.stopPlugins()} stops the plugins in the reverse of their discovery order,
+   * which is not the start priority, so a plugin that sorts after the HA plugin is stopped first and may wait for a long
+   * time in its {@code stopService()} (the auto-backup scheduler waits up to 30 s for a running backup). Whatever the HA
+   * plugin must do while the node is still a full member of the cluster, and cannot afford to have delayed by that wait,
+   * is done here: the Raft implementation hands the leadership of a leader to a follower, so a Kubernetes pod that is
+   * killed after its termination grace period has still left the cluster with a leader.
+   * <p>
+   * The step stays part of the implementation's own stop, which runs it when it was not done yet, so a caller that stops
+   * the HA service without this ({@code disconnect cluster}) loses nothing, and a step done here is not repeated there.
+   * The caller ignores any exception: the shutdown goes on whatever this does.
+   */
+  default void prepareForShutdown() {
+    // DEFAULT IMPLEMENTATION: NOTHING TO DO AHEAD OF THE PLUGINS' STOP
+  }
 
   /**
    * Joins the server named by {@code serverAddress} to this node's cluster, the other half of the
@@ -903,6 +937,22 @@ public interface HAServerPlugin extends ServerPlugin {
    */
   default void awaitLocalApply() {
     // No-op by default; Raft implementation overrides.
+  }
+
+  /**
+   * Creates {@code databaseName} on every node through the replicated log, and returns once THIS node has it (issue #11848).
+   * <p>
+   * Log first, files second: the entry is submitted before any node creates the database, and its apply creates it on every
+   * node, the submitting one included. A create that created the database here first and replicated it second left a copy
+   * no other node had whenever the entry never committed (the followers unreachable, then this node lost the leadership
+   * before a quorum appended it), and nothing ever removed it. An entry the cluster gave up on is now one no node applied, and
+   * an entry that commits after the caller gave up waiting creates the database everywhere, this node included.
+   *
+   * @return {@code false} when this implementation replicates no database creation, so the caller creates the database on
+   * this node only; {@code true} once the database is created and this node has applied the entry
+   */
+  default boolean createDatabaseInCluster(final String databaseName) {
+    return false;
   }
 
   /**

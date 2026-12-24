@@ -612,7 +612,7 @@ public final class HybridSearch {
     // a name that is a full-text index over several types designates the per-type indexes it spans (issue #11137)
     final List<TypeIndex> typeIndexes;
     try {
-      typeIndexes = FullTextSearch.resolveFullTextIndexes(database, indexName);
+      typeIndexes = FullTextSearch.resolveReadableFullTextIndexes(database, indexName);
     } catch (final SchemaException e) {
       // still a schema refusal, with the indexes the caller can pick from (issue #11633: it was re-wrapped as a generic one);
       // no cause: a SchemaException carrying one is answered as a server fault (HTTP 500), and this one is the same refusal
@@ -645,9 +645,15 @@ public final class HybridSearch {
     // Score descending, tie-broken by RID so tied hits rank deterministically rather than by hash order.
     ranked.sort(Map.Entry.<RID, Float>comparingByValue().reversed().thenComparing(Map.Entry::getKey));
 
-    final List<LegRow> rows = new ArrayList<>(ranked.size());
-    for (final Map.Entry<RID, Float> hit : ranked)
+    // Cut to the leg's window, as the vector leg is: off the top-k path (a prohibited term, a phrase, a prefix, ...) and over a
+    // logical index of several types, the search answers the union of each bucket's or each type's best 'limit', so without the
+    // cut the fused answer and the expansion seeds changed with the bucket count and with how the query was written (#14926)
+    final int size = Math.min(ranked.size(), limit);
+    final List<LegRow> rows = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      final Map.Entry<RID, Float> hit = ranked.get(i);
       rows.add(new LegRow(hit.getKey(), hit.getValue().doubleValue()));
+    }
 
     legs.put(LEG_FULLTEXT, new JSONObject()
         .put("indexName", typeIndexes.size() == 1 ? typeIndex.getName() : indexName)

@@ -61,6 +61,12 @@ public class MaterializedViewChangeListener
    * Each listener therefore registers its own callback, and both follow the view to its current instance at commit.
    */
   private final String callbackKey;
+  /**
+   * The registration sequence the listener took once registered on every source type (issue #15582), 0 before: a transaction that
+   * wrote to a source type before it owes the view the pass that reads those writes, see
+   * {@link LocalSchema#reconcileMaterializedViewsRegisteredSince}.
+   */
+  private volatile long registrationSequence;
 
   public MaterializedViewChangeListener(final DatabaseInternal database, final MaterializedViewImpl view) {
     this.database = database;
@@ -111,19 +117,47 @@ public class MaterializedViewChangeListener
     else if (view.isGroupedDelta())
       groupedCapture(tx).after(record, created);
     else
-      tx.addAfterCommitCallbackIfAbsent(callbackKey, () -> {
-        final MaterializedViewImpl target = targetAtCommit();
-        if (target == null)
-          return;
-        try {
-          // This capture holds no records: a view upgraded to per-record since the change was made owes a full pass instead
-          if (target.tracksPendingDelta())
-            target.requestFullPass(false);
-          MaterializedViewRefresher.refreshAfterCommit(database, target);
-        } catch (final Exception e) {
-          markStale(target, e);
-        }
-      });
+      registerRefresh(tx);
+  }
+
+  /** The commit of a view refreshed as a whole: one pass after the commit, whatever the transaction changed. */
+  private void registerRefresh(final TransactionContext tx) {
+    tx.addAfterCommitCallbackIfAbsent(callbackKey, () -> {
+      final MaterializedViewImpl target = targetAtCommit();
+      if (target == null)
+        return;
+      try {
+        // This capture holds no records: a view upgraded to per-record since the change was made owes a full pass instead
+        if (target.tracksPendingDelta())
+          target.requestFullPass(false);
+        MaterializedViewRefresher.refreshAfterCommit(database, target);
+      } catch (final Exception e) {
+        markStale(target, e);
+      }
+    });
+  }
+
+  long getRegistrationSequence() {
+    return registrationSequence;
+  }
+
+  void registered(final long sequence) {
+    registrationSequence = sequence;
+  }
+
+  /**
+   * The transaction wrote to a source type before this listener was registered (issue #15582), so some of its changes were captured
+   * by nothing: what it captured since cannot be applied as the whole delta of the transaction. The capture is overflowed, as when
+   * it outgrows its cap, so the commit asks the view for a full pass instead; a view refreshed as a whole takes the pass it takes
+   * after every commit. Called at the commit, while the transaction is still BEGUN and before its before-commit callbacks run.
+   */
+  void missedChangesOf(final TransactionContext tx) {
+    if (view.isPerRecord())
+      transactionDelta(tx).overflow();
+    else if (view.isGroupedDelta())
+      groupedCapture(tx).overflow();
+    else
+      registerRefresh(tx);
   }
 
   /**
@@ -145,13 +179,18 @@ public class MaterializedViewChangeListener
    * next change re-registers it with the same buffer, whose extra RIDs only cost a re-evaluation of their current state.
    */
   private void captureDelta(final TransactionContext tx, final Record record) {
+    transactionDelta(tx).add(record.getIdentity());
+  }
+
+  /** The buffer of this transaction's changed source records of a per-record view, registered with the transaction on first use. */
+  private TransactionDelta transactionDelta(final TransactionContext tx) {
     TransactionDelta delta = (TransactionDelta) tx.getDerived(this);
     if (delta == null) {
       delta = new TransactionDelta();
       tx.putDerived(this, delta);
     }
-    delta.add(record.getIdentity());
     tx.addAfterCommitCallbackIfAbsent(callbackKey, delta);
+    return delta;
   }
 
   /** The capture of this transaction's changes for a grouped view (issue #11937), registered with the transaction on first use. */
@@ -430,6 +469,12 @@ public class MaterializedViewChangeListener
         rids.clear();
       } else
         nextCountAt = Math.max(maxDelta, rids.size() * 2);
+    }
+
+    /** The transaction owes the view a full pass: what the buffer holds is not all it changed (issue #15582). */
+    void overflow() {
+      overflow = true;
+      rids.clear();
     }
 
     @Override

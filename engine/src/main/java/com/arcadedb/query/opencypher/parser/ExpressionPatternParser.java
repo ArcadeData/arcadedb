@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import java.util.ArrayList;
@@ -41,8 +42,14 @@ final class ExpressionPatternParser {
   }
 
   /**
-   * Parse a pathPatternNonEmpty into a PathPattern.
+   * Parse a pathPatternNonEmpty into a PathPattern: the pattern of a pattern comprehension or of a pattern predicate.
    * Grammar: nodePattern (relationshipPattern nodePattern)+
+   * <p>
+   * Both are MATCH patterns, and a parameter given as a whole property map ({@code (b $props)}, {@code -[:E $props]->}) is not a
+   * filter there: Neo4j checks them in its MATCH context and refuses it ("Parameter maps cannot be used in MATCH patterns"), as
+   * {@code MATCH} and {@code MERGE} refuse it here (TCK Match2 [8]). It was accepted and ignored, so the pattern matched every
+   * element its labels allowed (issue #15548). The entries of a map parameter remain available through a literal map,
+   * {@code {w: $props.w}}. A {@code shortestPath()} expression is parsed elsewhere and keeps enforcing such a map (issue #5481).
    */
   PathPattern parsePathPatternNonEmpty(final Cypher25Parser.PathPatternNonEmptyContext ctx) {
     final List<NodePattern> nodes = new ArrayList<>();
@@ -57,7 +64,9 @@ final class ExpressionPatternParser {
       nodes.add(parseNodePattern(ctx.nodePattern(i + 1)));
     }
 
-    return new PathPattern(nodes, relationships);
+    final PathPattern path = new PathPattern(nodes, relationships);
+    CypherASTBuilder.validateNoParameterProperties(List.of(path), "MATCH");
+    return path;
   }
 
   /**
@@ -83,6 +92,18 @@ final class ExpressionPatternParser {
   private PathPattern parsePatternElement(final Cypher25Parser.PatternElementContext ctx) {
     final List<NodePattern> nodes = new ArrayList<>();
     final List<RelationshipPattern> relationships = new ArrayList<>();
+
+    // The loop below reads the node and relationship patterns by position, so anything else in the element would be lost
+    for (int i = 0; i < ctx.getChildCount(); i++) {
+      // A parenthesized or quantified path was never read here: it was discarded with everything it held and the
+      // shortest path ran without it. Neo4j refuses both forms inside shortestPath()/allShortestPaths() too
+      if (ctx.getChild(i) instanceof Cypher25Parser.ParenthesizedPathContext)
+        throw new CommandParsingException(
+            "InvalidSyntax: shortestPath(...) and allShortestPaths(...) do not support a parenthesized or quantified path pattern, they require a pattern containing a single relationship");
+      // (a) (b): refused as the clause builder does, nodePattern(i + 1) below would pair the wrong node with each
+      // relationship and drop the trailing one (issue #14037)
+      ParserUtils.refuseJuxtaposedNodePattern(ctx, i);
+    }
 
     // First node
     if (!ctx.nodePattern().isEmpty()) {
@@ -149,8 +170,16 @@ final class ExpressionPatternParser {
     if (ctx.properties() != null) {
       if (ctx.properties().parameter() != null)
         propertiesParameterName = CypherASTBuilder.stripBackticks(ctx.properties().parameter().parameterName().getText());
-      else if (ctx.properties().map() != null)
+      else if (ctx.properties().map() != null) {
         properties = parseMapProperties(ctx.properties().map());
+        // A key the map repeats is a further predicate on the node, as in a MATCH (issue #14038)
+        if (ParserUtils.repeatsAKey(ctx.properties().map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, ctx.properties().map(), expressions::parseExpression));
+        }
+      }
     }
 
     // Inline WHERE predicate, e.g. the WHERE x.v = 2 in [(a)-[:E]->(x:A WHERE x.v = 2) | x]. Parsed
@@ -159,7 +188,10 @@ final class ExpressionPatternParser {
     BooleanExpression whereExpression = null;
     if (ctx.expression() != null) {
       BooleanExpressionBuilder.rejectNonBooleanPatternExpressions(ctx.expression());
-      whereExpression = new BooleanCoercionExpression(expressions.parseExpression(ctx.expression()));
+      final Expression inlineCondition = expressions.parseExpression(ctx.expression());
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(inlineCondition);
+      whereExpression = new BooleanCoercionExpression(inlineCondition);
     }
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
@@ -205,8 +237,16 @@ final class ExpressionPatternParser {
     if (ctx.properties() != null) {
       if (ctx.properties().parameter() != null)
         propertiesParameterName = CypherASTBuilder.stripBackticks(ctx.properties().parameter().parameterName().getText());
-      else if (ctx.properties().map() != null)
+      else if (ctx.properties().map() != null) {
         properties = parseMapProperties(ctx.properties().map());
+        // A key the map repeats is a further predicate on the relationship, as in a MATCH (issue #14038)
+        if (ParserUtils.repeatsAKey(ctx.properties().map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, ctx.properties().map(), expressions::parseExpression));
+        }
+      }
     }
 
     // Path length (variable-length relationships), read through the one place that knows what [*] means.
@@ -236,7 +276,10 @@ final class ExpressionPatternParser {
     BooleanExpression whereExpression = null;
     if (ctx.expression() != null) {
       BooleanExpressionBuilder.rejectNonBooleanPatternExpressions(ctx.expression());
-      whereExpression = new BooleanCoercionExpression(expressions.parseExpression(ctx.expression()));
+      final Expression inlineCondition = expressions.parseExpression(ctx.expression());
+      // A list literal cannot be coerced to a boolean (issue #12975)
+      BooleanOperandValidator.refuseListPredicate(inlineCondition);
+      whereExpression = new BooleanCoercionExpression(inlineCondition);
     }
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
@@ -268,6 +311,9 @@ final class ExpressionPatternParser {
 
     for (int i = 0; i < keys.size() && i < values.size(); i++) {
       final String key = CypherASTBuilder.stripBackticks(keys.get(i).getText());
+      // The first entry of a repeated key is kept, the others are checked as predicates by the caller (issue #14038)
+      if (map.containsKey(key))
+        continue;
       final Expression expr = expressions.parseExpression(values.get(i));
       if (expr instanceof LiteralExpression) {
         map.put(key, ((LiteralExpression) expr).getValue());
