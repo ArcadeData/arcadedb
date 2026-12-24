@@ -46,6 +46,10 @@ import java.util.OptionalInt;
  * relative bands would judge night-to-night noise; the limits of this case are the judgment. It runs at M only (the Saturday
  * lane) and on nightly and manual runs, never on a release run. The samples of the first {@link #WARMUP} are left out of every
  * slope: a server grows its pools, files and heap to their working size there.
+ * <p>
+ * The phase runs with a steady corpus: once an ingest thread holds its share of a tenth of the base documents, each of its batches
+ * removes its oldest one. A phase that only adds documents grows the data, and the heap with it, for the whole window, and the
+ * heap floor slope could not tell that growth from a leak (#13737).
  */
 public class SoakWorkload implements Workload {
   static final String CASE = "mixed-2h";
@@ -134,7 +138,7 @@ public class SoakWorkload implements Workload {
     if (!CASE.equals(caseName))
       throw new IllegalArgumentException("Unknown case: " + caseName);
     MixedWorkload.prepareDatabase(ctx);
-    phase = new MixedPhase(ctx.server(), ctx.seed(), ctx.scale());
+    phase = new MixedPhase(ctx.server(), ctx.seed(), ctx.scale(), true);
   }
 
   @Override

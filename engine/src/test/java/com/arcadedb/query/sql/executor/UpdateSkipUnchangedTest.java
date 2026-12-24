@@ -19,11 +19,15 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,8 +46,10 @@ public class UpdateSkipUnchangedTest extends TestHelper {
   @Override
   public void beginTest() {
     database.transaction(() -> {
-      database.getSchema().createDocumentType("Account").createProperty("name", Type.STRING);
-      database.command("sql", "INSERT INTO Account SET name = 'ACME', branch = 'HQ', counter = 1");
+      final DocumentType account = database.getSchema().createDocumentType("Account");
+      account.createProperty("name", Type.STRING);
+      account.createProperty("price", Type.DOUBLE);
+      database.command("sql", "INSERT INTO Account SET name = 'ACME', branch = 'HQ', counter = 1, price = 1.0, ratio = 2.0");
     });
   }
 
@@ -141,5 +147,85 @@ public class UpdateSkipUnchangedTest extends TestHelper {
 
     assertThat(unexpected.get()).isNull();
     assertThat(conflicts.get()).isZero();
+  }
+
+  /**
+   * Issue #14808: an INTEGER and a FLOAT are two values (as in openCypher, #12981), so SET of the other numeric kind over an
+   * undeclared property is a write, and the property takes the new kind: {@code counter = 1.0} over 1, {@code ratio = 2}
+   * over 2.0.
+   */
+  @Test
+  void updateToOtherNumericKindWritesUndeclaredProperty() {
+    database.transaction(() ->
+        database.command("sql", "UPDATE Account SET counter = 1.0, ratio = 2 WHERE name = 'ACME'"));
+
+    final Result r = database.query("sql", "SELECT counter, ratio FROM Account").next();
+    final Object counter = r.getProperty("counter");
+    final Object ratio = r.getProperty("ratio");
+    assertThat(counter instanceof Double || counter instanceof Float).as("counter is " + counter.getClass()).isTrue();
+    assertThat(((Number) counter).doubleValue()).isEqualTo(1.0);
+    assertThat(ratio).isInstanceOf(Integer.class).isEqualTo(2);
+  }
+
+  /**
+   * Issue #14808: the kind rule must not turn the #4476 skip into a write where nothing changes. A declared property stores
+   * the declared type whatever kind is supplied, so {@code price = 1} over a DOUBLE {@code price} of 1.0 is no write, and
+   * neither is the same value of the same kind on an undeclared property.
+   */
+  @Test
+  void updateToOtherNumericKindOfDeclaredTypeIsSkipped() {
+    final AtomicInteger updates = new AtomicInteger();
+    final AfterRecordUpdateListener listener = record -> updates.incrementAndGet();
+    database.getSchema().getType("Account").getEvents().registerListener(listener);
+    try {
+      database.transaction(() ->
+          database.command("sql", "UPDATE Account SET price = 1, counter = 1, ratio = 2.0 WHERE name = 'ACME'"));
+      assertThat(updates.get()).as("no value changed: no write").isZero();
+
+      database.transaction(() ->
+          database.command("sql", "UPDATE Account SET ratio = 2 WHERE name = 'ACME'"));
+      assertThat(updates.get()).as("a value of the other kind is written").isEqualTo(1);
+    } finally {
+      database.getSchema().getType("Account").getEvents().unregisterListener(listener);
+    }
+
+    assertThat(database.query("sql", "SELECT price FROM Account").next().<Object>getProperty("price"))
+        .isInstanceOf(Double.class).isEqualTo(1.0);
+  }
+
+  /** The same number as another of FLOAT, DOUBLE and DECIMAL is a write on an undeclared property: they compare differently. */
+  // Regression: #15826
+  @Test
+  void updateToAnotherFractionalClassWritesUndeclaredProperty() {
+    final Object[] values = { 0.5f, 0.5d, new BigDecimal("0.5") };
+    final String[] types = { "FLOAT", "DOUBLE", "DECIMAL" };
+    for (final Object from : values)
+      for (int i = 0; i < types.length; i++) {
+        final String type = types[i];
+        database.transaction(() -> database.command("sql", "UPDATE Account SET ratio = ?", from));
+        database.transaction(() -> database.command("sql", "UPDATE Account SET ratio = ratio.convert('" + type + "')"));
+        assertThat(database.query("sql", "SELECT ratio FROM Account").next().<Object>getProperty("ratio"))
+            .as(from.getClass().getSimpleName() + " to " + type).isEqualTo(values[i]);
+      }
+  }
+
+  /** Two decimals that round to the same double are two values: the second is written over the first. */
+  // Regression: #15826
+  @Test
+  void updateToADecimalThatRoundsToTheSameDoubleIsWritten() {
+    database.command("sql", "CREATE VERTEX TYPE Money");
+    database.command("sql", "CREATE PROPERTY Money.amount DECIMAL");
+    database.transaction(() -> database.command("sql", "INSERT INTO Money SET id = 1"));
+    for (final String language : new String[] { "sql", "opencypher" }) {
+      final BigDecimal first = new BigDecimal("12345678901234567890.01");
+      final BigDecimal second = new BigDecimal("12345678901234567890.02");
+      final String update = language.equals("sql") ?
+          "UPDATE Money SET amount = :v" :
+          "MERGE (n:Money {id: 1}) ON MATCH SET n.amount = $v";
+      database.transaction(() -> database.command("sql", "UPDATE Money SET amount = ?", first));
+      database.transaction(() -> database.command(language, update, Map.of("v", second)));
+      assertThat(database.query("sql", "SELECT amount FROM Money").next().<Object>getProperty("amount")).as(language)
+          .isEqualTo(second);
+    }
   }
 }

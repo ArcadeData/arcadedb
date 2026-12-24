@@ -20,7 +20,9 @@ package com.arcadedb.function.coll;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.LongRangeList;
 
 import java.util.ArrayList;
@@ -89,16 +91,41 @@ public class CollFlatten extends AbstractCollFunction {
       return new ArrayList<>(list);
 
     final List<Object> result = new ArrayList<>();
-    flatten(list, result, maxDepth, 0);
+    flatten(list, result, maxDepth, 0, new Walk(context, getName() + "()", WorkGuard.forCommandDeadline(context)));
     return result;
   }
 
-  private void flatten(final List<Object> source, final List<Object> result, final int maxDepth, final int currentDepth) {
+  /** A list held more than once is flattened every time, so the walk can be far larger than what the query holds. */
+  private static final class Walk {
+    private final CommandContext context;
+    private final String         operation;
+    private final WorkGuard      guard;
+    private       int            steps;
+    private       int            next = ExpressionHeapLimit.SMALL_ELEMENTS;
+
+    private Walk(final CommandContext context, final String operation, final WorkGuard guard) {
+      this.context = context;
+      this.operation = operation;
+      this.guard = guard;
+    }
+
+    private void step(final int size) {
+      guard.checkPeriodically(steps++);
+      if (size >= next) {
+        ExpressionHeapLimit.checkElements(context, operation, size);
+        next += ExpressionHeapLimit.SMALL_ELEMENTS;
+      }
+    }
+  }
+
+  private void flatten(final List<Object> source, final List<Object> result, final int maxDepth, final int currentDepth,
+      final Walk walk) {
     for (final Object item : source) {
+      walk.step(result.size());
       // A nested list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array: it is flattened like any other nested
       // list instead of being kept as one element (issue #11582). A byte[] is a BINARY value, not a sequence, and stays whole
       if ((item instanceof List || MultiValue.isSequenceArray(item)) && (maxDepth == -1 || currentDepth < maxDepth))
-        flatten(MultiValue.getMultiValueAsList(item), result, maxDepth, currentDepth + 1);
+        flatten(MultiValue.getMultiValueAsList(item), result, maxDepth, currentDepth + 1, walk);
       else
         result.add(item);
     }

@@ -21,7 +21,6 @@ package com.arcadedb.gremlin.integration.importer.format;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.gremlin.io.graphson.ArcadeGraphSONValuesModule;
@@ -34,6 +33,7 @@ import com.arcadedb.integration.importer.ImporterTransactions;
 import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
@@ -45,9 +45,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -70,45 +72,175 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   public void load(final SourceSchema sourceSchema, final AnalyzedEntity.EntityType entityType, final Parser parser, final DatabaseInternal database,
       final ImporterContext context, final ImporterSettings settings) throws ImportException {
 
-    // Read all lines from the GraphSON file
-    final List<String> lines = new ArrayList<>();
+    // THE SOURCE IS READ LINE BY LINE, NEVER AS A WHOLE, AND NO FURTHER THAN -parsingLimitEntries LINES WITH CONTENT: THE CAP
+    // EVERY OTHER ROW FORMAT HONOURS, WHICH THIS ONE ACCEPTED AND IGNORED (ISSUE #14830)
+    final long limit = settings.parsingLimitEntries;
+
     try (final InputStream is = parser.getInputStream();
         final BufferedReader reader = new BufferedReader(new InputStreamReader(is))) {
 
-      String line;
-      while ((line = reader.readLine()) != null) {
-        if (!line.isBlank()) {
-          lines.add(line);
-        }
+      final String firstLine = nextLine(reader);
+      if (firstLine == null)
+        return; // Empty file
+
+      // Check if the file uses RID-format IDs by examining the first line
+      final JSONObject firstVertex = new JSONObject(firstLine);
+      final Object firstId = firstVertex.opt("id");
+      final boolean usesNonRidIds = firstId != null && !isRidFormat(firstId);
+
+      if (usesNonRidIds) {
+        // Use custom import that handles non-RID IDs: each line becomes a vertex as it is read
+        importWithIdMapping(firstLine, reader, limit, database, context);
+        return;
       }
+
+      // Standard TinkerPop import for RID-format IDs, or a first line with no id at all. Inside a caller-owned
+      // transaction the reader must not commit it (issue #9783): see AbstractTinkerPopImporterFormat.
+      // TinkerPop's GraphSONReader adds each edge bare and then sets its properties one by one, so on this path an edge type
+      // with partitioned bucket selection or a MANDATORY property refuses the edge: unlike createEdges() below (issue #15443).
+      // THE LINES ARE KEPT, BECAUSE AN EDGE LISTED IN AN outE ONLY IS COMPLETED ON THE LINE OF ITS TARGET, WHICH CAN BE ANY LINE
+      final List<String> lines = new ArrayList<>();
+      boolean cutShort = false;
+      for (String line = firstLine; line != null; line = nextLine(reader)) {
+        if (limit > 0 && lines.size() >= limit) {
+          cutShort = true;
+          break;
+        }
+        lines.add(line);
+      }
+
+      // THE LINES THAT WERE READ NAME VERTICES THAT WERE NOT: THE READER REFUSES AN EDGE WHOSE SOURCE IT NEVER SAW
+      final long droppedEdges = cutShort ? dropEdgesOfMissingVertices(lines) : 0;
+
+      plainMapsForMissingDocumentTypes(lines, database);
+      completeIncomingEdges(lines);
+
+      // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one
+      readGraph(new LinesInputStream(lines), database, context,
+          graph -> graph.io(IoCore.graphson()).reader().mapper(ArcadeGraphSONValuesModule.mapper(graph)).create(), "GraphSON");
+
+      // REPORTED ONCE THE READER IS THROUGH, AS THE OTHER BRANCH REPORTS ITS DROPPED EDGES ONLY FOR A PASS THAT COMMITTED (#12047)
+      context.skippedEdges.addAndGet(droppedEdges);
+
     } catch (final IOException e) {
       throw new ImportException("Error reading GraphSON file", e);
     }
+  }
 
-    if (lines.isEmpty()) {
-      return; // Empty file
+  /** The next line with content, or {@code null} at the end of the source. A blank line is no vertex and counts for nothing. */
+  private static String nextLine(final BufferedReader reader) throws IOException {
+    String line;
+    while ((line = reader.readLine()) != null)
+      if (!line.isBlank())
+        return line;
+    return null;
+  }
+
+  /**
+   * Removes from the lines of a source that was cut short by {@code -parsingLimitEntries} every edge with an end on a vertex
+   * that was not read, and returns how many edges that is (issue #14830).
+   * <p>
+   * TinkerPop's GraphSON reader creates an edge from the {@code inE} entry of its target and looks its source up among the
+   * vertices it read: an entry naming a source past the limit made it fail the whole import ("Could not find outV"). An
+   * {@code outE} entry to a target past the limit creates nothing, it is only counted, so the report says how many edges the
+   * cut left out, as the branch for a source with its own ids reports them. Only the lines that lose an entry are rewritten.
+   */
+  static long dropEdgesOfMissingVertices(final List<String> lines) {
+    final Set<String> vertices = new HashSet<>();
+    for (final String line : lines)
+      vertices.add(String.valueOf(new JSONObject(line).opt("id")));
+
+    long dropped = 0;
+    for (int n = 0; n < lines.size(); n++) {
+      // THE KEYS ARE LOOKED UP IN THE PARSED LINE, NOT IN ITS TEXT: JSON CAN SPELL A NAME WITH A UNICODE ESCAPE, AND AN inE
+      // ENTRY THAT IS MISSED HERE FAILS THE WHOLE IMPORT
+      final JSONObject vertex = new JSONObject(lines.get(n));
+
+      // AN OUTGOING EDGE TO A VERTEX THAT WAS NOT READ: ITS inE ENTRY WAS NOT READ EITHER, SO IT IS COUNTED HERE ONLY
+      final JSONObject outEdges = vertex.getJSONObject("outE", null);
+      if (outEdges != null)
+        for (final String label : outEdges.keySet()) {
+          final JSONArray entries = outEdges.getJSONArray(label, null);
+          if (entries != null)
+            for (int i = 0; i < entries.length(); i++) {
+              final Object target = entries.getJSONObject(i).opt("inV");
+              if (target != null && !vertices.contains(String.valueOf(target)))
+                ++dropped;
+            }
+        }
+
+      final JSONObject inEdges = vertex.getJSONObject("inE", null);
+      if (inEdges == null)
+        continue;
+
+      boolean changed = false;
+      // A COPY OF THE LABELS: ONE LEFT WITH NO ENTRY IS REMOVED WHILE THEY ARE WALKED
+      for (final String label : new ArrayList<>(inEdges.keySet())) {
+        final JSONArray entries = inEdges.getJSONArray(label, null);
+        if (entries == null)
+          continue;
+        for (int i = entries.length() - 1; i >= 0; i--) {
+          final Object source = entries.getJSONObject(i).opt("outV");
+          if (source != null && !vertices.contains(String.valueOf(source))) {
+            entries.remove(i);
+            changed = true;
+            ++dropped;
+          }
+        }
+        if (entries.isEmpty())
+          inEdges.remove(label);
+      }
+      if (changed) {
+        if (inEdges.isEmpty())
+          vertex.remove("inE");
+        lines.set(n, vertex.toString());
+      }
+    }
+    return dropped;
+  }
+
+  /**
+   * The lines of the source as the stream TinkerPop's reader takes, one line encoded at a time (issue #14830).
+   * <p>
+   * The lines used to be joined into one string and that string encoded into one array, two more copies of the whole source
+   * next to the list itself. Each line is released as soon as it has been handed over, so what the reader builds from a line
+   * replaces it instead of adding to it.
+   */
+  private static final class LinesInputStream extends InputStream {
+    private final List<String> lines;
+    private       int          next     = 0;
+    private       byte[]       current  = null;
+    private       int          position = 0;
+
+    private LinesInputStream(final List<String> lines) {
+      this.lines = lines;
     }
 
-    // Check if the file uses RID-format IDs by examining the first line
-    final JSONObject firstVertex = new JSONObject(lines.getFirst());
-    final Object firstId = firstVertex.opt("id");
-    final boolean usesNonRidIds = firstId != null && !isRidFormat(firstId);
-
-    if (usesNonRidIds) {
-      // Use custom import that handles non-RID IDs
-      importWithIdMapping(lines, database, context);
-    } else {
-      // Standard TinkerPop import for RID-format IDs, or a first line with no id at all. Inside a caller-owned
-      // transaction the reader must not commit it (issue #9783): see AbstractTinkerPopImporterFormat.
-      completeIncomingEdges(lines);
-      final String content = String.join("\n", lines);
-      try (final InputStream is = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8))) {
-        // The types the export writes (issue #10202), so a Byte, a BigDecimal or a date is read back as one
-        readGraph(is, database, context,
-            graph -> graph.io(IoCore.graphson()).reader().mapper(ArcadeGraphSONValuesModule.mapper(graph)).create(), "GraphSON");
-      } catch (final IOException e) {
-        throw new ImportException("Error on importing GraphSON", e);
+    private boolean fill() {
+      while (current == null || position >= current.length) {
+        if (next >= lines.size())
+          return false;
+        current = (lines.set(next++, null) + "\n").getBytes(StandardCharsets.UTF_8);
+        position = 0;
       }
+      return true;
+    }
+
+    @Override
+    public int read() {
+      return fill() ? current[position++] & 0xFF : -1;
+    }
+
+    @Override
+    public int read(final byte[] buffer, final int offset, final int length) {
+      if (length == 0)
+        return 0;
+      if (!fill())
+        return -1;
+      final int copied = Math.min(length, current.length - position);
+      System.arraycopy(current, position, buffer, offset, copied);
+      position += copied;
+      return copied;
     }
   }
 
@@ -196,14 +328,199 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
   }
 
   /**
+   * Drops the {@code @type} and {@code @cat} entries of every embedded document whose type the target database does not have,
+   * so it is imported as a plain map, as the GraphML import does (issue #14894).
+   * <p>
+   * The export writes an embedded document as the map {@code toMap(true)} answers (issue #13043), {@code @type} included, but
+   * GraphSON carries no schema. Set on a vertex or an edge, a map with an {@code @type} entry is turned into an embedded document
+   * of that type, so a type the target lacks failed the whole import with "Type with name '...' was not found". A map in a list, or
+   * the value of a plain map, is stored as it is instead, so the element of a {@code LIST OF} / {@code MAP OF} document type came
+   * back with the two entries as ordinary keys (issue #15580): there only a map that carries both, as the export writes them, is
+   * taken for a document, and a map the user stored with an {@code @type} key only keeps it (see {@link #plainValue}). A type the
+   * target has is left alone, so the map still becomes an embedded document of it. Only the lines that change are written back.
+   */
+  static void plainMapsForMissingDocumentTypes(final List<String> lines, final DatabaseInternal database) {
+    final Predicate<String> typeExists = database.getSchema()::existsType;
+    for (int n = 0; n < lines.size(); n++) {
+      final String line = lines.get(n);
+      if (!mayHoldEmbeddedDocument(line))
+        continue;
+      final JSONObject element = new JSONObject(line);
+      if (plainMapsForMissingDocumentTypes(element, typeExists))
+        lines.set(n, element.toString());
+    }
+  }
+
+  /** {@link #plainMapsForMissingDocumentTypes(List, DatabaseInternal)} for one parsed line. Returns whether it changed. */
+  private static boolean plainMapsForMissingDocumentTypes(final JSONObject element, final Predicate<String> typeExists) {
+    boolean changed = plainPropertyValues(element.getJSONObject("properties", null), true, typeExists);
+    for (final String direction : new String[] { "outE", "inE" }) {
+      final JSONObject edges = element.getJSONObject(direction, null);
+      if (edges != null)
+        for (final String label : edges.keySet()) {
+          final JSONArray entries = edges.getJSONArray(label, null);
+          if (entries != null)
+            for (int i = 0; i < entries.length(); i++)
+              if (entries.get(i) instanceof JSONObject edge)
+                changed |= plainPropertyValues(edge.getJSONObject("properties", null), false, typeExists);
+        }
+    }
+    return changed;
+  }
+
+  /**
+   * Whether the text of {@code line} can hold a map with an {@code @type} entry. A typed map writes its {@code "@type"} key as a
+   * list item, followed by a comma; an untyped file has no {@code "@value"} wrappers at all.
+   */
+  private static boolean mayHoldEmbeddedDocument(final String line) {
+    return hasTypeKeyAsListItem(line) || (!line.contains("\"@value\"") && line.contains("\"@type\""));
+  }
+
+  /** The names and the aliases of the types the database has now. */
+  private static Set<String> typeNames(final DatabaseInternal database) {
+    final Set<String> names = new HashSet<>();
+    for (final DocumentType type : database.getSchema().getTypes()) {
+      names.add(type.getName());
+      names.addAll(type.getAliases());
+    }
+    return names;
+  }
+
+  /**
+   * Whether {@code line} holds the text {@code "@type"} followed by a comma, whitespace allowed in between: the key of a typed
+   * {@code g:Map}, whose {@code @value} is the flat list of its keys and values. The {@code "@type"} key of a typed value wrapper
+   * is followed by a colon instead, so the lines with no typed map are skipped without being parsed, whoever wrote the file.
+   */
+  static boolean hasTypeKeyAsListItem(final String line) {
+    final int length = line.length();
+    for (int i = line.indexOf("\"@type\""); i > -1; i = line.indexOf("\"@type\"", i + 1)) {
+      int next = i + 7;
+      while (next < length && Character.isWhitespace(line.charAt(next)))
+        ++next;
+      if (next < length && line.charAt(next) == ',')
+        return true;
+    }
+    return false;
+  }
+
+  /** A vertex property is a list of {@code {id, value}} entries, an edge property is the value itself. */
+  private static boolean plainPropertyValues(final JSONObject properties, final boolean vertex, final Predicate<String> typeExists) {
+    if (properties == null)
+      return false;
+    boolean changed = false;
+    for (final String name : properties.keySet()) {
+      final Object value = properties.get(name);
+      if (vertex && value instanceof JSONArray entries) {
+        for (int i = 0; i < entries.length(); i++)
+          if (entries.get(i) instanceof JSONObject entry)
+            changed |= plainDocument(entry.has("value") ? entry.get("value") : entry, typeExists);
+      } else
+        changed |= plainDocument(value, typeExists);
+    }
+    return changed;
+  }
+
+  /** {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a property value. */
+  private static boolean plainDocument(final Object value, final Predicate<String> typeExists) {
+    return plainValue(value, true, typeExists);
+  }
+
+  /**
+   * Drops the {@code @type} and {@code @cat} entries of the embedded documents of a missing type found in {@code value}, at any
+   * depth: a map (a typed {@code g:Map} or, in an untyped file, a JSON object), the elements of a list or a set (a typed
+   * {@code g:List} / {@code g:Set} or an untyped JSON array) and the values of a map.
+   * <p>
+   * {@code asDocument} says whether {@code value} sits where the engine turns a map with an {@code @type} entry into a document: a
+   * property value, or a value of such a map. There an {@code @type} entry is enough. Anywhere else (an element of a list or a set,
+   * a value of a plain map) the engine stores a map as it is, keys included, so a map the user stored with an {@code @type} key
+   * comes back with it: only a map with an {@code @type} entry AND the {@code "@cat": "d"} that {@code toMap(true)} writes next to
+   * it is taken for an exported embedded document (issue #15580).
+   */
+  private static boolean plainValue(final Object value, final boolean asDocument, final Predicate<String> typeExists) {
+    if (value instanceof JSONArray elements)
+      // UNTYPED: THE ARRAY IS THE LIST
+      return plainElements(elements, typeExists);
+
+    if (!(value instanceof JSONObject json))
+      return false;
+
+    if (!json.has("@value")) {
+      // UNTYPED: THE OBJECT IS THE MAP
+      final String typeName = documentTypeName(json.opt("@type"), json.opt("@cat"), asDocument);
+      boolean changed = false;
+      if (typeName != null && !typeExists.test(typeName)) {
+        json.remove("@type");
+        json.remove("@cat");
+        changed = true;
+      }
+      final boolean valuesAsDocument = asDocument && typeName != null;
+      for (final String key : json.keySet())
+        changed |= plainValue(json.get(key), valuesAsDocument, typeExists);
+      return changed;
+    }
+
+    final Object wrapper = json.opt("@type");
+    final Object wrapped = json.opt("@value");
+    if (("g:List".equals(wrapper) || "g:Set".equals(wrapper)) && wrapped instanceof JSONArray elements)
+      return plainElements(elements, typeExists);
+
+    // TYPED: A g:Map, WHOSE "@value" IS THE FLAT LIST OF ITS KEYS AND VALUES. ANY OTHER TYPED VALUE HOLDS NO MAP
+    if (!"g:Map".equals(wrapper) || !(wrapped instanceof JSONArray pairs))
+      return false;
+    Object type = null;
+    Object category = null;
+    for (int i = 0; i + 1 < pairs.length(); i += 2)
+      if ("@type".equals(pairs.get(i)))
+        type = pairs.get(i + 1);
+      else if ("@cat".equals(pairs.get(i)))
+        category = pairs.get(i + 1);
+    final String typeName = documentTypeName(type, category, asDocument);
+
+    boolean changed = false;
+    if (typeName != null && !typeExists.test(typeName))
+      for (int i = (pairs.length() & ~1) - 2; i >= 0; i -= 2)
+        if ("@type".equals(pairs.get(i)) || "@cat".equals(pairs.get(i))) {
+          pairs.remove(i + 1);
+          pairs.remove(i);
+          changed = true;
+        }
+    final boolean valuesAsDocument = asDocument && typeName != null;
+    for (int i = 1; i < pairs.length(); i += 2)
+      changed |= plainValue(pairs.get(i), valuesAsDocument, typeExists);
+    return changed;
+  }
+
+  /** The elements of a list or a set: the engine stores a map there as it is. */
+  private static boolean plainElements(final JSONArray elements, final Predicate<String> typeExists) {
+    boolean changed = false;
+    for (int i = 0; i < elements.length(); i++)
+      changed |= plainValue(elements.get(i), false, typeExists);
+    return changed;
+  }
+
+  /**
+   * The embedded document type a map names with its {@code @type} and {@code @cat} entries, or null when the map is not taken for
+   * an embedded document: see {@link #plainValue}.
+   */
+  private static String documentTypeName(final Object type, final Object category, final boolean asDocument) {
+    if (!(type instanceof String name))
+      return null;
+    return asDocument || "d".equals(category) ? name : null;
+  }
+
+  /**
    * Custom import method that handles GraphSON files with non-RID vertex IDs.
    * <p>
    * This method:
    * 1. Reads vertices and stores original IDs as properties
    * 2. Builds a mapping from original IDs to new ArcadeDB RIDs
    * 3. Creates edges using the ID mapping
+   * <p>
+   * The source is read one line at a time, {@code firstLine} first and the rest from {@code reader}: only the id mapping and
+   * the edges waiting for their second pass are kept, never the lines (issue #14830).
    */
-  private void importWithIdMapping(final List<String> lines, final DatabaseInternal database, final ImporterContext context) {
+  private void importWithIdMapping(final String firstLine, final BufferedReader reader, final long limit,
+      final DatabaseInternal database, final ImporterContext context) {
     final Map<Object, RID> idMapping = new HashMap<>();
     final List<EdgeData> pendingEdges = new ArrayList<>();
 
@@ -213,7 +530,8 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     final boolean ownsTransaction = context.importOwnsTransaction(database);
 
     // First pass: create vertices and collect edge data
-    inTransaction(database, ownsTransaction, context, () -> createVertices(lines, database, idMapping, pendingEdges, context));
+    inTransaction(database, ownsTransaction, context,
+        () -> createVertices(firstLine, reader, limit, database, idMapping, pendingEdges, context));
 
     // Second pass: create edges using the ID mapping
     if (!pendingEdges.isEmpty())
@@ -282,11 +600,21 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
     }
   }
 
-  /** The vertex pass: one vertex per line, with its outgoing edges collected into {@code pendingEdges}. */
-  private void createVertices(final List<String> lines, final DatabaseInternal database, final Map<Object, RID> idMapping,
-      final List<EdgeData> pendingEdges, final ImporterContext context) {
-    for (final String line : lines) {
+  /**
+   * The vertex pass: one vertex per line, with its outgoing edges collected into {@code pendingEdges}. It stops at the end of
+   * the source or once {@code limit} lines have been read, when there is a limit.
+   */
+  private void createVertices(final String firstLine, final BufferedReader reader, final long limit,
+      final DatabaseInternal database, final Map<Object, RID> idMapping, final List<EdgeData> pendingEdges,
+      final ImporterContext context) {
+    // The types the target had before the import, which creates a type for every label it meets: an embedded document of a type
+    // the target lacks is a plain map on every line, not only on those read before a vertex type took the same name
+    final Set<String> typesBefore = typeNames(database);
+    long read = 0;
+    for (String line = firstLine; line != null; line = readNextLine(reader)) {
       final JSONObject vertexJson = new JSONObject(line);
+      if (mayHoldEmbeddedDocument(line))
+        plainMapsForMissingDocumentTypes(vertexJson, typesBefore::contains);
       final Object originalId = vertexJson.get("id");
       final String label = vertexJson.getString("label", "vertex");
 
@@ -340,6 +668,21 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
           }
         }
       }
+
+      // SAME CAP AND SAME '>=' AS THE OTHER ROW FORMATS (ISSUE #7482): EXACTLY -parsingLimitEntries LINES, NOT ONE MORE, AND THE
+      // SOURCE IS NOT READ PAST THE LINE THAT REACHES IT. COUNTED HERE AND NOT ON context.parsed, WHICH IS IMPORT-WIDE AND CAN
+      // ALREADY CARRY WHAT ANOTHER SOURCE OF THE SAME IMPORT PARSED
+      if (limit > 0 && ++read >= limit)
+        break;
+    }
+  }
+
+  /** {@link #nextLine} for the vertex pass, which runs as a {@code Runnable} inside its transaction. */
+  private static String readNextLine(final BufferedReader reader) {
+    try {
+      return nextLine(reader);
+    } catch (final IOException e) {
+      throw new ImportException("Error reading GraphSON file", e);
     }
   }
 
@@ -372,26 +715,25 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
         throw new ImportException("Type '" + edgeData.label + "' is not an edge type");
       }
 
-      // Create edge
-      final Vertex outVertex = outRid.asVertex();
-      final MutableEdge edge = outVertex.newEdge(edgeData.label, inRid.asVertex());
+      // The edge is created with its properties in one save (issue #15443): created bare and then updated, it was refused on a
+      // partitioned edge type (the update changes the key of a stored record) and on a MANDATORY property (the create has none)
+      final Map<String, Object> edgeProperties = new LinkedHashMap<>();
 
       // Store original edge ID if present
-      if (edgeData.edgeId != null) {
-        edge.set(ORIGINAL_ID_PROPERTY, String.valueOf(edgeData.edgeId));
-      }
+      if (edgeData.edgeId != null)
+        edgeProperties.put(ORIGINAL_ID_PROPERTY, String.valueOf(edgeData.edgeId));
 
       // Copy edge properties
       if (edgeData.properties != null) {
         for (final String propName : edgeData.properties.keySet()) {
           final Object propValue = extractPropertyValue(edgeData.properties, propName);
-          if (propValue != null) {
-            edge.set(propName, propValue);
-          }
+          if (propValue != null)
+            edgeProperties.put(propName, propValue);
         }
       }
 
-      edge.save();
+      final Vertex outVertex = outRid.asVertex();
+      outVertex.newEdge(edgeData.label, inRid.asVertex(), edgeProperties);
       context.createdEdges.incrementAndGet();
       // createVertices() above already counts context.parsed once per vertex actually created, so this pass adds
       // one per edge actually created, matching the TinkerPop-reader route's context.parsed = createdVertices +

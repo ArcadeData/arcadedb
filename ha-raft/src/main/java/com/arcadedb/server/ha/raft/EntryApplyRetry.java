@@ -19,6 +19,7 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
@@ -108,7 +109,7 @@ final class EntryApplyRetry {
         ? sm.server.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY)
         : GlobalConfiguration.TX_RETRY_DELAY.getValueAsInteger();
 
-    NeedRetryException lastRetry = null;
+    RuntimeException lastRetry = null;
     boolean interrupted = false;
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
       try {
@@ -130,7 +131,13 @@ final class EntryApplyRetry {
                 + "so it is NOT retried: %s",
             index, e.getMessage());
         handleUnexpectedApplyError(index, databaseName, e);
-      } catch (final NeedRetryException e) {
+        //
+        // A database closed to be reopened (issue #15621) is resolved again by the next attempt, which reopens it, so it is
+        // retried like a conflict. The idle close keeps off the entries of the state machine it runs under
+        // (IdleDatabaseClose), so this is what is left: an in-place Raft restart that replaced that state machine meanwhile.
+      } catch (final NeedRetryException | DatabaseIsReopeningException e) {
+        if (e instanceof DatabaseIsReopeningException && sm.isClosedUnderShutdown(databaseName, e))
+          throw sm.leaveForReplay(index, databaseName, e);
         lastRetry = e;
         LogManager.instance().log(sm, Level.WARNING,
             "Retryable error applying Raft log entry at index %d (attempt %d/%d): %s",
@@ -397,7 +404,18 @@ final class EntryApplyRetry {
       // Bounded escalation: a node that can never resync (no stable leader) must not swallow
       // errors forever and degrade silently. Once the swallow count exceeds the threshold, let
       // the error propagate to the fatal halt path so a truly stuck node surfaces loudly.
-      if (sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
+      //
+      // The budget counts only errors swallowed while a resync could have run and is not running (issue #14270). With no
+      // leader known (a restart replays its retained log before the leader's first heartbeat) the resync is refused and
+      // notifyLeaderChanged re-drives it; while a resync is downloading, the errors are the wait for it. Charging either
+      // spent the budget on the length of the replay or of the download, and the quarantine persisted by the halt made
+      // the node halt again on every restart. A download cannot hold the exemption forever: a stalled one fails at the
+      // read timeout (HA_SNAPSHOT_DOWNLOAD_TIMEOUT) and clears the flag, and a resync that keeps failing is retried at most
+      // once per watchdog interval, so the errors between its attempts still spend the budget. No HA server wired (raftHA
+      // null) keeps the old behaviour: every error is charged.
+      final boolean resyncCouldHaveRun = raftHA == null || (raftHA.getLeaderId() != null && !sm.snapshotDownloadInProgress.get());
+      if (resyncCouldHaveRun
+          && sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
         LogManager.instance().log(sm, Level.SEVERE,
             "Quarantined database '%s' swallowed over %d unexpected errors without resyncing (index %d); escalating to fatal halt: %s",
             databaseName, ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS, index, t.getMessage());

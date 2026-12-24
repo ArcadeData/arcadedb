@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.PageSnapshot;
+import com.arcadedb.query.opencypher.planner.OptimizerFailures;
 import com.arcadedb.utility.FileUtils;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
@@ -82,6 +83,19 @@ class EngineMetricsBinderTest {
       assertThat(Double.isNaN(counter.count())).as(name).isFalse();
       assertThat(registry.find(name).gauge()).as(name + " must no longer be a gauge").isNull();
     }
+  }
+
+  /** Issue #15585: the failures of the openCypher optimizer, which no query reports: it is answered without the optimizer. */
+  @Test
+  void optimizerFailuresAreExported() {
+    final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    new EngineMetricsBinder().bindTo(registry);
+
+    final FunctionCounter counter = registry.find("arcadedb.cypher.optimizer.failures").functionCounter();
+    assertThat(counter).isNotNull();
+    final double before = counter.count();
+    OptimizerFailures.record(new IllegalStateException("boom"), "RETURN 1");
+    assertThat(counter.count() - before).isEqualTo(1d);
   }
 
   /**

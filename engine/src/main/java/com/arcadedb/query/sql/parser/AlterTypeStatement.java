@@ -21,20 +21,27 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.bucketselectionstrategy.BucketSelectionStrategy;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
+import java.util.logging.Level;
 import java.util.stream.Collectors;
 
 public class AlterTypeStatement extends DDLStatement {
@@ -222,10 +229,24 @@ public class AlterTypeStatement extends DDLStatement {
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
+    return !hasRepartitionSetting();
+  }
+
+  /**
+   * With a {@code repartition} setting the chained rebuild clears {@code needsRepartition} only when it owns its transaction
+   * (#14703), so the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it: inside the wrapper the flag
+   * would stay set. Run as the embedded API runs it, with no transaction of the caller.
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return hasRepartitionSetting();
+  }
+
+  private boolean hasRepartitionSetting() {
     for (final Identifier key : settings.keySet())
       if ("repartition".equalsIgnoreCase(key.getStringValue()))
-        return false;
-    return true;
+        return true;
+    return false;
   }
 
   @Override
@@ -272,48 +293,90 @@ public class AlterTypeStatement extends DDLStatement {
       throw new CommandExecutionException(
           "Settings 'lightweight' and 'unique' apply to edge types only, and '" + type.getName() + "' is not one");
 
-    // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
-    // the statement held one property rather than a list (issue #7920).
-    for (final Item item : items)
-      applyItem(context, type, item, result);
+    // The names the items refer to are looked up BEFORE the first one is applied: an item that names a super type or a bucket that does
+    // not exist used to be refused after the items in front of it had changed the type (a rename, a custom value, a link to a super
+    // type), and the statement was refused and half done (issue #14335). So are the refusals read off the rest of the schema that the
+    // items in front cannot change (issue #15441)
+    checkItemsResolve(context.getDatabase().getSchema(), type);
 
-    if (lightweightRequested != null || uniqueRequested != null) {
-      // An edge type: refused above, before the items, when it is not one
-      final LocalEdgeType edgeType = (LocalEdgeType) type;
+    // What takes each applied change back, the last one on top (issue #15441): a refusal that only the item itself can give (the
+    // stored records, a strategy the type cannot take, a name an index or a per-type permission refuses) used to leave the items in
+    // front of it applied and published
+    final Deque<Runnable> undo = new ArrayDeque<>();
+    // The first one pushed, so the last one run: what the items change besides what they name
+    final BucketSelectionStrategy strategyBefore = type.getBucketSelectionStrategy();
+    final boolean needsRepartitionBefore = type.isNeedsRepartition();
+    final List<Integer> bucketIdsBefore = new ArrayList<>(type.getBucketIds(false));
+    undo.push(() -> restoreStrategy(type, strategyBefore, needsRepartitionBefore, bucketIdsBefore));
 
-      // One schema change for the storage shape, the UNIQUE flag and the index that enforces it (issue #9848): they used to
-      // change in separate critical sections, with a window between them for a concurrent DROP INDEX of the very index
-      // the alter was about to create. Order inside it matters when both arrive in one statement - the storage shape
-      // decides how UNIQUE is enforced, so it is settled first.
-      LocalEdgeType.alterShape(((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded(), edgeType,
-          lightweightRequested, uniqueRequested);
-      if (lightweightRequested != null)
-        result.setProperty("lightweight", lightweightRequested);
-      if (uniqueRequested != null)
-        result.setProperty("unique", uniqueRequested);
-      // No bare save here: the session above saves and, under HA, replicates the schema. A bare save rewrote the
-      // leader's file only (issue #9747)
+    try {
+      // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
+      // the statement held one property rather than a list (issue #7920).
+      // The CUSTOM items next to each other are set together, in one copy of the type's map and one schema frame: set one by one, each
+      // copied the values before it and saved the schema, under the write lock (#14831). A later item sees them all applied
+      Map<String, Object> customRun = null;
+      for (final Item item : items) {
+        if (item.property == null) {
+          if (customRun == null)
+            customRun = new LinkedHashMap<>();
+          final String key = item.customKey.getStringValue();
+          final Object value = item.customValue != null ? PropertyAttributeValues.evaluateConstant(item.customValue, context) : null;
+          // A key written twice takes its last value, as setting them one by one did
+          customRun.put(key, value);
+          result.setProperty("custom", key + "=" + value);
+          continue;
+        }
+        if (customRun != null) {
+          setCustomValues(type, customRun, undo);
+          customRun = null;
+        }
+        applyItem(context, type, item, result, undo);
+      }
+      if (customRun != null)
+        setCustomValues(type, customRun, undo);
+
+      if (lightweightRequested != null || uniqueRequested != null) {
+        // An edge type: refused above, before the items, when it is not one
+        final LocalEdgeType edgeType = (LocalEdgeType) type;
+
+        // One schema change for the storage shape, the UNIQUE flag and the index that enforces it (issue #9848): they used to
+        // change in separate critical sections, with a window between them for a concurrent DROP INDEX of the very index
+        // the alter was about to create. Order inside it matters when both arrive in one statement - the storage shape
+        // decides how UNIQUE is enforced, so it is settled first. A refusal leaves the shape as it was, and takes the items back
+        LocalEdgeType.alterShape(((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded(), edgeType,
+            lightweightRequested, uniqueRequested);
+        if (lightweightRequested != null)
+          result.setProperty("lightweight", lightweightRequested);
+        if (uniqueRequested != null)
+          result.setProperty("unique", uniqueRequested);
+        // No bare save here: the session above saves and, under HA, replicates the schema. A bare save rewrote the
+        // leader's file only (issue #9747)
+      }
+    } catch (final RuntimeException e) {
+      // Only a RuntimeException, as LocalSchema.bulkChange: an Error can strike in the middle of a change, and says nothing of
+      // what the schema holds
+      takeBack(type, undo, e);
+      throw e;
     }
 
     if (repartitionRequested) {
       // Construct a RebuildTypeStatement and invoke its rebuild loop directly. This avoids
       // serialising the type name back into a SQL string (which would otherwise need a
       // defence-in-depth quoting guard and re-parse), keeping a zero-injection surface for the
-      // chained command. Atomic across the ALTER + REBUILD as far as the caller is concerned:
-      // a failure in either half throws and surfaces the boundary.
+      // chained command. NOT atomic across the ALTER + REBUILD: the items above are schema changes
+      // no rollback takes back, and a failure of the rebuild throws and surfaces the boundary.
       // <p>
-      // <b>Transaction-scope limitation.</b> DDL statements run inside the caller's transaction
-      // (the SQL command pipeline opens one before {@code executeDDL}), so
-      // {@code RebuildTypeStatement.executeRebuild} sees {@code db.isTransactionActive() == true}
-      // and takes the {@code implicitTx == false} branch: no intermediate batch commits fire and
-      // the entire scan + move phase runs inside one transaction. That is the correct contract -
-      // committing inside a caller-supplied transaction would leak the user's writes prematurely
-      // and break the "atomic ALTER + REBUILD" guarantee surfaced to the operator. For
-      // multi-million-record types this can grow the transaction past memory or WAL-size limits.
-      // Operators repartitioning very large types should run an explicit
-      // {@code REBUILD TYPE <name> WITH repartition = true} as a standalone command (which takes
-      // the {@code implicitTx == true} branch and commits in {@code DEFAULT_BATCH_SIZE} chunks),
-      // and then issue the bare {@code ALTER TYPE ...} without {@code WITH repartition = true}.
+      // <b>Transaction scope.</b> The SQL command pipeline opens no transaction around a DDL
+      // statement, so the rebuild runs in whatever the caller has. With none (the embedded API,
+      // a plain {@code POST /api/v1/command}, see {@link #managesItsOwnTransactions()})
+      // {@code RebuildTypeStatement.executeRebuild} owns its transaction: it commits in
+      // {@code DEFAULT_BATCH_SIZE} chunks and clears {@code needsRepartition} at the end. Inside
+      // a transaction of the caller (an explicit {@code begin()}, an HTTP session, a wire
+      // protocol that opens one around the statement) no intermediate commit fires, since
+      // committing there would leak the caller's writes prematurely, the whole scan + move phase
+      // is one transaction that can outgrow memory or the WAL on a multi-million-record type,
+      // and the flag stays set, with a warning in the result, until a rebuild outside a
+      // transaction clears it (#14703).
       final RebuildTypeStatement rebuild = new RebuildTypeStatement();
       // The live name, not the one the statement was written with: a NAME item in the same statement has already
       // renamed the type by now, and rebuilding the name it used to have would fail with "type not found".
@@ -333,6 +396,9 @@ public class AlterTypeStatement extends DDLStatement {
             result.setProperty("repartitionVisited", rebuildRow.<Long>getProperty("recordsRebuilt"));
           if (rebuildRow.getProperty("recordsMoved") != null)
             result.setProperty("repartitionMoved", rebuildRow.<Long>getProperty("recordsMoved"));
+          // In a caller's transaction the rebuild keeps needsRepartition set and says why (#14703)
+          if (rebuildRow.getProperty("warning") != null)
+            result.setProperty("warning", rebuildRow.<String>getProperty("warning"));
         }
       }
     }
@@ -348,28 +414,251 @@ public class AlterTypeStatement extends DDLStatement {
   }
 
   /**
+   * Refuses, with the exception the item would give and before the first item changes anything, an item that names a type or a
+   * bucket the statement would not find when it reaches that item (issue #14335). Changes nothing.
+   * <p>
+   * The names are resolved against the state the items IN FRONT of each one leave, not against the schema as it stands, because
+   * that is what {@link #applyItem} resolves them against: a {@code NAME} gives the old name up and moves the type's own buckets
+   * named after it under the new name ({@code T_1} becomes {@code Z_1}), a {@code BUCKET +} creates or attaches a bucket, a
+   * {@code BUCKET -} detaches one and an {@code ALIASES} replaces the aliases. So {@code NAME Z, BUCKET -Z_1} and
+   * {@code BUCKET +b, BUCKET -b} still run, while {@code NAME Z, BUCKET -T_1} and {@code NAME Z, SUPERTYPE +T} are refused here
+   * instead of after the rename was applied and published.
+   * <p>
+   * Besides the names, the refusals that are read off the rest of the schema, and that the items in front cannot change, are asked
+   * here too, of the checks the items themselves run (issue #15441): a super type that would close a cycle, store another kind of
+   * record or clash on a property ({@link LocalDocumentType#checkSuperTypeFitsTheSchema}), a bucket another type owns
+   * ({@link LocalDocumentType#checkBucketCanBeAttached}), an alias another type answers to. Each is asked only while the items in
+   * front leave what it reads alone, so it never refuses a statement its items would have completed: {@code SUPERTYPE -A, +B} is
+   * left to the items, B being judged without A.
+   * <p>
+   * What only the item can tell (the stored records, a strategy the type cannot take, an index, a view or a per-type permission a
+   * rename conflicts with) still comes from the item, after the items in front of it: {@link #takeBack} then undoes those.
+   */
+  private void checkItemsResolve(final Schema schema, final DocumentType type) {
+    // Not final: the name the type has once the NAME items in front ran
+    String typeName = type.getName();
+    // Exact-match sets, as the schema's own type and bucket maps are: names are case-sensitive.
+    // The names the type answers to, its aliases included, as the items in front leave them
+    final Set<String> ownNames = new HashSet<>(type.getAliases());
+    ownNames.add(typeName);
+    // The type's own buckets, and the bucket names the items in front made appear or disappear in the schema
+    final Set<String> ownBuckets = new HashSet<>();
+    for (final Bucket bucket : type.getBuckets(false))
+      ownBuckets.add(bucket.getName());
+    final Set<String> bucketsAdded = new HashSet<>();
+    final Set<String> bucketsReleased = new HashSet<>();
+    // Whether the items in front left alone what a new super type is judged against: the type's links and its buckets. Links added
+    // do not count: a super type refused without them is refused with them
+    boolean superTypeChecksHold = type instanceof LocalDocumentType;
+
+    for (final Item item : items) {
+      if (item.property == null)
+        continue; // CUSTOM names nothing
+
+      switch (item.property.toLowerCase(Locale.ENGLISH)) {
+      case "name" -> {
+        final String newName = item.identifierValue.getStringValue();
+        if (resolvesType(schema, type, ownNames, newName))
+          throw new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "Type with name '" + newName + "' already exists");
+
+        // LocalDocumentType.checkBucketRenameTargets, over the projected bucket names: every target is checked before any moves
+        final Map<String, String> renamedBuckets = new HashMap<>();
+        for (final String bucketName : ownBuckets) {
+          final String target = LocalSchema.rebaseComponentName(bucketName, typeName, newName, schema.getEncoding());
+          if (target == null)
+            continue; // attached under a name of its own: it does not follow the type name
+          if (resolvesBucket(schema, bucketsAdded, bucketsReleased, target))
+            throw new AlreadyExistsException(AlreadyExistsException.Kind.BUCKET,
+                "Cannot rename type '" + typeName + "' to '" + newName + "': its bucket '" + bucketName + "' would be named '" + target
+                    + "', which is the name of an existing bucket");
+          renamedBuckets.put(bucketName, target);
+        }
+        for (final Map.Entry<String, String> renamed : renamedBuckets.entrySet()) {
+          ownBuckets.remove(renamed.getKey());
+          bucketsAdded.remove(renamed.getKey());
+          bucketsReleased.add(renamed.getKey());
+        }
+        for (final String target : renamedBuckets.values()) {
+          ownBuckets.add(target);
+          bucketsReleased.remove(target);
+          bucketsAdded.add(target);
+        }
+
+        ownNames.remove(typeName);
+        ownNames.add(newName);
+        typeName = newName;
+      }
+      case "bucket" -> {
+        // The parser fills both lists together, one sign per bucket name
+        for (int i = 0; i < item.identifierListValue.size(); i++) {
+          final Identifier named = item.identifierListValue.get(i);
+          if (named == null)
+            continue;
+          final String bucketName = named.getStringValue();
+          final Boolean add = item.identifierListAddRemove.get(i);
+          superTypeChecksHold = false;
+          if (Boolean.TRUE.equals(add)) {
+            // A bucket that exists, under the name it has now, and that the type neither holds nor held when the statement began: no
+            // item in front can have changed whose it is
+            if (type instanceof LocalDocumentType local && !ownBuckets.contains(bucketName) && !bucketsAdded.contains(bucketName)
+                && !bucketsReleased.contains(bucketName) && schema.existsBucket(bucketName) && !type.hasBucket(bucketName))
+              local.checkBucketCanBeAttached(schema.getBucketByName(bucketName));
+            // Created when missing, then attached
+            bucketsAdded.add(bucketName);
+            bucketsReleased.remove(bucketName);
+            ownBuckets.add(bucketName);
+          } else if (Boolean.FALSE.equals(add)) {
+            if (!ownBuckets.contains(bucketName)) {
+              // The messages of LocalSchema.getBucketByName and LocalDocumentType.removeBucketInternal
+              if (!resolvesBucket(schema, bucketsAdded, bucketsReleased, bucketName))
+                throw new SchemaException("Bucket with name '" + bucketName + "' was not found");
+              throw new SchemaException("Cannot remove the bucket '" + bucketName + "' to the type '" + typeName
+                  + "', because the bucket is not associated to the type '" + typeName + "'");
+            }
+            // Detached, not dropped: the bucket keeps its name in the schema
+            ownBuckets.remove(bucketName);
+          }
+        }
+      }
+      case "supertype" -> {
+        for (int i = 0; i < item.identifierListValue.size(); i++) {
+          final Identifier named = item.identifierListValue.get(i);
+          if (named == null)
+            continue;
+          final String superTypeName = named.getStringValue();
+          if (!resolvesType(schema, type, ownNames, superTypeName))
+            // The message of LocalSchema.getType, which doSetSuperType resolves the name with
+            throw new SchemaException("Type with name '" + superTypeName + "' was not found");
+
+          if (!Boolean.TRUE.equals(item.identifierListAddRemove.get(i)))
+            // a link removed: the super types after it are judged without what it gave the type
+            superTypeChecksHold = false;
+          else if (superTypeChecksHold && !ownNames.contains(superTypeName))
+            // one of its own names is the type itself, which the item accepts and ignores
+            ((LocalDocumentType) type).checkSuperTypeFitsTheSchema(schema.getType(superTypeName));
+        }
+      }
+      case "aliases" -> {
+        final Set<String> newNames = new HashSet<>();
+        newNames.add(typeName);
+        for (final Identifier named : item.identifierListValue) {
+          if (named == null)
+            continue;
+          final String alias = named.getStringValue();
+          // The refusals of LocalDocumentType.setAliases, which reserves only the aliases the type does not already answer to
+          if (alias.equals(typeName))
+            throw new SchemaException(
+                "Cannot set alias '" + alias + "' for type '" + typeName + "' because it is the name of the type itself");
+          if (!ownNames.contains(alias)) {
+            final DocumentType holder = schema.getTypeOrNull(alias);
+            // Identity, not equals(): a name the type itself gave up in front (its old name) is free by now
+            if (holder != null && holder != type)
+              throw new SchemaException("Cannot set alias '" + alias + "' for type '" + typeName
+                  + "' because it is already used by type '" + holder.getName() + "'");
+          }
+          newNames.add(alias);
+        }
+        ownNames.clear();
+        ownNames.addAll(newNames);
+      }
+      default -> {
+        // names nothing the items in front can change
+      }
+      }
+    }
+  }
+
+  /**
+   * Whether {@code name} names a type once the items in front ran: one of the names the altered type answers to then, or a name of
+   * another type. A name the altered type gave up (its old name, a replaced alias) no longer resolves.
+   */
+  private static boolean resolvesType(final Schema schema, final DocumentType type, final Set<String> ownNames, final String name) {
+    if (ownNames.contains(name))
+      return true;
+    final DocumentType holder = schema.getTypeOrNull(name);
+    // Identity, not equals(): LocalDocumentType compares names
+    return holder != null && holder != type;
+  }
+
+  private static boolean resolvesBucket(final Schema schema, final Set<String> added, final Set<String> released, final String name) {
+    return added.contains(name) || (!released.contains(name) && schema.existsBucket(name));
+  }
+
+  /** Sets {@code values} on {@code type}, all in one step when the type can take them together (#14831). */
+  private static void setCustomValues(final DocumentType type, final Map<String, Object> values, final Deque<Runnable> undo) {
+    // A null value removes its key, which is what puts back a key the type did not have
+    final Map<String, Object> previous = new LinkedHashMap<>();
+    for (final String key : values.keySet())
+      previous.put(key, type.getCustomValue(key));
+
+    setCustomValues(type, values);
+    undo.push(() -> setCustomValues(type, previous));
+  }
+
+  private static void setCustomValues(final DocumentType type, final Map<String, Object> values) {
+    if (type instanceof LocalDocumentType local)
+      local.setCustomValues(values);
+    else
+      for (final Map.Entry<String, Object> entry : values.entrySet())
+        type.setCustomValue(entry.getKey(), entry.getValue());
+  }
+
+  /**
+   * Takes back what the statement applied before it was refused, the last change first, so that the statement is either applied
+   * whole or leaves the type as it found it (issue #15441). {@link #checkItemsResolve} refuses what it can before the first change;
+   * this is for the refusals only the items can give.
+   * <p>
+   * Each step is a schema change of its own, as the one it undoes was: there is no schema rollback to lean on. A step that fails
+   * does not stop the ones after it, travels with the refusal as a suppressed exception and is logged, because the type is then
+   * left between the two states. A bucket or a super type the statement removed goes back where it was in the type's list, not at
+   * its end: the place of a bucket is what a partitioned strategy maps a key by, and the order of the super types is the order
+   * their declarations are looked up in.
+   */
+  private static void takeBack(final DocumentType type, final Deque<Runnable> undo, final RuntimeException refusal) {
+    while (!undo.isEmpty())
+      try {
+        undo.pop().run();
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(AlterTypeStatement.class, Level.SEVERE,
+            "ALTER TYPE '%s' was refused (%s) and one of the changes it had applied could not be taken back: check the type "
+                + "against what the statement asked", e, type.getName(), refusal.getMessage());
+        refusal.addSuppressed(e);
+      }
+  }
+
+  /**
+   * The last step of {@link #takeBack}: the strategy the type had, which a {@code BUCKETSELECTIONSTRATEGY} item replaces and a new
+   * super type can replace with its own, and the repartition flag those and the bucket items raise. The flag is lowered only when
+   * the buckets are back in the order the strategy maps them by.
+   */
+  private static void restoreStrategy(final DocumentType type, final BucketSelectionStrategy strategyBefore,
+      final boolean needsRepartitionBefore, final List<Integer> bucketIdsBefore) {
+    if (type.getBucketSelectionStrategy() != strategyBefore)
+      type.setBucketSelectionStrategy(strategyBefore);
+    if (!needsRepartitionBefore && type.isNeedsRepartition() && type instanceof LocalDocumentType local
+        && bucketIdsBefore.equals(type.getBucketIds(false)))
+      local.setNeedsRepartition(false);
+  }
+
+  /**
    * Applies one {@code alterTypeItem} to {@code type}, recording what it did on {@code result}.
    * <p>
    * {@code type} is the live schema object, so an item that follows a {@code NAME} rename in the same statement
    * operates on the renamed type rather than on a stale lookup of the name the statement was written with.
+   * <p>
+   * {@link #checkItemsResolve} anticipates, before the first item runs, every refusal of a name this method can give: an item that
+   * starts resolving a name differently here, or changes which names a later item can see, has to be followed there too.
    */
   private void applyItem(final CommandContext context, final DocumentType type, final Item item,
-      final ResultInternal result) {
-    if (item.property == null) {
-      // The CUSTOM arm: no named property, a key/value pair instead.
-      Object value = null;
-      if (item.customValue != null)
-        value = item.customValue.execute((Identifiable) null, context);
-
-      type.setCustomValue(item.customKey.getStringValue(), value);
-      result.setProperty("custom", item.customKey.getStringValue() + "=" + value);
-      return;
-    }
-
+      final ResultInternal result, final Deque<Runnable> undo) {
+    final Schema schema = context.getDatabase().getSchema();
+    // The CUSTOM arm (no named property, a key/value pair instead) is set by the caller, with the CUSTOM items next to it
     switch (item.property.toLowerCase(Locale.ENGLISH)) {
     case "name":
       final String newTypeName = item.identifierValue.getStringValue();
+      final String previousTypeName = type.getName();
       type.rename(newTypeName);
+      undo.push(() -> type.rename(previousTypeName));
       result.setProperty("name", newTypeName);
       break;
 
@@ -381,14 +670,17 @@ public class AlterTypeStatement extends DDLStatement {
         if (Boolean.TRUE.equals(add)) {
 
           if (identifierValue != null) {
-            if (!context.getDatabase().getSchema().existsBucket(identifierValue.getStringValue()))
-              context.getDatabase().getSchema().createBucket(identifierValue.getStringValue());
+            if (!schema.existsBucket(identifierValue.getStringValue())) {
+              final Bucket created = schema.createBucket(identifierValue.getStringValue());
+              // By the name it has when it is dropped: a rename in between is taken back first
+              undo.push(() -> schema.dropBucket(created.getName()));
+            }
 
-            type.addBucket(context.getDatabase().getSchema().getBucketByName(identifierValue.getStringValue()));
+            attachBucket(type, schema.getBucketByName(identifierValue.getStringValue()), undo);
             result.setProperty("addBucket", identifierValue.getStringValue());
 
           } else if (item.numberValue != null) {
-            type.addBucket(context.getDatabase().getSchema().getBucketById(item.numberValue.getValue().intValue()));
+            attachBucket(type, schema.getBucketById(item.numberValue.getValue().intValue()), undo);
             result.setProperty("addBucket", item.numberValue.getValue().intValue());
           } else
             throw new CommandExecutionException("Invalid bucket value: " + this);
@@ -396,10 +688,10 @@ public class AlterTypeStatement extends DDLStatement {
         } else if (Boolean.FALSE.equals(add)) {
 
           if (identifierValue != null) {
-            type.removeBucket(context.getDatabase().getSchema().getBucketByName(identifierValue.getStringValue()));
+            detachBucket(type, schema.getBucketByName(identifierValue.getStringValue()), undo);
             result.setProperty("removeBucket", identifierValue.getStringValue());
           } else if (item.numberValue != null) {
-            type.removeBucket(context.getDatabase().getSchema().getBucketById(item.numberValue.getValue().intValue()));
+            detachBucket(type, schema.getBucketById(item.numberValue.getValue().intValue()), undo);
             result.setProperty("removeBucket", item.numberValue.getValue().intValue());
           } else
             throw new CommandExecutionException("Invalid bucket value: " + this);
@@ -408,12 +700,15 @@ public class AlterTypeStatement extends DDLStatement {
       break;
 
     case "supertype":
-      doSetSuperType(context, type, item);
+      doSetSuperType(context, type, item, undo);
       result.setProperty("supertype", type.getSuperTypes().stream().map(DocumentType::getName).collect(Collectors.toList()));
       break;
 
     case "aliases":
+      // The set the type holds is never changed in place: a new one replaces it
+      final Set<String> previousAliases = type.getAliases();
       doSetAliases(type, item);
+      undo.push(() -> type.setAliases(previousAliases));
       result.setProperty("aliases", type.getAliases());
       break;
 
@@ -457,7 +752,22 @@ public class AlterTypeStatement extends DDLStatement {
     }
   }
 
-  private void doSetSuperType(final CommandContext context, final DocumentType type, final Item item) {
+  private static void attachBucket(final DocumentType type, final Bucket bucket, final Deque<Runnable> undo) {
+    type.addBucket(bucket);
+    undo.push(() -> type.removeBucket(bucket));
+  }
+
+  private static void detachBucket(final DocumentType type, final Bucket bucket, final Deque<Runnable> undo) {
+    final int position = type.getBuckets(false).indexOf(bucket);
+    type.removeBucket(bucket);
+    undo.push(() -> {
+      type.addBucket(bucket);
+      if (type instanceof LocalDocumentType local)
+        local.restoreBucketPosition(bucket, position);
+    });
+  }
+
+  private void doSetSuperType(final CommandContext context, final DocumentType type, final Item item, final Deque<Runnable> undo) {
     if (item.identifierListValue == null)
       throw new CommandExecutionException("Invalid super type names");
 
@@ -469,10 +779,22 @@ public class AlterTypeStatement extends DDLStatement {
       if (superclass == null)
         throw new SchemaException("Super type '" + superTypeName.getStringValue() + "' not found");
 
-      if (add)
+      // A link that is already there, or already gone, is accepted and changes nothing: nothing to take back
+      final int position = type.getSuperTypes().indexOf(superclass);
+      if (add) {
         type.addSuperType(superclass);
-      else
+        if (position < 0 && !type.equals(superclass))
+          undo.push(() -> type.removeSuperType(superclass));
+      } else {
+        final int subPosition = superclass.getSubTypes().indexOf(type);
         type.removeSuperType(superclass);
+        if (position > -1)
+          undo.push(() -> {
+            type.addSuperType(superclass);
+            if (type instanceof LocalDocumentType local)
+              local.restoreSuperTypePosition(superclass, position, subPosition);
+          });
+      }
     }
   }
 

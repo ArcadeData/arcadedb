@@ -48,6 +48,20 @@ class CallerUserTest extends TestHelper {
   }
 
   @Test
+  void aTaskContinuesTheNestingOfTheUserCodeThatHandedItOver() throws Exception {
+    final ExecutorService pool = Executors.newSingleThreadExecutor();
+    final int outer = UserCodeNesting.enter(database, "SQL function", "caller");
+    try {
+      final Callable<Integer> task = CallerUser.bind((DatabaseInternal) database, UserCodeNesting::current);
+      assertThat(pool.submit(task).get()).isEqualTo(outer + 1);
+      assertThat(pool.submit(UserCodeNesting::current).get()).as("the thread keeps nothing of it").isZero();
+    } finally {
+      UserCodeNesting.exit(outer);
+      pool.shutdown();
+    }
+  }
+
+  @Test
   void aTaskOfACallerWithoutUserRunsWithoutUser() throws Exception {
     final ExecutorService pool = Executors.newSingleThreadExecutor();
     try {
