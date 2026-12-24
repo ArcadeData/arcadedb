@@ -182,6 +182,7 @@ public class PageManagerFlushThread extends Thread {
    */
   private final        ConcurrentHashMap<PageId, MutablePage>     failedFlushPages = new ConcurrentHashMap<>();
   private static final long                                       FAILED_FLUSH_RETRY_INTERVAL_MS = 1_000L;
+  private static final long                                       FAILED_FLUSH_WAIT_POLL_MILLIS  = 50L;
   private              long                                       lastFailedFlushRetryMs;
   /**
    * Issue #13441: per page, the version a SYNCHRONOUS write put on its file while older copies of the page could still
@@ -1918,6 +1919,37 @@ public class PageManagerFlushThread extends Thread {
     return failedFlushPages.size();
   }
 
+  /**
+   * Whether a committed page of the database is missing from its file because its write failed (issue #15918). Such a page is not
+   * counted as pending, see {@link #registerFailedFlush}, so whoever needs the files to be complete asks this too. One emptiness
+   * check in the steady state.
+   */
+  boolean hasFailedFlushOf(final Database database) {
+    if (failedFlushPages.isEmpty())
+      return false;
+    for (final MutablePage page : failedFlushPages.values())
+      if (isOfOpenInstance(page) && database.equals(page.getPageId().getDatabase()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Gives {@link #retryFailedFlushes} the time to write the failed pages of the database. The writes stay on the flush thread: made
+   * by the caller, one could land over a newer copy that thread is writing. Not worth waiting for while the database is suspended,
+   * since nothing is retried then.
+   *
+   * @return {@code true} when no failed page is left, {@code false} when one still is at the deadline
+   */
+  boolean waitFailedFlushesOfDatabaseUntil(final Database database, final long deadlineMillis) throws InterruptedException {
+    while (hasFailedFlushOf(database)) {
+      final long remaining = deadlineMillis - System.currentTimeMillis();
+      if (remaining <= 0 || isSuspended(database))
+        return false;
+      Thread.sleep(Math.min(remaining, FAILED_FLUSH_WAIT_POLL_MILLIS));
+    }
+    return true;
+  }
+
   /** The version of the newest copy of the page still waiting to reach its file (queued or failed), -1 when none. Nothing allocated. */
   long pendingVersionOf(final PageId pageId) {
     long version = -1;
@@ -1983,7 +2015,7 @@ public class PageManagerFlushThread extends Thread {
    * wait gave up, which preserves the WAL whatever the acks say.
    * <p>
    * Not counted as pending: {@link #waitAllPagesOfDatabaseAreFlushed} keeps the #4928 guarantee of never hanging on a
-   * page the disk refuses.
+   * page the disk refuses. Whoever copies the files or declares them durable asks {@link #hasFailedFlushOf} too (#15918).
    */
   void registerFailedFlush(final MutablePage page) {
     final Database database = (Database) page.getPageId().getDatabase();
