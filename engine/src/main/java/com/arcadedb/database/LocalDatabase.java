@@ -2528,7 +2528,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // #15897: AN EXTERNAL VALUE IS OVERWRITTEN IN ITS SLOT BY THE WRITE BELOW, SO THE ONE THE INDEX HOLDS IS READ BEFORE IT
         final Document originalRecord =
             DocumentIndexer.isAnyIndexed(indexes, serializer.findExistingExternalRids(this, original).keySet()) ?
-                original.detach() :
+                DocumentIndexer.withValuesLoaded(original) :
                 original;
 
         schema.getBucketById(record.getIdentity().getBucketId()).updateRecord(record, discardRecordAfter);
@@ -2997,7 +2997,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             externalBucket.retractRecord(extRid);
           else
             externalBucket.deleteRecord(extRid);
-            getTransaction().trackExternalValueWrite(extRid);
+          getTransaction().trackExternalValueWrite(extRid);
         } catch (final RuntimeException e) {
           // A retraction takes back as many external records as it can, so one failure does not strand the others
           if (!retract)

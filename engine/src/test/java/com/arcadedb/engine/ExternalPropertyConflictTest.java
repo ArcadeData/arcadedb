@@ -27,8 +27,12 @@ import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.StatementSavepoint;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.schema.DocumentType;
@@ -332,6 +336,87 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
     assertThat(older.get("v")).isEqualTo("old");
     database.commit();
     assertThat(database.countType("Doc", false)).isZero();
+  }
+
+  /** READ_COMMITTED reads a page the transaction wrote from its own copy, which misses the value a commit put there since. */
+  @Test
+  void aValueOnAPageTheTransactionWroteIsTheOneOfTheMainRecordUnderReadCommitted() {
+    createType("none");
+    final String inline = "i".repeat(40 * 1024);
+    final RID neighbour = insert("neighbour", inline);
+    final RID rid = insert("old", inline);
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    ((DatabaseInternal) database).updateRecordNoLock(read(neighbour).modify().set("v", "changed!!"), false);
+    inOtherThread(() -> update(rid, "v", "new"));
+    assertThat(read(rid).getString("v")).isEqualTo("new");
+    assertThat(read(neighbour).getString("v")).isEqualTo("changed!!");
+    database.rollback();
+  }
+
+  /** The value a listener hides stays hidden, also when the committed page is the only one that has it. */
+  @ParameterizedTest
+  @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)
+  void aValueHiddenByAListenerStaysHidden(final Database.TRANSACTION_ISOLATION_LEVEL isolation) {
+    createType("none");
+    final RID rid = insert("secret", "i");
+    final BeforeRecordReadListener hidesValues = record -> record.getBucketId() == rid.getBucketId();
+    database.getEvents().registerListener(hidesValues);
+    try {
+      database.begin(isolation);
+      final Document doc = read(rid);
+      assertThat(doc.getInteger("n")).isEqualTo(1);
+      assertThat(doc.get("v")).isNull();
+      database.rollback();
+    } finally {
+      database.getEvents().unregisterListener(hidesValues);
+    }
+  }
+
+  /** A statement taken back wrote nothing: what it had written at once is no write of the transaction any more. */
+  @Test
+  void aWriteOfAStatementTakenBackIsNoOwnWrite() {
+    createType("none");
+    final String inline = "i".repeat(40 * 1024);
+    final RID neighbour = insert("neighbour", inline);
+    final RID rid = insert("A", inline);
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(read(neighbour).getString("v")).isEqualTo("neighbour");
+    inOtherThread(() -> update(rid, "v", "B"));
+
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    assertThat(read(rid).getInteger("n")).isEqualTo(1);
+    final RID external = ((DatabaseInternal) database).getSerializer().findExistingExternalRids(database, read(rid)).get("v");
+    final StatementSavepoint savepoint = tx.beginStatement();
+    read(rid).delete();
+    assertThat(tx.isSlotWrittenInTransaction(external)).isTrue();
+    assertThat(tx.rollbackStatement(savepoint)).isTrue();
+    tx.endStatement(savepoint);
+    assertThat(tx.isSlotWrittenInTransaction(external)).isFalse();
+
+    inOtherThread(() -> update(rid, "v", "C"));
+    assertThatThrownBy(() -> read(rid).get("v")).isInstanceOf(ConcurrentModificationException.class);
+    database.rollback();
+  }
+
+  /** The endpoints of an edge are keys too, and the old entry is found by them. */
+  @Test
+  void anImmediateUpdateOfAnEdgeKeepsItsEndpointsInTheIndex() {
+    database.getSchema().createVertexType("V", 1);
+    final DocumentType type = database.getSchema().createEdgeType("E", 1);
+    type.createProperty("v", Type.STRING).setExternal(true);
+    type.createProperty("n", Type.INTEGER);
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "@out", "v", "n");
+    final RID[] rids = new RID[2];
+    database.transaction(() -> {
+      final MutableVertex from = database.newVertex("V").save();
+      rids[0] = from.getIdentity();
+      rids[1] = from.newEdge("E", database.newVertex("V").save(), "v", "x", "n", 0).getIdentity();
+    });
+    database.transaction(() -> ((DatabaseInternal) database).updateRecordNoLock(read(rids[1]).modify().set("n", 1), false));
+
+    final String[] keys = { "@out", "v", "n" };
+    assertThat(database.lookupByKey("E", keys, new Object[] { rids[0], "x", 1 }).hasNext()).isTrue();
+    assertThat(database.getSchema().getIndexByName("E[@out,v,n]").countEntries()).isEqualTo(1);
   }
 
   /** The asynchronous executor writes at once, several updates of the same record in one transaction. */

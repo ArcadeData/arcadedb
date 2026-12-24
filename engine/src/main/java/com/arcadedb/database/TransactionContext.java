@@ -1059,7 +1059,8 @@ public class TransactionContext implements Transaction {
       return;
     if (immediateWrites == null)
       immediateWrites = new RidHashSet();
-    immediateWrites.add(rid);
+    if (immediateWrites.add(rid) && statement != null)
+      statement.immediateWriteAdded(rid);
   }
 
   /**
@@ -1521,6 +1522,11 @@ public class TransactionContext implements Transaction {
   /** The statement that named these vertices was taken back: the commit does not depend on them any more (#15840). */
   void restoreVerticesReadByRid(final RidHashSet toRemove) {
     verticesReadByRid = without(verticesReadByRid, toRemove);
+  }
+
+  /** The statement that wrote these records at once was taken back, and their pages hold again what the transaction read (#15897). */
+  void restoreImmediateWrites(final RidHashSet toRemove) {
+    immediateWrites = without(immediateWrites, toRemove);
   }
 
   /** The statement that appended to the edge lists of these vertices was taken back: see {@link #restoreVerticesReadByRid}. */

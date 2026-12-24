@@ -1941,7 +1941,9 @@ public class BinarySerializer {
     final TransactionContext tx = database.getTransactionIfExists();
     final boolean repeatableRead = tx != null && tx.isRepeatableRead();
     final boolean publishing = (database.getPageManager().getPublicationSequence() & 1) != 0;
-    if (!publishing && !repeatableRead)
+    // UNDER READ_COMMITTED TOO, WHEN THE TRANSACTION WROTE ANOTHER VALUE ON THE PAGE AND READS IT FROM ITS OWN COPY SINCE
+    final boolean canBeHeld = repeatableRead || tx != null && isBlobPageHeld(database, tx, externalBucketId, position);
+    if (!publishing && !canBeHeld)
       return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
 
     if (buffer.size() - buffer.position() < Binary.BYTE_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE
@@ -1953,17 +1955,22 @@ public class BinarySerializer {
     final int mark = repeatableRead ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
     try {
       Binary blob = readExternalBlobIfExists(database, externalBucketId, position);
+      if (blob == null && !resolveExternalBucket(database, externalBucketId, "read").fireBeforeReadEvents(
+          RID.create(database, externalBucketId, position)))
+        // HIDDEN BY A LISTENER, NOT MISSING: IT STAYS HIDDEN, THE COMMITTED PAGE BELOW IS READ WITHOUT ASKING THE LISTENERS
+        throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
+            RID.create(database, externalBucketId, position));
       if (publishing && !isBlobOf(blob, fingerprint)) {
         awaitNoPublication(database, externalBucketId, position);
         if (repeatableRead)
           tx.releasePinsSince(mark);
         blob = readExternalBlobIfExists(database, externalBucketId, position);
       }
-      if (repeatableRead && !isBlobOf(blob, fingerprint)) {
+      if (canBeHeld && !isBlobOf(blob, fingerprint)) {
         final Binary committed = committedBlobOf(database, tx, externalBucketId, position, fingerprint);
         if (committed != null)
           blob = committed;
-        else if (tx.getStatus() == TransactionContext.STATUS.BEGUN
+        else if (repeatableRead && tx.getStatus() == TransactionContext.STATUS.BEGUN
             && !tx.isSlotWrittenInTransaction(RID.create(database, externalBucketId, position)))
           // NOT THE TRANSACTION'S OWN WRITE. THE ONES OF ITS COMMIT ARE NOT TRACKED, AND THE COMMIT CHECKS WHAT IT WRITES
           throw new ConcurrentModificationException("The external value #" + externalBucketId + ":" + position
@@ -1980,28 +1987,36 @@ public class BinarySerializer {
   }
 
   /**
-   * The committed blob the main record was written with, for a {@code REPEATABLE_READ} transaction that holds an older page of it,
-   * or null when the committed one is not that either. Kept in the transaction, as the content of a multi-page record served the same way is (#9620), so every
-   * later read answers it. The older page stays held: the value it was pinned for repeats, and an update of this one is refused.
+   * The committed blob the main record was written with, for a transaction that holds an older page of it, or null when the
+   * committed one is not that either. Under {@code REPEATABLE_READ} it is kept in the transaction, as the content of a multi-page
+   * record served the same way is (#9620), so every later read answers it. The older page stays held: the value it was pinned for
+   * repeats, and an update of this one is refused.
    */
   private static Binary committedBlobOf(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
       final long position, final long fingerprint) {
     final RID rid = RID.create(database, externalBucketId, position);
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
     final byte[] served = tx.getSnapshotRecordContent(rid);
     if (served != null) {
       final Binary blob = new Binary(served);
       if (isBlobOf(blob, fingerprint))
         return blob;
     }
-    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
     final Binary committed = externalBucket != null ? externalBucket.getRecordFromCommittedPage(rid) : null;
     if (committed == null)
       return null;
     final Binary blob = committed.copyOfContent();
     if (!isBlobOf(blob, fingerprint))
       return null;
-    tx.setSnapshotRecordContent(rid, blob.toByteArray());
+    if (tx.isRepeatableRead())
+      tx.setSnapshotRecordContent(rid, blob.toByteArray());
     return blob;
+  }
+
+  private static boolean isBlobPageHeld(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
+      final long position) {
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
+    return externalBucket != null && externalBucket.isPageHeldInTransaction(tx, RID.create(database, externalBucketId, position));
   }
 
   private static boolean isBlobOf(final Binary blob, final long fingerprint) {
