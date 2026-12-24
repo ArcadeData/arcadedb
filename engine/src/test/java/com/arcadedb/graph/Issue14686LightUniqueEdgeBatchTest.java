@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.schema.LocalEdgeType;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -184,16 +185,75 @@ class Issue14686LightUniqueEdgeBatchTest extends TestHelper {
   /** A vertex the batch created has no stored list, so only the edges of the batch itself are compared. */
   @Test
   void batchRefusesADuplicateOnAVertexItCreated() {
+    final RID[] created = new RID[1];
     assertThatThrownBy(() -> {
       try (final GraphBatch batch = GraphBatch.builder(database).build()) {
-        final RID created = batch.createVertices("V", 1)[0];
-        batch.newEdge(created, "Unique", b);
-        batch.newEdge(created, "Unique", a);
+        created[0] = batch.createVertices("V", 1)[0];
+        batch.newEdge(created[0], "Unique", b);
+        batch.newEdge(created[0], "Unique", a);
         batch.flush();
-        batch.newEdge(created, "Unique", a);
+        batch.newEdge(created[0], "Unique", a);
         batch.flush();
       }
     }).isInstanceOf(DuplicatedKeyException.class);
+
+    // the first flush is committed and stays, the refused one added nothing to it
+    assertThat(outDegree(created[0], "Unique")).isEqualTo(2);
+  }
+
+  /** Two LIGHTWEIGHT UNIQUE types in one flush: each is compared with the stored edges of its own type only. */
+  @Test
+  void twoUniqueTypesInOneFlushAreCheckedEachAgainstItsOwnEdges() {
+    database.transaction(() -> database.getSchema().buildEdgeType().withName("Unique2").withLightweight(true).withUnique(true)
+        .create());
+    final RID[] v = newVertices(2);
+    database.transaction(() -> {
+      a.asVertex().newEdge("Unique", b.asVertex());
+      a.asVertex().newEdge("Unique2", v[0].asVertex());
+    });
+
+    // the pair each type holds through the OTHER type is no duplicate: the one walk for both types, then the single probe
+    try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+      batch.newEdge(a, "Unique", v[0]);
+      batch.newEdge(a, "Unique2", b);
+      batch.flush();
+      batch.newEdge(a, "Unique2", v[1]);
+      batch.flush();
+    }
+    assertThat(outDegree("Unique")).isEqualTo(2);
+    assertThat(outDegree("Unique2")).isEqualTo(3);
+
+    // the second type of the flush is refused as the first is
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdge(a, "Unique", v[1]);
+        batch.newEdge(a, "Unique2", v[0]);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+    assertThat(outDegree("Unique")).isEqualTo(2);
+    assertThat(outDegree("Unique2")).isEqualTo(3);
+  }
+
+  /**
+   * UNIQUE is read at every flush, as the comparison inside a flush reads it: a type declared UNIQUE while the batch is open
+   * is checked against the stored edges from the next flush on.
+   */
+  @Test
+  void aTypeDeclaredUniqueWhileTheBatchIsOpenIsChecked() {
+    database.transaction(() -> database.getSchema().buildEdgeType().withName("Late").withLightweight(true).create());
+
+    assertThatThrownBy(() -> {
+      try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+        batch.newEdge(a, "Late", b);
+        batch.flush();
+        ((LocalEdgeType) database.getSchema().getType("Late")).setUnique(true);
+        batch.newEdge(a, "Late", b);
+        batch.flush();
+      }
+    }).isInstanceOf(DuplicatedKeyException.class);
+
+    assertThat(outDegree("Late")).isEqualTo(1);
   }
 
   /** The same far end through another type, lightweight or not UNIQUE, is not a duplicate. */
@@ -263,8 +323,12 @@ class Issue14686LightUniqueEdgeBatchTest extends TestHelper {
   }
 
   private long outDegree(final String edgeType) {
+    return outDegree(a, edgeType);
+  }
+
+  private long outDegree(final RID vertex, final String edgeType) {
     final long[] n = new long[1];
-    database.transaction(() -> n[0] = a.asVertex().countEdges(Vertex.DIRECTION.OUT, edgeType));
+    database.transaction(() -> n[0] = vertex.asVertex().countEdges(Vertex.DIRECTION.OUT, edgeType));
     return n[0];
   }
 

@@ -117,6 +117,13 @@ import java.util.logging.Level;
  * {@code arcadedb.graph.supernodeThreshold=0} database-wide to disable promotion entirely if a bulk-loaded
  * super-node's degraded traversal performance is a concern.
  * <p>
+ * <b>LIGHTWEIGHT UNIQUE edge types (#14686):</b> such a type has no index behind UNIQUE, so the batch enforces it as
+ * {@code Vertex.newEdge()} does, by reading the outgoing list of the source. Every flush that carries edges of such a type
+ * reads the source vertex and walks its whole outgoing list once per source, so a source that receives its edges over many
+ * flushes costs about O(degree^2 / batchSize) entries read in all. A larger batch size, or edges grouped by source, keep
+ * that down; a source that had no outgoing edge before the batch and gets all its edges in one flush costs nothing
+ * ({@link #SOURCE_HAS_NO_OUT_EDGES}, or a vertex this batch created). A batch without such a type pays nothing.
+ * <p>
  * <b>Transactions (issue #9242):</b> the batch manages its own transactions (every flush is several durable steps), so
  * {@code createVertices}, {@code flush} and {@code close} refuse to run inside a transaction the caller opened. For
  * {@code close()} that means nothing is dropped or released (a WARNING says how much is still pending): the batch stays
@@ -277,7 +284,8 @@ public class GraphBatch implements AutoCloseable {
   private byte[]     edgeEndpointHints;   // what the caller vouched for about the endpoints, see newEdgeWithHints (#9575)
   private long       duplicateLightEdges;
   // The first bucket and the name of each LIGHTWEIGHT UNIQUE type this batch buffered, empty for most batches: only their edges
-  // are checked against the stored lists, see checkStoredUniqueLightEdges (#14686)
+  // are checked against the stored lists, see checkStoredUniqueLightEdges (#14686). Read from the schema at every flush
+  // (refreshUniqueLightTypes), as the check inside a flush reads UNIQUE: a type can be declared UNIQUE while a batch is open
   private int[]       uniqueLightTypeBuckets = new int[0];
   private String[]    uniqueLightTypeNames   = new String[0];
   private Object[][] edgeProperties;      // null for light edges
@@ -853,18 +861,8 @@ public class GraphBatch implements AutoCloseable {
     final int typeBucketId = edgeTypeFirstBucketCache.computeIfAbsent(edgeTypeName,
         name -> edgeType(name).getFirstBucketId());
 
-    final boolean typeIsLightweight = lightweightTypeCache.computeIfAbsent(edgeTypeName, name -> {
-      final EdgeType type = edgeType(name);
-      // Once per type: only a batch that holds a LIGHTWEIGHT UNIQUE type checks the stored lists (#14686). Growing the arrays
-      // from here is safe because the edges are buffered by one thread: the batch is not shared
-      if (type.isLightweight() && type.isUnique()) {
-        uniqueLightTypeBuckets = Arrays.copyOf(uniqueLightTypeBuckets, uniqueLightTypeBuckets.length + 1);
-        uniqueLightTypeBuckets[uniqueLightTypeBuckets.length - 1] = type.getFirstBucketId();
-        uniqueLightTypeNames = Arrays.copyOf(uniqueLightTypeNames, uniqueLightTypeNames.length + 1);
-        uniqueLightTypeNames[uniqueLightTypeNames.length - 1] = type.getName();
-      }
-      return type.isLightweight();
-    });
+    final boolean typeIsLightweight = lightweightTypeCache.computeIfAbsent(edgeTypeName,
+        name -> edgeType(name).isLightweight());
 
     // The direction belongs to the schema, as the storage shape does (issue #8625). A unidirectional batch on a
     // bidirectional type would leave edges the type promises to reach from their target unreachable from it, and a
@@ -3616,12 +3614,13 @@ public class GraphBatch implements AutoCloseable {
    * stored twice. The sort above already places them adjacently, so finding them is one comparison per edge in a
    * pass that has to happen anyway - which is why this is on by default rather than opt-in.
    * <p>
-   * <b>Scope: this flush only.</b> It cannot see a duplicate against an edge already in the database, nor one split
-   * across two flushes; catching those needs the O(degree) edge-list scan that
-   * {@link com.arcadedb.schema.EdgeType#isUnique()} performs on the single-edge path, which
-   * {@link #checkStoredUniqueLightEdges} does for a type that declares UNIQUE only. What it does catch is the
-   * common case of a re-run import. On a type that declares UNIQUE the duplicate is an error; otherwise it is
-   * counted and reported through {@link #getDuplicateLightEdges()}.
+   * <b>Scope: the comparison and the counter cover this flush only.</b> They cannot see a duplicate against an edge
+   * already in the database, nor one split across two flushes; catching those needs the O(degree) edge-list scan that
+   * {@link com.arcadedb.schema.EdgeType#isUnique()} performs on the single-edge path. For a type that declares UNIQUE,
+   * and only for it, this method ends with that scan ({@link #checkStoredUniqueLightEdges}, #14686), so such a
+   * duplicate is refused whichever flush or earlier write stored the first edge. For any other type what is caught is
+   * the common case of a re-run import inside one flush. On a type that declares UNIQUE the duplicate is an error;
+   * otherwise it is counted and reported through {@link #getDuplicateLightEdges()}.
    */
   private void findDuplicateLightEdges(final int maxBucket) {
     for (int b = 0; b <= maxBucket; b++) {
@@ -3646,8 +3645,48 @@ public class GraphBatch implements AutoCloseable {
       }
     }
 
+    refreshUniqueLightTypes();
     if (uniqueLightTypeBuckets.length > 0)
       checkStoredUniqueLightEdges(maxBucket);
+  }
+
+  /**
+   * Reads which of the lightweight types this batch buffered declare UNIQUE now. Once per flush and over a handful of types,
+   * and it allocates only when the answer changed: a batch without such a type, the common one, keeps its two empty arrays.
+   */
+  private void refreshUniqueLightTypes() {
+    int count = 0;
+    boolean changed = false;
+    for (final Map.Entry<String, Boolean> entry : lightweightTypeCache.entrySet()) {
+      final EdgeType type = uniqueLightTypeOrNull(entry);
+      if (type == null)
+        continue;
+      changed |= count >= uniqueLightTypeBuckets.length || uniqueLightTypeBuckets[count] != type.getFirstBucketId();
+      ++count;
+    }
+    if (!changed && count == uniqueLightTypeBuckets.length)
+      return;
+
+    final int[] buckets = new int[count];
+    final String[] names = new String[count];
+    int i = 0;
+    for (final Map.Entry<String, Boolean> entry : lightweightTypeCache.entrySet()) {
+      final EdgeType type = uniqueLightTypeOrNull(entry);
+      // the schema can change between the two passes: never past the arrays, a type missed here is found at the next flush
+      if (type == null || i == count)
+        continue;
+      buckets[i] = type.getFirstBucketId();
+      names[i++] = type.getName();
+    }
+    uniqueLightTypeBuckets = i == count ? buckets : Arrays.copyOf(buckets, i);
+    uniqueLightTypeNames = i == count ? names : Arrays.copyOf(names, i);
+  }
+
+  /** The type of an entry of {@code lightweightTypeCache} when it is lightweight and declares UNIQUE, or null. */
+  private EdgeType uniqueLightTypeOrNull(final Map.Entry<String, Boolean> entry) {
+    if (!entry.getValue())
+      return null;
+    return database.getSchema().getTypeOrNull(entry.getKey()) instanceof EdgeType type && type.isUnique() ? type : null;
   }
 
   /**
