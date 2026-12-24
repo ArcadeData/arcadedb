@@ -21,6 +21,7 @@ package com.arcadedb.engine;
 import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.BucketPageLayoutTestSupport;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.Document;
@@ -35,6 +36,7 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.CountDownLatch;
@@ -204,60 +206,95 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
    * value before, the commit creates the external record, and the main record names a slot that is not there yet.
    */
   @ParameterizedTest
-  @ValueSource(booleans = { true, false })
-  void aReadDuringAPublicationNeverPairsTheNewRecordWithTheOldValue(final boolean hasValueBefore) throws Exception {
+  @CsvSource({ "true,READ_COMMITTED", "false,READ_COMMITTED", "true,REPEATABLE_READ", "false,REPEATABLE_READ" })
+  void aReadDuringAPublicationNeverPairsTheNewRecordWithTheOldValue(final boolean hasValueBefore,
+      final Database.TRANSACTION_ISOLATION_LEVEL isolation) throws Exception {
+    assertThat(readWhileHalfPublished(hasValueBefore, isolation, false)).isEqualTo("7:new");
+  }
+
+  /** A read that cannot wait for the end of the publication is refused with a conflict to retry: it never answers the old value. */
+  @Test
+  void aReadThatCannotWaitForThePublicationIsAConflict() throws Exception {
+    assertThat(readWhileHalfPublished(true, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED, true)).isEqualTo(
+        ConcurrentModificationException.class.getSimpleName());
+  }
+
+  /**
+   * Reads a record in another thread while the commit that changes it has published the main record and not its value.
+   *
+   * @param interrupt whether the reader is interrupted while it waits, instead of letting the commit end
+   *
+   * @return what the reader got: its two properties, or the exception it failed with
+   */
+  private String readWhileHalfPublished(final boolean hasValueBefore, final Database.TRANSACTION_ISOLATION_LEVEL isolation,
+      final boolean interrupt) throws Exception {
     // the order of the two pages follows from the ids of their files: tried with different ones until the main record comes first
-    int mainRecordFirst = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 64; i++) {
       final DocumentType type = database.getSchema().createDocumentType("Doc" + i, 1);
       type.createProperty("n", Type.INTEGER);
       type.createProperty("v", Type.STRING).setExternal(true);
-      final RID[] rid = new RID[1];
+      final RID[] created = new RID[1];
       database.transaction(() -> {
         // the page of the value exists already: a page the commit creates is published before the ones it changes
         database.newDocument(type.getName()).set("n", 0).set("v", "first").save();
         final MutableDocument doc = database.newDocument(type.getName()).set("n", 1);
         if (hasValueBefore)
           doc.set("v", "old");
-        rid[0] = doc.save().getIdentity();
+        created[0] = doc.save().getIdentity();
       });
+      final RID rid = created[0];
 
-      if (readWhileHalfPublished(rid[0]))
-        ++mainRecordFirst;
+      final CountDownLatch halfPublished = new CountDownLatch(1);
+      final CountDownLatch resume = new CountDownLatch(1);
+      PageManager.publishPagesHookForTesting = () -> {
+        halfPublished.countDown();
+        await(resume);
+      };
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread writer = start(() -> database.transaction(() -> read(rid).modify().set("n", 7).set("v", "new").save()), failure);
+      try {
+        await(halfPublished);
+        if (read(rid).getInteger("n") != 7)
+          continue;
+
+        final AtomicReference<String> seen = new AtomicReference<>();
+        final Thread reader = start(() -> {
+          database.begin(isolation);
+          try {
+            final Document doc = read(rid);
+            final int n = doc.getInteger("n");
+            seen.set(n + ":" + doc.getString("v"));
+          } catch (final ConcurrentModificationException e) {
+            seen.set(e.getClass().getSimpleName());
+          } finally {
+            database.rollback();
+          }
+        }, failure);
+
+        // the commit goes on only once the reader waits for it, or has already answered without waiting
+        while (reader.isAlive() && !isWaitingForThePublication(reader))
+          Thread.onSpinWait();
+        if (interrupt)
+          reader.interrupt();
+        else
+          resume.countDown();
+        reader.join();
+        assertThat(failure.get()).isNull();
+        return seen.get();
+      } finally {
+        resume.countDown();
+        writer.join();
+        PageManager.publishPagesHookForTesting = null;
+      }
     }
-    assertThat(mainRecordFirst).as("commits that published the main record before the value").isPositive();
+    throw new AssertionError("no commit published the main record before its value");
   }
 
-  /** @return whether the main record was visible, and its value not yet, when the read ran */
-  private boolean readWhileHalfPublished(final RID rid) throws Exception {
-    final CountDownLatch halfPublished = new CountDownLatch(1);
-    final CountDownLatch resume = new CountDownLatch(1);
-    PageManager.publishPagesHookForTesting = () -> {
-      halfPublished.countDown();
-      await(resume);
-    };
-    final AtomicReference<Throwable> failure = new AtomicReference<>();
-    final Thread writer = start(() -> database.transaction(() -> read(rid).modify().set("n", 7).set("v", "new").save()), failure);
-    await(halfPublished);
-    final boolean mainRecordFirst = read(rid).getInteger("n") == 7;
-
-    final AtomicReference<String> seen = new AtomicReference<>();
-    final Thread reader = start(() -> {
-      final Document doc = read(rid);
-      final int n = doc.getInteger("n");
-      seen.set(n + ":" + doc.getString("v"));
-    }, failure);
-    // the reader reaches the value while the commit is half published and waits for its end, 100 ms at most
-    reader.join(5);
-    resume.countDown();
-    writer.join();
-    reader.join();
-    PageManager.publishPagesHookForTesting = null;
-
-    assertThat(failure.get()).isNull();
-    if (mainRecordFirst)
-      assertThat(seen.get()).isEqualTo("7:new");
-    return mainRecordFirst;
+  private static boolean isWaitingForThePublication(final Thread reader) {
+    for (final StackTraceElement frame : reader.getStackTrace())
+      if (frame.getMethodName().equals("awaitNoPublication"))
+        return true;
+    return false;
   }
 
   private void createType(final String compression) {
