@@ -32,6 +32,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -190,8 +191,13 @@ public class UpdateItem extends SimpleNode {
       // record without x would be wrongly skipped, leaving x undefined instead of defined-with-null.
       // An INTEGER and a FLOAT are two values, as in the openCypher SET (#12981, #14808); a declared property's new value
       // is compared in the form the write stores it (SET price = 1 over a DOUBLE 1.0 is no change).
-      if (!doc.hasProperty(propName) || !CypherValues.equalValues(doc.getProperty(propName),
-          CypherValues.asStored(doc.toElement(), propName, newValue)))
+      if (!doc.hasProperty(propName)) {
+        doc.setProperty(propName, newValue);
+        return;
+      }
+      final Object current = doc.getProperty(propName);
+      final Object stored = CypherValues.asStored(doc.toElement(), propName, newValue);
+      if (!CypherValues.equalValues(current, stored) || isOtherFractionalClass(current, stored))
         doc.setProperty(propName, newValue);
       return;
     }
@@ -200,6 +206,20 @@ public class UpdateItem extends SimpleNode {
     // A NULL increment is nothing to add: the field is left as it is, absent included, and the record is not rewritten
     if (newValue != LEAVE_AS_IS)
       doc.setProperty(propName, newValue);
+  }
+
+  /**
+   * Whether both are a FLOAT, a DOUBLE or a DECIMAL, but not the same one of the three. They compare with other numbers in different
+   * ways, so {@code SET x = x.convert('DECIMAL')} over a DOUBLE is a write although the number is the same: it is what a declaration
+   * over stored values of another of the three asks for (issue #15826).
+   */
+  private static boolean isOtherFractionalClass(final Object current, final Object stored) {
+    return current != null && stored != null && current.getClass() != stored.getClass() && isFractional(current) && isFractional(
+        stored);
+  }
+
+  private static boolean isFractional(final Object value) {
+    return value instanceof Double || value instanceof Float || value instanceof BigDecimal;
   }
 
   /**

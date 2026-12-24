@@ -27,7 +27,6 @@ import com.arcadedb.server.ha.raft.RaftHAServer.QuarantineHandoff;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Map;
@@ -558,8 +557,15 @@ final class PeerChannelRecovery {
    */
   void requestRemoteResync(final String followerAddr, final String databaseName, final String clusterToken,
       final boolean https, final StalledResyncOrder order) throws IOException {
+    // Not sent for a name with a space at either end (issue #15630). No follower serves such a name, and one of a release that
+    // trims the name it reads would carry the order out on ANOTHER database, the one named by what is left (' a' on 'a'),
+    // and answer that it did. The query-string encoding this dial used before wrote the space as a '+', which every follower
+    // refused, so the order for such a name fails here as it failed there
+    if (!databaseName.equals(databaseName.trim()))
+      throw new IOException("resync order for database '" + databaseName
+          + "' not sent: the resync endpoint does not serve a name that starts or ends with a space");
     final String url = (https ? "https://" : "http://") + followerAddr + "/api/v1/cluster/resync/"
-        + URLEncoder.encode(databaseName, StandardCharsets.UTF_8);
+        + PeerRequest.pathSegment(databaseName);
     // The token with the root principal, together or not at all, and a plain dial on an SSL cluster said once like every
     // other peer dial (issue #9999). Validated by AbstractServerHttpHandler before the handler runs; no operator
     // credentials go over the wire.

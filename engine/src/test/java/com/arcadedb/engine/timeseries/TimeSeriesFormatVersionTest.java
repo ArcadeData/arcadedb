@@ -82,7 +82,7 @@ class TimeSeriesFormatVersionTest {
 
       // Format version: byte 4
       final byte version = raf.readByte();
-      assertThat(version).isEqualTo((byte) TimeSeriesSealedStore.CURRENT_VERSION);
+      assertThat(version).isEqualTo((byte) TimeSeriesSealedStore.OWNED_HEADER_VERSION);
 
       // Column count: bytes 5-6
       final short colCount = raf.readShort();
