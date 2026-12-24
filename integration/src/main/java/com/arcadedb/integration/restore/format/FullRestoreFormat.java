@@ -20,8 +20,11 @@ package com.arcadedb.integration.restore.format;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
@@ -170,7 +173,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
     if (parentDirectory == null)
       // A FILESYSTEM ROOT HAS NO SIBLING TO STAGE IN, AND IS NOT A DATABASE DIRECTORY ANYWAY
       throw new RestoreException("Error on restoring database: '%s' is not a valid database directory".formatted(settings.databaseDirectory));
-    final File stagingDirectory = new File(parentDirectory, "." + databaseDirectory.getName() + ".restore-" + System.nanoTime());
+    // THE STAGED COPY IS OPENED UNDER THIS NAME (checkRestoredDirectoryOpens), AND A DATABASE NAME CANNOT HOLD "..": A TARGET THAT
+    // IS ITSELF DOT-PREFIXED, AS THE SERVER'S RESERVED TEMPORARY DIRECTORY IS, OR THAT ENDS WITH A DOT, WOULD MAKE ONE
+    final File stagingDirectory = new File(parentDirectory,
+        ("." + databaseDirectory.getName() + ".restore-" + System.nanoTime()).replaceAll("\\.{2,}", "."));
     try {
       Files.createDirectories(parentDirectory.toPath());
       Files.createDirectory(stagingDirectory.toPath());
@@ -305,7 +311,44 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException("Unable to perform restore");
 
     checkRestoredDirectoryIsADatabase(directory);
+    checkRestoredDirectoryOpens(directory);
     return stats;
+  }
+
+  /**
+   * Refuses a restore whose extracted copy does not open as a database (issue #14829). The checks above read the schema file and
+   * the names of the bucket files, which an archive can pass and still not open: one without its dictionary file, with a page
+   * file cut short or of a version this build does not read. Moved into place, such a copy was a directory under a database's name
+   * that every open refuses: the CLI reported success, the server failed at its first open, after the swap, and its next start
+   * aborted on the directory. With {@code -o} the database it replaced was gone by then.
+   * <p>
+   * Opened where it was extracted, before anything is moved or replaced, so the caller's cleanup of the staging directory is all a
+   * refusal needs. {@code READ_ONLY}, because that open writes nothing to the directory and takes no lock on it: the copy that
+   * lands is byte for byte the one that was extracted, and the open that follows the restore is still its first writable one.
+   * <p>
+   * The reason travels in the message and as a suppressed exception rather than as the cause: a {@code RestoreException} with no
+   * cause is how the server recognises an archive that is not a usable backup, the caller's bad input rather than its own fault.
+   */
+  private void checkRestoredDirectoryOpens(final File databaseDirectory) {
+    final Database opened;
+    try {
+      opened = new DatabaseFactory(databaseDirectory.getPath()).open(ComponentFile.MODE.READ_ONLY);
+    } catch (final RuntimeException e) {
+      // THE WHOLE CHAIN: THE OPEN WRAPS ITS FAILURE, AND THE OUTER MESSAGE ALONE ("Error on creating new database instance") NAMES
+      // NOTHING AN OPERATOR CAN ACT ON
+      final StringBuilder reason = new StringBuilder();
+      for (Throwable t = e; t != null && reason.length() < 2_000; t = t.getCause()) {
+        if (!reason.isEmpty())
+          reason.append(" -> ");
+        reason.append(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+      }
+      final RestoreException refusal = new RestoreException(
+          "Restore of '%s' aborted: the content of the archive cannot be opened as a database (%s)".formatted(settings.inputFileURL,
+              reason));
+      refusal.addSuppressed(e);
+      throw refusal;
+    }
+    opened.close();
   }
 
   /**

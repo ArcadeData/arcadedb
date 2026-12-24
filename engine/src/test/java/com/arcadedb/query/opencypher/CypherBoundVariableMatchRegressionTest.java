@@ -29,6 +29,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -864,9 +866,12 @@ class CypherBoundVariableMatchRegressionTest {
     }
 
     // Regression: #13534
-    @Test
-    void detachDeleteThroughALinkDeletesNothing() {
-      database.transaction(() -> database.command("opencypher", LINK_M + "MATCH (c)-[:knows]->(m) DETACH DELETE m").close());
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void detachDeleteThroughALinkDeletesNothing(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the second MATCH
+      database.transaction(
+          () -> database.command("opencypher", clauseBefore + LINK_M + "MATCH (c)-[:knows]->(m) DETACH DELETE m").close());
       final List<Object> names = new ArrayList<>();
       for (final Result row : rows("MATCH (p:person) RETURN p.name AS name ORDER BY name"))
         names.add(row.getProperty("name"));

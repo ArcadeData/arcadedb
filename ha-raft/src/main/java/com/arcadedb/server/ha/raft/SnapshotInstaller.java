@@ -2412,7 +2412,10 @@ public final class SnapshotInstaller {
         continue;
       }
 
-      final String snapshotUrl = (https ? "https://" : "http://") + endpoint + "/api/v1/ha/snapshot/" + databaseName;
+      // The name as one segment of the path (issue #15630): as it is, 'a#b' downloaded the files of the database 'a', which
+      // were then installed under the name 'a#b'.
+      final String snapshotUrl = (https ? "https://" : "http://") + endpoint + "/api/v1/ha/snapshot/"
+          + PeerRequest.pathSegment(databaseName);
       try {
         downloadSnapshot(databaseName, snapshotNewDir, snapshotUrl, clusterToken, https, useSSL, server);
         return; // Success

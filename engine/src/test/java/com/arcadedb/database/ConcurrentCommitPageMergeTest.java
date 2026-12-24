@@ -19,7 +19,10 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageId;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -30,10 +33,12 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -78,6 +83,86 @@ class ConcurrentCommitPageMergeTest extends TestHelper {
     database.commit();
 
     assertThat(idsOfSku()).containsExactly(0, 1, 2);
+  }
+
+  // Regression: #15843
+  /**
+   * A transaction whose only write to a page is a record it creates and deletes again changes nothing on that page. When a
+   * concurrent commit to the same page forces the disjoint-slot merge, the replay skips the created-and-deleted slot, so the
+   * rebased page is unchanged and must not be committed: committing it advanced the page version on the leader while the
+   * followers never received that version, and the next commit to the page reached them as a WAL version gap.
+   */
+  @Test
+  void aCreatedAndDeletedRecordDoesNotAdvanceThePageVersionWhenMerged() throws Exception {
+    final RID seed = createSkuType();
+
+    database.begin();
+    final MutableVertex own = database.newVertex("Sku").set("id", 1).save();
+    assertThat(pageOf(own.getIdentity())).isEqualTo(pageOf(seed));
+    own.delete();
+    commitFromAnotherThread("MATCH (n:Sku {id: 0}) SET n.id = 10 RETURN n");
+    final int versionAfterConcurrentCommit = pageVersionOf(seed);
+    database.commit();
+
+    assertThat(pageVersionOf(seed)).as("a merge that replayed no change must not advance the page version")
+        .isEqualTo(versionAfterConcurrentCommit);
+    assertThat(idsOfSku()).containsExactly(10);
+  }
+
+  // Regression: #15843
+  /** The other half: a replay that skips a created-and-deleted record and still writes another one is committed. */
+  @Test
+  void aCreatedAndDeletedRecordDoesNotDropTheOtherChangesOfThePageWhenMerged() throws Exception {
+    final RID seed = createSkuType();
+
+    database.begin();
+    final MutableVertex discarded = database.newVertex("Sku").set("id", 1).save();
+    final RID kept = database.newVertex("Sku").set("id", 2).save().getIdentity();
+    assertThat(pageOf(kept)).isEqualTo(pageOf(seed));
+    discarded.delete();
+    commitFromAnotherThread("MATCH (n:Sku {id: 0}) SET n.id = 10 RETURN n");
+    final int versionAfterConcurrentCommit = pageVersionOf(seed);
+    database.commit();
+
+    assertThat(pageVersionOf(seed)).as("the merge wrote a record on the page").isEqualTo(versionAfterConcurrentCommit + 1);
+    assertThat(idsOfSku()).containsExactly(2, 10);
+  }
+
+  // Regression: #15843
+  /**
+   * The same with a relationship: the pages of the relationship type and of the edge lists are rebased too, and every page the
+   * commit publishes must be in its WAL record, or the followers of a cluster miss a version of it.
+   */
+  @Test
+  void aCreatedAndDeletedRelationshipPublishesOnlyThePagesOfItsWalRecordWhenMerged() throws Exception {
+    createGraph();
+    // room in the edge lists of 1 and 2, so the relationship is appended to committed chunks
+    database.transaction(() -> database.command("opencypher", "MATCH (a:V {id: 1}), (b:V {id: 2}) CREATE (a)-[:E]->(b)").close());
+
+    database.begin();
+    database.command("opencypher", "MATCH (a:V {id: 1}), (b:V {id: 2}) CREATE (a)-[:E {tmp: true}]->(b)").close();
+    database.command("opencypher", "MATCH (:V {id: 1})-[e:E {tmp: true}]->(:V {id: 2}) DELETE e").close();
+    commitFromAnotherThreadMovedHead("MATCH (a:V {id: 0}), (b:V {id: 5}) CREATE (a)-[:E]->(b)");
+
+    final Map<PageId, Integer> before = pageVersions();
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    final TransactionContext.TransactionPhase1 phase1 = tx.commit1stPhase(true);
+    final Set<PageId> logged = new HashSet<>();
+    if (phase1 != null) {
+      for (final MutablePage page : phase1.modifiedPages) {
+        assertThat(page.getModifiedRangeCount()).as("page %s carries a change", page.getPageId()).isPositive();
+        logged.add(page.getPageId());
+      }
+      tx.commit2ndPhase(phase1);
+    } else
+      tx.concludeCommitWithoutPublishing();
+
+    pageVersions().forEach((pageId, version) -> {
+      if (!version.equals(before.get(pageId)))
+        assertThat(logged).as("the version of a page moves only with its WAL record").contains(pageId);
+    });
+    assertThat(valueOf("MATCH (:V {id: 1})-[e:E]->(:V {id: 2}) RETURN count(e) AS v")).isEqualTo(1L);
+    assertThat(valueOf("MATCH (:V {id: 0})-[e:E]->(:V {id: 5}) RETURN count(e) AS v")).isEqualTo(2L);
   }
 
   // Regression: #13572
@@ -221,6 +306,27 @@ class ConcurrentCommitPageMergeTest extends TestHelper {
   private long pageOf(final RID rid) {
     final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
     return rid.getPosition() / bucket.getMaxRecordsInPage();
+  }
+
+  private int pageVersionOf(final RID rid) throws Exception {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final PageId pageId = new PageId(db, rid.getBucketId(), (int) pageOf(rid));
+    return db.getPageManager().getMostRecentVersionOfPage(pageId, bucket.getPageSize());
+  }
+
+  /** The committed version of every bucket page of the database. */
+  private Map<PageId, Integer> pageVersions() throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final Map<PageId, Integer> versions = new HashMap<>();
+    for (final Bucket b : database.getSchema().getBuckets()) {
+      final LocalBucket bucket = (LocalBucket) b;
+      for (int i = 0; i < bucket.getTotalPages(); i++) {
+        final PageId pageId = new PageId(db, bucket.getFileId(), i);
+        versions.put(pageId, db.getPageManager().getMostRecentVersionOfPage(pageId, bucket.getPageSize()));
+      }
+    }
+    return versions;
   }
 
   private List<Object> idsOfSku() {
