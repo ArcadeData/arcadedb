@@ -1166,6 +1166,21 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     softly.assertAll();
   }
 
+  /**
+   * The end of a relationship an earlier row deleted, for a relationship between two nodes the pattern has bound already: read off the
+   * relationship, which the row holds as the MATCH read it (#15960).
+   */
+  @Test
+  void theEndOfARelationshipDeletedForAnEarlierRow() {
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String read : new String[] { "MATCH (n:A {id: 1 + k % 3})-[r:S]->(n)", "MATCH (n:A) MATCH (n)-[r:S]->(n) WHERE n.id = 1 + k % 3",
+        "MATCH (n:A {id: 1})-[:S]->(m:A {id: 2}) MATCH (n)-[r:S]-(m)", "MATCH (n:A)-[:R]->(m), (n)-[:R]->(o), (m)-[r:R]->(o)" })
+      for (final String write : new String[] { "WITH r, k DETACH DELETE endNode(r) RETURN k", "WITH r, k DETACH DELETE startNode(r) RETURN k",
+          "WITH r, k DETACH DELETE r, endNode(r) RETURN k", "DETACH DELETE endNode(r) RETURN k", "DETACH DELETE startNode(r) RETURN k" })
+        assertDeleteBehindAWith(softly, CypherMatchInputRowsWriteTest::loops, "UNWIND range(1, 250) AS k " + read + " " + write);
+    softly.assertAll();
+  }
+
   /** The counts of a DELETE behind a WITH: each node and relationship once, however many rows hold it. */
   @Test
   void aDeleteBehindAWithCountsOnce() {
