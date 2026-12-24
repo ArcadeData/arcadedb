@@ -801,11 +801,11 @@ public class PageManager extends LockContext {
     // FAST PATH (review on PR #8128, round 5): "joined, skip the drain" must never be decided from a peek
     // taken BEFORE the acquire - flushThread.isSuspended(database) followed by a separately-resolved
     // trySuspendUntil left a window in which the peek sees "suspended" (true at that instant) but the
-    // suspension it observed finishes releasing - including re-enqueuing whatever it deferred into the ASYNC
-    // flush queue, not writing it synchronously - before trySuspendUntil's own wait returns, so that call's
+    // suspension it observed finishes releasing - with batches committed meanwhile still in the ASYNC flush queue,
+    // not written - before trySuspendUntil's own wait returns, so that call's
     // acquisition is a genuine fresh 0-to-1, not a join of the window the peek observed. Deciding "joined"
     // from the stale peek then skipped the drain over a caller that was actually first, running its callback
-    // against files that backlog had not yet reached: #8111 again, reintroduced through this interleaving.
+    // against files those batches had not yet reached: #8111 again, reintroduced through this interleaving.
     // tryJoinActiveSuspension makes the check and the join one atomic step under the flush thread's own
     // suspendLock(database) - the same lock every transition of its suspension state already uses - so it can
     // never straddle a resume this way: it joins only when the database is suspended AND no resume is in
