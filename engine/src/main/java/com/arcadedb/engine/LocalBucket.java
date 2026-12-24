@@ -3128,6 +3128,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   public boolean isStoredRecordContent(final RID rid, final byte[] content) {
     try {
+      // the COMMITTED image, not this transaction's: a transaction that holds the main record's page from an
+      // earlier write reads its own older image there, which still matches the read image after a concurrent
+      // commit changed the record - and the classification would call an ordinary conflict corruption. The
+      // transaction's own uncommitted writes are not in the committed image, so they cannot manufacture a
+      // difference either: when only this transaction wrote, the committed image is still the read image
+      final Binary committed = getRecordFromCommittedPage(rid);
+      if (committed != null)
+        return contentEquals(committed, content);
+      // no committed image: a record this transaction created and has not committed yet is judged by its own
+      // image, the only one there is
       return hasStoredContent(rid, content, true);
     } catch (final RecordNotFoundException e) {
       // the record itself is gone: it does not hold the content it was read as
@@ -3137,8 +3147,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   private boolean hasStoredContent(final RID rid, final byte[] content, final boolean readPlaceHolderContent) {
     final Binary stored = getRecordInternal(rid, readPlaceHolderContent, false);
-    if (stored == null)
-      return false;
+    return stored != null && contentEquals(stored, content);
+  }
+
+  private static boolean contentEquals(final Binary stored, final byte[] content) {
     final byte[] bytes = stored.copyOfContent().toByteArray();
     if (bytes.length < content.length)
       return false;
@@ -5782,7 +5794,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
             final int bytesWritten = page.writeNumber(pointerPositionInPage, RECORD_PLACEHOLDER_POINTER);
 
-            final RID realRID = createRecordInternal(record, true, false);
+            // the already-serialized buffer, not the record: serializing again would find the pre-update
+            // EXTERNAL pointer still in the record buffer and retract the slot the outer serialization
+            // already freed (#15897), the same double-free the placeholder recursion above avoids
+            final RID realRID = createRecordInternal(buffer.copyOfContent(), true);
             page.writeLong(pointerPositionInPage + bytesWritten, realRID.getPosition());
 
             if (LogManager.instance().isLoggable(this, Level.FINE))
