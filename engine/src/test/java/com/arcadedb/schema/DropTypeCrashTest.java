@@ -26,6 +26,8 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.engine.DroppedFilesManifest;
 import com.arcadedb.engine.DroppedFilesManifest.Entry;
 import com.arcadedb.engine.FileManager;
+import com.arcadedb.engine.PageManager;
+import com.arcadedb.engine.PageManagerFlushThread;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.NeedRetryException;
@@ -45,12 +47,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /** A process death during a drop leaves the database as it was before the statement or as it is after it (issue #14339). */
 class DropTypeCrashTest extends TestHelper {
@@ -112,18 +118,40 @@ class DropTypeCrashTest extends TestHelper {
   /** The pages of a commit without the WAL are in the flush queue only, so nothing else can bring them back. */
   @Test
   void pagesStillInTheFlushQueueAreOnDiskBeforeAnUnpublishedDrop() {
-    final int records = 10_000;
-    database.getSchema().buildDocumentType().withName("Doomed").withTotalBuckets(2).create();
-    database.transaction(() -> {
-      ((DatabaseInternal) database).getTransaction().setUseWAL(false);
-      // Enough pages to keep the flush thread busy past the start of the drop
-      final String payload = "x".repeat(4_000);
-      for (int i = 0; i < records; i++)
-        database.newDocument("Doomed").set("id", i, "payload", payload).save();
-    });
+    final int records = 100;
+    final int bucketId = database.getSchema().buildDocumentType().withName("Doomed").withTotalBuckets(1).create().getBuckets(false)
+        .getFirst().getFileId();
+    final DatabaseInternal db = (DatabaseInternal) database;
+    assertThat(db.getPageManager().waitAllPagesOfDatabaseAreFlushed(db)).isTrue();
 
-    final List<Path> images = CrashImages.take(database, () -> database.getSchema().dropType("Doomed"),
-        FailPoints.SCHEMA_BEFORE_DROP_MANIFEST);
+    // No page is written until the drop waits for it, or is past the wait
+    final Thread dropper = Thread.currentThread();
+    final AtomicBoolean dropping = new AtomicBoolean();
+    final AtomicBoolean imageTaken = new AtomicBoolean();
+    final AtomicBoolean held = new AtomicBoolean();
+    PageManager.setPageWriteFaultInjector(pageId -> {
+      if (pageId.getFileId() == bucketId && Thread.currentThread() instanceof PageManagerFlushThread && held.compareAndSet(false, true))
+        await().atMost(Duration.ofSeconds(60))
+            .until(() -> imageTaken.get() || (dropping.get() && dropper.getState() == Thread.State.TIMED_WAITING));
+    });
+    final List<Path> images = new ArrayList<>();
+    try {
+      database.transaction(() -> {
+        db.getTransaction().setUseWAL(false);
+        for (int i = 0; i < records; i++)
+          database.newDocument("Doomed").set("id", i).save();
+      });
+      await().atMost(Duration.ofSeconds(60)).untilTrue(held);
+      FailPoints.arm(FailPoints.SCHEMA_BEFORE_DROP_MANIFEST, point -> {
+        images.add(CrashImages.now(database));
+        imageTaken.set(true);
+      });
+      dropping.set(true);
+      database.getSchema().dropType("Doomed");
+    } finally {
+      imageTaken.set(true);
+      PageManager.setPageWriteFaultInjector(null);
+    }
 
     assertThat(CrashImages.describe(images.getFirst())).contains("records=" + records);
   }
