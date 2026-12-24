@@ -205,6 +205,31 @@ class SecurityUserFileRepositoryTest {
         .hasMessageContaining("Line 2").satisfies(e -> assertNothingInTheChainQuotes(e, "onlyAString"));
   }
 
+  /**
+   * A line holds one record. Text after the first JSON object used to be ignored: of two records joined on one line (a lost
+   * line break in a hand edit) only the first loaded, and the next save wrote the file without the second user.
+   */
+  @Test
+  void aLineWithTextAfterItsRecordIsRefusedInsteadOfLoadedInPart() throws Exception {
+    final List<JSONObject> users = users(3);
+    final Path file = new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath();
+
+    for (final String trailing : new String[] { users.get(2).toString(), " " + users.get(2), " junk", "]", ",", "\"secret-hash-2\"" }) {
+      Files.writeString(file, users.get(0) + "\n" + users.get(1) + trailing + "\n");
+      assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).as("trailing text: %s", trailing)
+          .isInstanceOf(JSONException.class).hasMessageContaining("Line 2").hasMessageContaining(SecurityUserFileRepository.FILE_NAME)
+          .satisfies(e -> assertNothingInTheChainQuotes(e, "user1", "user2", "secret-hash"));
+    }
+
+    // WHITE SPACE AFTER THE RECORD IS NOT TEXT: AN EDITOR LEAVES IT AT THE END OF A LINE
+    Files.writeString(file, users.get(0) + "  \t\r\n" + users.get(1) + " \n");
+    final List<JSONObject> loaded = new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords();
+    assertThat(loaded).hasSize(2);
+    assertThat(loaded.get(0).getString("name")).isEqualTo("user0");
+    assertThat(loaded.get(1).getString("name")).isEqualTo("user1");
+    assertThat(loaded.get(1).toString()).isEqualTo(users.get(1).toString());
+  }
+
   /** A user name outside ASCII reads back as it was written, whatever the platform charset: save() always writes UTF-8. */
   @Test
   void aNameOutsideAsciiReadsBackAsWritten() throws Exception {
