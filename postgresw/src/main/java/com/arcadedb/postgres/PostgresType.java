@@ -792,7 +792,8 @@ public enum PostgresType {
     if (value instanceof Boolean b)
       return b;
     if (value instanceof Number n)
-      return n.intValue() != 0;
+      // the engine's rule: intValue() sent 4294967296 and 0.5 as false (issue #15241)
+      return Type.isNonZero(n);
     return parseBooleanText(value.toString());
   }
 

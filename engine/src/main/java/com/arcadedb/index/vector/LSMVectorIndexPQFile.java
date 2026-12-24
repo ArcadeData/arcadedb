@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.FileUtils;
@@ -434,6 +435,16 @@ public class LSMVectorIndexPQFile {
       LogManager.instance().log(this, Level.WARNING, "Error deleting PQ file: %s", e.getMessage());
       return false;
     }
+  }
+
+  /**
+   * Deletes the PQ file of an index that is being dropped: in a schema change only once the schema without the index is on disk (issue
+   * #14339). The temporaries hold nothing an open reads, and go at once.
+   */
+  void drop(final FileManager fileManager) throws IOException {
+    deleteLeftoverTemporaries();
+    clearPQCache();
+    fileManager.deleteSideFile(pqFilePath);
   }
 
   private void deleteLeftoverTemporaries() {

@@ -115,7 +115,7 @@ function selectDbInWidget(dbName) {
     $w.find(".db-name").text(dbName || "—");
     $w.attr("data-selected", dbName || "");
     $w.find(".db-select-list li").removeClass("active");
-    $w.find('.db-select-list li[data-db="' + dbName + '"]').addClass("active");
+    filterByAttribute($w.find(".db-select-list li"), "data-db", dbName).addClass("active");
   });
 }
 
@@ -629,7 +629,7 @@ function buildDatasetCardHtml(ds, fromModal) {
   return '<div class="col-md-4">' +
     '<div class="card quick-start-card">' +
       '<div class="card-body text-center" style="padding: 20px 16px;">' +
-        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: #00aeee; margin-bottom: 10px; display: block;"></i>' +
+        '<i class="fa ' + escapeHtml(ds.icon) + '" aria-hidden="true" style="font-size: 2rem; color: var(--color-brand-text); margin-bottom: 10px; display: block;"></i>' +
         '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 4px;">' +
           '<button type="button" class="quick-start-card-button"' + studioAction("importSampleDatabase", importArgs) + ' aria-label="Import sample database ' + escapeHtml(ds.name) + '">' + escapeHtml(ds.name) + '</button>' +
           infoLink +
@@ -2945,7 +2945,7 @@ function populateReferencePanel() {
       var subcats = cats[section];
       for (var cat in subcats) {
         html += "<div class='fn-ref-category' data-category='" + escapeHtml(cat) + "'>";
-        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
+        html += "<div style='font-size:0.75rem;font-weight:600;color:var(--color-brand-text);margin:4px 0 2px;'>" + escapeHtml(cat) + "</div>";
         var funcs = subcats[cat];
         for (var i = 0; i < funcs.length; i++) {
           var fn = funcs[i];
@@ -3359,6 +3359,8 @@ function executeCommandTable() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3396,7 +3398,7 @@ function executeCommandTable() {
       queryChartResultChanged();
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -3415,6 +3417,8 @@ function executeCommandGraph() {
   let limit = parseInt($("#inputLimit").val());
   let profileExecution = $("#profileCommand").prop("checked") ? "detailed" : "basic";
 
+  let origin = queryErrorOrigin(command);
+  queryErrorClear();
   $("#executeSpinner").show();
   startCommandProgressMonitor(database, command);
 
@@ -3464,7 +3468,7 @@ function executeCommandGraph() {
       $("#inputGraphSearch").val("");
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotifyError(jqXHR.responseText);
+      queryErrorShow(jqXHR.responseText, command, origin);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -4312,12 +4316,10 @@ function updateDatabaseSetting(key, value) {
         },
       })
       .done(function (data) {
-        if (data.error) {
-          $("#authorizationCodeMessage").html(data.error);
-          return false;
-        }
         displayDatabaseSettings();
-        return true;
+      })
+      .fail(function (jqXHR) {
+        globalNotifyError(jqXHR.responseText);
       });
   });
 }

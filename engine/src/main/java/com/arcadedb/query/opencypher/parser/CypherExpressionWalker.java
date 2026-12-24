@@ -214,6 +214,16 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called before the walk descends into the inner clauses of a {@code FOREACH}, on the visitor {@link #forClauseEntry} returned for
+     * it. The loop variable is the element inside the body only: after the clause the name is again whatever the outer scope bound
+     * it to, so a check that tells the two apart re-binds itself here and keeps the outer meaning in what it returned for the clause
+     * (issue #15406). Returning {@code this} keeps one scope for the body and for what follows the clause.
+     */
+    default Visitor forForeachBody(final ForeachClause clause) {
+      return this;
+    }
+
+    /**
      * Called before the walk descends into the inline {@code WHERE} of a relationship pattern. Inside the inline
      * predicate of a variable-length relationship ({@code [r:R* WHERE r.w > 0]}) the variable names the ONE relationship
      * being tested, where everywhere else it names the list of them (issue #11211), so a check reading variable kinds
@@ -356,8 +366,8 @@ public final class CypherExpressionWalker {
       // inner SET reading what it created - so this advances a visitor local to the body exactly the way the
       // outer clause loop does, rather than checking every inner clause against the one scope FOREACH itself
       // declared (issue #5671 review).
-      Visitor innerVisitor = after;
-      if (foreachClause.getInnerClauses() != null) {
+      Visitor innerVisitor = after.forForeachBody(foreachClause);
+      if (innerVisitor != null && foreachClause.getInnerClauses() != null) {
         for (final ClauseEntry inner : foreachClause.getInnerClauses()) {
           final Visitor advancedInner = innerVisitor.forClauseEntry(inner);
           if (advancedInner == null)

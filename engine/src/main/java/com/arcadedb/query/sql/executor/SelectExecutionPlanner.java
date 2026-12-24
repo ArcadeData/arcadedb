@@ -1344,9 +1344,30 @@ public class SelectExecutionPlanner {
       info.flattenedWhereClause = moveFlattenedEqualitiesLeft(info.flattenedWhereClause);
     }
 
+    refuseStarWithAggregation(info, context);
     splitProjectionsForGroupBy(info, context);
     addOrderByProjections(info, context);
     addUnwindProjections(info, context);
+  }
+
+  /**
+   * A {@code *} stands for the fields of one record, while a GROUP BY or an aggregate in the projection collapses records into one row:
+   * there is no single record left to expand. The split carried the {@code *} forward as a column named "*" holding null, and the unsplit
+   * GROUP BY failed with a NullPointerException (#14850). An aggregate only in ORDER BY does not collapse the rows (#8973).
+   */
+  private static void refuseStarWithAggregation(final QueryPlanningInfo info, final CommandContext context) {
+    if (info.projection == null || info.projection.getItems() == null)
+      return;
+
+    boolean hasStar = false;
+    boolean aggregates = info.groupBy != null;
+    for (final ProjectionItem item : info.projection.getItems()) {
+      hasStar |= item.isAll();
+      aggregates |= item.isAggregate(context);
+    }
+    if (hasStar && aggregates)
+      throw new CommandSemanticException(
+          "'*' cannot be projected with GROUP BY or an aggregate function: project the GROUP BY keys and the aggregates");
   }
 
   private static void rewriteIndexChainsAsSubqueries(QueryPlanningInfo info, CommandContext context) {
@@ -1377,7 +1398,12 @@ public class SelectExecutionPlanner {
   }
 
   /**
-   * splits LET clauses in global (executed once) and local (executed once per record)
+   * splits LET clauses in global (executed once) and local (executed once per record).
+   * <p>
+   * A variable moved to the global LET is declared on the context right away, as {@link #handleGlobalLet} declares it later: it
+   * holds one value per execution, so the planning decisions that follow read it as early calculated. The aggregate split of the
+   * projection is one of them: {@code sum(id) * $x} with a global {@code $x} is an aggregate times a constant, not an aggregate
+   * mixed with a per-record value (issue #15401). An item of this LET that reads only global variables is global too.
    */
   private static void splitLet(final QueryPlanningInfo info, final CommandContext context) {
     if (info.perRecordLetClause != null && info.perRecordLetClause.getItems() != null) {
@@ -1387,11 +1413,13 @@ public class SelectExecutionPlanner {
         if (item.getExpression() != null && item.getExpression().isEarlyCalculated(context)) {
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getExpression());
+          context.declareScriptVariable(item.getVarName().getStringValue());
         } else if (item.getQuery() != null && !isCorrelated(item.getQuery(), info)) {
           // A QUERY THAT READS A PER-RECORD LET ($a, NOT ONLY $parent) IS CORRELATED TOO (ISSUE #14722). THE ITEMS ALREADY MOVED
           // TO THE GLOBAL LET ARE OUT OF THE CLAUSE, SO A QUERY READING ONLY THOSE STAYS GLOBAL
           iterator.remove();
           addGlobalLet(info, item.getVarName(), item.getQuery(), -1);
+          context.declareScriptVariable(item.getVarName().getStringValue());
         }
       }
     }
@@ -2248,12 +2276,17 @@ public class SelectExecutionPlanner {
       final AndBlock ridRangeConditions = extractRidRanges(info.flattenedWhereClause, context);
       if (ridRangeConditions != null && !ridRangeConditions.isEmpty()) {
         info.ridRangeConditions = ridRangeConditions;
+        final int bucketsBeforeRange = filterBuckets.size();
         if (filterBuckets instanceof BucketIdSet byId)
           // by id, as the set holds them (issue #12758)
           filterBuckets = byId.filter(bucketId -> bucketMatchesRidRange(bucketId, ridRangeConditions, context));
         else
           filterBuckets = filterBuckets.stream()
               .filter(x -> clusterMatchesRidRange(x, ridRangeConditions, context.getDatabase(), context)).collect(Collectors.toSet());
+        // Buckets dropped by the value a parameter has in this execution: kept for the next one, the plan would miss the
+        // buckets its own bound names. A plan that dropped none reads every bucket, so it stays good for any value
+        if (filterBuckets.size() < bucketsBeforeRange && !isRidRangeFixed(ridRangeConditions))
+          planDependsOnInputParameters = true;
       }
       handleTypeAsTarget(info.fetchExecutionPlan, filterBuckets, info, context);
     } else if (target.getBucket() != null) {
@@ -2382,6 +2415,14 @@ public class SelectExecutionPlanner {
       }
     }
     return result;
+  }
+
+  /** Whether every bound is written in the statement, so that it has the same value in all its executions. */
+  private static boolean isRidRangeFixed(final AndBlock ridRangeConditions) {
+    for (final BooleanExpression condition : ridRangeConditions.getSubBlocks())
+      if (!((BinaryCondition) condition).getRight().isLiteral())
+        return false;
+    return true;
   }
 
   private boolean isRidRange(final BooleanExpression booleanExpression, final CommandContext context) {
@@ -5292,7 +5333,7 @@ public class SelectExecutionPlanner {
           else
             filterClusterIds = typez.getBucketIds(true);
 
-          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+          subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(bestIndex, typez, filterClusters)));
           if (bestIndex.requiresDistinctStep()) {
             subPlan.chain(new DistinctExecutionStep(context));
           }
@@ -6007,7 +6048,7 @@ public class SelectExecutionPlanner {
    * read as a reference. Erring here is one-directional by construction: a real {@code $name} always survives the
    * scan, so the answer can only ever be too generous, and too generous costs an optimisation rather than a row.
    * <p>
-   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE reads a variable, which is what
+   * Package-private because {@link AbstractTraverseStep} asks it whether a TRAVERSE's WHILE or projection reads a variable, which is what
    * decides whether the walk depends on the depth a record is reached at (issue #15109). The same one-directional error holds
    * there: too generous costs a re-walk, never a row.
    */
@@ -7015,8 +7056,9 @@ public class SelectExecutionPlanner {
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
           && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+      final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
-          indexOrderApplied ? null : scanFallbackFor(desc, clazz, filterClusters, info, context),
+          decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
           readsEveryEntry(info, indexOrderApplied) ? planIndexIntersection(desc, clazz, info, context) : null));
       if (desc.requiresDistinctStep()) {
         result.add(new DistinctExecutionStep(context));
@@ -7054,7 +7096,7 @@ public class SelectExecutionPlanner {
           return null;
 
       result = new ArrayList<>();
-      result.add(createParallelIndexFetch(optimumIndexSearchDescriptors, filterClusters, context));
+      result.add(createParallelIndexFetch(optimumIndexSearchDescriptors, clazz, filterClusters, context));
       if (optimumIndexSearchDescriptors.size() > 1) {
         result.add(new DistinctExecutionStep(context));
       }
@@ -7256,7 +7298,7 @@ public class SelectExecutionPlanner {
   }
 
   private ExecutionStepInternal createParallelIndexFetch(final List<IndexSearchDescriptor> indexSearchDescriptors,
-      final Set<String> filterClusters, final CommandContext context) {
+      final DocumentType type, final Set<String> filterClusters, final CommandContext context) {
     final List<InternalExecutionPlan> subPlans = new ArrayList<>();
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
@@ -7266,7 +7308,7 @@ public class SelectExecutionPlanner {
       if (filterClusters != null)
         filterClusterIds = BucketIdSet.idsOf(filterClusters, context.getDatabase().getSchema());
 
-      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds));
+      subPlan.chain(new GetValueFromIndexEntryStep(context, filterClusterIds, decimalScanFor(desc, type, filterClusters)));
       if (desc.requiresMultipleIndexLookups()) {
         subPlan.chain(new DistinctExecutionStep(context));
       }
@@ -7359,7 +7401,24 @@ public class SelectExecutionPlanner {
     if (allEquality && index.isUnique() && desc.getSubBlocks().size() == indexProperties.size())
       return null;
 
-    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter));
+    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter), false);
+  }
+
+  /**
+   * The scan that answers a lookup of a hash index with a DECIMAL key when the value looked up turns out to be a DOUBLE or a FLOAT (issue
+   * #15853), or null for any other index. Such a value is equal to every decimal that narrows to it, and an index with no key order finds
+   * only the one it converts to. The value can be a parameter of a cached plan, so the step decides when it runs. A scan filtered by the
+   * key conditions answers what a key index does, see {@link #withoutKeyIndexes()}, and a hash index serves no order to keep.
+   */
+  private static GetValueFromIndexEntryStep.ScanFallback decimalScanFor(final IndexSearchDescriptor desc, final DocumentType type,
+      final Set<String> filterBuckets) {
+    if (!(desc.getIndex() instanceof IndexInternal index) || index.getType() != Schema.INDEX_TYPE.HASH
+        || !FetchFromIndexStep.holdsDecimal(index.getKeyTypes()))
+      return null;
+    final AndBlock keyFilter = new AndBlock();
+    for (final BooleanExpression block : desc.getSubBlocks())
+      keyFilter.getSubBlocks().add(block.copy());
+    return new GetValueFromIndexEntryStep.ScanFallback(type.getName(), filterBuckets, createWhereFrom(keyFilter), true);
   }
 
   /** The aggregate functions whose value does not depend on the order their rows arrive in. */
@@ -8648,6 +8707,10 @@ public class SelectExecutionPlanner {
     if (orderByRidAsc != null)
       info.orderApplied = true;
 
+    // The WHERE stays as the filter after the fetch: its @rid bounds only tell the fetch which pages to skip (issue #14290)
+    final List<BooleanExpression> ridBounds = info.flattenedWhereClause != null && info.flattenedWhereClause.size() == 1 ?
+        RidPageRange.boundsOf(info.flattenedWhereClause.getFirst()) : null;
+
     if (buckets.size() == 1) {
       final Bucket parserBucket = buckets.getFirst();
 
@@ -8669,6 +8732,7 @@ public class SelectExecutionPlanner {
         step.setOrder(FetchFromClusterExecutionStep.ORDER_ASC);
       else if (Boolean.FALSE.equals(orderByRidAsc))
         step.setOrder(FetchFromClusterExecutionStep.ORDER_DESC);
+      step.setRidBounds(ridBounds);
       plan.chain(step);
     } else {
       final int[] bucketIds = new int[buckets.size()];
@@ -8691,6 +8755,7 @@ public class SelectExecutionPlanner {
         bucketIds[i] = bucketId;
       }
       final FetchFromClustersExecutionStep step = new FetchFromClustersExecutionStep(bucketIds, context, orderByRidAsc);
+      step.setRidBounds(ridBounds);
       plan.chain(step);
     }
   }

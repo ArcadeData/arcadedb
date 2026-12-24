@@ -23,6 +23,7 @@ import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.List;
@@ -76,16 +77,13 @@ public class UnsatisfiableMatchStep extends AbstractExecutionStep {
     }
     if (prev != null) {
       final long begin = context.isProfiling() ? System.nanoTime() : 0;
-      try {
-        while (true) {
-          final ResultSet input = prev.syncPull(context, nRecords);
-          if (!input.hasNext()) {
-            input.close();
-            break;
-          }
-          while (input.hasNext())
-            input.next();
-          input.close();
+      // Pulled once: the result set covers the whole input, and a second pull of a step like WITH starts it over, writes included
+      // (issue #15851). The drain is one region the statement-level deadline check cannot reach (issue #6266)
+      final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+      try (final ResultSet input = prev.syncPull(context, nRecords)) {
+        while (input.hasNext()) {
+          guard.check();
+          input.next();
         }
       } finally {
         if (context.isProfiling())

@@ -45,7 +45,6 @@ import org.junit.jupiter.api.TestInfo;
 
 import java.io.File;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
 import java.util.Random;
@@ -69,7 +68,7 @@ class VectorBuildMemoryTest {
    * <p>
    * Regression test for issue #6503: an {@link OutOfMemoryError} raised while a graph rebuild persists is an
    * {@link Error}, not an {@link Exception}, so it used to escape the {@code catch (final Exception e)} guard around
-   * the persist block in {@code LSMVectorIndex.buildGraphFromScratchExclusively()}. That guard is the only place that
+   * the persist block in {@code VectorGraphBuilder.buildGraphFromScratchExclusively()}. That guard is the only place that
    * calls {@code manifest.markUnusable()} on a failed persist - skip it and the manifest is left vouching for
    * whatever the pages happen to hold after a write that died partway through, so the next database open trusts a
    * possibly half-rewritten graph on node-count agreement alone (issue #6106 is exactly the check this exists to
@@ -319,13 +318,7 @@ class VectorBuildMemoryTest {
         GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_CACHE_SIZE.setValue(UNAFFORDABLE_BUILD_CACHE_SIZE);
 
         final long rebuildsBefore = index.getStats().get("graphRebuildCount");
-        try {
-          final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-          start.setAccessible(true);
-          start.invoke(index);
-        } catch (final ReflectiveOperationException e) {
-          throw new RuntimeException(e);
-        }
+        index.rebuildScheduler().startAsyncGraphRebuild();
 
         // The rebuild thread is a daemon; poll rather than sleep a fixed amount. Both conditions, not just the
         // counter: the counter is incremented inside the gate and the flag is cleared by the thread's finally block
@@ -429,13 +422,7 @@ class VectorBuildMemoryTest {
      * assertions above read a stable state rather than racing the daemon.
      */
     private static void triggerAsyncRebuildAndSettle(final LSMVectorIndex index) {
-      try {
-        final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-        start.setAccessible(true);
-        start.invoke(index);
-      } catch (final ReflectiveOperationException e) {
-        throw new RuntimeException(e);
-      }
+      index.rebuildScheduler().startAsyncGraphRebuild();
 
       final long deadline = System.currentTimeMillis() + 30_000;
       while (index.getStats().get("asyncRebuildInProgress") != 0 && System.currentTimeMillis() < deadline)
@@ -1638,13 +1625,7 @@ class VectorBuildMemoryTest {
         assertThat(demoted).isInstanceOf(OnDiskGraphIndex.class);
 
         // A real trigger, against the real heap: the demoted graph is cheap to keep, so it is admitted and runs.
-        try {
-          final Method start = LSMVectorIndex.class.getDeclaredMethod("startAsyncGraphRebuild");
-          start.setAccessible(true);
-          start.invoke(index);
-        } catch (final ReflectiveOperationException e) {
-          throw new RuntimeException(e);
-        }
+        index.rebuildScheduler().startAsyncGraphRebuild();
         final long deadline = System.currentTimeMillis() + 30_000;
         while (index.getStats().get("asyncRebuildInProgress") != 0 && System.currentTimeMillis() < deadline)
           sleepQuietly();
@@ -2305,6 +2286,199 @@ class VectorBuildMemoryTest {
             LSMVectorIndex.releaseAllRebuildPermitsForTest();
           }
         } finally {
+          db.drop();
+        }
+      }
+    }
+
+    /**
+     * The lock order the spec of #15592 asks step 5 to keep: a search that must build its graph queues for the permit
+     * another index's async rebuild holds, without holding its own build lock, and is answered once that rebuild ends.
+     */
+    @Test
+    void aSearchQueuedBehindAnotherIndexsAsyncRebuildIsAnsweredOnceItEnds() throws Exception {
+      populateAndCrashWithoutPersistingAGraph(NUM_VECTORS);
+      final String holderPath = dbPath + "-holder";
+      FileUtils.deleteRecursively(new File(holderPath));
+
+      try (final DatabaseFactory holderFactory = new DatabaseFactory(holderPath);
+          final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database holderDb = holderFactory.create();
+        final Database db = factory.open();
+        final VectorRebuildSchedulerTest.PausedBuild holderBuild = new VectorRebuildSchedulerTest.PausedBuild(true);
+        final VectorRebuildSchedulerTest.PausedBuild searchBuild = new VectorRebuildSchedulerTest.PausedBuild(false);
+        LSMVectorIndex holder = null;
+        Thread searcher = null;
+        try {
+          holderDb.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 0);
+          holderDb.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_REBUILD_GRAPH_RATIO, 0f);
+          holderDb.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MUTATIONS_BEFORE_REBUILD, 10);
+          createSchema(holderDb);
+          insert(holderDb, NUM_VECTORS);
+          holder = vectorIndex(holderDb);
+          holder.buildVectorGraphNow();
+          holder.graphBuilder().setAfterBuildPoolTakenForTest(holderBuild);
+          for (int i = 0; i < 10; i++) {
+            final int id = NUM_VECTORS + i;
+            holderDb.transaction(() -> holderDb.newDocument("Doc").set("id", id).set("vector", embedding(id)).save());
+          }
+          holder.findNeighborsFromVector(embedding(3), 5, 64);
+          assertThat(holderBuild.awaitReached(COMPLETES_THE_BUILD)).as("the search on the holder started its async rebuild").isTrue();
+
+          final LSMVectorIndex index = vectorIndex(db);
+          index.graphBuilder().setAfterBuildPoolTakenForTest(searchBuild);
+          final AtomicReference<List<Pair<RID, Float>>> results = new AtomicReference<>();
+          final AtomicReference<Throwable> failure = new AtomicReference<>();
+          try (final VectorRebuildPolicyTest.IndexLogCapture log = new VectorRebuildPolicyTest.IndexLogCapture()) {
+            searcher = new Thread(() -> {
+              try {
+                results.set(index.findNeighborsFromVector(embedding(7), 5, 64));
+              } catch (final Throwable t) {
+                failure.set(t);
+              }
+            }, "test-searcher");
+            // Not a daemon: a thread inherits the flag of the thread that creates it, so only a non-daemon search shows that the
+            // build thread sets its own
+            searcher.setDaemon(false);
+            searcher.start();
+
+            Awaitility.await("the search queues for the permit the holder's rebuild has").atMost(REACHES_THE_PERMIT)
+                .pollInterval(Duration.ofMillis(50))
+                .untilAsserted(() -> assertThat(index.getStats().get("searchRebuildsQueuedForPermit")).isEqualTo(1L));
+            assertThat(searcher.isAlive()).isTrue();
+            assertThat(index.graphBuildLockHeldForTest()).as("the queued search holds no build lock").isFalse();
+            assertThat(holder.graphBuildLockHeldForTest()).as("the holder's rebuild holds its own").isTrue();
+            assertThat(LSMVectorIndexTestAccess.rebuildSemaphore().availablePermits()).isZero();
+            assertThat(log.levelsOf("needs a graph built over")).containsExactly(Level.INFO);
+          }
+
+          holderBuild.close();
+          searcher.join(COMPLETES_THE_BUILD.toMillis());
+          assertThat(searcher.isAlive()).as("the search is answered once the holder's rebuild ends").isFalse();
+          assertThat(failure.get()).isNull();
+          assertThat(results.get().stream().map(Pair::getFirst)).contains(ridOf(db, 7));
+          assertThat(index.getStats().get("searchRebuildsWithoutPermit")).isZero();
+          assertThat(index.getStats().get("graphRebuildCount")).isEqualTo(1L);
+          final LSMVectorIndex rebuilt = holder;
+          Awaitility.await().atMost(COMPLETES_THE_BUILD).untilAsserted(() -> {
+            assertThat(rebuilt.getStats().get("asyncRebuildInProgress")).isZero();
+            assertThat(LSMVectorIndexTestAccess.rebuildSemaphore().availablePermits()).isEqualTo(1);
+          });
+          assertThat(holderBuild.threadName()).isEqualTo("VectorIndex-AsyncRebuild-" + holder.getName());
+          assertThat(searchBuild.threadName()).isEqualTo("VectorIndex-SearchBuild-" + index.getName());
+          assertThat(holderBuild.daemon()).isTrue();
+          assertThat(searchBuild.daemon()).isTrue();
+        } finally {
+          holderBuild.close();
+          if (searcher != null) {
+            searcher.interrupt();
+            searcher.join(COMPLETES_THE_BUILD.toMillis());
+          }
+          if (holder != null)
+            holder.graphBuilder().setAfterBuildPoolTakenForTest(null);
+          db.drop();
+          holderDb.drop();
+        }
+      }
+    }
+
+    /**
+     * The same index: a search that finds its own async rebuild building the graph waits for it behind the build lock,
+     * not for a permit, and the one build serves both.
+     */
+    @Test
+    void aSearchOfAnIndexWhoseAsyncRebuildHoldsThePermitWaitsAndIsAnswered() throws Exception {
+      populateAndCrashWithoutPersistingAGraph(NUM_VECTORS);
+
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        final VectorRebuildSchedulerTest.PausedBuild build = new VectorRebuildSchedulerTest.PausedBuild(true);
+        Thread searcher = null;
+        try {
+          final LSMVectorIndex index = vectorIndex(db);
+          index.graphBuilder().setAfterBuildPoolTakenForTest(build);
+          index.rebuildScheduler().startAsyncGraphRebuild();
+          assertThat(build.awaitReached(COMPLETES_THE_BUILD)).as("the async rebuild reaches the build").isTrue();
+
+          final AtomicReference<List<Pair<RID, Float>>> results = new AtomicReference<>();
+          final AtomicReference<Throwable> failure = new AtomicReference<>();
+          searcher = new Thread(() -> {
+            try {
+              results.set(index.findNeighborsFromVector(embedding(7), 5, 64));
+            } catch (final Throwable t) {
+              failure.set(t);
+            }
+          }, "test-searcher");
+          searcher.setDaemon(true);
+          searcher.start();
+          final Thread waiting = searcher;
+          Awaitility.await("the search waits").atMost(REACHES_THE_PERMIT).pollInterval(Duration.ofMillis(20))
+              .until(() -> waiting.getState() == Thread.State.TIMED_WAITING);
+
+          assertThat(index.graphBuildLockHeldForTest()).as("held by the async build").isTrue();
+          assertThat(LSMVectorIndexTestAccess.rebuildSemaphore().availablePermits()).isZero();
+          assertThat(index.getStats().get("searchRebuildsQueuedForPermit")).as("it waits behind the lock, not for a permit").isZero();
+
+          build.close();
+          searcher.join(COMPLETES_THE_BUILD.toMillis());
+          assertThat(searcher.isAlive()).isFalse();
+          assertThat(failure.get()).isNull();
+          assertThat(results.get().stream().map(Pair::getFirst)).contains(ridOf(db, 7));
+          assertThat(index.getStats().get("graphRebuildCount")).as("one build, not two").isEqualTo(1L);
+          assertThat(index.getStats().get("searchRebuildsQueuedForPermit")).isZero();
+          Awaitility.await().atMost(COMPLETES_THE_BUILD).untilAsserted(() -> {
+            assertThat(index.getStats().get("asyncRebuildInProgress")).isZero();
+            assertThat(LSMVectorIndexTestAccess.rebuildSemaphore().availablePermits()).isEqualTo(1);
+          });
+        } finally {
+          build.close();
+          if (searcher != null) {
+            searcher.interrupt();
+            searcher.join(COMPLETES_THE_BUILD.toMillis());
+          }
+          vectorIndex(db).graphBuilder().setAfterBuildPoolTakenForTest(null);
+          db.drop();
+        }
+      }
+    }
+
+    /** A release ends the build thread a search handed its build to while it queues for a permit, and fails the search. */
+    @Test
+    void releasingEndsASearchBuildQueuedForThePermit() throws Exception {
+      populateAndCrashWithoutPersistingAGraph(NUM_VECTORS);
+
+      try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
+        final Database db = factory.open();
+        LSMVectorIndex.acquireAllRebuildPermitsForTest();
+        Thread searcher = null;
+        try {
+          final LSMVectorIndex index = vectorIndex(db);
+          final AtomicReference<Throwable> failure = new AtomicReference<>();
+          searcher = new Thread(() -> {
+            try {
+              index.findNeighborsFromVector(embedding(7), 5, 64);
+            } catch (final Throwable t) {
+              failure.set(t);
+            }
+          }, "test-searcher");
+          searcher.setDaemon(true);
+          searcher.start();
+          Awaitility.await("the search queues for the permit").atMost(REACHES_THE_PERMIT).pollInterval(Duration.ofMillis(50))
+              .untilAsserted(() -> assertThat(index.getStats().get("searchRebuildsQueuedForPermit")).isEqualTo(1L));
+
+          index.releaseBackgroundResources();
+
+          assertThat(VectorRebuildSchedulerTest.liveThreads("VectorIndex-SearchBuild-" + index.getName())).isEmpty();
+          searcher.join(COMPLETES_THE_BUILD.toMillis());
+          assertThat(searcher.isAlive()).as("the search is failed, not left waiting").isFalse();
+          assertThat(failure.get()).isNotNull();
+          assertThat(index.getStats().get("graphRebuildCount")).isZero();
+        } finally {
+          LSMVectorIndex.releaseAllRebuildPermitsForTest();
+          if (searcher != null) {
+            searcher.interrupt();
+            searcher.join(COMPLETES_THE_BUILD.toMillis());
+          }
           db.drop();
         }
       }

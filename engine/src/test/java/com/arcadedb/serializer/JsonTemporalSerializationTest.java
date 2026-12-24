@@ -40,6 +40,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.text.ParsePosition;
+import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -52,12 +54,14 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression tests for the serialization of DATE and DATETIME values to JSON and back, one nested class per reported issue.
@@ -1363,6 +1367,116 @@ class JsonTemporalSerializationTest {
       database.command("sql", "ALTER DATABASE `arcadedb.dateTimeFormat` 'dd/MM/yyyy HH:mm:ss'").close();
       try (final ResultSet rs = database.command("sql", "ALTER DATABASE `arcadedb.dateTimeFormat` 'yyyy/MM/dd HH:mm:ss'")) {
         assertThat(rs.next().<Object>getProperty("oldValue")).isEqualTo("dd/MM/yyyy HH:mm:ss");
+      }
+    }
+
+    /**
+     * Regression for #15444: the fraction #14883 puts after the seconds of a pattern that has none was text no reader accepted, so
+     * JSON the server wrote (an export) was refused when written back. The schema pattern now reads the fraction its renderer adds.
+     */
+    @Test
+    void anEraPatternWithAFractionReadsBack() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss GG");
+      final LocalDateTime value = ROME.withNano(123_000_000);
+      final JSONObject json = render(Type.DATETIME, value);
+      assertThat(json.getString("date")).isEqualTo("0753-04-21 00:00:00.123 BC");
+
+      assertThat(writeBack(json.getString("date"))).isEqualTo(value);
+      assertThat(writeBack(json.getJSONArray("inList").getString(0))).isEqualTo(value);
+    }
+
+    @Test
+    void aFractionWidenedToMicrosecondsReadsBack() {
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm:ss.SSS");
+      final LocalDateTime value = LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_456_000);
+      final JSONObject json = render(Type.DATETIME_MICROS, value);
+      assertThat(json.getString("date")).isEqualTo("02/01/2020 10:30:00.123456");
+
+      assertThat(writeBack(json.getString("date"))).isEqualTo(value);
+    }
+
+    @Test
+    void aFractionWidenedToNanosecondsReadsBack() {
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm:ss.SSS");
+      final LocalDateTime value = LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_456_789);
+      final JSONObject json = render(Type.DATETIME_NANOS, value);
+      assertThat(json.getString("date")).isEqualTo("02/01/2020 10:30:00.123456789");
+
+      assertThat(writeBack(json.getString("date"))).isEqualTo(value);
+    }
+
+    @Test
+    void aFractionBeforeAQuotedLiteralReadsBack() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd'S'HH:mm:ss 'it''s'");
+      final LocalDateTime value = LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_000_000);
+      final JSONObject json = render(Type.DATETIME, value);
+      assertThat(json.getString("date")).isEqualTo("2020-01-02S10:30:00.123 it's");
+
+      assertThat(writeBack(json.getString("date"))).isEqualTo(value);
+    }
+
+    @Test
+    void aFractionReadsAsADecimalFractionWhateverItsWidth() {
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm:ss GG");
+      render(Type.DATETIME_NANOS, LocalDateTime.of(2020, 1, 2, 10, 30));
+      assertThat(writeBack("02/01/2020 10:30:00.5 AD")).isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30, 0, 500_000_000));
+      assertThat(writeBack("02/01/2020 10:30:00.000000001 AD")).isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30, 0, 1));
+      // the day is the schema's, not the ISO reading the SQL-timestamp fallback would have given a text it could take
+      assertThat(writeBack("02/01/2020 10:30:00 AD")).isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30));
+    }
+
+    @Test
+    void aFractionWithNoSecondsToQualifyIsStillRefused() {
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm");
+      render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30));
+      assertThat(writeBack("02/01/2020 10:30")).isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30));
+      assertThatThrownBy(() -> writeBack("02/01/2020 10:30.123")).isInstanceOf(Exception.class);
+      // and a dot with no digits is no fraction
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm:ss");
+      assertThatThrownBy(() -> writeBack("02/01/2020 10:30:00.")).isInstanceOf(Exception.class);
+    }
+
+    @Test
+    void aJavaUtilDateWithAFractionReadsBack() {
+      database.command("sql", "ALTER DATABASE `arcadedb.dateTimeImplementation` 'java.util.Date'");
+      try {
+        database.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss GG");
+        final JSONObject json = render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_000_000));
+        assertThat(json.getString("date")).isEqualTo("2020-01-02 10:30:00.123 AD");
+
+        // a Date reads a text through SimpleDateFormat, in the JVM's zone: whatever that zone, the fraction is the only difference
+        final Date whole = (Date) writeBack("2020-01-02 10:30:00 AD");
+        assertThat(writeBack(json.getString("date"))).isEqualTo(new Date(whole.getTime() + 123));
+        assertThat(writeBack("2020-01-02 10:30:00.5 AD")).isEqualTo(new Date(whole.getTime() + 500));
+      } finally {
+        database.command("sql", "ALTER DATABASE `arcadedb.dateTimeImplementation` 'java.time.LocalDateTime'");
+      }
+    }
+
+    @Test
+    void aJavaUtilDateReadsAWidenedFractionAsAFractionNotAsMilliseconds() {
+      database.command("sql", "ALTER DATABASE `arcadedb.dateTimeImplementation` 'java.util.Date'");
+      try {
+        database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm:ss.SSS");
+        render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30));
+        // the instant SimpleDateFormat, which defines how a Date reads the schema's pattern, gives the whole second
+        final Date whole = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.ENGLISH).parse("02/01/2020 10:30:00", new ParsePosition(0));
+        assertThat(writeBack("02/01/2020 10:30:00.000")).isEqualTo(whole);
+        assertThat(writeBack("02/01/2020 10:30:00.123")).isEqualTo(new Date(whole.getTime() + 123));
+        // SimpleDateFormat reads every digit of an S field as milliseconds: 10:32:03.456 for the text below, and 5 ms for '.5'
+        assertThat(writeBack("02/01/2020 10:30:00.123456")).isEqualTo(new Date(whole.getTime() + 123));
+        assertThat(writeBack("02/01/2020 10:30:00.5")).isEqualTo(new Date(whole.getTime() + 500));
+      } finally {
+        database.command("sql", "ALTER DATABASE `arcadedb.dateTimeImplementation` 'java.time.LocalDateTime'");
+      }
+    }
+
+    /** Writes the text into a new V1 record through SQL, as a client writing exported JSON back does, and answers what it stored. */
+    private Object writeBack(final String text) {
+      database.transaction(() -> database.command("sql", "DELETE FROM V1 WHERE city = 'copy'").close());
+      database.transaction(() -> database.command("sql", "INSERT INTO V1 SET city = 'copy', date = ?", text).close());
+      try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'copy'")) {
+        return rs.next().getProperty("date");
       }
     }
 

@@ -20,6 +20,7 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.VectorApiSupport;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
@@ -32,6 +33,7 @@ import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -264,7 +266,7 @@ final class VectorProductQuantization {
    *                   code can be carried over
    */
   PQEncoding encodeProductQuantization(final RandomAccessVectorValues vectors, final int[] ordinalMap) {
-    final ForkJoinPool pool = index.getOrCreateGraphBuildPool();
+    final ForkJoinPool pool = index.graphBuilder().getOrCreateGraphBuildPool();
     final int pqSubspaces = resolvePQSubspaces();
     final int count = vectors.size();
 
@@ -603,6 +605,13 @@ final class VectorProductQuantization {
       persistedPQKnownStale = false;
   }
 
+  /** As {@link #discardProductQuantization()}, for an index that is being dropped: see {@link LSMVectorIndexPQFile#drop}. */
+  void drop(final FileManager fileManager) throws IOException {
+    this.pqCodes = null;
+    if (pqFile != null)
+      pqFile.drop(fileManager);
+  }
+
   /**
    * Whether {@code codes} can be paired with a graph of {@code graphOrdinals} ordinals whose ordinal map has the
    * fingerprint {@code graphFingerprint}: one code per ordinal, recorded as built for that very map (issues #10584,
@@ -683,7 +692,7 @@ final class VectorProductQuantization {
    * session its approximate search.
    * <p>
    * Both callers run under {@link LSMVectorIndex#graphBuildLock} (the post-load PQ build inside
-   * {@link LSMVectorIndex#loadPersistedGraphOrDecidePrefix()}, and the persist at the end of a build), which is what keeps two
+   * {@link VectorGraphLoader#loadPersistedGraphOrDecidePrefix()}, and the persist at the end of a build), which is what keeps two
    * writers of the same PQ file from racing on its temporary and its rename.
    *
    * @param ordinalMap       the ordinal map the codes were encoded with, which they are published bound to (issue
