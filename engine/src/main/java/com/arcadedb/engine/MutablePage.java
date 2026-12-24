@@ -144,6 +144,9 @@ public class MutablePage extends BasePage implements TrackableContent {
   // a read taken back with its statement costs at most a retry. The bit set is allocated at the first read of a single slot.
   private              BitSet  slotsRead;
   private              boolean wholePageRead;
+  // #15892: whether a read of the whole page relied on the slots the image has NO record in as well. A scan does not: it reads those from
+  // the committed page (see LocalBucket.committedPageHiddenByImage), so what they hold at commit is no stale read of this image
+  private              boolean unusedSlotsRead;
   // #13572: whether one of those reads was made when the image was ALREADY stale, another transaction having committed to the page
   // after this transaction's first write to it. A read made while the image was still the committed page plus this transaction's own
   // writes is a valid READ_COMMITTED read: a commit landing after it is an ordinary phantom and must not refuse the merge
@@ -679,14 +682,28 @@ public class MutablePage extends BasePage implements TrackableContent {
     slotsRead.set(slot);
   }
 
-  /** Records that the owning transaction read this image as a whole, as a scan of the page does (#11590). */
+  /** Records that the owning transaction read this image as a whole, the slots it has no record in included (#11590). */
   public void markWholePageRead() {
+    wholePageRead = true;
+    unusedSlotsRead = true;
+  }
+
+  /**
+   * Records that the owning transaction read every record of this image, and read the slots it has no record in from the committed page,
+   * as a scan of the page does (#15892).
+   */
+  public void markAllRecordsRead() {
     wholePageRead = true;
   }
 
   /** Whether the owning transaction read this image as a whole (#11590). */
   public boolean isWholePageRead() {
     return wholePageRead;
+  }
+
+  /** Whether a read of the whole page also relied on the slots this image has no record in (#15892). */
+  public boolean isUnusedSlotsRead() {
+    return unusedSlotsRead;
   }
 
   /**
