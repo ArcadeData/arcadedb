@@ -4171,9 +4171,14 @@ public class TransactionContext implements Transaction {
         return false;
       // a scan of the page read every slot of it, the ones it did not find included
       final int scanned = wholePage ? Math.max(bucket.getSlotCountInPage(page), bucket.getSlotCountInPage(committed)) : 0;
-      for (int slot = 0; slot < scanned; slot++)
+      for (int slot = 0; slot < scanned; slot++) {
+        if (!page.isUnusedSlotsRead() && !page.isSlotRead(slot) && bucket.isSlotUnused(page, slot))
+          // #15892: a scan read this slot from the committed page, so a record there is one it returned, or one committed after it: the
+          // phantom READ_COMMITTED allows, as when the image was not stale yet (#13572)
+          continue;
         if (!isReplayedSlot(bucket, pageId, buffer, slot) && !isReadSlotCurrent(bucket, page, committed, slot))
           return false;
+      }
       for (int slot = page.nextSlotRead(scanned); slot >= 0; slot = page.nextSlotRead(slot + 1))
         if (!isReplayedSlot(bucket, pageId, buffer, slot) && !isReadSlotCurrent(bucket, page, committed, slot))
           return false;
@@ -4334,14 +4339,20 @@ public class TransactionContext implements Transaction {
       ++ownImageReads;
       if (edgeAppendDepth > 0)
         deferRead(mutable, slot);
-      else {
-        if (slot < 0)
-          mutable.markWholePageRead();
-        else
-          mutable.markSlotRead(slot);
-        noteReadStaleness(mutable);
-      }
+      else
+        recordReadOf(mutable, slot);
     }
+  }
+
+  /** @param slot the slot read, {@link #WHOLE_PAGE} or {@link #ALL_RECORDS} */
+  private void recordReadOf(final MutablePage image, final int slot) {
+    if (slot == ALL_RECORDS)
+      image.markAllRecordsRead();
+    else if (slot == WHOLE_PAGE)
+      image.markWholePageRead();
+    else
+      image.markSlotRead(slot);
+    noteReadStaleness(image);
   }
 
   /**
@@ -4430,12 +4441,25 @@ public class TransactionContext implements Transaction {
     return vertex.isEdgeListHeadRead(out) || isHeadReadFromOwnImage(vertex.getIdentity(), out);
   }
 
-  /** {@link #trackReadFromPage(BasePage, int)} for a read of the page as a whole, as a scan of it is (#11590). */
+  /**
+   * {@link #trackReadFromPage(BasePage, int)} for a scan of the page (#11590), which reads the slots the image has no record in from the
+   * committed page (#15892): the caller asked {@code LocalBucket.committedPageHiddenByImage} for it, BEFORE this call. In that order a
+   * commit landing between the two is noted as a stale read of the records of the image; in the other one the scan could return a record
+   * of that commit next to the records it replaced, and nothing would tell the commit of this transaction.
+   */
   public boolean trackScanOfPage(final BasePage page) {
     final long ownImageReadsBefore = ownImageReads;
-    trackReadFromPage(page, -1);
+    trackReadFromPage(page, ALL_RECORDS);
     // #12320: whether the scan reads the page from the transaction's own image, which the records built from it carry
     return ownImageReads != ownImageReadsBefore;
+  }
+
+  /**
+   * Records on {@code image} the reads of a scan that goes on with a page it took before the transaction wrote it (#11590): a slot with
+   * no record is read from that page too, not from the committed one.
+   */
+  public void trackScanOfKeptPage(final MutablePage image) {
+    trackReadFromPage(image, WHOLE_PAGE);
   }
 
   /**
@@ -4486,13 +4510,8 @@ public class TransactionContext implements Transaction {
       final MutablePage page = deferredReadPages[i];
       final int slot = deferredReadSlots[i];
       deferredReadPages[i] = null;
-      if (slot < 0) {
-        page.markWholePageRead();
-        noteReadStaleness(page);
-      } else if (!isChunkAppendedInWindow(page.getPageId(), slot)) {
-        page.markSlotRead(slot);
-        noteReadStaleness(page);
-      }
+      if (slot < 0 || !isChunkAppendedInWindow(page.getPageId(), slot))
+        recordReadOf(page, slot);
     }
     deferredReads = 0;
     for (int i = 0; i < deferredChunkReads; ++i) {
@@ -7310,6 +7329,10 @@ public class TransactionContext implements Transaction {
       return null;
     return pageManager.getImmutablePage(pageId, pageSize, false, false);
   }
+
+  // What trackReadFromPage records instead of one slot: the page as a whole, or the records of the image only (#15892)
+  private static final int WHOLE_PAGE  = -1;
+  private static final int ALL_RECORDS = -2;
 
   private static final int VERTEX_OUT_HEAD_OFFSET = Binary.BYTE_SERIALIZED_SIZE;
   private static final int VERTEX_IN_HEAD_OFFSET  = VERTEX_OUT_HEAD_OFFSET + Binary.INT_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE;
