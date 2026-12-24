@@ -1063,6 +1063,16 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Remembers that this transaction wrote or deleted the EXTERNAL value at {@code rid}, so the value is not taken for one a
+   * concurrent transaction changed when an image of the record read before is asked for it (issue #15897). Only a
+   * {@code REPEATABLE_READ} transaction refuses such a read, so the others remember nothing.
+   */
+  public void trackExternalValueWrite(final RID rid) {
+    if (isRepeatableRead())
+      trackImmediateWrite(rid);
+  }
+
+  /**
    * Adds to {@code target} the identity of every record this transaction wrote or deleted and has not committed yet: once it
    * commits, a copy of one of those records read before is a version behind, and updating that copy in a later transaction is
    * refused as a concurrent modification (issue #12324). Costs one pass over the written and deleted records.

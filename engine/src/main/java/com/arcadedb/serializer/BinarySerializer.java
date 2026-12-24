@@ -1660,6 +1660,7 @@ public class BinarySerializer {
           // The slot of the blob is kept across updates, so without this the main record would hold the same bytes whatever the
           // value is, and no check that compares them could see that a concurrent transaction changed it (issue #15897). A
           // decoder finds each property by its offset in the header, so a version that does not know the fingerprint skips it
+          content.putByte(BinaryTypes.EXTERNAL_FINGERPRINT_MARKER);
           content.putLong(written.fingerprint);
         }
       } else {
@@ -1700,6 +1701,7 @@ public class BinarySerializer {
         final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketById(orphanRid.getBucketId(), false);
         if (externalBucket != null) {
           externalBucket.deleteRecord(orphanRid);
+          ((DatabaseInternal) database).getTransaction().trackExternalValueWrite(orphanRid);
           ((DatabaseInternal) database).getTransaction().updateBucketRecordDelta(externalBucket.getFileId(), -1);
         }
       }
@@ -1856,6 +1858,7 @@ public class BinarySerializer {
       externalBucket.updateRecord(rec, true);
       rid = existingExternalRid;
     }
+    database.getTransaction().trackExternalValueWrite(rid);
     // AFTER THE WRITE, WHICH CAN PAD THE BLOB TO THE MINIMUM SIZE OF A RECORD: THE FINGERPRINT IS OF THE BYTES A READ GETS BACK
     return new ExternalWriteResult(rid, typeByte, fingerprintOf(blob));
   }
@@ -1916,15 +1919,18 @@ public class BinarySerializer {
    * and an update computed from it would find the main record unchanged at its commit (issue #15897). With no publication open when
    * the blob is read, it is at least as recent as the main record. With one open the fingerprint tells whether it is the blob the
    * main record was written with, and only one that is not waits for the publication to end and is read again: a replica under
-   * write load has a publication open almost all the time. A record written before the fingerprint existed has other bytes there,
-   * or none, and waits too. A blob that still differs once no publication is open is newer than the main record the caller holds,
-   * which its write is refused for.
+   * write load has a publication open almost all the time. A blob that still differs once no publication is open is newer than the
+   * main record the caller holds, which its write is refused for.
    * <p>
    * A {@code REPEATABLE_READ} transaction can hold the page of the blob since it read ANOTHER value on it, and the main record only
-   * from now: the two are of different commits with no publication involved. The fingerprint tells that too, see
-   * {@link #committedBlobOf}.
+   * from now: the two are of different commits with no publication involved. The fingerprint tells that too, and the committed blob
+   * is answered when it is the one the main record names ({@link #committedBlobOf}). When it is not, another commit replaced it:
+   * the value of the main record is nowhere to be read, and the transaction was promised no mix of the two.
+   * <p>
+   * A main record without fingerprint was written before it existed, so no commit under way wrote it, and is read as it always was.
    *
-   * @throws ConcurrentModificationException when the publication does not end in time, so the value cannot be vouched for
+   * @throws ConcurrentModificationException when the publication does not end in time, or under {@code REPEATABLE_READ} when the
+   *                                         value the main record was written with was replaced since
    */
   private Object readExternalPointer(final DatabaseInternal database, final Binary buffer, final EmbeddedModifier embeddedModifier,
       final byte type) {
@@ -1938,23 +1944,30 @@ public class BinarySerializer {
     if (!publishing && !repeatableRead)
       return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
 
-    final boolean fingerprinted = buffer.size() - buffer.position() >= Binary.LONG_SERIALIZED_SIZE;
-    final long fingerprint = fingerprinted ? buffer.getLong() : 0L;
+    if (buffer.size() - buffer.position() < Binary.BYTE_SERIALIZED_SIZE + Binary.LONG_SERIALIZED_SIZE
+        || buffer.getByte() != BinaryTypes.EXTERNAL_FINGERPRINT_MARKER)
+      return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
+    final long fingerprint = buffer.getLong();
 
     // THE FIRST READ PINS THE PAGES OF THE BLOB UNDER REPEATABLE_READ, AND THE SECOND ONE WOULD GET THEM BACK
     final int mark = repeatableRead ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
     try {
       Binary blob = readExternalBlobIfExists(database, externalBucketId, position);
-      if (publishing && !(fingerprinted && isBlobOf(blob, fingerprint))) {
+      if (publishing && !isBlobOf(blob, fingerprint)) {
         awaitNoPublication(database, externalBucketId, position);
         if (repeatableRead)
           tx.releasePinsSince(mark);
         blob = readExternalBlobIfExists(database, externalBucketId, position);
       }
-      if (repeatableRead && fingerprinted && !isBlobOf(blob, fingerprint)) {
+      if (repeatableRead && !isBlobOf(blob, fingerprint)) {
         final Binary committed = committedBlobOf(database, tx, externalBucketId, position, fingerprint);
         if (committed != null)
           blob = committed;
+        else if (tx.getStatus() == TransactionContext.STATUS.BEGUN
+            && !tx.isSlotWrittenInTransaction(RID.create(database, externalBucketId, position)))
+          // NOT THE TRANSACTION'S OWN WRITE. THE ONES OF ITS COMMIT ARE NOT TRACKED, AND THE COMMIT CHECKS WHAT IT WRITES
+          throw new ConcurrentModificationException("The external value #" + externalBucketId + ":" + position
+              + " was changed by a concurrent transaction after its record was read. Please retry the operation");
       }
       if (blob == null)
         throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
@@ -1968,8 +1981,7 @@ public class BinarySerializer {
 
   /**
    * The committed blob the main record was written with, for a {@code REPEATABLE_READ} transaction that holds an older page of it,
-   * or null when the committed one is not that either (the main record is the older of the two, or it was written before the
-   * fingerprint existed). Kept in the transaction, as the content of a multi-page record served the same way is (#9620), so every
+   * or null when the committed one is not that either. Kept in the transaction, as the content of a multi-page record served the same way is (#9620), so every
    * later read answers it. The older page stays held: the value it was pinned for repeats, and an update of this one is refused.
    */
   private static Binary committedBlobOf(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,

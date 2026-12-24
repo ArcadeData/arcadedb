@@ -25,18 +25,22 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.hash.HashIndexBucket;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.BinaryTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.concurrent.CountDownLatch;
@@ -54,7 +58,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 @Timeout(60)
 class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
-  private static final int FINGERPRINT_SIZE = Long.BYTES;
+  private static final int FINGERPRINT_SIZE = Byte.BYTES + Long.BYTES;
 
   @Override
   protected void endTest() {
@@ -243,6 +247,140 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
     assertThat(read(rid).getString("v")).isEqualTo("newest");
   }
 
+  /** The value of the main record read was replaced before it was asked for: neither the one held nor the committed one is it. */
+  @ParameterizedTest
+  @ValueSource(strings = { "get", "getIfPresent", "toMap", "modify" })
+  void aValueReplacedAfterItsRecordWasReadIsAConflictUnderRepeatableRead(final String access) throws Exception {
+    createType("none");
+    final String inline = "i".repeat(40 * 1024);
+    final RID neighbour = insert("neighbour", inline);
+    final RID rid = insert("A", inline);
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(read(neighbour).getString("v")).isEqualTo("neighbour");
+    inOtherThread(() -> update(rid, "v", "B"));
+    final Document doc = read(rid);
+    assertThat(doc.getInteger("n")).isEqualTo(1);
+    inOtherThread(() -> update(rid, "v", "C"));
+
+    assertThatThrownBy(() -> {
+      switch (access) {
+      case "get" -> doc.get("v");
+      case "getIfPresent" -> ((ImmutableDocument) doc).getIfPresent("v", "absent");
+      case "toMap" -> doc.toMap();
+      default -> doc.modify().get("v");
+      }
+    }).isInstanceOf(ConcurrentModificationException.class);
+    database.rollback();
+
+    // the retry reads one state
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(read(rid).getString("v")).isEqualTo("C");
+    database.rollback();
+  }
+
+  /** What the transaction itself wrote is no concurrent change, whether the write waits for the commit or is done at once. */
+  @ParameterizedTest
+  @CsvSource({ "true, NONE, REPEATABLE_READ", "true, INLINE, REPEATABLE_READ", "true, EXTERNAL, REPEATABLE_READ",
+      "false, NONE, REPEATABLE_READ", "false, INLINE, REPEATABLE_READ", "false, EXTERNAL, REPEATABLE_READ",
+      "true, EXTERNAL, READ_COMMITTED", "false, EXTERNAL, READ_COMMITTED" })
+  void anOwnWriteIsNoConflictAndIsIndexed(final boolean inTransaction, final String indexed,
+      final Database.TRANSACTION_ISOLATION_LEVEL isolation) {
+    createType("none");
+    if (!"NONE".equals(indexed))
+      database.getSchema().getType("Doc")
+          .createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "INLINE".equals(indexed) ? "n" : "v");
+    final RID rid = insert("old", "i");
+    final Database.TRANSACTION_ISOLATION_LEVEL level = database.getTransactionIsolationLevel();
+    database.setTransactionIsolationLevel(isolation);
+    database.setAutoTransaction(true);
+    try {
+      for (int i = 0; i < 3; i++) {
+        if (inTransaction)
+          database.begin();
+        final Document older = read(rid);
+        read(rid).modify().set("n", i).set("v", "new" + i).save();
+        if (inTransaction) {
+          older.get("v");
+          read(rid).modify().set("v", "newer" + i).save();
+          older.get("v");
+          database.commit();
+        }
+        final String expected = (inTransaction ? "newer" : "new") + i;
+        assertThat(read(rid).getString("v")).isEqualTo(expected);
+        if ("EXTERNAL".equals(indexed)) {
+          assertThat(database.lookupByKey("Doc", "v", expected).hasNext()).isTrue();
+          assertThat(database.lookupByKey("Doc", "v", "old").hasNext()).isFalse();
+        }
+      }
+    } finally {
+      rollbackIfActive();
+      database.setAutoTransaction(false);
+      database.setTransactionIsolationLevel(level);
+    }
+  }
+
+  /** The delete removes the value at once, and an image read before is not refused for it. */
+  @Test
+  void anOwnDeleteIsNoConflictUnderRepeatableRead() {
+    createType("none");
+    final RID rid = insert("old", "i");
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    final Document older = read(rid);
+    read(rid).delete();
+    // the committed value is still the one that image was written with
+    assertThat(older.get("v")).isEqualTo("old");
+    database.commit();
+    assertThat(database.countType("Doc", false)).isZero();
+  }
+
+  /** The asynchronous executor writes at once, several updates of the same record in one transaction. */
+  @ParameterizedTest
+  @EnumSource(Database.TRANSACTION_ISOLATION_LEVEL.class)
+  void theAsyncExecutorRewritesAnIndexedValue(final Database.TRANSACTION_ISOLATION_LEVEL isolation) {
+    createType("none");
+    database.getSchema().getType("Doc").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "v");
+    final RID rid = insert("old", "i");
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Database.TRANSACTION_ISOLATION_LEVEL level = database.getTransactionIsolationLevel();
+    database.setTransactionIsolationLevel(isolation);
+    try {
+      database.async().onError(failure::set);
+      database.async().transaction(() -> {
+        final Document older = read(rid);
+        ((DatabaseInternal) database).updateRecordNoLock(read(rid).modify().set("v", "first"), false);
+        older.get("v");
+        final MutableDocument withoutValue = read(rid).modify();
+        withoutValue.remove("v");
+        ((DatabaseInternal) database).updateRecordNoLock(withoutValue, false);
+        older.get("v");
+        ((DatabaseInternal) database).updateRecordNoLock(read(rid).modify().set("v", "second"), false);
+      });
+      database.async().waitCompletion();
+    } finally {
+      database.setTransactionIsolationLevel(level);
+    }
+    assertThat(failure.get()).isNull();
+    assertThat(read(rid).getString("v")).isEqualTo("second");
+    assertThat(database.lookupByKey("Doc", "v", "second").hasNext()).isTrue();
+    assertThat(database.lookupByKey("Doc", "v", "first").hasNext()).isFalse();
+    assertThat(database.lookupByKey("Doc", "v", "old").hasNext()).isFalse();
+  }
+
+  /** A record without fingerprint is never refused: nothing tells whether its value is the one it was written with. */
+  @Test
+  void aRecordWithoutFingerprintIsReadUnderRepeatableRead() throws Exception {
+    createType("none");
+    final RID rid = insertOnlyExternal("old");
+    dropFingerprint(rid);
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    final Document doc = read(rid);
+    assertThat(doc.getString("v")).isEqualTo("old");
+    assertThat(read(rid).toMap(false)).containsEntry("v", "old");
+    database.rollback();
+  }
+
   /** A read that cannot wait for the end of the publication is refused with a conflict to retry: it never answers the old value. */
   @Test
   void aReadThatCannotWaitForThePublicationIsAConflict() throws Exception {
@@ -373,7 +511,8 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
       final Binary main = ((BaseRecord) doc).getBuffer();
       final RID external = db.getSerializer().findExistingExternalRids(db, doc).get("v");
       final Binary blob = ((LocalBucket) db.getSchema().getBucketById(external.getBucketId())).getRecord(external).copyOfContent();
-      assertThat(main.getLong(main.size() - FINGERPRINT_SIZE)).isEqualTo(
+      assertThat(main.getByte(main.size() - FINGERPRINT_SIZE)).isEqualTo(BinaryTypes.EXTERNAL_FINGERPRINT_MARKER);
+      assertThat(main.getLong(main.size() - Long.BYTES)).isEqualTo(
           HashIndexBucket.murmurHash64(blob.getContent(), blob.getContentBeginOffset(), blob.size()));
     });
   }

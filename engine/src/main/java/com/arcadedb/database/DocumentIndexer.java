@@ -802,6 +802,20 @@ public class DocumentIndexer {
     }
   }
 
+  /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
+  static boolean isAnyIndexed(final List<IndexInternal> indexes, final Set<String> names) {
+    if (names.isEmpty())
+      return false;
+    for (final IndexInternal index : indexes)
+      for (final String key : index.getPropertyNames())
+        for (final String name : names)
+          // THE PROPERTY ITSELF, A NESTED PATH IN IT ("a.b"), OR ONE WITH A MODIFIER ("a by item")
+          if (key.startsWith(name) && (key.length() == name.length() || key.charAt(name.length()) == '.'
+              || key.charAt(name.length()) == ' '))
+            return true;
+    return false;
+  }
+
   /**
    * @return a refreshed indexed-state snapshot of {@code modifiedRecord} when at least one index entry was
    *     actually removed/added, or {@code null} when every involved index saw identical key values. The caller
