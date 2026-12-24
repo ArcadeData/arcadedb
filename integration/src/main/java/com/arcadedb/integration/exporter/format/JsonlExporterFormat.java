@@ -22,6 +22,7 @@ import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
@@ -136,6 +137,10 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
       for (final DocumentType type : database.getSchema().getTypes()) {
         final String typeName = type.getName();
+
+        // What the engine owes to the linked databases: the import has no link, and no user may write it (issue #15819)
+        if (LinkedCommit.PENDING_TYPE.equals(typeName))
+          continue;
 
         if (type instanceof LocalVertexType)
           allVertexTypes.add(typeName);
@@ -517,10 +522,12 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
   /**
    * The schema as the database holds it, without what is internal to it: the definitions of the indexes one of its truncates owes
-   * (issue #14339), which the database the export is imported into does not owe.
+   * (issue #14339), which the database the export is imported into does not owe, and the type of the notes of the commits over linked
+   * databases (issue #15819).
    */
   static JSONObject exportedSchema(final LocalSchema schema) {
     final JSONObject json = schema.toJSON();
+    json.getJSONObject("types").remove(LinkedCommit.PENDING_TYPE);
     final JSONObject extensions = json.getJSONObject("extensions", null);
     if (extensions != null) {
       extensions.remove(LocalSchema.PENDING_INDEX_REBUILD);

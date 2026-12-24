@@ -18,11 +18,15 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.LinkedRecordsNotSupportedException;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import io.grpc.Context;
 import io.grpc.Contexts;
+import io.grpc.ForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -45,7 +49,18 @@ class GrpcLinkedRIDsInterceptor implements ServerInterceptor {
   public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(final ServerCall<ReqT, RespT> call, final Metadata headers,
       final ServerCallHandler<ReqT, RespT> next) {
     if (!"true".equalsIgnoreCase(headers.get(GrpcLinkedRIDs.HEADER)))
-      return next.startCall(call, headers);
+      // The work of the call runs in these two callbacks: a command one of them forwards to the leader is forwarded undeclared
+      return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(next.startCall(call, headers)) {
+        @Override
+        public void onMessage(final ReqT message) {
+          undeclared(() -> super.onMessage(message));
+        }
+
+        @Override
+        public void onHalfClose() {
+          undeclared(super::onHalfClose);
+        }
+      };
     return Contexts.interceptCall(Context.current().withValue(LINKED_RIDS_KEY, Boolean.TRUE), call, headers, next);
   }
 
@@ -54,7 +69,20 @@ class GrpcLinkedRIDsInterceptor implements ServerInterceptor {
   }
 
   static <T> T callWith(final boolean linkedRIDs, final Callable<T> task) throws Exception {
-    return linkedRIDs ? Context.current().withValue(LINKED_RIDS_KEY, Boolean.TRUE).call(task) : task.call();
+    return linkedRIDs ? Context.current().withValue(LINKED_RIDS_KEY, Boolean.TRUE).call(task) : UndeclaredLinkedRIDs.call(task);
+  }
+
+  private static void undeclared(final Runnable callback) {
+    try {
+      UndeclaredLinkedRIDs.call(() -> {
+        callback.run();
+        return null;
+      });
+    } catch (final RuntimeException e) {
+      throw e;
+    } catch (final Exception e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   /** The text of a RID sent to the client of the current call. */
@@ -64,11 +92,12 @@ class GrpcLinkedRIDsInterceptor implements ServerInterceptor {
     return rid.toString();
   }
 
-  /** Checks a record sent as JSON, whose RIDs did not go through {@link #text(RID)}. */
-  static String checked(final String json) {
-    if (!supported() && DatabaseLinks.containsLinkedRID(json))
+  /** Checks a record about to be sent as JSON, whose RIDs do not go through {@link #text(RID)}. */
+  static Document checked(final Document document) {
+    final Database database = document.getDatabase();
+    if (!supported() && database != null && DatabaseLinks.hasLinks(database) && DatabaseLinks.holdsLinkedRID(document))
       throw refusal();
-    return json;
+    return document;
   }
 
   private static StatusRuntimeException refusal() {

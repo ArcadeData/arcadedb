@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import java.nio.ByteBuffer;
+import java.util.function.Supplier;
 
 /**
  * The content of a record read through a database link. The RIDs stored in it are the ones of the linked database, so whoever decodes one
@@ -56,6 +57,11 @@ public final class LinkedBinary extends Binary {
   /** Marks other content of the same record: a decrypted or decompressed value, or one kept in an external bucket. */
   public LinkedBinary wrap(final Binary content) {
     return of(content, source, target, link);
+  }
+
+  /** Reads from the linked database what the content only refers to, with the grants the caller has there. */
+  public <T> T readAsCaller(final Supplier<T> read) {
+    return DatabaseLinks.readAsCaller(source, target, read);
   }
 
   public RID rid(final int bucketId, final long position) {

@@ -60,6 +60,7 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
       orders.command("sql", "CREATE EDGE TYPE Contains UNIDIRECTIONAL");
       orders.command("sql", "CREATE EDGE TYPE Likes UNIDIRECTIONAL LIGHTWEIGHT");
       orders.command("sql", "CREATE DATABASE LINK catalog TO products");
+      orders.transaction(() -> orders.newDocument("DatabaseLinkPending").set("database", "products", "time", 0L, "changes", "").save());
       final RID[] rids = new RID[2];
       products.transaction(() -> rids[0] = products.newVertex("Product").set("name", "bike").save().getIdentity());
       orders.transaction(() -> {
@@ -84,6 +85,7 @@ class ExportOfALinkedDatabaseTest extends TestHelper {
 
         try (final Database target = new DatabaseFactory(ROOT + "target").create()) {
           target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath()).close();
+          assertThat(target.getSchema().existsType("DatabaseLinkPending")).as("the engine owes nothing to a linked database there").isFalse();
           assertThat(target.countType("Order", true)).isEqualTo(filter.isEmpty() ? 2 : 1);
           assertThat(target.countType("Contains", true)).isEqualTo(filter.isEmpty() ? 1 : 0);
           target.drop();

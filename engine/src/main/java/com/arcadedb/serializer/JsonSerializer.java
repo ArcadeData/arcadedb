@@ -217,6 +217,7 @@ public class JsonSerializer {
 
     final DocumentType type = document.getType();
     final Map<String, Object> documentAsMap = document.toMap();
+    final StringBuilder linkedTypes = includeTypeHints && isLinked(document) ? new StringBuilder() : null;
     for (final Map.Entry<String, Object> documentEntry : documentAsMap.entrySet()) {
       final String p = documentEntry.getKey();
       // Issue #7778: same dispatch as serializeResult(), so both paths render a property identically
@@ -234,14 +235,35 @@ public class JsonSerializer {
       // LocalDateTime-to-Date conversion to UTC - so the old answer was the outlier: the same document read back
       // through GET /document/{db}/{rid} and through a query disagreed, and the document one moved with the
       // machine's time zone. Pinned by JsonTemporalSerializationTest.DateColumnPrecision#anUndeclaredDatePropertyIsAlsoUtcAnchored.
-      value = formatTemporalForPrecision(value, declaredType(type, p), schemaDateTimeFormat, schemaDateFormat);
+      final Type propertyType = declaredType(type, p);
+      value = formatTemporalForPrecision(value, propertyType, schemaDateTimeFormat, schemaDateFormat);
+      if (linkedTypes != null)
+        appendLinkedTypeHint(linkedTypes, p, propertyType, documentEntry.getValue());
 
       object.put(p, value);
     }
 
     setMetadata(document, object);
+    if (linkedTypes != null && !linkedTypes.isEmpty())
+      object.put(Property.PROPERTY_TYPES_PROPERTY, linkedTypes.toString());
 
     return object;
+  }
+
+  /** Whether the record is of a linked database (issue #15819), whose schema the client does not have: its values need a hint each. */
+  private static boolean isLinked(final Document document) {
+    final RID identity = document.getIdentity();
+    return identity != null && RID.linkOf(identity.getBucketId()) > 0;
+  }
+
+  /** The hint of a property of such a record: its declared type, or the one of the value, unless JSON gives the value back as it is. */
+  private static void appendLinkedTypeHint(final StringBuilder hints, final String propertyName, final Type declared, final Object value) {
+    if (value == null)
+      return;
+    // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
+    final Type type = declared != null ? declared : value instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(value.getClass());
+    if (type != null && (!JSON_ROUND_TRIP_FAITHFUL_TYPES.contains(type) || isNonFiniteDouble(value)))
+      appendTypeHint(hints, propertyName, type, value);
   }
 
   public JSONObject serializeResult(final Database database, final Result result) {
@@ -251,6 +273,7 @@ public class JsonSerializer {
         .setDateTimeFormat(schemaDateTimeFormat);
 
     DocumentType type = null;
+    boolean linked = false;
     if (result.isElement()) {
       final Document document = result.toElement();
       if (document.getIdentity() != null)
@@ -262,6 +285,7 @@ public class JsonSerializer {
       setMetadata(document, object);
 
       type = document.getType();
+      linked = includeTypeHints && isLinked(document);
 
       if (result.getMetadata("_projectionName") != null) {
         final StringBuilder projectionTypes = includeTypeHints ? new StringBuilder() : null;
@@ -274,7 +298,9 @@ public class JsonSerializer {
           // non-finite needs a hint, or the client reads the marker string back as a String. Issue #12195: so does a link, or a
           // list or map of links, which the client reads back as its "#12:0" text. Issue #12598: and so does a LIST or MAP
           // declared with no element type
-          if (projectionTypes != null && schemaSaysNothingOfTheItems(type, entry.getKey(), propertyType)
+          if (linked)
+            appendLinkedTypeHint(projectionTypes, entry.getKey(), propertyType, entry.getValue());
+          else if (projectionTypes != null && schemaSaysNothingOfTheItems(type, entry.getKey(), propertyType)
               && (carriesNonFinite(entry.getValue()) || carriesLinks(entry.getValue()))) {
             // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
             final Type hintType = entry.getValue() instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(entry.getValue().getClass());
@@ -315,7 +341,9 @@ public class JsonSerializer {
       // strips the time component off a computed timestamp, and a wrong @props hint (issue #7638).
       final Type schemaPropertyType = result.getPropertyType(propertyName);
 
-      if (includeTypeHints) {
+      if (linked)
+        appendLinkedTypeHint(propertyTypes, propertyName, schemaPropertyType, value);
+      else if (includeTypeHints) {
         final Type propertyType;
         if (schemaPropertyType != null)
           propertyType = schemaPropertyType;

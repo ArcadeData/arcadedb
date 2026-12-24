@@ -265,7 +265,7 @@ public final class IncomingEdgeLookup {
     final MultiIterator<Edge> result = new MultiIterator<>();
     if (direction == Vertex.DIRECTION.BOTH)
       result.addIterator(vertex.getEdges(Vertex.DIRECTION.OUT, edgeTypes).iterator());
-    if (involved.closure.anyBidirectional)
+    if (hasStoredIncoming(vertex, involved))
       result.addIterator(new StoredIncomingEdges(vertex.getEdges(Vertex.DIRECTION.IN, edgeTypes).iterator(), involved.schema));
     for (final Snapshot snapshot : involved.snapshots)
       result.addIterator(snapshot.edgesInto(vertex.getIdentity()));
@@ -314,9 +314,17 @@ public final class IncomingEdgeLookup {
     return result;
   }
 
+  /**
+   * Whether the incoming list of {@code vertex} can hold edges of the walked types: of a bidirectional one, or of a type of a linked database
+   * (issue #15819), which the schema can lack or have as a unidirectional one.
+   */
+  private static boolean hasStoredIncoming(final Vertex vertex, final Involved involved) {
+    return involved.closure.anyBidirectional || DatabaseLinks.hasLinks(vertex.getDatabase());
+  }
+
   private static void addIncomingVertices(final MultiIterator<Vertex> result, final Vertex vertex, final String[] edgeTypes,
       final Involved involved) {
-    if (involved.closure.anyBidirectional)
+    if (hasStoredIncoming(vertex, involved))
       result.addIterator(new SourceVertices(
           new StoredIncomingEdges(vertex.getEdges(Vertex.DIRECTION.IN, edgeTypes).iterator(), involved.schema)));
     for (final Snapshot snapshot : involved.snapshots)
@@ -335,7 +343,7 @@ public final class IncomingEdgeLookup {
       return vertex.countEdges(direction, edgeTypes);
 
     long count = direction == Vertex.DIRECTION.BOTH ? vertex.countEdges(Vertex.DIRECTION.OUT, edgeTypes) : 0L;
-    if (involved.closure.anyBidirectional)
+    if (hasStoredIncoming(vertex, involved))
       for (final Iterator<Edge> it = new StoredIncomingEdges(vertex.getEdges(Vertex.DIRECTION.IN, edgeTypes).iterator(),
           involved.schema); it.hasNext(); it.next())
         ++count;
@@ -364,7 +372,7 @@ public final class IncomingEdgeLookup {
 
     final RID identity = vertex.getIdentity();
     long count = vertex.countEdges(Vertex.DIRECTION.OUT, edgeTypes);
-    if (involved.closure.anyBidirectional) {
+    if (hasStoredIncoming(vertex, involved)) {
       // THE SELF LOOPS ARE TOLD APART ON THE FAR END THE LIST ENTRY CARRIES: NO EDGE RECORD IS LOADED FOR IT, AND A GHOST
       // ENTRY DOES NOT FAIL THE COUNT
       final Iterator<Edge> stored = vertex instanceof VertexInternal internal ?

@@ -111,6 +111,16 @@ public class CrossDatabaseLinkGrpcIT extends BaseGrpcServerTest {
     assertThatThrownBy(() -> query(older, "SELECT FROM Contains", transaction)).hasMessageContaining(GrpcLinkedRIDs.HEADER_NAME);
   }
 
+  /** The records of a projection are sent as JSON: a text is not taken for a RID, a link in it is. */
+  @Test
+  void aTextThatLooksLikeALinkedRidIsNotOne() {
+    source.transaction(() -> source.command("sql", "UPDATE Order SET note = '#1:2:3'").close());
+    assertThat(query(older, "SELECT @this AS o, 1 AS marker FROM Order", null).toString()).contains("#1:2:3");
+    source.transaction(() -> source.command("sql", "UPDATE Order SET links = [" + linked + "]").close());
+    assertThatThrownBy(() -> query(older, "SELECT @this AS o, 1 AS marker FROM Order", null)).hasMessageContaining(GrpcLinkedRIDs.HEADER_NAME);
+    assertThat(query(current, "SELECT @this AS o, 1 AS marker FROM Order", null).toString()).contains(linked.toString());
+  }
+
   @Test
   void lookupByRidIsCheckedToo() {
     final LookupByRidRequest request = LookupByRidRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())

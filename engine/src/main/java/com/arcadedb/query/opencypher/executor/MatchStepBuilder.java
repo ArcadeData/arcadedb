@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
+import com.arcadedb.query.opencypher.DeferredPatternChecks;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.LinkedPatterns;
@@ -209,9 +210,14 @@ final class MatchStepBuilder {
     List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
         ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
-    if (DatabaseLinks.hasLinks(database))
+    // Issue #15819: the checks taken out of the patterns that are not walked in the order written, and the prefixes of the split ones
+    final List<DeferredPatternChecks> deferredChecks = new ArrayList<>(0);
+    final Set<PathPattern> reversedPrefixes = Collections.newSetFromMap(new IdentityHashMap<>(0));
+    if (DatabaseLinks.hasLinks(database)) {
+      pathPatterns = deferChecksOfLinkedPatterns(pathPatterns, boundVariables, deferredChecks);
       pathPatterns = splitWhereBothEndsAreLinked(pathPatterns, matchClause.hasWhereClause() ? matchClause.getWhereClause() : statement.getWhereClause(),
-          boundVariables);
+          boundVariables, reversedPrefixes);
+    }
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
 
@@ -225,8 +231,9 @@ final class MatchStepBuilder {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
       // Issue #13603: so is a chain that ends on a node an index seek answers, when it starts from an unconstrained scan
       // Issue #15819: and one that starts from a node only a linked database has, when it ends on one of this database
-      final boolean reversedChain = startsInLinkedDatabase(pathPatterns.get(patternIndex), whereClause, boundVariables, matchVariables);
-      if (reversedChain || startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
+      final boolean startsInLinkedDatabase = startsInLinkedDatabase(pathPatterns.get(patternIndex), whereClause, boundVariables, matchVariables);
+      final boolean reversedChain = startsInLinkedDatabase || reversedPrefixes.contains(pathPatterns.get(patternIndex));
+      if (startsInLinkedDatabase || startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)
           || startsFromIndexedLastNode(pathPatterns.get(patternIndex), isOptional, whereClause, boundVariables, matchVariables,
           context)) {
         if (!pathPatternsCopied) {
@@ -507,7 +514,9 @@ final class MatchStepBuilder {
             && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)
             && LinkedPatterns.startsElsewhere(database.getSchema(), pathPattern)
             && !(whereClause != null && LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), sourceVar))
-            && isRowIndependentRelationship(pathPattern.getRelationship(0)) && isRowIndependentPattern(pathPattern.getLastNode())) {
+            && pathPattern.getRelationship(0).getPropertiesParameterName() == null
+            && pathPattern.getLastNode().getPropertiesParameterName() == null
+            && reversedHopReadsOnlyWhatTheRowHolds(pathPattern, boundVariables, matchVariables)) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable() != null ? targetNode.getVariable() : ("  tgt" + nextAnonymousId());
           if (!targetVar.equals(sourceVar) && !boundVariables.contains(targetVar) && !matchVariables.contains(targetVar)) {
@@ -609,7 +618,7 @@ final class MatchStepBuilder {
             // matchVariables that nothing ever binds.
             relVar = null;
           else if (relPattern.getVariable() != null && !relPattern.getVariable().isEmpty()) {
-            if (relPattern.isVariableLength() || CypherVariableUsage.isEdgeVariableReferenced(statement, relPattern.getVariable())
+            if (relPattern.isVariableLength() || !deferredChecks.isEmpty() || CypherVariableUsage.isEdgeVariableReferenced(statement, relPattern.getVariable())
                 || boundVariables.contains(relPattern.getVariable()))
               relVar = relPattern.getVariable();
             else
@@ -737,6 +746,12 @@ final class MatchStepBuilder {
         // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
         currentStep = AcyclicPathCheckStep.appendIfNeeded(pathPattern, pathVariable, currentStep, context);
       }
+    }
+
+    for (final DeferredPatternChecks deferred : deferredChecks) {
+      final FilterPropertiesStep deferredStep = new FilterPropertiesStep(new WhereClause(deferred.predicate()), context);
+      deferredStep.setPrevious(currentStep);
+      currentStep = deferredStep;
     }
 
     // Apply WHERE clause scoped to this MATCH: only what no node step of the clause decided already (issue #11102)
@@ -1447,11 +1462,35 @@ final class MatchStepBuilder {
   }
 
   /**
+   * Takes the checks that need the written order out of the patterns that start in a linked database (issue #15819), which are walked from
+   * another node when there is one, and adds them to {@code deferred}: they are checked when the clause has bound everything.
+   */
+  private List<PathPattern> deferChecksOfLinkedPatterns(final List<PathPattern> pathPatterns, final Set<String> boundVariables,
+      final List<DeferredPatternChecks> deferred) {
+    List<PathPattern> result = pathPatterns;
+    for (int i = 0; i < pathPatterns.size(); i++) {
+      final PathPattern pattern = pathPatterns.get(i);
+      if (pattern instanceof ShortestPathPattern || boundVariables.contains(pattern.getFirstNode().getVariable())
+          || !LinkedPatterns.startsElsewhere(database.getSchema(), pattern) && LinkedPatterns.middleToStartFrom(database.getSchema(), pattern) < 0)
+        continue;
+      final DeferredPatternChecks checks = DeferredPatternChecks.of(pattern, () -> "  dfr" + nextAnonymousId());
+      if (checks == null || checks.predicate() == null)
+        continue;
+      if (result == pathPatterns)
+        result = new ArrayList<>(pathPatterns);
+      result.set(i, checks.pattern());
+      deferred.add(checks);
+    }
+    return result;
+  }
+
+  /**
    * A pattern with both ends in a linked database (issue #15819) becomes the two that go from a node of this one to each end: the node is
-   * bound by the first. A pattern with a path variable or a mode is left as it is, because the path is one.
+   * bound by the first, which is read back to front and added to {@code reversedPrefixes}. A pattern with a path variable or a mode is left
+   * as it is, because the path is one, and so is one whose first part reads what the row does not hold yet.
    */
   private List<PathPattern> splitWhereBothEndsAreLinked(final List<PathPattern> pathPatterns, final WhereClause whereClause,
-      final Set<String> boundVariables) {
+      final Set<String> boundVariables, final Set<PathPattern> reversedPrefixes) {
     List<PathPattern> result = null;
     for (int i = 0; i < pathPatterns.size(); i++) {
       final PathPattern pattern = pathPatterns.get(i);
@@ -1462,7 +1501,7 @@ final class MatchStepBuilder {
           || LinkedPatterns.isPinnedById(whereClause.getConditionExpression(), pattern.getLastNode().getVariable())) ?
           -1 :
           LinkedPatterns.middleToStartFrom(database.getSchema(), pattern);
-      if (middle > 0) {
+      if (middle > 0 && DeferredPatternChecks.of(pattern, () -> "") instanceof DeferredPatternChecks checks && checks.predicate() == null) {
         if (result == null)
           result = new ArrayList<>(pathPatterns.subList(0, i));
         final List<NodePattern> nodes = new ArrayList<>(pattern.getNodes());
@@ -1470,7 +1509,9 @@ final class MatchStepBuilder {
         if (variable == null || variable.isEmpty())
           nodes.set(middle, nodes.get(middle).withVariable("  mid" + nextAnonymousId()));
         final List<RelationshipPattern> relationships = pattern.getRelationships();
-        result.add(PatternGraph.reversed(new PathPattern(nodes.subList(0, middle + 1), relationships.subList(0, middle))));
+        final PathPattern prefix = PatternGraph.reversed(new PathPattern(nodes.subList(0, middle + 1), relationships.subList(0, middle)));
+        reversedPrefixes.add(prefix);
+        result.add(prefix);
         result.add(new PathPattern(nodes.subList(middle, nodes.size()), relationships.subList(middle, relationships.size())));
       } else if (result != null)
         result.add(pattern);

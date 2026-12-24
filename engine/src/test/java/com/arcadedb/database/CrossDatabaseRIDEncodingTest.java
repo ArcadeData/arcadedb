@@ -55,6 +55,8 @@ class CrossDatabaseRIDEncodingTest {
   void outOfRangeIsRefused() {
     assertThatThrownBy(() -> RID.linkedBucketId(256, 1)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> RID.linkedBucketId(1, 8_388_608)).isInstanceOf(IllegalArgumentException.class);
+    for (final String text : new String[] { "#256:1:1", "#-1:1:1", "#1:8388608:1", "#1:-1:1", "#4294967297:5:7", "#1:4294967301:7" })
+      assertThatThrownBy(() -> new RID(text)).as(text).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test

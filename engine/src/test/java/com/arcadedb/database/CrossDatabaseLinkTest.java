@@ -21,6 +21,7 @@ package com.arcadedb.database;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -490,6 +491,92 @@ class CrossDatabaseLinkTest {
       assertThatThrownBy(() -> batch.newEdge(linked, "Contains", order)).isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining(linked.toString());
     }
+  }
+
+  @Test
+  void reloadReadsTheLinkedRecordAgain() {
+    final RID[] manual = manualOfTheBike();
+    orders.transaction(() -> {
+      final Vertex vertex = linkedBike();
+      final Document document = ((Identifiable) vertex.get("manual")).asDocument();
+      final Edge edge = vertex.getEdges(Vertex.DIRECTION.OUT, "Has").iterator().next();
+      assertThat(vertex.getString("name")).isEqualTo("bike");
+      assertThat(document.getString("title")).isEqualTo("how to ride");
+
+      final Thread other = new Thread(() -> products.transaction(() -> {
+        final MutableVertex b = bike.asVertex().modify();
+        b.set("name", "tandem").save();
+        b.newEdge("Has", products.newVertex("Product").set("name", "bell").save());
+        manual[0].asDocument().modify().set("title", "second edition").save();
+        products.command("sql", "UPDATE Has SET since = 2020").close();
+      }));
+      other.start();
+      try {
+        other.join();
+      } catch (final InterruptedException e) {
+        throw new IllegalStateException(e);
+      }
+
+      vertex.reload();
+      document.reload();
+      edge.reload();
+      assertThat(vertex.getString("name")).isEqualTo("tandem");
+      assertThat(vertex.countEdges(Vertex.DIRECTION.OUT, "Has")).isEqualTo(2);
+      assertThat(document.getString("title")).isEqualTo("second edition");
+      assertThat(edge.getInteger("since")).isEqualTo(2020);
+    });
+  }
+
+  /** The value of an EXTERNAL property is in a bucket of its own, read when it is asked: with the user of the target, as the record is. */
+  @Test
+  void externalPropertiesAreReadWithTheGrantsOfTheCaller() {
+    products.getSchema().getType("Product").createProperty("external", Type.LIST).setExternal(true);
+    products.transaction(() -> bike.asVertex().modify().set("external", List.of(wheel)).save());
+    final List<SecurityDatabaseUser> readers = new ArrayList<>();
+    final SecurityDatabaseUser recording = new StubUser() {
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        readers.add(context(products).getCurrentUser());
+        return true;
+      }
+    };
+    orders.transaction(() -> {
+      context(orders).setCurrentUser(user(recording));
+      try {
+        final Vertex vertex = linkedBike();
+        assertThat(vertex.getList("external")).hasSize(1);
+        assertThat(readers).allMatch(reader -> reader == recording);
+      } finally {
+        context(orders).setCurrentUser(null);
+      }
+    });
+  }
+
+  @Test
+  void onlyAWholeJsonStringIsALinkedRid() {
+    for (final String json : new String[] { "{\"a\":\"#1:2:3\"}", "[\"x\",\"#1:2:-1\"]", "{\"a\":\"back\\\\\",\"b\":\"#1:2:3\"}" })
+      assertThat(DatabaseLinks.containsLinkedRID(json)).as(json).isTrue();
+    for (final String json : new String[] { "{\"note\":\"see \\\"#1:2:3\"}", "{\"note\":\"\\\"#1:2:3\\\"\"}", "{\"a\":\"#1:2\"}", "{\"a\":\"#1:2:3 \"}" })
+      assertThat(DatabaseLinks.containsLinkedRID(json)).as(json).isFalse();
+  }
+
+  @Test
+  void procedureTypesAreTheOnesOfAnyDatabase() {
+    assertThat(cypher("MATCH (o:Order)-[:Contains]->(p) CALL path.expand(p, 'Has>', '+Product', 1, 2) YIELD path RETURN length(path) AS n")).hasSize(1);
+    assertThat(cypher("MATCH (o:Order)-[:Contains]->(p) CALL algo.bfs(p, 'Has', 'OUT', 2) YIELD node RETURN node.name AS n")).hasSize(1);
+    for (final String call : new String[] { "CALL algo.wcc('Haz') YIELD node RETURN node",
+        "MATCH (o:Order) CALL path.expand(o, 'Haz>', '', 1, 2) YIELD path RETURN path",
+        "MATCH (o:Order) CALL path.expand(o, '', '+Prodcut', 1, 2) YIELD path RETURN path" })
+      assertThatThrownBy(() -> cypher(call)).as(call).hasStackTraceContaining("does not exist");
+  }
+
+  @Test
+  void bellmanFordOverNoVerticesTellsAboutTheLinkedOne() {
+    final String linked = DatabaseLinks.newRID(orders, "catalog", bike).toString();
+    orders.transaction(() -> orders.command("sql", "DELETE FROM Order").close());
+    orders.transaction(() -> assertThatThrownBy(
+        () -> orders.query("sql", "SELECT bellmanFord(" + linked + ", " + linked + ", 'weight') AS p").stream().toList())
+        .hasStackTraceContaining("Graph algorithms work on the vertices of one database"));
   }
 
   private List<Result> cypher(final String query) {

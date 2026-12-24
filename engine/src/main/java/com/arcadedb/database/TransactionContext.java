@@ -2193,6 +2193,12 @@ public class TransactionContext implements Transaction {
       afterCompletionOwner = Thread.currentThread();
   }
 
+  /** #15819: refuses a commit that would leave the other side of the edges into linked databases unwritten. */
+  private void checkLinkedChangesAreCoordinated() {
+    if (linkedChanges != null && !linkedChangesCoordinated)
+      throw new TransactionException("The transaction changed edges into a linked database: it has to be committed through the database");
+  }
+
   /**
    * Registers, under {@code key}, work that has to read what this transaction is about to commit (issue #11937): it runs when the
    * commit starts, on the committing thread, with the transaction still active, so a lookup answers each record as the commit will
@@ -5233,9 +5239,7 @@ public class TransactionContext implements Transaction {
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
 
-    if (linkedChanges != null && !linkedChangesCoordinated)
-      // #15819: COMMITTED BY A WAY THAT WOULD LEAVE THE OTHER SIDE OF THE EDGES UNWRITTEN
-      throw new TransactionException("The transaction changed edges into a linked database: it has to be committed through the database");
+    checkLinkedChangesAreCoordinated();
 
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
     // without passing a check on the way. Same placement as the refusal above and for the same reason: the status has
@@ -5261,6 +5265,8 @@ public class TransactionContext implements Transaction {
 
     // Issue #11937: still BEGUN, so a callback reads the records as the commit is about to write them
     fireBeforeCommitCallbacks();
+    // A CALLBACK CAN HAVE CHANGED THE FIRST ONE
+    checkLinkedChangesAreCoordinated();
 
     // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
     reconcileIndexesRegisteredSinceBegin();

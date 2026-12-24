@@ -21,6 +21,7 @@ package com.arcadedb.schema;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
@@ -336,6 +337,7 @@ public class TypeBuilder<T> {
       throw new IllegalArgumentException("Cannot create " + buckets + " buckets: maximum is " + MAX_BUCKETS);
 
     LocalSchema.checkValidTypeName(typeName);
+    LinkedCommit.checkNotPendingType(database, typeName);
 
     return schema.recordFileChanges(() -> {
       // BEFORE ANYTHING IS CREATED: the type is registered in the schema, because the buckets and the indexes that follow find it

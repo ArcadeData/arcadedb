@@ -21,6 +21,7 @@ package com.arcadedb.graph;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -822,6 +823,10 @@ public class GraphDatabaseChecker {
         + applyPendingLinks(plan.salvagedInLinks, Vertex.DIRECTION.IN, null, report);
     if (report.salvagedLightEdges > 0)
       report.warn("carried over " + report.salvagedLightEdges + " lightweight edges from the edge lists that were rebuilt");
+
+    final long salvagedLinkedEdges = applyPendingLinks(plan.salvagedLinkedInLinks, Vertex.DIRECTION.IN, null, report);
+    if (salvagedLinkedEdges > 0)
+      report.warn("carried over " + salvagedLinkedEdges + " edges stored in linked databases from the edge lists that were rebuilt");
 
     // #10406: THE LIGHTWEIGHT EDGES OF THE UNREADABLE PARTS, REBUILT FROM THEIR COPIES IN THE FAR ENDPOINTS' LISTS
     report.recoveredLightEdges = applyPendingLinks(plan.recoveredOutLinks, Vertex.DIRECTION.OUT, null, report)
@@ -1653,7 +1658,8 @@ public class GraphDatabaseChecker {
       final Vertex vertex = database.lookupByRID(vertexRID, true).asVertex(true);
       final boolean out = direction == Vertex.DIRECTION.OUT;
       if (!(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID))
-        salvageLightEdges((VertexInternal) vertex, direction, out ? plan.salvagedOutLinks : plan.salvagedInLinks, report);
+        salvageLightEdges((VertexInternal) vertex, direction, out ? plan.salvagedOutLinks : plan.salvagedInLinks,
+            plan.salvagedLinkedInLinks, report);
 
       final MutableVertex mutable = vertex.modify();
       if (direction == Vertex.DIRECTION.OUT)
@@ -1681,14 +1687,19 @@ public class GraphDatabaseChecker {
    * <p>
    * An entry whose lightweight type no longer exists is not carried over: it is the stale entry the walk would have
    * pruned anyway.
+   * <p>
+   * #15819: so are the entries of the incoming list whose edge is stored in a linked database, into {@code linkedTarget}: the rebuild scans
+   * the edge records of this database only.
    */
   private void salvageLightEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final PendingLinks target,
-      final CheckReport report) {
+      final PendingLinks linkedTarget, final CheckReport report) {
     final RID vertexRID = vertex.getIdentity();
     final Schema schema = database.getSchema();
     // THE FIRST FAILURE IS KEPT FOR THE WARNING: IT NAMES THE CHUNK OR STRIPE THAT COULD NOT BE READ
     final Exception firstError = graphEngine.readEdgeListEntries(vertex, direction, (edgeRID, other) -> {
-      if (edgeRID != null && other != null && edgeRID.getPosition() < 0 && schema.getTypeByBucketId(edgeRID.getBucketId()) != null)
+      if (edgeRID != null && other != null && RID.linkOf(edgeRID.getBucketId()) > 0)
+        linkedTarget.add(vertexRID, edgeRID, other);
+      else if (edgeRID != null && other != null && edgeRID.getPosition() < 0 && schema.getTypeByBucketId(edgeRID.getBucketId()) != null)
         target.add(vertexRID, edgeRID, other);
     });
 
@@ -1697,7 +1708,9 @@ public class GraphDatabaseChecker {
       // #10406: A BIDIRECTIONAL ONE IS REBUILT FROM ITS COPY IN THE FAR ENDPOINT'S LIST, SEE collectLightEdgeFarCopies
       report.warn("vertex " + vertexRID + " " + direction + " edge list could not be read in full before the rebuild (error: "
           + describe(firstError) + "): a lightweight edge of a unidirectional type stored in its unreadable part has no record "
-          + "nor any other copy to rebuild it from and is lost");
+          + "nor any other copy to rebuild it from and is lost" + (DatabaseLinks.hasLinks(database) ?
+          ", and an edge of a linked database whose pointer was there is not found from this vertex any more" :
+          ""));
     }
   }
 
@@ -2368,6 +2381,8 @@ public class GraphDatabaseChecker {
     final PendingLinks salvagedOutLinks;
     /** #10377: LIGHTWEIGHT edges read out of the IN lists about to be dropped. */
     final PendingLinks salvagedInLinks;
+    /** The entries of the dropped incoming lists whose edge is stored in a linked database (#15819) */
+    final PendingLinks salvagedLinkedInLinks;
     /**
      * #10406: LIGHTWEIGHT edges of the dropped OUT lists that the readable part could not carry over, rebuilt from their
      * copies in the far endpoints' IN lists.
@@ -2390,6 +2405,7 @@ public class GraphDatabaseChecker {
       backRefInLinks = new PendingLinks(database);
       salvagedOutLinks = new PendingLinks(database);
       salvagedInLinks = new PendingLinks(database);
+      salvagedLinkedInLinks = new PendingLinks(database);
       recoveredOutLinks = new PendingLinks(database);
       recoveredInLinks = new PendingLinks(database);
     }

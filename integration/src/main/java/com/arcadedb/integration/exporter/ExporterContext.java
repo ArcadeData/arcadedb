@@ -42,7 +42,7 @@ public class ExporterContext {
   public final AtomicLong skippedEdges = new AtomicLong();
   /**
    * Edges left out of the export because a vertex of theirs is in a linked database (issue #15819): the export holds one database, and an
-   * imported one has no link. Reported, never fatal, as {@link #skippedEdges}.
+   * imported one has no link. Reported as {@code linkedEdges}, never fatal, as {@link #skippedEdges} is.
    */
   public final AtomicLong linkedEdges = new AtomicLong();
   /**

@@ -58,7 +58,7 @@ import java.util.function.UnaryOperator;
 public class LinkedVertex extends ImmutableDocument implements Vertex {
   private final DatabaseInternal source;
   /** The vertex as the linked database reads it */
-  private final Vertex           origin;
+  private       Vertex           origin;
 
   public LinkedVertex(final DatabaseInternal source, final DatabaseInternal target, final RID rid, final Vertex origin,
       final LinkedBinary content) {
@@ -356,7 +356,10 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
 
   @Override
   public void reload() {
-    // THE CONTENT WAS LOADED WHEN THE LINK WAS FOLLOWED
+    if (DatabaseLinks.lookupOrNull(source, rid) instanceof LinkedVertex current) {
+      buffer = current.buffer;
+      origin = current.origin;
+    }
   }
 
   @Override

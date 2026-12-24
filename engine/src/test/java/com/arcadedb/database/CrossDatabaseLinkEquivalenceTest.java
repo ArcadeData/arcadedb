@@ -235,7 +235,41 @@ class CrossDatabaseLinkEquivalenceTest {
       "MATCH (p:Product {name: 'bike'}), (q:Product {name: 'car'}), path = shortestPath((p)-[:Contains*]-(q)) RETURN length(path)",
       "MATCH (p:Product)<-[:Contains]-(o) WITH id(o) AS i MATCH (x) WHERE id(x) = i RETURN x.name",
       "MATCH (p:Product) WITH p.name AS name MATCH (o:Order)-[:Contains]->(q:Product {name: name}) RETURN o.name, q.name",
-      "MATCH (p:Product) RETURN p.name, node.degree(p, '<Contains'), node.degree(p)", };
+      "MATCH (p:Product) RETURN p.name, node.degree(p, '<Contains'), node.degree(p)",
+      "MATCH (p:Product) RETURN p.name, [(o:Order)-[c:Contains WHERE c.weight = 1 AND o.name = 'o1']->(p) | o.name]",
+      "MATCH (p:Product) RETURN p.name, [(o:Order)-[c:Contains]->(p WHERE o.name = 'o2') | o.name]",
+      "MATCH (q:Product {name: 'wheel'}) RETURN [(o:Order)-[c:Contains]->(p:Product)-[:Has {weight: c.weight}]->(q) | o.name + p.name]",
+      "MATCH (q:Product {name: 'wheel'}) RETURN [(o:Order)-[c:Contains]->(p:Product {name: CASE o.name WHEN 'o1' THEN 'bike' ELSE 'car' END})-[:Has]->(q) | o.name + p.name]",
+      "MATCH (q:Product {name: 'wheel'}) RETURN [(o:Order {weight: c.nope})-[c:Contains]->(p:Product)-[:Has]->(q) | o.name + p.name], count { (:Order)-[:Contains]->()-[:Has]->(q) }",
+      "MATCH (q:Product {name: 'spoke'}) RETURN [(o:Order)-[:Contains]->()-[:Has*]->(q) | o.name]",
+      "MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product) RETURN o.name, p.name",
+      "MATCH (o:Order WHERE o.name = 'o1')-[:Contains*1..2]->(p:Product) RETURN o.name, p.name",
+      "MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product)-[:Has]->(q:Product) RETURN o.name, p.name, q.name",
+      "MATCH (o:Order)-[:Contains]->(p:Product WHERE p.name = 'car')-[:Has]->(q:Product) RETURN o.name, p.name, q.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product) RETURN o.name, p.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product)-[:Has]->(q:Product) RETURN o.name, p.name, q.name",
+      "MATCH (x:Product {name: 'spoke'}) OPTIONAL MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product) RETURN o.name, p.name",
+      "MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product)<-[:Contains]-(o2:Order WHERE o2.name = 'o2') RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order WHERE o.name = 'o1')-[:Contains]->(p:Product)<-[:Contains]-(o2:Order WHERE o2.name = 'o2') RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[a:Contains]->(p:Product)<-[b:Contains {weight: a.weight}]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[a:Contains]->(p:Product WHERE a.weight = 1)<-[b:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[a:Contains]->(p:Product)<-[b:Contains WHERE b.weight = a.weight]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[a:Contains]->(p:Product {name: CASE a.weight WHEN 1 THEN 'car' END})<-[b:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[a:Contains]->(p:Product)<-[b:Contains]-(o2:Order WHERE o2.name < o.name) RETURN o.name, p.name, o2.name",
+      "MATCH (x:Product {name: 'spoke'}) MATCH (o:Order)-[h:Next|Contains*2..2]->(p:Product)<-[:Contains]-(o2:Order {name: 'o1'}) RETURN o.name, startNode(h[0]).name, endNode(h[-1]).name",
+      "MATCH (o:Order)-[h:Next|Contains*2..2]->(p:Product)<-[:Contains]-(o2:Order {name: 'o1'}) RETURN o.name, startNode(h[0]).name, endNode(h[-1]).name",
+      "WITH 1 AS seed MATCH (o:Order)-[a:Contains]->(p:Product {weight: a.nope})<-[b:Contains]-(o2:Order) RETURN o.name UNION ALL MATCH (x:Product) RETURN x.name AS `o.name`",
+      "WITH 1 AS seed MATCH (o:Order)-[a:Contains]->(p:Product {name: CASE o.name WHEN 'o1' THEN 'car' END})<-[b:Contains]-(o2:Order) RETURN o.name, p.name, o2.name",
+      "WITH 1 AS seed MATCH (o:Order)-[a:Contains {weight: p.nope}]->(p:Product)<-[b:Contains]-(o2:Order) RETURN o.name UNION ALL MATCH (x:Product) RETURN x.name AS `o.name`",
+      "WITH 1 AS seed MATCH (o:Order)-[a:Contains]->(p:Product {name: CASE o.name WHEN 'o1' THEN 'car' END}) RETURN o.name, p.name",
+      "WITH 1 AS seed MATCH (o:Order)-[:Contains]->(p:Product {name: CASE o.name WHEN 'o1' THEN 'bike' ELSE 'car' END}) RETURN o.name, p.name",
+      "WITH 1 AS seed MATCH (o:Order)-[a:Contains]->(p:Product)-[:Has {weight: a.weight}]->(q:Product) RETURN o.name, p.name, q.name",
+      "WITH 1 AS seed OPTIONAL MATCH (o:Order)-[a:Contains]->(p:Product)-[:Has {weight: a.weight}]->(q:Product) RETURN o.name, p.name, q.name",
+      "MATCH (x:Product) MATCH (o:Order)-[:Contains]->(p:Product {name: x.name}) RETURN o.name, p.name",
+      "MATCH (x:Product {name: 'spoke'}), (o)-[:Contains]->(p) RETURN x.name, o.name, p.name",
+      "MATCH (x:Product {name: 'spoke'}), (o)-[:Contains]->(p:Product) RETURN x.name, o.name, p.name",
+      "MATCH (x:Product {name: 'spoke'}), (o)-[:Contains]->(p)-[:Has]->(q) RETURN x.name, o.name, p.name, q.name",
+      "MATCH (x:Product {name: 'spoke'}), (a)-[:Has]->(b)<-[:Has]-(c) RETURN x.name, a.name, b.name, c.name", };
 
   private static final String[] SQL_FROM_DESTINATION = {
       "SELECT name, in('Contains').name AS a, inE('Contains').size() AS b FROM Product",
@@ -463,7 +497,7 @@ class CrossDatabaseLinkEquivalenceTest {
           if (row.isElement())
             text.append(row.<Object>getProperty("name")).append(" | ").append(row.<Object>getProperty("weight"));
           else for (final String name : row.getPropertyNames())
-            text.append(text(row.getProperty(name))).append(" | ");
+            text.append(text(row.getProperty(name), query.contains("IN nodes(path)"))).append(" | ");
           rows.add(text.toString());
         }
       });
@@ -474,13 +508,17 @@ class CrossDatabaseLinkEquivalenceTest {
     return rows;
   }
 
-  /** The order of a list of neighbours is the one of the edge lists, which the two layouts fill alike but for the incoming side. */
-  private static String text(final Object value) {
+  /**
+   * The order of a list of neighbours is the one of the edge lists, which the two layouts fill alike but for the incoming side. The one of
+   * what a path holds is part of the answer.
+   */
+  private static String text(final Object value, final boolean ordered) {
     if (value instanceof Collection<?> values) {
       final List<String> sorted = new ArrayList<>();
       for (final Object v : values)
-        sorted.add(text(v));
-      sorted.sort(null);
+        sorted.add(text(v, ordered));
+      if (!ordered)
+        sorted.sort(null);
       return sorted.toString();
     }
     return String.valueOf(value);

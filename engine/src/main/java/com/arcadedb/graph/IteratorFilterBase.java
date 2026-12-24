@@ -121,6 +121,7 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
               throw e;
             } catch (final Exception e) {
               handleCorruption(e, nextEdge, nextVertex);
+              clearPeeked();
               continue;
             }
           } else
@@ -137,6 +138,7 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
             throw e;
           } catch (final Exception e) {
             handleCorruption(e, nextEdge, nextVertex);
+            clearPeeked();
             continue;
           }
         }
@@ -155,6 +157,13 @@ public abstract class IteratorFilterBase<T> extends ResettableIteratorBase<T> {
     }
 
     return false;
+  }
+
+  /** An entry that was skipped must not be the one a later call answers with, when it was the last of the list. */
+  private void clearPeeked() {
+    next = null;
+    nextEdge = null;
+    nextVertex = null;
   }
 
   /**

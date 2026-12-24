@@ -21,12 +21,10 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.DatabaseLinks.DatabaseLink;
-import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.Map;
 import java.util.Objects;
@@ -51,32 +49,15 @@ public class CreateDatabaseLinkStatement extends DDLStatement {
 
   @Override
   public ResultSet executeDDL(final CommandContext context) {
-    final String linkName = name.getStringValue();
-    final String targetName = target.getStringValue();
-
-    // Before the link is looked up: the answer tells whether it exists, and its database
-    context.getDatabase().checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-
-    DatabaseLink link = null;
-    boolean created = false;
-    if (ifNotExists)
-      for (final DatabaseLink existing : DatabaseLinks.list(context.getDatabase()))
-        if (existing.name().equals(linkName))
-          link = existing;
-    if (link == null) {
-      link = DatabaseLinks.create(context.getDatabase(), linkName, targetName);
-      created = true;
-    } else if (!link.database().equals(targetName))
-      // SAYING NOTHING WOULD LEAVE THE CALLER WITH A LINK TO ANOTHER DATABASE THAN THE ONE IT NAMED
-      throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
-          "Database link '" + linkName + "' already exists, and links to another database");
+    final DatabaseLinks.Creation creation = DatabaseLinks.create(context.getDatabase(), name.getStringValue(), target.getStringValue(), ifNotExists);
+    final DatabaseLink link = creation.link();
 
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "create database link");
     result.setProperty("name", link.name());
     result.setProperty("id", link.id());
     result.setProperty("database", link.database());
-    result.setProperty("created", created);
+    result.setProperty("created", creation.created());
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;

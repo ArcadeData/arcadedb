@@ -30,6 +30,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
@@ -37,8 +38,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -96,7 +103,7 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     for (final String name : new String[] { ORDERS, PRODUCTS })
       for (int i = 0; i < getServerCount(); i++)
         if (getServer(i) != null && getServer(i).isStarted() && getServer(i).existsDatabase(name)) {
-          getServer(i).getDatabase(name).getEmbedded().drop();
+          getServer(i).getDatabaseForOperator(name).getEmbedded().drop();
           getServer(i).removeDatabase(name);
         }
   }
@@ -132,6 +139,37 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     awaitEdges(2);
   }
 
+  /** A client that did not declare that it reads linked RIDs is refused by the leader, before the commit: not by the replica, after it. */
+  @Test
+  void aForwardedStatementRefusedToItsClientWritesNothing() throws Exception {
+    on(leaderIndex(), ORDERS).command("sql", "CREATE DOCUMENT TYPE Audit").close();
+    waitForAllServers();
+    final int replica = firstFollowerOf(leaderIndex());
+    for (final String requestId : new String[] { null, "issue15819" }) {
+      final HttpResponse<String> refused = insertAudit(replica, false, requestId);
+      assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+      assertThat(refused.body()).contains("X-ArcadeDB-Linked-RIDs");
+      assertThat(on(leaderIndex(), ORDERS).countType("Audit", false)).isZero();
+    }
+    final HttpResponse<String> accepted = insertAudit(replica, true, null);
+    assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(200);
+    assertThat(on(leaderIndex(), ORDERS).countType("Audit", false)).isEqualTo(1);
+  }
+
+  private HttpResponse<String> insertAudit(final int server, final boolean declares, final String requestId) throws Exception {
+    final HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(getServerHttpUrl(server, "/api/v1/command/" + ORDERS)))
+        .header("Authorization", "Basic " + Base64.getEncoder()
+            .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(
+            new JSONObject().put("language", "sql").put("command", "INSERT INTO Audit SET item = " + linkedBike(server)).toString()));
+    if (declares)
+      request.header("X-ArcadeDB-Linked-RIDs", "true");
+    if (requestId != null)
+      request.header("X-Request-Id", requestId);
+    return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+  }
+
   @Test
   void aConflictBeforeTheFirstEntryLeavesNothing() {
     // THE FIRST NOTE REGISTERS ITS PROPERTY NAMES, IN A COMMIT OF ITS OWN THE HOOK MUST NOT TAKE FOR THE ONE UNDER TEST
@@ -146,13 +184,12 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     awaitEdges(2);
   }
 
-  /** The cluster can refuse the second entry, for a transaction of a replica that wrote the same page: the commit is completed at once. */
+  /** The cluster can refuse the second entry, for a transaction of a replica that wrote the same page: the leader completes the commit, not in the request. */
   @Test
-  void aConflictOnTheSecondEntryIsCompletedByTheCommit() {
+  void aConflictOnTheSecondEntryIsCompletedByTheLeader() {
     refuseTheEntryOf(PRODUCTS);
     connectOnce();
     assertThat(refused.get()).isEqualTo(1);
-    assertThat(pointers(leaderIndex())).as("before the commit returns").isEqualTo(1);
     awaitEdges(1);
   }
 

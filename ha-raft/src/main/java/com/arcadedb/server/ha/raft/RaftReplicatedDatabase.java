@@ -128,6 +128,7 @@ import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.LeaderForwardContext;
 import com.arcadedb.server.PeerRequest;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.handler.DatabaseAbstractHandler;
 import com.arcadedb.server.http.handler.AbstractServerHttpHandler;
 import com.arcadedb.server.http.IdempotencyCache;
@@ -6835,9 +6836,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             "forwarding a write to the leader", clusterToken, proxiedUser)
         .timeout(Duration.ofMillis(deadlineMs))
         .header("Content-Type", "application/json")
-        // THIS NODE READS THEM, WHATEVER ITS OWN CLIENT DOES: THAT IS CHECKED HERE, ON THE ANSWER TO IT (ISSUE #15819)
-        .header(DatabaseAbstractHandler.LINKED_RIDS_HEADER, "true")
         .POST(HttpRequest.BodyPublishers.ofString(requestBody));
+
+    // This node reads the RIDs of linked databases. The client whose command this is may not: the leader then refuses the answer before it
+    // commits, as this node does with a command it runs itself (issue #15819)
+    if (!clientRequest || !UndeclaredLinkedRIDs.isSet())
+      builder.header(DatabaseAbstractHandler.LINKED_RIDS_HEADER, "true");
 
     if (ordinalTrusted) {
       // One hop, and the receiving node knows it: if this address does not identify the leader, the node it

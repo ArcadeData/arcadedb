@@ -26,9 +26,12 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.schema.Type;
 import com.arcadedb.server.ServerDatabase;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -54,13 +57,13 @@ public class CrossDatabaseLinkGrpcClientIT extends BaseGrpcClientServerTest {
         final RemoteGrpcDatabase remote = new RemoteGrpcDatabase(server, "localhost", getServerGrpcPort(), getServerHttpPort(),
             getDatabaseName(), "root", DEFAULT_PASSWORD_FOR_TESTS)) {
       final RID[] linked = new RID[1];
-      target.getSchema().createVertexType("Bike");
+      target.getSchema().createVertexType("Bike").createProperty("built", Type.DATE);
       source.getSchema().createVertexType("Order");
       source.getSchema().buildEdgeType().withName("Contains").withBidirectional(false).create();
       DatabaseLinks.create(source, "catalog", TARGET);
       target.getSchema().createEdgeType("Has");
       target.transaction(() -> {
-        final MutableVertex bike = target.newVertex("Bike").set("name", "bike").save();
+        final MutableVertex bike = target.newVertex("Bike").set("name", "bike", "serial", 7L, "built", LocalDate.of(2026, 1, 2)).save();
         bike.newEdge("Has", target.newVertex("Bike").set("name", "wheel").save(), "since", 2020);
         linked[0] = DatabaseLinks.newRID(source, "catalog", bike.getIdentity());
       });
@@ -83,6 +86,17 @@ public class CrossDatabaseLinkGrpcClientIT extends BaseGrpcClientServerTest {
     final Vertex product = in.asVertex();
     assertThat(product.getIdentity()).isEqualTo(linked);
     assertThat(product.getString("name")).isEqualTo("bike");
+
+    // the columns of a projection are records too, though the schema of this database has no Bike
+    final Result row = remote.query("opencypher", "MATCH (o:Order)-[c:Contains]->(p) RETURN o, c, p, [p] AS list").next();
+    assertThat(row.<Object>getProperty("o")).isInstanceOf(Vertex.class);
+    assertThat(row.<Object>getProperty("c")).isInstanceOf(Edge.class);
+    final Vertex projected = row.getProperty("p");
+    assertThat(projected.getIdentity()).isEqualTo(linked);
+    assertThat(projected.getTypeName()).isEqualTo("Bike");
+    assertThat(projected.getLong("serial")).isEqualTo(7L);
+    assertThat(projected.<Object>get("built")).isEqualTo(product.get("built"));
+    assertThat(row.<List<Object>>getProperty("list").getFirst()).isInstanceOf(Vertex.class);
 
     final Edge has = product.getEdges(Vertex.DIRECTION.OUT, "Has").iterator().next();
     assertThat(has.getInteger("since")).isEqualTo(2020);

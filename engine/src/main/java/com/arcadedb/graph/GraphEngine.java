@@ -619,6 +619,12 @@ public class GraphEngine {
     }
     if (!(record instanceof Vertex vertex))
       throw new IllegalArgumentException("Cannot create an edge whose " + side + " is " + named + ": it is not a vertex");
+    if (direction == Vertex.DIRECTION.IN && vertex instanceof LinkedVertex) {
+      // #15819: AN EDGE CAN END IN A LINKED DATABASE, ON THE SAME TERMS AS WITH A TO THAT NAMES ITS VERTEX
+      if (edge.getType() instanceof EdgeType type && type.isBidirectional())
+        checkLinkedDestination(type, named);
+      return vertex;
+    }
     return getMostUpdatedVertex(asVertexInternal(vertex));
   }
 

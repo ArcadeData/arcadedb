@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -920,6 +921,8 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
@@ -1570,6 +1573,9 @@ public class LocalDocumentType implements DocumentType {
    */
   public LocalDocumentType setAliases(final Set<String> aliases) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    for (final String alias : aliases)
+      LinkedCommit.checkNotPendingType(schema.getDatabase(), alias);
 
     return recordFileChanges(() -> {
       final Set<String> previousAliases = this.aliases;
@@ -2685,6 +2691,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType addBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     recordFileChanges(() -> {
       addBucketInternal(bucket);
       return null;

@@ -26,17 +26,23 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.remote.RemoteDatabase;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.Base64;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -148,6 +154,38 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
       assertThat(part.getVertices(Vertex.DIRECTION.IN, "Has").iterator().next().getIdentity()).isEqualTo(linked);
       assertThat(product.countEdges(Vertex.DIRECTION.OUT)).isEqualTo(1);
       assertThat(product.isConnectedTo(part)).isTrue();
+    }
+  }
+
+  /** The client does not have the schema of the linked database: the server tells the type of what JSON does not give back as it was. */
+  @Test
+  void theDeclaredTypesOfALinkedRecordReachTheJavaClient() {
+    final DocumentType type = target.getSchema().getType("Bike");
+    type.createProperty("built", Type.DATE);
+    type.createProperty("sold", Type.DATETIME);
+    type.createProperty("spare", Type.LINK);
+    type.createProperty("serial", Type.LONG);
+    type.createProperty("price", Type.DECIMAL);
+    type.createProperty("services", Type.LIST, "DATE");
+    final LocalDateTime sold = LocalDateTime.of(2026, 3, 4, 5, 6, 7);
+    target.transaction(() -> bike.asVertex().modify().set("built", LocalDate.of(2026, 1, 2)).set("sold", sold).set("spare", bike).set("serial", 7L)
+        .set("price", new BigDecimal("12.50")).set("services", List.of(LocalDate.of(2026, 2, 3))).save());
+
+    try (final RemoteDatabase remote = new RemoteDatabase("127.0.0.1", getServerHttpPort(), getDatabaseName(), "root",
+        DEFAULT_PASSWORD_FOR_TESTS)) {
+      // what the same client answers for the record in its own database
+      final Vertex expected;
+      try (final RemoteDatabase direct = new RemoteDatabase("127.0.0.1", getServerHttpPort(), TARGET, "root", DEFAULT_PASSWORD_FOR_TESTS)) {
+        expected = direct.query("sql", "SELECT FROM " + bike).next().getVertex().get();
+        for (final String query : new String[] { "SELECT FROM " + linked, "SELECT expand(out('Contains')) FROM Order" }) {
+          final Vertex actual = remote.query("sql", query).next().getVertex().get();
+          for (final String property : new String[] { "name", "built", "sold", "serial", "price", "services" })
+            assertThat(actual.<Object>get(property)).as(query + ": " + property).isEqualTo(expected.get(property));
+          assertThat(actual.<Object>get("spare")).as(query).isEqualTo(linked).isInstanceOf(RID.class);
+        }
+        final Vertex loaded = remote.lookupByRID(linked, true).asVertex();
+        assertThat(loaded.<Object>get("built")).isEqualTo(expected.get("built"));
+      }
     }
   }
 

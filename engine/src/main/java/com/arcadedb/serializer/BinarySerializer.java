@@ -1921,7 +1921,9 @@ public class BinarySerializer {
       final EmbeddedModifier embeddedModifier, final boolean compressed, final LinkedBinary linked) {
     final LocalBucket externalBucket = resolveExternalBucket(database, externalBucketId, "read");
     final RID rid = RID.create(database, externalBucketId, position);
-    final Binary stored = externalBucket.getRecord(rid).copyOfContent();
+    final Binary stored = linked != null ?
+        linked.readAsCaller(() -> externalBucket.getRecord(rid).copyOfContent()) :
+        externalBucket.getRecord(rid).copyOfContent();
     final Binary buffer = linked != null ? linked.wrap(stored) : stored;
     buffer.position(Binary.BYTE_SERIALIZED_SIZE); // SKIP RECORD TYPE BYTE
     final byte valueType = buffer.getByte();

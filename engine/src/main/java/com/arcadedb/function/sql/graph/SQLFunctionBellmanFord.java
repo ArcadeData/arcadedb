@@ -94,6 +94,11 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     final String weightProperty = FileUtils.getStringContent(params[2]);
     final String direction = parseDirectionParam(params);
 
+    // BEFORE THE VERTICES ARE READ: A DATABASE WITHOUT ANY WOULD ANSWER AN EMPTY PATH
+    for (final Vertex end : new Vertex[] { sourceVertex, destVertex })
+      if (end instanceof LinkedVertex)
+        throw DatabaseLinks.notInAlgorithms(end.getIdentity());
+
     final Database db = context.getDatabase();
     final List<Vertex> vertices = getAllVertices(db);
 
@@ -104,10 +109,6 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     final Map<Vertex, Integer> vertexIndex = new HashMap<>(n);
     for (int i = 0; i < n; i++)
       vertexIndex.put(vertices.get(i), i);
-
-    for (final Vertex end : new Vertex[] { sourceVertex, destVertex })
-      if (end instanceof LinkedVertex)
-        throw DatabaseLinks.notInAlgorithms(end.getIdentity());
 
     final Integer startIdx = vertexIndex.get(sourceVertex);
     final Integer endIdx = vertexIndex.get(destVertex);

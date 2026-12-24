@@ -4866,7 +4866,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       rid.bucket = ridPart(ctx.bucketSign, ctx.bucket);
       if (ctx.link != null)
         // #link:bucket:position, A RECORD OF A LINKED DATABASE (ISSUE #15819)
-        rid.bucket.setValue(RID.linkedBucketId(ridPart(null, ctx.link).getValue().intValue(), rid.bucket.getValue().intValue()));
+        rid.bucket.setValue(RID.linkedBucketId(ridPart(null, ctx.link).getValue().longValue(), rid.bucket.getValue().longValue()));
       rid.position = ridPart(ctx.positionSign, ctx.position);
       rid.legacy = true;
     }

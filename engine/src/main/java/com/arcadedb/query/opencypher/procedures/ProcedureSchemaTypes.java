@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.procedures;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.schema.DocumentType;
@@ -42,13 +43,14 @@ public final class ProcedureSchemaTypes {
 
   /**
    * Refuses any name that is not an edge type of the schema. A null or empty name is skipped: it is how the callers spell
-   * "every type".
+   * "every type". In a database with links (issue #15819) a type of a linked database is accepted too: a walk from one of its vertices
+   * follows it.
    */
   public static void requireEdgeTypes(final String procedureName, final Schema schema, final String... names) {
     requireTypes(procedureName, schema, names, true);
   }
 
-  /** As {@link #requireEdgeTypes}, for node labels: every name must be a vertex type of the schema. */
+  /** As {@link #requireEdgeTypes}, for node labels: every name must be a vertex type of the schema, or of a linked database. */
   public static void requireVertexTypes(final String procedureName, final Schema schema, final String... names) {
     requireTypes(procedureName, schema, names, false);
   }
@@ -60,8 +62,8 @@ public final class ProcedureSchemaTypes {
       if (name == null || name.isEmpty())
         continue;
       final DocumentType type = schema.getTypeOrNull(name);
-      if (type == null && DatabaseLinks.hasLinks(schema))
-        // It may be a type of a linked database (issue #15819)
+      if (type == null && DatabaseLinks.hasLinks(schema) && DatabaseLinks.canBeLinkedType((DatabaseInternal) database, name,
+          edges ? EdgeType.class::isInstance : VertexType.class::isInstance))
         continue;
       // a type the caller may not read is answered as one that does not exist, or the difference tells it exists (#11197)
       if (type == null || !SecurityHelper.isReadable(database, type))

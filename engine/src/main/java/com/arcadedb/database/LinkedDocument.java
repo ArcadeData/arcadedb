@@ -49,6 +49,7 @@ public class LinkedDocument extends ImmutableDocument {
 
   @Override
   public void reload() {
-    // THE CONTENT WAS LOADED WHEN THE LINK WAS FOLLOWED
+    if (DatabaseLinks.lookupOrNull(source, rid) instanceof LinkedDocument current)
+      buffer = current.buffer;
   }
 }

@@ -398,6 +398,8 @@ public final class LeaderCommandForwarder {
     // The encoding the client negotiated, so the leader streams a restore's or an import's progress when it was
     // asked to rather than answering one buffered object at the end (issue #7603).
     relayHeader(exchange, builder, ACCEPT_HEADER);
+    // The answer goes to the client as the leader gives it, so the leader has to know what the client reads (issue #15819)
+    relayHeader(exchange, builder, DatabaseAbstractHandler.LINKED_RIDS_HEADER);
     // The label the client gave the work, so the leader lists the statement it runs under it too (issue #9680)
     relayHeader(exchange, builder, AbstractServerHttpHandler.QUERY_TAG_HEADER);
 

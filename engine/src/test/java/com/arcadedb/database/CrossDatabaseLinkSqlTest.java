@@ -31,6 +31,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -150,6 +154,40 @@ class CrossDatabaseLinkSqlTest {
     assertThatThrownBy(() -> one("CREATE DATABASE LINK catalog TO products")).isInstanceOf(AlreadyExistsException.class);
     // The name is taken by a link to another database: not what the caller asked for
     assertThatThrownBy(() -> one("CREATE DATABASE LINK IF NOT EXISTS catalog TO parts")).isInstanceOf(AlreadyExistsException.class);
+  }
+
+  @Test
+  void linksCreatedAtTheSameTimeAreAllThere() throws Exception {
+    final List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+    final AtomicInteger created = new AtomicInteger();
+    final List<Thread> threads = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      final String target = i % 2 == 0 ? "products" : "parts";
+      final Thread thread = new Thread(() -> {
+        try {
+          if (one("CREATE DATABASE LINK IF NOT EXISTS to_" + target + " TO " + target).<Boolean>getProperty("created"))
+            created.incrementAndGet();
+        } catch (final Throwable e) {
+          errors.add(e);
+        }
+      });
+      threads.add(thread);
+    }
+    threads.forEach(Thread::start);
+    for (final Thread thread : threads)
+      thread.join();
+    assertThat(errors).isEmpty();
+    assertThat(created.get()).isEqualTo(2);
+    assertThat(links()).contains("to_products").contains("to_parts");
+    assertThat(DatabaseLinks.list(orders)).extracting(DatabaseLinks.DatabaseLink::id).containsExactly(1, 2);
+  }
+
+  @Test
+  void ridLiteralsAreReadAsTheirText() {
+    one("CREATE DATABASE LINK catalog TO products");
+    assertThat(one("SELECT #1:2:-1 AS r").<Object>getProperty("r")).hasToString("#1:2:-1");
+    for (final String literal : new String[] { "#4294967297:5:7", "#1:4294967301:7", "#256:1:1" })
+      assertThatThrownBy(() -> one("SELECT " + literal + " AS r")).as(literal).isInstanceOf(RuntimeException.class);
   }
 
   @Test

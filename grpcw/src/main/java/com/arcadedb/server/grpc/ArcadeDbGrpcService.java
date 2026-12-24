@@ -168,14 +168,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /** The {@code protocol} tag every query this service runs is metered under. */
   private static final String GRPC_PROTOCOL = GrpcProtocolContextInterceptor.GRPC_PROTOCOL;
 
-  // Pick serializer once
+  // Pick serializer once. The type hints are the ones of the records of linked databases, whose schema the client does not have (#15819)
   private static final JsonSerializer FAST = JsonSerializer.createJsonSerializer().setIncludeVertexEdges(false)
       .setUseVertexEdgeSize(true)
-      .setUseCollectionSizeForEdges(true).setUseCollectionSize(false);
+      .setUseCollectionSizeForEdges(true).setUseCollectionSize(false).setIncludeTypeHints(true);
 
   private static final JsonSerializer SAFE = JsonSerializer.createJsonSerializer().setIncludeVertexEdges(false)
       .setUseVertexEdgeSize(true)
-      .setUseCollectionSizeForEdges(false).setUseCollectionSize(false);
+      .setUseCollectionSizeForEdges(false).setUseCollectionSize(false).setIncludeTypeHints(true);
 
   private static final int GRAPH_BATCH_VERTEX_BUFFER = 10_000;
 
@@ -6681,9 +6681,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             }
           }
 
-          var json = (hasEmptyCollection ? SAFE : FAST).serializeDocument(doc);
+          var json = (hasEmptyCollection ? SAFE : FAST).serializeDocument(GrpcLinkedRIDsInterceptor.checked(doc));
 
-          byte[] jsonBytes = GrpcLinkedRIDsInterceptor.checked(json.toString()).getBytes(StandardCharsets.UTF_8);
+          byte[] jsonBytes = json.toString().getBytes(StandardCharsets.UTF_8);
 
           // Soft limit handling: against what is LEFT of the request's budget, as the MAP encoding counts it. Each record checked
           // against the whole budget let a list of them, each under the limit, add up to many times it (issue #11048)

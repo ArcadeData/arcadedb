@@ -40,7 +40,7 @@ import java.util.function.UnaryOperator;
 public class LinkedEdge extends ImmutableDocument implements Edge {
   private final DatabaseInternal   source;
   /** The edge as the linked database reads it */
-  private final Edge               origin;
+  private       Edge               origin;
   private final UnaryOperator<RID> linked;
 
   /** @param linked gives a RID of the linked database as seen from the source one */
@@ -157,8 +157,12 @@ public class LinkedEdge extends ImmutableDocument implements Edge {
   }
 
   @Override
-  public void reload() {
-    // THE CONTENT IS THE ONE THE LINK WAS FOLLOWED WITH
+  public synchronized void reload() {
+    if (rid.getPosition() >= 0 && DatabaseLinks.lookupOrNull(source, rid) instanceof LinkedEdge current) {
+      origin = current.origin;
+      // LOADED AGAIN BY THE NEXT READ OF A PROPERTY
+      buffer = null;
+    }
   }
 
   @Override

@@ -1378,6 +1378,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       return;
     }
 
+    if (access != SecurityDatabaseUser.ACCESS.READ_RECORD) {
+      final DocumentType written = schema.getTypeByBucketId(fileId);
+      if (written != null)
+        LinkedCommit.checkNotPendingType(this, written.getName());
+    }
+
     if (user.requestAccessOnFile(fileId, access))
       return;
 

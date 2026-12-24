@@ -61,12 +61,13 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
     return bucketId > MAX_LINK_BUCKET ? bucketId & MAX_LINK_BUCKET : bucketId;
   }
 
-  public static int linkedBucketId(final int link, final int bucketId) {
+  /** Takes longs, so a number that comes from a text is refused when it does not fit instead of being cut. */
+  public static int linkedBucketId(final long link, final long bucketId) {
     if (link < 0 || link > MAX_LINK)
       throw new IllegalArgumentException("Database link " + link + " is out of range (0-" + MAX_LINK + ")");
-    if (link > 0 && (bucketId < 0 || bucketId > MAX_LINK_BUCKET))
+    if (link > 0 && (bucketId < 0 || bucketId > MAX_LINK_BUCKET) || bucketId > Integer.MAX_VALUE)
       throw new IllegalArgumentException("Bucket " + bucketId + " cannot be addressed through a database link");
-    return link << LINK_SHIFT | bucketId;
+    return (int) link << LINK_SHIFT | (int) bucketId;
   }
 
   /**
@@ -109,7 +110,7 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
     final String stripped = value.substring(1);
     final List<String> parts = CodeUtils.split(stripped, ':', 3);
     if (parts.size() == 3) {
-      this.bucketId = linkedBucketId(Integer.parseInt(parts.getFirst()), Integer.parseInt(parts.get(1)));
+      this.bucketId = parseLinkedBucketId(value, parts);
       this.offset = Long.parseLong(parts.get(2));
       return;
     }
@@ -119,6 +120,15 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
       throw new IllegalArgumentException("The RID '" + value + "' is not valid");
     this.bucketId = Integer.parseInt(parts.getFirst());
     this.offset = Long.parseLong(parts.get(1));
+  }
+
+  /** Numbers out of range are a NumberFormatException, as the ones of the two-part form are: the callers read it as "no such record". */
+  private static int parseLinkedBucketId(final String value, final List<String> parts) {
+    final int link = Integer.parseInt(parts.getFirst());
+    final int bucket = Integer.parseInt(parts.get(1));
+    if (link < 0 || link > MAX_LINK || link > 0 && (bucket < 0 || bucket > MAX_LINK_BUCKET))
+      throw new NumberFormatException("The RID '" + value + "' is out of range");
+    return linkedBucketId(link, bucket);
   }
 
   /**

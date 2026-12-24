@@ -21,6 +21,7 @@ package com.arcadedb.database;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
@@ -32,13 +33,17 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -86,10 +91,25 @@ public final class DatabaseLinks {
    *
    * @return the link, with the number its RIDs carry
    */
-  public static synchronized DatabaseLink create(final Database source, final String name, final String targetDatabaseName) {
+  public static DatabaseLink create(final Database source, final String name, final String targetDatabaseName) {
+    return create(source, name, targetDatabaseName, false).link();
+  }
+
+  /** @param created false when the link was there already */
+  public record Creation(DatabaseLink link, boolean created) {
+  }
+
+  /** @param ifNotExists answers with the link {@code name}, instead of refusing, when it is there already and is to the same database */
+  public static Creation create(final Database source, final String name, final String targetDatabaseName, final boolean ifNotExists) {
     final DatabaseInternal database = (DatabaseInternal) source;
     // ASKED FIRST: WITHOUT IT THE REFUSALS BELOW TELL WHICH DATABASES EXIST
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+
+    if (ifNotExists) {
+      final DatabaseLink existing = existing(database, name, targetDatabaseName);
+      if (existing != null)
+        return new Creation(existing, false);
+    }
 
     final DatabaseInternal served = database.getEmbedded().getWrappedDatabaseInstance();
     if (source.getSchema().getEmbedded().isReplicatedNode() && !served.isReplicated())
@@ -102,15 +122,51 @@ public final class DatabaseLinks {
     if (targetDatabaseName.equals(source.getName()))
       throw new IllegalArgumentException("Database '" + targetDatabaseName + "' cannot have a link to itself");
 
+    // ONE SCHEMA CHANGE: ANOTHER ONE OF THIS DATABASE CANNOT COME BETWEEN THE CHECKS AND THE WRITE
+    return served.recordFileChanges(() -> {
+      if (ifNotExists) {
+        final DatabaseLink existing = existing(database, name, targetDatabaseName);
+        if (existing != null)
+          return new Creation(existing, false);
+      }
+      return new Creation(addLink(database, name, targetDatabaseName), true);
+    });
+  }
+
+  /**
+   * The link {@code name} when it is to {@code targetDatabaseName}, null when there is no link of that name. Refused when it is to another
+   * database, but not before the caller is told, in the words of {@link #create}, that it may not access the one it names.
+   */
+  private static DatabaseLink existing(final DatabaseInternal source, final String name, final String targetDatabaseName) {
+    for (final DatabaseLink link : list(source))
+      if (link.name().equals(name)) {
+        final boolean same = link.database().equals(targetDatabaseName);
+        final Database target = targetOrNull(source, targetDatabaseName);
+        if (target == null ? !same : !canCurrentUserAccess(source, target))
+          throw notAvailableToLink(targetDatabaseName);
+        if (!same)
+          // SAYING NOTHING WOULD LEAVE THE CALLER WITH A LINK TO ANOTHER DATABASE THAN THE ONE IT NAMED
+          throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
+              "Database link '" + name + "' already exists, and links to another database");
+        return link;
+      }
+    return null;
+  }
+
+  /** One answer for a database that is not there and for one the caller may not access. */
+  private static SchemaException notAvailableToLink(final String database) {
+    return new SchemaException("Database '" + database + "' does not exist, or is not open");
+  }
+
+  private static DatabaseLink addLink(final DatabaseInternal source, final String name, final String targetDatabaseName) {
     final JSONObject current = source.getSchema().getExtension(EXTENSION);
     final JSONObject links = current != null ? current.getJSONObject(LINKS) : new JSONObject();
     if (links.has(name))
       throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK, "Database link '" + name + "' already exists");
 
-    // ONE ANSWER FOR A DATABASE THAT IS NOT THERE AND FOR ONE THE CALLER MAY NOT ACCESS
     final Database target = targetOrNull(source, targetDatabaseName);
-    if (target == null || !canCurrentUserAccess(database, target))
-      throw new SchemaException("Database '" + targetDatabaseName + "' does not exist, or is not open");
+    if (target == null || !canCurrentUserAccess(source, target))
+      throw notAvailableToLink(targetDatabaseName);
 
     // A SECOND LINK WOULD GIVE EVERY RECORD OF THAT DATABASE A SECOND RID, AND A QUERY WOULD TAKE IT FOR TWO RECORDS
     for (final String existing : links.keySet())
@@ -141,16 +197,21 @@ public final class DatabaseLinks {
    *
    * @return false when there is no such link
    */
-  public static synchronized boolean drop(final Database source, final String name) {
-    ((DatabaseInternal) source).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
-    final JSONObject current = source.getSchema().getExtension(EXTENSION);
-    if (current == null || !current.getJSONObject(LINKS).has(name))
+  public static boolean drop(final Database source, final String name) {
+    final DatabaseInternal database = (DatabaseInternal) source;
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    if (list(source).stream().noneMatch(link -> link.name().equals(name)))
       return false;
-    final JSONObject link = current.getJSONObject(LINKS).getJSONObject(name);
-    current.getJSONObject(LINKS).remove(name);
-    current.put(DROPPED, current.getJSONObject(DROPPED, new JSONObject()).put(String.valueOf(link.getInt("id")), link.getString("database")));
-    source.getSchema().setExtension(EXTENSION, current);
-    return true;
+    return database.getEmbedded().getWrappedDatabaseInstance().recordFileChanges(() -> {
+      final JSONObject current = source.getSchema().getExtension(EXTENSION);
+      if (current == null || !current.getJSONObject(LINKS).has(name))
+        return false;
+      final JSONObject link = current.getJSONObject(LINKS).getJSONObject(name);
+      current.getJSONObject(LINKS).remove(name);
+      current.put(DROPPED, current.getJSONObject(DROPPED, new JSONObject()).put(String.valueOf(link.getInt("id")), link.getString("database")));
+      source.getSchema().setExtension(EXTENSION, current);
+      return true;
+    });
   }
 
   /** The links of {@code source}, in the order they were created. */
@@ -183,7 +244,7 @@ public final class DatabaseLinks {
     return user == null || user.onDatabase(target) != null;
   }
 
-  private static SecurityDatabaseUser currentUser(final DatabaseInternal source) {
+  static SecurityDatabaseUser currentUser(final DatabaseInternal source) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(source.getDatabasePath());
     return context != null ? context.getCurrentUser() : null;
   }
@@ -228,28 +289,95 @@ public final class DatabaseLinks {
    * predates database links reads one as {@code #link:bucket}, the RID of another record, without any error.
    */
   public static boolean containsLinkedRID(final String json) {
-    for (int start = json.indexOf("\"#"); start > -1; start = json.indexOf("\"#", start + 2)) {
-      int pos = start + 2;
-      int numbers = 0;
-      while (true) {
-        if (numbers == 2 && json.startsWith("-", pos))
-          // A LIGHTWEIGHT EDGE HAS NO POSITION: #link:bucket:-1
+    // MOST TEXTS HOLD NO CANDIDATE, AND ARE NOT READ STRING BY STRING
+    int candidate = nextLinkedRID(json, 0);
+    if (candidate < 0)
+      return false;
+    // A QUOTE CAN BE THE ESCAPED ONE OF A TEXT THAT HOLDS SUCH A STRING: ONLY THE STRINGS ARE TOLD APART FROM THEIR START
+    for (int pos = json.indexOf('"'); pos > -1; pos = json.indexOf('"', pos + 1)) {
+      if (candidate < pos && (candidate = nextLinkedRID(json, pos)) < 0)
+        return false;
+      if (candidate == pos)
+        return true;
+      for (++pos; pos < json.length() && json.charAt(pos) != '"'; ++pos)
+        if (json.charAt(pos) == '\\')
           ++pos;
-        final int from = pos;
-        while (pos < json.length() && json.charAt(pos) >= '0' && json.charAt(pos) <= '9')
-          ++pos;
-        if (pos == from || pos == json.length())
-          break;
-        ++numbers;
-        if (json.charAt(pos) != ':') {
-          if (numbers == 3 && json.charAt(pos) == '"')
-            return true;
-          break;
-        }
-        ++pos;
-      }
     }
     return false;
+  }
+
+  /** The position of the first quote from {@code from} on followed by a linked RID and another quote, or -1. */
+  private static int nextLinkedRID(final String json, final int from) {
+    for (int start = json.indexOf("\"#", from); start > -1; start = json.indexOf("\"#", start + 2)) {
+      final int end = endOfLinkedRID(json, start + 1);
+      if (end > -1 && end < json.length() && json.charAt(end) == '"')
+        return start;
+    }
+    return -1;
+  }
+
+  /**
+   * Whether a value of an answer holds a RID of a linked database: a RID, a record, by its identity, its properties and its endpoints, or
+   * whatever is in a collection, a map or an array. A text never does, whatever it looks like.
+   */
+  public static boolean holdsLinkedRID(final Object value) {
+    return switch (value) {
+      case null -> false;
+      case Document document -> {
+        if (holdsLinkedRID(document.getIdentity()) || document instanceof Edge edge && (holdsLinkedRID(edge.getOut()) || holdsLinkedRID(
+            edge.getIn())))
+          yield true;
+        for (final String name : document.getPropertyNames())
+          if (holdsLinkedRID(document.get(name)))
+            yield true;
+        yield false;
+      }
+      case Identifiable identifiable -> identifiable.getIdentity() != null && RID.linkOf(identifiable.getIdentity().getBucketId()) > 0;
+      case Map<?, ?> map -> {
+        for (final Object item : map.values())
+          if (holdsLinkedRID(item))
+            yield true;
+        yield false;
+      }
+      case Collection<?> collection -> {
+        for (final Object item : collection)
+          if (holdsLinkedRID(item))
+            yield true;
+        yield false;
+      }
+      case Object[] array -> {
+        for (final Object item : array)
+          if (holdsLinkedRID(item))
+            yield true;
+        yield false;
+      }
+      default -> false;
+    };
+  }
+
+  /** Whether {@code text} is, as a whole, the text of a RID of a linked database. */
+  public static boolean isLinkedRID(final String text) {
+    return text.startsWith("#") && endOfLinkedRID(text, 0) == text.length();
+  }
+
+  /** Where the {@code #link:bucket:position} that starts at {@code start}, on the {@code #}, ends, or -1. */
+  private static int endOfLinkedRID(final String text, final int start) {
+    int pos = start + 1;
+    for (int number = 1; ; ++number) {
+      if (number == 3 && text.startsWith("-", pos))
+        // A LIGHTWEIGHT EDGE HAS NO POSITION: #link:bucket:-1
+        ++pos;
+      final int from = pos;
+      while (pos < text.length() && text.charAt(pos) >= '0' && text.charAt(pos) <= '9')
+        ++pos;
+      if (pos == from)
+        return -1;
+      if (number == 3)
+        return pos;
+      if (pos == text.length() || text.charAt(pos) != ':')
+        return -1;
+      ++pos;
+    }
   }
 
   /** The RID, seen from {@code source}, of a record of the database behind the link. */
@@ -327,6 +455,15 @@ public final class DatabaseLinks {
         new LinkedDocument(source, target, rid, content);
   }
 
+  /** The record as it is now, null when it was deleted: to reload one read before, which keeps its content then as a local one does. */
+  public static Record lookupOrNull(final DatabaseInternal source, final RID rid) {
+    try {
+      return lookup(source, rid);
+    } catch (final RecordNotFoundException e) {
+      return null;
+    }
+  }
+
   /** The content of {@code record}, a record of {@code target} seen from {@code source} as {@code rid}, read as the caller. */
   public static LinkedBinary contentOf(final DatabaseInternal source, final DatabaseInternal target, final RID rid, final Record record) {
     final Binary stored = readAsCaller(source, target, () -> {
@@ -340,6 +477,23 @@ public final class DatabaseLinks {
     if (stored == null)
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
     return LinkedBinary.of(stored, source, target, RID.linkOf(rid.getBucketId()));
+  }
+
+  /**
+   * Whether {@code name} can be a type of a linked database: one the caller may read there and that satisfies {@code kind}. A linked database
+   * that is not open cannot be asked, and is not ruled out.
+   */
+  public static boolean canBeLinkedType(final DatabaseInternal source, final String name, final Predicate<DocumentType> kind) {
+    for (final DatabaseLink link : list(source)) {
+      if (!(targetOrNull(source, link.database()) instanceof DatabaseInternal target))
+        return true;
+      if (canCurrentUserAccess(source, target) && readAsCaller(source, target, () -> {
+        final DocumentType type = target.getSchema().getTypeOrNull(name);
+        return type != null && kind.test(type) && SecurityHelper.isReadable(target, type);
+      }))
+        return true;
+    }
+    return false;
   }
 
   /** The error of a graph algorithm that meets a vertex of a linked database: it numbers the vertices of one database only. */
@@ -535,6 +689,9 @@ public final class DatabaseLinks {
       return hasLinks(database) && (target == null || linkTo(database, target) > 0);
     } catch (final DatabaseIsClosedException e) {
       return false;
+    } catch (final DatabaseOperationException e) {
+      // FENCED: IT CANNOT BE ASKED, NOR FOLLOW A LINK. IT IS KEPT OPEN ITSELF, AND KEEPS NO OTHER OPEN
+      return target == null;
     }
   }
 

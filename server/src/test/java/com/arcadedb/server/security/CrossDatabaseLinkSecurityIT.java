@@ -263,7 +263,21 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       final String list = "SELECT name, database FROM schema:databaseLinks";
       assertThat(query("linkboth", PASSWORD, list)).startsWith("200").contains(TARGET);
       assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET).doesNotContain("catalog");
+      assertThat(withoutRequestId(query("linksource", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS catalog TO " + TARGET))).as(
+          "nor by the answer for the one that exists").isEqualTo(withoutRequestId(missing).replace("nope", TARGET));
       assertThat(query("linkboth", PASSWORD, "DROP DATABASE LINK catalog")).startsWith("403");
+
+      // the notes the engine completes the commits with are written by the engine only, whatever the grants
+      final RID[] note = new RID[1];
+      final Database source = getServerDatabase(0, getDatabaseName());
+      source.command("sql", "CREATE DOCUMENT TYPE `DatabaseLinkPending` IF NOT EXISTS").close();
+      source.transaction(() -> note[0] = source.newDocument("DatabaseLinkPending").set("database", "none", "time", 0L, "changes", "").save()
+          .getIdentity());
+      for (final String user : new String[] { "linksource", "root" })
+        for (final String write : new String[] { "INSERT INTO `DatabaseLinkPending` SET database = 'x'", "DELETE FROM `DatabaseLinkPending`",
+            "UPDATE `DatabaseLinkPending` SET changes = 'x'", "UPDATE " + note[0] + " SET changes = 'x'", "DELETE FROM " + note[0] })
+          assertThat(query(user, user.equals("root") ? DEFAULT_PASSWORD_FOR_TESTS : PASSWORD, write)).as(user + ": " + write).startsWith("403");
+      assertThat(source.countType("DatabaseLinkPending", true)).isEqualTo(1);
       // nor whether the link exists, or where it points
       for (final String name : new String[] { TARGET, "nope" })
         for (final String link : new String[] { "catalog", "nope" })

@@ -18,10 +18,14 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.event.BeforeRecordCreateListener;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -565,6 +569,124 @@ class CrossDatabaseTwoSidedEdgesTest {
     } finally {
       onProducts.setCurrentUser(null);
     }
+  }
+
+  /** The engine acts on the notes with its own rights, in both databases: no user writes them, whatever its grants. */
+  @Test
+  void aUserCannotTouchTheNotes() {
+    final RID edge = connect();
+    final DatabaseContext.DatabaseContextTL onOrders = DatabaseContext.INSTANCE.getContext(orders.getDatabasePath());
+    onOrders.setCurrentUser(new OwnDatabaseOnly());
+    try {
+      orders.command("sql", "CREATE DOCUMENT TYPE Notes").close();
+      for (final String sql : new String[] { "ALTER TYPE `DatabaseLinkPending` NAME Mine", "ALTER TYPE `DatabaseLinkPending` ALIASES Mine",
+          "DROP TYPE `DatabaseLinkPending` UNSAFE" })
+        assertThatThrownBy(() -> orders.command("sql", sql).close(), sql).hasStackTraceContaining("is reserved");
+      orders.command("sql", "CREATE BUCKET forged").close();
+      assertThatThrownBy(() -> orders.command("sql", "ALTER TYPE `DatabaseLinkPending` BUCKET +forged").close()).hasStackTraceContaining("is reserved");
+
+      onOrders.setCurrentUser(null);
+      orders.command("sql", "DROP TYPE `DatabaseLinkPending` UNSAFE").close();
+      onOrders.setCurrentUser(new OwnDatabaseOnly());
+      for (final String sql : new String[] { "CREATE DOCUMENT TYPE `DatabaseLinkPending`", "ALTER TYPE Notes ALIASES `DatabaseLinkPending`",
+          "ALTER TYPE Notes NAME `DatabaseLinkPending`" })
+        assertThatThrownBy(() -> orders.command("sql", sql).close(), sql).hasStackTraceContaining("is reserved");
+    } finally {
+      onOrders.setCurrentUser(null);
+    }
+    assertThat(orders.lookupByRID(edge, true)).isNotNull();
+  }
+
+  /** A type made a subtype of the notes is not one of them. */
+  @Test
+  void aSubtypeOfTheNotesIsNotRead() {
+    final RID edge = connect();
+    orders.command("sql", "CREATE DOCUMENT TYPE Forged EXTENDS `DatabaseLinkPending`").close();
+    orders.transaction(() -> orders.newDocument("Forged").set("database", "products", "time", 0L, "changes", "nonsense").save());
+    orders.close();
+    products.close();
+    orders = new DatabaseFactory(ROOT + "/live/orders").open();
+    products = new DatabaseFactory(ROOT + "/live/products").open();
+    assertConnected(orders, products, edge);
+    assertThat(orders.countType("Forged", false)).isEqualTo(1);
+  }
+
+  @Test
+  void aListenerThatRefusesTheNoteRefusesTheCommit() {
+    registerPropertyNames();
+    final BeforeRecordCreateListener refuses = record -> !LinkedCommit.PENDING_TYPE.equals(record.asDocument().getTypeName());
+    orders.getEvents().registerListener(refuses);
+    try {
+      assertThatThrownBy(this::connect).isInstanceOf(RecordVetoedException.class);
+    } finally {
+      orders.getEvents().unregisterListener(refuses);
+    }
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(pointers(products)).isEmpty();
+  }
+
+  @Test
+  void aListenerThatKeepsTheEdgeKeepsTheLinkedVertex() {
+    final RID edge = connect();
+    final BeforeRecordDeleteListener refuses = record -> !(record instanceof Edge);
+    orders.getEvents().registerListener(refuses);
+    try {
+      assertThatThrownBy(() -> products.transaction(() -> bike.asVertex().delete())).isInstanceOf(RecordVetoedException.class);
+    } finally {
+      orders.getEvents().unregisterListener(refuses);
+    }
+    assertThat(products.countType("Product", true)).isEqualTo(1);
+    assertConnected(orders, products, edge);
+  }
+
+  /** A callback runs once the way of the commit is chosen: the first linked change of the transaction cannot come from it. */
+  @Test
+  void aCallbackBeforeTheCommitCannotAddTheFirstLinkedChange() {
+    orders.begin();
+    orders.newVertex("Order").save();
+    ((DatabaseInternal) orders).getTransaction().addBeforeCommitCallbackIfAbsent("test",
+        () -> order.asVertex().newEdge("Contains", linkedBike()));
+    assertThatThrownBy(() -> orders.commit()).isInstanceOf(RuntimeException.class);
+    if (orders.isTransactionActive())
+      orders.rollback();
+    assertThat(orders.countType("Contains", true)).isEqualTo(pointers(products).size()).isZero();
+  }
+
+  /** {@code @in} of an edge of a bidirectional type moves to a linked vertex through its property. */
+  @Test
+  void theDestinationOfAnEdgeCanBecomeALinkedVertex() {
+    final RID[] edge = new RID[1];
+    orders.transaction(() -> edge[0] = order.asVertex().newEdge("Contains", orders.newVertex("Order").save()).getIdentity());
+    orders.transaction(() -> orders.command("sql", "UPDATE Contains SET `@in` = " + linkedBike()).close());
+    orders.transaction(() -> assertThat(values(orders, "sql", "SELECT out('Contains').name[0] AS v FROM Order WHERE name = 'order'")).containsExactly("bike"));
+    assertThat(pointers(products)).hasSize(1);
+    assertThat(orders.countType("Contains", true)).isEqualTo(1);
+  }
+
+  /** The incoming list is rebuilt from the edges of this database, which do not include the ones a linked database stores. */
+  @Test
+  void theRebuildOfAnIncomingListKeepsTheLinkedEdges() {
+    products.transaction(() -> {
+      final MutableVertex other = products.newVertex("Product").set("name", "other").save();
+      for (int i = 0; i < 500; i++)
+        other.newEdge("Has", bike);
+    });
+    final RID edge = connect();
+    final RID[] oldest = new RID[1];
+    products.transaction(() -> {
+      EdgeSegment chunk = (EdgeSegment) products.lookupByRID(((VertexInternal) bike.asVertex()).getInEdgesHeadChunk(), true);
+      while (chunk.getPrevious() != null)
+        chunk = chunk.getPrevious();
+      oldest[0] = chunk.getIdentity();
+    });
+    products.transaction(() -> products.getSchema().getBucketById(oldest[0].getBucketId()).deleteRecord(oldest[0]));
+
+    try (final ResultSet result = products.command("sql", "CHECK DATABASE FIX")) {
+      assertThat(result.next().toJSON().toString()).contains("linked databases");
+    }
+    assertThat(pointers(products)).contains(DatabaseLinks.newRID(products, "sales", edge)).hasSize(501);
+    products.transaction(() -> assertThat(values(products, "cypher", "MATCH (p:Product {name: 'bike'})<-[:Contains]-(o) RETURN o.name AS v"))
+        .containsExactly("order"));
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------

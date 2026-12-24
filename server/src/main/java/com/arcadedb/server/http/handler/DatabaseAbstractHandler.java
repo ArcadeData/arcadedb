@@ -37,6 +37,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.HAReadConsistency;
 import com.arcadedb.server.HAReplicatedDatabase;
+import com.arcadedb.server.UndeclaredLinkedRIDs;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionEndedException;
@@ -136,8 +137,11 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
   /** Checks the answer inside the transaction of the request, so a refused command writes nothing. A streamed one checks each row. */
   private ExecutionResponse executeForClient(final HttpServerExchange exchange, final ServerSecurityUser user, final Database database,
       final JSONObject payload) throws Exception {
-    final ExecutionResponse response = execute(exchange, user, database, payload);
-    if (response != null && response.getResponse() != null && refusesLinkedRIDs(exchange, database)
+    if (!refusesLinkedRIDs(exchange, database))
+      return execute(exchange, user, database, payload);
+
+    final ExecutionResponse response = UndeclaredLinkedRIDs.call(() -> execute(exchange, user, database, payload));
+    if (response != null && response.getResponse() != null
         && DatabaseLinks.containsLinkedRID(response.getResponse()))
       throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
     return response;

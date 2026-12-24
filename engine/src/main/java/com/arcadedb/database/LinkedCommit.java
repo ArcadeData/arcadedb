@@ -24,6 +24,7 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeLinkedList;
@@ -245,6 +246,18 @@ public final class LinkedCommit {
     return database.getEmbedded().getWrappedDatabaseInstance();
   }
 
+  /**
+   * Refuses to a user, whatever its grants, what would let it write the notes: {@link #settle} acts on what they say with the rights of the
+   * engine, in the linked databases too. The engine writes them with no user bound (see {@link #asEngine}). The type cannot be dropped either:
+   * the delete of an edge needs it, and runs where it cannot be created again.
+   *
+   * @param typeName the name a type is about to get, or the type that is about to be changed
+   */
+  public static void checkNotPendingType(final Database database, final String typeName) {
+    if (PENDING_TYPE.equals(typeName) && DatabaseLinks.currentUser((DatabaseInternal) database) != null)
+      throw new SecurityException("Type '" + PENDING_TYPE + "' is reserved: only the engine writes it, to complete the commits over linked databases");
+  }
+
   static void createPendingType(final Database database) {
     if (!database.getSchema().existsType(PENDING_TYPE))
       asEngine((DatabaseInternal) database, () -> {
@@ -345,7 +358,6 @@ public final class LinkedCommit {
       replications.add(replication);
     }
 
-    final List<DatabaseInternal> incomplete = new ArrayList<>(1);
     int entered = 0;
     COMMITS.readLock().lock();
     try {
@@ -353,24 +365,21 @@ public final class LinkedCommit {
         replication.enter();
         ++entered;
       }
-      commit(database, tx, true, incomplete);
+      // WHAT FAILS AFTER THE COMMIT POINT IS SETTLED BY A THREAD OF THE LEADER, NOT BY THIS ONE: SEE settleInterrupted
+      commit(database, tx, true);
     } finally {
       while (entered > 0)
         replications.get(--entered).leave();
       COMMITS.readLock().unlock();
-      for (final DatabaseInternal other : incomplete)
-        settleNow(database, other);
     }
   }
 
   /** Commits {@code tx}, of {@code database}, and what it owes to the linked databases. */
   static Binary commit(final DatabaseInternal database, final TransactionContext tx) {
-    return commit(database, tx, false, null);
+    return commit(database, tx, false);
   }
 
-  /** @param incomplete in a cluster, gets the databases whose changes were not committed after the ones of {@code database} were */
-  private static Binary commit(final DatabaseInternal database, final TransactionContext tx, final boolean replicated,
-      final List<DatabaseInternal> incomplete) {
+  private static Binary commit(final DatabaseInternal database, final TransactionContext tx, final boolean replicated) {
     final int size = tx.getLinkedChanges().size();
     final Map<DatabaseInternal, List<Change>> changes = changesPerDatabase(database, tx);
     final State state = stateOf(database);
@@ -425,11 +434,8 @@ public final class LinkedCommit {
 
       boolean complete = true;
       for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated)) {
+        if (!commitOther(database, other.getKey(), other.getValue(), prepared.remove(other.getKey()), replicated))
           complete = false;
-          if (replicated)
-            incomplete.add(other.getKey());
-        }
       if (complete)
         state.completed(term, notes);
       if (failure != null)
@@ -601,8 +607,9 @@ public final class LinkedCommit {
 
   private static void deleteEdge(final DatabaseInternal database, final RID rid, final RID destination) {
     final Edge edge = edgeInto(database, rid, destination);
-    if (edge != null)
-      edge.delete();
+    if (edge != null && !database.deleteRecordReportingVeto(edge))
+      // AS THE DELETE OF A VERTEX WITH A LOCAL EDGE A LISTENER REFUSES TO DELETE
+      throw RecordVetoedException.ofDelete(edge.getIdentity());
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -621,8 +628,12 @@ public final class LinkedCommit {
       if (change.source() != null)
         append(text, change.source());
     }
-    return database.newDocument(PENDING_TYPE).set(DATABASE, target.getName()).set(TIME, System.currentTimeMillis()).set(CHANGES, text.toString())
-        .save().getIdentity();
+    final MutableDocument note = database.newDocument(PENDING_TYPE).set(DATABASE, target.getName()).set(TIME, System.currentTimeMillis())
+        .set(CHANGES, text.toString());
+    if (!note.saveReportingVeto())
+      // WITHOUT THE NOTE NOTHING COMPLETES THE COMMIT AFTER A CRASH
+      throw RecordVetoedException.ofCreate(PENDING_TYPE);
+    return note.getIdentity();
   }
 
   private static StringBuilder append(final StringBuilder text, final RID rid) {
@@ -709,12 +720,12 @@ public final class LinkedCommit {
    * @return false when a linked database is not open here, or the leadership was lost, and there is more to do
    */
   public static boolean settleInterrupted(final DatabaseInternal database, final long minAgeMs) {
-    if (!database.getSchema().existsType(PENDING_TYPE) || database.countType(PENDING_TYPE, true) == 0)
+    if (!database.getSchema().existsType(PENDING_TYPE) || database.countType(PENDING_TYPE, false) == 0)
       return true;
     final long newest = System.currentTimeMillis() - minAgeMs;
     final Set<String> names = new LinkedHashSet<>();
     inTransaction(database, () -> {
-      for (final Iterator<Record> it = database.iterateType(PENDING_TYPE, true); it.hasNext(); ) {
+      for (final Iterator<Record> it = database.iterateType(PENDING_TYPE, false); it.hasNext(); ) {
         final Document note = it.next().asDocument();
         if (note.getLong(TIME) <= newest)
           names.add(note.getString(DATABASE));
@@ -801,14 +812,13 @@ public final class LinkedCommit {
           return null;
         });
     } else if (!Boolean.TRUE.equals(present)) {
-      if (!fromHolder || present == null)
-        // THE VERTEX WAS DELETED: BY THE COMMIT THAT WAS INTERRUPTED, OR BY ONE THAT CAME BEFORE THE EDGE GOT TO IT
+      // THE VERTEX WAS DELETED: BY THE COMMIT THAT WAS INTERRUPTED, OR BY ANOTHER ONE BEFORE THE POINTER GOT TO IT
+      if (!fromHolder || present == null || !inTransaction(noted.other(),
+          () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source))))
         inTransaction(noted.holder(), () -> {
           deleteEdge(noted.holder(), noted.edge(), destination);
           return null;
         });
-      else
-        inTransaction(noted.other(), () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source)));
     }
   }
 
@@ -816,7 +826,7 @@ public final class LinkedCommit {
     if (!database.getSchema().existsType(PENDING_TYPE))
       return;
     inTransaction(database, () -> {
-      for (final Iterator<Record> it = database.iterateType(PENDING_TYPE, true); it.hasNext(); ) {
+      for (final Iterator<Record> it = database.iterateType(PENDING_TYPE, false); it.hasNext(); ) {
         final Document note = it.next().asDocument();
         if (!other.getName().equals(note.getString(DATABASE)))
           continue;

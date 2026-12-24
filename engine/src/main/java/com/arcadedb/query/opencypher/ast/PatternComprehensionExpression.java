@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.opencypher.DeferredPatternChecks;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.query.opencypher.executor.PatternGraph;
 import com.arcadedb.query.opencypher.LinkedPatterns;
@@ -50,6 +51,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Expression representing a pattern comprehension.
@@ -74,16 +76,20 @@ public class PatternComprehensionExpression implements Expression {
   private final PatternStartSeek startSeek;
   // Whether the pattern is the written one read from its last node, so a path or a list of relationships is handed back the other way round
   private final boolean backwards;
+  // The inline checks of the written pattern that cannot be made while it is walked back, null when there are none
+  private final BooleanExpression deferredChecks;
   // The same comprehension from the last node, for a pattern that starts in a linked database (issue #15819). Built the first time
   private volatile PatternComprehensionExpression fromLastNode;
 
   public PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
       final Expression whereExpression, final Expression mapExpression, final String text) {
-    this(pathVariable, pathPattern, whereExpression, mapExpression, text, false);
+    this(pathVariable, pathPattern, whereExpression, mapExpression, text, false, null);
   }
 
   private PatternComprehensionExpression(final String pathVariable, final PathPattern pathPattern,
-      final Expression whereExpression, final Expression mapExpression, final String text, final boolean backwards) {
+      final Expression whereExpression, final Expression mapExpression, final String text, final boolean backwards,
+      final BooleanExpression deferredChecks) {
+    this.deferredChecks = deferredChecks;
     this.backwards = backwards;
     this.pathVariable = pathVariable;
     this.pathPattern = pathPattern;
@@ -141,10 +147,15 @@ public class PatternComprehensionExpression implements Expression {
   @Override
   public Object evaluate(final Result result, final CommandContext context) {
     if (!backwards && startsInLinkedDatabase(result, context)) {
-      if (fromLastNode == null)
-        fromLastNode = new PatternComprehensionExpression(pathVariable, PatternGraph.reversed(pathPattern), whereExpression, mapExpression, text,
-            true);
-      return fromLastNode.evaluate(result, context);
+      if (fromLastNode == null) {
+        // The checks that read a variable the walk back binds later wait for the whole pattern. When one cannot, the written walk stays
+        final AtomicInteger names = new AtomicInteger();
+        final DeferredPatternChecks checks = DeferredPatternChecks.of(pathPattern, () -> "  dfr" + names.getAndIncrement());
+        fromLastNode = checks == null ? this : new PatternComprehensionExpression(pathVariable, PatternGraph.reversed(checks.pattern()),
+            whereExpression, mapExpression, text, true, checks.predicate());
+      }
+      if (fromLastNode != this)
+        return fromLastNode.evaluate(result, context);
     }
 
     // AN EXPRESSION'S LIST IS ITS VALUE: THE BYTES ARE HELD WHILE IT IS BUILT AND GIVEN BACK WHEN IT IS RETURNED, AS
@@ -187,7 +198,8 @@ public class PatternComprehensionExpression implements Expression {
   }
 
   private List<?> inWrittenOrder(final List<?> relationships) {
-    return backwards ? new ArrayList<>(relationships).reversed() : relationships;
+    // null when the relationship has no variable to bind the list to
+    return backwards && relationships != null ? new ArrayList<>(relationships).reversed() : relationships;
   }
 
   /**
@@ -205,6 +217,8 @@ public class PatternComprehensionExpression implements Expression {
       final List<Object> pathElements, final EdgeIdentityMultiset usedEdges, final Vertex knownStartVertex) {
     if (hopIndex >= pathPattern.getRelationshipCount()) {
       // All hops matched - apply WHERE filter and map expression
+      if (deferredChecks != null && !deferredChecks.evaluate(currentResult, context))
+        return;
       if (whereExpression != null) {
         final Object filterValue = OpenCypherQueryEngine.getExpressionEvaluator().evaluate(whereExpression, currentResult, context);
         if (!Boolean.TRUE.equals(BooleanCoercionExpression.toPredicate(filterValue)))
