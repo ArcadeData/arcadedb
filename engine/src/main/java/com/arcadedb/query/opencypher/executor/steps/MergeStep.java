@@ -73,6 +73,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
@@ -1684,7 +1685,12 @@ public class MergeStep extends AbstractExecutionStep {
 
     final Iterator<Identifiable> cursor;
     try {
-      cursor = bestWholeKey ?
+      // A DOUBLE or a FLOAT is equal to every decimal that narrows to it, each under a key of its own: the keys around it are read as a
+      // prefix is, and the caller keeps the equal ones. A hash index cannot read them, so the scan answers (issue #15849)
+      final boolean lossyDecimalKey = FloatingKeyBound.hasLossyDecimal(bestIndex.getKeyTypes(), propertyValues);
+      if (lossyDecimalKey && !bestIndex.supportsOrderedIterations())
+        return null;
+      cursor = bestWholeKey && !lossyDecimalKey ?
           context.getDatabase().lookupByKey(label, propertyNames, propertyValues) :
           ConsistentKeyLookup.prefixForQuery(context.getDatabase(), bestIndex, propertyValues);
     } catch (final IndexException e) {

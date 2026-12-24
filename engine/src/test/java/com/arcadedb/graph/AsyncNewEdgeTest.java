@@ -445,12 +445,22 @@ class AsyncNewEdgeTest extends TestHelper {
     assertEveryEdgeIsCreated(2, true);
   }
 
+  private Object corruptedRecords() {
+    try (final ResultSet resultSet = database.command("sql", "CHECK DATABASE")) {
+      return resultSet.next().getProperty("corruptedRecords");
+    }
+  }
+
   private void assertEveryEdgeIsCreated(final int workers, final boolean light) {
     final AtomicInteger errors = new AtomicInteger();
+    final AtomicReference<Throwable> firstError = new AtomicReference<>();
     final AtomicInteger created = new AtomicInteger();
     database.async().setParallelLevel(workers);
     database.async().setCommitEvery(COMMIT_EVERY);
-    database.async().onError(e -> errors.incrementAndGet());
+    database.async().onError(e -> {
+      firstError.compareAndSet(null, e);
+      errors.incrementAndGet();
+    });
     for (long id = 0; id < VERTICES; id++)
       database.async().createRecord(database.newVertex("V").set("id", id), record -> {
       });
@@ -467,7 +477,10 @@ class AsyncNewEdgeTest extends TestHelper {
     database.async().waitCompletion();
 
     final String what = workers + " workers, light=" + light;
-    assertThat(errors.get()).as("errors, " + what).isZero();
+    // Issue #15832: the count alone did not say what had failed, nor whether the failure left the database corrupted
+    if (errors.get() > 0)
+      throw new AssertionError(errors.get() + " errors, " + what + ", corruptedRecords=" + corruptedRecords() + ", first error: "
+          + firstError.get(), firstError.get());
     assertThat(created.get()).as("callbacks, " + what).isEqualTo(EDGES);
 
     long out = 0, in = 0;

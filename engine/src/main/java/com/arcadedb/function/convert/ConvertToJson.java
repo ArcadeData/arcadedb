@@ -26,6 +26,8 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit.TextGrowth;
 import com.arcadedb.query.sql.executor.MultiValue;
 
 import java.util.List;
@@ -69,28 +71,32 @@ public class ConvertToJson extends AbstractConvertFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     final StringBuilder json = new StringBuilder();
-    write(args[0], json);
+    final TextGrowth growth = new TextGrowth(context, getName() + "()");
+    write(args[0], json, growth);
+    // The answer is a copy of what was written
+    ExpressionHeapLimit.checkText(context, getName() + "()", json.length());
     return json.toString();
   }
 
-  private static void write(final Object value, final StringBuilder json) {
+  private static void write(final Object value, final StringBuilder json, final TextGrowth growth) {
     switch (value) {
     case null -> json.append("null");
-    case String string -> writeString(string, json);
+    case String string -> writeString(string, json, growth);
     case Boolean bool -> json.append(bool);
     // JSON has no literal for NaN and the infinities: APOC writes them as strings
-    case Double d when !Double.isFinite(d) -> writeString(d.toString(), json);
-    case Float f when !Float.isFinite(f) -> writeString(f.toString(), json);
+    case Double d when !Double.isFinite(d) -> writeString(d.toString(), json, growth);
+    case Float f when !Float.isFinite(f) -> writeString(f.toString(), json, growth);
     case Number number -> json.append(number);
-    case Vertex vertex -> writeNode(vertex, false, json);
-    case Edge edge -> writeRelationship(edge, false, json);
-    case TraversalPath path -> writePath(path, json);
-    case Map<?, ?> map -> writeMap(map, json);
+    case Vertex vertex -> writeNode(vertex, false, json, growth);
+    case Edge edge -> writeRelationship(edge, false, json, growth);
+    case TraversalPath path -> writePath(path, json, growth);
+    case Map<?, ?> map -> writeMap(map, json, growth);
     // A document that is not a graph element (an embedded document, a record of a document type) is its properties
-    case Document document -> writeProperties(document, json);
-    case Identifiable identifiable -> writeString(identifiable.getIdentity().toString(), json);
+    case Document document -> writeProperties(document, json, growth);
+    case Identifiable identifiable -> writeString(identifiable.getIdentity().toString(), json, growth);
     // A BINARY value (what util.compress answers) is the array of its signed bytes, as in APOC
     case byte[] bytes -> {
+      growth.check(json.length() + 5L * bytes.length);
       json.append('[');
       for (int i = 0; i < bytes.length; i++) {
         if (i > 0)
@@ -99,51 +105,53 @@ public class ConvertToJson extends AbstractConvertFunction {
       }
       json.append(']');
     }
-    case Iterable<?> iterable -> writeArray(iterable, json);
+    case Iterable<?> iterable -> writeArray(iterable, json, growth);
     // A list stored as ARRAY_OF_LONGS / ARRAY_OF_DOUBLES is a primitive array: serialized as the JSON array it is, not as the
     // Java identity string "[J@..." (issue #11582)
-    case Object array when MultiValue.isSequenceArray(array) -> writeArray(MultiValue.getMultiValueAsList(array), json);
+    case Object array when MultiValue.isSequenceArray(array) -> writeArray(MultiValue.getMultiValueAsList(array), json, growth);
     // Temporals (a native java.time / java.util.Date value is read as its Cypher type first) and anything else: quoted text
-    default -> writeString(TemporalUtil.convertFromStorage(value).toString(), json);
+    default -> writeString(TemporalUtil.convertFromStorage(value).toString(), json, growth);
     }
   }
 
-  private static void writeArray(final Iterable<?> values, final StringBuilder json) {
+  private static void writeArray(final Iterable<?> values, final StringBuilder json, final TextGrowth growth) {
     json.append('[');
     boolean first = true;
     for (final Object element : values) {
       if (!first)
         json.append(',');
       first = false;
-      write(element, json);
+      write(element, json, growth);
+      growth.check(json.length());
     }
     json.append(']');
   }
 
-  private static void writeMap(final Map<?, ?> map, final StringBuilder json) {
+  private static void writeMap(final Map<?, ?> map, final StringBuilder json, final TextGrowth growth) {
     json.append('{');
     boolean first = true;
     for (final Map.Entry<?, ?> entry : map.entrySet()) {
       if (!first)
         json.append(',');
       first = false;
-      writeString(String.valueOf(entry.getKey()), json);
+      writeString(String.valueOf(entry.getKey()), json, growth);
       json.append(':');
-      write(entry.getValue(), json);
+      write(entry.getValue(), json, growth);
+      growth.check(json.length());
     }
     json.append('}');
   }
 
-  private static void writeProperties(final Document document, final StringBuilder json) {
+  private static void writeProperties(final Document document, final StringBuilder json, final TextGrowth growth) {
     json.append('{');
     boolean first = true;
     for (final String name : document.getPropertyNames()) {
       if (!first)
         json.append(',');
       first = false;
-      writeString(name, json);
+      writeString(name, json, growth);
       json.append(':');
-      write(TemporalUtil.convertFromStorage(document, name), json);
+      write(TemporalUtil.convertFromStorage(document, name), json, growth);
     }
     json.append('}');
   }
@@ -152,69 +160,70 @@ public class ConvertToJson extends AbstractConvertFunction {
    * APOC writes a node standing alone (or in a map or list) as {@code id, type, labels, properties} and a node inside a path
    * as {@code id, type, properties, labels}: the key order of each is kept so the text is the same as APOC's.
    */
-  private static void writeNode(final Vertex vertex, final boolean inPath, final StringBuilder json) {
+  private static void writeNode(final Vertex vertex, final boolean inPath, final StringBuilder json, final TextGrowth growth) {
     json.append("{\"id\":");
-    writeString(vertex.getIdentity().toString(), json);
+    writeString(vertex.getIdentity().toString(), json, growth);
     json.append(",\"type\":\"node\"");
     if (inPath) {
-      writeNodeProperties(vertex, json);
-      writeLabels(vertex, json);
+      writeNodeProperties(vertex, json, growth);
+      writeLabels(vertex, json, growth);
     } else {
-      writeLabels(vertex, json);
-      writeNodeProperties(vertex, json);
+      writeLabels(vertex, json, growth);
+      writeNodeProperties(vertex, json, growth);
     }
     json.append('}');
   }
 
-  private static void writeLabels(final Vertex vertex, final StringBuilder json) {
+  private static void writeLabels(final Vertex vertex, final StringBuilder json, final TextGrowth growth) {
     final List<String> labels = Labels.getLabels(vertex);
     if (labels.isEmpty())
       return;
     json.append(",\"labels\":");
-    writeArray(labels, json);
+    writeArray(labels, json, growth);
   }
 
-  private static void writeNodeProperties(final Document document, final StringBuilder json) {
+  private static void writeNodeProperties(final Document document, final StringBuilder json, final TextGrowth growth) {
     final Set<String> names = document.getPropertyNames();
     if (names.isEmpty())
       return;
     json.append(",\"properties\":");
-    writeProperties(document, json);
+    writeProperties(document, json, growth);
   }
 
   /**
    * A relationship standing alone is {@code id, type, label, start, end, properties}; inside a path it is
    * {@code start, end, id, label, type, properties}, each end node in the matching layout.
    */
-  private static void writeRelationship(final Edge edge, final boolean inPath, final StringBuilder json) {
+  private static void writeRelationship(final Edge edge, final boolean inPath, final StringBuilder json,
+      final TextGrowth growth) {
     if (inPath) {
       json.append('{');
-      writeEnds(edge, true, json);
+      writeEnds(edge, true, json, growth);
       json.append(",\"id\":");
-      writeString(edge.getIdentity().toString(), json);
+      writeString(edge.getIdentity().toString(), json, growth);
       json.append(",\"label\":");
-      writeString(edge.getTypeName(), json);
+      writeString(edge.getTypeName(), json, growth);
       json.append(",\"type\":\"relationship\"");
     } else {
       json.append("{\"id\":");
-      writeString(edge.getIdentity().toString(), json);
+      writeString(edge.getIdentity().toString(), json, growth);
       json.append(",\"type\":\"relationship\",\"label\":");
-      writeString(edge.getTypeName(), json);
+      writeString(edge.getTypeName(), json, growth);
       json.append(',');
-      writeEnds(edge, false, json);
+      writeEnds(edge, false, json, growth);
     }
-    writeNodeProperties(edge, json);
+    writeNodeProperties(edge, json, growth);
     json.append('}');
   }
 
-  private static void writeEnds(final Edge edge, final boolean inPath, final StringBuilder json) {
+  private static void writeEnds(final Edge edge, final boolean inPath, final StringBuilder json, final TextGrowth growth) {
     json.append("\"start\":");
-    writeNode(edge.getOutVertex(), inPath, json);
+    writeNode(edge.getOutVertex(), inPath, json, growth);
     json.append(",\"end\":");
-    writeNode(edge.getInVertex(), inPath, json);
+    writeNode(edge.getInVertex(), inPath, json, growth);
   }
 
-  private static void writePath(final TraversalPath path, final StringBuilder json) {
+  private static void writePath(final TraversalPath path, final StringBuilder json, final TextGrowth growth) {
     json.append('[');
     boolean first = true;
     for (final Object element : path.toAlternatingList()) {
@@ -222,9 +231,9 @@ public class ConvertToJson extends AbstractConvertFunction {
         json.append(',');
       first = false;
       if (element instanceof Edge edge)
-        writeRelationship(edge, true, json);
+        writeRelationship(edge, true, json, growth);
       else
-        writeNode((Vertex) element, true, json);
+        writeNode((Vertex) element, true, json, growth);
     }
     json.append(']');
   }
@@ -234,7 +243,8 @@ public class ConvertToJson extends AbstractConvertFunction {
    * where JSON has one, else the six-character unicode escape with upper-case hex digits), every other character is written as
    * it is.
    */
-  private static void writeString(final String text, final StringBuilder json) {
+  private static void writeString(final String text, final StringBuilder json, final TextGrowth growth) {
+    growth.check((long) json.length() + text.length());
     json.append('"');
     for (int i = 0; i < text.length(); i++) {
       final char c = text.charAt(i);

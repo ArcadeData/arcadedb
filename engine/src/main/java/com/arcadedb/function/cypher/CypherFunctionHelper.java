@@ -44,6 +44,7 @@ import com.arcadedb.query.opencypher.temporal.TemporalMapFields;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
@@ -967,7 +968,7 @@ public final class CypherFunctionHelper {
       String text = str;
       for (final String delimiter : delimiters)
         if (!delimiter.isEmpty())
-          text = replaceLiteral(text, delimiter, "");
+          text = replaceLiteral(text, delimiter, "", null);
       // Cutting the other delimiters out of a text can leave nothing, and the characters of nothing are no piece, as in Neo4j 5:
       // split('aaa', ['','a']) is [], while the empty text itself is the one empty piece, split('', ['']) is [""]
       if (text.isEmpty() && !str.isEmpty())
@@ -1028,11 +1029,13 @@ public final class CypherFunctionHelper {
    * and an occurrence that starts or ends inside a pair, which only a search with a lone surrogate at that end can produce, is not
    * one. The string itself is returned when nothing is replaced.
    */
-  public static String replaceLiteral(final String str, final String search, final String replacement) {
+  public static String replaceLiteral(final String str, final String search, final String replacement,
+      final CommandContext context) {
     if (search.isEmpty()) {
       // Sized in a long and capped: a long text with a long replacement is a size an int cannot hold, which the builder reports
       // when it outgrows its limit and not as a negative capacity here
       final long expected = str.length() + (long) (codePointLength(str) + 1) * replacement.length();
+      ExpressionHeapLimit.checkText(context, "replace()", expected);
       final StringBuilder result = new StringBuilder((int) Math.min(expected, 1 << 20));
       for (int begin = 0; begin < str.length(); ) {
         final int end = begin + Character.charCount(str.codePointAt(begin));
@@ -1045,6 +1048,8 @@ public final class CypherFunctionHelper {
     int at = str.indexOf(search);
     if (at < 0)
       return str;
+
+    checkReplacedLength(str, search, replacement, at, context);
 
     StringBuilder result = null;
     int from = 0;
@@ -1061,6 +1066,30 @@ public final class CypherFunctionHelper {
       at = str.indexOf(search, from);
     }
     return result == null ? str : result.append(str, from, str.length()).toString();
+  }
+
+  /**
+   * Checks the length of the text {@link #replaceLiteral} is about to build. The occurrences are counted only when the answer can
+   * be both longer than the text and large: any other replace pays two comparisons.
+   */
+  private static void checkReplacedLength(final String str, final String search, final String replacement, final int first,
+      final CommandContext context) {
+    final long growth = (long) replacement.length() - search.length();
+    if (growth <= 0 || str.length() + str.length() / search.length() * growth < ExpressionHeapLimit.SMALL_BYTES)
+      return;
+
+    long occurrences = 0;
+    int at = first;
+    while (at >= 0) {
+      final int end = at + search.length();
+      if (splitsSurrogatePair(str, at, end))
+        at = str.indexOf(search, at + 1);
+      else {
+        ++occurrences;
+        at = str.indexOf(search, end);
+      }
+    }
+    ExpressionHeapLimit.checkText(context, "replace()", str.length() + occurrences * growth);
   }
 
   /**
