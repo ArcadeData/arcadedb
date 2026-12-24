@@ -18,8 +18,6 @@
  */
 package com.arcadedb.database;
 
-import com.arcadedb.engine.LocalBucket;
-import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -829,34 +827,9 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    */
   void checkContentIsComplete() {
     final String damage = undecodableContent;
-    if (damage == null)
-      return;
-    // #15897: content that no longer decodes because a concurrent commit changed the record - an EXTERNAL value
-    // rewritten to a fresh slot, the old slot freed, this image still pointing at it - is a conflict the caller can
-    // retry, not corruption. The stored main record differing from the image this record was read as is the proof;
-    // when it still holds that image, the damage is in the stored content itself and stays a SerializationException
-    // the stored image, not a buffer an after-read listener rewrote: comparing the listener's bytes against the
-    // unchanged stored slot would report a concurrent change that never happened
-    final Binary readImage = getStoredBuffer();
-    if (rid != null && readImage != null && !isStoredImage(readImage))
-      throw new ConcurrentModificationException(
-          "Record " + rid + " was changed by a concurrent transaction after it was read: " + damage
-              + ". Please retry the operation");
-    throw new SerializationException("Cannot save the record: " + damage
-        + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
-  }
-
-  private boolean isStoredImage(final Binary readImage) {
-    try {
-      final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
-      return bucket.isStoredRecordContent(rid, readImage.copyOfContent().toByteArray());
-    } catch (final ConcurrentModificationException e) {
-      // the comparison itself found the record changed under it: that is the retry signal, not damage
-      throw e;
-    } catch (final RuntimeException e) {
-      // the comparison could not be made: keep the refusal that names the damage
-      return true;
-    }
+    if (damage != null)
+      throw new SerializationException("Cannot save the record: " + damage
+          + ": saving would erase what could not be read. Restore the record from its source or overwrite its whole content");
   }
 
   protected Object convertValueToSchemaType(final String name, final Object value, final DocumentType type) {

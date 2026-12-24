@@ -69,6 +69,14 @@ The image rides on the buffer, as a `ListenerRewrittenBinary` that carries it, s
 
 Still reading `getBuffer()`: the base image of the stale-read edge-list head merge (`TransactionContext.mergeEdgeListHeads`), which only reads the head prefix a listener leaves alone, and `GraphEngine.indexedImageOf` / `cleanUpBeforePhysicalDelete` (the index and EXTERNAL cleanup of a moved edge, which also copies the listener's properties into the replacement). A new consumer that compares a record with its slot, or cleans up from what the record was stored as, takes `getStoredBuffer()`.
 
+## The main record carries a fingerprint of each EXTERNAL value, and the value keeps its slot (#15897)
+
+An update of an `EXTERNAL` value rewrites the blob in the slot it has in the paired bucket, so its pointer does not change. Every conflict check compares the bytes of the MAIN record (the image read, the slot merge pre-image, the delete), so with the pointer alone a concurrent change of the value was invisible to all of them and silently overwritten. `BinarySerializer` therefore writes the 64-bit hash of the stored blob right after the pointer: the main record differs when the value does.
+
+- **Do not make the pointer change instead** (a new slot per value, the old one freed). A lazily decoded record resolves the value when it is asked for, so a reader holding the older image would follow a slot that is free, or that by then holds the value of another record.
+- The hash is extra bytes, not a new type: every decoder since 26.5.1 finds a property by its offset in the header and skips them, so an older peer reads and rewrites the record. A record without the hash (written before 27.1.1, or by an older peer) takes one at its next write; the change of shape is itself a conflict for whoever read it before.
+- It is taken AFTER the blob is written, because the write pads a small blob, and it is compared on read only while a publication is open (`readExternalPointer`).
+
 ## A record that outgrows its page becomes CHUNKS; the placeholder is what is left of the mechanism that came before
 
 The placeholder - an 8-byte pointer in the record's slot and the content on another page - is the pre-chunk spill mechanism. The chunk chain (#332) took over every case it used to serve except one, and `LocalBucket` has exactly one branch that still writes placeholder pointers: the spill branch of `updateRecordInternal`, when the slot cannot reach `MINIMUM_SPACE_FOR_FIRST_CHUNK` (14 bytes - marker, chunk size, next-chunk pointer, one byte of content).

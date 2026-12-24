@@ -58,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -826,7 +827,7 @@ class ExternalPropertyTest extends TestHelper {
     final List<Object> readBack = loaded.getList("tags");
     assertThat(readBack).containsExactlyElementsOf(tags);
 
-    // Update the list: the external blob is rewritten and the main record's pointer follows it.
+    // Update the list in-place: the external blob is rewritten and the main record's pointer stays valid.
     final List<Object> updated = new ArrayList<>(tags);
     updated.add("appended");
     database.transaction(() -> {
@@ -875,7 +876,7 @@ class ExternalPropertyTest extends TestHelper {
     assertThat(readBack).containsAllEntriesOf(attrs);
     assertThat(readBack.size()).isEqualTo(attrs.size());
 
-    // Mutate one entry; verify the external blob is rewritten and the change survives reopen.
+    // Mutate one entry; verify the external blob is rewritten in place and the change survives reopen.
     database.transaction(() -> {
       final MutableDocument m = database.lookupByRID(saved[0], true).asDocument().modify();
       final Map<String, Object> mutated = new LinkedHashMap<>(m.getMap("attrs"));
@@ -1340,7 +1341,7 @@ class ExternalPropertyTest extends TestHelper {
       final DocumentType type = database.getSchema().getType("Doc");
       final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
       final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
-      assertThat(externalBucket.count()).as("the superseded blob must be freed, not orphaned").isEqualTo(1L);
+      assertThat(externalBucket.count()).as("one blob per value, none orphaned").isEqualTo(1L);
     }
   }
 
@@ -1399,7 +1400,7 @@ class ExternalPropertyTest extends TestHelper {
         assertThat(database.lookupByRID(rid[0], true).asDocument().getString("v")).isEqualTo("new"));
   }
 
-  /** Issue #15897: saving the same EXTERNAL record twice in one transaction frees each superseded blob once. */
+  /** Issue #15897: saving the same EXTERNAL record twice in one transaction leaves one blob. */
   @Test
   @Timeout(30)
   void savingExternalRecordTwiceInOneTransaction() {
@@ -1418,7 +1419,7 @@ class ExternalPropertyTest extends TestHelper {
     final DocumentType type = database.getSchema().getType("Doc");
     final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
     final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
-    assertThat(externalBucket.count()).as("exactly one live blob, superseded ones freed").isEqualTo(1L);
+    assertThat(externalBucket.count()).as("exactly one live blob").isEqualTo(1L);
   }
 
   /** Issue #15897: an update that does not touch the EXTERNAL property keeps its value and its single blob. */
@@ -1441,5 +1442,49 @@ class ExternalPropertyTest extends TestHelper {
     final Integer extBucketId = ((LocalDocumentType) type).getExternalBucketIdFor(rid[0].getBucketId());
     final LocalBucket externalBucket = ((LocalSchema) database.getSchema().getEmbedded()).getBucketById(extBucketId);
     assertThat(externalBucket.count()).isEqualTo(1L);
+  }
+
+  /**
+   * Issue #15897: a reader holding an image older than a concurrent change resolves the EXTERNAL value through the slot that image
+   * names. The slot stays the one of the property, so the reader never gets nothing, nor the value of another record stored in a slot
+   * the change freed.
+   */
+  @Test
+  @Timeout(30)
+  void aReaderOfAnOlderImageNeverReadsTheValueOfAnotherRecord() throws Exception {
+    database.getSchema().createDocumentType("Doc", 1).createProperty("v", Type.STRING).setExternal(true);
+    final RID rid = insertDoc("old");
+
+    database.begin();
+    try {
+      final Document doc = database.lookupByRID(rid, true).asDocument();
+      inOtherThread(() -> {
+        updateDoc(rid, "new");
+        for (int i = 0; i < 10; i++)
+          insertDoc("foreign");
+      });
+      assertThat(doc.getString("v")).isEqualTo("new");
+    } finally {
+      database.rollback();
+    }
+  }
+
+  private RID insertDoc(final String v) {
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", v).save().getIdentity());
+    return rid[0];
+  }
+
+  private void updateDoc(final RID rid, final Object v) {
+    database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("v", v).save());
+  }
+
+  private static void inOtherThread(final Runnable work) throws InterruptedException {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread other = new Thread(work);
+    other.setUncaughtExceptionHandler((t, e) -> failure.set(e));
+    other.start();
+    other.join();
+    assertThat(failure.get()).isNull();
   }
 }

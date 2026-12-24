@@ -3110,60 +3110,6 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * Whether the record at {@code rid} already holds exactly {@code content} (ignoring slot padding), for the
-   * EXTERNAL write path deciding whether a blob needs rewriting (#15897). Read without the READ_RECORD check or
-   * before-read events, like {@link #getRecordForDeleteCleanup(RID)}: the comparison result is handed to no
-   * caller, and a write must not start needing a read grant on the paired bucket.
-   */
-  public boolean hasStoredContent(final RID rid, final byte[] content) {
-    return hasStoredContent(rid, content, false);
-  }
-
-  /**
-   * Whether the record at {@code rid} still holds exactly {@code content} as its main record, following a placeholder
-   * to the content it points to. For telling a concurrent change from damaged stored content (#15897): a record whose
-   * EXTERNAL slot was freed by a concurrent commit no longer decodes through the pointer its stale image holds, and
-   * the stored main record differing from that image is what proves the change was concurrent. Read without the
-   * READ_RECORD check or before-read events, like {@link #hasStoredContent(RID, byte[])}.
-   */
-  public boolean isStoredRecordContent(final RID rid, final byte[] content) {
-    try {
-      // the COMMITTED image, not this transaction's: a transaction that holds the main record's page from an
-      // earlier write reads its own older image there, which still matches the read image after a concurrent
-      // commit changed the record - and the classification would call an ordinary conflict corruption. The
-      // transaction's own uncommitted writes are not in the committed image, so they cannot manufacture a
-      // difference either: when only this transaction wrote, the committed image is still the read image
-      final Binary committed = getRecordFromCommittedPage(rid);
-      if (committed != null)
-        return contentEquals(committed, content);
-      // no committed image: a record this transaction created and has not committed yet is judged by its own
-      // image, the only one there is
-      return hasStoredContent(rid, content, true);
-    } catch (final RecordNotFoundException e) {
-      // the record itself is gone: it does not hold the content it was read as
-      return false;
-    }
-  }
-
-  private boolean hasStoredContent(final RID rid, final byte[] content, final boolean readPlaceHolderContent) {
-    final Binary stored = getRecordInternal(rid, readPlaceHolderContent, false);
-    return stored != null && contentEquals(stored, content);
-  }
-
-  private static boolean contentEquals(final Binary stored, final byte[] content) {
-    final byte[] bytes = stored.copyOfContent().toByteArray();
-    if (bytes.length < content.length)
-      return false;
-    for (int i = 0; i < content.length; i++)
-      if (bytes[i] != content[i])
-        return false;
-    for (int i = content.length; i < bytes.length; i++)
-      if (bytes[i] != 0)
-        return false;
-    return true;
-  }
-
-  /**
    * @param fireEvents {@code false} to read the content a placeholder points to: the before-read events are about the
    *                   record the caller asked for, under the RID it knows, and already ran for it. Firing them again for
    *                   the internal position of its content notified a listener twice, the second time with a RID no
@@ -5334,22 +5280,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   private boolean updateRecordInternal(final Record record, final RID rid, final boolean updatePlaceholderContent,
                                        final boolean discardRecordAfter) {
-    return updateRecordInternal(record, rid, updatePlaceholderContent, discardRecordAfter, null);
-  }
-
-  private boolean updateRecordInternal(final Record record, final RID rid, final boolean updatePlaceholderContent,
-                                       final boolean discardRecordAfter, final Binary preSerialized) {
     // the content behind a placeholder pointer is rewritten by the update that already reached the point
     if (!updatePlaceholderContent)
       FailPoints.hit(FailPoints.BUCKET_UPDATE_RECORD);
     if (namesNoSlot(rid.getPosition()))
       throw new IllegalArgumentException("Cannot update a record with invalid RID");
 
-    // Serializing is not side-effect free: an EXTERNAL property allocates its new blob and frees the superseded
-    // one inside serialize (#15897), so the placeholder recursion below must reuse the buffer the outer call
-    // already serialized instead of serializing the record a second time - the second pass would still find the
-    // pre-update external RID in the record buffer and free the same slot twice.
-    final Binary buffer = preSerialized != null ? preSerialized : database.getSerializer().serialize(database, record);
+    final Binary buffer = database.getSerializer().serialize(database, record);
 
     // A CONTENT record stores its size NEGATED, so a body shorter than MINIMUM_RECORD_SIZE would write a -1..-4 that
     // the marker namespace already owns, and one of exactly MINIMUM_RECORD_SIZE would write the -5 BOUNDARY every
@@ -5445,7 +5382,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           throw new ConcurrentModificationException(
                   "Record " + rid + " was modified by a concurrent transaction. Please retry the operation");
 
-        if (updateRecordInternal(record, placeHolderContentRID, true, discardRecordAfter, buffer.copyOfContent())) {
+        if (updateRecordInternal(record, placeHolderContentRID, true, discardRecordAfter)) {
           // UPDATE PLACEHOLDER CONTENT, THE PLACEHOLDER POINTER STAY THE SAME. Nothing was written to THIS page, so
           // it is left exactly as this transaction found it - no poisoning (#6129): the content record's page is the
           // one that changed, and the nested call tracked or poisoned that one on its own. Poisoning here used to
@@ -5794,10 +5731,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
             final int bytesWritten = page.writeNumber(pointerPositionInPage, RECORD_PLACEHOLDER_POINTER);
 
-            // the already-serialized buffer, not the record: serializing again would find the pre-update
-            // EXTERNAL pointer still in the record buffer and retract the slot the outer serialization
-            // already freed (#15897), the same double-free the placeholder recursion above avoids
-            final RID realRID = createRecordInternal(buffer.copyOfContent(), true);
+            final RID realRID = createRecordInternal(record, true, false);
             page.writeLong(pointerPositionInPage + bytesWritten, realRID.getPosition());
 
             if (LogManager.instance().isLoggable(this, Level.FINE))

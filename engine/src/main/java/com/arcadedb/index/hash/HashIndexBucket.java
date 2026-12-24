@@ -1786,7 +1786,7 @@ public class HashIndexBucket extends PaginatedComponent {
     return murmurHash64(data, 0, data.length);
   }
 
-  static long murmurHash64(final byte[] data, final int offset, final int length) {
+  public static long murmurHash64(final byte[] data, final int offset, final int length) {
     long h = 0xcafebabe_deadbeefL;
     final int nblocks = length / 8;
 
