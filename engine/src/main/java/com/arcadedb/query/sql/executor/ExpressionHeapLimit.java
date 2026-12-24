@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.utility.LongRangeList;
 
+import java.lang.reflect.Array;
 import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -189,7 +190,7 @@ public final class ExpressionHeapLimit {
     if (value instanceof byte[] bytes)
       return 5L * bytes.length;
     if (value != null && value.getClass().isArray())
-      return 12L * java.lang.reflect.Array.getLength(value);
+      return 12L * Array.getLength(value);
     // A number, a boolean, a link, a date
     return 8L;
   }

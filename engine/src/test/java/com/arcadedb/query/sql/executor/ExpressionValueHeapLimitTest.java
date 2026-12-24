@@ -150,6 +150,52 @@ class ExpressionValueHeapLimitTest extends TestHelper {
     assertRefused("sql", "SELECT $l40.asString()" + query);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "RETURN size(coll.insert(range(1, 100000), 0, 1)) AS n",
+      "RETURN size(coll.insertAll(range(1, 60000), 0, range(1, 60000))) AS n",
+      "RETURN size(map.flatten(reduce(m = {a: 1}, i IN range(1, 40) | {l: m, r: m}))) AS n",
+      "WITH text.lpad('', 10000000, 'a') AS s RETURN size(convert.toJson([s, s, s, s])) AS n"
+  })
+  void openCypherFunctionsRefuseAnAnswerLargerThanTheLimits(final String query) {
+    assertRefused("opencypher", query);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT :text.replace('a', :piece) AS n",
+      "SELECT :texts.join(:piece) AS n",
+      "SELECT [:text + '1', :text + '2', :text + '3', :text + '4', :text + '5', :text + '6', :text + '7', :text + '8'] AS n",
+      "SELECT :values || :values AS n",
+      "SELECT :values + :values AS n",
+      "SELECT {'a': :text + '1', 'b': :text + '2', 'c': :text + '3', 'd': :text + '4', 'e': :text + '5', 'f': :text + '6', 'g': :text + '7', 'h': :text + '8'} AS n"
+  })
+  void sqlRefusesAValueLargerThanTheLimits(final String query) {
+    final List<String> texts = new ArrayList<>();
+    for (int i = 0; i < 50_000; i++)
+      texts.add("x");
+    final List<Integer> values = new ArrayList<>();
+    for (int i = 0; i < 60_000; i++)
+      values.add(i);
+    final Map<String, Object> parameters = Map.of("text", "a".repeat(5_000_000), "piece", "b".repeat(1000), "texts", texts,
+        "values", values);
+
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("sql", query, parameters)) {
+        rs.next();
+      }
+    }).as(query).hasStackTraceContaining(HeapLimitExceededException.class.getSimpleName());
+  }
+
+  @Test
+  void sqlUpdateRefusesAnAppendLargerThanTheLimits() {
+    database.command("sql", "CREATE DOCUMENT TYPE Holder");
+    database.transaction(() -> database.newDocument("Holder").set("text", "a".repeat(1_000_000)).save());
+    for (int i = 0; i < 4; i++)
+      database.transaction(() -> database.command("sql", "UPDATE Holder SET text += text"));
+    assertRefused("sql", "UPDATE Holder SET text += text + text");
+  }
+
   @Test
   void theLengthOfOneTextIsBoundedWithoutABudget() {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0L);

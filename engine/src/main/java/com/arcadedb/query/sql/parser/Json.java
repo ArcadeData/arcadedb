@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
@@ -87,6 +88,7 @@ public class Json extends SimpleNode {
       doc.put(name, value);
     }
 
+    ExpressionHeapLimit.checkLiteral(context, "map literal", doc.values());
     return doc;
   }
 
@@ -101,6 +103,7 @@ public class Json extends SimpleNode {
       doc.put(name, value);
     }
 
+    ExpressionHeapLimit.checkLiteral(context, "map literal", doc.values());
     return doc;
   }
 

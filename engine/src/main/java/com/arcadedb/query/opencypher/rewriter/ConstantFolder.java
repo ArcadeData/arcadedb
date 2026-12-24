@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.rewriter;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.serializer.BinaryComparator;
+
 import java.util.Collection;
 
 /**

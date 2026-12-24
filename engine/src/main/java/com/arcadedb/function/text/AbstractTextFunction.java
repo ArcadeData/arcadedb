@@ -18,8 +18,6 @@
  */
 package com.arcadedb.function.text;
 
-import java.util.regex.Matcher;
-import java.util.function.Predicate;
 import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
@@ -31,6 +29,8 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.utility.TimeBoundRegex;
 
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 

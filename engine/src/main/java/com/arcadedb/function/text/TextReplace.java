@@ -20,7 +20,6 @@ package com.arcadedb.function.text;
 
 import com.arcadedb.query.sql.executor.CommandContext;
 
-
 /**
  * text.replace(string, regex, replacement) - Replace every match of a regular expression, as {@code apoc.text.replace} does
  * ({@code String.replaceAll}): the replacement refers to groups as {@code $1} or {@code ${name}}, and a null argument answers null
