@@ -43,6 +43,7 @@ import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.json.JSONArray;
@@ -79,9 +80,10 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   private              OutputStreamWriter writer;
   protected final      JSONObject         sharedJson = new JSONObject();
   /**
-   * The vertices written to the file, by RID (issue #14636), or {@code null} when an edge is not asked for its vertices: no vertex
-   * type is exported (the edges alone are what was asked for), or {@code includeRecords} names the records itself. Filled by the
-   * walk of the vertices, which ends before the walk of the edges starts.
+   * The vertices written to the file, by RID (issue #14636), or {@code null} when the edges alone are what was asked for: no vertex
+   * type is exported, or {@code includeRecords} names no vertex ({@link #namesAVertex}). Filled by the walk of the vertices, which ends
+   * before the walk of the edges starts. Kept when {@code includeRecords} names a vertex too: an edge named without one of its
+   * vertices made a file the importer refuses, like the edge of a vertex type a filter left out (issue #15117).
    */
   private              RidSet             exportedVertices;
 
@@ -174,8 +176,11 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           .setPrecisionAwareTemporals(true);
 
       // The vertices come first and an edge is written only when both of its vertices are in the file: a commit between the two
-      // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636)
-      exportedVertices = !vertexTypes.isEmpty() && settings.includeRecords == null ? new RidSet() : null;
+      // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636). The same
+      // holds for an edge includeRecords names without one of its vertices (issue #15117)
+      exportedVertices = !vertexTypes.isEmpty() && (settings.includeRecords == null || namesAVertex(settings.includeRecords)) ?
+          new RidSet() :
+          null;
 
       exportVertices(vertexTypes, graphSerializer);
       exportDocuments(documentTypes, graphSerializer);
@@ -252,8 +257,9 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   /**
    * Whether both vertices of {@code edge} are in the file, which the importer needs to load the edge (issue #14636). An edge with
    * a vertex the walk of the vertices did not write was created after that walk: it is left out and counted in
-   * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. Always true when no walk of the
-   * vertices recorded them ({@link #exportedVertices}).
+   * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. The same goes for an edge
+   * {@code includeRecords} names without one of its vertices (issue #15117). Always true when no walk of the vertices recorded
+   * them ({@link #exportedVertices}).
    */
   private boolean hasBothVertices(final Edge edge) {
     if (exportedVertices == null)
@@ -267,6 +273,27 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
     context.skippedEdges.incrementAndGet();
     LogManager.instance().log(this, Level.FINE, "Edge of type '%s' from %s to %s left out of the export: a vertex of it is not in the file",
         null, edge.getTypeName(), out, in);
+    return false;
+  }
+
+  /**
+   * Whether {@code includeRecords} names a record of a vertex bucket. When it names none, the edges it names are the edges alone, as an
+   * export of the edge types alone is, and are written without asking for their vertices. Decided from the request rather than from
+   * the vertices the walk wrote: a named vertex that is no longer there writes no line, and its edges must still be left out.
+   */
+  private boolean namesAVertex(final Set<String> includeRecords) {
+    final Schema schema = database.getSchema();
+    for (final String record : includeRecords) {
+      final int bucketId;
+      try {
+        bucketId = new RID(record).getBucketId();
+      } catch (final IllegalArgumentException e) {
+        // NOT A RID: IT NAMES NO RECORD, SO NO VERTEX EITHER
+        continue;
+      }
+      if (schema.getTypeByBucketId(bucketId) instanceof LocalVertexType)
+        return true;
+    }
     return false;
   }
 

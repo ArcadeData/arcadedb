@@ -67,6 +67,14 @@ public class ComponentFile {
    * well, which is what lets a writer decide "dropped" and "closed" from one consistent pair of reads.
    */
   protected volatile boolean dropped;
+  /**
+   * What the file holds may no longer be what was committed, so no page may be read from it (issue #15839): set by
+   * {@link PageManager#deleteFile} before it purges the pages not flushed yet, ahead of the drop, and by the drop itself. Never cleared.
+   * <p>
+   * Apart from {@link #dropped}, which also lets the flush discard the pages of the file: between the purge and the drop the file is not
+   * dropped yet, and it stays so when the drop is refused (its fsync failed), so what is written to it then must still reach it.
+   */
+  private volatile boolean retired;
 
   public ComponentFile() {
     this.mode = MODE.READ_ONLY;
@@ -129,7 +137,20 @@ public class ComponentFile {
    */
   void markDropped() {
     // BEFORE close(), never after: see the field's note (issue #7363).
+    retired = true;
     dropped = true;
+  }
+
+  /** Says the pages of this file are about to be purged: no page may be read from it any more. See the {@code retired} field. */
+  void markRetired() {
+    retired = true;
+  }
+
+  /**
+   * @return {@code true} once the pages of this file were purged ahead of its drop, or the drop started. See the {@code retired} field.
+   */
+  public boolean isRetired() {
+    return retired;
   }
 
   /**

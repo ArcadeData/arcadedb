@@ -27,6 +27,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
@@ -62,13 +63,16 @@ public final class CypherValues {
    * #9303): writing 0.0 over a stored -0.0 changes what the record holds ({@code 1/v} flips sign), so calling them equal
    * would silently drop the write (issue #9618). The same goes for the numeric kind: an INTEGER 1 and a FLOAT 1.0 are two
    * values in Cypher ({@code n.x / 2} is 0 for one and 0.5 for the other), so a write that changes the kind is a write
-   * (issue #12981); only the widths of one kind are told as one value.
+   * (issue #12981); only the widths of one kind are told as one value. Two decimals are compared exactly: read as doubles, those that
+   * differ past the 17th digit were one value, and the write of the second over the first was dropped (issue #15826).
    */
   public static boolean equalValues(final Object a, final Object b) {
     if (a == null)
       return b == null;
     if (a.equals(b))
       return true;
+    if (a instanceof BigDecimal decimalA && b instanceof BigDecimal decimalB)
+      return decimalA.compareTo(decimalB) == 0;
     if (a instanceof Number numberA && b instanceof Number numberB && isWholeKind(numberA) == isWholeKind(numberB))
       return numberA.longValue() == numberB.longValue()
           && Double.compare(numberA.doubleValue(), numberB.doubleValue()) == 0;

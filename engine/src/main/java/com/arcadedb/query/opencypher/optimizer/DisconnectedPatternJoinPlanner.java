@@ -19,7 +19,6 @@
 package com.arcadedb.query.opencypher.optimizer;
 
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
@@ -31,6 +30,7 @@ import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EquiJoinKey;
@@ -825,13 +825,8 @@ final class DisconnectedPatternJoinPlanner {
   }
 
   private TypeIndex typeIndex(final String indexName) {
-    try {
-      final Index index = database.getSchema().getIndexByName(indexName);
-      return index instanceof TypeIndex typeIndex ? typeIndex : null;
-    } catch (final RuntimeException e) {
-      // Dropped since the statistics were collected: no seek to plan on it
-      return null;
-    }
+    // null when dropped since the statistics were collected: no seek to plan on it
+    return SchemaIndexes.findByName(database.getSchema(), indexName) instanceof TypeIndex typeIndex ? typeIndex : null;
   }
 
   private Set<String> variablesRead(final BooleanExpression expression) {

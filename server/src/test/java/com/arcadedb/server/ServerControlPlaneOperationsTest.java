@@ -70,6 +70,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -1213,6 +1216,57 @@ class ServerControlPlaneOperationsTest {
       assertThat(server("list databases").body).as("nothing is left behind").doesNotContain("notziptarget12405");
       Files.deleteIfExists(fake);
       Files.deleteIfExists(archive);
+    }
+
+    // Regression: #14829
+    // An archive that passes the content checks of the restore but does not open as a database (here: no dictionary file) was
+    // swapped into place and failed only at its first open, after the swap: the directory stayed under the database's name and
+    // aborted the next start of the server, and with overwrite the database it replaced was already gone.
+    @Test
+    void anArchiveThatDoesNotOpenIsRefusedBeforeAnythingIsReplaced() throws Exception {
+      final Path archive = backUpAs(uniqueName("complete"));
+      final String cutName = uniqueName("nodictionary");
+      final Path cut = archive.resolveSibling(cutName);
+      int dictionaries = 0;
+      try (final ZipFile in = new ZipFile(archive.toFile()); final ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(cut))) {
+        for (final ZipEntry entry : Collections.list(in.entries())) {
+          if (entry.getName().endsWith(".dict")) {
+            ++dictionaries;
+            continue;
+          }
+          out.putNextEntry(new ZipEntry(entry.getName()));
+          in.getInputStream(entry).transferTo(out);
+          out.closeEntry();
+        }
+      }
+      assertThat(dictionaries).as("the fixture left the dictionary file out").isEqualTo(1);
+
+      final File databases = new File(getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
+      try {
+        final Response fresh = server("restore backup " + getDatabaseName() + " " + cutName + " as unopenable14829");
+        assertThat(fresh.status).as(fresh.body).isEqualTo(400);
+        assertThat(label(fresh)).contains("Invalid backup archive");
+        assertThat(fresh.body).as("refused for the reason the open gave, not for another").contains("Dictionary file not found");
+        assertThat(new File(databases, "unopenable14829")).as("no directory is left under the database's name").doesNotExist();
+
+        assertThat(server("create database kept14829").status).isEqualTo(200);
+        final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl("/api/v1/server")).toURL().openConnection();
+        final Response replacing = post(connection,
+            new JSONObject().put("command", "restore backup " + getDatabaseName() + " " + cutName + " as kept14829").put("overwrite", true));
+        assertThat(replacing.status).as(replacing.body).isEqualTo(400);
+        assertThat(label(replacing)).contains("Invalid backup archive");
+        assertThat(replacing.body).contains("Dictionary file not found");
+        assertThat(getServer(0).existsDatabase("kept14829")).as("the database the restore would have replaced is still there").isTrue();
+        assertThat(getServer(0).getDatabaseForOperator("kept14829").isOpen()).isTrue();
+
+        assertThat(databases.list()).as("no temporary directory of the restore is left behind")
+            .noneMatch(name -> name.contains("restore-tmp-") || name.contains(".restore-"));
+      } finally {
+        server("drop database kept14829");
+        FileUtils.deleteRecursively(new File(databases, "unopenable14829"));
+        Files.deleteIfExists(cut);
+        Files.deleteIfExists(archive);
+      }
     }
 
     @Test
