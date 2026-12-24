@@ -19,6 +19,7 @@
 package com.arcadedb.server;
 
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
+import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.server.ServerControlPlane.OperationInProgressException;
 import com.arcadedb.server.backup.BackupCoordinator;
 import org.junit.jupiter.api.Test;
@@ -161,6 +162,87 @@ class OpenDatabaseWhileClosingIT extends BaseGraphServerTest {
     } finally {
       controlPlane.dropDatabase(waiting);
       controlPlane.dropDatabase(other);
+    }
+  }
+
+  /**
+   * A backup takes its slot first and opens the database afterwards, and an import, an export and another open work through the
+   * instance or bring it up as well: none of them takes the database away, so none of them may refuse or delay an open.
+   */
+  @Test
+  void anOpenIsNotRefusedByAnOperationThatDoesNotTakeTheDatabaseAway() {
+    final ServerControlPlane controlPlane = new ServerControlPlane(getServer(0));
+    final BackupCoordinator coordinator = getServer(0).getBackupCoordinator();
+    final String name = "openclosebackup";
+    controlPlane.createDatabase(name);
+    try {
+      for (final Operation running : List.of(Operation.BACKUP, Operation.IMPORT, Operation.EXPORT, Operation.OPEN)) {
+        controlPlane.closeDatabase(name);
+
+        assertThat(coordinator.begin(name, running)).as("the slot was free").isNull();
+        try {
+          controlPlane.openDatabase(name);
+          assertThat(getServer(0).getRegisteredDatabase(name).isOpen()).as("opened beside %s", running.phrase()).isTrue();
+          assertThat(coordinator.isInProgress(name, running)).as("%s kept its slot", running.phrase()).isTrue();
+        } finally {
+          coordinator.end(name, running);
+        }
+        assertThat(coordinator.isInProgress(name)).as("the open released its own slot").isFalse();
+      }
+    } finally {
+      controlPlane.dropDatabase(name);
+    }
+  }
+
+  /** An operation refused because an open is running is told so, not that a close is. */
+  @Test
+  void anOperationRefusedByAnOpenNamesTheOpen() {
+    final ServerControlPlane controlPlane = new ServerControlPlane(getServer(0));
+    final BackupCoordinator coordinator = getServer(0).getBackupCoordinator();
+    final String name = "openclosenamed";
+    controlPlane.createDatabase(name);
+    try {
+      assertThat(coordinator.begin(name, Operation.OPEN)).isNull();
+      try {
+        assertThatThrownBy(() -> controlPlane.closeDatabase(name)).isInstanceOf(OperationInProgressException.class)
+            .hasMessageContaining("an open of it is already in progress");
+      } finally {
+        coordinator.end(name, Operation.OPEN);
+      }
+    } finally {
+      controlPlane.dropDatabase(name);
+    }
+  }
+
+  /**
+   * The HA plugin replaces the handle of every registered database with one over the same instance: a close that races it finds
+   * another handle registered, whose instance is the one it closed, and must deregister it all the same.
+   */
+  @Test
+  void theCloseDeregistersAnotherHandleOfTheInstanceItClosed() {
+    final ServerControlPlane controlPlane = new ServerControlPlane(getServer(0));
+    final ArcadeDBServer server = getServer(0);
+    final String name = "openclosewrapped";
+    controlPlane.createDatabase(name);
+    try {
+      final ServerDatabase closed = server.getDatabaseForOperator(name);
+      server.markClosedByCommand(name);
+      server.setDatabaseWrapper(db -> db);
+      try {
+        server.rewrapDatabases();
+      } finally {
+        server.setDatabaseWrapper(null);
+      }
+      assertThat(server.getRegisteredDatabase(name)).isNotSameAs(closed);
+      closed.getEmbedded().close();
+
+      server.removeClosedDatabase(name, closed);
+
+      assertThat(server.getRegisteredDatabase(name)).as("no closed instance is left registered").isNull();
+      assertThatThrownBy(() -> server.getDatabaseForClient(name)).as("and the name stays closed to the clients")
+          .isInstanceOf(DatabaseNotAvailableException.class);
+    } finally {
+      controlPlane.dropDatabase(name);
     }
   }
 

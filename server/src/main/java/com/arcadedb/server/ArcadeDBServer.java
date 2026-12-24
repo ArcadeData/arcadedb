@@ -2354,7 +2354,8 @@ public class ArcadeDBServer {
    * Only that instance (issue #15060). The command closes it outside the lock, so an operator's step that resolved the name once
    * the close had released the files opened them again and registered a new instance before this runs. That one is open and
    * serves the name, as it would had the step come after the command, and it is left registered and unmarked: deregistering it
-   * left it open and holding the files with nothing serving it, and the name refused to every client as closed.
+   * left it open and holding the files with nothing serving it, and the name refused to every client as closed. Another handle
+   * that is not open is deregistered like {@code closed}: {@link #rewrapDatabases()} replaces the handle of the same instance.
    */
   public void removeClosedDatabase(final String databaseName, final ServerDatabase closed) {
     removeDatabase(databaseName, closed);
@@ -2425,9 +2426,9 @@ public class ArcadeDBServer {
   }
 
   /**
-   * @param closedInstance the instance a {@code close database} command closed, whose mark is kept and which alone is
-   *                       deregistered, or {@code null} for a drop or a deregistration, which ends the mark and removes whatever
-   *                       is registered
+   * @param closedInstance the instance a {@code close database} command closed, whose mark is kept and which is deregistered
+   *                       unless another one that is open has taken its place, or {@code null} for a drop or a deregistration,
+   *                       which ends the mark and removes whatever is registered
    */
   private void removeDatabase(final String databaseName, final ServerDatabase closedInstance) {
     final boolean keepClosedByCommandMark = closedInstance != null;
@@ -2435,8 +2436,8 @@ public class ArcadeDBServer {
     synchronized (databasesLock) {
       if (keepClosedByCommandMark) {
         final ServerDatabase registered = databases.get(databaseName);
-        // REOPENED SINCE THE CLOSE (#15060): THE OPEN CLEARED THE MARK WHEN IT REGISTERED ITS INSTANCE, AND BOTH STAY
-        if (registered != null && registered != closedInstance)
+        // Reopened since the close (#15060): the open cleared the mark when it registered its instance, and both stay
+        if (registered != null && registered != closedInstance && registered.isOpen())
           return;
       }
 

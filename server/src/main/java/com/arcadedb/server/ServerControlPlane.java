@@ -1274,41 +1274,46 @@ public class ServerControlPlane {
   /**
    * Opens {@code databaseName}, or does nothing when it is open.
    * <p>
-   * A database that is not open is opened under the maintenance slot of its close (issue #15060). {@link #closeDatabase} closes
+   * A database that is not open is opened under the maintenance slot of its name (issue #15060). {@link #closeDatabase} closes
    * the instance outside the registry lock, and must: the close waits for every operation running through the instance, with no
    * bound, and the Raft apply thread takes that lock. So an open that ran while the close was unwinding found the registered
    * instance closed, opened the directory a second time and was refused by the engine with "Found active instance of database
    * ... already in use", an HTTP 500. Under the slot the open waits for a close, a drop or a restore in progress to end, up to
    * {@link #OPEN_WAIT_MS}, and only then is refused with the {@link OperationInProgressException} those answer (409 over HTTP).
    * <p>
-   * The slot is the one of this database, so the open of another database is never held up, and two opens of one closed
-   * database queue on it: the second finds the database open. It is taken as {@link Operation#CLOSE} because an open changes the
-   * instance that serves the name, as a close does, and so conflicts with the same operations; one refused while an open holds
-   * the slot (a few milliseconds, longer when the open recovers the WAL) is told a close is in progress.
+   * Only those three hold it up. {@link Operation#OPEN} runs beside a backup, an import, an export and another open of the same
+   * database, which work through the instance and may be about to open it themselves, and the slot is the one of this database,
+   * so the open of another is never delayed.
    * <p>
-   * A database that is open returns before the slot is asked for, so a backup or an export running through it never delays or
-   * refuses its open. One that a close is about to close is still open at that point: the open is answered first and the close
-   * closes it next, an order the caller of the two cannot tell from the other.
+   * A database that is open returns before the slot is asked for. One that a close is about to close is still open at that
+   * point: the open is answered first and the close closes it next, an order the caller of the two cannot tell from the other.
    *
    * @throws OperationInProgressException when a close, a drop or a restore of the same database is still running after the wait
    */
   public void openDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
 
-    final ServerDatabase registered = server.getRegisteredDatabase(databaseName);
-    if (registered != null && registered.isOpen())
+    if (isRegisteredAndOpen(databaseName))
       return;
 
     final BackupCoordinator coordinator = server.getBackupCoordinator();
-    final Operation running = coordinator.begin(databaseName, Operation.CLOSE, OPEN_WAIT_MS);
-    if (running != null)
-      throw new OperationInProgressException(
-          "Cannot open database '" + databaseName + "': " + running.phrase() + " of it is already in progress");
+    final Operation running = coordinator.begin(databaseName, Operation.OPEN, OPEN_WAIT_MS);
+    if (running != null) {
+      // Opened meanwhile by the operation that holds the slot: a restore opens the target it is about to replace
+      if (isRegisteredAndOpen(databaseName))
+        return;
+      throw new OperationInProgressException(refusal(Operation.OPEN, databaseName, running));
+    }
     try {
       server.getDatabaseForOperator(databaseName);
     } finally {
-      coordinator.end(databaseName, Operation.CLOSE);
+      coordinator.end(databaseName, Operation.OPEN);
     }
+  }
+
+  private boolean isRegisteredAndOpen(final String databaseName) {
+    final ServerDatabase registered = server.getRegisteredDatabase(databaseName);
+    return registered != null && registered.isOpen();
   }
 
   /**
