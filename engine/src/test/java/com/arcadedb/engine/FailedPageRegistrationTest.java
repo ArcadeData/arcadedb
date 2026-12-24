@@ -157,6 +157,42 @@ class FailedPageRegistrationTest extends TestHelper {
     assertThat(flush.getCachedPageFromMutablePageInQueue(broken)).isNotNull();
   }
 
+  /** The index holds the newest copy of a page: the failure of an older one must be known there, whichever of the two comes first. */
+  @Test
+  void theFailureOfAnOlderCopyIsKnownUntilANewerOneIsWritten() throws Exception {
+    createFlushThread();
+    final PageId pageId = pageBeyondTheEnd(0);
+    final MutablePage oldest = page(pageId, 1);
+    final MutablePage newer = page(pageId, 2);
+    final MutablePage newest = page(pageId, 3);
+    final AtomicInteger writes = new AtomicInteger();
+    PageManager.setPageWriteFaultInjector(id -> {
+      if (pageId.equals(id) && writes.incrementAndGet() == 1)
+        throw new IOException("simulated disk failure");
+    });
+    flush.testHookBeforeAFailedFlushIsKept = () -> {
+      throw new InternalError("simulated failure of the registration");
+    };
+    flush.pageIndex.put(oldest);
+    flush.offerBatch(new PagesToFlush(List.of(oldest)), false);
+    flush.pageIndex.put(newer);
+    assertThat(flush.pageIndex.hasMissingFromFileOf(database)).isFalse();
+
+    flush.flushPagesFromQueueToDisk(null, 100L);
+    assertThat(flush.pageIndex.hasMissingFromFileOf(database)).as("a newer copy was indexed before the failure").isTrue();
+
+    flush.pageIndex.put(newest);
+    assertThat(flush.pageIndex.hasMissingFromFileOf(database)).as("a newer copy is indexed after the failure").isTrue();
+    final MutablePage last = page(pageId, 4);
+    flush.pageIndex.putAll(List.of(last));
+    assertThat(flush.pageIndex.hasMissingFromFileOf(database)).as("the same, for a whole batch").isTrue();
+
+    flush.offerBatch(new PagesToFlush(List.of(last)), false);
+    flush.flushPagesFromQueueToDisk(null, 100L);
+    assertThat(flush.pageIndex.hasMissingFromFileOf(database)).as("a newer image is in the file").isFalse();
+    assertThat(flush.pageIndex.isEmpty()).isTrue();
+  }
+
   /** The rest of the batch is on disk, so a snapshot would hold half a transaction. */
   @Test
   void aSnapshotIsRefusedOverAPageNeitherWrittenNorRegistered() throws Exception {

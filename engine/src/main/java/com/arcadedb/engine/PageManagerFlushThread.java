@@ -1963,7 +1963,9 @@ public class PageManagerFlushThread extends Thread {
       if (failedFlushPages.get(page.getPageId()) == page)
         // Failed after the copy was recorded: the retry owns it, and nothing would ever take it out of the index
         return true;
-      page.markKeptUnwritten();
+      // Also on the copy itself, for the replay, which has taken it out of the index and puts it back
+      page.markMissingFromFile();
+      pageIndex.markMissingFromFile(page.getPageId());
       return false;
     }
   }

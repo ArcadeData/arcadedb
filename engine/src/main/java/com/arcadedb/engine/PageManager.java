@@ -1164,7 +1164,7 @@ public class PageManager extends LockContext {
                   null, database.getName());
             }
 
-            if (thread.pageIndex.hasKeptUnwrittenOf(database))
+            if (thread.pageIndex.hasMissingFromFileOf(database))
               // FATAL (#15919), UNLIKE A BATCH STILL QUEUED: NOTHING WILL WRITE THIS PAGE, AND THE REST OF ITS TRANSACTION IS ON
               // DISK, SO THE WINDOW WOULD HOLD HALF OF IT
               throw new PageSnapshotException("Cannot open a snapshot of database '" + database.getName()
