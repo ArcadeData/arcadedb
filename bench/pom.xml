@@ -40,7 +40,7 @@
              jar shades them, so nothing else in the build moves. The Meterian scan reads the Maven reactor from the
              root pom, so it reports these findings for the bench even though the harness ships in no distribution. -->
         <netty.version>4.2.22.Final</netty.version>
-        <reactor-core.version>3.9.0</reactor-core.version>
+        <reactor-core.version>3.9.1</reactor-core.version>
     </properties>
 
     <dependencyManagement>
