@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
+import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.parser.FunctionCall;
@@ -526,6 +527,36 @@ public final class CorrelatedSubQueryCache {
     @Override
     public RunningQuery getRunningQuery() {
       return outer.getRunningQuery();
+    }
+
+    /** Decides which threads scan, not what the subquery answers, so it neither escapes nor is recorded (issue #15917). */
+    @Override
+    public boolean isUnderEnclosingRow() {
+      return outer.isUnderEnclosingRow();
+    }
+
+    /** As {@link #isUnderEnclosingRow()} (issue #15917). */
+    @Override
+    public boolean holdsEnclosingRow() {
+      return outer.holdsEnclosingRow();
+    }
+
+    /** The same for every row of the outer query, so it neither escapes nor is recorded. */
+    @Override
+    public boolean isReadOnly() {
+      return outer.isReadOnly();
+    }
+
+    /** The views the outer query pinned, the same for every row of it, so it neither escapes nor is recorded. */
+    @Override
+    public GraphViewPins getGraphViewPins() {
+      return outer.getGraphViewPins();
+    }
+
+    /** The same for every row of the outer query, so it neither escapes nor is recorded. */
+    @Override
+    public int getScriptCallerTransactionLevels() {
+      return outer.getScriptCallerTransactionLevels();
     }
 
     @Override
