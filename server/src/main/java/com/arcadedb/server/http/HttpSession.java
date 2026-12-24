@@ -294,7 +294,7 @@ public class HttpSession implements QuerySession {
   private boolean rollbackIfActive(final boolean atShutdown) {
     try {
       if (transaction != null && transaction.isActive()) {
-        if (carrier == Thread.currentThread())
+        if (Thread.currentThread().equals(carrier))
           transaction.rollback();
         else {
           final Runnable owed = transaction.rollbackTakingOwedCallbacks();
