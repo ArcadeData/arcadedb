@@ -4925,7 +4925,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (bucketId < 0 || allowedRIDs == null || allowedRIDs.isEmpty() || allowedRIDs instanceof PredicateRidSet)
       return allowedRIDs;
     final float maxSelectivity = Math.max(0f, Math.min(1f, getDatabase().getConfiguration().getValueAsFloat(selectivitySetting)));
-    final int availableVectors = Math.min(ordinalToVectorId.length, vectorIndex().size());
+    final int availableVectors = Math.min(ordinalToVectorId().length, vectorIndex().size());
     final int cap = Math.max(rows, (int) (availableVectors * maxSelectivity));
 
     // COUNTED FIRST: A LIST WHOSE EVERY MEMBER IS IN THIS BUCKET (A TYPE WITH ONE BUCKET, THE COMMON CASE) IS USED AS IT IS, AND A COPY
@@ -5010,13 +5010,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * pool so its scratch state survives across queries (issue #5413). A walk {@code bitsFilter} or the guard stopped halfway
    * leaves the searcher mid-search, so it is discarded rather than handed to the next query (issue #9896).
    */
-  private SearchResult walkGraph(final VectorFloat<?> queryVectorFloat, final ScoreFunction.ExactScoreFunction scoreFunction,
-      final int k, final int beam, final Bits bitsFilter) {
+  private SearchResult walkGraph(final ImmutableGraphIndex pooledGraph, final VectorFloat<?> queryVectorFloat,
+      final ScoreFunction.ExactScoreFunction scoreFunction, final int k, final int beam, final Bits bitsFilter) {
     final GraphSearcherPool pool = searchCaches.getSearcherPool();
     final long poolEpoch = searcherPoolEpoch();
-    // Pin the graph reference: a concurrent rebuild may swap the volatile field, and borrow/release must agree on which
-    // graph the searcher belongs to.
-    final ImmutableGraphIndex pooledGraph = graphIndex;
     final GraphSearcher searcher = pool.borrow(pooledGraph, poolEpoch);
     boolean walked = false;
     try {
@@ -5343,7 +5340,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    *
    * @param fromMemory the graph the search could answer from memory when it started, or null if it could not
    */
-  private void failIfFileRetired(final ImmutableGraphIndex fromMemory) {
+  void failIfFileRetired(final ImmutableGraphIndex fromMemory) {
     if (fromMemory != null && fromMemory == graphIndex && locationsMaterialized && locationLoadIncomplete == null)
       return;
     final int fileId = getFileId();
@@ -5463,7 +5460,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         if (scansWithoutGraph())
           return exactScan.scanWithoutGraph(queryVector, k, allowedRIDs, guard);
 
-        if (graphIndex == null || vectorIndex().size() == 0) {
+        // Pin the graph reference: a concurrent rebuild may swap the volatile field, and borrow/release must agree on which
+        // graph the searcher belongs to.
+        final ImmutableGraphIndex pooledGraph = getGraphIndex();
+        if (pooledGraph == null || vectorIndex().size() == 0) {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
           // uncommitted rows are such results too (issue #7378): an empty index written to inside one transaction
           // has nothing anywhere else.
@@ -5484,7 +5484,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // by a graph rebuild; reading it more than once would risk pairing an ordinal mapped through
         // a different array than the one captured by the vectors snapshot, returning RIDs scored
         // against the wrong vector (issue #4581).
-        final int[] ordinalMap = this.ordinalToVectorId;
+        final int[] ordinalMap = ordinalToVectorId();
 
         final RandomAccessVectorValues vectors = scorers.searchVectorValues(ordinalMap);
         // Scores every candidate of this search, whichever plan it takes: a BINARY index on its one-bit codes, so the
@@ -5505,7 +5505,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // exactly the same nodes. What is actually left unreached at that point is whatever the graph cannot walk to, and
         // the only thing that finds it is the brute-force scan below - which is already there, already gated on the
         // shortfall, and now starts from the rows the graph did find instead of from nothing.
-        final int beam = searchBeam(k, efSearch, graphIndex.size());
+        final int beam = searchBeam(k, efSearch, pooledGraph.size());
 
         // Issue #6502 pre-filter plan: below VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY (see its javadoc for why the
         // graph walk gets more expensive, not less, as the allow-list narrows), score the allow-list directly via
@@ -5522,7 +5522,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // (issue #10921)
         SearchResult searchResult;
         try {
-          searchResult = walkGraph(queryVectorFloat, walkScore, k, beam,
+          searchResult = walkGraph(pooledGraph, queryVectorFloat, walkScore, k, beam,
               walkFilter(allowedRIDs, ordinalMap, overlay, guard, beam, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY));
         } catch (final LiveVectorBitsFilter.SelectiveWalkException e) {
           final PreFilterPlan listed = exactScan.preFilterPlan(allowedRIDs, ordinalMap,
@@ -5530,7 +5530,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           if (listed != null)
             return exactScan.answerByPreFilter(listed, scorer, k, ordinalMap, overlay, guard);
           // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
-          searchResult = walkGraph(queryVectorFloat, walkScore, k, beam,
+          searchResult = walkGraph(pooledGraph, queryVectorFloat, walkScore, k, beam,
               new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard));
         }
 
@@ -5538,7 +5538,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         LogManager.instance()
             .log(this, Level.FINE, "GraphSearcher returned %d nodes, graphSize=%d, vectorsSize=%d, ordinalToVectorIdLength=%d",
-                searchResult.getNodes().length, graphIndex.size(), vectors.size(), ordinalMap.length);
+                searchResult.getNodes().length, pooledGraph.size(), vectors.size(), ordinalMap.length);
 
         // Extract RIDs and scores from search results using ordinal mapping
         final List<Pair<RID, Float>> results = new ArrayList<>(k);
@@ -5977,6 +5977,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int requestedK,
       final int efSearch, final int rerankOversample, final Set<RID> allowList, final WorkGuard guard) {
     checkIsValid();
+    return approximateSearch(queryVector, requestedK, efSearch, rerankOversample, allowList, guard);
+  }
+
+  /** The PQ search of {@link #findNeighborsFromVectorApproximate(float[], int, int, int, Set, WorkGuard)}. */
+  private List<Pair<RID, Float>> approximateSearch(final float[] queryVector, final int requestedK, final int efSearch,
+      final int rerankOversample, final Set<RID> allowList, final WorkGuard guard) {
     if (rerankOversample < 0)
       throw new IllegalArgumentException("rerankOversample must be >= 0, got " + rerankOversample);
     final boolean rerank = rerankOversample > 0;
@@ -6056,7 +6062,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         if (scansWithoutGraph())
           return exactScan.scanWithoutGraph(queryVector, k, allowedRIDs, guard);
 
-        if (graphIndex == null || vectorIndex().size() == 0) {
+        if (getGraphIndex() == null || vectorIndex().size() == 0) {
           // No graph yet - still return delta-only results if available.
           //
           // Scored exactly, and deliberately not through mergeWithDeltaScanApproximate (issue #6559 item 2): there
@@ -6103,8 +6109,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // between two of them and pair an ordinal's RID with a vector from a different mapping (issue #4581). The
         // guard has to check that same array for the same reason - checking one snapshot and walking another says
         // nothing.
-        final ImmutableGraphIndex pinnedGraph      = graphIndex;
-        final int[]               pinnedOrdinalMap = this.ordinalToVectorId;
+        final ImmutableGraphIndex pinnedGraph      = getGraphIndex();
+        final int[]               pinnedOrdinalMap = ordinalToVectorId();
         final VectorProductQuantization.PQCodes             pinnedCodes      = productQuantization.pqCodesFor(pinnedOrdinalMap);
         final PQVectors           pinnedPq         = pinnedCodes != null ? pinnedCodes.codes() : null;
         // The codes are one per ordinal of the map they are bound to; the graph's id space is asked as well, since a graph
@@ -9811,7 +9817,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * renumbering compaction translated it, {@code null} otherwise: such a map holds -1 entries and is not sorted, so it cannot be
    * binary searched (issue #9241).
    */
-  private static boolean ordinalMapHolds(final int[] ordinalMap, final OrdinalLookup lookup, final int vectorId) {
+  static boolean ordinalMapHolds(final int[] ordinalMap, final OrdinalLookup lookup, final int vectorId) {
     return (lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId)) >= 0;
   }
 
