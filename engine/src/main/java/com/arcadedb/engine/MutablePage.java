@@ -98,6 +98,9 @@ public class MutablePage extends BasePage implements TrackableContent {
   // flight), so it checks the flag under the page's I/O lock and skips the write: written after the synchronous image, it
   // would revert the page on disk. Volatile because it is written by the committer and read by the flush thread.
   private volatile     boolean supersededOnDisk           = false;
+  // #15919: set when this copy could be neither written nor registered as a failed flush, so it stays in the flush index with
+  // nothing left to write it. A flag, since recording it anywhere else could fail for the same reason, a starved heap.
+  private volatile     boolean keptUnwritten              = false;
   // #9483: whether EVERY write this transaction made to the page was a hole-free one (see beginPackedWrite), so the
   // commit may skip the proof that the page has no hole. Same single-owner contract as the fields above. The sticky
   // flag is the dangerous direction, which is why it is opt-IN: a write is presumed to be able to leave a hole until its
@@ -431,6 +434,15 @@ public class MutablePage extends BasePage implements TrackableContent {
 
   boolean isSupersededOnDisk() {
     return supersededOnDisk;
+  }
+
+  /** #15919: no write of this copy is to come, although it is still indexed as pending. */
+  void markKeptUnwritten() {
+    this.keptUnwritten = true;
+  }
+
+  boolean isKeptUnwritten() {
+    return keptUnwritten;
   }
 
   public void updateMetadata() {

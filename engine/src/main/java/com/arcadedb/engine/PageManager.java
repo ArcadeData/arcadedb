@@ -1164,6 +1164,13 @@ public class PageManager extends LockContext {
                   null, database.getName());
             }
 
+            if (thread.pageIndex.hasKeptUnwrittenOf(database))
+              // FATAL (#15919), UNLIKE A BATCH STILL QUEUED: NOTHING WILL WRITE THIS PAGE, AND THE REST OF ITS TRANSACTION IS ON
+              // DISK, SO THE WINDOW WOULD HOLD HALF OF IT
+              throw new PageSnapshotException("Cannot open a snapshot of database '" + database.getName()
+                  + "': a committed page could be neither written nor kept for a retry (see the errors logged before)",
+                  PageSnapshotException.Reason.FLUSH_TIMEOUT);
+
             // LIST THE FILES AND PUBLISH THE WINDOW AS ONE ATOMIC STEP AGAINST FileManager.dropFile. Without this a
             // file dropped in the gap - which index compaction can do at any moment, taking no database lock - would
             // be physically deleted, because deferFileDrop only protects windows that are already published, and the

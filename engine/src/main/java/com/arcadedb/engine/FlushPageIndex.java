@@ -327,6 +327,19 @@ class FlushPageIndex {
   }
 
   /**
+   * Whether one of the pending pages of the database will never be written (issue #15919). It walks the index, but only when the
+   * database still has pending pages: its caller asks after a drain, which normally leaves none.
+   */
+  boolean hasKeptUnwrittenOf(final BasicDatabase database) {
+    if (!hasPendingOf(database))
+      return false;
+    for (final MutablePage page : pages.values())
+      if (page.isKeptUnwritten() && page.getPageId().getDatabase() == database)
+        return true;
+    return false;
+  }
+
+  /**
    * Whether a per-database counter is still held for this database: {@code true} between its first pending page and
    * the {@link #removeAllOfDatabase} of its close or drop. Exists so the regression test of issue #6133 can prove a
    * clean close forgets the database instead of pinning it as a map key forever.

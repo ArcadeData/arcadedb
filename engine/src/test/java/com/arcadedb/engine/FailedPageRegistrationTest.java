@@ -18,9 +18,11 @@
  */
 package com.arcadedb.engine;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.PageManagerFlushThread.PagesToFlush;
+import com.arcadedb.exception.PageSnapshotException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -135,6 +137,58 @@ class FailedPageRegistrationTest extends TestHelper {
   @Test
   void aPageTheReplayCanNeitherWriteNorRegisterStaysReadable() throws Exception {
     theReplayKeepsThePageItCannotWrite(new IllegalArgumentException("simulated failure"), true);
+  }
+
+  /** The registration can fail after the copy is recorded: the retry owns the page then, and an index entry would never go away. */
+  @Test
+  void aPageRecordedByARegistrationThatThenFailsLeavesTheIndex() throws Exception {
+    final PageId broken = queueABrokenPageAndAnotherOne(new IOException("simulated disk failure"), false);
+    final MutablePage page = flush.pageIndex.get(broken);
+    flush.testHookBeforeAFailedFlushIsKept = () -> {
+      flush.testHookBeforeAFailedFlushIsKept = null;
+      flush.registerFailedFlush(page);
+      throw new InternalError("simulated failure after the page was recorded");
+    };
+
+    flush.flushPagesFromQueueToDisk(null, 100L);
+
+    assertThat(flush.getFailedFlushPageCount()).isEqualTo(1);
+    assertThat(flush.pageIndex.isEmpty()).as("the page is waiting for its retry, not pending").isTrue();
+    assertThat(flush.getCachedPageFromMutablePageInQueue(broken)).isNotNull();
+  }
+
+  /** The rest of the batch is on disk, so a snapshot would hold half a transaction. */
+  @Test
+  void aSnapshotIsRefusedOverAPageNeitherWrittenNorRegistered() throws Exception {
+    createFlushThread();
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final PageManager pageManager = db.getPageManager();
+    final PageManagerFlushThread databaseFlush = pageManager.getFlushThread();
+    final PageId pageId = pageBeyondTheEnd(0);
+    final Object timeout = db.getConfiguration().getValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
+    db.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, 200L);
+    PageManager.setPageWriteFaultInjector(id -> {
+      if (pageId.equals(id))
+        throw new IOException("simulated disk failure");
+    });
+    databaseFlush.testHookBeforeAFailedFlushIsKept = () -> {
+      throw new InternalError("simulated failure of the registration");
+    };
+    try {
+      pageManager.writePages(List.of(page(pageId, 1)), true);
+
+      assertThatThrownBy(() -> pageManager.openSnapshot(db).close()).isInstanceOf(PageSnapshotException.class)
+          .extracting(e -> ((PageSnapshotException) e).getReason()).isEqualTo(PageSnapshotException.Reason.FLUSH_TIMEOUT);
+      assertThat(pageManager.isSnapshotWindowOpen(db)).isFalse();
+      assertThat(pageManager.isPageFlushingSuspended(db)).isFalse();
+    } finally {
+      databaseFlush.testHookBeforeAFailedFlushIsKept = null;
+      PageManager.setPageWriteFaultInjector(null);
+      // Written now, or the close would wait for it
+      pageManager.materializePendingFlushOfPage(db, pageId);
+      db.getConfiguration().setValue(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT, timeout);
+    }
+    pageManager.openSnapshot(db).close();
   }
 
   private void theReplayKeepsThePageItCannotWrite(final Throwable failure, final boolean registrationFails) throws Exception {

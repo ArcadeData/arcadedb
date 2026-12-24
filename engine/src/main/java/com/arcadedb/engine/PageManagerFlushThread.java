@@ -1960,6 +1960,10 @@ public class PageManagerFlushThread extends Thread {
       registerFailedFlush(page);
       return true;
     } catch (final Throwable registration) {
+      if (failedFlushPages.get(page.getPageId()) == page)
+        // Failed after the copy was recorded: the retry owns it, and nothing would ever take it out of the index
+        return true;
+      page.markKeptUnwritten();
       return false;
     }
   }
