@@ -40,6 +40,7 @@ import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
@@ -56,6 +57,7 @@ import com.arcadedb.query.opencypher.executor.RowIdLookup;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -188,6 +190,12 @@ public class MatchNodeStep extends AbstractExecutionStep {
   /** Context variable the plan sets to TRUE for a read-only statement; the scan hash below is only ever built for one. */
   public static final String READ_ONLY_STATEMENT_KEY = "cypherReadOnlyStatement";
   /**
+   * Context variable the plan sets to the {@link CypherStatement} it runs, space-prefixed so that no variable of a query can read or
+   * shadow it: what the statement writes decides how an index range is read, see {@link StatementPropertyWrites}.
+   */
+  public static final String STATEMENT_KEY = " cypherStatement";
+  private final StatementPropertyWrites propertyWrites;
+  /**
    * Upper bound on the records a transient scan hash may hold, so it cannot outweigh the scans it replaces. Each
    * concurrent query, and each unindexed chained MATCH step in it, holds its own hash (tens of MB at the cap).
    */
@@ -247,6 +255,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     this.lookup = new MultiTypeNodeLookup(context, "MatchNodeStep");
     this.variable = variable;
     this.pattern = pattern;
+    this.propertyWrites = new StatementPropertyWrites(context);
     this.idSeek = idSeek;
     this.evaluator = new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance()));
     this.dynamicIdExpression = whereFilter != null ? findIdValueExpression(whereFilter) : null;
@@ -985,7 +994,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       @SuppressWarnings("unchecked") final Iterator<Identifiable> labelled =
           (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels,
               pattern.isLabelDisjunction());
-      return labelled;
+      return lookup.trackScan(labelled);
     }
 
     // No label specified - iterate ALL vertex types, which is the same rule with nothing to satisfy.
@@ -1000,7 +1009,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
     @SuppressWarnings("unchecked") final Iterator<Identifiable> everyVertex =
         (Iterator<Identifiable>) (Object) Labels.iterateMatchingVertices(context.getDatabase(), labels, false);
-    return everyVertex;
+    return lookup.trackScan(everyVertex);
   }
 
   /**
@@ -1086,7 +1095,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     usedPartitionBucket = bucketName;
     @SuppressWarnings("unchecked")
     final Iterator<Identifiable> iter = (Iterator<Identifiable>) (Object) context.getDatabase().iterateBucket(bucketName);
-    return iter;
+    return lookup.trackScan(iter);
   }
 
   private Iterator<Identifiable> tryFindAndUseIndex(final DocumentType type, final String label,
@@ -1173,14 +1182,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
       final Object[] propertyValues) {
     final TypeIndex index = choice.index();
     if (choice.wholeKey()) {
-      usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
-      return lookup.lookupByKey(index, label, propertyNames, propertyValues);
+      final Iterator<Identifiable> found = lookup.lookupByKey(index, label, propertyNames, propertyValues);
+      // Only a lookup that answered is reported: a null leaves the scan in charge
+      if (found != null)
+        usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
+      return found;
     }
-    // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed
-    final Iterator<Identifiable> seek = MultiTypeNodeLookup.hasLossyDecimalKey(index, propertyValues) ?
+    // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed unless the
+    // statement writes a column of the index, bound or not
+    final boolean readWhole = propertyWrites.writesAColumnOf(index);
+    final Iterator<Identifiable> seek = FloatingKeyBound.hasLossyDecimal(index.getKeyTypes(), propertyValues) ?
         lookup.rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), false) :
-        lookup.prefixSeek(index, label, propertyValues);
+            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), readWhole) :
+        lookup.prefixSeek(index, label, propertyValues, readWhole);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
           + String.join(", ", propertyNames);
@@ -1330,8 +1344,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (polymorphicIndexes == null || indexesResolvedForType != type) {
       indexesResolvedForType = type;
       // A filtered snapshot, not the live view of the schema map: an index being created or dropped by a concurrent DDL has no
-      // type yet, or is invalid, and is not a candidate (issue #8918)
-      polymorphicIndexes = TypeIndex.filterReadyForQueries(type.getAllIndexes(true));
+      // type yet, or is invalid, and is not a candidate (issue #8918). Nor is a key index on the last attempt of a statement whose
+      // index kept going away (issue #15397)
+      polymorphicIndexes = WithoutKeyIndexes.filterReadyForQueries(type.getAllIndexes(true));
     }
     return polymorphicIndexes;
   }

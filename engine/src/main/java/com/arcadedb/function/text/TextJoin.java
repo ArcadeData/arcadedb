@@ -20,6 +20,7 @@ package com.arcadedb.function.text;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 
 import java.util.List;
 import java.util.StringJoiner;
@@ -61,7 +62,15 @@ public class TextJoin extends AbstractTextFunction {
     if (list == null)
       throw new IllegalArgumentException("text.join() first argument must be a list");
 
-    final StringJoiner joined = new StringJoiner(requireString(args[1]));
+    final String delimiter = requireString(args[1]);
+    // Only strings are counted: any other element is refused below
+    long length = (long) delimiter.length() * list.size();
+    for (final Object item : list)
+      if (item instanceof String text)
+        length += text.length();
+    ExpressionHeapLimit.checkText(context, getName() + "()", length);
+
+    final StringJoiner joined = new StringJoiner(delimiter);
     // An element that is not a STRING is a type mismatch, as Neo4j refuses it (issue #13812); a null one is written as null
     for (final Object item : list)
       joined.add(String.valueOf(requireString(item)));

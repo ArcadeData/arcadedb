@@ -88,11 +88,18 @@ final class VectorDeltaBuffer {
   }
 
   /**
-   * Appends the entries the buffer does not already hold. <b>The caller must hold {@link LSMVectorIndex#lock}'s write lock.</b>
+   * Appends the entries the buffer does not already hold and whose vector is still the record's. <b>The caller must hold
+   * {@link LSMVectorIndex#lock}'s write lock.</b>
    * <p>
    * The membership test is made against the buffer as it stands NOW, not only against a snapshot taken before the
    * unlocked read that produced {@code entries}: a concurrent {@code put()} could have queued one of these ids
    * meanwhile, and queuing it twice would score the same vector twice in every delta scan (issue #6772).
+   * <p>
+   * So is the liveness test (issue #15782): a re-embed or a delete that committed after the read has tombstoned the id and
+   * dropped what the buffer held for the record, and queuing the entry would put the superseded payload back. The delta scan
+   * skips it only while the location index remembers the tombstone, which the next rebuild forgets when it publishes the ids
+   * its pages call live. Live rather than not tombstoned, for the same reason and because an aborted commit forgets the ids it
+   * was given without a tombstone.
    *
    * @return how many entries were actually added
    */
@@ -106,9 +113,10 @@ final class VectorDeltaBuffer {
     for (final DeltaVectorEntry entry : deltaVectors)
       queued.add(entry.vectorId);
 
+    final VectorLocationIndex locations = index.vectorIndex();
     int added = 0;
     for (final DeltaVectorEntry entry : entries)
-      if (queued.add(entry.vectorId)) {
+      if (locations.isLocationOf(entry.vectorId, entry.rid) && queued.add(entry.vectorId)) {
         queueDeltaEntry(entry);
         added++;
       }
@@ -123,7 +131,7 @@ final class VectorDeltaBuffer {
    * <p>
    * The single door in, and the single place the budget is applied. It was briefly two - a {@code
    * retainDeltaPayload()} consulted by {@code put()}/{@code putBatch()} before constructing the entry, plus this
-   * counting the result - and the split had a hole in it (PR #7360 review): {@link LSMVectorIndex#readDeltaEntriesFor} builds
+   * counting the result - and the split had a hole in it (PR #7360 review): {@link VectorGraphLoader#readDeltaEntriesFor} builds
    * entries with full payloads for the two paths that RE-QUEUE vectors rather than write them, the stale prefix's
    * gap ({@link LSMVectorIndex#reuseStalePrefixGraph}) and the unreachable-ordinal re-queue, and neither went past the gate. The
    * gap is "everything written since the persisted graph was built", which on a session reopened after an

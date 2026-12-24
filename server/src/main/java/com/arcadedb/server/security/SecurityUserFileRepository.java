@@ -25,10 +25,19 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import com.google.gson.Strictness;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -274,9 +283,14 @@ public class SecurityUserFileRepository {
    * for a missing or empty file: an empty list then. A reload on a running server (issue #10326) has users in force to
    * keep, so an empty file - typically an editor caught between truncating and writing it - must not turn into a
    * root-only configuration there.
+   * <p>
+   * A blank line is not a record and is skipped (an empty line at the end of a hand-edited file used to make the whole file
+   * unreadable). A line that is not exactly one JSON object - not JSON, not an object, or an object with text after it, such
+   * as two records joined on one line - is reported with its number: the caller keeps a copy of the file as
+   * {@link #ERROR_FILE_NAME} and the message says which line to fix, without quoting it.
    *
-   * @throws IOException   if the file cannot be read
-   * @throws JSONException if a line is not a JSON object
+   * @throws IOException   if the file cannot be read, or is not in the charset {@link #save(List)} writes it with
+   * @throws JSONException if a line is not exactly one JSON object, naming the line
    */
   List<JSONObject> loadRecords() throws IOException {
     final File file = new File(securityConfPath, FILE_NAME);
@@ -285,13 +299,59 @@ public class SecurityUserFileRepository {
     if (file.exists()) {
       fileLastModified = file.lastModified();
 
-      try (final InputStreamReader is = new InputStreamReader(new FileInputStream(file));//
+      // THE CHARSET save() WRITES WITH, NOT THE PLATFORM DEFAULT: A USER NAME OUTSIDE ASCII MUST READ BACK AS IT WAS WRITTEN.
+      // STRICT: A FILE HAND-EDITED IN ANOTHER CHARSET WOULD OTHERWISE LOAD WITH REPLACEMENT CHARACTERS IN ITS USER NAMES (TWO
+      // NAMES CAN EVEN BECOME THE SAME ONE), AND THE NEXT save() WOULD WRITE THOSE NAMES OVER THE ONLY COPY OF THE REAL ONES
+      final Charset charset = DatabaseFactory.getDefaultCharset();
+      final CharsetDecoder decoder = charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT);
+      try (final InputStreamReader is = new InputStreamReader(new FileInputStream(file), decoder);//
           final BufferedReader reader = new BufferedReader(is, BUFFER_SIZE)) {
-        while (reader.ready())
-          resultSet.add(new JSONObject(reader.readLine()));
+        int lineNumber = 0;
+        String line;
+        while ((line = reader.readLine()) != null) {
+          ++lineNumber;
+          if (line.isBlank())
+            continue;
+          final JSONObject record = parseRecord(line);
+          if (record == null)
+            // NEITHER THE PARSER'S MESSAGE NOR THE PARSER'S EXCEPTION AS A CAUSE: BOTH QUOTE THE START OF THE LINE, WHICH IS A
+            // USER RECORD (NAME, SALT, THE START OF THE PASSWORD HASH), AND THIS EXCEPTION IS LOGGED WITH ITS STACK TRACE. THE
+            // LINE NUMBER IS ENOUGH TO FIND IT IN THE COPY KEPT AS ERROR_FILE_NAME
+            throw new JSONException(
+                "Line " + lineNumber + " of '" + file.getName() + "' is not a JSON object, or has text after it");
+          resultSet.add(record);
+        }
+      } catch (final CharacterCodingException e) {
+        // AN IOException, SO THE CALLERS TREAT IT AS ANY OTHER FILE THAT CANNOT BE LOADED. NO LINE NUMBER: THE DECODER READS
+        // AHEAD OF THE LINE BEING PARSED
+        throw new IOException("File '" + file.getName() + "' is not encoded in " + charset.name(), e);
       }
     }
     return resultSet;
+  }
+
+  /**
+   * The record a line of {@link #FILE_NAME} holds, or {@code null} when the line is not exactly one JSON object.
+   * <p>
+   * Parsed as {@code new JSONObject(line)} parses it (the same lenient reader), plus the one check that constructor does not
+   * make: it stops at the end of the first object and ignores what follows. Of two records joined on one line (a line break
+   * lost in a hand edit) only the first would load, and the next {@link #save(List)} would write the file without the second
+   * user. White space after the object is not text.
+   * <p>
+   * No exception leaves this method: the parser's messages quote the line, see the caller.
+   */
+  private static JSONObject parseRecord(final String line) {
+    try {
+      final JsonReader reader = new JsonReader(new StringReader(line));
+      reader.setStrictness(Strictness.LENIENT);
+      final JsonElement element = JsonParser.parseReader(reader);
+      if (!element.isJsonObject() || reader.peek() != JsonToken.END_DOCUMENT)
+        return null;
+      return new JSONObject(element.getAsJsonObject());
+    } catch (final IOException | RuntimeException e) {
+      return null;
+    }
   }
 
   public static List<JSONObject> createDefault() {

@@ -526,7 +526,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
     final MongoCollection<Long> collection = getCollection(collectionName);
 
-    final List<Document> pipeline = boundedPipeline(document.get("pipeline"));
+    // an array cannot hold a missing value: where mongod writes a null for one, the expression is told to before the library runs it
+    final List<Document> pipeline = MongoMissingValues.nullWhereAnArrayTakesMissing(boundedPipeline(document.get("pipeline")));
     if (!pipeline.isEmpty()) {
       final Document changeStream = (Document) pipeline.getFirst().get("$changeStream");
       if (changeStream != null) {
@@ -567,11 +568,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     try {
       final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap);
 
+      final boolean computes = MongoMissingValues.computesValues(pipeline);
       final List<Document> result = new ArrayList<>();
       stream.forEach(document -> {
         if (quota < 0 || result.size() < quota) {
-          result.add(document);
-          MongoResultHeap.add(heap, result.size(), document);
+          final Document answered = computes ? MongoMissingValues.withoutMissing(document) : document;
+          result.add(answered);
+          MongoResultHeap.add(heap, result.size(), answered);
         }
       });
       return result;

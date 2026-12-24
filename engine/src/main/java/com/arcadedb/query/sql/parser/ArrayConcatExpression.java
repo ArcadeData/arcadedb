@@ -23,10 +23,13 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -46,7 +49,7 @@ public class ArrayConcatExpression extends SimpleNode {
     this.childExpressions = childExpressions;
   }
 
-  public Object apply(final Object left, final Object right) {
+  public Object apply(final Object left, final Object right, final CommandContext context) {
 
     if (left == null && right == null) {
       return null;
@@ -67,6 +70,8 @@ public class ArrayConcatExpression extends SimpleNode {
         return List.of(right);
       }
     }
+
+    ExpressionHeapLimit.checkElements(context, "list concatenation", sizeOf(left) + sizeOf(right));
 
     final List<Object> result = new ArrayList<>();
     if (MultiValue.isMultiValue(left)) {
@@ -90,10 +95,17 @@ public class ArrayConcatExpression extends SimpleNode {
     return result;
   }
 
+  // The elements a side adds, when it says without being iterated
+  private static long sizeOf(final Object value) {
+    if (value instanceof Collection<?> collection)
+      return collection.size();
+    return value.getClass().isArray() ? Array.getLength(value) : 1L;
+  }
+
   public Object execute(final Identifiable currentRecord, final CommandContext context) {
     Object result = childExpressions.getFirst().execute(currentRecord, context);
     for (int i = 1; i < childExpressions.size(); i++) {
-      result = apply(result, childExpressions.get(i).execute(currentRecord, context));
+      result = apply(result, childExpressions.get(i).execute(currentRecord, context), context);
     }
     return result;
   }
@@ -101,7 +113,7 @@ public class ArrayConcatExpression extends SimpleNode {
   public Object execute(final Result currentRecord, final CommandContext context) {
     Object result = childExpressions.getFirst().execute(currentRecord, context);
     for (int i = 1; i < childExpressions.size(); i++) {
-      result = apply(result, childExpressions.get(i).execute(currentRecord, context));
+      result = apply(result, childExpressions.get(i).execute(currentRecord, context), context);
     }
     return result;
   }
