@@ -2971,8 +2971,9 @@ public class ArcadeDBServer {
             embDatabase = (DatabaseInternal) activeDatabase;
           else {
             // A name with no directory is answered here, with the name alone: the engine's own message carries the absolute
-            // database directory of the server, which gRPC and Bolt handed to their client (issue #12830)
-            if (!databaseDirectory.exists())
+            // database directory of the server, which gRPC and Bolt handed to their client (issue #12830). The same for a
+            // directory that holds no database, which the engine now refuses too instead of creating a database in it (issue #14365)
+            if (!holdsDatabase(databaseDirectory))
               throw new DatabaseNotFoundException("Database '" + databaseName + "' does not exist");
             // OPEN A NEW DATABASE. THIS IS MOSTLY FOR TESTS WHERE MULTIPLE SERVERS SHARE THE SAME JVM
             embDatabase = (DatabaseInternal) factory.open(defaultDbMode);
