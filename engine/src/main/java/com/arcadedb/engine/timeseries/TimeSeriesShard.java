@@ -1400,6 +1400,10 @@ public class TimeSeriesShard implements AutoCloseable {
 
         final boolean[] installed = new boolean[1];
         try {
+          // Asked before the session too: a peer never asked before is probed here, and not while the commits of the database wait
+          if (!sealedStore.isReadByEveryPeer(plan.newDirectory()))
+            return false;
+
           db.runWithCompactionReplication(() -> {
             // As retention and the merge do: the local swap lands first and the replication record follows it, so a failure between
             // the two is repaired by the next sealed change shipped for this shard. Only a pass that rewrote the file ships it: a
@@ -1722,10 +1726,14 @@ public class TimeSeriesShard implements AutoCloseable {
       if (phase4aPageCount - 1 > lastFullPage)
         spill = compactFullPages(db, lastFullPage + 1, phase4aPageCount - 1, spill, newBlockDirectory);
 
-      if (!sealedStore.isReadByEveryPeer(newBlockDirectory))
-        throw new IOException("Compaction of shard " + shardIndex + " of type '" + typeName
-            + "' dropped: a server of the cluster no longer confirms that it can read the file it wrote. The next compaction writes the"
-            + " format every server reads");
+      if (!sealedStore.isReadByEveryPeer(newBlockDirectory)) {
+        // Not a failure: Phase 0 committed the crash-recovery flag into the replication session, and a session that throws over a
+        // buffered commit quarantines the database. The finally below clears the flag, and the session ships the two commits
+        LogManager.instance().log(this, Level.WARNING,
+            "Compaction of shard %d of type '%s' dropped: a server of the cluster no longer confirms that it can read the file it "
+                + "wrote. The next compaction writes the format every server reads", shardIndex, typeName);
+        return;
+      }
 
       readyForPhase4c = true;
     } finally {

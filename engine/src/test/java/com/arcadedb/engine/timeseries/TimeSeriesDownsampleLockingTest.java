@@ -436,8 +436,10 @@ class TimeSeriesDownsampleLockingTest extends TestHelper {
       engine.appendSamples(new long[] { Long.MAX_VALUE / 4 }, new Object[] { "a" }, new Object[] { 1.0 });
       database.commit();
       yes.set(2);
-      assertThatThrownBy(shard::compact).as("compaction").hasStackTraceContaining("no longer confirms");
+      // a compaction that throws over the crash-recovery flag it committed would quarantine the database of a leader
+      shard.compact();
       assertThat(yes.get()).isEqualTo(-1);
+      assertThat(shard.getMutableBucket().isCompactionInProgress()).as("the crash-recovery flag is cleared").isFalse();
       assertThat(sealed.getBlockCount()).isEqualTo(2);
       assertThat(new File(file.getPath() + ".tmp")).doesNotExist();
       assertThat(rows(engine)).as("the sample is still in the mutable pages").hasSize(BLOCKS * PER_BLOCK / 60 + 1);
