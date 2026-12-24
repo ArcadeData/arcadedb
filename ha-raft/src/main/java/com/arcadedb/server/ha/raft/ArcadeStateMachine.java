@@ -1298,7 +1298,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // excludes the leader's own writers says nothing about a replica's. Only entries of other nodes: the leader's own
     // writers are already excluded by that lock. The check is repeated after the reservation below.
     // A restore holding the database (issue #10974) refuses them for the same reason, see holdForRestore.
-    if (!isLocalOrigin && exclusiveWindows.refusesEntriesOfOtherNodes(databaseName)) {
+    // An entry of this node whose committing thread no longer waits for it counts as one of another node (issue #15660), see
+    // isAwaitedHere.
+    if (!isAwaitedHere(isLocalOrigin, decoded) && exclusiveWindows.refusesEntriesOfOtherNodes(databaseName)) {
       HALog.log(this, HALog.DETAILED, "Refusing a transaction of another node on database '%s': the leader is running an exclusive operation on it",
           databaseName);
       return context.build().setException(ExclusiveDatabaseWindows.exclusiveOperationRefusal(databaseName));
@@ -1315,7 +1317,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // CREATE TYPE followed by an INSERT in one transaction) prepared its later records under the new schema although it began
     // before it, and would be refused for a change it made itself. A leader transaction left open across a DDL of another thread
     // is not covered: out of scope here, and the same as on a standalone database.
-    if (!isLocalOrigin && databaseName != null && decoded.txPreparedAtIndex() >= 0) {
+    if (databaseName != null && decoded.txPreparedAtIndex() >= 0 && !isAwaitedHere(isLocalOrigin, decoded)) {
       final AtomicLong schemaChangeIndex = schemaHistory.lastSchemaChangeIndex.get(databaseName);
       final long schemaChanged = schemaChangeIndex != null ? schemaChangeIndex.get() : -1L;
       if (schemaChanged > decoded.txPreparedAtIndex()) {
@@ -1369,7 +1371,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // registers and reserve just after. Registration happens BEFORE the operation waits for the reservations in flight
     // (beginLeaderExclusive), so an entry either sees the registration here and backs out, or its reservation is one the
     // operation waits for. Neither order lets it slip in unseen.
-    if (!isLocalOrigin && exclusiveWindows.refusesEntriesOfOtherNodes(databaseName)) {
+    if (!isAwaitedHere(isLocalOrigin, decoded) && exclusiveWindows.refusesEntriesOfOtherNodes(databaseName)) {
       pageVersions.release(databaseName, pages, decoded.walData());
       return context.build().setException(ExclusiveDatabaseWindows.exclusiveOperationRefusal(databaseName));
     }
@@ -1384,6 +1386,23 @@ public class ArcadeStateMachine extends BaseStateMachine {
     }
 
     return context.setStateMachineContext(new AppendedEntry(isLocalOrigin, decoded, entryId, pages)).build();
+  }
+
+  /**
+   * Whether a commit of this node is still waiting for the entry (issue #15660). A schema change waits for those commits before it
+   * scans anything, so their entries need no refusal. One whose committing thread gave up (the quorum wait timed out) and rolled
+   * back is not waited for, and Ratis can still deliver its request later, or again: appended after the schema change, it would add
+   * records the new index has no entry for, exactly as an entry a replica prepared under the old schema. The commit was already
+   * reported failed or unknown, so refusing it is a legitimate outcome. The same goes for an entry a commit registered with a state
+   * machine an in-place restart has replaced: its commit is still there, and retries on the refusal.
+   */
+  private boolean isAwaitedHere(final boolean isLocalOrigin, final RaftLogEntryCodec.DecodedEntry decoded) {
+    if (!isLocalOrigin)
+      return false;
+    final byte[] walData = decoded.walData();
+    // too short to carry an id: left to the validation, which refuses it as unreadable
+    return walData == null || walData.length < Long.BYTES || localCommits.isRegistered(decoded.databaseName(),
+        CommittedEntryDecoding.peekWalTransactionId(walData));
   }
 
   /**
@@ -1505,6 +1524,11 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   boolean beginLeaderExclusive(final String databaseName, final long drainTimeoutMs) {
     return exclusiveWindows.beginLeaderExclusive(databaseName, drainTimeoutMs);
+  }
+
+  /** Waits for the entries the log accepted for {@code databaseName}; {@code false} when they are not all applied in time. */
+  boolean awaitAcceptedEntriesApplied(final String databaseName, final long drainTimeoutMs) {
+    return exclusiveWindows.awaitReservationsApplied(databaseName, drainTimeoutMs);
   }
 
   void endLeaderExclusive(final String databaseName) {
@@ -2988,14 +3012,15 @@ public class ArcadeStateMachine extends BaseStateMachine {
     // (a long pause, a backed-up client queue) - which is also why the drain wait can afford to stop counting a
     // reservation that stayed unconfirmed past its grace - must not enter the log now. Refused like the expired
     // reservation below, at the cost of one Ratis pending-write permit, for a window only a stalled request opens.
-    if (trx.getStateMachineContext() instanceof AppendedEntry appended && !appended.originatedLocally()
+    if (trx.getStateMachineContext() instanceof AppendedEntry appended
+        && !isAwaitedHere(appended.originatedLocally(), appended.decoded())
         && exclusiveWindows.refusesEntriesOfOtherNodes(appended.decoded().databaseName())) {
       pageVersions.release(appended.decoded().databaseName(), appended.pages(), appended.decoded().walData());
       // Logged because each of these costs a Ratis pending-write permit (see startTransaction): a leak, if this window
       // turns out to be wider than assumed, must be diagnosable.
       LogManager.instance().log(this, Level.WARNING,
-          "Refusing to append tx %d of another node on database '%s': the leader began an exclusive operation on it after "
-              + "the entry was accepted", CommittedEntryDecoding.peekWalTransactionId(appended.decoded().walData()), appended.decoded().databaseName());
+          "Refusing to append tx %d, not of a commit in progress on this node, on database '%s': the leader began an "
+              + "exclusive operation on it after the entry was accepted", CommittedEntryDecoding.peekWalTransactionId(appended.decoded().walData()), appended.decoded().databaseName());
       final NeedRetryException refusal = ExclusiveDatabaseWindows.exclusiveOperationRefusal(appended.decoded().databaseName());
       throw new StateMachineException(refusal.getMessage(), refusal, false);
     }
