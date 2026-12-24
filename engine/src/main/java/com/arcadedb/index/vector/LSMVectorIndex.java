@@ -296,7 +296,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private final Map<int[], OrdinalLookup> renumberedLookups = Collections.synchronizedMap(new WeakHashMap<>());
 
   /** The live ids of an ordinal map holding -1 entries, ascending, and the ordinal of each: a binary search over primitives */
-  private record OrdinalLookup(int[] vectorIds, int[] ordinals) {
+  record OrdinalLookup(int[] vectorIds, int[] ordinals) {
     int ordinalOf(final int vectorId) {
       final int position = Arrays.binarySearch(vectorIds, vectorId);
       return position < 0 ? -1 : ordinals[position];
@@ -1963,7 +1963,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * off - checks {@code guard} between two slices of {@link #GUARDED_WAIT_SLICE_MS}, so a statement that is terminated
    * or runs out of time stops waiting instead of sitting out a build of the whole corpus (issue #9896).
    */
-  private void ensureGraphAvailable(final WorkGuard guard) {
+  void ensureGraphAvailable(final WorkGuard guard) {
     if (!graphNotYetMaterialised())
       return; // Graph already available or being built
 
@@ -3979,7 +3979,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    *
    * @return the vector, or {@code null} when it can no longer be read back - the entry must then be skipped
    */
-  private VectorFloat<?> deltaVectorOf(final DeltaVectorEntry entry) {
+  VectorFloat<?> deltaVectorOf(final DeltaVectorEntry entry) {
     final VectorFloat<?> cached = entry.vector;
     if (cached != null)
       return cached;
@@ -4021,7 +4021,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @return the vector, which may be {@code scratch} or an array the record owns (never to be modified), or {@code null}
    * when the record is gone, carries no vector, or carries an unusable one
    */
-  private float[] readRecordVectorArray(final StoredVectorReader reader, final RID rid, final float[] scratch) {
+  float[] readRecordVectorArray(final StoredVectorReader reader, final RID rid, final float[] scratch) {
     try {
       // Same validity rule as readPersistedVectorArray: a vector of the wrong arity, or an all-zero one, is not
       // something this index can score against and must be skipped rather than scored as if it were at the origin.
@@ -4053,7 +4053,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /** A reader of the vectors this index's records store, for one thread (issue #11298). */
-  private StoredVectorReader storedVectorReader() {
+  StoredVectorReader storedVectorReader() {
     return storedVectorReader(vectorPropertyName(), metadata.dimensions);
   }
 
@@ -4445,7 +4445,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * hold (issue #11635). Under DOT_PRODUCT: one whose squared norm overflows a float, which scored -Infinity or NaN against
    * the indexed vectors (issue #15131). A zero query stays accepted under DOT_PRODUCT: it scores every vector the same, finitely.
    */
-  private void checkQueryVector(final float[] queryVector) {
+  void checkQueryVector(final float[] queryVector) {
     if (metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT && !VectorUtils.hasDotProductScorableNorm(queryVector))
       throw new IllegalArgumentException("Query vector magnitude is outside the range DOT_PRODUCT can score: its squared norm "
           + "must not exceed the largest float");
@@ -4495,7 +4495,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * members per group the grouped one fetches per requested one (issue #9633). The ungrouped search starts from
    * {@code k * rerankOversample} candidates (issue #10968).
    */
-  private static final int   BINARY_RERANK_OVERSAMPLE = 4;
+  static final int   BINARY_RERANK_OVERSAMPLE = 4;
 
   /**
    * Capacity of the float cache a graph build keeps beside its quantized rows (issue #10543). Only the few vectors read
@@ -4511,7 +4511,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   public static final int DEFAULT_APPROXIMATE_RERANK_OVERSAMPLE = 10;
 
   /** How many times a BINARY search whose rerank came up short of k widens its candidate budget and asks again. */
-  private static final int   BINARY_RERANK_MAX_ATTEMPTS = 6;
+  static final int   BINARY_RERANK_MAX_ATTEMPTS = 6;
 
   /**
    * The scoring function used to walk the graph: the configured similarity for a vector that can be read, and
@@ -4724,7 +4724,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * them in the same write lock - so the map a caller passes always means what the graph it scores against means,
    * the pairing issue #4581 exists to keep intact.
    */
-  private RandomAccessVectorValues searchVectorValues(final int[] ordinalMap) {
+  RandomAccessVectorValues searchVectorValues(final int[] ordinalMap) {
     final String vectorProp =
         vectorPropertyName();
     return ArcadePageVectorValues.forSearch(getDatabase(), metadata.dimensions, vectorProp, vectorIndex(), ordinalMap,
@@ -5458,17 +5458,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
-   * Brute-force scan of all indexed vectors to supplement graph search results.
-   * Called as a fallback when graph search returns too few results (issue #3722),
-   * e.g., after a rebuild with corrupted pages produced a poorly connected graph.
-   */
-  /**
    * The scan with no transaction overlay to account for - every candidate the committed index holds is eligible.
    * This is the signature the method had before issue #7378 added the overlay, kept because it is the meaningful
    * "nothing uncommitted" call and because {@code VectorPrefilterTest.AllowListBruteForceScan} and
-   * {@code LSMVectorIndexBruteForceScanTest} reach the scan reflectively by it.
+   * {@code LSMVectorIndexBruteForceScanTest} call the scan by it.
    */
-  private void bruteForceScan(final VectorFloat<?> queryVectorFloat, final int k,
+  void bruteForceScan(final VectorFloat<?> queryVectorFloat, final int k,
       final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results,
       final RandomAccessVectorValues vectors, final int[] ordinalMap) {
     bruteForceScan(queryVectorFloat, k, allowedRIDs, results, vectors, ordinalMap, null, WorkGuard.forCommandDeadline(null));
@@ -5485,7 +5480,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     bruteForceScan(exactScorer(queryVectorFloat, vectors), k, allowedRIDs, results, ordinalMap, overlay, guard);
   }
 
-  /** The scan scoring every candidate with {@code scorer}, the scorer of the search it completes. */
+  /**
+   * Brute-force scan of all indexed vectors to supplement graph search results.
+   * Called as a fallback when graph search returns too few results (issue #3722),
+   * e.g., after a rebuild with corrupted pages produced a poorly connected graph.
+   * Scores every candidate with {@code scorer}, the scorer of the search it completes.
+   */
   private void bruteForceScan(final CandidateScorer scorer, final int k, final Set<RID> allowedRIDs,
       final List<Pair<RID, Float>> results, final int[] ordinalMap, final TransactionVectorOverlay overlay,
       final WorkGuard guard) {
@@ -5548,7 +5548,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     final VectorLocationIndex locations = vectorIndex();
     // A map translated by a renumbering compaction holds -1 for the vectors that are gone and is not sorted: it is resolved
     // through its lookup for as long as that graph is the resident one
-    final OrdinalLookup lookup = renumberedLookups.get(ordinalMap);
+    final OrdinalLookup lookup = ordinalLookupOf(ordinalMap);
     // A member of another bucket has no vector in this sub-index (issue #11765)
     final int bucketId = metadata.associatedBucketId;
     for (final RID rid : allowedRIDs) {
@@ -5720,7 +5720,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * pre-filter plan's {@code selectivitySetting} share of the index, or the {@code rows} asked for) is kept as it is, so the
    * copy stays that small. A predicate decides its members one candidate at a time and is kept as it is too.
    */
-  private Set<RID> allowListShare(final Set<RID> allowedRIDs, final int rows, final GlobalConfiguration selectivitySetting,
+  Set<RID> allowListShare(final Set<RID> allowedRIDs, final int rows, final GlobalConfiguration selectivitySetting,
       final WorkGuard guard) {
     final int bucketId = metadata.associatedBucketId;
     if (bucketId < 0 || allowedRIDs == null || allowedRIDs.isEmpty() || allowedRIDs instanceof PredicateRidSet)
@@ -5757,7 +5757,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * of a predicate an index of this bucket can list is given up for the listing once it proves the predicate selective enough
    * for the pre-filter plan of {@code selectivitySetting} (issue #10921).
    */
-  private LiveVectorBitsFilter walkFilter(final Set<RID> allowedRIDs, final int[] ordinalMap, final TransactionVectorOverlay overlay,
+  LiveVectorBitsFilter walkFilter(final Set<RID> allowedRIDs, final int[] ordinalMap, final TransactionVectorOverlay overlay,
       final WorkGuard guard, final int beam, final GlobalConfiguration selectivitySetting) {
     final int availableVectors = Math.min(ordinalMap.length, vectorIndex().size());
     int maxCandidates = 0;
@@ -6169,7 +6169,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @param failure    what a failure of the search is reported as
    * @param fromMemory the graph the search could answer from memory when it started, see {@link #graphAnsweringFromMemory()}
    */
-  private <T> T underSearchLocks(final String failure, final ImmutableGraphIndex fromMemory, final Callable<T> search) {
+  <T> T underSearchLocks(final String failure, final ImmutableGraphIndex fromMemory, final Callable<T> search) {
     failIfFileRetired(fromMemory);
     final Runnable beforeLocks = beforeSearchLocksForTest;
     if (beforeLocks != null)
@@ -6211,7 +6211,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * record to fall back on, and drops a candidate it cannot read. The cache can be absent (disabled, or refused by the heap
    * budget) or miss (an id evicted, a lost race on a slot), so a warm BINARY search over a retired file answered short.
    */
-  private ImmutableGraphIndex graphAnsweringFromMemory() {
+  ImmutableGraphIndex graphAnsweringFromMemory() {
     return locationsMaterialized && locationLoadIncomplete == null && metadata.quantizationType != VectorQuantizationType.BINARY ?
         graphIndex :
         null;
@@ -6992,7 +6992,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           return scanned.finish();
         }
 
-        if (graphIndex == null || vectorIndex().size() == 0) {
+        if (getGraphIndex() == null || vectorIndex().size() == 0) {
           // No graph to walk yet - but the delta buffer can still answer, which is the same courtesy
           // findNeighborsFromVector extends. Before issue #6501 this returned an empty list even when every vector
           // in the index was sitting in the buffer.
@@ -7009,7 +7009,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // Snapshotted once and reused for the prefilter check, the vectors accessor and the Bits filter below, for
         // the same issue #4581 reason findNeighborsFromVector snapshots it: a concurrent rebuild must not pair an
         // ordinal from one mapping with a vector read through another.
-        final int[] ordinalMap = ordinalToVectorId;
+        final int[] ordinalMap = ordinalToVectorId();
 
         final RandomAccessVectorValues vectors = searchVectorValues(ordinalMap);
         // One scorer for the walk, the pre-filter plan and the delta buffer, as on the ungrouped path (issue #10968)
@@ -7017,7 +7017,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         // Issue #6514 pre-filter plan: the grouped counterpart of the issue #6502 plan in findNeighborsFromVector -
         // see preFilterGrouped's javadoc for why it cannot simply call bruteForceScan.
-        final int graphSize = graphIndex.size();
+        final int graphSize = getGraphIndex().size();
         // Beam width is chosen exactly the way the ungrouped path chooses it, with maxRows in place of k.
         final int effectiveEfSearch;
         if (efSearch > 0)
@@ -7067,7 +7067,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         final long poolEpoch = searcherPoolEpoch();
         // Pin the graph reference: a concurrent rebuild may swap the volatile field, and borrow/release must
         // agree on which graph the searcher belongs to.
-        final ImmutableGraphIndex pooledGraph = graphIndex;
+        final ImmutableGraphIndex pooledGraph = getGraphIndex();
         GraphSearcher searcher = pool.borrow(pooledGraph, poolEpoch);
 
         // topK is the whole beam, not maxRows: it is candidates, not rows, that the group cap consumes, and a
@@ -8202,7 +8202,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * The calling transaction's uncommitted writes to this index, or {@code null} when there are none to resolve
    * (issue #7378). See {@link TransactionVectorOverlay} for what it contributes and why.
    */
-  private TransactionVectorOverlay transactionOverlay() {
+  TransactionVectorOverlay transactionOverlay() {
     // The same budget the committed buffer's own payloads answer to (issue #7967): what is at stake is the same
     // heap, and a pending row is one more resident `dimensions * 4` byte copy exactly like a buffered one. Whole,
     // not halved: the two populations are charged separately and an overlay is bounded by the transaction's write
@@ -8360,13 +8360,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * snapshot with this transaction's superseded rows dropped and its pending rows appended when there is one.
    * The result is read-only to the caller - see {@code TransactionVectorOverlay.augment}.
    */
-  private List<DeltaVectorEntry> mergedDelta(final TransactionVectorOverlay overlay) {
+  List<DeltaVectorEntry> mergedDelta(final TransactionVectorOverlay overlay) {
     final List<DeltaVectorEntry> committed = deltaBuffer.deltaEntries(); // volatile snapshot
     return overlay == null ? committed : overlay.augment(committed);
   }
 
   /** {@code overlay.pendingCount()}, or 0 when there is no overlay. */
-  private static int pendingCount(final TransactionVectorOverlay overlay) {
+  static int pendingCount(final TransactionVectorOverlay overlay) {
     return overlay == null ? 0 : overlay.pendingCount();
   }
 
@@ -8406,7 +8406,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   int countDeltaOnlyRows(final List<DeltaVectorEntry> delta, final int[] ordinalMap, final WorkGuard guard) {
     final VectorLocationIndex locations = vectorIndex();
-    final OrdinalLookup lookup = renumberedLookups.get(ordinalMap);
+    final OrdinalLookup lookup = ordinalLookupOf(ordinalMap);
     final boolean anyDeleted = locations.getDeletedCount() > 0;
     int count = 0;
     int scanned = 0;
@@ -8471,7 +8471,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /** {@code overlay.supersededRIDs()}, or {@code null} when there is no overlay. */
-  private static Set<RID> supersededRIDs(final TransactionVectorOverlay overlay) {
+  static Set<RID> supersededRIDs(final TransactionVectorOverlay overlay) {
     return overlay == null ? null : overlay.supersededRIDs();
   }
 
@@ -8747,7 +8747,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * it arrive (a follower, a restart after the schema was saved); an index that holds no vector yet has nothing to compare
    * with, and answers like an empty one.
    */
-  private int dimensionsForQuery(final int queryLength) {
+  int dimensionsForQuery(final int queryLength) {
     final int dimensions = metadata.dimensions;
     if (dimensions > 0 || !metadata.sizeOnFirstVector)
       return dimensions;
@@ -9701,21 +9701,21 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * The neighbour of a search for the vector {@code vectorId} of {@code locations}. A row the calling transaction has queued and
    * not committed has no id in the committed index and nothing to be told from: it is a plain pair.
    */
-  private Pair<RID, Float> scoredNeighbor(final RID rid, final int vectorId, final VectorLocationIndex locations,
+  Pair<RID, Float> scoredNeighbor(final RID rid, final int vectorId, final VectorLocationIndex locations,
       final float distance) {
     final RID bound = bindRid(rid);
     return vectorId < 0 ? new Pair<>(bound, distance) : new ScoredNeighbor(bound, distance, this, locations.generation(), vectorId, vacancies.get());
   }
 
   /** {@code neighbor} at another distance (a rerank, a score on another scale): the same vector, so it keeps what it remembers. */
-  private static Pair<RID, Float> rescored(final Pair<RID, Float> neighbor, final float distance) {
+  static Pair<RID, Float> rescored(final Pair<RID, Float> neighbor, final float distance) {
     return neighbor instanceof final ScoredNeighbor scored ?
         new ScoredNeighbor(scored.getFirst(), distance, scored.index, scored.generation, scored.vectorId, scored.vacanciesWhenScored) :
         new Pair<>(neighbor.getFirst(), distance);
   }
 
   /** The id of the vector the search scored for {@code neighbor}, or {@link TransactionVectorOverlay#PENDING_VECTOR_ID}. */
-  private static int scoredVectorIdOf(final Pair<RID, Float> neighbor) {
+  static int scoredVectorIdOf(final Pair<RID, Float> neighbor) {
     return neighbor instanceof final ScoredNeighbor scored ? scored.vectorId : TransactionVectorOverlay.PENDING_VECTOR_ID;
   }
 
@@ -10303,14 +10303,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           indexName, getDatabase().getName(), liveIds.length);
   }
 
-  private boolean scansWithoutGraph() {
+  boolean scansWithoutGraph() {
     return graphIndex == null && ordinalToVectorId.length > 0 && isDatabaseReadOnly();
   }
 
   /** The nearest {@code k} of all the vectors, nearest first. */
   private List<Pair<RID, Float>> scanWithoutGraph(final float[] queryVector, final int k, final Set<RID> allowedRIDs,
       final WorkGuard guard) {
-    final int[] ordinalMap = ordinalToVectorId;
+    final int[] ordinalMap = ordinalToVectorId();
     final VectorLocationIndex locations = vectorIndex();
     final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
     final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(k, nearest.size()));
@@ -10330,7 +10330,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   private void scanGroupedWithoutGraph(final GroupedSearchState state, final float[] queryVector, final Set<RID> allowedRIDs,
       final float maxDistance, final WorkGuard guard) {
-    final int[] ordinalMap = ordinalToVectorId;
+    final int[] ordinalMap = ordinalToVectorId();
     final VectorLocationIndex locations = vectorIndex();
     final ScoredCandidateCursor nearest = scoreAllVectors(queryVector, ordinalMap, allowedRIDs, guard);
     for (int polled = 0; !nearest.isEmpty() && !state.isFull(); polled++) {
@@ -11633,6 +11633,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return deltaBuffer;
   }
 
+  /**
+   * The lookup of a map a renumbering compaction translated, or {@code null} for a sorted one, which a binary search resolves
+   * (issue #9241).
+   */
+  OrdinalLookup ordinalLookupOf(final int[] ordinalMap) {
+    return renumberedLookups.get(ordinalMap);
+  }
+
   /** The vector id behind each ordinal of the resident graph, as one read of the field. */
   int[] ordinalToVectorId() {
     return ordinalToVectorId;
@@ -12176,7 +12184,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * live-builder path keeps serving searches from the same graph instance while it grows, so the epoch is the only
    * thing that can tell a pooled view its contents moved underneath it.
    */
-  private long searcherPoolEpoch() {
+  long searcherPoolEpoch() {
     // The mutation counter alone cannot carry this: a rebuild subtracts back exactly what it absorbed
     // (mutationsAtBuildStart), so a settled index reads the same value after every rebuild and an epoch taken from it
     // repeats. Pairing it with the rebuild generation, which only ever increases, makes the epoch strictly monotonic

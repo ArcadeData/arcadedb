@@ -34,7 +34,6 @@ import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
-import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,7 +41,6 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -1543,10 +1541,7 @@ class VectorPrefilterTest {
     private void invokeBruteForceScan(final LSMVectorIndex index, final float[] query, final int k,
         final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final RandomAccessVectorValues vectors,
         final int[] ordinalMap) throws Exception {
-      final Method bruteForceScan = LSMVectorIndex.class.getDeclaredMethod("bruteForceScan", VectorFloat.class, int.class,
-          Set.class, List.class, RandomAccessVectorValues.class, int[].class);
-      bruteForceScan.setAccessible(true);
-      bruteForceScan.invoke(index, VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
+      index.bruteForceScan(VTS.createFloatVector(query), k, allowedRIDs, results, vectors, ordinalMap);
     }
 
     /**
