@@ -456,10 +456,12 @@ class CypherDeleteEagerMaterializationRegressionTest {
 
     // Regression: #12521
     /** The walk of an earlier relationship pattern forwarded by a WITH starts the expansion of the next one for every row. */
-    @Test
-    void expansionAfterAWithForwardingAWalkKeepsEveryRow() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void expansionAfterAWithForwardingAWalkKeepsEveryRow(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       createFan(50);
-      assertThat(rowsOf("MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DELETE s RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(rowsOf(clauseBefore + "MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DELETE s RETURN 1 AS one")).isEqualTo(2500);
       assertThat(countEdges()).isZero();
     }
 
@@ -1217,29 +1219,36 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #13673
-    @Test
-    void matchForwardedByAWithBeforeTheDelete() {
-      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) WITH x, n DETACH DELETE n RETURN x");
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void matchForwardedByAWithBeforeTheDelete(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
+      final List<String> rows = run(
+          clauseBefore + "UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) WITH x, n DETACH DELETE n RETURN x");
 
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
     }
 
     // Regression: #13673
-    @Test
-    void whereFormForwardedByAWithBeforeTheDelete() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void whereFormForwardedByAWithBeforeTheDelete(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<String> rows = run(
-          "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n DETACH DELETE n RETURN x");
+          clauseBefore + "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n DETACH DELETE n RETURN x");
 
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
     }
 
     // Regression: #13673
-    @Test
-    void forwardedByTwoWithsBeforeTheDelete() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void forwardedByTwoWithsBeforeTheDelete(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       final List<String> rows = run(
-          "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n WITH x, n DELETE n RETURN x");
+          clauseBefore + "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n WITH x, n DELETE n RETURN x");
 
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
@@ -1727,9 +1736,13 @@ class CypherDeleteEagerMaterializationRegressionTest {
       }
     }
 
-    /** Runs {@code query} for the rows k = 1..250 and checks it answers all of them, then puts the graph back. */
+    /**
+     * Runs {@code query} for the rows k = 1..250 and checks it answers all of them, then puts the graph back. The CALL in front keeps
+     * the statement on the steps; the optimizer plans the MATCH of the form without it (#15960).
+     */
     private void assertEveryRow(final String query) {
       assertRows("UNWIND range(1, 250) AS k " + query);
+      assertRows("CALL { RETURN 1 AS one } UNWIND range(1, 250) AS k " + query);
     }
 
     /** Every query here matches the entities 0..6 of the type it deletes from: the others stay, and so does every other type. */
