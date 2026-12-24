@@ -867,7 +867,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // of the HTTP handler and of Database.transaction(): such a procedure has to be idempotent, or run with retries at 1.
     // The statement is also one unit for memory: a write over millions of records is held until its commit, as over HTTP
     // and in Neo4j, and CALL { ... } IN TRANSACTIONS is the way to commit it in batches.
+    // The conflict may have made a Graph Analytical View the plan reads stale, or dropped an index: an attempt after the first takes its
+    // plan as a new statement would, or it would write what it computed from before the transaction it met (issue #15961)
     final ResultSet[] result = new ResultSet[1];
+    final CypherExecutionPlan[] firstPlan = { plan };
     // A statement that commits batches of its own (CALL { } IN TRANSACTIONS, apoc.periodic.iterate) runs once, in an implicit transaction
     final boolean inTransactions = statement.hasSubqueryInTransactions() || statement.hasBatchCommittingProcedure();
     try {
@@ -878,7 +881,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
         // commits before each of its batches so the batch sees what the statement wrote before it (issue #13172)
         if (inTransactions)
           execDb.getTransaction().setImplicit(true);
-        result[0] = executeWrite(plan, execDb, profile, timeExecution);
+        final CypherExecutionPlan attemptPlan = firstPlan[0] != null ?
+            firstPlan[0] :
+            planStatement(queryString, statement, configuration, parameters, execDb, false, profile);
+        firstPlan[0] = null;
+        result[0] = executeWrite(attemptPlan, execDb, profile, timeExecution);
       }, false, inTransactions ? 1 : execDb.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
     } catch (final RuntimeException | Error e) {
       // A statement whose commit failed answers no one
