@@ -29,6 +29,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -79,6 +80,16 @@ public class QueryTool {
 
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap("MCP answer")) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     final String databaseName = MCPToolUtils.requireString(args, "database");
     final String language = MCPToolUtils.optionalString(args, "language", "cypher");
     final String query = MCPToolUtils.requireString(args, "query");
@@ -110,7 +121,7 @@ public class QueryTool {
       int count = 0;
       while (resultSet.hasNext() && count < limit) {
         final Result row = resultSet.next();
-        records.put(serializer.serializeResult(database, row));
+        records.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
         count++;
       }
     }

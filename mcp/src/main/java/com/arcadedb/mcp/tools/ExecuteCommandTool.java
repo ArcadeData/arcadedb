@@ -31,6 +31,7 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.mcp.MCPPermissions;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -79,6 +80,16 @@ public class ExecuteCommandTool {
 
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap("MCP answer")) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     final String databaseName = MCPToolUtils.requireString(args, "database");
     final String language = MCPToolUtils.optionalString(args, "language", "cypher");
     final String command = MCPToolUtils.requireString(args, "command");
@@ -113,12 +124,12 @@ public class ExecuteCommandTool {
     // MCPToolUtils.collectInTransaction for why an accumulator that outlives a retry lies (issue #7904). The
     // 'limit' cap is counted on that per-attempt array for the same reason - as a local of the block it
     // restarted at 0 on every attempt while the rows it caps accumulated, so two attempts could return 2 x limit.
-    final JSONArray records = MCPToolUtils.collectInTransaction(database, attemptRecords -> {
+    final JSONArray records = MCPToolUtils.collectInTransaction(database, heap, attemptRecords -> {
       final ResultSet analyzedResultSet = analyzed.execute(Collections.emptyMap());
       try (final ResultSet resultSet = analyzedResultSet != null ? analyzedResultSet : database.command(language, command)) {
         while (resultSet.hasNext() && attemptRecords.length() < limit) {
           final Result row = resultSet.next();
-          attemptRecords.put(serializer.serializeResult(database, row));
+          attemptRecords.put(serializer.serializeResult(database, row, heap.encodingBudget(database)));
         }
       }
     });

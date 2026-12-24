@@ -24,6 +24,7 @@ import com.arcadedb.mcp.MCPToolArgumentException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.query.search.FullTextQuery;
 
@@ -88,6 +89,16 @@ public class FullTextSearchTool {
 
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap("MCP answer")) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     final String databaseName = MCPToolUtils.requireString(args, "database");
     // Argument faults are reported before the database is resolved, so a malformed request reads the same
     // whether or not the database also resolves, and a rejected request does no I/O. The validator touches no schema,
@@ -99,7 +110,7 @@ public class FullTextSearchTool {
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
 
-    return FullTextQuery.search(database, args);
+    return FullTextQuery.search(database, args, heap.encodingBudget(database));
   }
 
   /**

@@ -32,6 +32,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
 import com.arcadedb.mcp.MCPRefusalException;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.ArrayList;
@@ -79,6 +80,16 @@ public class SampleRecordsTool {
 
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap("MCP answer")) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     if (!config.isAllowReads())
       throw new MCPRefusalException("Read operations are not allowed by MCP configuration");
 
@@ -100,7 +111,7 @@ public class SampleRecordsTool {
     final JSONObject samples = new JSONObject();
     int recordsReturned = 0;
     for (final String typeName : resolvedTypes.names()) {
-      final JSONArray records = sampleType(database, typeName, limit, serializer);
+      final JSONArray records = sampleType(database, typeName, limit, serializer, heap);
       samples.put(typeName, records);
       recordsReturned += records.length();
     }
@@ -146,7 +157,7 @@ public class SampleRecordsTool {
   }
 
   private static JSONArray sampleType(final Database database, final String typeName, final int limit,
-      final JsonSerializer serializer) {
+      final JsonSerializer serializer, final ResponseHeap heap) {
     final String query = "SELECT FROM " + MCPToolUtils.quoteIdentifier("type name", typeName) + " LIMIT " + limit;
     final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine("sql").analyze(query);
     if (!analyzed.writesNothing())
@@ -158,7 +169,7 @@ public class SampleRecordsTool {
     final ResultSet analyzedResultSet = analyzed.execute(Collections.emptyMap());
     try (final ResultSet resultSet = analyzedResultSet != null ? analyzedResultSet : database.query("sql", query)) {
       while (resultSet.hasNext())
-        records.put(serializer.serializeResult(database, resultSet.next()));
+        records.put(serializer.serializeResult(database, resultSet.next(), heap.encodingBudget(database)));
     }
     return records;
   }
