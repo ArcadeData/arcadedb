@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.DatabaseChecker;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -241,6 +242,66 @@ class DropBucketExternalPairTest extends TestHelper {
 
     assertThat(database.getSchema().existsBucket("eb_ext")).isTrue();
     assertThat(database.countBucket("eb_ext")).isEqualTo(1L);
+  }
+
+  /** The documents of a type created on the pair once nothing owned it follow the EXTERNAL values: the first record does not tell. */
+  @Test
+  void aPairThatAlsoHoldsDocumentsStays() {
+    createDoc("Doc");
+    insert("Doc", 10);
+    database.command("sql", "ALTER TYPE Doc BUCKET -Doc_1").close();
+    database.command("sql", "DROP TYPE Doc").close();
+    final long externalValues = database.countBucket("Doc_1_ext");
+    assertThat(externalValues).isGreaterThan(0L);
+
+    database.command("sql", "CREATE DOCUMENT TYPE U BUCKET Doc_1_ext").close();
+    database.transaction(() -> database.newDocument("U").set("x", 1).save());
+    database.command("sql", "ALTER TYPE U BUCKET -Doc_1_ext").close();
+
+    database.command("sql", "DROP BUCKET Doc_1").close();
+
+    assertThat(database.getSchema().existsBucket("Doc_1_ext")).isTrue();
+    assertThat(database.countBucket("Doc_1_ext")).isEqualTo(externalValues + 1);
+  }
+
+  /** The same for the edge-list bucket of a vertex bucket, which goes with it too (#14693). */
+  @Test
+  void anEdgeListBucketThatAlsoHoldsDocumentsStays() {
+    database.command("sql", "CREATE VERTEX TYPE V BUCKETS 2").close();
+    database.command("sql", "CREATE EDGE TYPE E").close();
+    database.transaction(() -> {
+      final MutableVertex from = database.newVertex("V").save("V_1");
+      from.newEdge("E", database.newVertex("V").save("V_1"));
+    });
+    database.command("sql", "ALTER TYPE V BUCKET -V_1").close();
+    final String edgeList = "V_1_out_edges";
+    final long segments = database.countBucket(edgeList);
+    assertThat(segments).isGreaterThan(0L);
+
+    database.command("sql", "CREATE DOCUMENT TYPE U BUCKET " + edgeList).close();
+    database.transaction(() -> database.newDocument("U").set("x", 1).save());
+    database.command("sql", "ALTER TYPE U BUCKET -" + edgeList).close();
+
+    database.command("sql", "DROP BUCKET V_1").close();
+
+    assertThat(database.getSchema().existsBucket(edgeList)).isTrue();
+    assertThat(database.countBucket(edgeList)).isEqualTo(segments + 1);
+
+    // the edge lost both its vertices with their bucket: not left to the integrity check at the end
+    database.command("sql", "DROP TYPE E UNSAFE").close();
+    database.command("sql", "DROP BUCKET " + edgeList).close();
+  }
+
+  /** DROP TYPE probes the pairs of the type before it changes anything: it looks for no other one half way through. */
+  @Test
+  void aDropTypeLeavesABucketThatOnlyHasTheNameOfAPair() {
+    database.command("sql", "CREATE BUCKET D_0_ext").close();
+    database.command("sql", "CREATE DOCUMENT TYPE D BUCKETS 1").close();
+
+    database.command("sql", "DROP TYPE D").close();
+
+    assertThat(database.getSchema().existsBucket("D_0")).isFalse();
+    assertThat(database.getSchema().existsBucket("D_0_ext")).isTrue();
   }
 
   /** The files a drop is going to delete are probed before anything changes (#10589), the one of the pair included. */

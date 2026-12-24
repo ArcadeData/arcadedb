@@ -4803,12 +4803,12 @@ public class LocalSchema implements Schema {
       // stays in the schema, and its records still point into its pair
       final Integer externalBucketId = type.externalBucketIdByPrimaryBucketId.remove(b.getFileId());
       type.removeBucket(b);
-      dropBucket(b.getName());
+      dropBucket(b.getName(), false);
 
       if (externalBucketId != null) {
         final LocalBucket external = getBucketByIdIfExists(externalBucketId);
         if (external != null)
-          dropBucket(external.getName());
+          dropBucket(external.getName(), false);
       }
     }
 
@@ -5664,6 +5664,14 @@ public class LocalSchema implements Schema {
 
   @Override
   public void dropBucket(final String bucketName) {
+    dropBucket(bucketName, true);
+  }
+
+  /**
+   * @param withExternalPair false when {@code DROP TYPE} drops the buckets of the type: it drops the pairs of the type itself, after it
+   *                         probed their files with every other one, so none is looked for here, half way through its changes
+   */
+  private void dropBucket(final String bucketName, final boolean withExternalPair) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
     final Bucket bucket = getBucketByName(bucketName);
@@ -5704,7 +5712,7 @@ public class LocalSchema implements Schema {
         final List<Bucket> edgeListBuckets = edgeListBucketsToDropWith(bucket);
         for (final Bucket edgeList : edgeListBuckets)
           filesOfTheDrop.add(edgeList.getFileId());
-        final List<Bucket> externalBuckets = externalBucketsToDropWith(bucket);
+        final List<Bucket> externalBuckets = withExternalPair ? externalBucketsToDropWith(bucket) : List.of();
         for (final Bucket external : externalBuckets)
           filesOfTheDrop.add(external.getFileId());
 
@@ -5764,12 +5772,13 @@ public class LocalSchema implements Schema {
       if (idx.getAssociatedBucketId() == edgeList.getFileId())
         return;
 
-    // One record tells: a bucket holds the records of one kind of owner, so the first one found is enough and the scan stops on it
+    // Every record is looked at, up to the first one of another kind: a type can be created on this bucket once nothing owns it, and
+    // its documents then follow the records the bucket already held
     final boolean[] holdsOtherRecords = new boolean[1];
     edgeList.scan((rid, view) -> {
       final byte recordType = view.size() > 0 ? view.getByte(0) : -1;
       holdsOtherRecords[0] = recordType != EdgeSegment.RECORD_TYPE && recordType != StripeDirectory.RECORD_TYPE;
-      return false;
+      return !holdsOtherRecords[0];
     }, null);
 
     if (!holdsOtherRecords[0])
@@ -5809,11 +5818,12 @@ public class LocalSchema implements Schema {
       if (idx.getAssociatedBucketId() == external.getFileId())
         return;
 
-    // One record tells: a bucket holds the records of one kind of owner, so the first one found is enough and the scan stops on it
+    // Every record is looked at, up to the first one of another kind: a type can be created on this bucket once nothing owns it, and
+    // its documents then follow the records the bucket already held
     final boolean[] holdsOtherRecords = new boolean[1];
     external.scan((rid, view) -> {
       holdsOtherRecords[0] = view.size() == 0 || view.getByte(0) != ExternalValueRecord.RECORD_TYPE;
-      return false;
+      return !holdsOtherRecords[0];
     }, null);
 
     if (!holdsOtherRecords[0])
