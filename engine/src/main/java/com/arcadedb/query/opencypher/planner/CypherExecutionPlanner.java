@@ -65,6 +65,8 @@ public class CypherExecutionPlanner {
   private final String              queryText;
   /** Why the optimizer had no plan, for the {@link CypherPlanningObserver}; null after a plan or when optimize() is overridden. */
   private       OptimizerDecline decline;
+  /** False for a branch of a UNION another branch of which writes: no hop of it is planned over a Graph Analytical View (#15961). */
+  private       boolean          readsViews = true;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
                                 final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator) {
@@ -167,7 +169,7 @@ public class CypherExecutionPlanner {
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
   protected PhysicalPlan optimize() {
-    final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters);
+    final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters, readsViews);
     final PhysicalPlan plan = optimizer.optimize();
     decline = optimizer.getDecline();
     return plan;
@@ -205,7 +207,7 @@ public class CypherExecutionPlanner {
    * fail.
    */
   protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
-    final CypherOptimizer optimizer = CypherOptimizer.forSegment(database, statement, segment, parameters);
+    final CypherOptimizer optimizer = CypherOptimizer.forSegment(database, statement, segment, parameters, readsViews);
     final PhysicalPlan plan = optimizer.optimize();
     decline = optimizer.getDecline();
     return plan;
@@ -440,7 +442,9 @@ public class CypherExecutionPlanner {
     // Create execution plans for each subquery
     final List<CypherExecutionPlan> subqueryPlans = new ArrayList<>();
     for (final CypherStatement subquery : unionStatement.getQueries()) {
-      subqueryPlans.add(branchPlanner(subquery).buildExecutionPlan(configuration));
+      final CypherExecutionPlanner branch = branchPlanner(subquery);
+      branch.readsViews = readsViews && !anotherBranchWrites(unionStatement, subquery);
+      subqueryPlans.add(branch.buildExecutionPlan(configuration));
     }
 
     // Determine if all unions are UNION ALL (no deduplication needed)
@@ -449,6 +453,20 @@ public class CypherExecutionPlanner {
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
         subqueryPlans, removeDuplicates);
+  }
+
+  /**
+   * Whether a branch of the UNION other than {@code branch} writes (#15961). The branches are all planned before the first one runs, so
+   * a view found for a later branch does not hold what an earlier one wrote; and a row of an earlier branch, kept until the statement
+   * ends, would look its nodes up after a later branch deleted them.
+   */
+  private static boolean anotherBranchWrites(final UnionStatement unionStatement, final CypherStatement branch) {
+    if (unionStatement.isReadOnly())
+      return false;
+    for (final CypherStatement other : unionStatement.getQueries())
+      if (other != branch && !other.isReadOnly()) // NOPMD: by identity, the same text may be written twice
+        return true;
+    return false;
   }
 
   /** The planner of one branch of a UNION. */
