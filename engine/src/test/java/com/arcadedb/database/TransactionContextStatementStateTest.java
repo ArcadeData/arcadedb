@@ -106,10 +106,10 @@ class TransactionContextStatementStateTest {
     // taken back recorded stays recorded, as the slot reads of #11590 do, which costs at most a retry
     CLASSIFICATION.put("outHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("inHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
-    // Issue #15007: the vertices a label write named by a RID it read and re-created a relationship to, which the commit refuses,
-    // retryably, when one was deleted since the transaction began. A note a statement taken back left only refuses a transaction that
-    // read a vertex a concurrent commit deleted: like the reads of #11590 and #12320 it costs at most a retry, never a wrong write
-    CLASSIFICATION.put("verticesReadByRid", NOT_STATEMENT_STATE);
+    // Issue #15007 and #15840: the vertices a label write named by a RID it read, and the ones an edge was appended to. The commit
+    // refuses, retryably, when one was deleted since the transaction began, so one only a statement taken back named must go with it
+    CLASSIFICATION.put("verticesReadByRid", JOURNALED);
+    CLASSIFICATION.put("edgeListOwners", JOURNALED);
     // Issue #12472: the records written to their page at once, filled only by the immediate writes of the asynchronous executor,
     // which run in the worker's transaction and in no statement. A note a taken-back statement left could only exempt from the delete
     // refusal a record whose slot the page restore put back as it was
@@ -189,6 +189,11 @@ class TransactionContextStatementStateTest {
     // the 2nd phase; a statement taken back poisons its pages for the merge, which marks them whole
     CLASSIFICATION.put("columnarRecordKeys", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("columnarRecordBuffer", NOT_STATEMENT_STATE);
+    // Issue #15287: the free room the commit measured on the pages it packed, stated once they are published. Filled in the first
+    // phase of the commit only, when no statement is open, and dropped on every teardown, so a statement taken back never meets it
+    CLASSIFICATION.put("measuredPageBuckets", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("measuredPages", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("measuredPageFreeSpace", NOT_STATEMENT_STATE);
   }
 
   @Test

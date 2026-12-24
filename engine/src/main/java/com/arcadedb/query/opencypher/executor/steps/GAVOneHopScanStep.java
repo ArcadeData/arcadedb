@@ -34,6 +34,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -169,6 +170,13 @@ public final class GAVOneHopScanStep extends AbstractExecutionStep {
         return row;
       }
     };
+  }
+
+  @Override
+  public void close() {
+    // A SCAN STOPPED BEFORE ITS END (A LIMIT, A FAILURE) GIVES ITS READ-AHEAD BACK TO THE POOL NOW, NOT WHEN IT IS COLLECTED
+    ScanPressureReporter.release(labelSources);
+    super.close();
   }
 
   private Result fetchNext(final CommandContext context) {

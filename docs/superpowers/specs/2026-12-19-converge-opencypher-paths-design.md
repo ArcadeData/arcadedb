@@ -123,6 +123,20 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
    **Done in #15778 (step 3b):** in a statement that only reads, a `MATCH` after another clause with a part of its pattern that holds no node the input rows bind (`UNWIND $rows AS r MATCH (n:T {id: r.id})`, `LOAD CSV ... AS row MATCH (n:T) WHERE n.id = row.id`, `WITH x MATCH (n:T {k: x})`, `WITH a MATCH (n:T)`), and a segment with no bound node at all, runs on the optimizer. Each such part gets one entry node joined onto the rows of the `InputRows` leaf by `IndexNestedLoopJoin` (an index takes a key read from the row), `MultiTypeIndexNestedLoopJoin`, `IdNestedLoopJoin` (a record id read from the row), `ValueHashJoin` or `CartesianProduct`, chosen by `DisconnectedPatternJoinPlanner`; the join keeps the input order, never builds on the input side, and a join over a large right side re-executes it past the buffer budget instead of failing. Still on the steps: statements that write, the bodies of subqueries, `OPTIONAL MATCH`, a segment preceded by a clause that is not a row source (anything but `MATCH`, `WITH`, `UNWIND` or `LOAD CSV`, such as `CALL` or `FOREACH`: `CALL_OR_FOREACH`), a pattern that names a relationship or a path an earlier clause bound (`RELATIONSHIP_BOUND_BEFORE`), a range or `STARTS WITH` bound read from the input row on a property an ordered index covers (`RANGE_FROM_THE_INPUT_ROW`, a named route), and whatever `legacyRoute()` refuses for the pattern itself.
 
+   **Done in #15799 (step 3c):** the segments of steps 3a and 3b run on the optimizer in a statement that writes too: `UNWIND $rows AS r MATCH (n:T {id: r.id}) SET n.x = r.x`, the same with `CREATE`, `MERGE`, `REMOVE` or `DELETE`, and a write after a row source (`MATCH (a:A) WITH a SET a.x = 1`, `WRITE_AFTER_ROW_SOURCE`, moved here from item 7). The read/write barriers are decided from the clauses, so a segment gets the ones its steps had. In a writing statement planned by its segments no hop of a segment reads a graph analytical view. The reason was that a node read from one kept its old values after the write; since #15816 it reads what the statement wrote, so the restriction can be lifted in a step of its own. That costs time where the steps read a view: a one-hop walk from 5,000 nodes with an aggregation before the `SET` took 42 ms instead of 23. A writing statement the optimizer plans whole, `MATCH (a)-[:R]->(b) SET b.x = 1`, still reads views, as before this step.
+
+   When such a segment has no more rows, it reads what its operators left of the input rows to the end, so that an error of one of them refuses the statement as on the steps, also where a join found its other side empty or a `WHERE` is always false. Two errors still differ from the steps. An expression inside the pattern or the `WHERE` of the segment is evaluated only for the pairs a join makes, so its error can be missed (`UNWIND [1, 2] AS k MATCH (m:N {id: 1 / (k - 1)}) WITH count(*) AS c CREATE (:Log {id: c})` with no node `N`), or raised where the steps never got to it. And a `LIMIT` reached before the failing row ends the statement without the error, which the steps may meet in the batch of rows they read ahead.
+
+   The shadow census compares statements that write as well, each path in a transaction that is rolled back. Run with `main` (b7169f322a) merged into the branch: 6020 seen, 2415 compared (2116 agree, 299 refused by both paths), 0 differ, 3605 skipped, mostly because the transaction of the test already held changes.
+
+   Still on the steps in a statement that writes, each under a named route:
+   - a segment after a `CREATE`, `MERGE`, `SET`, `REMOVE` or `DELETE` (`MATCH_AFTER_WRITE`);
+   - a segment whose rows reach a write in a body, that is a `FOREACH`, a `CALL { }` that writes, or a function that may run a body (`WRITES_IN_A_BODY`): what the steps answer there depends on their pull batches of 100 rows;
+   - a segment a `DELETE` behind a later `WITH` may take nodes or relationships from while it is read (`DELETE_BEHIND_A_WITH`). Such a `DELETE` waits for the rows after it since #15817, on both paths, so this route can go in a step of its own;
+   - a statement with several `MERGE`, or a `MERGE` and a `DELETE`, behind its leading `MATCH` clauses, `MATCH (a:A) MERGE (:B {id: a.id}) MERGE (:C {id: a.id})` (`SEVERAL_MERGES_OR_MERGE_WITH_DELETE`): the gate refuses it whole, so it is not planned by its segments;
+   - a statement in which a `CALL` or `FOREACH` follows the leading `MATCH` clauses, `MATCH (a:A) CALL db.labels() YIELD label SET a.x = label` (`CALL_OR_FOREACH`), refused whole in the same way;
+   - what step 3b leaves there: a segment after a `CALL` or `FOREACH` (`CALL_OR_FOREACH` too), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `OPTIONAL MATCH`, the bodies of subqueries, and whatever `legacyRoute()` refuses for the pattern itself.
+
    They all need one capability: the optimizer plans a `MATCH` whose variables can be bound by rows from outside, not only the first `MATCH` of a statement. This item is expected to split into several PRs, one per kind of input.
 3. Properties and `WHERE` on a fixed-length relationship (line 307). `VarLengthExpand` already handles them, so the fixed-length expand gets the same filter.
 
@@ -134,7 +148,7 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
 **Tier 3: the rare and the large.**
 
-7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a write before a row source (line 376).
+7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a `MATCH` after a write (`MATCH_AFTER_WRITE`). The write after a row source (line 376), listed here at first as a write before one, moved with item 2 in #15799.
 8. Inline node `WHERE` and dynamic labels (line 315).
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.

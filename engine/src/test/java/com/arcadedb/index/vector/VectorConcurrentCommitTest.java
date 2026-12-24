@@ -194,7 +194,7 @@ class VectorConcurrentCommitTest {
       assertThat(failure.get()).isNull();
 
       // The rebuild has taken its snapshot and read the pages, which lack the commit: let the commit write them now, and publish
-      index.setAfterLiveSetReadForTest(() -> {
+      index.graphBuilder().setAfterLiveSetReadForTest(() -> {
         pagesRead.countDown();
         try {
           committer.join(TimeUnit.MINUTES.toMillis(1));
@@ -205,7 +205,7 @@ class VectorConcurrentCommitTest {
       try {
         index.buildVectorGraphNow();
       } finally {
-        index.setAfterLiveSetReadForTest(null);
+        index.graphBuilder().setAfterLiveSetReadForTest(null);
       }
       assertThat(committer.isAlive()).isFalse();
       assertThat(failure.get()).isNull();
@@ -566,13 +566,13 @@ class VectorConcurrentCommitTest {
      * {@code afterLiveSetRead} once it has read them all, which is before it publishes.
      */
     private static void rebuildWith(final LSMVectorIndex index, final Runnable afterPagesParsed, final Runnable afterLiveSetRead) {
-      index.setAfterPagesParsedForTest(afterPagesParsed);
-      index.setAfterLiveSetReadForTest(afterLiveSetRead);
+      index.graphBuilder().setAfterPagesParsedForTest(afterPagesParsed);
+      index.graphBuilder().setAfterLiveSetReadForTest(afterLiveSetRead);
       try {
         index.buildVectorGraphNow();
       } finally {
-        index.setAfterPagesParsedForTest(null);
-        index.setAfterLiveSetReadForTest(null);
+        index.graphBuilder().setAfterPagesParsedForTest(null);
+        index.graphBuilder().setAfterLiveSetReadForTest(null);
       }
     }
 

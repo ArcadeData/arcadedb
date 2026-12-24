@@ -1215,7 +1215,7 @@ public enum GlobalConfiguration {
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
       a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
-      YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1237,7 +1237,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key; also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget). Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1352,18 +1352,20 @@ public enum GlobalConfiguration {
   QUERY_BATCH_MAX_BYTES("arcadedb.queryBatchMaxBytes", SCOPE.DATABASE,
       """
       Maximum bytes the scan of one bucket reads ahead of the query in one batch (issue #9404): the most one scan may hold, \
-      however idle the JVM is. A scan prefetches up to 1,024 records per bucket, which is cheap for small records but holds 1,024 \
-      whole records when they span several pages (a vertex with a big nested document): that memory is no query's buffer, so no \
-      budget accounts for it, and a few dozen concurrent queries exhaust the heap. The batch ends as soon as the bytes it copied \
-      out of the pages reach this size, whatever the record count (the size is reached or exceeded by at most one record, and a \
-      single record larger than the limit is still assembled whole); records that fit their own page are views of the cached \
-      page and are not counted. The limit applies to each bucket scan on its own, so a type with N buckets can read ahead up to N \
-      times this - but never more than arcadedb.queryScanReadAheadMaxRAM allows all the scans together. A scan starts with this \
-      size and reads less as the JVM-wide pool and the query heap budget (arcadedb.queryMaxHeapRAM) fill: at most a \
-      thirty-second of what is left of the pool, a sixty-fourth of what is left of the budget, down to one record at a time. \
-      Those shares are read once per batch and are not reservations, so scans that start together each take their share of the \
-      same remainder. A batch always holds at least one record. A change applies to the scans opened after it. 0 or a negative \
-      value disables the byte bound, and the shrinking with it (record count only)""",
+      however idle the JVM is. A scan prefetches up to 1,024 records per bucket, which is cheap for small records but holds \
+      1,024 whole records when they span several pages (a vertex with a big nested document): that memory is no query's buffer, \
+      so no budget accounts for it, and a few dozen concurrent queries exhaust the heap. The batch ends as soon as the bytes it \
+      copied out of the pages reach this size, whatever the record count (the size is reached or exceeded by at most one record, \
+      and a single record larger than the limit is still assembled whole). A record that fits its own page is a view that keeps \
+      the whole page image in the heap: the image is counted once for all the records of the batch on that page, and ends the \
+      batch only when the scan moves to another page (issue #15811). The limit applies to each bucket scan on its own, so a type \
+      with N buckets can read ahead up to N times this - but never more than arcadedb.queryScanReadAheadMaxRAM allows all the \
+      scans together. A scan starts with this size and reads less as the JVM-wide pool and the query heap budget \
+      (arcadedb.queryMaxHeapRAM) fill: at most a thirty-second of what is left of the pool, a sixty-fourth of what is left of \
+      the budget, down to one record, or the records of one page, at a time. Those shares are read once per batch and are not \
+      reservations, so scans that start together each take their share of the same remainder. A batch always holds at least one \
+      record. A change applies to the scans opened after it. 0 or a negative value disables the byte bound, and the shrinking \
+      with it (record count only)""",
       Long.class, 1024L * 1024),
 
   QUERY_SCAN_READ_AHEAD_MAX_RAM("arcadedb.queryScanReadAheadMaxRAM", SCOPE.JVM,
@@ -1371,14 +1373,15 @@ public enum GlobalConfiguration {
       Maximum memory (in MB) the scans of all the queries running in the JVM may hold read ahead at once, across every bucket of \
       every database (issue #9404). A scan reads its records in batches of up to arcadedb.queryBatchMaxBytes; this limit bounds \
       the sum of those batches, so many concurrent scans cannot hold that many times the bound. Each scan starts with its full \
-      batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record at a time. \
-      The limit is soft: a batch always holds at least one record. The bytes are given back when a batch is handed over, and \
-      by the garbage collector for a scan the caller abandoned. The rows the workers of a parallel type scan queue for its \
-      consumer are charged to the same pool until the consumer takes them (issue #15491): a worker waits for room before it \
-      loads a batch, except the worker of the part of the scan the consumer is reading, which may always queue one batch, so \
-      a full pool slows a parallel scan down without stopping it. A queued row is charged with the whole page image it keeps in \
-      the heap, not with the size of its record (issue #15315). When left at the default it is an eighth of the JVM max heap, \
-      never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
+      batch size and gets a smaller one as the pool fills - a thirty-second of what is left of it - down to one record, or the \
+      records of one page, at a time. A record that fits its own page is charged with the page image it keeps in the heap, once \
+      per page of the batch (issue #15811). The limit is soft: a batch always holds at least one record. The bytes are given \
+      back when a batch is handed over, and by the garbage collector for a scan the caller abandoned. The rows the workers of a \
+      parallel type scan queue for its consumer are charged to the same pool until the consumer takes them (issue #15491): a \
+      worker waits for room before it loads a batch, except the worker of the part of the scan the consumer is reading, which \
+      may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
+      the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
+      an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
       Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
@@ -2145,14 +2148,14 @@ public enum GlobalConfiguration {
       plugin starts""", Long.class, 60_000L),
 
   SERVER_METRICS_TRACING_ENABLED("arcadedb.serverMetrics.tracing.enabled", SCOPE.SERVER,
-      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
+      "Enable OpenTelemetry distributed tracing (requires the optional tracing plugin on the classpath). Spans are produced for every HTTP request (continuing an incoming W3C traceparent header) and, as its children, for every query and command at the engine boundary, whatever the protocol; there is no span per gRPC call or per transaction, and requests ArcadeDB sends to other servers (for example a follower forwarding to the leader) carry no traceparent. Note: query/command spans include the statement text as the db.statement span attribute, which may contain sensitive data, so secure the OTLP collector endpoint",
       Boolean.class, false),
 
   SERVER_METRICS_TRACING_ENDPOINT("arcadedb.serverMetrics.tracing.endpoint", SCOPE.SERVER, "OTLP trace export endpoint", String.class,
       "http://localhost:4317"),
 
   SERVER_METRICS_TRACING_SAMPLING_RATE("arcadedb.serverMetrics.tracing.samplingRate", SCOPE.SERVER,
-      "Parent-based trace sampling ratio in [0.0,1.0]", Float.class, 0.0f),
+      "Parent-based trace sampling ratio in [0.0,1.0]: 0 samples no new trace (a trace an upstream caller sampled is still continued), 1 samples every one. A value outside the range is clamped to it, with a WARNING, when the tracing plugin starts", Float.class, 0.0f),
 
   SERVER_METRICS_TRACING_EXCLUDED_PATHS("arcadedb.serverMetrics.tracing.excludedPaths", SCOPE.SERVER, """
       Comma-separated HTTP request paths that never produce a trace span, matched exactly against the request path \
@@ -2242,8 +2245,9 @@ public enum GlobalConfiguration {
       Closes a database no client has used for this long, in milliseconds (0 = never). Used means any query, command, \
       transaction or record operation, from any protocol; a database with a transaction open, a statement running or \
       asynchronous work queued is never closed, however long it has been quiet. The files stay where they are and the \
-      next request of any protocol reopens the database, as one not opened at startup is. A replicated (HA) database is \
-      never closed, nor one listed in arcadedb.server.databaseIdleExclude""", Long.class, 0L),
+      next request of any protocol reopens the database, as one not opened at startup is. In a cluster every node closes \
+      its own copy on its own clock: applying a replicated write counts as a use, and the next one reopens a closed \
+      copy. A database listed in arcadedb.server.databaseIdleExclude is never closed""", Long.class, 0L),
 
   SERVER_DATABASE_IDLE_CHECK_INTERVAL("arcadedb.server.databaseIdleCheckInterval", SCOPE.SERVER, """
       How often, in milliseconds, the server looks for databases to close for idleness \
@@ -2262,7 +2266,7 @@ public enum GlobalConfiguration {
       The most databases kept open at once (0 = no cap). Beyond it, each idle check closes the least recently used \
       databases that are not in use, idle timeout or not, until the count is back under the cap. A database in use is \
       never closed, so the cap can be exceeded while more databases than that are busy. The same exclusions as the idle \
-      timeout apply""", Integer.class, 0),
+      timeout apply. In a cluster each node applies the cap to its own copies""", Integer.class, 0),
 
   SERVER_QUERY_WARM_UP("arcadedb.server.queryWarmUp", SCOPE.SERVER, """
       Once the server is online, warms the query stack in the background: parses a SQL statement and runs a trivial \

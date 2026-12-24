@@ -185,7 +185,21 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
     return true;
   }
 
+  private void releaseScriptVariables() {
+    // The script that opened the query gives back what the variables of all its blocks hold
+    if (context.getParent() == null && QueryHeapBudget.isEnabled())
+      context.getQueryHeapTracker().releaseVariables();
+  }
+
   private void doExecuteInternal(final int n) {
+    try {
+      runScript(n);
+    } finally {
+      releaseScriptVariables();
+    }
+  }
+
+  private void runScript(final int n) {
     if (!executed) {
       executeUntilReturn();
       executed = true;
