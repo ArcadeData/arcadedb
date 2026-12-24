@@ -22,6 +22,7 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.ImmutableDocument;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -563,8 +564,11 @@ public final class SetClauseApplier {
    * evaluation, and a copy of an already pinned page holds the latest committed content.
    */
   private boolean reloadDocument(final Document doc, final Result result, final String variable) {
-    if (doc instanceof MutableDocument)
+    if (doc instanceof MutableDocument own) {
+      // Nothing to reload, and the right-hand sides read this very copy: see requireOwnCopyStillSelected()
+      requireOwnCopyStillSelected(own, result, selection, context);
       return false;
+    }
     final RID rid = doc.getIdentity();
     // Every record a row binds is a BaseRecord; anything else has no image to compare, so it always re-evaluates
     final BaseRecord record = doc instanceof BaseRecord baseRecord ? baseRecord : null;
@@ -572,6 +576,13 @@ public final class SetClauseApplier {
     final MutableDocument mutable = doc.modify();
     if (mutable == doc)
       return false;
+    final boolean ownCopy = rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) == mutable;
+    if (ownCopy && doc instanceof ImmutableDocument read)
+      read.markCopyBuiltOnNewerRead(mutable);
+    // #15831: asked before the mark is cleared. An earlier clause can have reloaded this very instance (the creation of a
+    // relationship takes the node for update, and keeps no copy of it when a concurrent commit gave it an edge list), and then the
+    // image it holds now is not the one the predicates were evaluated on: only the mark tells
+    final boolean staleRead = mutable.isBasedOnStaleRead();
     // #8610: the values this clause writes are evaluated again against the reloaded content (below), never against the
     // read that went stale, so the write is not the stale read-modify-write the save refuses
     mutable.clearBasedOnStaleRead();
@@ -587,20 +598,36 @@ public final class SetClauseApplier {
     // record had no buffer to compare, and the transaction's own modified copy, answered from its record cache, can
     // differ from the committed image the row read (an UNWIND fanning out onto a record already written re-evaluates
     // once per row for that reason). Any of the three asks for a new evaluation.
-    final boolean ownCopy = rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) == mutable;
-    final boolean contentChanged = ownCopy || holdsOtherContent(doc, readImage);
+    final boolean contentChanged = ownCopy || staleRead || holdsOtherContent(doc, readImage);
     // A record with no identity has nothing to reload, so it never asks for another round: the loop would not settle
     if (!contentChanged || rid == null)
       return false;
     // #11818: the predicates that selected the record were decided on the content the row read. A concurrent commit that changed
     // what they read leaves a record the statement no longer selects: writing it would build on that commit, and two concurrent
     // "MATCH (r {k: $k}) WHERE r.claimed IS NULL SET r.claimed = $me" both claimed the record. The transaction's own copy is what
-    // this transaction wrote, not a concurrent commit: the statement's own writes never unselect a row it already matched.
-    if (!ownCopy)
+    // this transaction wrote, not a concurrent commit: the statement's own writes never unselect a row it already matched. Unless
+    // it assigned no property yet and was built on a concurrent commit (#15831)
+    if (!ownCopy || staleRead && !mutable.arePropertiesAssigned())
       selection.requireStillSelected(rid, result, context);
     if (reloadedRids == null)
       reloadedRids = new HashSet<>();
     return reloadedRids.add(rid);
+  }
+
+  /**
+   * Evaluates the predicates that selected the record again on {@code own}, the copy the transaction wrote, when it holds content
+   * a concurrent commit changed since the transaction read the record and no property of the transaction (issue #15831). An earlier
+   * clause took it for update to write its edge-list heads only - the first relationship of a node in a direction is created or the
+   * head of its list moves - and evaluated no predicate: "MATCH (r) WHERE r.claimed IS NULL CREATE (r)-[:E]->(:H) SET r:Claimed"
+   * then wrote a record it no longer selects. Once a property is assigned, the write that assigned it made this check, and what
+   * the statement wrote itself never unselects a row it matched.
+   * <p>
+   * The stale-read mark stays on the copy: a value an earlier clause computed from the older read is still refused at save (#8610).
+   */
+  private static void requireOwnCopyStillSelected(final MutableDocument own, final Result row, final SelectionPredicates selection,
+      final CommandContext context) {
+    if (own.isBasedOnStaleRead() && !own.arePropertiesAssigned() && own.getIdentity() != null)
+      selection.requireStillSelected(own.getIdentity(), row, context);
   }
 
   /**
@@ -617,8 +644,8 @@ public final class SetClauseApplier {
   /**
    * Takes {@code doc}, the write target a row binds, for update: {@code modify()} pins its page and reloads it when the page moved
    * on, and every alias of the row that binds the record follows the copy. When the reload brought content a concurrent commit
-   * changed since the row read it (not the transaction's own copy), the predicates that selected the record are evaluated again on
-   * it, and the write is refused as a retryable conflict when one no longer holds (issues #11818, #12593). Shared by the writes
+   * changed since the row read it (not what the transaction itself wrote), the predicates that selected the record are evaluated
+   * again on it, and the write is refused as a retryable conflict when one no longer holds (issues #11818, #12593). Shared by the writes
    * that do not go through {@link #reloadDocument}: a REMOVE, and a label write of either clause.
    *
    * @return the copy to write, which the row binds now
@@ -627,11 +654,19 @@ public final class SetClauseApplier {
       final CommandContext context) {
     final Binary readImage = doc instanceof BaseRecord record ? record.getBuffer() : null;
     final MutableDocument mutable = doc.modify();
-    if (mutable == doc)
+    if (mutable == doc) {
+      requireOwnCopyStillSelected(mutable, row, selection, context);
       return mutable;
+    }
     RowAliases.propagateUpdate(row, doc, mutable);
     final RID rid = doc.getIdentity();
-    if (rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) != mutable && holdsOtherContent(doc, readImage))
+    if (rid == null)
+      return mutable;
+    if (context.getDatabase().getTransaction().getRecordFromCache(rid) == mutable) {
+      if (doc instanceof ImmutableDocument read)
+        read.markCopyBuiltOnNewerRead(mutable);
+      requireOwnCopyStillSelected(mutable, row, selection, context);
+    } else if (mutable.isBasedOnStaleRead() || holdsOtherContent(doc, readImage))
       selection.requireStillSelected(rid, row, context);
     return mutable;
   }

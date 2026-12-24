@@ -33,6 +33,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.MultiIterator;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.Collections;
 import java.util.Iterator;
@@ -299,6 +300,14 @@ public class FetchFromLightweightEdgeTypeStep extends AbstractExecutionStep {
       if (record instanceof Vertex vertex)
         currentVertexEdges = vertex.getEdges(Vertex.DIRECTION.OUT, edgeTypeName).iterator();
     }
+  }
+
+  @Override
+  public void close() {
+    // A WALK STOPPED BEFORE ITS END (A LIMIT, A FAILURE) GIVES ITS READ-AHEAD BACK TO THE POOL NOW, NOT WHEN IT IS COLLECTED
+    ScanPressureReporter.release(typeRecords);
+    ScanPressureReporter.release(vertices);
+    super.close();
   }
 
   @Override

@@ -302,13 +302,15 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
         .hasMessageContaining("'k'")//
         .hasMessageContaining("'C[k]'");
 
-    // the addition came first and stays, the removal is what was refused: C still has its k
+    // the removal is what was refused, and the addition in front of it is taken back with it (issue #15441): C still has its k
     assertUnchanged("C", "P", "C[k]");
+    assertThat(superTypeNames("C")).containsExactly("P");
   }
 
   @Test
   void removingTwoSuperTypesOfWhichOneStillProvidesThePropertyStopsAtTheSecond() {
-    // each removal is judged against the real state: the first one leaves C its k (Q has it), the second would not
+    // each removal is judged against the real state: the first one leaves C its k (Q has it), the second would not, and the
+    // statement that is refused takes the first one back (issue #15441)
     database.command("sql", "CREATE DOCUMENT TYPE P");
     database.command("sql", "CREATE PROPERTY P.k INTEGER");
     database.command("sql", "CREATE DOCUMENT TYPE Q");
@@ -321,9 +323,10 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
         .hasMessageContaining("'C[k]'")//
         .hasMessageContaining("removing 'Q'");
 
-    // the index never stood on a property its type lost: C keeps k through Q
+    // the index never stood on a property its type lost: C keeps k, and both links, in the order it had them
     assertUnchanged("C", "Q", "C[k]");
-    assertThat(superTypeNames("C")).containsExactly("Q");
+    assertUnchanged("C", "P", "C[k]");
+    assertThat(superTypeNames("C")).containsExactly("P", "Q");
   }
 
   @Test

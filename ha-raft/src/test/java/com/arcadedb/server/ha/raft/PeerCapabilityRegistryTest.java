@@ -701,6 +701,62 @@ class PeerCapabilityRegistryTest {
   }
 
   /**
+   * Issue #12669: the block record of a sealed TimeSeries file that says what the block was downsampled to is one an older build
+   * cannot read, and the leader ships the file to every peer. So a replicated database answers that it may be written only once
+   * every peer advertised {@link PeerCapabilities#TS_DOWNSAMPLED_GRANULARITY}, and the sealed stores ask the replicated database.
+   */
+  @Nested
+  class DownsampledGranularityCapability {
+    private final String           path = "target/databases/issue12669-downsampled-granularity-capability";
+    private       LocalDatabase    database;
+    private       FakeRaftHAServer raft;
+
+    @BeforeEach
+    void setUp() {
+      FileUtils.deleteRecursively(new File(path));
+      database = (LocalDatabase) new DatabaseFactory(path).create();
+      raft = FakeRaftHAServer.detached();
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null && database.isOpen())
+        database.drop();
+    }
+
+    @Test
+    void thisBuildAdvertisesTheRecord() {
+      assertThat(PeerCapabilities.LOCAL).contains(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY);
+    }
+
+    @Test
+    void aDatabaseThatIsNotReplicatedWritesTheRecord() {
+      assertThat(database.getWrappedDatabaseInstance().canWriteDownsampledGranularity()).isTrue();
+    }
+
+    @Test
+    void theRecordIsWithheldWhileAPeerHasNotAdvertisedIt() {
+      new RaftReplicatedDatabase(null, database, raft);
+      raft.returns("peersMissingCapability", List.of("old-peer"));
+
+      assertThat(database.getWrappedDatabaseInstance().canWriteDownsampledGranularity()).isFalse();
+      assertThat(raft.calls("peersMissingCapability")).extracting(call -> call.getFirst())
+          .contains(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY);
+    }
+
+    @Test
+    void theRecordIsWrittenOnceEveryPeerAdvertisesItAndAMembershipChangeAsksAgain() {
+      new RaftReplicatedDatabase(null, database, raft);
+      raft.returns("peersMissingCapability", List.of());
+      assertThat(database.getWrappedDatabaseInstance().canWriteDownsampledGranularity()).isTrue();
+
+      raft.returns("peersMissingCapability", List.of("joined-peer"));
+      raft.invalidateDownsampledGranularityCapability();
+      assertThat(database.getWrappedDatabaseInstance().canWriteDownsampledGranularity()).isFalse();
+    }
+  }
+
+  /**
    * Issue #11196: the three optional TX_ENTRY sections (tx-prepared-at-index, tx-fulltext-corpus-deltas, fixed-width-float-arrays)
    * are emitted by any node, so a registry that has not been filled yet must not read as "a peer does not support it". A peer that
    * was never asked is a third state: it is asked once, then the answer decides. A peer that answered no, or could not be reached,

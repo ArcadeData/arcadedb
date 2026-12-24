@@ -78,6 +78,12 @@ final class LocalCommitRegistry {
     return true;
   }
 
+  /** Whether any transaction of {@code databaseName} is registered. */
+  boolean hasCommitsOf(final String databaseName) {
+    final ConcurrentHashMap<Long, LocalCommit> commits = byDatabase.get(databaseName);
+    return commits != null && !commits.isEmpty();
+  }
+
   int size() {
     int size = 0;
     for (final ConcurrentHashMap<Long, LocalCommit> commits : byDatabase.values())

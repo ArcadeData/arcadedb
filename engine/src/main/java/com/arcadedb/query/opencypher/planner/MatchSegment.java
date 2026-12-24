@@ -53,7 +53,8 @@ import java.util.Set;
  * @param boundNames  every name the input row holds. Exact after MATCH, WITH, UNWIND and LOAD CSV clauses only:
  *                    {@link CypherExecutionPlanner#segmentRoute} keeps a segment after any other clause on the steps
  * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
- *                    cannot be listed (a {@code RETURN *}, a procedure call, a write), every name the row holds counts as read
+ *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a procedure call, a write), every name
+ *                    the row holds counts as read
  */
 public record MatchSegment(int firstClause, int lastClause, List<MatchClause> matches, Set<String> boundNodes,
                            Set<String> boundNames, Set<String> readLater) {
@@ -162,8 +163,8 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   }
 
   /**
-   * The names {@code clause} may read, a superset of them, or null when they cannot be listed: a star, a procedure call, a write,
-   * or an expression {@link CypherReferencedVariables} does not model.
+   * The names {@code clause} may read, a superset of them, or null when they cannot be listed: a star that is returned or
+   * compared by a DISTINCT, a procedure call, a write, or an expression {@link CypherReferencedVariables} does not model.
    */
   private static Set<String> readsOf(final ClauseEntry clause, final CypherStatement statement) {
     final Set<String> names = new LinkedHashSet<>();
@@ -180,10 +181,13 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
       case WITH -> {
         final WithClause with = clause.getTypedClause();
         boolean complete = true;
-        // a star forwards the row and reads nothing of it
+        // A star forwards the row and reads nothing of it, unless DISTINCT compares the rows it forwards: every name counts then.
+        // The star of an aggregating WITH is gone by now, the parser wrote its grouping keys out
         for (final ReturnClause.ReturnItem item : with.getItems())
           if (!item.isStar())
             complete &= add(names, item.getExpression());
+          else if (with.isDistinct())
+            complete = false;
         yield complete && addWhere(names, with.getWhereClause()) && addOrderBy(names, with.getOrderByClause())
             && addOptional(names, with.getSkip()) && addOptional(names, with.getLimit());
       }
@@ -235,7 +239,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
   }
 
   /** Every name the patterns of {@code matches} bind: their nodes, relationships and paths. */
-  static Set<String> variablesOf(final List<MatchClause> matches) {
+  public static Set<String> variablesOf(final List<MatchClause> matches) {
     final Set<String> variables = new LinkedHashSet<>();
     for (final MatchClause match : matches)
       if (match.hasPathPatterns())

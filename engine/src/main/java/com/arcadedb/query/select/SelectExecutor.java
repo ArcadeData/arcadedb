@@ -43,6 +43,7 @@ import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RidHashSet;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.math.BigDecimal;
 import java.util.*;
@@ -211,8 +212,9 @@ public class SelectExecutor {
   private long countMatches(final long cap) {
     startTimeout();
     final MultiIndexCursor iteratorFromIndexes = lookForIndexes();
+    Iterator<? extends Identifiable> iterator = null;
     try {
-      final Iterator<? extends Identifiable> iterator = buildIterator(iteratorFromIndexes);
+      iterator = buildIterator(iteratorFromIndexes);
       final Set<RID> filterOutRecords = iteratorFromIndexes != null && iteratorFromIndexes.getCursors() > 1
           ? ConcurrentHashMap.newKeySet() : null;
       final long limit = select.limit > -1 ? Math.min(select.limit, cap) : cap;
@@ -255,8 +257,10 @@ public class SelectExecutor {
       }
       return count;
     } finally {
-      // #5662: only the index cursor is released: the alternatives buildIterator() can return (a type or bucket scan, a
-      // MultiIterator over several buckets) hold no per-series file registration and are not closeable at all
+      // #5662: only the index cursor is closed: the alternatives buildIterator() can return (a type or bucket scan, a
+      // MultiIterator over several buckets) hold no per-series file registration and are not closeable at all. What they read
+      // ahead goes back to the pool when a limit or a failure stops them
+      ScanPressureReporter.release(iterator);
       if (iteratorFromIndexes != null)
         iteratorFromIndexes.close();
     }
