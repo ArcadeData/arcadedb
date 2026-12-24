@@ -199,10 +199,9 @@ public class GetQueryHandler extends AbstractQueryHandler {
 
   /**
    * The command is the last segment of the request path, decoded exactly once from the raw request URI. The template parameter
-   * cannot be used: Undertow decodes the path before matching (a {@code %3F} becomes a {@code ?} that then cuts the segment) but
-   * deliberately keeps {@code %2F} and {@code %5C} encoded, so the engine got {@code a%2Fb} for {@code a/b} (issue #12913). A
-   * {@code +} stays a plus, as in any path. The route has a single {@code {command}} segment, so an unencoded slash is still a 404
-   * and only the encoded spelling reaches the statement.
+   * cannot be used: Undertow decodes the path before matching but deliberately keeps {@code %2F} and {@code %5C} encoded, so the
+   * engine got {@code a%2Fb} for {@code a/b} (issue #12913). A {@code +} stays a plus, as in any path. The route has a single
+   * {@code {command}} segment, so an unencoded slash is still a 404 and only the encoded spelling reaches the statement.
    */
   private String commandSegment(final HttpServerExchange exchange) {
     final String uri = exchange.getRequestURI();
