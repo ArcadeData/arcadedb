@@ -92,6 +92,7 @@ import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.monitor.QueryProfile;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
@@ -874,18 +875,14 @@ public class PostgresNetworkExecutor extends Thread {
             portal.rowsDescribed = true;
             rememberDescribedLayout(portal);
           }
-        } catch (final CommandParsingException e) {
+        } catch (final PostgresProtocolException e) {
+          throw e;
+        } catch (final Exception e) {
           // The one reply Describe is owed is an ErrorResponse here; the client discards everything up to its
           // Sync, exactly as after a failed Execute. Without it the refusal (or any other failure of the query)
           // reached the server log only and the client waited for a RowDescription that never came.
           setExtendedProtocolError();
-          writeError(ERROR_SEVERITY.ERROR,
-          clientMessage("Syntax error on executing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e), sqlStateFor(e));
-        } catch (final PostgresProtocolException e) {
-          throw e;
-        } catch (final Exception e) {
-          setExtendedProtocolError();
-          writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
+          writeError(ERROR_SEVERITY.ERROR, statementErrorMessage("executing", e, portal.language, portal.query), sqlStateFor(e));
         } finally {
           CommandTimeoutOverride.clear();
         }
@@ -1398,17 +1395,11 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final PostgresCopyStatement.CopyException e) {
       setExtendedProtocolError();
       writeError(ERROR_SEVERITY.ERROR, e.getMessage(), e.sqlState);
-    } catch (final CommandParsingException e) {
-      // The "Syntax error" wording assumes only genuine parse failures reach this arm, which holds because this
-      // path runs an already-parsed statement and execution failures are CommandExecutionException. If a
-      // CommandParsingException ever wraps a non-parse cause here, sqlStateFor reports that cause - correctly, and
-      // clients branch on the SQLSTATE - while this text would still read "Syntax error".
-      setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR,
-          clientMessage("Syntax error on executing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e), sqlStateFor(e));
     } catch (final Exception e) {
       setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
+      writeError(ERROR_SEVERITY.ERROR,
+          statementErrorMessage("executing", e, portal != null ? portal.language : null, portal != null ? portal.query : null),
+          sqlStateFor(e));
     } finally {
       CommandTimeoutOverride.clear();
       if (portal != null)
@@ -1799,12 +1790,9 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final PostgresCopyStatement.CopyException e) {
       // A COPY this server declines is not a syntax error, and the message says what to do instead.
       failSimpleQuery(e.getMessage(), e.sqlState);
-    } catch (final CommandParsingException e) {
-      // See the note on the same arm in executeCommand about the "Syntax error" wording.
-      failSimpleQuery(clientMessage("Syntax error on executing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e),
-          sqlStateFor(e));
     } catch (final Exception e) {
-      failSimpleQuery(clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
+      failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
+          sqlStateFor(e));
     } finally {
       if (admission != null)
         admission.close();
@@ -4163,6 +4151,8 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void parseCommand(final long messageBodyLength) {
+    // The statement as its engine is handed it, which the answer to a refusal is decided from: null until the text is read
+    Query query = null;
     try {
       // PARSE
       final String portalName = readString(messageBodyLength);
@@ -4210,7 +4200,6 @@ public class PostgresNetworkExecutor extends Thread {
       for (int i = 0; i < paramCount; i++)
         declaredTypes[i] = channel.readUnsignedInt();
 
-      final Query query;
       try {
         query = getLanguageAndQuery(statementText);
       } catch (final PostgresQueryLanguages.Refusal refusal) {
@@ -4532,13 +4521,10 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final PostgresCopyStatement.CopyException e) {
       setExtendedProtocolError();
       writeError(ERROR_SEVERITY.ERROR, e.getMessage(), e.sqlState);
-    } catch (final CommandParsingException e) {
-      setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR,
-          clientMessage("Syntax error on parsing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e), sqlStateFor(e));
     } catch (final Exception e) {
       setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on parsing query: " + e.getMessage(), e), sqlStateFor(e));
+      writeError(ERROR_SEVERITY.ERROR,
+          statementErrorMessage("parsing", e, query != null ? query.language : null, query != null ? query.query : null), sqlStateFor(e));
     }
   }
 
@@ -5406,6 +5392,53 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private String clientMessage(final String message, final Throwable cause) {
     return withLeaderRedirect(concealableMessage(message, cause), cause);
+  }
+
+  /**
+   * The text of the ErrorResponse for the failure of the statement {@code statement} of {@code language}, as the query or the
+   * portal holds it: {@link #clientMessage}, except that the refusal of that statement at COMPILATION (a syntax error, an unknown
+   * function or procedure, an undefined variable) is answered in full in production mode too (issue #15774, the rule of #15765).
+   * It names the client's own text, which is what it needs to fix it. What fails while the statement runs stays concealed, and so
+   * does the refusal of a statement the engine compiled from a value it read: it names another text.
+   * <p>
+   * A refusal revealed in production mode is worded from the frame {@link ErrorConcealment#isCompileRefusal} vetted
+   * ({@link ErrorConcealment#reasonOf}) and never from the cause of the failure caught, a frame nothing vouches for.
+   *
+   * @param action    what the protocol was doing with the statement: "executing" or "parsing"
+   * @param language  the language of the statement, null when the failure came before its text was read
+   * @param statement the statement without its language marker, null when there is none
+   */
+  private String statementErrorMessage(final String action, final Exception error, final String language, final String statement) {
+    final boolean syntax = error instanceof CommandParsingException;
+    final String prefix = (syntax ? "Syntax error on " : "Error on ") + action + " query: ";
+    if (server.isProductionMode() && ErrorConcealment.isCompileRefusal(error, compiledTextOf(language, statement)))
+      return prefix + ErrorConcealment.describe(ErrorConcealment.reasonOf(error));
+    if (!syntax)
+      return clientMessage(prefix + error.getMessage(), error);
+    // The "Syntax error" wording assumes only genuine parse failures are a CommandParsingException, which holds on the paths that
+    // run an already-parsed statement, where execution failures are CommandExecutionException. If one ever wraps a non-parse
+    // cause, sqlStateFor reports that cause - correctly, and clients branch on the SQLSTATE - while this text still reads
+    // "Syntax error". A cause that has no message of its own says nothing: the reason of the failure is named instead of "null"
+    final String cause = error.getCause() != null ? error.getCause().getMessage() : error.getMessage();
+    return clientMessage(prefix + (cause != null && !cause.isBlank() ? cause : ErrorConcealment.describe(ErrorConcealment.reasonOf(error))),
+        error);
+  }
+
+  /**
+   * The text the engine compiled for the statement {@code statement} of {@code language}, which is the one its refusal names
+   * (the statement {@link CommandParsingException#isCompiledFrom} is asked about): the engine text ({@link #toEngineText}) of the statement,
+   * or of the query inside a {@code COPY (query) TO STDOUT}, the only part of a COPY an engine is handed. Null when there is
+   * nothing to compare. Computed on the error path only.
+   */
+  private String compiledTextOf(final String language, final String statement) {
+    if (language == null || statement == null)
+      return null;
+    try {
+      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? PostgresCopyStatement.parse(statement).getQuery() : statement);
+    } catch (final RuntimeException e) {
+      // A COPY this server declines: no engine compiled anything of it
+      return null;
+    }
   }
 
   /**
