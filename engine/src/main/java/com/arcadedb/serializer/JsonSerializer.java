@@ -1238,12 +1238,12 @@ public class JsonSerializer {
    * The digits go where the pattern can take them (issue #14883): an existing fraction field ({@code S}, outside quotes) is widened
    * in place, wherever it is; otherwise a {@code .SSS...} fraction follows the seconds field. Appended blindly at the end of the
    * pattern it came after an era or a quoted literal ({@code "... BC.000"}, {@code "...000Z.000"}), text no pattern reads back.
+   * The schema pattern reads the fraction back where it is put here (issue #15444, {@link DateUtils#getFractionTolerantFormatter}).
    * <ul>
    *   <li>the default pattern: the fraction is appended for the column's precision, trailing zeros included, as before. The
    *   built-in SQL-timestamp shape reads that text back;</li>
    *   <li>any other pattern with a seconds field: the fraction follows the seconds only when the value has one
-   *   ({@code valueHasFraction}). No parser reads a fraction the user's pattern does not have, so a whole second renders exactly in
-   *   that pattern and reads back, as it does inside a list;</li>
+   *   ({@code valueHasFraction}), so a whole second renders exactly in that pattern, as it does inside a list;</li>
    *   <li>no seconds field, or a sub-second field spelled with {@code n} (nano-of-second) or {@code N} (nano-of-day) rather than
    *   {@code S}: the pattern is the user's and is left alone. A {@code .SSS} after the seconds would print the fraction twice.</li>
    * </ul>
@@ -1261,36 +1261,18 @@ public class JsonSerializer {
     if (needed == 0)
       return baseFormat;
 
-    // the end of the last fraction run and of the last seconds field outside quotes ('' toggles twice, so it needs no case)
-    int fractionEnd = -1;
-    int fractionLength = 0;
-    int secondsEnd = -1;
-    boolean nanoField = false;
-    boolean quoted = false;
-    for (int i = 0; i < baseFormat.length(); i++) {
-      final char c = baseFormat.charAt(i);
-      if (c == '\'')
-        quoted = !quoted;
-      else if (quoted)
-        continue;
-      else if (c == 'S') {
-        fractionLength = i == fractionEnd ? fractionLength + 1 : 1;
-        fractionEnd = i + 1;
-      } else if (c == 's')
-        secondsEnd = i + 1;
-      else if (c == 'n' || c == 'N')
-        nanoField = true;
-    }
-
+    // the same scan the schema pattern is read back with (DateUtils.getFractionTolerantFormatter, issue #15444), so the fraction
+    // goes exactly where the reader looks for it
+    final DateUtils.SecondFields fields = DateUtils.scanSecondFields(baseFormat);
     final int insertAt;
     final String insert;
-    if (fractionEnd >= 0) {
-      if (fractionLength >= needed)
+    if (fields.hasFractionField()) {
+      if (fields.fractionLength() >= needed)
         return baseFormat;
-      insertAt = fractionEnd;
-      insert = "S".repeat(needed - fractionLength);
-    } else if (secondsEnd > 0 && !nanoField && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
-      insertAt = secondsEnd;
+      insertAt = fields.fractionEnd();
+      insert = "S".repeat(needed - fields.fractionLength());
+    } else if (fields.fractionInsertionPoint() > 0 && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
+      insertAt = fields.fractionInsertionPoint();
       insert = "." + "S".repeat(needed);
     } else
       return baseFormat;

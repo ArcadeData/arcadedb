@@ -35,6 +35,7 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexBuildTestHooks;
@@ -834,9 +835,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
       } else
         created = null;
-    } catch (final NeedRetryException | DatabaseIsReadOnlyException e) {
+    } catch (final NeedRetryException | DatabaseIsReadOnlyException | ValidationException e) {
       // The refusal of a database open in read-only mode reaches the caller as it is, like the one of every other schema
-      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build
+      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build. So does a build
+      // refused over a stored value the declared type cannot read (issue #15035), which HTTP answers 400 only unwrapped
       if (cleanedUp(cleanedInSession[0], schema, indexes, e)
           && (recoveryMarker[0] == null || recoveryMarker[0].baselineRestored(database)))
         clearRecoveryMarker(recoveryMarker[0], e);
@@ -857,9 +859,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // check, such as an analyzer class that cannot be instantiated) or of a stored key (a null one under NULL_STRATEGY ERROR) is
       // not a failed build. Both are dedicated types, so they are looked for in the whole cause chain: a wrapper added between the
       // factory and this catch cannot turn the refusal back into a server fault. Any other IllegalArgumentException under the
-      // build may be an invariant of the build and keeps the plain IndexException
+      // build may be an invariant of the build and keeps the plain IndexException. A refusal a factory raises as such (a key type
+      // the index kind cannot hold, issue #15439) stays one too
       final boolean refused = CauseChain.find(e, InvalidIndexDefinitionException.class) != null
-          || CauseChain.find(e, NullIndexKeyException.class) != null;
+          || CauseChain.find(e, NullIndexKeyException.class) != null || CauseChain.find(e, IndexBuildRefusedException.class) != null;
       throw refused ? new IndexBuildRefusedException(failure, e) : new IndexException(failure, e);
     } finally {
       // A build that failed holds the deferral still (a finished one gave it back under the lock): the index it was filling is
