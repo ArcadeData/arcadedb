@@ -9383,7 +9383,8 @@ public class LocalSchema implements Schema {
 
       return index;
 
-    } catch (final NeedRetryException e) {
+    } catch (final NeedRetryException | ValidationException e) {
+      // A build refused over the stored data reaches the caller as the refusal it is (issue #15035), not wrapped as a failed build
       dropIndexInternal(indexName);
       throw e;
     } catch (final Exception e) {
