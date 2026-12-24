@@ -1209,6 +1209,11 @@ class TypeCreationTest {
       database.transaction(() -> database.newDocument("MvSource").set("name", "n").save());
       database.getSchema().buildMaterializedView().withName("MvManual").withQuery("SELECT name FROM MvSource")
           .withRefreshMode(MaterializedViewRefreshMode.MANUAL).create();
+      // A per-record view switched away from INCREMENTAL, and a grouped MANUAL one, which the ALTER back catches up (#15043)
+      database.command("sql", "CREATE MATERIALIZED VIEW MvBackPerRecord AS SELECT name FROM MvSource REFRESH INCREMENTAL");
+      database.command("sql", "ALTER MATERIALIZED VIEW MvBackPerRecord REFRESH MANUAL");
+      database.command("sql", "CREATE MATERIALIZED VIEW MvBackGrouped AS SELECT name, count(*) AS c FROM MvSource GROUP BY name REFRESH MANUAL");
+      database.transaction(() -> database.newDocument("MvSource").set("name", "m").save());
     }
 
     @ParameterizedTest(name = "{0}")
@@ -1317,6 +1322,15 @@ class TypeCreationTest {
       MV_PER_RECORD_ALTER_UPGRADE(db -> {
         db.command("sql", "ALTER MATERIALIZED VIEW MvManual REFRESH INCREMENTAL").close();
         assertThat(((MaterializedViewImpl) db.getSchema().getMaterializedView("MvManual")).isPerRecord()).isTrue();
+      }),
+      // The ALTER back to INCREMENTAL of a view that missed commits runs a full pass inside the frame, without a quiescence (#15043)
+      MV_PER_RECORD_ALTER_BACK(db -> {
+        db.command("sql", "ALTER MATERIALIZED VIEW MvBackPerRecord REFRESH INCREMENTAL").close();
+        assertThat(db.countType("MvBackPerRecord", false)).isEqualTo(2L);
+      }),
+      MV_GROUPED_ALTER_BACK(db -> {
+        db.command("sql", "ALTER MATERIALIZED VIEW MvBackGrouped REFRESH INCREMENTAL").close();
+        assertThat(db.countType("MvBackGrouped", false)).isEqualTo(2L);
       });
 
       private final Consumer<LocalDatabase> action;

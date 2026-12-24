@@ -490,8 +490,9 @@ public class DocumentValidator {
    * a {@link ValidationException} naming the property and the value when it does not satisfy them (#9112). The value is
    * first read the way the write path would read it, so an INTEGER stored before a LONG declaration is a legal LONG, while
    * {@code 'abc'} or {@code true} is not under an INTEGER one. A value that reads as the declared type but is not of it in the
-   * way a scan compares it, a text under any type but STRING or a number under a BOOLEAN, is refused too: the record would keep
-   * it as it is and an index on the property would disagree with a scan (issues #10204, #14795).
+   * way a scan compares it, a text under any type but STRING, a number under a BOOLEAN, or a FLOAT, DOUBLE or DECIMAL under another
+   * of the three, is refused too: the record would keep it as it is and an index on the property would disagree with a scan
+   * (issues #10204, #14795, #15826). An integer is accepted under the three when it reads as the same number.
    * <p>
    * Existence (MANDATORY / NOTNULL) is not part of this: it has its own rule, {@link #unmetExistenceConstraint}.
    * A LIST, MAP, EMBEDDED or LINK declaration (with or without {@code OF}) holds the stored value to exactly the check the save path
@@ -541,16 +542,14 @@ public class DocumentValidator {
               "is declared as " + type + " but a stored value does not fit it without loss: " + stored);
         return;
       }
-      if (constraints.checkType() && (stored instanceof String || type == Type.BOOLEAN && !(stored instanceof Boolean))) {
+      if (constraints.checkType() && (stored instanceof String || type == Type.BOOLEAN && !(stored instanceof Boolean)
+          || comparesUnlikeItsKey(type, stored))) {
         // Readable is not enough: the record keeps the text (or the number under a BOOLEAN), an index on the property keys the
         // converted value while a scan compares the stored one, and the two disagree on equality, ranges and order. The mirror of
-        // the STRING refusal above (issues #10204, #14795)
-        final String property = Identifier.quote(p.getName());
+        // the STRING refusal above (issues #10204, #14795). So do a FLOAT, a DOUBLE and a DECIMAL under one another: each equals a
+        // different set of numbers (Type.numbersEqual), so 0.1f under a DECIMAL equals (double) 0.1f, which its key 0.1 does not (#15826)
         throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName()
-                + ", which an index on it would not compare as a scan does: " + truncatedValue(stored)
-                + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
-                + property + " = " + property + ".convert('" + type + "'))");
+            "is declared as " + type + " but " + describeUnlikeItsKey(document, p.getName(), type, stored));
       }
       value = converted;
     }
@@ -592,17 +591,52 @@ public class DocumentValidator {
     return text.length() > 100 ? text.substring(0, 100) + "..." : text;
   }
 
-  /** NaN and the infinities have no integral value at all, so they never survive a narrowing */
+  /**
+   * Whether the two are the same number, one of them being an integer. A FLOAT or a DOUBLE is read by its shortest text, as a scan
+   * reads it. NaN and the infinities have no integral value at all, so they never survive a narrowing
+   */
   private static boolean sameIntegralValue(final Number original, final Number narrowed) {
-    if ((original instanceof Byte || original instanceof Short || original instanceof Integer || original instanceof Long)
-        && (narrowed instanceof Byte || narrowed instanceof Short || narrowed instanceof Integer || narrowed instanceof Long))
+    if (isIntegralValue(original) && isIntegralValue(narrowed))
       // the common case, and an allocation-free one
       return original.longValue() == narrowed.longValue();
+    if (isIntegralValue(original) && Math.abs(original.doubleValue()) <= 1 << 24)
+      // a FLOAT or a DOUBLE holds every integer up to 2^24
+      return true;
 
     final double asDouble = original.doubleValue();
     if (Double.isNaN(asDouble) || Double.isInfinite(asDouble))
       return false;
     return new BigDecimal(original.toString()).compareTo(new BigDecimal(narrowed.toString())) == 0;
+  }
+
+  /**
+   * Whether a scan compares {@code stored} unlike the key an index on a FLOAT, DOUBLE or DECIMAL property holds for it: a value of
+   * another of the three, or an integer that a FLOAT or a DOUBLE reads as another number (possible past 2^24 and 2^53). An index
+   * would not find such a record by its own value (issue #15826).
+   */
+  public static boolean comparesUnlikeItsKey(final Type type, final Object stored) {
+    return switch (type) {
+      case FLOAT -> stored instanceof Number number && (isIntegralValue(number) ?
+          !sameIntegralValue(number, number.floatValue()) :
+          !(number instanceof Float));
+      case DOUBLE -> stored instanceof Number number && (isIntegralValue(number) ?
+          !sameIntegralValue(number, number.doubleValue()) :
+          !(number instanceof Double));
+      case DECIMAL -> stored instanceof Float || stored instanceof Double;
+      default -> false;
+    };
+  }
+
+  /** What a refusal says about a stored value an index on a property of {@code type} would not compare as a scan does. */
+  public static String describeUnlikeItsKey(final Document document, final String propertyName, final Type type, final Object stored) {
+    final String property = Identifier.quote(propertyName);
+    return "a stored value is a " + stored.getClass().getSimpleName() + ", which an index on it would not compare as a scan does: "
+        + truncatedValue(stored) + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName())
+        + " SET " + property + " = " + property + ".convert('" + type + "'))";
+  }
+
+  private static boolean isIntegralValue(final Number value) {
+    return value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte;
   }
 
   private static boolean isIntegralType(final Type type) {

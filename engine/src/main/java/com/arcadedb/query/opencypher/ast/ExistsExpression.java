@@ -46,9 +46,7 @@ public class ExistsExpression implements Expression {
   private final OneHopPattern oneHop;
 
   /**
-   * Used by the runtime paths that synthesize an existential subquery from a pattern already held as an AST
-   * ({@link PatternPredicateExpression}). Such an expression is built while the query runs, never handed to the
-   * parse-time validation, so it carries no parsed body.
+   * An existential subquery with no parsed body, which runs from its text through {@link CorrelatedSubqueryRewriter}.
    */
   public ExistsExpression(final String subquery, final String text) {
     this(subquery, text, null);

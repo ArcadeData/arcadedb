@@ -30,6 +30,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -43,6 +44,10 @@ import java.util.NoSuchElementException;
  * <p>
  * Each pull is a run of the plan over what the step before it answers to that pull, as the steps of the clauses it replaces do: the
  * chain a RETURN DISTINCT runs once per row pulls it again for every row. The plan is executed when the first row is asked for.
+ * <p>
+ * A run that has no more rows reads what its operators left of the input, and drops it: a join whose other side is empty stops before
+ * the end of its input, and a WHERE that is always false never starts it. The steps read it all, so an error of an input row fails the
+ * statement rather than being answered as no rows (#15850). A consumer that stops before the end of the run reads no more.
  * <p>
  * The run that starts the statement, whose plan is a scan of a label or of relationship types, can also hand its rows to the
  * aggregation of the WITH after it in the workers of a parallel scan, as the MATCH of a statement of one run does (issue #8797).
@@ -136,7 +141,7 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
   private final class Run implements ResultSet {
     private final CommandContext ctx;
     private final int            nRecords;
-    private       ResultSet      input;
+    private       InputOfARun    input;
     private       ResultSet      rows;
     private       boolean        ended;
 
@@ -153,7 +158,11 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
       try {
         if (rows == null)
           start();
-        return rows.hasNext();
+        if (rows.hasNext())
+          return true;
+        if (input != null)
+          input.readToTheEnd(ctx);
+        return false;
       } finally {
         if (ctx.isProfiling()) {
           if (cost < 0)
@@ -165,7 +174,7 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
 
     private void start() {
       if (prev != null) {
-        input = new ClosedOnce(prev.syncPull(ctx, nRecords));
+        input = new InputOfARun(prev.syncPull(ctx, nRecords));
         InputRows.feed(ctx, segment, input);
       }
       rows = plan.getRootOperator().execute(ctx, nRecords);
@@ -191,20 +200,35 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
           rows.close();
       } finally {
         if (input != null) {
-          input.close();
+          input.end();
           InputRows.release(ctx, segment);
         }
       }
     }
   }
 
-  /** The rows of the step before, closed once whether the plan or the run closes them first. */
-  private static final class ClosedOnce implements ResultSet {
+  /**
+   * The rows of the step before, closed once and by the run alone: a join closes its input as soon as it knows it has no more rows,
+   * and the run still has to read the rest of it.
+   */
+  private static final class InputOfARun implements ResultSet {
     private final ResultSet rows;
     private       boolean   closed;
 
-    private ClosedOnce(final ResultSet rows) {
+    private InputOfARun(final ResultSet rows) {
       this.rows = rows;
+    }
+
+    /** Reads the rows the plan left, holding none, and closes. */
+    private void readToTheEnd(final CommandContext ctx) {
+      if (closed)
+        return;
+      final WorkGuard guard = WorkGuard.forCommandDeadline(ctx);
+      while (rows.hasNext()) {
+        guard.check();
+        rows.next();
+      }
+      end();
     }
 
     @Override
@@ -219,8 +243,13 @@ public class OptimizedSegmentStep extends AbstractExecutionStep implements Paral
       return rows.next();
     }
 
+    /** Called by the plan, which may be done with its input before the run is: {@link #end} closes it. */
     @Override
     public void close() {
+      // The run closes the input
+    }
+
+    private void end() {
       if (!closed) {
         closed = true;
         rows.close();

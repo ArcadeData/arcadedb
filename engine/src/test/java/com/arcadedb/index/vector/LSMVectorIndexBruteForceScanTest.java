@@ -42,7 +42,6 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -334,11 +333,8 @@ class LSMVectorIndexBruteForceScanTest extends TestHelper {
 
     try {
       final List<Pair<RID, Float>> results = new ArrayList<>();
-      final Method bruteForceScan = LSMVectorIndex.class.getDeclaredMethod("bruteForceScan",
-          VectorFloat.class, int.class, Set.class, List.class, RandomAccessVectorValues.class, int[].class);
-      bruteForceScan.setAccessible(true);
       // Pass snapshot A together with vectorsFromA - they must stay consistent regardless of the live field.
-      bruteForceScan.invoke(index, query, 5, null, results, vectorsFromA, ordinalA);
+      index.exactScan().bruteForceScan(query, 5, null, results, vectorsFromA, ordinalA);
 
       assertThat(results).isNotEmpty();
       final Pair<RID, Float> top = results.getFirst();

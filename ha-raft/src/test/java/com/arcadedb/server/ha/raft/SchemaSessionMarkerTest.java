@@ -32,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -141,6 +142,84 @@ class SchemaSessionMarkerTest {
 
     assertThat(stateMachine.quarantineCause(DB)).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
     assertThat(marker()).as("the quarantine is on record, the marker has done its work").doesNotExist();
+  }
+
+  /** The write of the quarantine is best effort: until it took, the marker is the only record a restart can read (issue #15900). */
+  @Test
+  void aRefusedSessionKeepsItsMarkerWhileItsQuarantineIsNotOnDisk() throws Exception {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    final Path appliedIndex = refuseWritesOfTheAppliedIndex();
+    try {
+      final RaftReplicatedDatabase replicated = refusedSession(stateMachine);
+      assertThat(marker()).as("a restart before the resync has nothing else to read the quarantine from").exists();
+
+      // Nor does the end of a transaction, which saves the schema, take it
+      replicated.begin();
+      replicated.rollback();
+      assertThat(marker()).exists();
+    } finally {
+      acceptWritesOfTheAppliedIndex(appliedIndex);
+    }
+
+    // The process ends here: the next start finds no quarantine, and raises it on the strength of the marker
+    final ArcadeStateMachine restarted = stateMachine();
+    leader(restarted, new FakeRaftTransactionBroker());
+    assertThat(restarted.isDatabaseDiverged(DB)).isFalse();
+    assertThat(restarted.quarantineDatabasesWithAnOpenSchemaSession()).containsExactly(DB);
+    assertThat(marker()).doesNotExist();
+    assertThat(stateMachine().isDatabaseDiverged(DB)).isTrue();
+  }
+
+  @Test
+  void aLaterWriteOfTheQuarantineReleasesTheMarker() throws Exception {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    final Path appliedIndex = refuseWritesOfTheAppliedIndex();
+    final RaftReplicatedDatabase replicated;
+    try {
+      replicated = refusedSession(stateMachine);
+    } finally {
+      acceptWritesOfTheAppliedIndex(appliedIndex);
+    }
+    assertThat(marker()).exists();
+
+    // Every write of the file carries the quarantines, the one of an entry applied for any database included
+    synchronized (stateMachine.appliedIndexes.appliedIndexFileLock) {
+      assertThat(stateMachine.appliedIndexes.persistAppliedIndexFile()).isTrue();
+    }
+    replicated.begin();
+    replicated.rollback();
+
+    assertThat(marker()).as("the quarantine is on record").doesNotExist();
+    assertThat(stateMachine().isDatabaseDiverged(DB)).isTrue();
+  }
+
+  /** Lifted without a new copy: a marker left behind would bring back at the next start what was just lifted. */
+  @Test
+  void aQuarantineLiftedWithoutAResyncTakesTheMarkerItKeptWithIt() throws Exception {
+    final ArcadeStateMachine accepted = stateMachine();
+    Path appliedIndex = refuseWritesOfTheAppliedIndex();
+    try {
+      refusedSession(accepted);
+      assertThatThrownBy(() -> accepted.quarantine.acceptDivergedDatabase(DB, "root")).isInstanceOf(IOException.class);
+      assertThat(marker()).as("nothing was lifted").exists();
+    } finally {
+      acceptWritesOfTheAppliedIndex(appliedIndex);
+    }
+    assertThat(accepted.quarantine.acceptDivergedDatabase(DB, "root")).isNotNull();
+    assertThat(marker()).as("the operator accepted this copy").doesNotExist();
+
+    // The leader answered that it does not hold the database
+    final ArcadeStateMachine cleared = stateMachine();
+    appliedIndex = refuseWritesOfTheAppliedIndex();
+    try {
+      cleared.appliedIndexes.openSchemaSession(DB);
+      cleared.markStateDiverged(DB, DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    } finally {
+      acceptWritesOfTheAppliedIndex(appliedIndex);
+    }
+    assertThat(marker()).exists();
+    cleared.clearDivergedDatabase(DB);
+    assertThat(marker()).doesNotExist();
   }
 
   @Test
@@ -495,6 +574,31 @@ class SchemaSessionMarkerTest {
       Thread.sleep(5);
     }
     assertThat(parked).as("thread %s parked", thread.getName()).isEqualTo(20);
+  }
+
+  /** Runs a schema session whose entry is refused, which quarantines the database. */
+  private RaftReplicatedDatabase refusedSession(final ArcadeStateMachine stateMachine) {
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine, new FakeRaftTransactionBroker().fails("replicateSchema",
+        new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down"))));
+    assertThatThrownBy(() -> replicated.recordFileChanges(() -> {
+      replicated.getSchema().createDocumentType("Created", 1);
+      return null;
+    })).isInstanceOf(NeedRetryException.class);
+    assertThat(stateMachine.quarantineCause(DB)).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    return replicated;
+  }
+
+  /** No write can replace the file of the quarantines: a directory with something in it stands in its place. */
+  private Path refuseWritesOfTheAppliedIndex() throws IOException {
+    final Path appliedIndex = databases.resolve(".raft").resolve("applied-index");
+    Files.deleteIfExists(appliedIndex);
+    Files.createDirectories(appliedIndex.resolve("occupied"));
+    return appliedIndex;
+  }
+
+  private static void acceptWritesOfTheAppliedIndex(final Path appliedIndex) throws IOException {
+    Files.delete(appliedIndex.resolve("occupied"));
+    Files.delete(appliedIndex);
   }
 
   private String schemaFile() throws Exception {
