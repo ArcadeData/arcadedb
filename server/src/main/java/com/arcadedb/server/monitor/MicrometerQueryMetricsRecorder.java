@@ -23,6 +23,7 @@ import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.server.ArcadeDBServer;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.config.MeterFilter;
 
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
@@ -58,12 +59,11 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   // Maximum number of distinct DATABASE NAMES allowed in the "db" tag of arcadedb.query.duration, matching
   // the budget the HTTP RED timer gives the same tag. Far above any realistic per-server database count.
   public static final  int    MAX_DB_TAG_VALUES        = 1_000;
-  // The one value above and beyond a database name that the tag can carry: OVERFLOW_DB_TAG.
-  public static final  int    RESERVED_DB_TAG_VALUES   = 1;
-  // The names the "db" tag takes. ArcadeDBServer.startMetrics() installs a MeterFilter with this same limit that DENIES a meter
-  // whose db would be one name too many, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to engage
-  // at this number of names and not only at MAX_QUERY_TIMERS cached tuples: between the two every sample of a new database was
-  // dropped, the "other" series included. Kept for the life of the JVM, like the filter's own count of names.
+  // The names the "db" tag takes. The MeterFilter ArcadeDBServer.startMetrics() installs DENIES a meter whose db is a name past
+  // these, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to engage at this number of names and
+  // not only at MAX_QUERY_TIMERS cached tuples: between the two every sample of a new database was dropped, the "other" series
+  // included (issue #15077). The filter asks this same budget (databaseTagFilter), and a dropped database gives its slot back
+  // (removeDatabase), so the names counted are the ones that have series now, not every name the JVM ever saw.
   private static final DatabaseTagBudget DATABASE_BUDGET = new DatabaseTagBudget(MAX_DB_TAG_VALUES);
   // Ceiling on the number of cached tuples: a MeterFilter can deny the meter but cannot stop computeIfAbsent
   // from retaining the key, so the cache needs a bound of its own. Sized as a multiple of MAX_DB_TAG_VALUES
@@ -107,6 +107,8 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
    */
   public static void invalidateTimerCache() {
     QUERY_TIMERS.clear();
+    // No timer is left to carry a name: the next generation starts with the whole budget
+    DATABASE_BUDGET.reset();
     DroppedDatabaseMetrics.forgetDroppedNames();
   }
 
@@ -114,8 +116,9 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
    * Removes the timers of a dropped database, from the cache and from the registries. They are never removed otherwise: a server
    * that creates and drops databases kept every one of their {@code db} series (two histograms of 69 buckets each) for the life
    * of the JVM, so each scrape listed all the databases it ever had - 17.8 MB after 1,100 create, query and drop cycles. The
-   * name keeps its place in the {@code db} tag budget, which the registry filter does not give back either; a database created
-   * again under the name registers its timers again.
+   * name gives its place in the {@code db} tag budget back, once its timers are gone, so the budget bounds the databases that
+   * have series and not the ones the server ever had (issue #15077); a database created again under the name registers its
+   * timers again.
    * <p>
    * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and
    * remembers the name first, for the sample that arrives late.
@@ -129,6 +132,16 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
       Metrics.globalRegistry.remove(timer);
       return true;
     });
+    DATABASE_BUDGET.release(database);
+  }
+
+  /**
+   * The registry-side backstop of the {@code db} tag of {@code arcadedb.query.duration}: denies the meter of a database name the
+   * budget of this recorder does not admit. It asks the budget {@link #queryTimer} asks, so the two agree on which names fit and
+   * a dropped database frees its slot for both.
+   */
+  public static MeterFilter databaseTagFilter() {
+    return DATABASE_BUDGET.meterFilter("arcadedb.query.duration");
   }
 
   /** Number of tuples currently cached. Package-private for direct unit testing of the ceiling. */
@@ -137,8 +150,8 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
   }
 
   /**
-   * Forgets the database names admitted to the {@code db} tag. For tests only: a running server never releases one, because the
-   * registry filter it pairs with does not either. Package-private for direct unit testing.
+   * Forgets the database names admitted to the {@code db} tag. For tests only: a running server releases the name of a dropped
+   * database, and all of them when it dismantles its metrics. Package-private for direct unit testing.
    */
   static void resetDatabaseBudget() {
     DATABASE_BUDGET.reset();
@@ -182,8 +195,9 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
     if (DroppedDatabaseMetrics.isDropped(database, server))
       return queryTimer(protocol, OVERFLOW_DB_TAG, language, type, server);
 
-    // A name past the budget is collapsed here, before anything is cached or registered: the registry filter would deny its meter
-    if (!OVERFLOW_DB_TAG.equals(database) && !DATABASE_BUDGET.admit(database))
+    // A name past the budget is collapsed here, before anything is cached or registered: the registry filter would deny its meter.
+    // The values that name no database cost no budget, by the one rule the drop and the filter follow
+    if (!DroppedDatabaseMetrics.isReservedDbTag(database) && !DATABASE_BUDGET.admit(database))
       return queryTimer(protocol, OVERFLOW_DB_TAG, language, type, server);
 
     if (QUERY_TIMERS.size() >= MAX_QUERY_TIMERS && !OVERFLOW_DB_TAG.equals(database))

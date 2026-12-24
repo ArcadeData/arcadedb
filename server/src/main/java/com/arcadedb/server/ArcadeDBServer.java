@@ -1239,10 +1239,10 @@ public class ArcadeDBServer {
         AbstractServerHttpHandler.MAX_METHOD_TAG_VALUES, MeterFilter.deny()));
     // arcadedb.http.requests / db: the handler already collapses a {database} path parameter naming no existing
     // database onto a constant, but database name churn - or a future route exposing another free segment as
-    // "db" - must not be able to grow the registry either (issue #6805).
-    config.meterFilter(MeterFilter.maximumAllowableTags("arcadedb.http.requests", "db",
-        AbstractServerHttpHandler.MAX_DB_TAG_VALUES + AbstractServerHttpHandler.RESERVED_DB_TAG_VALUES,
-        MeterFilter.deny()));
+    // "db" - must not be able to grow the registry either (issue #6805). Not maximumAllowableTags: it counts
+    // every name the JVM ever saw and never forgets one, so create/drop churn used the names up for good. This
+    // one asks the budget the handler collapses on, which a dropped database gives its name back to (#15077).
+    config.meterFilter(AbstractServerHttpHandler.databaseTagFilter());
     // arcadedb.query.duration / language: the recorder already collapses anything that does not name a
     // registered query engine onto a constant, but the language reaches it straight from the caller, so this
     // meter gets the same registry-side backstop its HTTP sibling has (issue #7122).
@@ -1251,11 +1251,9 @@ public class ArcadeDBServer {
             + MicrometerQueryMetricsRecorder.RESERVED_LANGUAGE_TAG_VALUES,
         MeterFilter.deny()));
     // arcadedb.query.duration / db: same reasoning as the HTTP timer's "db" tag - the value is a real database
-    // name, so only create/drop churn can grow it. The recorder collapses the names past this many onto "other" itself
-    // (DatabaseTagBudget), so what this denies is only what a path around it would register (issue #7122).
-    config.meterFilter(MeterFilter.maximumAllowableTags("arcadedb.query.duration", "db",
-        MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + MicrometerQueryMetricsRecorder.RESERVED_DB_TAG_VALUES,
-        MeterFilter.deny()));
+    // name, so only create/drop churn can grow it. The recorder collapses the names past the budget onto "other" itself
+    // (DatabaseTagBudget), so what this denies is only what a path around it would register (issues #7122, #15077).
+    config.meterFilter(MicrometerQueryMetricsRecorder.databaseTagFilter());
   }
 
   private void startMetrics() {

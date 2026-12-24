@@ -18,6 +18,9 @@
  */
 package com.arcadedb.server.monitor;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -67,6 +70,50 @@ class DatabaseTagBudgetTest {
 
     assertThat(budget.size()).isZero();
     assertThat(budget.admit("b")).isTrue();
+  }
+
+  @Test
+  void aReleasedNameGivesItsSlotToTheNextOne() {
+    final DatabaseTagBudget budget = new DatabaseTagBudget(2);
+    budget.admit("a");
+    budget.admit("b");
+    assertThat(budget.admit("c")).isFalse();
+
+    budget.release("a");
+
+    assertThat(budget.size()).isEqualTo(1);
+    assertThat(budget.admit("c")).as("the slot of the dropped database is free").isTrue();
+    assertThat(budget.admit("a")).as("and it is one slot, not two").isFalse();
+    assertThat(budget.admit("b")).isTrue();
+
+    // Releasing a name that holds no slot frees nothing
+    budget.release("never-admitted");
+    assertThat(budget.size()).isEqualTo(2);
+  }
+
+  @Test
+  void theMeterFilterDeniesOnlyTheNamesTheBudgetRefusesOnItsOwnMeter() {
+    final DatabaseTagBudget budget = new DatabaseTagBudget(1);
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    registry.config().meterFilter(budget.meterFilter("budget.test"));
+
+    Timer.builder("budget.test").tag("db", "a").register(registry);
+    Timer.builder("budget.test").tag("db", "b").register(registry);
+    assertThat(registry.find("budget.test").tag("db", "a").timer()).isNotNull();
+    assertThat(registry.find("budget.test").tag("db", "b").timer()).as("past the budget the meter is denied").isNull();
+
+    // The values that name no database, a meter without the tag and any other meter are not this filter's business
+    Timer.builder("budget.test").tag("db", "other").register(registry);
+    Timer.builder("budget.test").tag("path", "/p").register(registry);
+    Timer.builder("another.meter").tag("db", "b").register(registry);
+    assertThat(registry.find("budget.test").tag("db", "other").timer()).isNotNull();
+    assertThat(registry.find("budget.test").tag("path", "/p").timer()).isNotNull();
+    assertThat(registry.find("another.meter").tag("db", "b").timer()).isNotNull();
+    assertThat(budget.size()).isEqualTo(1);
+
+    budget.release("a");
+    Timer.builder("budget.test").tag("db", "b").register(registry);
+    assertThat(registry.find("budget.test").tag("db", "b").timer()).as("the released slot admits the next name").isNotNull();
   }
 
   @Test

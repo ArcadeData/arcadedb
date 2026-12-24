@@ -61,8 +61,8 @@ import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.http.UnsupportedContentEncodingException;
-import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.monitor.DatabaseTagBudget;
+import com.arcadedb.server.monitor.DroppedDatabaseMetrics;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -70,6 +70,7 @@ import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.server.security.UserAlreadyExistsException;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.transport.RequestReplyReceiverContext;
 import io.undertow.io.IoCallback;
@@ -293,11 +294,6 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // bound and the cache-side bound below are one number rather than two independently-chosen ones. Far above
   // any realistic per-server database count.
   public static final  int        MAX_DB_TAG_VALUES  = 1_000;
-  // The values above and beyond a database name that the "db" tag can carry: "none", UNKNOWN_DB_TAG and
-  // OVERFLOW_DB_TAG. MeterFilter.maximumAllowableTags counts EVERY distinct value of the tag, so the filter
-  // limit has to be the database-name budget plus these, or a server that has used the whole budget on real
-  // names would have its own collapse values denied - exactly the meters that exist to keep cardinality down.
-  public static final  int        RESERVED_DB_TAG_VALUES = 3;
   // Ceiling on the number of cached tuples: a MeterFilter can deny the meter but cannot stop computeIfAbsent
   // from retaining the key, so the cache needs a bound of its own. Sized as a multiple of MAX_DB_TAG_VALUES
   // so that a deployment with the maximum admissible number of databases still gets per-database RED
@@ -307,10 +303,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // ceiling: the size test and the computeIfAbsent are not one atomic step, so concurrent misses right at the
   // boundary can overshoot it by a bounded handful of entries before the collapse engages.
   private static final int        MAX_HTTP_REQUEST_TIMERS = MAX_DB_TAG_VALUES * 10;
-  // The database names the "db" tag takes. The MeterFilter ArcadeDBServer.startMetrics() installs with MAX_DB_TAG_VALUES DENIES a
-  // meter whose db would be one name too many, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to
-  // engage at this number of names and not only at MAX_HTTP_REQUEST_TIMERS cached tuples: between the two every request on a new
-  // database was left out of the series, the "other" one included. Kept for the life of the JVM, like the filter's own count.
+  // The database names the "db" tag takes. The MeterFilter ArcadeDBServer.startMetrics() installs DENIES a meter whose db is a
+  // name past these, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to engage at this number of
+  // names and not only at MAX_HTTP_REQUEST_TIMERS cached tuples: between the two every request on a new database was left out of
+  // the series, the "other" one included (issue #15077). The filter asks this same budget (databaseTagFilter), and a dropped
+  // database gives its slot back (removeDatabaseTimers), so the names counted are the ones that have series now, not every name
+  // the JVM ever saw. The values that name no database ("none", UNKNOWN_DB_TAG, OVERFLOW_DB_TAG) cost no budget.
   // Package-private for the test that fills it without registering a meter per name.
   static final         DatabaseTagBudget DATABASE_BUDGET = new DatabaseTagBudget(MAX_DB_TAG_VALUES);
   // Cache of resolved arcadedb.http.requests timers keyed by the bounded tag tuple
@@ -2203,12 +2201,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   public static void invalidateTimerCache() {
     HTTP_REQUEST_TIMERS.clear();
+    // No timer is left to carry a name: the next generation starts with the whole budget
+    DATABASE_BUDGET.reset();
   }
 
   /**
    * Removes the {@code arcadedb.http.requests} timers of a dropped database, from the cache and from the registries: nothing else
-   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. A
-   * database created again under the name registers its timers again.
+   * removes them, so a server that creates and drops databases listed all of them in every scrape for the life of the JVM. The
+   * name gives its place in the {@code db} tag budget back, once its timers are gone, so the budget bounds the databases that
+   * have series and not the ones the server ever had (issue #15077). A database created again under the name registers its
+   * timers again.
    * <p>
    * Reached through {@link DroppedDatabaseMetrics#remove(String)}, which says when (a drop, never a deregistration) and holds the
    * one rule for the values of the tag that name no database. A request of the database that ends after this is tagged
@@ -2225,6 +2227,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       Metrics.globalRegistry.remove(timer);
       return true;
     });
+    DATABASE_BUDGET.release(database);
+  }
+
+  /**
+   * The registry-side backstop of the {@code db} tag of {@code arcadedb.http.requests}: denies the meter of a database name the
+   * budget of this handler does not admit. It asks the budget {@link #httpRequestTimer} asks, so the two agree on which names fit
+   * and a dropped database frees its slot for both.
+   */
+  public static MeterFilter databaseTagFilter() {
+    return DATABASE_BUDGET.meterFilter("arcadedb.http.requests");
   }
 
   /**
@@ -2266,7 +2278,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
     // A name past the budget is collapsed before anything is cached or registered: the registry filter would deny its meter. The
     // constants the tag carries for a route without a database, or one naming none that exists, are not names and cost no budget.
-    if (!isReservedDatabaseTag(db) && !DATABASE_BUDGET.admit(db))
+    if (!DroppedDatabaseMetrics.isReservedDbTag(db) && !DATABASE_BUDGET.admit(db))
       return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
 
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
@@ -2284,14 +2296,9 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             .register(Metrics.globalRegistry));
   }
 
-  /** The values of the "db" tag that are no database name: the three RESERVED_DB_TAG_VALUES. */
-  private static boolean isReservedDatabaseTag(final String db) {
-    return "none".equals(db) || UNKNOWN_DB_TAG.equals(db) || OVERFLOW_DB_TAG.equals(db);
-  }
-
   /**
-   * Forgets the database names admitted to the "db" tag. For tests only: a running server never releases one, because the registry
-   * filter it pairs with does not either.
+   * Forgets the database names admitted to the "db" tag. For tests only: a running server releases the name of a dropped database,
+   * and all of them when it dismantles its metrics.
    */
   static void resetDatabaseBudget() {
     DATABASE_BUDGET.reset();

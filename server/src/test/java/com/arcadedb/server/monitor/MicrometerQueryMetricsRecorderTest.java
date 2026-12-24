@@ -26,7 +26,6 @@ import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
-import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -344,14 +343,13 @@ class MicrometerQueryMetricsRecorderTest {
    * database and of every one after it is dropped: neither its own series nor the "other" one carries it (issue #15077).
    * <p>
    * The series the recorder chose are replayed on a registry of this test's own carrying that filter, rather than read back from
-   * {@code Metrics.globalRegistry}: once any server has started in this fork the global registry carries the filter too, with the
-   * names earlier tests used already counted and no way to forget them, so what it denies depends on the test order.
+   * {@code Metrics.globalRegistry}, which carries the filter only once a server has started in this fork: what it denies would
+   * depend on the test order.
    */
   @Test
   void theQueriesOfDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
     final MeterRegistry registry = new SimpleMeterRegistry();
-    registry.config().meterFilter(MeterFilter.maximumAllowableTags("arcadedb.query.duration", "db",
-        MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + MicrometerQueryMetricsRecorder.RESERVED_DB_TAG_VALUES, MeterFilter.deny()));
+    registry.config().meterFilter(MicrometerQueryMetricsRecorder.databaseTagFilter());
 
     final int extra = 50;
     final int databases = MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + extra;
@@ -372,5 +370,39 @@ class MicrometerQueryMetricsRecorderTest {
 
     // The names inside the budget keep their own series
     assertThat(registry.find("arcadedb.query.duration").tag("db", "db0").timer()).isNotNull();
+  }
+
+  /**
+   * The budget bounds the databases that have series, not the ones the server ever had: a server that creates and drops databases
+   * used the thousand names up, and from then on every new database was reported as "other" only, with a handful of databases
+   * left, until the JVM restarted (issue #15077).
+   */
+  @Test
+  void aDroppedDatabaseGivesItsPlaceInTheBudgetToTheNextOne() {
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    registry.config().meterFilter(MicrometerQueryMetricsRecorder.databaseTagFilter());
+
+    for (int i = 0; i < MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES; i++)
+      MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "db" + i, "sql", "query");
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "created-later", "sql", "command").getId().getTag("db"))
+        .isEqualTo("other");
+
+    // Create, query and drop many more databases than the budget has names: each one is its own series while it lives
+    DroppedDatabaseMetrics.remove("db0");
+    for (int i = 0; i < MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + 50; i++) {
+      final String name = "tenant" + i;
+      final Meter.Id id = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, name, "sql", "query").getId();
+      assertThat(id.getTag("db")).isEqualTo(name);
+      // and the registry-side filter agrees with the recorder: the series it chose is registered, not denied
+      Timer.builder(id.getName()).tags(id.getTags()).register(registry);
+      assertThat(registry.find("arcadedb.query.duration").tag("db", name).timer()).isNotNull();
+      DroppedDatabaseMetrics.remove(name);
+    }
+
+    // The budget is full again once the freed slot is taken
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "taker", "sql", "query").getId().getTag("db"))
+        .isEqualTo("taker");
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "one-too-many", "sql", "query").getId().getTag("db"))
+        .isEqualTo("other");
   }
 }
