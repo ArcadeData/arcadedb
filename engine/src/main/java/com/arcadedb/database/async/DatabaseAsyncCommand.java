@@ -174,10 +174,15 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
-      tracingScope.close();
-      ProtocolContext.set(previousProtocol);
-      if (dbContext != null)
-        dbContext.setCurrentUser(previousUser);
+      // The principal first, and the tracing scope last and on its own: nothing that fails while the optional tracing context is
+      // detached may leave the submitter's principal or protocol on a thread the next task reuses (GHSA-5j4x-3jfw-8xv3)
+      try {
+        if (dbContext != null)
+          dbContext.setCurrentUser(previousUser);
+        ProtocolContext.set(previousProtocol);
+      } finally {
+        tracingScope.close();
+      }
     }
   }
 

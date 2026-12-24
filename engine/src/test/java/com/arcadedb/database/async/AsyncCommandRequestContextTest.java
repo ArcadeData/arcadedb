@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,9 +48,14 @@ class AsyncCommandRequestContextTest extends TestHelper {
   private final List<String> recordedProtocols = new CopyOnWriteArrayList<>();
   private final List<String> tracedParents     = new CopyOnWriteArrayList<>();
 
+  /** Makes the scope of the test tracer fail when it is closed, as a tracing handler that throws would. */
+  private volatile boolean failOnDetach;
+
   @Override
   protected void beginTest() {
     database.getSchema().createDocumentType("Doc");
+    // One worker: "the next task runs on the thread the previous one ran on" is then a fact, not a matter of the round robin
+    database.async().setParallelLevel(1);
 
     QueryMetricsRecorder.Holder.register(
         (protocol, databaseName, language, type, durationNanos) -> recordedProtocols.add(type + ":" + protocol));
@@ -72,6 +78,8 @@ class AsyncCommandRequestContextTest extends TestHelper {
               TRACE.remove();
             else
               TRACE.set(previous);
+            if (failOnDetach)
+              throw new IllegalStateException("the tracing handler failed while the scope was closed");
           };
         };
       }
@@ -116,6 +124,34 @@ class AsyncCommandRequestContextTest extends TestHelper {
 
     assertThat(recordedProtocols).contains("command:internal").doesNotContain("command:http");
     assertThat(tracedParents).contains("command:null").doesNotContain("command:request-1");
+  }
+
+  /**
+   * The tracing context is optional, the protocol and the principal bound with it are not: a tracer that fails while its scope is
+   * closed must not keep them on the worker, where the next task of any kind would run under them.
+   */
+  @Test
+  @Timeout(60)
+  void aTracerFailingToDetachLeavesNothingOfTheSubmitterOnTheWorker() throws Exception {
+    failOnDetach = true;
+    ProtocolContext.set("http");
+    TRACE.set("request-1");
+    runAsync(false, "INSERT INTO Doc SET a = 1");
+    assertThat(recordedProtocols).contains("command:http");
+
+    // A task that binds no protocol of its own sees what the command left on the worker
+    ProtocolContext.clear();
+    TRACE.remove();
+    final AtomicReference<String> protocolOnTheWorker = new AtomicReference<>();
+    final AtomicReference<String> traceOnTheWorker = new AtomicReference<>("unset");
+    database.async().transaction(() -> {
+      protocolOnTheWorker.set(ProtocolContext.get());
+      traceOnTheWorker.set(TRACE.get());
+    });
+    database.async().waitCompletion();
+
+    assertThat(protocolOnTheWorker.get()).isEqualTo(ProtocolContext.INTERNAL);
+    assertThat(traceOnTheWorker.get()).isNull();
   }
 
   private void runAsync(final boolean query, final String statement) throws Exception {

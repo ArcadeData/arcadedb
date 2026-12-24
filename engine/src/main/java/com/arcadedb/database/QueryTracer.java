@@ -138,15 +138,26 @@ public interface QueryTracer {
 
     /**
      * Makes a captured context current on the calling thread, until the returned scope is closed. A {@code null} context, or one that
-     * cannot be attached, is a scope that does nothing.
+     * cannot be attached, is a scope that does nothing. Neither this call nor the close of the scope it returns ever throws: the
+     * caller binds the submitter's principal and protocol around the same work, on a thread that is reused, and a tracer that fails
+     * must not get in the way of putting those back.
      */
     public static Scope attach(final Handoff handoff) {
       if (handoff == null)
         return Scope.NO_OP;
       try {
-        return handoff.attach();
-      } catch (final RuntimeException e) {
-        LogManager.instance().log(Holder.class, Level.WARNING, "Error attaching the query tracing context", e);
+        final Scope scope = handoff.attach();
+        if (scope == null)
+          return Scope.NO_OP;
+        return () -> {
+          try {
+            scope.close();
+          } catch (final Throwable t) {
+            LogManager.instance().log(Holder.class, Level.WARNING, "Error detaching the query tracing context", t);
+          }
+        };
+      } catch (final Throwable t) {
+        LogManager.instance().log(Holder.class, Level.WARNING, "Error attaching the query tracing context", t);
         return Scope.NO_OP;
       }
     }

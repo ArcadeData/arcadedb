@@ -78,7 +78,14 @@ public final class MicrometerQueryTracer implements QueryTracer {
 
     return () -> {
       final Observation.Scope scope = current.openScope();
-      return scope::close;
+      return () -> {
+        // As for the span below: a failure detaching the optional context must never disturb the thread that ran the command.
+        try {
+          scope.close();
+        } catch (final Throwable t) {
+          LogManager.instance().log(MicrometerQueryTracer.class, Level.WARNING, "Error closing the query tracing handoff scope", t);
+        }
+      };
     };
   }
 
