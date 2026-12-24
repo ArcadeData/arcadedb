@@ -11709,8 +11709,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
   /**
    * The ordinal {@code ordinalMap} has for {@code vectorId}, negative when it has none. {@code lookup} is the one of
-   * {@code ordinalMap} when a renumbering compaction translated it, {@code null} otherwise: such a map holds -1 entries and is not sorted, so it cannot be
-   * binary searched (issue #9241).
+   * {@code ordinalMap} when a renumbering compaction translated it, {@code null} otherwise: such a map holds -1 entries
+   * and is not sorted, so it cannot be binary searched (issue #9241).
    */
   private static int ordinalIn(final int[] ordinalMap, final OrdinalLookup lookup, final int vectorId) {
     return lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId);
