@@ -35,6 +35,17 @@ import com.arcadedb.schema.LocalVertexType;
 import com.arcadedb.schema.VertexType;
 
 public class RecordFactory {
+  /**
+   * Whether the type byte is that of a record the engine keeps for itself, and not of a document, a vertex or an edge: a segment or
+   * the stripe directory of an edge list, or the value of an EXTERNAL property.
+   */
+  public static boolean isEngineRecordType(final byte recordType) {
+    return switch (recordType) {
+      case EdgeSegment.RECORD_TYPE, StripeDirectory.RECORD_TYPE, ExternalValueRecord.RECORD_TYPE -> true;
+      default -> false;
+    };
+  }
+
   public Record newImmutableRecord(final Database database, final DocumentType type, final RID rid, final byte recordType) {
     return switch (recordType) {
       case Document.RECORD_TYPE -> new ImmutableDocument(database, type, rid, null);

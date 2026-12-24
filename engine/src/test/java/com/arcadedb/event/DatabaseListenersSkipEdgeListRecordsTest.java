@@ -231,7 +231,7 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
       });
       assertThat(asked).containsAll(rids);
 
-      // THE LISTENER IS A READ FILTER: ITS REFUSAL HIDES THE RECORD OF EVERY ONE OF THOSE BUCKETS
+      // The listener is a read filter: its refusal hides the record of every one of those buckets
       database.getEvents().registerListener(refuseAll);
       database.transaction(() -> {
         for (final RID rid : rids)
@@ -302,8 +302,12 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
     final DocumentType notes = database.getSchema().buildDocumentType().withName("Notes").withTotalBuckets(0).create();
     final Bucket adopted = database.getSchema().createBucket(article.getBuckets(false).getFirst().getName() + "_ext");
     notes.addBucket(adopted);
-    final AtomicReference<RID> note = new AtomicReference<>();
-    database.transaction(() -> note.set(database.newDocument("Notes").set("name", "secret").save().getIdentity()));
+    final List<RID> stored = new ArrayList<>();
+    database.transaction(() -> {
+      stored.add(database.newDocument("Notes").set("name", "secret").save().getIdentity());
+      // Does not fit one page: read as a chain of chunks
+      stored.add(database.newDocument("Notes").set("name", "x".repeat(600_000)).save().getIdentity());
+    });
     notes.removeBucket(adopted);
     article.createProperty("body", Type.STRING).setExternal(true);
     assertThat(database.getSchema().getInvolvedTypeByBucketId(adopted.getFileId())).isEqualTo(article);
@@ -316,10 +320,12 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
     database.getEvents().registerListener(refuse);
     try {
       database.transaction(() -> {
-        assertThatThrownBy(() -> database.lookupByRID(note.get(), true)).isInstanceOf(RecordNotFoundException.class);
+        for (final RID rid : stored)
+          assertThatThrownBy(() -> database.lookupByRID(rid, true)).isInstanceOf(RecordNotFoundException.class);
         assertThat(adopted.iterator().hasNext()).isFalse();
       });
-      assertThat(asked).containsExactly(note.get(), note.get());
+      assertThat(asked).as("each one once by the lookup and once by the scan")
+          .containsExactly(stored.get(0), stored.get(1), stored.get(0), stored.get(1));
     } finally {
       database.getEvents().unregisterListener(refuse);
     }

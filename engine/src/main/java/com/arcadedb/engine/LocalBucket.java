@@ -23,11 +23,11 @@ import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.ExternalValueRecord;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
+import com.arcadedb.database.RecordFactory;
 import com.arcadedb.database.RecordInternal;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.BrokenChunkChainException;
@@ -37,7 +37,6 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.PageCorruptionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.EdgeSegment;
-import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -3086,11 +3085,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * owns holds none of them, so its records are not looked at.
    */
   private boolean isEngineRecordOfUnownedBucket(final Binary content) {
-    if (database.getSchema().getTypeByBucketId(fileId) != null || content.size() == 0)
-      return false;
-    final byte recordType = content.getByte(0);
-    return recordType == EdgeSegment.RECORD_TYPE || recordType == StripeDirectory.RECORD_TYPE
-        || recordType == ExternalValueRecord.RECORD_TYPE;
+    return database.getSchema().getTypeByBucketId(fileId) == null && content.size() > 0
+        && RecordFactory.isEngineRecordType(content.getByte(0));
   }
 
   /** Whether a BEFORE READ listener exists and no type owns this bucket: only the content tells whose its records are. */
