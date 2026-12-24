@@ -36,6 +36,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -427,6 +429,16 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #12521
+    /** The CALL in front keeps the statement on the steps; the optimizer plans the second MATCH of the forms without it. */
+    @Test
+    void unwindBeforeTheExpansionKeepsEveryRowOnTheSteps() {
+      createSingleRelationship();
+      assertThat(rowsOf("CALL { RETURN 1 AS one } MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DELETE r RETURN i"))
+          .isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
     @Test
     void detachDeleteAfterUnwindKeepsEveryRow() {
       createSingleRelationship();
@@ -806,8 +818,10 @@ class CypherDeleteEagerMaterializationRegressionTest {
     }
 
     // Regression: #6631
-    @Test
-    void deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the MATCH
       database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-passthrough").create();
 
       database.transaction(() -> {
@@ -820,7 +834,7 @@ class CypherDeleteEagerMaterializationRegressionTest {
 
       database.transaction(() -> {
         try (ResultSet result = database.command("opencypher",
-            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+            "PROFILE " + clauseBefore + "MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
                 + "WITH n, o "
                 + "DETACH DELETE n RETURN o.id AS id")) {
           while (result.hasNext())
@@ -1141,6 +1155,17 @@ class CypherDeleteEagerMaterializationRegressionTest {
       final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x");
 
       assertThat(rows).hasSize(ROWS);
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    /** The CALL in front keeps the statement on the steps; the optimizer plans the MATCH of the forms without it. */
+    @Test
+    void detachDeleteAnswersEveryRowOnTheSteps() {
+      final List<String> rows = run(
+          "CALL { RETURN 1 AS one } UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x");
+
       assertThat(rows).isEqualTo(expectedRows());
       assertOnlyUnmatchedLeft();
     }
