@@ -673,7 +673,7 @@ public class LocalSchema implements Schema {
    */
   private final       Set<String>                            reportedUpgradeWarnings       = ConcurrentHashMap.newKeySet();
   // Issue #13430: the work handed to runOwedInBackground() that has not run yet
-  private final        AtomicInteger                          owedWorkInBackground = new AtomicInteger();
+  private final       AtomicInteger                          owedWorkInBackground          = new AtomicInteger();
   private              MaterializedViewScheduler              materializedViewScheduler;
   /**
    * Warms, in the background, the indexes a reload re-created cold (issue #10021). Holds no thread until it is asked to.
@@ -4367,8 +4367,8 @@ public class LocalSchema implements Schema {
    * whichever way it ends, for a transaction rolled back by a thread that must not run that work itself (issue #13430, see
    * {@code TransactionContext.rollbackTakingOwedCallbacks()}). {@code done} runs after the work, whatever its outcome.
    * <p>
-   * Under the monitor {@link #close()} shuts the scheduler down under, and never under a lock of the database: the callers include
-   * the thread applying a replicated change, which must not wait for one. A close reports the database closed before it closes the
+   * Under the monitor of this schema, which {@link #close()} shuts the scheduler down under and which is held briefly, and under no
+   * lock of the database: the callers include the thread applying a replicated change, which must not wait for one. A close reports the database closed before it closes the
    * schema, so the work is either handed to a scheduler the close has not stopped yet, or refused. A scheduler created here
    * after the close would be a thread nothing stops.
    *
