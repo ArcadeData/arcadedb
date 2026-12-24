@@ -540,6 +540,9 @@ public class GraphSONImporterFormat extends AbstractTinkerPopImporterFormat {
    *
    * @return {@code value} itself when it holds no such map, otherwise a copy of the lists and maps that hold one
    */
+  // The reference comparisons below are the point, not an oversight: a value that holds no such map comes back as itself, and
+  // equals() would walk every nested list and map to answer what the identity already says.
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
   static Object embeddedDocuments(final Object value, final DatabaseInternal database, final Set<String> typesBefore) {
     if (value instanceof Map<?, ?> map) {
       Map<Object, Object> converted = null;
