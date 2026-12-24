@@ -553,6 +553,56 @@ public class ImmutableDocumentLazyLoadingInconsistencyTest extends TestHelper {
   }
 
   /**
+   * Issue #15894: a listener that reads a property of the record and returns that same record moves the position of the
+   * record's own buffer, or replaces the buffer when it reloads the record. The accessor that triggered the lazy load
+   * must still read from the first property.
+   */
+  @Test
+  void afterReadListenerReadingAPropertyAndReturningTheSameRecordLeavesTheBufferAtTheProperties() {
+    assertFirstReadAfterListener(record -> record.asDocument().get("publicProperty"));
+  }
+
+  @Test
+  void afterReadListenerReloadingAndReturningTheSameRecordLeavesTheBufferAtTheProperties() {
+    assertFirstReadAfterListener(record -> {
+      record.reload();
+      record.asDocument().get("publicProperty");
+    });
+  }
+
+  private void assertFirstReadAfterListener(final Consumer<Record> onRead) {
+    database.transaction(() -> database.getSchema().createVertexType("SecurityReadVertex"));
+
+    final RID[] rids = new RID[2];
+    database.transaction(() -> {
+      rids[0] = database.newDocument("SecurityTest").set("publicProperty", "public_value", "secretProperty", "secret_value")
+          .save().getIdentity();
+      rids[1] = database.newVertex("SecurityReadVertex").set("publicProperty", "public_value", "secretProperty", "secret_value")
+          .save().getIdentity();
+    });
+
+    final AfterRecordReadListener reader = record -> {
+      onRead.accept(record);
+      return record;
+    };
+
+    database.getEvents().registerListener(reader);
+    try {
+      database.transaction(() -> {
+        for (final RID rid : rids) {
+          // Not loaded yet: every accessor below is the first one to touch the content of its own instance.
+          assertThat(((Document) database.lookupByRID(rid, false)).get("secretProperty")).isEqualTo("secret_value");
+          assertThat(((Document) database.lookupByRID(rid, false)).has("secretProperty")).isTrue();
+          assertThat(((Document) database.lookupByRID(rid, false)).getPropertyNames())
+              .containsExactlyInAnyOrder("publicProperty", "secretProperty");
+        }
+      });
+    } finally {
+      database.getEvents().unregisterListener(reader);
+    }
+  }
+
+  /**
    * The other half of the #5723 change, stated deliberately: a record whose RID no longer resolves now REPORTS that,
    * where before the missing lazy load was indistinguishable from a record with no properties. This is the same
    * contract {@link #consistentExceptionTypesInLazyLoading()} pins down for the other accessors - an accessor of this
