@@ -421,12 +421,12 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
       };
       final AtomicReference<Throwable> failure = new AtomicReference<>();
       final Thread writer = start(() -> database.transaction(() -> read(rid).modify().set("n", 7).set("v", "new").save()), failure);
+      final AtomicReference<String> seen = new AtomicReference<>();
       try {
         await(halfPublished);
         if (read(rid).getInteger("n") != 7)
           continue;
 
-        final AtomicReference<String> seen = new AtomicReference<>();
         final Thread reader = start(() -> {
           database.begin(isolation);
           try {
@@ -448,13 +448,14 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
         else
           resume.countDown();
         reader.join();
-        assertThat(failure.get()).isNull();
-        return seen.get();
       } finally {
         resume.countDown();
         writer.join();
         PageManager.publishPagesHookForTesting = null;
+        // of the writer too, which goes on only now when the reader was interrupted or the value came first
+        assertThat(failure.get()).isNull();
       }
+      return seen.get();
     }
     throw new AssertionError("no commit published the main record before its value");
   }
