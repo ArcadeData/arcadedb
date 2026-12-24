@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.backup;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -27,8 +28,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,17 +61,29 @@ class SetBackupConfigValidationIT extends BaseGraphServerTest {
   private static final String GOOD = "{\"version\":1,\"enabled\":false,\"backupDirectory\":\"set-backup-config-validation\","
       + "\"defaults\":{\"schedule\":{\"type\":\"frequency\",\"frequencyMinutes\":30},\"retention\":{\"maxFiles\":3}}}";
 
+  // A root of its own, so the default backup directory under it belongs to this test alone
+  private static final String ROOT = "./target/set-backup-config-validation-root";
+
   private Path configFile;
+  private Path defaultBackupDirectory;
+
+  @Override
+  protected void onServerConfiguration(final ContextConfiguration config) {
+    config.setValue(GlobalConfiguration.SERVER_ROOT_PATH, ROOT);
+  }
 
   @BeforeEach
   void locateTheConfigFile() throws IOException {
     configFile = Path.of(getServer(0).getConfigPath(), AutoBackupConfig.CONFIG_FILE_NAME);
+    defaultBackupDirectory = Path.of(getServer(0).getRootPath(), AutoBackupConfig.DEFAULT_BACKUP_DIR).normalize();
     Files.deleteIfExists(configFile);
+    Files.deleteIfExists(defaultBackupDirectory);
   }
 
   @AfterEach
   void deleteTheConfigFile() throws IOException {
     Files.deleteIfExists(configFile);
+    Files.deleteIfExists(defaultBackupDirectory);
   }
 
   @Test
@@ -95,5 +113,42 @@ class SetBackupConfigValidationIT extends BaseGraphServerTest {
     final BackupConfigLoader loader = new BackupConfigLoader(getServer(0).getConfigPath(),
         getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
     assertThat(loader.loadConfig()).as("what is on disk is what the plugin loads at startup").isNotNull();
+  }
+
+  @Test
+  void theCommandAnswersARefusedDocumentAsAClientErrorAndWritesNothing() throws Exception {
+    final HttpClient client = HttpClient.newHttpClient();
+
+    for (final String refused : REFUSED_AT_STARTUP) {
+      final JSONObject payload = new JSONObject().put("command", "set backup config").put("config", new JSONObject(refused));
+      final HttpRequest request = HttpRequest.newBuilder().uri(new URI(getServerHttpUrl("/api/v1/server")))
+          .header("Authorization", "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()))
+          .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(payload.toString())).build();
+
+      assertThat(client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).as(refused).isEqualTo(400);
+      assertThat(configFile).as("nothing is written for " + refused).doesNotExist();
+    }
+  }
+
+  /**
+   * An enabled document that names no backup directory gets the default one, and the plugin checks that directory when the server
+   * starts like one the document names. A default that leaves the server root through a symbolic link was accepted and written,
+   * and stopped the next start.
+   */
+  @Test
+  void anEnabledDocumentWhoseDefaultBackupDirectoryLeavesTheRootIsRefusedAndNotWritten() throws IOException {
+    final ServerControlPlane controlPlane = new ServerControlPlane(getServer(0));
+    final Path outsideTheRoot = Path.of(getServer(0).getRootPath()).toAbsolutePath().normalize().getParent();
+    Files.createDirectories(defaultBackupDirectory.getParent());
+    Files.createSymbolicLink(defaultBackupDirectory, outsideTheRoot);
+
+    final String enabled = "{\"enabled\":true,\"defaults\":{\"schedule\":{\"type\":\"frequency\",\"frequencyMinutes\":30}}}";
+    assertThatThrownBy(() -> controlPlane.setBackupConfig(new JSONObject(enabled))).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("outside server root");
+    assertThat(configFile).doesNotExist();
+
+    // Disabled, the plugin never resolves the directory, so the document is the operator's way to switch auto-backup off
+    controlPlane.setBackupConfig(new JSONObject("{\"enabled\":false}"));
+    assertThat(configFile).exists();
   }
 }

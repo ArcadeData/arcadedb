@@ -1945,12 +1945,14 @@ public class ServerControlPlane {
     // parse, a retention of zero files) stops the server from starting at all: "Error starting plugin". Written first, a document
     // the reload below then refused was answered with an error and stayed on disk, replacing the last good one (issue #14624).
     try {
-      // Validate backup directory - must be relative path without traversal. Inside the try, so a backupDirectory of the wrong
-      // JSON type is refused like every other malformed field.
-      if (configJson.has("backupDirectory"))
-        validateBackupDirectory(configJson.getString("backupDirectory"));
+      // Parsed first, so a backupDirectory of the wrong JSON type is refused like every other malformed field
+      final AutoBackupConfig parsed = AutoBackupConfig.fromJSON(configJson);
 
-      AutoBackupConfig.fromJSON(configJson);
+      // The backup directory must be a relative path that stays inside the server root. An enabled document that does not name
+      // one gets the default, which the plugin checks at startup like any other: a default that leaves the root through a
+      // symbolic link is refused here too, rather than at the next start.
+      if (configJson.has("backupDirectory") || parsed.isEnabled())
+        validateBackupDirectory(parsed.getBackupDirectory());
     } catch (final IllegalArgumentException e) {
       // Already the exception both callers answer as a client error (HTTP 400, gRPC INVALID_ARGUMENT), with the validation's
       // own message: rethrown as is rather than wrapped by the clause below.
