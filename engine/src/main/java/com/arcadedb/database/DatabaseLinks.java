@@ -23,6 +23,7 @@ import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.LinkedEdge;
 import com.arcadedb.graph.LinkedVertex;
 import com.arcadedb.graph.Vertex;
@@ -67,6 +68,8 @@ public final class DatabaseLinks {
   private static final String EXTENSION = "databaseLinks";
   private static final String LINKS     = "links";
   private static final String LAST_ID   = "lastId";
+  /** The numbers of the dropped links, with the database each one was of. */
+  private static final String DROPPED   = "dropped";
 
   private DatabaseLinks() {
   }
@@ -111,21 +114,26 @@ public final class DatabaseLinks {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.DATABASE_LINK,
             "Database '" + targetDatabaseName + "' is already linked, by the database link '" + existing + "'");
 
-    final int id = (current != null ? current.getInt(LAST_ID) : 0) + 1;
+    // THE NUMBER OF A DROPPED LINK IS THE ONE OF ITS DATABASE FOR EVER: THE EDGES LEFT BEHIND, ON BOTH SIDES, ARE FOUND AGAIN
+    final JSONObject dropped = current != null ? current.getJSONObject(DROPPED, new JSONObject()) : new JSONObject();
+    final int previous = droppedLinkTo(dropped, targetDatabaseName);
+    final int lastId = current != null ? current.getInt(LAST_ID) : 0;
+    final int id = previous > 0 ? previous : lastId + 1;
     if (id > RID.MAX_LINK)
       throw new IllegalStateException("Database '" + source.getName() + "' used all its " + RID.MAX_LINK
-          + " link numbers: the number of a dropped link is not used again");
+          + " link numbers: the number of a dropped link is not given to another database");
+    dropped.remove(String.valueOf(id));
 
     links.put(name, new JSONObject().put("id", id).put("database", targetDatabaseName));
     // THE COMMITS OVER THE TWO DATABASES WRITE IT
     LinkedCommit.createPendingType(source);
-    source.getSchema().setExtension(EXTENSION, new JSONObject().put(LAST_ID, id).put(LINKS, links));
+    source.getSchema().setExtension(EXTENSION, new JSONObject().put(LAST_ID, Math.max(lastId, id)).put(LINKS, links).put(DROPPED, dropped));
     return new DatabaseLink(name, id, targetDatabaseName);
   }
 
   /**
-   * Removes a link. The edges and the link properties that use it stay, and fail when they are followed: its number is never given to another
-   * link, which would make them point to records of another database.
+   * Removes a link. The edges and the link properties that use it stay, and fail when they are followed: its number is never given to a link
+   * to another database, which would make them point to its records. A new link to the same database gets it back. The edges can be deleted.
    *
    * @return false when there is no such link
    */
@@ -134,7 +142,9 @@ public final class DatabaseLinks {
     final JSONObject current = source.getSchema().getExtension(EXTENSION);
     if (current == null || !current.getJSONObject(LINKS).has(name))
       return false;
+    final JSONObject link = current.getJSONObject(LINKS).getJSONObject(name);
     current.getJSONObject(LINKS).remove(name);
+    current.put(DROPPED, current.getJSONObject(DROPPED, new JSONObject()).put(String.valueOf(link.getInt("id")), link.getString("database")));
     source.getSchema().setExtension(EXTENSION, current);
     return true;
   }
@@ -286,6 +296,13 @@ public final class DatabaseLinks {
     });
   }
 
+  /** Whether the linked database has the edge an adjacency entry names. One of a dropped link fails when it is followed, and is not a ghost. */
+  public static boolean existsEdge(final DatabaseInternal source, final RID rid) {
+    final int link = RID.linkOf(rid.getBucketId());
+    return !exists(source, link) || GhostEdgeReporter.edgeRecordExists(target(source, link),
+        new RID(RID.localBucketOf(rid.getBucketId()), rid.getPosition()));
+  }
+
   /** Loads a record through a link. */
   public static Record lookup(final DatabaseInternal source, final RID rid) {
     final DatabaseInternal target = target(source, RID.linkOf(rid.getBucketId()));
@@ -347,6 +364,41 @@ public final class DatabaseLinks {
         if (links.getJSONObject(existing).getString("database").equals(name))
           return links.getJSONObject(existing).getInt("id");
     return 0;
+  }
+
+  /** As {@link #linkTo}, but a dropped link counts too: the pointers and the edges stored through it carry its number. */
+  static int linkEverTo(final Database database, final String name) {
+    final int link = linkTo(database, name);
+    if (link > 0)
+      return link;
+    final JSONObject extension = database.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
+    return extension != null ? droppedLinkTo(extension.getJSONObject(DROPPED, null), name) : 0;
+  }
+
+  private static int droppedLinkTo(final JSONObject dropped, final String name) {
+    if (dropped != null)
+      for (final String id : dropped.keySet())
+        if (dropped.getString(id).equals(name))
+          return Integer.parseInt(id);
+    return 0;
+  }
+
+  /**
+   * The database that holds the other side of an edge to delete. Through a dropped link too, when that database is open; null when it is not:
+   * the link is not coming back, and what is left here has to be deletable.
+   */
+  static DatabaseInternal targetOfDelete(final DatabaseInternal source, final int link) {
+    if (exists(source, link))
+      return target(source, link);
+    if (source.getWrappedDatabaseInstance().isReplicated())
+      throw notInReplicated(source.getName());
+    final JSONObject extension = source.getSchema().getEmbedded().getExtensionForRead(EXTENSION);
+    final JSONObject dropped = extension != null ? extension.getJSONObject(DROPPED, null) : null;
+    final String name = dropped != null ? dropped.getString(String.valueOf(link), null) : null;
+    if (name == null || !(targetOrNull(source, name) instanceof DatabaseInternal target))
+      return null;
+    LinkedCommit.settle(source, target);
+    return target;
   }
 
   /**

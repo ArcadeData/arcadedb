@@ -158,6 +158,7 @@ public class EdgeLinkedList {
   Iterator<Edge> edgeIteratorForRemoval(final DeletedSelfLoops deletedSelfLoops) {
     final EdgeIterator iterator = withCensus(new EdgeIterator(lastSegment, vertex.getIdentity(), direction));
     iterator.skipDeletedSelfLoops(deletedSelfLoops);
+    iterator.forRemoval();
     return iterator;
   }
 

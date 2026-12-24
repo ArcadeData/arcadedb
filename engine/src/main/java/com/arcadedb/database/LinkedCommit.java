@@ -18,8 +18,10 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TransactionException;
@@ -69,6 +71,8 @@ public final class LinkedCommit {
   private static final int  MAX_NOTES_DELETED = 100;
   private static final long RETRY_SETTLE_MS   = 10_000L;
   private static final int  SETTLE_ATTEMPTS   = 10;
+  /** Each one waits a millisecond per file */
+  private static final int  NOTES_LOCK_ATTEMPTS = 500;
 
   /** Held in read by a commit over two databases, and in write to settle what an interrupted one left: a commit under way looks like one. */
   private static final ReentrantReadWriteLock COMMITS = new ReentrantReadWriteLock();
@@ -143,13 +147,18 @@ public final class LinkedCommit {
   public static void edgeDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
     if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges())
       return;
-    checkDestination(database, vertex);
+    final DatabaseInternal target = DatabaseLinks.targetOfDelete(database, RID.linkOf(vertex.getBucketId()));
+    if (target == null)
+      return;
+    checkAccess(database, target, RID.localBucketOf(vertex.getBucketId()), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
     register(database, new Change(Operation.REMOVE, edge, vertex, null));
   }
 
   /** {@code vertex} is being deleted, and {@code edge}, stored in a linked database, ends in it. */
   public static void destinationDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
-    final DatabaseInternal target = DatabaseLinks.target(database, RID.linkOf(edge.getBucketId()));
+    final DatabaseInternal target = DatabaseLinks.targetOfDelete(database, RID.linkOf(edge.getBucketId()));
+    if (target == null)
+      return;
     checkAccess(database, target, RID.localBucketOf(edge.getBucketId()), SecurityDatabaseUser.ACCESS.DELETE_RECORD);
     register(database, new Change(Operation.DELETE_EDGE, edge, vertex, null));
   }
@@ -237,8 +246,13 @@ public final class LinkedCommit {
 
   private static Map<DatabaseInternal, List<Change>> changesPerDatabase(final DatabaseInternal database, final TransactionContext tx) {
     final Map<DatabaseInternal, List<Change>> result = new LinkedHashMap<>();
-    for (final Change change : tx.getLinkedChanges())
-      result.computeIfAbsent(DatabaseLinks.target(database, change.link()), k -> new ArrayList<>()).add(change);
+    for (final Change change : tx.getLinkedChanges()) {
+      final DatabaseInternal target = DatabaseLinks.targetOfDelete(database, change.link());
+      if (target == null)
+        throw new DatabaseLinkException("The database of the link " + change.link() + " of '" + database.getName()
+            + "' was closed while the transaction was changing its edges");
+      result.computeIfAbsent(target, k -> new ArrayList<>()).add(change);
+    }
     return result;
   }
 
@@ -253,6 +267,7 @@ public final class LinkedCommit {
     final Map<DatabaseInternal, TransactionContext.TransactionPhase1> prepared = new LinkedHashMap<>();
     boolean committed = false;
     try {
+      lockNotes(database, tx);
       asEngine(database, () -> {
         for (final Map.Entry<DatabaseInternal, List<Change>> entry : changes.entrySet())
           notes.add(writeNote(database, entry.getKey(), entry.getValue()));
@@ -307,6 +322,20 @@ public final class LinkedCommit {
     }
   }
 
+  /**
+   * A transaction that locked its files explicitly locks no other at commit, and the files of the notes are not ones its caller knows of. The
+   * wait is bounded: the commit that holds one can be waiting for a file this transaction holds.
+   */
+  private static void lockNotes(final DatabaseInternal database, final TransactionContext tx) {
+    if (!tx.holdsExplicitLocks())
+      return;
+    final int[] files = database.getSchema().getType(PENDING_TYPE).getBuckets(false).stream().mapToInt(Bucket::getFileId).toArray();
+    for (int attempt = 0; !tx.tryExtendExplicitLock(files); ++attempt)
+      if (attempt == NOTES_LOCK_ATTEMPTS)
+        throw new ConcurrentModificationException(
+            "Another transaction of database '" + database.getName() + "' is changing edges into a linked database. Please retry the operation");
+  }
+
   private static boolean commitOther(final DatabaseInternal database, final DatabaseInternal other, final TransactionContext tx,
       final TransactionContext.TransactionPhase1 prepared) {
     try {
@@ -334,10 +363,14 @@ public final class LinkedCommit {
       final TransactionContext tx = begin(target);
       boolean applied = false;
       try {
-        final int linkBack = DatabaseLinks.linkTo(target, database.getName());
-        if (linkBack == 0)
-          throw DatabaseLinks.noLinkBack(database, target);
-        for (final Change change : changes)
+        // A DELETE GOES THROUGH A DROPPED LINK TOO. WITH NONE EVER, NOTHING OF THIS DATABASE IS THERE
+        final int linkBack = DatabaseLinks.linkEverTo(target, database.getName());
+        final boolean canAdd = DatabaseLinks.linkTo(target, database.getName()) > 0;
+        for (final Change change : changes) {
+          if (change.operation() == Operation.ADD && !canAdd)
+            throw DatabaseLinks.noLinkBack(database, target);
+          if (linkBack == 0)
+            continue;
           switch (change.operation()) {
           case ADD -> {
             if (!addPointer(target, local(target, change.vertex()), linked(target, linkBack, change.edge()), linked(target, linkBack, change.source())))
@@ -348,6 +381,7 @@ public final class LinkedCommit {
           case REMOVE -> removePointer(target, local(target, change.vertex()), linked(target, linkBack, change.edge()));
           case DELETE_EDGE -> deleteEdge(target, local(target, change.edge()), linked(target, linkBack, change.vertex()));
           }
+        }
         applied = true;
         return tx;
       } finally {
@@ -548,8 +582,8 @@ public final class LinkedCommit {
   }
 
   private static void settleEdge(final NotedEdge noted, final boolean fromHolder) {
-    final int linkToOther = DatabaseLinks.linkTo(noted.holder(), noted.other().getName());
-    final int linkToHolder = DatabaseLinks.linkTo(noted.other(), noted.holder().getName());
+    final int linkToOther = DatabaseLinks.linkEverTo(noted.holder(), noted.other().getName());
+    final int linkToHolder = DatabaseLinks.linkEverTo(noted.other(), noted.holder().getName());
     if (linkToOther == 0 || linkToHolder == 0)
       return;
     final RID destination = linked(noted.holder(), linkToOther, noted.vertex());

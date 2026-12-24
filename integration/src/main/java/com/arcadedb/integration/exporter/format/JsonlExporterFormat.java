@@ -253,9 +253,14 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
    * Whether both vertices of {@code edge} are in the file, which the importer needs to load the edge (issue #14636). An edge with
    * a vertex the walk of the vertices did not write was created after that walk: it is left out and counted in
    * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. Always true when no walk of the
-   * vertices recorded them ({@link #exportedVertices}).
+   * vertices recorded them ({@link #exportedVertices}), but for an edge into a linked database, which never is in the file (issue #15819).
    */
   private boolean hasBothVertices(final Edge edge) {
+    if (RID.linkOf(edge.getOut().getBucketId()) != 0 || RID.linkOf(edge.getIn().getBucketId()) != 0) {
+      context.linkedEdges.incrementAndGet();
+      return false;
+    }
+
     if (exportedVertices == null)
       return true;
 

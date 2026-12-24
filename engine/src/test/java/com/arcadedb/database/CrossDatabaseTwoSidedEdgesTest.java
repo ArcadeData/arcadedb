@@ -20,7 +20,9 @@ package com.arcadedb.database;
 
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
@@ -29,6 +31,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -429,15 +433,99 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(orders.countType("Contains", true)).as("nothing was stored before the refusal").isZero();
   }
 
+  /** Dropping a link must not leave a database with vertices and edges it cannot delete, nor half an edge in the other one. */
   @Test
-  void withoutTheLinkBackAnEdgeIsReadAndNotDeleted() {
+  void anEdgeIsDeletedOnBothSidesAfterALinkIsDropped() {
+    for (final boolean linkBack : new boolean[] { true, false })
+      for (final String[] delete : new String[][] { { "orders", "DELETE FROM Contains" }, { "orders", "DELETE FROM Order WHERE name = 'x'" },
+          { "products", "DELETE FROM Product WHERE name = 'y'" } }) {
+        final String as = delete[1] + (linkBack ? " without the link back" : " without the link");
+        final RID[] y = new RID[1];
+        products.transaction(() -> y[0] = products.newVertex("Product").set("name", "y").save().getIdentity());
+        orders.transaction(() -> orders.newVertex("Order").set("name", "x").save().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", y[0])));
+        DatabaseLinks.drop(linkBack ? products : orders, linkBack ? "sales" : "catalog");
+
+        final Database db = delete[0].equals("orders") ? orders : products;
+        db.transaction(() -> db.command("sql", delete[1]).close());
+        assertThat(orders.countType("Contains", true)).as(as).isZero();
+
+        DatabaseLinks.create(linkBack ? products : orders, linkBack ? "sales" : "catalog", linkBack ? "orders" : "products");
+        if (db == orders)
+          products.transaction(() -> assertThat(y[0].asVertex().countEdges(Vertex.DIRECTION.IN)).as(as).isZero());
+        else
+          orders.transaction(() -> assertThat(values(orders, "sql", "SELECT out('Contains').size() AS v FROM Order WHERE name = 'x'")).as(as).containsExactly(0));
+        orders.transaction(() -> orders.command("sql", "DELETE FROM Order WHERE name = 'x'").close());
+        products.transaction(() -> products.command("sql", "DELETE FROM Product WHERE name = 'y'").close());
+      }
+  }
+
+  /** The other database is gone for good: what is left here can be deleted once the link is dropped. */
+  @Test
+  void theLocalSideIsDeletedWhenTheOtherDatabaseIsGone() {
     final RID edge = connect();
-    DatabaseLinks.drop(products, "sales");
+    products.transaction(() -> products.newVertex("Product").save().newEdge("Has", DatabaseLinks.newRID(products, "sales", order)));
+    products.drop();
     orders.begin();
-    assertThat(values(orders, "cypher", "MATCH (o:Order)-[:Contains]->(p) RETURN p.name AS v")).containsExactly("bike");
-    assertThatThrownBy(() -> orders.lookupByRID(edge, true).delete()).isInstanceOf(DatabaseLinkException.class);
+    assertThatThrownBy(() -> orders.lookupByRID(edge, true).delete()).isInstanceOf(DatabaseLinkException.class).hasMessageContaining("not available");
     orders.rollback();
-    assertThat(orders.countType("Contains", true)).isEqualTo(1);
+
+    DatabaseLinks.drop(orders, "catalog");
+    orders.transaction(() -> orders.lookupByRID(edge, true).delete());
+    orders.transaction(() -> orders.lookupByRID(order, true).delete());
+    assertThat(orders.countType("Order", true) + orders.countType("Contains", true)).isZero();
+  }
+
+  @Test
+  void aTransactionWithExplicitLocksChangesAnEdge() {
+    for (int i = 0; i < 2; i++) {
+      orders.begin();
+      orders.acquireLock().type("Order").type("Contains").lock();
+      final RID edge = order.asVertex().newEdge("Contains", linkedBike()).getIdentity();
+      orders.commit();
+      assertConnected(orders, products, edge);
+      orders.begin();
+      orders.acquireLock().type("Order").type("Contains").lock();
+      edge.asEdge().delete();
+      orders.commit();
+      assertThat(pointers(products)).isEmpty();
+    }
+  }
+
+  /** With the probe on, and in a one-hop count, the bucket of the edge is asked whether it holds the edge: it is one of the other database. */
+  @Test
+  void anEdgeOfTheOtherDatabaseIsNotTakenForAGhost() {
+    final RID pointer = DatabaseLinks.newRID(products, "sales", connect());
+    products.transaction(() -> {
+      assertThat(GhostEdgeReporter.edgeRecordExists(products, pointer)).isTrue();
+      assertThat(GhostEdgeReporter.edgeRecordExists(products, new RID(pointer.getBucketId(), pointer.getPosition() + 1))).isFalse();
+    });
+    for (final boolean probe : new boolean[] { false, true }) {
+      products.getConfiguration().setValue(GlobalConfiguration.GRAPH_GHOST_EDGE_PROBE, probe);
+      products.transaction(() -> {
+        assertThat(values(products, "cypher", "MATCH (p:Product)<-[:Contains*1..3]-(o) RETURN o.name AS v")).containsExactly("order");
+        for (final String type : new String[] { ":Contains", "" }) {
+          assertThat(values(products, "cypher", "MATCH (p:Product) RETURN COUNT { (p)<-[" + type + "]-() } AS v")).containsExactly(1L);
+          assertThat(values(products, "cypher", "MATCH (p:Product) RETURN COUNT { (p)<-[" + type + "]-(:Order) } AS v")).containsExactly(1L);
+          assertThat(values(products, "cypher", "MATCH (p:Product) WHERE EXISTS { (p)<-[" + type + "]-(:Order) } RETURN p.name AS v")).containsExactly("bike");
+          assertThat(values(products, "cypher", "MATCH (p:Product) WHERE (p)<-[" + type + "]-() RETURN p.name AS v")).containsExactly("bike");
+        }
+      });
+    }
+  }
+
+  @Test
+  void aVertexWithManyLinkedEdgesBecomesASuperNode() {
+    products.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 200);
+    final AtomicInteger total = new AtomicInteger();
+    Awaitility.await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(1)).until(() -> {
+      orders.transaction(() -> {
+        for (int i = 0; i < 200; i++)
+          order.asVertex().newEdge("Contains", linkedBike());
+      });
+      total.addAndGet(200);
+      return products.getSchema().getBuckets().stream().anyMatch(bucket -> bucket.getName().contains("_sn_stripe_"));
+    });
+    products.transaction(() -> assertThat(bike.asVertex().countEdges(Vertex.DIRECTION.IN)).isEqualTo(total.get()));
   }
 
   @Test

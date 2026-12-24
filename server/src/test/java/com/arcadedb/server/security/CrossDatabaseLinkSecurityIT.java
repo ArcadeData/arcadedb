@@ -264,6 +264,11 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(query("linkboth", PASSWORD, list)).startsWith("200").contains(TARGET);
       assertThat(query("linksource", PASSWORD, list)).startsWith("200").doesNotContain(TARGET).doesNotContain("catalog");
       assertThat(query("linkboth", PASSWORD, "DROP DATABASE LINK catalog")).startsWith("403");
+      // nor whether the link exists, or where it points
+      for (final String name : new String[] { TARGET, "nope" })
+        for (final String link : new String[] { "catalog", "nope" })
+          assertThat(query("linkboth", PASSWORD, "CREATE DATABASE LINK IF NOT EXISTS " + link + " TO " + name)).startsWith("403")
+              .doesNotContain("already exists");
     } finally {
       for (final String user : new String[] { "linkboth", "linksource" })
         if (security.existsUser(user))

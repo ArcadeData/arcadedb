@@ -183,7 +183,7 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     assertThat(command("DROP DATABASE LINK catalog", false, null).statusCode()).isEqualTo(200);
     final HttpResponse<String> created = command("CREATE DATABASE LINK again TO " + TARGET, false, null);
     assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
-    assertThat(created.body()).contains("\"id\":2");
+    assertThat(created.body()).as("the number of the dropped link to the same database").contains("\"id\":1");
     assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains("\"again\"").contains(TARGET);
     // the caller's mistakes, not server errors
     assertThat(command("CREATE DATABASE LINK again TO " + TARGET, false, null).statusCode()).isBetween(400, 499);

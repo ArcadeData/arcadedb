@@ -783,7 +783,7 @@ public class TransactionContext implements Transaction {
     this.linkedChangesCoordinated = linkedChangesCoordinated;
   }
 
-  boolean isApplyingLinkedChanges() {
+  public boolean isApplyingLinkedChanges() {
     return applyingLinkedChanges;
   }
 

@@ -336,7 +336,9 @@ public final class OneHopPattern {
           edge.getOut() :
           edge.getIn();
       final RID edgeRid = edge.getIdentity();
-      if (edgeRid.getPosition() >= 0 && !schema.getBucketById(edgeRid.getBucketId()).existsRecord(edgeRid))
+      if (edgeRid.getPosition() >= 0 && !(RID.linkOf(edgeRid.getBucketId()) != 0 ?
+          DatabaseLinks.existsEdge(database, edgeRid) :
+          schema.getBucketById(edgeRid.getBucketId()).existsRecord(edgeRid)))
         continue;
       if (side.farLabels.isEmpty() || Labels.matches(DatabaseLinks.typeOf(database, far), side.farLabels,
           side.farDisjunction)) {

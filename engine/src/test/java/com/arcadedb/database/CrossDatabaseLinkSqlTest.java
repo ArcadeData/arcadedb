@@ -105,8 +105,24 @@ class CrossDatabaseLinkSqlTest {
     assertThat(links()).isEqualTo("catalog:1:products:true ");
   }
 
+  /** The edges left behind are the ones of that database: they work again. */
   @Test
-  void theNumberOfADroppedLinkIsNeverUsedAgain() {
+  void aLinkToTheSameDatabaseGetsItsNumberBack() {
+    one("CREATE DATABASE LINK catalog TO products");
+    orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", bike)));
+    one("DROP DATABASE LINK catalog");
+    assertThat(one("CREATE DATABASE LINK parts TO parts").<Integer>getProperty("id")).isEqualTo(2);
+    orders.close();
+    orders = new DatabaseFactory(ROOT + "/orders").open();
+
+    assertThat(one("CREATE DATABASE LINK shop TO products").<Integer>getProperty("id")).isEqualTo(1);
+    assertThat(one("SELECT out('Contains').size() AS n, out('Contains')[0].name AS name FROM Order").<String>getProperty("name")).isEqualTo("bike");
+    one("DROP DATABASE LINK parts");
+    assertThat(one("CREATE DATABASE LINK parts TO parts").<Integer>getProperty("id")).isEqualTo(2);
+  }
+
+  @Test
+  void theNumberOfADroppedLinkIsNeverGivenToAnotherDatabase() {
     one("CREATE DATABASE LINK catalog TO products");
     orders.transaction(() -> orders.newVertex("Order").save().newEdge("Contains", DatabaseLinks.newRID(orders, "catalog", bike)));
     one("DROP DATABASE LINK catalog");

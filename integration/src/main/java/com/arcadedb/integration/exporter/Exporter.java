@@ -153,6 +153,12 @@ public class Exporter {
             "Database export left out %,d edge(s) with a vertex that is not in the file: created after the vertices were exported (the database was being written to), or left out by a type filter",
             context.skippedEdges.get());
       }
+      if (context.linkedEdges.get() > 0) {
+        result.put("linkedEdges", context.linkedEdges.get());
+        logger.logLine(0,
+            "Database export left out %,d edge(s) into linked databases: an export holds one database. Back up the linked databases together to keep them",
+            context.linkedEdges.get());
+      }
       if (skippedRecords > 0)
         result.put("skippedRecords", skippedRecords);
 

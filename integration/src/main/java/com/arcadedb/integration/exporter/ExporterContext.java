@@ -41,6 +41,11 @@ public class ExporterContext {
    */
   public final AtomicLong skippedEdges = new AtomicLong();
   /**
+   * Edges left out of the export because a vertex of theirs is in a linked database (issue #15819): the export holds one database, and an
+   * imported one has no link. Reported, never fatal, as {@link #skippedEdges}.
+   */
+  public final AtomicLong linkedEdges = new AtomicLong();
+  /**
    * TIMESERIES types whose samples are in the export but INCOMPLETE, because a downsample replaced the rows the
    * walk had not reached yet and the engine refused to mix two resolutions (issue #8166).
    * <p>
