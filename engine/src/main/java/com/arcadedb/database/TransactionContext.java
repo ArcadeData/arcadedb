@@ -1106,7 +1106,18 @@ public class TransactionContext implements Transaction {
       return;
     if (immediateWrites == null)
       immediateWrites = new RidHashSet();
-    immediateWrites.add(rid);
+    if (immediateWrites.add(rid) && statement != null)
+      statement.immediateWriteAdded(rid);
+  }
+
+  /**
+   * Remembers that this transaction wrote or deleted the EXTERNAL value at {@code rid}, so the value is not taken for one a
+   * concurrent transaction changed when an image of the record read before is asked for it (issue #15897). Only a
+   * {@code REPEATABLE_READ} transaction refuses such a read, so the others remember nothing.
+   */
+  public void trackExternalValueWrite(final RID rid) {
+    if (isRepeatableRead())
+      trackImmediateWrite(rid);
   }
 
   /**
@@ -1558,6 +1569,11 @@ public class TransactionContext implements Transaction {
   /** The statement that named these vertices was taken back: the commit does not depend on them any more (#15840). */
   void restoreVerticesReadByRid(final RidHashSet toRemove) {
     verticesReadByRid = without(verticesReadByRid, toRemove);
+  }
+
+  /** The statement that wrote these records at once was taken back, and their pages hold again what the transaction read (#15897). */
+  void restoreImmediateWrites(final RidHashSet toRemove) {
+    immediateWrites = without(immediateWrites, toRemove);
   }
 
   /** The statement that appended to the edge lists of these vertices was taken back: see {@link #restoreVerticesReadByRid}. */
@@ -2711,6 +2727,11 @@ public class TransactionContext implements Transaction {
     return getPageHeldByTransaction(pageId);
   }
 
+  /** Whether {@link #getPinnedPage} can answer a page at all: spares a caller the page id when the transaction holds none. */
+  public boolean holdsPages() {
+    return !immutablePages.isEmpty() || modifiedPages != null && !modifiedPages.isEmpty() || newPages != null && !newPages.isEmpty();
+  }
+
   /**
    * Releases an immutable page pinned by {@code REPEATABLE_READ} so the next {@link #getPage} pins the newest committed
    * copy. Only for a page no earlier read of this transaction relied on: a multi-page record read that pinned it itself
@@ -2792,10 +2813,18 @@ public class TransactionContext implements Transaction {
   private void forgetSnapshotChunkChain(final RID rid) {
     if (rid == null)
       return;
-    if (snapshotChunkChains != null)
-      snapshotChunkChains.remove(rid);
-    if (snapshotRecordContents != null)
-      snapshotRecordContents.remove(rid);
+    final long[] chain = snapshotChunkChains != null ? snapshotChunkChains.remove(rid) : null;
+    final byte[] content = snapshotRecordContents != null ? snapshotRecordContents.remove(rid) : null;
+    if (statement != null && (chain != null || content != null))
+      statement.snapshotForgotten(rid, chain, content);
+  }
+
+  /** The statement that wrote or deleted the record was taken back: later reads answer what the earlier ones did (#15897). */
+  void restoreSnapshot(final RID rid, final long[] chain, final byte[] content) {
+    if (chain != null)
+      setSnapshotChunkChain(rid, chain);
+    if (content != null)
+      setSnapshotRecordContent(rid, content);
   }
 
   /**

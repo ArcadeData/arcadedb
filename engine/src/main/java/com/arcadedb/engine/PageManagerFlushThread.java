@@ -105,6 +105,9 @@ public class PageManagerFlushThread extends Thread {
   // before the batch is in it, so a test can hold that moment open and run the resume's detach inside it. No-op (null)
   // outside tests.
   volatile              Runnable                                                testHookWhileABatchIsBeingDeferred;
+  // Test-only: runs in registerFailedFlush between the look at the synchronous writes and the registration of the page, so a
+  // test can put a synchronous write there, or make the registration fail. No-op (null) outside tests.
+  volatile              Runnable                                                testHookBeforeAFailedFlushIsKept;
   private final static PagesToFlush                                             SHUTDOWN_THREAD     = new PagesToFlush(null);
   /** Fallback wake-up interval of {@link #waitAllPagesOfDatabaseAreFlushed(Database)} - see {@link #flushWaitPollMillis}. */
   private final static long                                                     DEFAULT_FLUSH_WAIT_POLL_MILLIS = 10;
@@ -182,6 +185,7 @@ public class PageManagerFlushThread extends Thread {
    */
   private final        ConcurrentHashMap<PageId, MutablePage>     failedFlushPages = new ConcurrentHashMap<>();
   private static final long                                       FAILED_FLUSH_RETRY_INTERVAL_MS = 1_000L;
+  private static final long                                       FAILED_FLUSH_WAIT_POLL_MILLIS  = 50L;
   private              long                                       lastFailedFlushRetryMs;
   /**
    * Issue #13441: per page, the version a SYNCHRONOUS write put on its file while older copies of the page could still
@@ -1035,11 +1039,12 @@ public class PageManagerFlushThread extends Thread {
                     // Double fault: the retry failed too (a fresh interrupt broke the I/O-slot spin, the disk genuinely
                     // errored, or an unchecked failure no sibling clause of this block contains, issue #15912). Do NOT let it
                     // escape and abort the batch: the remaining pages must still be flushed and released from pageIndex
-                    // or the database close would hang. This page's WAL entry was never acked (notifyPageFlushed not reached), so it is recovered from the WAL.
+                    // or the database close would hang. This page's WAL entry was never acked (notifyPageFlushed not reached), so
+                    // it is recovered from the WAL.
                     LogManager.instance().log(this, Level.SEVERE,
                         "Error on flushing page '%s' to disk after interrupt, the page will be recovered from the WAL on restart",
                         e2, page);
-                    registerFailedFlush(page);
+                    keepIndexed = !tryRegisterFailedFlush(page);
                     // A re-interrupt set the flag again: clear it so the rest of the batch can reach the disk.
                     Thread.interrupted();
                   } catch (final Error e2) {
@@ -1063,7 +1068,7 @@ public class PageManagerFlushThread extends Thread {
                   // once the read cache evicts it, readers see the stale on-disk version.
                   LogManager.instance().log(this, Level.SEVERE,
                       "Error on flushing page '%s' to disk, the page will be recovered from the WAL on restart", e, page);
-                  registerFailedFlush(page);
+                  keepIndexed = !tryRegisterFailedFlush(page);
                 } catch (final RuntimeException e) {
                   // Same containment as the IOException above, for an UNCHECKED failure (issue #7363). Without it
                   // an IllegalArgumentException out of PaginatedComponentFile.write() - what a file closed under
@@ -1077,7 +1082,7 @@ public class PageManagerFlushThread extends Thread {
                   LogManager.instance().log(this, Level.SEVERE,
                       "Unexpected error on flushing page '%s' to disk, the page will be recovered from the WAL on restart", e,
                       page);
-                  registerFailedFlush(page);
+                  keepIndexed = !tryRegisterFailedFlush(page);
                 } catch (final Error e) {
                   // An Error (typically OutOfMemoryError, which the JVM can raise at any allocation of a starved heap) still
                   // goes to the top-level handler, but NOT at the price of the page: the finally below used to drop it from
@@ -1541,6 +1546,7 @@ public class PageManagerFlushThread extends Thread {
     for (final PagesToFlush batch : deferred) {
       synchronized (batch.pages) {
         for (final MutablePage page : batch.pages) {
+          boolean keepIndexed = false;
           try {
             // A page whose database closed mid-unsuspend is NOT written - there is nothing left to write it
             // to - but it still leaves the backlog through the finally below. Skipping it (which is what the
@@ -1579,22 +1585,23 @@ public class PageManagerFlushThread extends Thread {
               // deferred map. An unflushed page is recovered from the WAL (its entry was never acked).
               // A fresh re-interrupt set the flag again: clear it so the remaining pages flush cleanly.
               LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e2, page);
-              registerFailedFlush(page);
+              keepIndexed = !tryRegisterFailedFlush(page);
               Thread.interrupted();
             } catch (final Throwable e2) {
               // No sibling clause of this block contains it (issue #15912)
-              containUnexpectedFailure(page, e2, outcome);
+              keepIndexed = !containUnexpectedFailure(page, e2, outcome);
               Thread.interrupted();
             }
           } catch (final IOException e) {
             LogManager.instance().log(this, Level.WARNING, "Error on flushing deferred page '%s' to disk", e, page);
-            registerFailedFlush(page);
+            keepIndexed = !tryRegisterFailedFlush(page);
           } catch (final Throwable e) {
-            containUnexpectedFailure(page, e, outcome);
+            keepIndexed = !containUnexpectedFailure(page, e, outcome);
           } finally {
             // The page leaves the deferred backlog (flushed to disk), so release its reserved RAM (issue #4728).
             addDeferredRAM(database, -page.getPhysicalSize());
-            removeFromFlushIndex(page);
+            if (!keepIndexed)
+              removeFromFlushIndex(page);
             bumpFlushProgress(batch);
           }
         }
@@ -1608,13 +1615,15 @@ public class PageManagerFlushThread extends Thread {
    * zero and the next close waited out the whole flushAllPagesTimeout before giving up. Contained like an I/O failure - the
    * page is recovered from the WAL, its ack was never given - and re-raised once the backlog is drained, so the caller still
    * learns that the resume failed.
+   *
+   * @return as {@link #tryRegisterFailedFlush}
    */
-  private void containUnexpectedFailure(final MutablePage page, final Throwable e, final ResumeOutcome outcome) {
+  private boolean containUnexpectedFailure(final MutablePage page, final Throwable e, final ResumeOutcome outcome) {
     if (outcome.unexpected == null)
       outcome.unexpected = e;
     LogManager.instance().log(this, Level.SEVERE,
         "Unexpected error on flushing deferred page '%s' to disk, the page will be recovered from the WAL on restart", e, page);
-    registerFailedFlush(page);
+    return tryRegisterFailedFlush(page);
   }
 
   public boolean isSuspended(final Database database) {
@@ -1918,6 +1927,37 @@ public class PageManagerFlushThread extends Thread {
     return failedFlushPages.size();
   }
 
+  /**
+   * Whether a committed page of the database is missing from its file because its write failed (issue #15918). Such a page is not
+   * counted as pending, see {@link #registerFailedFlush}, so whoever needs the files to be complete asks this too. One emptiness
+   * check in the steady state.
+   */
+  boolean hasFailedFlushOf(final Database database) {
+    if (failedFlushPages.isEmpty())
+      return false;
+    for (final MutablePage page : failedFlushPages.values())
+      if (isOfOpenInstance(page) && database.equals(page.getPageId().getDatabase()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Gives {@link #retryFailedFlushes} the time to write the failed pages of the database. The writes stay on the flush thread: made
+   * by the caller, one could land over a newer copy that thread is writing. Not worth waiting for while the database is suspended,
+   * since nothing is retried then.
+   *
+   * @return {@code true} when no failed page is left, {@code false} when one still is at the deadline
+   */
+  boolean waitFailedFlushesOfDatabaseUntil(final Database database, final long deadlineMillis) throws InterruptedException {
+    while (hasFailedFlushOf(database)) {
+      final long remaining = deadlineMillis - System.currentTimeMillis();
+      if (remaining <= 0 || isSuspended(database))
+        return false;
+      Thread.sleep(Math.min(remaining, FAILED_FLUSH_WAIT_POLL_MILLIS));
+    }
+    return true;
+  }
+
   /** The version of the newest copy of the page still waiting to reach its file (queued or failed), -1 when none. Nothing allocated. */
   long pendingVersionOf(final PageId pageId) {
     long version = -1;
@@ -1947,11 +1987,17 @@ public class PageManagerFlushThread extends Thread {
   }
 
   /** @return {@code false} when even the registration failed (a starved heap): the page must then stay in {@link #pageIndex} */
-  private boolean tryRegisterFailedFlush(final MutablePage page) {
+  boolean tryRegisterFailedFlush(final MutablePage page) {
     try {
       registerFailedFlush(page);
       return true;
     } catch (final Throwable registration) {
+      if (failedFlushPages.get(page.getPageId()) == page)
+        // Failed after the copy was recorded: the retry owns it, and nothing would ever take it out of the index
+        return true;
+      // Also on the copy itself, for the replay, which has taken it out of the index and puts it back
+      page.markMissingFromFile();
+      pageIndex.markMissingFromFile(page.getPageId());
       return false;
     }
   }
@@ -1983,7 +2029,7 @@ public class PageManagerFlushThread extends Thread {
    * wait gave up, which preserves the WAL whatever the acks say.
    * <p>
    * Not counted as pending: {@link #waitAllPagesOfDatabaseAreFlushed} keeps the #4928 guarantee of never hanging on a
-   * page the disk refuses.
+   * page the disk refuses. Whoever copies the files or declares them durable asks {@link #hasFailedFlushOf} too (#15918).
    */
   void registerFailedFlush(final MutablePage page) {
     final Database database = (Database) page.getPageId().getDatabase();
@@ -2000,20 +2046,39 @@ public class PageManagerFlushThread extends Thread {
       return;
     }
 
+    final Runnable testHook = testHookBeforeAFailedFlushIsKept;
+    if (testHook != null)
+      testHook.run();
+
     failedFlushPages.merge(page.getPageId(), page, PageManagerFlushThread::newerFailedCopy);
 
     if (!database.isOpen()) {
-      // By identity, as the purge does: another instance of the path can hold the entry of an equal PageId
-      final boolean[] removed = new boolean[1];
-      failedFlushPages.computeIfPresent(page.getPageId(), (id, kept) -> {
-        if (kept != page)
-          return kept;
-        removed[0] = true;
-        return null;
-      });
-      if (removed[0])
+      if (takeBackFailedFlush(page))
         ackWalFileOfAbandonedPage(page);
+    } else if (isOlderThanASyncWrite(page) && takeBackFailedFlush(page)) {
+      // Asked again AFTER the registration (issue #15919): a synchronous write that landed since the first look walked the pipeline
+      // without finding this copy. It recorded its version before that walk, and the record outlives the flush cycle this copy
+      // belongs to, so either the walk sees the copy or this look sees the record
+      page.markSupersededOnDisk();
+      ackWalFileOfAbandonedPage(page);
     }
+  }
+
+  /**
+   * Takes back a copy just registered, by identity, as the purge does: another instance of the path can hold the entry of an equal
+   * {@link PageId}.
+   *
+   * @return {@code false} when the copy was not there any more: who took it out answers for its WAL ack
+   */
+  private boolean takeBackFailedFlush(final MutablePage page) {
+    final boolean[] removed = new boolean[1];
+    failedFlushPages.computeIfPresent(page.getPageId(), (id, kept) -> {
+      if (kept != page)
+        return kept;
+      removed[0] = true;
+      return null;
+    });
+    return removed[0];
   }
 
   /**

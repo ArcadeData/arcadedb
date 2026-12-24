@@ -3041,7 +3041,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * The flag lives on {@code DatabaseContextTL} rather than in a thread-local of its own so that it is scoped per
    * DATABASE as well as per thread; see the field's javadoc for why that distinction matters.
    */
-  boolean fireBeforeReadEvents(final RID rid) {
+  public boolean fireBeforeReadEvents(final RID rid) {
     final RecordEventsRegistry databaseEvents = (RecordEventsRegistry) database.getEvents();
     if (!databaseEvents.hasBeforeReadListenersInDatabase())
       // NOBODY LISTENS ON THIS DATABASE OR ON ANY OF ITS TYPES: NO NEED TO FIND THE TYPE OF THE RECORD TO FIND ITS
@@ -3095,6 +3095,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   public Binary getRecordInternal(final RID rid, final boolean readPlaceHolderContent) {
     return getRecordInternal(rid, readPlaceHolderContent, true);
+  }
+
+  /** Whether the transaction reads the record from a page of its own: one it modified, or pinned under {@code REPEATABLE_READ}. */
+  public boolean isPageHeldInTransaction(final TransactionContext tx, final long position) {
+    return tx.getPinnedPage(new PageId(database, file.getFileId(), (int) (position / maxRecordsInPage))) != null;
   }
 
   /**

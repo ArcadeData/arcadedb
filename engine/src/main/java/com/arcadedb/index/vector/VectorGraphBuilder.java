@@ -1056,7 +1056,7 @@ final class VectorGraphBuilder {
    * {@code VectorSimilarityFunction.DOT_PRODUCT} scores {@code (1 + dot(a, b)) / 2} and documents unit length as its
    * precondition: it exists as the cheap path for cosine on data that is already normalized. Honour it and the raw dot
    * product stays in {@code [-1, 1]}, so the score stays in {@code [0, 1]} and zero is a genuine floor, which is what
-   * {@link LSMVectorIndex#UNREADABLE_NODE_SCORE} relies on to keep an unreadable node from outranking a real one. Break it and the
+   * {@link VectorScorers#UNREADABLE_NODE_SCORE} relies on to keep an unreadable node from outranking a real one. Break it and the
    * dot product is unbounded below, real vectors can score under zero, and a tombstone at exactly zero wastes beam
    * budget. It cannot enter a result - {@code LiveVectorBitsFilter} decides membership, not the score - so the cost is
    * recall and work, not a wrong answer. Silently worse rankings than COSINE would have given is the opposite of the
