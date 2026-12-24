@@ -4306,9 +4306,14 @@ public class LocalSchema implements Schema {
       }
     }
 
-    if (materializedViewScheduler != null) {
-      final List<MaterializedViewImpl> droppedRefreshes = materializedViewScheduler.shutdown();
+    final List<MaterializedViewImpl> droppedRefreshes;
+    // Under the monitor runOwedInBackground() hands work over under (issue #13430): it finds the scheduler running, or the database
+    // closed, and never creates a scheduler behind this
+    synchronized (this) {
+      droppedRefreshes = materializedViewScheduler != null ? materializedViewScheduler.shutdown() : null;
       materializedViewScheduler = null;
+    }
+    if (droppedRefreshes != null) {
       // A refresh a committer handed to the scheduler and the shutdown dropped before it ran (issue #11464): that committer has
       // returned, so the view would reopen as VALID without the change. Say so, and persist it
       if (!droppedRefreshes.isEmpty()) {
@@ -4353,6 +4358,22 @@ public class LocalSchema implements Schema {
     if (materializedViewScheduler == null)
       materializedViewScheduler = new MaterializedViewScheduler(database.getName());
     return materializedViewScheduler;
+  }
+
+  /**
+   * Runs, on the background thread of this database (the one of {@link MaterializedViewScheduler}), the work a transaction owes
+   * whichever way it ends, for a transaction rolled back by a thread that must not run that work itself (issue #13430, see
+   * {@code TransactionContext.rollbackTakingOwedCallbacks()}). {@code done} runs after the work, whatever its outcome.
+   * <p>
+   * Under the monitor {@link #close()} shuts the scheduler down under, and never under a lock of the database: the callers include
+   * the thread applying a replicated change, which must not wait for one. A close reports the database closed before it closes the
+   * schema, so the work is either handed to a scheduler the close has not stopped yet, or refused. A scheduler created here
+   * after the close would be a thread nothing stops.
+   *
+   * @return whether the work was accepted. When it was not (the database is closed or closing), neither it nor {@code done} runs
+   */
+  public synchronized boolean runOwedInBackground(final Runnable work, final Runnable done) {
+    return database.isOpen() && getMaterializedViewScheduler().handOff(database.getWrappedDatabaseInstance(), work, done);
   }
 
   public synchronized TimeSeriesMaintenanceScheduler getTimeSeriesMaintenanceScheduler() {

@@ -27,6 +27,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.DateUtils;
@@ -446,7 +447,8 @@ public class ContinuousAggregateRefresher {
 
   /**
    * Runs the refresh of {@code impl} once the transaction open ENDS, whether it commits or rolls back (issue #10687), or at once with
-   * none. Logs a failure, never raises.
+   * none. Logs a failure, never raises. A refresh that would run inside a statement asked to stop runs in the background instead
+   * (issue #13430).
    */
   private static void scheduleRefresh(final DatabaseInternal database, final ContinuousAggregateImpl impl,
       final String sourceTypeName, final boolean inTransaction) {
@@ -462,10 +464,22 @@ public class ContinuousAggregateRefresher {
             sourceTypeName, e.getMessage());
       }
     };
-    if (inTransaction)
-      database.getTransaction().addAfterCompletionCallbackIfAbsent(refreshCallbackKey(impl.getName()), refresh);
-    else
+    // Issue #13430: a statement asked to stop (terminate query, a client that went away) fails, and what it appended before is
+    // stored. The refresh those samples owe runs while the statement is still the current one of the thread, at the rollback of its
+    // transaction or as it closes, and its own commit is refused as the commit of a terminated statement (#9680): it was logged and
+    // never run again. It runs on the background thread of the database instead, where no statement is current. One that cannot be
+    // handed over (the database is closing) is tried here, as before
+    final Runnable owed = () -> {
+      final RunningQuery statement = RunningQuery.current();
+      if (statement != null && statement.isTerminated() && !statement.isEnded()
+          && database.getSchema().getEmbedded().runOwedInBackground(refresh, null))
+        return;
       refresh.run();
+    };
+    if (inTransaction)
+      database.getTransaction().addAfterCompletionCallbackIfAbsent(refreshCallbackKey(impl.getName()), owed);
+    else
+      owed.run();
   }
 
   /**
