@@ -20,9 +20,12 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
 
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -182,6 +185,124 @@ final class SecurityEntryCapabilityGate {
   }
 
   /**
+   * Throws when replicating {@code documentJson}, a group or an API-token document, would INTRODUCE a fine-grained privilege (one
+   * the document {@code inForceJson} does not already hold) and a peer has not advertised {@link PeerCapabilities#FINE_GRAINED_PRIVILEGES}.
+   * <p>
+   * A peer without the capability decodes the document and ignores {@code privileges}, so it would enforce the plain {@code access}
+   * arrays only and show a user what every other node hides: the same credentials resolving to different access by node. That is a
+   * property of the privileges a write brings, not of the document it travels in: a write that brings none (a token revocation, the
+   * deletion of a group, the removal of a privilege, an edit of anything else) leaves such a peer exactly as it was, and is never
+   * refused. A revocation in particular must not wait for a peer, whatever state it is in (the escape hatch the other security
+   * entries have exists for the same reason). So does every tightening through the plain {@code access} arrays.
+   * <p>
+   * Bringing a privilege is different: it waits for the peer, like {@code ALTER TYPE ... NAME} does, and there is NO operator
+   * override. {@code arcadedb.ha.securityEntryCapabilityGate} is for a peer that cannot be probed, and what it would unlock here is a
+   * silent loosening of access on every node older than the feature. The strict read is the one asked ({@code peersMissingCapabilityNow}),
+   * not the one that holds the last answer of a peer that is only down ({@link PeerCapabilityRegistry#peersMissingFramedSection}):
+   * that hold is safe for a framed section, where a build that no longer knows it halts, and a peer replaced by an older build while it
+   * was down would here enforce less without a sound.
+   * <p>
+   * Asked after {@link #requireEveryPeerCanDecode}, and with the same ask-now accessor: any node may submit a security entry.
+   *
+   * @param documentJson the whole document about to be replicated, as {@code ServerSecurity.getGroupsJsonPayload} /
+   *                     {@code getApiTokensJsonPayload} build it
+   * @param inForceJson  the document currently in force, which holds what every peer has already been given, or {@code null} to
+   *                     take every privilege of {@code documentJson} as new (the membership seed, which gives the document to a
+   *                     peer that has none of it)
+   * @param what         what the caller is replicating, for the refusal message
+   *
+   * @throws ClusterCapabilityNotReadyException when the write introduces a privilege and at least one peer lacks the capability
+   */
+  static void requireEveryPeerCanEnforcePrivileges(final RaftHAServer raft, final String documentJson, final String inForceJson,
+      final String what) {
+    if (!introducesPrivileges(documentJson, inForceJson))
+      return;
+
+    final List<String> missing = raft.peersMissingCapabilityNow(PeerCapabilities.FINE_GRAINED_PRIVILEGES);
+    if (missing.isEmpty())
+      return;
+
+    final String message = "Refusing to replicate the " + what + ": it introduces fine-grained privileges (types.<T>.privileges), and "
+        + "peer(s) " + missing + " have not advertised the '" + PeerCapabilities.FINE_GRAINED_PRIVILEGES + "' capability. A peer "
+        + "that predates the feature ignores the privileges and would let its users read what the other nodes hide. Nothing was "
+        + "submitted, so nothing has changed anywhere in the cluster. Finish the rolling upgrade - or restore contact with those "
+        + "peers - and reissue this request; it succeeds unchanged once every node advertises the capability. There is no setting "
+        + "that overrides this refusal: to proceed while a peer is gone for good, remove it from the Raft configuration first. A "
+        + "change that brings no privilege is not refused: revoking a token, deleting a group and narrowing the 'access' arrays "
+        + "need nothing from the peers.";
+    if (shouldLogRefusal(PeerCapabilities.FINE_GRAINED_PRIVILEGES, System.currentTimeMillis()))
+      LogManager.instance().log(SecurityEntryCapabilityGate.class, Level.WARNING, "%s", message);
+    throw new ClusterCapabilityNotReadyException(message, PeerCapabilities.FINE_GRAINED_PRIVILEGES, missing);
+  }
+
+  /** Whether {@code json} holds a non-empty {@code privileges} array: {@link #introducesPrivileges} against no document in force. */
+  // @VisibleForTesting
+  static boolean carriesPrivileges(final String json) {
+    return introducesPrivileges(json, null);
+  }
+
+  /**
+   * Whether {@code documentJson} holds a non-empty {@code privileges} array, under any key at any depth, that {@code inForceJson}
+   * does not hold. Not tied to the two documents' layouts: the question is whether a peer that ignores the key would be given a rule
+   * it did not have, so an array found anywhere counts, and a false positive only refuses on a mixed cluster. An empty array is no
+   * rule. Arrays are matched by content and by count, not by where they sit: a token revoked from the document shifts the others, and
+   * the same rules copied to a second group are a second occurrence that no peer has yet. What is not found in force is introduced,
+   * the safe direction.
+   */
+  // @VisibleForTesting
+  static boolean introducesPrivileges(final String documentJson, final String inForceJson) {
+    if (documentJson == null || !documentJson.contains("\"privileges\""))
+      return false;
+
+    final Map<String, Integer> held = new HashMap<>();
+    if (inForceJson != null && inForceJson.contains("\"privileges\""))
+      countPrivileges(parse(inForceJson), held);
+    return introduces(parse(documentJson), held);
+  }
+
+  private static Object parse(final String json) {
+    return json.startsWith("[") ? new JSONArray(json) : new JSONObject(json);
+  }
+
+  /** Counts the non-empty {@code privileges} arrays of {@code node}, by their text. */
+  private static void countPrivileges(final Object node, final Map<String, Integer> counts) {
+    if (node instanceof final JSONObject object) {
+      for (final String key : object.keySet()) {
+        final Object value = object.get(key);
+        if ("privileges".equals(key) && value instanceof final JSONArray array && array.length() > 0)
+          counts.merge(array.toString(), 1, Integer::sum);
+        else
+          countPrivileges(value, counts);
+      }
+    } else if (node instanceof final JSONArray array) {
+      for (int i = 0; i < array.length(); i++)
+        countPrivileges(array.get(i), counts);
+    }
+  }
+
+  /** Whether {@code node} holds a non-empty {@code privileges} array that {@code held} does not: each one found uses up an occurrence. */
+  private static boolean introduces(final Object node, final Map<String, Integer> held) {
+    if (node instanceof final JSONObject object) {
+      for (final String key : object.keySet()) {
+        final Object value = object.get(key);
+        if ("privileges".equals(key) && value instanceof final JSONArray array && array.length() > 0) {
+          final String text = array.toString();
+          final int left = held.getOrDefault(text, 0);
+          if (left == 0)
+            return true;
+          held.put(text, left - 1);
+        } else if (introduces(value, held))
+          return true;
+      }
+    } else if (node instanceof final JSONArray array) {
+      for (int i = 0; i < array.length(); i++)
+        if (introduces(array.get(i), held))
+          return true;
+    }
+    return false;
+  }
+
+  /**
    * The peers {@link #requireEveryPeerCanDecode} is refusing the group and the API-token entries for, empty when it
    * would let both through - including when {@code arcadedb.ha.securityEntryCapabilityGate} has switched it off.
    * <p>
@@ -191,17 +312,17 @@ final class SecurityEntryCapabilityGate {
    * monitor's own thread, right after a round, when the registry is as fresh as a probe would make it.
    */
   static List<String> peersWithholdingSecurityEntries(final ArcadeDBServer server, final RaftHAServer raft) {
-    if (!gateEnabled(server))
-      return List.of();
-    final List<String> groups = raft.peersMissingCapability(capabilityFor(RaftLogEntryType.SECURITY_GROUPS_ENTRY));
-    final List<String> tokens = raft.peersMissingCapability(capabilityFor(RaftLogEntryType.SECURITY_API_TOKENS_ENTRY));
-    if (tokens.isEmpty())
-      return groups;
-    if (groups.isEmpty())
-      return tokens;
-    final Set<String> withholding = new LinkedHashSet<>(groups);
-    withholding.addAll(tokens);
-    return List.copyOf(withholding);
+    final Set<String> withholding = new LinkedHashSet<>();
+    // the privileges gate has no override, so it withholds whatever the setting says; and only while this node's own documents carry a
+    // privilege, the seed being a copy of them
+    if (server != null && server.getSecurity() != null && (carriesPrivileges(server.getSecurity().getGroupsJsonPayload())
+        || carriesPrivileges(server.getSecurity().getApiTokensJsonPayload())))
+      withholding.addAll(raft.peersMissingCapability(PeerCapabilities.FINE_GRAINED_PRIVILEGES));
+    if (gateEnabled(server)) {
+      withholding.addAll(raft.peersMissingCapability(capabilityFor(RaftLogEntryType.SECURITY_GROUPS_ENTRY)));
+      withholding.addAll(raft.peersMissingCapability(capabilityFor(RaftLogEntryType.SECURITY_API_TOKENS_ENTRY)));
+    }
+    return withholding.isEmpty() ? List.of() : List.copyOf(withholding);
   }
 
   /**

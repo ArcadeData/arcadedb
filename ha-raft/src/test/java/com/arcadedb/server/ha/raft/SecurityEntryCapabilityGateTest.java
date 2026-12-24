@@ -98,7 +98,7 @@ class SecurityEntryCapabilityGateTest {
         PeerCapabilities.SECURITY_PRECONDITION, PeerCapabilities.TX_PREPARED_AT_INDEX,
         PeerCapabilities.SCHEMA_FILE_RENAMES, PeerCapabilities.DATABASE_CONFIGURATION_ENTRY,
         PeerCapabilities.TX_FULLTEXT_CORPUS_DELTAS, PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, PeerCapabilities.RESTORE_FENCE,
-        PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY);
+        PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, PeerCapabilities.FINE_GRAINED_PRIVILEGES);
   }
 
   // -------------------------------------------------------------------------------------------------------
@@ -462,6 +462,270 @@ class SecurityEntryCapabilityGateTest {
   }
 
   // -------------------------------------------------------------------------------------------------------
+  // 6. Fine-grained privileges: a peer that ignores them must not receive a document that carries one
+  // -------------------------------------------------------------------------------------------------------
+
+  private static final String GROUPS_WITH_PRIVILEGES = "{\"version\":1,\"databases\":{\"db\":{\"groups\":{\"g\":{\"types\":{\"T\":"
+      + "{\"access\":[\"readRecord\"],\"privileges\":[{\"effect\":\"deny\",\"action\":\"readRecord\"}]}}}}}}}";
+  private static final String GROUPS_WITHOUT_PRIVILEGES = "{\"version\":1,\"databases\":{\"db\":{\"groups\":{\"g\":{\"types\":{\"T\":"
+      + "{\"access\":[\"readRecord\"]}}}}}}}";
+  private static final String TOKENS_WITH_PRIVILEGES = "{\"version\":1,\"tokens\":[{\"name\":\"t\",\"permissions\":{\"types\":{\"T\":"
+      + "{\"access\":[\"readRecord\"],\"privileges\":[{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\"]}]}}}}]}";
+
+  /** Only the peers that lack the privileges capability are missing: they still decode every entry type. */
+  private static FakeRaftHAServer clusterWhereOnlyThePrivilegesAreWithheld(final FakeRaftTransactionBroker broker) {
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.transactionBroker(broker);
+    raft.on("peersMissingCapabilityNow",
+        a -> Objects.equals(a[0], PeerCapabilities.FINE_GRAINED_PRIVILEGES) ? List.of(LAGGING_PEER) : List.of());
+    return raft;
+  }
+
+  // A peer that predates the privileges decodes the document and enforces the access arrays only: the group change is refused
+  @Test
+  void aGroupDocumentWithPrivilegesIsRefusedWhileAPeerDoesNotEnforceThem() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginOn(clusterWhereOnlyThePrivilegesAreWithheld(broker), true);
+
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(GROUPS_WITH_PRIVILEGES))
+        .isInstanceOfSatisfying(ClusterCapabilityNotReadyException.class, e -> {
+          assertThat(e.getCapability()).isEqualTo(PeerCapabilities.FINE_GRAINED_PRIVILEGES);
+          assertThat(e.getMissingPeers()).containsExactly(LAGGING_PEER);
+        })
+        .hasMessageContaining(LAGGING_PEER);
+
+    assertThat(broker.calls("replicateSecurityGroups")).as("nothing reaches the Raft log").isEmpty();
+  }
+
+  @Test
+  void anApiTokenDocumentWithPrivilegesIsRefusedWhileAPeerDoesNotEnforceThem() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginOn(clusterWhereOnlyThePrivilegesAreWithheld(broker), true);
+
+    assertThatThrownBy(() -> plugin.replicateSecurityApiTokens(TOKENS_WITH_PRIVILEGES))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining(PeerCapabilities.FINE_GRAINED_PRIVILEGES);
+
+    assertThat(broker.calls("replicateSecurityApiTokens")).isEmpty();
+  }
+
+  /** The other direction: a mixed cluster keeps replicating every document that carries no rule, in the form the old peer reads. */
+  @Test
+  void aDocumentWithoutPrivilegesStillReplicatesOnAMixedCluster() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginOn(clusterWhereOnlyThePrivilegesAreWithheld(broker), true);
+
+    plugin.replicateSecurityGroups(GROUPS_WITHOUT_PRIVILEGES);
+    plugin.replicateSecurityGroups(GROUPS_WITH_PRIVILEGES.replace("\"privileges\":[{\"effect\":\"deny\",\"action\":\"readRecord\"}]",
+        "\"privileges\":[]"));
+    plugin.replicateSecurityApiTokens("{\"version\":1,\"tokens\":[]}");
+
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(2);
+    assertThat(broker.calls("replicateSecurityApiTokens")).hasSize(1);
+  }
+
+  @Test
+  void aGroupDocumentWithPrivilegesReplicatesOnceEveryPeerEnforcesThem() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.transactionBroker(broker);
+    raft.returns("peersMissingCapabilityNow", List.of());
+
+    pluginOn(raft, true).replicateSecurityGroups(GROUPS_WITH_PRIVILEGES);
+
+    assertThat(broker.calls("replicateSecurityGroups")).containsOnlyOnce(Arrays.asList(GROUPS_WITH_PRIVILEGES, null));
+  }
+
+  /**
+   * The interlock of the security entries is for a peer that cannot be probed, and what it would unlock here is a silent loosening of
+   * access on every node older than the feature: it does not lift this refusal.
+   */
+  @Test
+  void theSecurityInterlockOverrideDoesNotLiftTheRefusalOfPrivileges() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginOn(clusterWhereOnlyThePrivilegesAreWithheld(broker), false);
+
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(GROUPS_WITH_PRIVILEGES))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining("no setting");
+
+    assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
+  }
+
+  @Test
+  void aPrivilegeIsFoundWhereverTheDocumentKeepsIt() {
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges(GROUPS_WITH_PRIVILEGES)).isTrue();
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges(TOKENS_WITH_PRIVILEGES)).isTrue();
+
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges(GROUPS_WITHOUT_PRIVILEGES)).isFalse();
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges(null)).isFalse();
+    // no rule at all is what an older peer already enforces
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges("{\"g\":{\"types\":{\"T\":{\"access\":[],\"privileges\":[]}}}}")).isFalse();
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges("{\"g\":{\"types\":{\"T\":{\"access\":[],\"privileges\":null}}}}")).isFalse();
+    // a group or a type that happens to be NAMED privileges holds an object, not rules
+    assertThat(SecurityEntryCapabilityGate.carriesPrivileges("{\"databases\":{\"db\":{\"groups\":{\"privileges\":{\"types\":{}}}}}}"))
+        .isFalse();
+  }
+
+  // -------------------------------------------------------------------------------------------------------
+
+  private static final String DENY_READ = "[{\"effect\":\"deny\",\"action\":\"readRecord\"}]";
+  private static final String DENY_SSN  = "[{\"effect\":\"deny\",\"action\":\"readProperty\",\"properties\":[\"ssn\"]}]";
+
+  /** A group document of the given groups: {@code name -> privileges}, a null array leaving the key out. */
+  private static String groupsDoc(final int resultSetLimit, final String... nameAndPrivileges) {
+    final StringBuilder groups = new StringBuilder();
+    for (int i = 0; i < nameAndPrivileges.length; i += 2) {
+      if (i > 0)
+        groups.append(',');
+      groups.append('"').append(nameAndPrivileges[i]).append("\":{\"resultSetLimit\":").append(resultSetLimit)
+          .append(",\"types\":{\"T\":{\"access\":[\"readRecord\"]");
+      if (nameAndPrivileges[i + 1] != null)
+        groups.append(",\"privileges\":").append(nameAndPrivileges[i + 1]);
+      groups.append("}}}");
+    }
+    return "{\"version\":1,\"databases\":{\"db\":{\"groups\":{" + groups + "}}}}";
+  }
+
+  /** An API-token document of the given tokens: {@code name -> privileges}. */
+  private static String tokensDoc(final String... nameAndPrivileges) {
+    final StringBuilder tokens = new StringBuilder();
+    for (int i = 0; i < nameAndPrivileges.length; i += 2) {
+      if (i > 0)
+        tokens.append(',');
+      tokens.append("{\"name\":\"").append(nameAndPrivileges[i]).append("\",\"permissions\":{\"types\":{\"T\":{\"access\":[\"readRecord\"]");
+      if (nameAndPrivileges[i + 1] != null)
+        tokens.append(",\"privileges\":").append(nameAndPrivileges[i + 1]);
+      tokens.append("}}}}");
+    }
+    return "{\"version\":1,\"tokens\":[" + tokens + "]}";
+  }
+
+  /** A plugin that finds {@code groupsInForce} / {@code tokensInForce} to be the documents in force, as a node with security would. */
+  private static RaftHAPlugin pluginInForce(final RaftHAServer raft, final String groupsInForce, final String tokensInForce) {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.setValue(GlobalConfiguration.HA_SECURITY_ENTRY_CAPABILITY_GATE, true);
+    final RaftHAPlugin plugin = new RaftHAPlugin() {
+      @Override
+      String groupsInForce() {
+        return groupsInForce;
+      }
+
+      @Override
+      String apiTokensInForce() {
+        return tokensInForce;
+      }
+    };
+    plugin.configure(serverWith(configuration), configuration);
+    plugin.setRaftHAServer(raft);
+    return plugin;
+  }
+
+  // A revocation is the operation an incident cannot wait on: whatever the peers are, it is never refused for the privileges that stay
+  @Test
+  void aTokenRevocationIsNotRefusedBecauseOtherTokensCarryPrivileges() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker), null,
+        tokensDoc("revoked", DENY_SSN, "kept", DENY_READ, "plain", null));
+
+    // `revoked` is gone; `kept` and `plain` keep the privileges they had, which no peer is being given now
+    plugin.replicateSecurityApiTokens(tokensDoc("kept", DENY_READ, "plain", null), "fingerprint");
+
+    assertThat(broker.calls("replicateSecurityApiTokens")).hasSize(1);
+  }
+
+  @Test
+  void theDeletionOfAGroupIsNotRefusedBecauseOtherGroupsCarryPrivileges() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker),
+        groupsDoc(10, "g1", DENY_READ, "g2", DENY_SSN), null);
+
+    plugin.replicateSecurityGroups(groupsDoc(10, "g1", DENY_READ), "fingerprint");
+
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(1);
+  }
+
+  /** Taking a rule away, or all of them, leaves a peer that ignored them as it was. */
+  @Test
+  void removingAPrivilegeIsNotRefused() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker),
+        groupsDoc(10, "g1", DENY_READ, "g2", DENY_SSN), null);
+
+    plugin.replicateSecurityGroups(groupsDoc(10, "g1", null, "g2", DENY_SSN), "fingerprint");
+    plugin.replicateSecurityGroups(groupsDoc(10, "g1", "[]", "g2", "[]"), "fingerprint");
+
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(2);
+  }
+
+  @Test
+  void anEditThatLeavesThePrivilegesAloneIsNotRefused() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker),
+        groupsDoc(10, "g1", DENY_READ), null);
+
+    plugin.replicateSecurityGroups(groupsDoc(5, "g1", DENY_READ), "fingerprint");
+
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(1);
+  }
+
+  /** The other side: a rule no peer has been given is refused, whether it is new or a changed one. */
+  @Test
+  void aPrivilegeThatIsNewOrChangedIsRefused() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker),
+        groupsDoc(10, "g1", DENY_READ, "g2", null), null);
+
+    // a new group's rule, a rule added to a group that had none, and a rule changed
+    for (final String document : new String[] { groupsDoc(10, "g1", DENY_READ, "g3", DENY_SSN),
+        groupsDoc(10, "g1", DENY_READ, "g2", DENY_SSN), groupsDoc(10, "g1", DENY_SSN, "g2", null) })
+      assertThatThrownBy(() -> plugin.replicateSecurityGroups(document, "fingerprint")).as(document)
+          .isInstanceOf(ClusterCapabilityNotReadyException.class);
+
+    assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
+  }
+
+  /** The same rules a second time are a rule no peer holds yet for that token, whatever the first one is. */
+  @Test
+  void aTokenGivenTheSamePrivilegesAsAnotherIsRefused() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker), null,
+        tokensDoc("first", DENY_READ));
+
+    assertThatThrownBy(() -> plugin.replicateSecurityApiTokens(tokensDoc("first", DENY_READ, "second", DENY_READ), "fingerprint"))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class);
+
+    assertThat(broker.calls("replicateSecurityApiTokens")).isEmpty();
+  }
+
+  /** A seed gives the whole document to a peer that holds none of it, so what is in force on the sender is new to that peer. */
+  @Test
+  void aSeedOfTheDocumentInForceIsRefusedWhileAPeerDoesNotEnforcePrivileges() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final String inForce = groupsDoc(10, "g1", DENY_READ);
+    final RaftHAPlugin plugin = pluginInForce(clusterWhereOnlyThePrivilegesAreWithheld(broker), inForce, null);
+
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(inForce)).isInstanceOf(ClusterCapabilityNotReadyException.class);
+
+    assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
+  }
+
+  @Test
+  void aPrivilegeIsIntroducedOnlyWhenTheDocumentInForceDoesNotHoldIt() {
+    final String inForce = groupsDoc(10, "g1", DENY_READ, "g2", DENY_SSN);
+
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(inForce, inForce)).isFalse();
+    // shifted: the arrays are matched by their content, not by where they sit
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(groupsDoc(10, "g2", DENY_SSN, "g1", DENY_READ), inForce)).isFalse();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(groupsDoc(10, "g2", DENY_SSN), inForce)).isFalse();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(groupsDoc(10, "g1", null), inForce)).isFalse();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(null, inForce)).isFalse();
+
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(groupsDoc(10, "g1", DENY_READ, "g2", DENY_SSN, "g3", DENY_SSN), inForce))
+        .isTrue();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(inForce, null)).isTrue();
+    assertThat(SecurityEntryCapabilityGate.introducesPrivileges(inForce, groupsDoc(10, "g1", null))).isTrue();
+  }
 
   private static RaftHAPlugin pluginOn(final RaftHAServer raft, final boolean gateEnabled) {
     final RaftHAPlugin plugin = new RaftHAPlugin();
