@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.IntPredicate;
 
 public class LocalVertexType extends LocalDocumentType implements VertexType {
   // grown in place when a bucket is added to the type and read lock-free by the bucket listings: copy-on-write (#9989)
@@ -160,11 +161,16 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
    */
   @Override
   public List<Bucket> getInvolvedBuckets() {
+    return getInvolvedBuckets(schema::isBucketOwnedByAType);
+  }
+
+  @Override
+  List<Bucket> getInvolvedBuckets(final IntPredicate ownedByAType) {
     final List<Bucket> own = super.getInvolvedBuckets();
-    final Bucket[] stripePool = getSuperNodeStripePool(name);
+    final Bucket[] stripePool = getSuperNodeStripePool(name, ownedByAType);
     final String previousName = renamingFrom;
     final Bucket[] previousStripePool = previousName != null && !previousName.equals(name) ?
-        getSuperNodeStripePool(previousName) :
+        getSuperNodeStripePool(previousName, ownedByAType) :
         null;
 
     final ArrayList<Bucket> result = new ArrayList<>(
@@ -185,8 +191,12 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
 
   /** The stripe pool named after {@code typeName}, indexed by slot: see {@link StripedEdgeList#getStripePool}. */
   private Bucket[] getSuperNodeStripePool(final String typeName) {
+    return getSuperNodeStripePool(typeName, schema::isBucketOwnedByAType);
+  }
+
+  private Bucket[] getSuperNodeStripePool(final String typeName, final IntPredicate ownedByAType) {
     return StripedEdgeList.getStripePool(schema, typeName,
-        schema.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES));
+        schema.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_STRIPES), ownedByAType);
   }
 
   /**
@@ -212,6 +222,13 @@ public class LocalVertexType extends LocalDocumentType implements VertexType {
     if (pool.length > 0)
       // The per-file maps were rebuilt by the type rename, when the pool still answered to the old name only
       schema.saveConfiguration();
+  }
+
+  /** The stripe pool is named after the type as it is, not after its encoded name as the other buckets are (issue #15871). */
+  @Override
+  protected String renamedComponentName(final String componentName, final String oldName, final String newName) {
+    final int slot = StripedEdgeList.stripeSlotOf(oldName, componentName);
+    return slot > -1 ? StripedEdgeList.stripeBucketName(newName, slot) : super.renamedComponentName(componentName, oldName, newName);
   }
 
   private void checkStripePoolRenameTargets(final String oldName, final String newName) {

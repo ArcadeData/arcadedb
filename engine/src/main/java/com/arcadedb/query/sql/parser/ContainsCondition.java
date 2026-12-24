@@ -207,14 +207,14 @@ public class ContainsCondition extends BooleanExpression {
       if (value == null)
         return false;
       for (final Object o : collection)
-        if (o != null && !(o instanceof List || o instanceof Map) && QueryOperatorEquals.equals(database, o, value, null))
+        if (o != null && !(o instanceof List || o instanceof Map) && QueryOperatorEquals.equalsAgainstConstant(database, o, value, null))
           return true;
       return false;
     }
     // only an element of the same kind can be that list or map: anything else was never equal to it, and is not asked
     final boolean list = value instanceof List;
     for (final Object o : collection)
-      if ((list ? o instanceof List : o instanceof Map) && QueryOperatorEquals.equals(database, o, value, null))
+      if ((list ? o instanceof List : o instanceof Map) && QueryOperatorEquals.equalsAgainstConstant(database, o, value, null))
         return true;
     return false;
   }
@@ -223,7 +223,7 @@ public class ContainsCondition extends BooleanExpression {
     if (left == null && right == null)
       return true;
     else
-      return QueryOperatorEquals.equals(database, left, right, null);
+      return QueryOperatorEquals.equalsAgainstConstant(database, left, right, null);
   }
 
   @Override

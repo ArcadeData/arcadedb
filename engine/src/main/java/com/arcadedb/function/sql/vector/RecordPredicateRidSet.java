@@ -417,7 +417,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       }
     // A string against a DATE or a DATETIME is read in the database's format, as the SQL "=" reads it (issue #14885)
     for (final Map.Entry<String, Object> e : equalities.entrySet())
-      if (!QueryOperatorEquals.equals(database, SQLFunctionVectorAbstract.readNestedField(record, e.getKey()), e.getValue(), null))
+      if (!QueryOperatorEquals.equalsAgainstConstant(database, SQLFunctionVectorAbstract.readNestedField(record, e.getKey()), e.getValue(), null))
         return false;
     return true;
   }
@@ -657,7 +657,7 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       return null;
     }
     return stored != null && Type.canBeIndexLookupKey(db, stored, keyType.getDefaultJavaType())
-        && QueryOperatorEquals.equals(db, stored, value, null) ? stored : null;
+        && QueryOperatorEquals.equalsAgainstConstant(db, stored, value, null) ? stored : null;
   }
 
   /**

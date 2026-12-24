@@ -159,7 +159,7 @@ public class ContainsAllCondition extends BooleanExpression {
       if (o == null) {
         if (item == null)
           return true;
-      } else if (QueryOperatorEquals.equals(database, o, item, null))
+      } else if (QueryOperatorEquals.equalsAgainstConstant(database, o, item, null))
         return true;
     }
     return false;

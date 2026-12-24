@@ -89,6 +89,8 @@ public class DateUtils {
    * bound (issue #6388). Past the ceiling a formatter is still built and returned - it is simply not remembered.
    */
   private static final int                                          MAX_CACHED_FORMATTERS     = 1_000;
+  /** The read formatters of {@link #getFractionTolerantFormatter}, keyed and bounded as {@link #CACHED_FORMATTERS} is. */
+  private static final ConcurrentHashMap<String, DateTimeFormatter> CACHED_FRACTION_TOLERANT_FORMATTERS = new ConcurrentHashMap<>();
 
   /**
    * The built-in patterns, so a schema still on them can skip a walk whose answer {@link #SPACE_SEPARATED_DATE_TIME}
@@ -854,7 +856,31 @@ public class DateUtils {
    */
   private static Temporal parseWithPattern(final String string, final String pattern) {
     final DateTimeFormatter formatter = getFormatter(pattern);
+    final Temporal exact = parseWholeString(string, formatter);
+    if (exact != null)
+      return exact;
 
+    // Issue #15444: the text may carry the fraction the JSON renderer adds to this very pattern. Tried second, so a text that
+    // matches the pattern as written costs nothing more, and only where the pattern has a place for a fraction
+    final DateTimeFormatter fractionTolerant = getFractionTolerantFormatter(pattern);
+    return fractionTolerant != formatter ? parseWholeString(string, fractionTolerant) : null;
+  }
+
+  /**
+   * Reads {@code text} with a schema date-time pattern that also accepts the fractional second the JSON serializer adds to it, or
+   * {@code null} when the text does not match it or the pattern has no place for a fraction (see
+   * {@link #getFractionTolerantFormatter}). For the readers that try the pattern as written with a parser of their own first
+   * ({@code Type.parseDate}, through {@code SimpleDateFormat}).
+   * <p>
+   * Answers an {@link OffsetDateTime} when the pattern captured an offset and a {@link LocalDateTime} otherwise, as
+   * {@link #parseWithPattern} does.
+   */
+  public static Temporal parseWithFractionTolerantPattern(final String text, final String pattern) {
+    final DateTimeFormatter fractionTolerant = getFractionTolerantFormatter(pattern);
+    return fractionTolerant != getFormatter(pattern) ? parseWholeString(text, fractionTolerant) : null;
+  }
+
+  private static Temporal parseWholeString(final String string, final DateTimeFormatter formatter) {
     final ParsePosition position = new ParsePosition(0);
     if (formatter.parseUnresolved(string, position) == null || position.getIndex() != string.length())
       return null;
@@ -1215,6 +1241,48 @@ public class DateUtils {
     return nanos % 1_000_000;
   }
 
+  /**
+   * The number {@link #compareNumberAndTemporal} compares a datetime with, exactly: its count of epoch milliseconds, a {@link Long}
+   * for a datetime on a whole millisecond and a {@link BigDecimal} carrying the fraction for one that holds nanoseconds below it. An
+   * index lookup of a datetime against a numeric key reads the datetime as this number, so that it finds the keys the scan's
+   * comparison matches (issue #14658).
+   *
+   * @return null for a value that is not one of the datetime classes {@link #compareNumberAndTemporal} reads, and for a datetime no
+   * long of milliseconds reaches
+   */
+  public static Number epochMillisOf(final Object dateTime) {
+    if (dateTime instanceof Date date)
+      return date.getTime();
+    if (dateTime instanceof Calendar calendar)
+      return calendar.getTimeInMillis();
+
+    final long epochSecond;
+    final int nanos;
+    if (dateTime instanceof LocalDateTime localDateTime) {
+      epochSecond = localDateTime.toEpochSecond(ZoneOffset.UTC);
+      nanos = localDateTime.getNano();
+    } else if (dateTime instanceof ZonedDateTime zonedDateTime) {
+      epochSecond = zonedDateTime.toEpochSecond();
+      nanos = zonedDateTime.getNano();
+    } else if (dateTime instanceof OffsetDateTime offsetDateTime) {
+      epochSecond = offsetDateTime.toEpochSecond();
+      nanos = offsetDateTime.getNano();
+    } else if (dateTime instanceof Instant instant) {
+      epochSecond = instant.getEpochSecond();
+      nanos = instant.getNano();
+    } else
+      return null;
+
+    final long millis;
+    try {
+      millis = secondsToUnit(epochSecond, nanos, 1_000L);
+    } catch (final ArithmeticException e) {
+      return null;
+    }
+    final int subMillisecondNanos = nanos % 1_000_000;
+    return subMillisecondNanos == 0 ? millis : BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));
+  }
+
   /** The sign of {@code number - dateTime} in epoch milliseconds, see {@link #compareNumberAndTemporal}. */
   private static int compareNumberToDateTime(final Number number, final Object dateTime) {
     final long millis;
@@ -1244,7 +1312,8 @@ public class DateUtils {
       } else
         return NOT_NUMBER_AND_TEMPORAL;
       try {
-        millis = Math.addExact(Math.multiplyExact(epochSecond, 1_000L), nanos / 1_000_000);
+        // the second above first when it is negative: the millisecond Long.MIN_VALUE lies in a second whose start a long cannot count
+        millis = secondsToUnit(epochSecond, nanos, 1_000L);
       } catch (final ArithmeticException e) {
         // a year no long of milliseconds reaches: not a comparison this class answers
         return NOT_NUMBER_AND_TEMPORAL;
@@ -1286,7 +1355,10 @@ public class DateUtils {
         if (subMillisecondNanos == 0)
           return 1;
       }
-      exact = new BigDecimal(value);
+      // The decimal the double reads as, its shortest spelling, not its binary expansion: the reading of a double against a decimal
+      // everywhere else (Type.floatingToBigDecimal), and of an index key against its bound (FloatingKeyBound.isLossy). With the
+      // expansion a DOUBLE holding 100.0005 was above the datetime at 100.0005 ms, while an index on it found the key (issue #14658)
+      exact = BigDecimal.valueOf(value);
     }
 
     final BigDecimal dateTimeMillis = BigDecimal.valueOf(millis).add(BigDecimal.valueOf(subMillisecondNanos, 6));
@@ -1419,7 +1491,7 @@ public class DateUtils {
     if (cached != null)
       return cached;
 
-    final DateTimeFormatter formatter = buildFormatter(format);
+    final DateTimeFormatter formatter = buildFormatter(format, false);
 
     // Bounded rather than evicting: the working set is a handful of schema formats that all fit, so an LRU would only
     // add a lock on a hot path to reorder entries nothing ever evicts. A slight overshoot when several threads race
@@ -1428,6 +1500,89 @@ public class DateUtils {
       CACHED_FORMATTERS.putIfAbsent(format, formatter);
 
     return formatter;
+  }
+
+  /**
+   * The READ formatter of a schema date-time pattern: {@link #getFormatter} of the same pattern, except that it also accepts the
+   * fractional second the JSON serializer renders into it (issue #15444, the reader of what #14883 writes). A value with a fraction
+   * is rendered under a pattern that has no fraction field with {@code .SSS...} after the seconds, and under one whose fraction
+   * field is narrower than the column with that field widened to 6 or 9 digits, text the pattern as written does not read. So:
+   * <ul>
+   *   <li>a pattern with a fraction field ({@code S}): its last run reads 1 to 9 digits, as a decimal fraction. Its own width is
+   *   still the one rendered, the widened one is read back, and a shorter one means what it says ({@code .5} is half a
+   *   second);</li>
+   *   <li>a pattern with a seconds field and no sub-second field: an optional {@code .} and 1 to 9 digits after the seconds;</li>
+   *   <li>anything else (no seconds field, or a sub-second field spelled {@code n} or {@code N}): the renderer adds nothing, and
+   *   the answer is the very instance {@link #getFormatter} answers, which a caller can test for by identity.</li>
+   * </ul>
+   * Only for reading: {@code format()} keeps the pattern as written. The rest is {@link #buildFormatter}'s, the strict resolver,
+   * the {@code y} read as {@code u}, the pinned locale and the defaults included.
+   */
+  public static DateTimeFormatter getFractionTolerantFormatter(final String format) {
+    final DateTimeFormatter cached = CACHED_FRACTION_TOLERANT_FORMATTERS.get(format);
+    if (cached != null)
+      return cached;
+
+    final DateTimeFormatter built = buildFormatter(format, true);
+    final DateTimeFormatter formatter = built != null ? built : getFormatter(format);
+    // bounded as CACHED_FORMATTERS is, for the same reason
+    if (CACHED_FRACTION_TOLERANT_FORMATTERS.size() < MAX_CACHED_FORMATTERS)
+      CACHED_FRACTION_TOLERANT_FORMATTERS.putIfAbsent(format, formatter);
+
+    return formatter;
+  }
+
+  /**
+   * Where the seconds and the sub-second fields of a date-time pattern are, outside quoted literals ({@code ''} toggles the quote
+   * twice, so an escaped quote needs no case). The one scan both sides of a round trip agree on: the JSON serializer renders a
+   * fraction where it says (issue #14883) and {@link #getFractionTolerantFormatter} reads it there (issue #15444).
+   *
+   * @param secondsEnd    the index right after the last {@code s} field, or -1 when the pattern has none
+   * @param fractionStart the index of the last run of {@code S} (fraction-of-second), or -1 when the pattern has none
+   * @param fractionEnd   the index right after that run, or -1
+   * @param nanoField     whether the pattern spells a sub-second field with {@code n} (nano-of-second) or {@code N} (nano-of-day)
+   */
+  public record SecondFields(int secondsEnd, int fractionStart, int fractionEnd, boolean nanoField) {
+    public boolean hasFractionField() {
+      return fractionEnd >= 0;
+    }
+
+    public int fractionLength() {
+      return fractionEnd - fractionStart;
+    }
+
+    /**
+     * Where a fraction the pattern does not spell goes: right after the seconds, when there are seconds to qualify and no other
+     * sub-second field. -1 otherwise: with an {@code S} field the fraction is that field, and with {@code n} or {@code N} a fraction
+     * after the seconds would be the sub-second part twice.
+     */
+    public int fractionInsertionPoint() {
+      return fractionEnd < 0 && secondsEnd > 0 && !nanoField ? secondsEnd : -1;
+    }
+  }
+
+  /** See {@link SecondFields}. */
+  public static SecondFields scanSecondFields(final String pattern) {
+    int fractionEnd = -1;
+    int fractionLength = 0;
+    int secondsEnd = -1;
+    boolean nanoField = false;
+    boolean quoted = false;
+    for (int i = 0; i < pattern.length(); i++) {
+      final char c = pattern.charAt(i);
+      if (c == '\'')
+        quoted = !quoted;
+      else if (quoted)
+        continue;
+      else if (c == 'S') {
+        fractionLength = i == fractionEnd ? fractionLength + 1 : 1;
+        fractionEnd = i + 1;
+      } else if (c == 's')
+        secondsEnd = i + 1;
+      else if (c == 'n' || c == 'N')
+        nanoField = true;
+    }
+    return new SecondFields(secondsEnd, fractionEnd >= 0 ? fractionEnd - fractionLength : -1, fractionEnd, nanoField);
   }
 
   /**
@@ -1448,8 +1603,11 @@ public class DateUtils {
    *   default of that same hour conflicted with it, so no pattern with {@code hh ... a} ever parsed. A 12-hour field
    *   without a marker reads as AM.</li>
    * </ul>
+   *
+   * @param fractionTolerant build the read formatter of {@link #getFractionTolerantFormatter} instead, or answer {@code null} when
+   *                         the pattern has no place for a fraction
    */
-  private static DateTimeFormatter buildFormatter(final String format) {
+  private static DateTimeFormatter buildFormatter(final String format, final boolean fractionTolerant) {
     boolean quoted = false;
     boolean era = false;
     boolean hourOfDay = false;
@@ -1481,7 +1639,24 @@ public class DateUtils {
       pattern = new String(chars);
     }
 
-    final DateTimeFormatterBuilder builder = new DateTimeFormatterBuilder().appendPattern(pattern);
+    final DateTimeFormatterBuilder builder = new DateTimeFormatterBuilder();
+    if (fractionTolerant) {
+      // the mapping above replaces letters one for one, so the indices of the scan hold in the mapped pattern. Each split falls
+      // outside a quoted literal; one inside an optional section ([...]) is fine, the builder keeps the section open across calls
+      final SecondFields fields = scanSecondFields(pattern);
+      if (fields.hasFractionField())
+        builder.appendPattern(pattern.substring(0, fields.fractionStart()))//
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, false)//
+            .appendPattern(pattern.substring(fields.fractionEnd()));
+      else if (fields.fractionInsertionPoint() > 0)
+        builder.appendPattern(pattern.substring(0, fields.fractionInsertionPoint()))//
+            .optionalStart().appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true).optionalEnd()//
+            .appendPattern(pattern.substring(fields.fractionInsertionPoint()));
+      else
+        return null;
+    } else
+      builder.appendPattern(pattern);
+
     if (!hourOfDay)
       builder.parseDefaulting(hourOfAmPm ? ChronoField.AMPM_OF_DAY : ChronoField.HOUR_OF_DAY, 0);
     return builder.parseDefaulting(ChronoField.MINUTE_OF_HOUR, 0).parseDefaulting(ChronoField.SECOND_OF_MINUTE, 0)

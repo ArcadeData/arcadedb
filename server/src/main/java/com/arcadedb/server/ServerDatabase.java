@@ -56,6 +56,7 @@ import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.opencypher.optimizer.statistics.GraphStatisticsCache;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
@@ -222,6 +223,11 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean canWriteDownsampledGranularity() {
+    return current().canWriteDownsampledGranularity();
+  }
+
+  @Override
   public boolean isReplicated() {
     return current().isReplicated();
   }
@@ -245,6 +251,18 @@ public class ServerDatabase implements DatabaseInternal {
   @Override
   public boolean isLeader() {
     return current().isLeader();
+  }
+
+  /** Delegated with {@link #isLeader()}, for the same reason (issue #14339). */
+  @Override
+  public long getLeadershipTerm() {
+    return current().getLeadershipTerm();
+  }
+
+  /** Delegated with {@link #getLeadershipTerm()} (issue #14339). */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    current().pendingIndexRebuildsLeftByATruncate();
   }
 
   @Override
@@ -412,6 +430,11 @@ public class ServerDatabase implements DatabaseInternal {
 
   public TransactionManager getTransactionManager() {
     return current().getTransactionManager();
+  }
+
+  @Override
+  public ColumnarIndexManager getColumnarIndexManager() {
+    return current().getColumnarIndexManager();
   }
 
   @Override

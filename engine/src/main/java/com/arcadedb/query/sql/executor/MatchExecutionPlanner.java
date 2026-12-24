@@ -113,6 +113,7 @@ public class MatchExecutionPlanner {
   private Map<String, String[]>    aliasTypeLists;
   boolean foundOptional = false;
   private static final long threshold = 100;
+  private static final EdgeTraversal[] NO_HOPS = new EdgeTraversal[0];
 
   public MatchExecutionPlanner(final MatchStatement stm) {
     this.statement = stm;
@@ -438,7 +439,7 @@ public class MatchExecutionPlanner {
           }
 
         if (first) {
-          addStepsFor(plan, edge, context, true, correlated);
+          addStepsFor(plan, edge, sortedEdges, context, true, correlated);
           boundAliases.add(startAlias(edge));
           boundAliases.add(endpointAlias(edge));
           first = false;
@@ -447,6 +448,15 @@ public class MatchExecutionPlanner {
         }
 
         if (!boundAliases.contains(startAlias(edge))) {
+          // THE HOP LEADS INTO A NODE THE ROWS ALREADY BOUND: WALK IT ONCE PER CANDIDATE AND PROBE THE WALKS WITH EVERY ROW, RATHER THAN
+          // WALKING IT AGAIN FOR EVERY (ROW, CANDIDATE) PAIR (ISSUE #15159)
+          if (boundAliases.contains(endpointAlias(edge)) && canHashJoin(edge)) {
+            final PatternNode source = edge.out ? edge.edge.out : edge.edge.in;
+            plan.chain(new MatchHashJoinStep(context, source, edge, createRootPlan(source.alias, context)));
+            boundAliases.add(startAlias(edge));
+            i++;
+            continue;
+          }
           joinRootOf(plan, edge.out ? edge.edge.out : edge.edge.in, context);
           boundAliases.add(startAlias(edge));
         }
@@ -459,7 +469,7 @@ public class MatchExecutionPlanner {
             boundAliases.add(endpointAlias(fused));
           i += chain.size();
         } else {
-          addStepsFor(plan, edge, context, false, correlated);
+          addStepsFor(plan, edge, sortedEdges, context, false, correlated);
           boundAliases.add(endpointAlias(edge));
           i++;
         }
@@ -483,7 +493,7 @@ public class MatchExecutionPlanner {
    * <ul>
    *   <li>It uses a simple out/in method (not outE/inE/bothE/field access)</li>
    *   <li>It has no while condition or max depth</li>
-   *   <li>It is not optional</li>
+   *   <li>Neither of its ends is optional</li>
    *   <li>A GAV provider covers all required edge types</li>
    * </ul>
    */
@@ -543,7 +553,7 @@ public class MatchExecutionPlanner {
   }
 
   /** The alias the traversal of {@code et} is walked from: the edge's out-side when walked forward, its in-side when walked backwards. */
-  private static String startAlias(final EdgeTraversal et) {
+  static String startAlias(final EdgeTraversal et) {
     return et.out ? et.edge.out.alias : et.edge.in.alias;
   }
 
@@ -563,6 +573,29 @@ public class MatchExecutionPlanner {
     final boolean readsMatched = collectMatchedAliases(aliasFilters.get(alias), new HashSet<>()) > 0 || ridReadsMatched(alias);
     plan.chain(new MatchJoinRootStep(context, source, createRootPlan(alias, context),
         readsMatched ? perRowContext -> createRootPlan(alias, perRowContext) : null));
+  }
+
+  /**
+   * Whether the hop from an unbound source into an already bound node can be served by {@link MatchHashJoinStep}: the walk from a
+   * candidate of the source must not depend on the row it is joined to. So neither end, nor the hop itself, reads anything through
+   * {@code $matched}; neither end is optional (an optional node is never a root, and an optional hop keeps rows with no match) nor keeps
+   * a {@code $score}/{@code $similarity} (the step that binds a scoring node keeps the score it was evaluated with, per row); and the
+   * hop is a plain {@code out()}/{@code in()}/{@code both()}, which reaches a vertex identified by its RID.
+   */
+  private boolean canHashJoin(final EdgeTraversal edge) {
+    final PatternNode from = edge.edge.out;
+    final PatternNode to = edge.edge.in;
+    if (from.isOptionalNode() || to.isOptionalNode() || from.bindsScoring() || to.bindsScoring())
+      return false;
+    final MatchPathItem item = edge.edge.item;
+    if (item instanceof MultiMatchPathItem || item instanceof FieldMatchPathItem || directionFor(item, true) == null)
+      return false;
+    if (collectMatchedAliases(item, new HashSet<>()) > 0)
+      return false;
+    for (final PatternNode node : new PatternNode[] { from, to })
+      if (collectMatchedAliases(aliasFilters.get(node.alias), new HashSet<>()) > 0 || ridReadsMatched(node.alias))
+        return false;
+    return true;
   }
 
   /** Per hop of a fused chain, the type the pattern gives the node it reaches, null where it gives none. */
@@ -589,7 +622,8 @@ public class MatchExecutionPlanner {
       return false;
     if (et.edge.item instanceof FieldMatchPathItem)
       return false;
-    if (et.edge.in.isOptionalNode())
+    // THE NODE A HOP BINDS IS ITS out SIDE WHEN IT IS WALKED BACKWARDS, AND A HOP FROM AN OPTIONAL NODE CAN START FROM null (ISSUE #15446)
+    if (et.edge.in.isOptionalNode() || et.edge.out.isOptionalNode())
       return false;
 
     final var filter = et.edge.item.getFilter();
@@ -1381,16 +1415,52 @@ public class MatchExecutionPlanner {
     this.subPatterns = pattern.getDisjointPatterns();
   }
 
-  private void addStepsFor(final SelectExecutionPlan plan, final EdgeTraversal edge, final CommandContext context,
-      final boolean first, final boolean correlated) {
+  /**
+   * @param schedule every hop of the pattern {@code edge} belongs to, in the order the plan walks them
+   */
+  private void addStepsFor(final SelectExecutionPlan plan, final EdgeTraversal edge, final List<EdgeTraversal> schedule,
+      final CommandContext context, final boolean first, final boolean correlated) {
     if (first)
       addRootStep(plan, edge.out ? edge.edge.out : edge.edge.in, context, correlated);
-    if (edge.edge.in.isOptionalNode()) {
+    // THE NODE THE WALK BINDS: A HOP WRITTEN FROM AN OPTIONAL NODE IS WALKED BACKWARDS INTO IT, AND KEEPS THE ROW ALL THE SAME (ISSUE #15446)
+    final PatternNode reached = endpointNode(edge);
+    if (reached.isOptionalNode()) {
+      // A NESTED PATH OR A FIELD HOP HAS NO BACKWARD WALK: ITS TRAVERSER WOULD START FROM THE OPTIONAL NODE, WHICH NOTHING HAS BOUND
+      if (!edge.out && (edge.edge.item instanceof MultiMatchPathItem || edge.edge.item instanceof FieldMatchPathItem))
+        throw new CommandSQLParsingException("""
+            A nested path or a field hop cannot start from the optional node '%s': write it from the node it reaches, \
+            into the optional node, as in {as: a}.(...){as: %s, optional: true}""".formatted(reached.alias, reached.alias));
       foundOptional = true;
-      plan.chain(new OptionalMatchStep(context, edge));
+      plan.chain(new OptionalMatchStep(context, edge, otherHopsInto(edge, schedule, false), otherHopsInto(edge, schedule, true)));
     } else {
       plan.chain(new MatchStep(context, edge));
     }
+  }
+
+  /**
+   * The hops of {@code schedule} other than {@code edge} that bind the optional node {@code edge} binds, each walked as the plan walks
+   * it: forward when it is written into the node, backwards when it is written from it. They are the same objects the plan walks, with
+   * the type, bucket, RID and {@code where:} the pattern gives both of their ends. A hop walked FROM the node to another one is not one
+   * of them: it binds another node.
+   *
+   * @param loops false for the hops that start from another node, true for the hops from the node to itself, which start from the
+   *              node they bind and so are walked from each candidate instead
+   */
+  static EdgeTraversal[] otherHopsInto(final EdgeTraversal edge, final List<EdgeTraversal> schedule, final boolean loops) {
+    final PatternNode node = endpointNode(edge);
+    List<EdgeTraversal> others = null;
+    for (final EdgeTraversal other : schedule)
+      if (other != edge && endpointNode(other) == node && node.alias.equals(startAlias(other)) == loops) {
+        if (others == null)
+          others = new ArrayList<>();
+        others.add(other);
+      }
+    return others == null ? NO_HOPS : others.toArray(NO_HOPS);
+  }
+
+  /** The node the traversal of {@code et} binds: the edge's in-side when walked forward, its out-side when walked backwards. */
+  private static PatternNode endpointNode(final EdgeTraversal et) {
+    return et.out ? et.edge.in : et.edge.out;
   }
 
   /** Chains the step that binds {@code patternNode} as the root of the plan, the first alias it binds. */

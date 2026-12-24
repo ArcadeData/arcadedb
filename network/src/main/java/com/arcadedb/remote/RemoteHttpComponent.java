@@ -54,11 +54,13 @@ import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -1384,6 +1386,20 @@ public class RemoteHttpComponent extends RWLockContext {
     // A REFRESH THAT FAILED MUST NOT LEAVE THE PORTS OF THE PREVIOUS ANSWER BEHIND
     advertisedPorts = Map.of();
     return false;
+  }
+
+  /**
+   * A database name as one segment of a URL path: a space, a quote or a '#', '?' or ';' inside a name the server accepts
+   * would otherwise end the path early or make the request URI invalid. A space is written as {@code %20}: the '+' that
+   * {@link URLEncoder} writes for it means a space in a query string only, in a path the server reads it as a plus sign.
+   * No name gives no segment, which leaves the answer to the server as before.
+   * <p>
+   * Public because the server writes a database name into the URLs it dials on a peer with this same encoding (issue #15630).
+   */
+  public static String pathSegment(final String name) {
+    if (name == null)
+      return null;
+    return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
   }
 
   // Routing for raw httpClient.send() callers (RemoteDatabase.begin/commit/rollback).

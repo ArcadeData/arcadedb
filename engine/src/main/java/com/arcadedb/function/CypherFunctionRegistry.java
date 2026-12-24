@@ -58,6 +58,8 @@ import com.arcadedb.function.rel.RelEndNode;
 import com.arcadedb.function.rel.RelId;
 import com.arcadedb.function.rel.RelStartNode;
 import com.arcadedb.function.rel.RelType;
+import com.arcadedb.function.cypher.CypherRunFirstColumnMany;
+import com.arcadedb.function.cypher.CypherRunFirstColumnSingle;
 import com.arcadedb.function.text.*;
 import com.arcadedb.function.util.*;
 
@@ -309,6 +311,8 @@ public final class CypherFunctionRegistry {
     register(new CollToSet());
     register(new CollUnion());
     register(new CollUnionAll());
+    register(new CypherRunFirstColumnSingle());
+    register(new CypherRunFirstColumnMany());
     register(new CollContains());
     register(new CollContainsAll());
     register(new CollContainsDuplicates());
@@ -448,6 +452,12 @@ public final class CypherFunctionRegistry {
 
   private static void registerNumberFunctions() {
     register(new NumberFormat());
+    register(new NumberExactAdd());
+    register(new NumberExactSub());
+    register(new NumberExactMul());
+    register(new NumberExactDiv());
+    register(new NumberExactToFloat());
+    register(new NumberExactToExact());
   }
 
   private static void registerDateFunctions() {

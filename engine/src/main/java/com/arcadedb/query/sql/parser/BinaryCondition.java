@@ -45,9 +45,16 @@ public class BinaryCondition extends BooleanExpression {
   // derived from left/operator/right, which the AST walkers reach on their own: transient, so they do not walk it
   private transient volatile Mirror mirror;
 
-  /** The operator {@link #mirroredOperator()} decided for these operands, {@code mirrored} being null when not mirrored. */
-  private record Mirror(Expression left, BinaryCompareOperator operator, Expression right, BinaryCompareOperator mirrored) {
+  /** The mirror {@link #mirroredOperator()} found for the operator, null when it has none. */
+  private record Mirror(BinaryCompareOperator operator, BinaryCompareOperator mirrored) {
   }
+
+  /** {@link #constantOperands}: the left operand needs no record. */
+  private static final int LEFT_CONSTANT  = 1;
+  /** {@link #constantOperands}: the right operand needs no record. */
+  private static final int RIGHT_CONSTANT = 2;
+  /** The key of the memo an execution keeps {@link #constantOperands} under, assigned at its first use. */
+  private volatile String constantOperandsKey;
 
   /** The key of the memo an execution converts the right operand with, assigned at its first use; see {@link #rightConversion}. */
   private volatile String rightConversionKey;
@@ -56,6 +63,8 @@ public class BinaryCondition extends BooleanExpression {
    * so a record does not walk the expression again. A benign race: two threads compute the same answer.
    */
   private          byte   rightLiteralState = ConstantOperandConversion.UNKNOWN;
+  /** Whether the left operand is a literal or a parameter, decided at its first use as {@link #rightLiteralState} is. */
+  private          byte   leftLiteralState  = ConstantOperandConversion.UNKNOWN;
   /**
    * Each operand, evaluated once per execution when it is a call over constants that answers one value for the execution, such as
    * {@code date('2024-06-01', 'yyyy-MM-dd')} (issue #13523). Built at first use.
@@ -106,15 +115,24 @@ public class BinaryCondition extends BooleanExpression {
   private Boolean compare(final CommandContext context, final Object leftVal, final Object rightVal) {
     if ((leftVal == null || rightVal == null) && operator.isUnknownOnNull())
       return null;
-    final BinaryCompareOperator mirrored = mirroredOperator();
     try {
       final DatabaseInternal database = context != null ? context.getDatabase() : null;
-      if (mirrored != null && mirrored.isMirrorableWith(leftVal, rightVal))
-        // the constant operand is the one written on the left, which the mirrored operator takes as its right operand
-        return mirrored.execute(database, rightVal, leftVal,
-            ConstantOperandConversion.isStringToConvert(rightVal, leftVal) ? rightConversion(context) : null);
-      return operator.execute(database, leftVal, rightVal,
-          ConstantOperandConversion.isStringToConvert(leftVal, rightVal) && isRightConstant() ? rightConversion(context) : null);
+      // a value of the record against a constant (an operand that needs no record: a literal, a parameter, a sub-query or a call over
+      // them) converts the constant to it, as the declared type of a property asks, whichever side the constant is written on; two
+      // constants, or two values of the record, are compared by the values alone, so a = b and b = a agree (issue #14487)
+      final int constants = constantOperands(context);
+      if (constants == LEFT_CONSTANT) {
+        // the constant is written on the left: the mirrored operator takes it as its right operand (issue #12921)
+        final BinaryCompareOperator mirrored = mirroredOperator();
+        if (mirrored != null && mirrored.isMirrorableWith(leftVal, rightVal))
+          return mirrored.executeAgainstConstant(database, rightVal, leftVal,
+              isLeftLiteral() && ConstantOperandConversion.isStringToConvert(rightVal, leftVal) ? rightConversion(context) : null);
+      }
+      final ConstantOperandConversion conversion =
+          isRightLiteral() && ConstantOperandConversion.isStringToConvert(leftVal, rightVal) ? rightConversion(context) : null;
+      if (constants == RIGHT_CONSTANT)
+        return operator.executeAgainstConstant(database, leftVal, rightVal, conversion);
+      return operator.execute(database, leftVal, rightVal, conversion);
     } catch (final ClassCastException e) {
       if (!operator.isRangeOperator())
         throw e;
@@ -123,22 +141,45 @@ public class BinaryCondition extends BooleanExpression {
   }
 
   /**
-   * The mirror of the operator ({@code >} for {@code <}) when the comparison is written with a literal or a parameter on the left
-   * and something read from the record on the right, or null. The operators convert their right operand to the class of the left
-   * one, which is what the declared type of a property on the left asks for, but with the literal on the left the property was
-   * converted to the literal's class: {@code '2024-06-01 12:00:00' = d} compared a DATETIME as text and never matched, and
-   * {@code '10' > i} ordered an INTEGER as text. Evaluating {@code lit op p} as {@code p op' lit} makes it answer what the
-   * same comparison written the other way answers (issue #12921).
+   * The mirror of the operator ({@code >} for {@code <}), or null when it has none. {@link #compare} evaluates {@code const op p} as
+   * {@code p op' const}: the operators convert their right operand to the class of the left one when it is a constant, which is what
+   * the declared type of a property asks for, and with the constant on the left the property was converted to the constant's class:
+   * {@code '2024-06-01 12:00:00' = d} compared a DATETIME as text and never matched, and {@code '10' > i} ordered an INTEGER as text
+   * (issue #12921).
    */
   private BinaryCompareOperator mirroredOperator() {
     Mirror current = mirror;
-    if (current == null || current.left != left || current.operator != operator || current.right != right) {
-      final BinaryCompareOperator mirrored =
-          left != null && right != null && left.isLiteral(true) && !right.isLiteral(true) ? operator.mirrored() : null;
-      current = new Mirror(left, operator, right, mirrored);
+    if (current == null || current.operator != operator) {
+      current = new Mirror(operator, operator != null ? operator.mirrored() : null);
       mirror = current;
     }
     return current.mirrored;
+  }
+
+  /**
+   * Which operands need no record ({@link Expression#isEarlyCalculated}): {@link #LEFT_CONSTANT}, {@link #RIGHT_CONSTANT}, both bits
+   * or none. A literal or a parameter is one without asking the context; anything else is asked once per execution, as the answer of
+   * a context variable can change from one execution to the next, and kept in the context so a record does not walk the expression.
+   */
+  private int constantOperands(final CommandContext context) {
+    final boolean leftLiteral = isLeftLiteral();
+    final boolean rightLiteral = isRightLiteral();
+    if (context == null || (leftLiteral && rightLiteral))
+      return (leftLiteral ? LEFT_CONSTANT : 0) | (rightLiteral ? RIGHT_CONSTANT : 0);
+
+    String key = constantOperandsKey;
+    if (key == null) {
+      // A benign race, as the memo key of InCondition: two threads may give the node two keys, and the loser asks once more
+      key = ConstantOperandConversion.newKey();
+      constantOperandsKey = key;
+    }
+    final Integer known = (Integer) context.getCachedValue(key);
+    if (known != null)
+      return known;
+    final int constants = (leftLiteral || OperandComparison.isRecordFree(left, context) ? LEFT_CONSTANT : 0)
+        | (rightLiteral || OperandComparison.isRecordFree(right, context) ? RIGHT_CONSTANT : 0);
+    context.setCachedValue(key, constants);
+    return constants;
   }
 
   /**
@@ -156,7 +197,17 @@ public class BinaryCondition extends BooleanExpression {
     return ConstantOperandConversion.of(context, key);
   }
 
-  private boolean isRightConstant() {
+  /** Whether the left operand is a literal or a parameter, so the same value on every record of every execution. */
+  private boolean isLeftLiteral() {
+    byte state = leftLiteralState;
+    if (state == ConstantOperandConversion.UNKNOWN) {
+      state = ConstantOperandConversion.literalState(left);
+      leftLiteralState = state;
+    }
+    return state == ConstantOperandConversion.CONSTANT;
+  }
+
+  private boolean isRightLiteral() {
     byte state = rightLiteralState;
     if (state == ConstantOperandConversion.UNKNOWN) {
       state = ConstantOperandConversion.literalState(right);
@@ -427,6 +478,7 @@ public class BinaryCondition extends BooleanExpression {
 
   public void setLeft(final Expression left) {
     this.left = left;
+    this.leftLiteralState = ConstantOperandConversion.UNKNOWN;
   }
 
   public void setOperator(final BinaryCompareOperator operator) {
@@ -435,6 +487,7 @@ public class BinaryCondition extends BooleanExpression {
 
   public void setRight(final Expression right) {
     this.right = right;
+    this.rightLiteralState = ConstantOperandConversion.UNKNOWN;
   }
 
   @Override

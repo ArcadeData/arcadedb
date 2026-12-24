@@ -511,6 +511,35 @@ class FileUtilsTest {
     assertThat(Files.exists(subDir)).isFalse();
   }
 
+  /** A link whose target is gone first does not exist for {@link File#exists()}: it stayed behind, and kept its directory with it. */
+  @Test
+  void deleteRecursivelyRemovesALinkWhoseTargetIsGone(@TempDir final Path dir) throws Exception {
+    final Path root = Files.createDirectory(dir.resolve("root"));
+    Files.createSymbolicLink(Files.createDirectory(root.resolve("sub")).resolve("dangling"), dir.resolve("missing"));
+    final Path danglingRoot = Files.createSymbolicLink(dir.resolve("danglingRoot"), dir.resolve("missing"));
+
+    FileUtils.deleteRecursively(root.toFile());
+    FileUtils.deleteRecursively(danglingRoot.toFile());
+
+    assertThat(root).doesNotExist();
+    assertThat(Files.isSymbolicLink(danglingRoot)).isFalse();
+  }
+
+  /** What a link in the directory points to is not part of the directory. */
+  @Test
+  void deleteRecursivelyDoesNotEmptyTheTargetOfALink(@TempDir final Path dir) throws Exception {
+    final Path outside = Files.createDirectory(dir.resolve("outside"));
+    final Path kept = Files.writeString(outside.resolve("kept.txt"), "kept");
+    final Path root = Files.createDirectory(dir.resolve("root"));
+    Files.createSymbolicLink(root.resolve("directoryLink"), outside);
+    Files.createSymbolicLink(root.resolve("fileLink"), kept);
+
+    FileUtils.deleteRecursively(root.toFile());
+
+    assertThat(root).doesNotExist();
+    assertThat(kept).hasContent("kept");
+  }
+
   @Test
   void deleteFile() throws Exception {
     final Path file = tempDir.resolve("toDelete.txt");
@@ -869,6 +898,40 @@ class FileUtilsTest {
     assertThatThrownBy(() -> FileUtils.writeFully(zeroProgressChannel, ByteBuffer.wrap(new byte[] { 1, 2, 3 })))
         .isInstanceOf(IOException.class);
     assertThat(callCount.get()).as("must fail on the first zero-progress call, not retry it").isEqualTo(1);
+  }
+
+  /**
+   * Issue #14337: the sweep matches the staging name {@code atomicWriteFile} really creates (the JDK's own
+   * {@code createTempFile} naming, not a hand-written imitation of it), for the named targets only, and leaves the targets
+   * themselves and every other file in place.
+   */
+  @Test
+  void deleteAtomicWriteLeftoversDeletesOnlyTheStagingFilesOfTheNamedTargets(@TempDir final Path dir) throws IOException {
+    final Path target = Files.writeString(dir.resolve("schema.json"), "{}");
+    final Path other = Files.writeString(dir.resolve("other.json"), "{}");
+    final Path staged = Files.createTempFile(dir, "schema.json.", ".tmp");
+    final Path stagedOfOther = Files.createTempFile(dir, "other.json.", ".tmp");
+    final Path unrelated = Files.writeString(dir.resolve("schema.json.backup.tmp"), "x");
+
+    assertThat(FileUtils.isAtomicWriteLeftoverOf(staged.getFileName().toString(), "schema.json")).isTrue();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json.tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json..tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("xschema.json.1.tmp", "schema.json")).isFalse();
+    assertThat(FileUtils.isAtomicWriteLeftoverOf("schema.json.1.2.tmp", "schema.json")).isFalse();
+
+    assertThat(FileUtils.deleteAtomicWriteLeftovers(dir.toFile(), "schema.json")).isEqualTo(1);
+
+    assertThat(staged).doesNotExist();
+    assertThat(target).exists();
+    assertThat(other).exists();
+    assertThat(stagedOfOther).exists();
+    assertThat(unrelated).exists();
+  }
+
+  @Test
+  void deleteAtomicWriteLeftoversOfAMissingDirectoryDeletesNothing(@TempDir final Path dir) {
+    assertThat(FileUtils.deleteAtomicWriteLeftovers(dir.resolve("missing").toFile(), "schema.json")).isZero();
   }
 
   /**

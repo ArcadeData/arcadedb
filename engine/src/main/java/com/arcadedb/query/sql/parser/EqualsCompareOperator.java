@@ -41,6 +41,12 @@ public class EqualsCompareOperator extends SimpleNode implements BinaryCompareOp
   }
 
   @Override
+  public boolean executeAgainstConstant(final DatabaseInternal database, final Object iLeft, final Object iRight,
+      final ConstantOperandConversion rightConversion) {
+    return QueryOperatorEquals.equalsAgainstConstant(database, iLeft, iRight, rightConversion);
+  }
+
+  @Override
   public String toString() {
     return doubleEquals ? "==" : "=";
   }

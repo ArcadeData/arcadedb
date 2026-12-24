@@ -175,17 +175,205 @@ class LeaderDdlAfterUnpublishedChangeTest {
     }
   }
 
+  /**
+   * Issue #15256: the pages of a record written now are computed against a copy that holds the unpublished change (its files, its
+   * dictionary entries, its page versions), which no other node holds. A follower drops the pages of a file it does not have and
+   * meets a version gap on the others, and the resync then replaces this copy: the write would be acknowledged and lost. It is
+   * refused at commit, retryable, and the record is not written here either.
+   */
   @Test
-  void aRecordWriteIsStillServedWhileTheSchemaChangeIsUnpublished() {
+  void aRecordWriteIsRefusedAtCommitWhileTheSchemaChangeIsUnpublished() {
     final FakeRaftTransactionBroker broker = refusingBroker();
     final RaftReplicatedDatabase replicated = replicated(leader(broker));
     assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
 
     // The way a request reaches the database: the statement runs inside the transaction the handler opens around it
-    replicated.transaction(() -> replicated.command("sql", "INSERT INTO Doc SET f = 'written'").close());
+    assertThatThrownBy(() -> replicated.transaction(() -> replicated.command("sql", "INSERT INTO Doc SET f = 'written'").close(), false, 0))
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
 
     assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
-    assertThat(broker.calls("replicateTransaction")).as("the write was not refused as a schema statement: it went to the log").hasSize(1);
+    assertThat(broker.calls("replicateTransaction")).as("nothing went to the log").isEmpty();
+    assertThat(replicated.isTransactionActive()).as("the refused transaction was rolled back").isFalse();
+    assertThat(countOf("Doc")).as("nor was it written here").isZero();
+  }
+
+  /** A transaction that writes nothing publishes nothing, and is served: every HTTP read runs inside one. */
+  @Test
+  void aReadInsideATransactionIsStillServedWhileTheSchemaChangeIsUnpublished() {
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    final AtomicBoolean read = new AtomicBoolean();
+    replicated.transaction(() -> {
+      try (final ResultSet rs = replicated.query("sql", "SELECT FROM schema:types")) {
+        read.set(rs.hasNext());
+      }
+    });
+    assertThat(read.get()).isTrue();
+    assertThat(broker.calls("replicateTransaction")).isEmpty();
+  }
+
+  /**
+   * Issue #15256, the Java schema API: {@code getOrCreateDocumentType} finds the type the cluster refused and opens no schema
+   * session, so nothing refuses it before the commit. The record written into its buckets, which no other node holds, is refused
+   * there.
+   */
+  @Test
+  void aRecordWrittenIntoATypeTheClusterRefusedThroughTheJavaApiIsRefusedAtCommit() {
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    assertThatThrownBy(() -> replicated.getSchema().createDocumentType("Unpublished15256")).isInstanceOf(NeedRetryException.class)
+        .hasStackTraceContaining("stepping down");
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    final int schemaAttempts = broker.calls("replicateSchema").size();
+
+    // Documented: a read of the schema answers from this node's copy, and the type is there
+    assertThat(replicated.getSchema().getOrCreateDocumentType("Unpublished15256").getName()).isEqualTo("Unpublished15256");
+    assertThat(broker.calls("replicateSchema")).as("it found the type and opened no session").hasSize(schemaAttempts);
+
+    assertThatThrownBy(() -> replicated.transaction(() -> replicated.newDocument("Unpublished15256").set("v", 1).save(), false, 0))
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+    assertThat(broker.calls("replicateTransaction")).as("nothing went to the log").isEmpty();
+    assertThat(countOf("Unpublished15256")).isZero();
+  }
+
+  /**
+   * Issue #15256, a new type through the Java schema API: it opens a session of its own, whose entry carries this node's schema,
+   * the change the cluster refused included, to followers that hold none of its files. Refused before it changes anything.
+   */
+  @Test
+  void aNewTypeThroughTheJavaApiIsRefusedBeforeItChangesAnything() {
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+    final int schemaAttempts = broker.calls("replicateSchema").size();
+
+    assertThatThrownBy(() -> replicated.getSchema().createDocumentType("Other15256")).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.getSchema().getOrCreateDocumentType("Other15256")).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+
+    assertThat(db.getSchema().existsType("Other15256")).as("a refused session changes nothing").isFalse();
+    assertThat(broker.calls("replicateSchema")).as("and publishes nothing").hasSize(schemaAttempts);
+  }
+
+  /**
+   * Issue #15256: a session that waits for the recording session of another one, which then fails, is admitted before the
+   * quarantine exists. It must not run once it holds the recording session: its entry would carry the failed change.
+   */
+  @Test
+  @Timeout(120)
+  void aSessionQueuedBehindOneThatFailsIsRefusedOnceItHoldsTheRecordingSession() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      throw new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down");
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).as("the first session reached the log").isTrue();
+
+      final AtomicReference<Thread> queuedThread = new AtomicReference<>();
+      final Future<?> queued = pool.submit(() -> {
+        queuedThread.set(Thread.currentThread());
+        return replicated.getSchema().createDocumentType("Queued15256");
+      });
+      awaitWaitingForTheRecordingSession(queuedThread);
+      assertThat(stateMachine.quarantineCause(db.getName())).as("admitted before the first session failed").isNull();
+
+      release.countDown();
+      assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("stepping down");
+      assertThatThrownBy(() -> queued.get(60, TimeUnit.SECONDS)).hasRootCauseInstanceOf(NeedRetryException.class)
+          .hasStackTraceContaining(REFUSAL);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(broker.calls("replicateSchema")).as("only the first session reached the log").hasSize(1);
+    assertThat(db.getSchema().existsType("Queued15256")).isFalse();
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
+  /** Until the thread is parked waiting for the recording session another session holds. */
+  private static void awaitWaitingForTheRecordingSession(final AtomicReference<Thread> thread) throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    while (true) {
+      final Thread t = thread.get();
+      if (t != null)
+        for (final StackTraceElement frame : t.getStackTrace())
+          if ("acquireRecordingSession".equals(frame.getMethodName()))
+            return;
+      assertThat(System.nanoTime() < deadline).as("the session reached its wait for the recording session").isTrue();
+      Thread.sleep(5);
+    }
+  }
+
+  /**
+   * Issue #15256, openCypher: a {@code CREATE} of a label whose type exists only as the refused change is not a DDL to the analyzer
+   * and creates no type, it writes into the type's buckets. Refused at commit. A label with no type at all opens a schema session,
+   * refused before it changes anything.
+   */
+  @Test
+  void anOpenCypherCreateOfAnUnpublishedLabelIsRefused() {
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    assertThatThrownBy(() -> replicated.getSchema().createVertexType("Person15256")).isInstanceOf(NeedRetryException.class);
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+
+    assertThatThrownBy(() -> replicated.command("opencypher", "CREATE (:Person15256 {name: 'refused'})").close())
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.command("opencypher", "MERGE (:Person15256 {name: 'refused'})").close())
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.command("opencypher", "CREATE (:Label15256 {name: 'refused'})").close())
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+
+    assertThat(broker.calls("replicateTransaction")).as("nothing went to the log").isEmpty();
+    assertThat(countOf("Person15256")).isZero();
+    assertThat(db.getSchema().existsType("Label15256")).isFalse();
+  }
+
+  /**
+   * The node's own writers (a server plugin, a scheduled job) read {@link ProtocolContext#INTERNAL}, and their pages are computed
+   * against the same copy: refused alike.
+   */
+  @Test
+  void theNodesOwnWriteIsRefusedToo() {
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    ProtocolContext.set(ProtocolContext.INTERNAL);
+    assertThatThrownBy(() -> replicated.transaction(() -> replicated.newDocument("Doc").set("v", 1).save(), false, 0))
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+    assertThat(broker.calls("replicateTransaction")).isEmpty();
+  }
+
+  /** Once the resync has replaced the copy and lifted the quarantine, writes are served again. */
+  @Test
+  void writesAreServedAgainOnceTheResyncLiftedTheQuarantine() {
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+    assertThatThrownBy(() -> replicated.transaction(() -> replicated.newDocument("Doc").set("v", 1).save(), false, 0))
+        .isInstanceOf(NeedRetryException.class);
+
+    stateMachine.clearDivergedDatabase(db.getName());
+
+    replicated.transaction(() -> replicated.newDocument("Doc").set("v", 2).save(), false, 0);
+    replicated.transaction(() -> replicated.command("sql", "INSERT INTO Doc SET v = 3").close(), false, 0);
+    assertThat(broker.calls("replicateTransaction")).as("both went to the log").hasSizeGreaterThanOrEqualTo(2);
+  }
+
+  private long countOf(final String typeName) {
+    try (final ResultSet rs = db.query("sql", "SELECT count(*) AS c FROM " + typeName)) {
+      return ((Number) rs.next().getProperty("c")).longValue();
+    }
   }
 
   @Test

@@ -100,12 +100,11 @@ class FineGrainedReadPathCensusTest {
           "the BM25 corpus counters of the shared index: schema:index detail withholds them from a user with read rules"),
       Map.entry("query/opencypher/procedures/meta/MetaGraphCounts#scanLightweightRelationships", APPLIES),
       Map.entry("query/select/SelectExecutor#buildIterator", APPLIES),
-      Map.entry("query/sql/executor/FetchFromClusterExecutionStep#syncPull", APPLIES),
       Map.entry("query/sql/executor/FetchFromLightweightEdgeTypeStep#init", APPLIES),
       Map.entry("query/sql/executor/MappedScanStep#syncPull", APPLIES),
       Map.entry("query/sql/executor/PhysicalOrderRidFetcher#nextRecord", APPLIES),
       Map.entry("query/sql/executor/PhysicalOrderSliceStep#syncPull", APPLIES),
-      Map.entry("query/sql/executor/ScanWithFilterStep#syncPull", APPLIES),
+      Map.entry("query/sql/executor/RidPageRange#open", APPLIES),
       Map.entry("schema/LocalSchema#addEdgeListBucketToDropWith", "DDL: drops the edge-list bucket of a type, reading it to move what it holds"),
       Map.entry("schema/MaterializedViewChangeListener$GroupedCapture#pageRead",
           "captures the pages a commit changed for a materialized view, which holds stored values for every user"),
@@ -182,6 +181,9 @@ class FineGrainedReadPathCensusTest {
       Map.entry("query/opencypher/executor/steps/EdgeCountOp#executeOLTP", PLAN_GATE),
       Map.entry("query/opencypher/executor/steps/MatchRelationshipStep#getEdges", ENGINE),
       Map.entry("query/opencypher/executor/steps/MergeStep#edgesBetween", ENGINE),
+      Map.entry("query/opencypher/ast/PatternPredicateExpression#checkUntypedRelationshipsReadable",
+          "walks the edges through the iterator, which applies the rules, only to ask the permission to read their type: no neighbour or edge "
+              + "is returned"),
       Map.entry("query/opencypher/executor/steps/ShortestPathStep#collectConnectingEdges", ENGINE),
       Map.entry("query/opencypher/procedures/algo/AbstractAlgoProcedure#getAllVertices",
           "the nodes of an algorithm, read through the read path (FineGrainedGraphAlgorithmTest)"),
@@ -216,7 +218,7 @@ class FineGrainedReadPathCensusTest {
     final Map<String, Set<String>> sites = CompiledClasses.callSitesOf(classes, (owner, name, desc) -> buckets.contains(owner)
         && ("getRecord".equals(name) || "scan".equals(name) || "iterator".equals(name) || "inverseIterator".equals(name)));
     assertThat(sites).as("the census must reach the call sites of Bucket.getRecord / scan / iterator it is known to cover")
-        .containsKeys("database/LocalDatabase#lookupByRID", "database/LocalDatabase#scanType", "query/sql/executor/ScanWithFilterStep#syncPull");
+        .containsKeys("database/LocalDatabase#lookupByRID", "database/LocalDatabase#scanType", "query/sql/executor/RidPageRange#open");
 
     assertThat(CompiledClasses.unreviewed(sites, RAW_READS)).as(
         "a method that reads a bucket without lookupByRID builds records the read rules have not judged: it must go through the iterators or "

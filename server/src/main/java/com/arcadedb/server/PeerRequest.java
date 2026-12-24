@@ -20,6 +20,7 @@ package com.arcadedb.server;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.remote.RemoteHttpComponent;
 import com.arcadedb.server.security.UserNameCheck;
 
 import java.io.IOException;
@@ -61,7 +62,9 @@ import java.util.logging.Level;
  * (Basic or an API token) instead of asserting a principal by name, because the leader can check those itself and an API token
  * carries scopes that resolving the user by name would silently discard (issue #7516). There the token proves the hop and the
  * relayed header carries the identity, so the principal header is deliberately absent. It is a method of its own, with its own
- * contract, rather than a way to attach half of the pair to a request built here.
+ * contract, rather than a way to attach half of the pair to a request built here. It is for a caller that HAS such a header: a
+ * caller the forwarding node authenticated without one, by a session token or by the pair itself, is named with
+ * {@link #newRequest}, because a relay of nothing is the token alone, which the receiving node refuses (issue #15642).
  * <p>
  * <b>The notice.</b> When {@code arcadedb.ssl.enabled} is set and a dial still has to go out over the plain listener, because no
  * {@code https} endpoint resolves for the peer it is reaching, the cluster token goes on the wire in clear text. Falling back rather
@@ -188,6 +191,21 @@ public final class PeerRequest {
         connection.setRequestProperty(FORWARDED_USER_ENCODED_HEADER, encodedUser);
     }
     return connection;
+  }
+
+  /**
+   * A database name as one segment of the path of a peer dial (issue #15630). The server accepts a name with a space, a quote,
+   * a '#', a ';' or a '%' in it, and written into the path as it is such a name makes the URL invalid, ends the path early
+   * ({@code a#b} is served by the peer for the database {@code a}) or is decoded by the peer into another name ({@code x%20y}
+   * into {@code x y}). The encoding of a query string is not a substitute: it writes a space as a '+', which a peer reads in a
+   * path as a plus sign.
+   * <p>
+   * The encoding is the one the remote client uses for the same segment. A peer of any release decodes the path before it reads
+   * the name, and a name that needs no encoding is written as it always was, so nothing changes on the wire for the names that
+   * worked before.
+   */
+  public static String pathSegment(final String databaseName) {
+    return RemoteHttpComponent.pathSegment(databaseName);
   }
 
   /** Whether a request built here carries the credential: what gates any header a peer honors only under the token. */

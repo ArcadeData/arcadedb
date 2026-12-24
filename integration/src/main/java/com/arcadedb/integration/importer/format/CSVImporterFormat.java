@@ -141,6 +141,18 @@ public class CSVImporterFormat extends AbstractImporterFormat {
   }
 
   /**
+   * A quoted value keeps the line break it was written with (RFC 4180): univocity replaces every CRLF and CR inside
+   * quotes by its own normalized line separator ("\n") unless told not to, so a value written with CRLF came back
+   * different from the file (issue #15121). CSV only: the TSV format has no quoted values, hence no such switch.
+   * <p>
+   * The switch lives on the settings rather than on the format, so the {@code setFormat()} in
+   * {@link #createCSVParser} cannot undo it.
+   */
+  private static void keepLineBreaksInQuotes(final CsvParserSettings parserSettings) {
+    parserSettings.setNormalizeLineEndingsWithinQuotes(false);
+  }
+
+  /**
    * Configures {@code parserSettings} with the delimiter in force, the ONE way, so the schema analysis and the row
    * load cannot split the same file into different columns.
    * <p>
@@ -1365,6 +1377,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     applyTrimText(parserSettings, settings);
 
     disableComments(parserSettings);
+    if (csvParserSettings != null)
+      keepLineBreaksInQuotes(csvParserSettings);
 
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
@@ -1546,6 +1560,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       applyTrimText(csvParserSettings, settings);
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
+      keepLineBreaksInQuotes(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 

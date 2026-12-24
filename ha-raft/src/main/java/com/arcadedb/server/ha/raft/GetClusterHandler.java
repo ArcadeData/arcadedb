@@ -313,7 +313,7 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
     // presence matrix and the bootstrap-state RPC both skip them, and offering Studio a per-database action
     // row for one would be meaningless. Dropped once, here, rather than inside the loop below, so that the
     // databases array and the alerts payload built from the same set agree on what exists.
-    final Set<String> authorizedDatabases = filterAuthorizedDatabases(user, httpServer.getServer().getDatabaseNames());
+    final Set<String> authorizedDatabases = filterAuthorizedDatabases(user, httpServer.getServer().getOpenOrIdleDatabaseNames());
     authorizedDatabases.removeIf(ArcadeDBServer::isReservedDatabaseName);
 
     final JSONArray databases = new JSONArray();
@@ -684,7 +684,7 @@ public class GetClusterHandler extends AbstractServerHttpHandler {
 
       final Set<String> dbNames = new TreeSet<>();
       if (peerId.equals(localPeerId)) {
-        for (final String dbName : server.getDatabaseNames())
+        for (final String dbName : server.getOpenOrIdleDatabaseNames())
           if (!ArcadeDBServer.isReservedDatabaseName(dbName))
             dbNames.add(dbName);
       } else {

@@ -92,6 +92,44 @@ public final class VectorUtils {
     return norm >= 0x1p-63f && norm <= 0x1p63f;
   }
 
+  /**
+   * Whether a dot product against a vector of the same kind stays a finite float. {@code |a . b| <= |a| |b|}, so a squared norm
+   * (summed in double here, as JVector's float sum could already have overflowed) that fits a float keeps the product of two of
+   * them finite; a vector over it makes every score {@code (1 + dot) / 2} an Infinity or, between two of them, a NaN. Unlike
+   * {@link #hasCosineScorableNorm(float[])} there is no lower bound: a tiny vector has a well-defined (if flat) dot product.
+   */
+  public static boolean hasDotProductScorableNorm(final float[] vector) {
+    return squaredNorm(vector) <= Float.MAX_VALUE;
+  }
+
+  /**
+   * Whether DOT_PRODUCT can index this vector: not all-zero (DOT_PRODUCT requires unit vectors) and a squared norm within
+   * {@link #hasDotProductScorableNorm(float[])}, in one pass over the components (issue #15131). A NaN or Infinity component
+   * makes the norm NaN or Infinity, so it fails too.
+   */
+  public static boolean isDotProductScorable(final float[] vector) {
+    final double norm = squaredNorm(vector);
+    return norm > 0 && norm <= Float.MAX_VALUE;
+  }
+
+  /** {@link #isDotProductScorable(float[])} of a JVector vector, without a {@code float[]} copy. */
+  public static boolean isDotProductScorable(final VectorFloat<?> vector) {
+    double norm = 0;
+    for (int i = 0; i < vector.length(); i++) {
+      final double v = vector.get(i);
+      norm += v * v;
+    }
+    return norm > 0 && norm <= Float.MAX_VALUE;
+  }
+
+  /** The squared norm summed in double, which a float vector cannot overflow. */
+  private static double squaredNorm(final float[] vector) {
+    double norm = 0;
+    for (final float v : vector)
+      norm += (double) v * v;
+    return norm;
+  }
+
   /** {@link #hasCosineScorableNorm(float[])} of a JVector vector, without a {@code float[]} copy. */
   public static boolean hasCosineScorableNorm(final VectorFloat<?> vector) {
     float norm = 0f;

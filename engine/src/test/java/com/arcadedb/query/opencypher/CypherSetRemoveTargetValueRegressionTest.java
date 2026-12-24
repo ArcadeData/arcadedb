@@ -200,7 +200,8 @@ class CypherSetRemoveTargetValueRegressionTest {
       while (cause != null && !(cause instanceof TypeMismatchException))
         cause = cause.getCause();
       assertThat(cause).as(statement + ": " + thrown).isInstanceOf(TypeMismatchException.class);
-      assertThat(cause.getMessage()).as(statement).contains("DATABASERID");
+      // a link is named a LINK in the error, not the NODE it points to, which would read "expected Node but was NODE" (#15011)
+      assertThat(cause.getMessage()).as(statement).contains("but was LINK");
 
       assertThat(column("MATCH (p:person) RETURN p.name AS v ORDER BY v")).containsExactly("Ada", "Bo");
       assertThat(column("MATCH (p:person) RETURN labels(p) AS v").toString()).isEqualTo("[[person], [person]]");

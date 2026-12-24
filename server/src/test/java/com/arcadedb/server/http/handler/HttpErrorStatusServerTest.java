@@ -26,6 +26,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
@@ -296,6 +297,23 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     }
 
     @Test
+    void aStatementRefusedForWhatItSaysIs400() throws Exception {
+      // issues #15032 and #15033: these answered 500, as a CommandExecutionException or a raw UnsupportedOperationException
+      final String index = "index:`" + V + "[id]`";
+      assertAnswer("DELETE VERTEX FROM " + E, 400, CommandSemanticException.class, "is not a vertex type");
+      assertAnswer("DELETE FROM " + index + " WHERE key > 1 OR key < 0", 400, CommandSemanticException.class, "not supported yet");
+      assertAnswer("SELECT FROM " + index + " WHERE key MATCHES 'x'", 400, CommandSemanticException.class, "not supported yet");
+      assertAnswer("TRAVERSE out() FROM first([1])", 400, CommandSemanticException.class, "function call as target");
+      assertAnswer("SELECT expand(out()) + 1 FROM " + V, 400, CommandSemanticException.class, "expand()");
+      assertAnswer("UPDATE " + V + " REMOVE id + 1", 400, CommandSemanticException.class, "REMOVE");
+      assertAnswer("DELETE FROM (SELECT 5)", 400, InvalidArgumentException.class, "not a record");
+      assertAnswer("UPDATE " + V + " SET s[@this = 1] = 5", 400, CommandSemanticException.class, "conditional filter");
+      assertAnswer("SELECT FROM " + V + " WHERE id NEAR 1", 400, CommandSemanticException.class, "NEAR");
+      assertAnswer("SELECT FROM " + V + " WHERE id WITHIN [[1, 2]]", 400, CommandSemanticException.class, "WITHIN");
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(V, false)).isEqualTo(2);
+    }
+
+    @Test
     void aTargetOfTheWrongKindIs400WithAWellFormedName() throws Exception {
       final JSONObject edge = assertAnswer(
           "CREATE EDGE " + V + " FROM (SELECT FROM " + V + " WHERE id = 1) TO (SELECT FROM " + V + " WHERE id = 2)", 400,
@@ -313,6 +331,12 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     @Test
     void rebuildingAnIndexThatDoesNotExistIs400() throws Exception {
       assertAnswer("REBUILD INDEX Issue11803Nope", 400, SchemaException.class, "Issue11803Nope");
+    }
+
+    @Test
+    void compactingAnIndexThatDoesNotExistIs400() throws Exception {
+      // issue #15034: it answered 500 with the SchemaException wrapped in an IndexException
+      assertAnswer("COMPACT INDEX Issue15034Nope", 400, SchemaException.class, "Issue15034Nope");
     }
 
     @Test
@@ -555,6 +579,35 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       final JSONObject write = post("sql", "INSERT INTO Issue14102W SET s = 'b'", 400);
       assertThat(write.getString("exception", "")).isEqualTo(NullIndexKeyException.class.getName());
       assertThat(write.getString("detail", "")).contains("cannot be NULL");
+    }
+
+    // Regression: #15439 an index over a key type its kind cannot hold (an EMBEDDED property, a LIST under HASH) is refused for the
+    // definition the caller wrote: it answered 500, the status of a build that failed
+    @Test
+    void anIndexOverAKeyTypeItsKindCannotHoldIs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE Issue15439P");
+      database.command("sql", "CREATE PROPERTY Issue15439P.e EMBEDDED");
+      database.command("sql", "CREATE PROPERTY Issue15439P.l LIST");
+      database.command("sql", "CREATE VERTEX TYPE Issue15439V");
+      database.command("sql", "CREATE PROPERTY Issue15439V.e EMBEDDED");
+
+      for (final String[] refusal : new String[][] {
+          { "sql", "CREATE INDEX ON Issue15439P (e) NOTUNIQUE", "LSM_TREE" },
+          { "sql", "CREATE INDEX ON Issue15439P (e) UNIQUE", "LSM_TREE" },
+          { "sql", "CREATE INDEX ON Issue15439P (e) NOTUNIQUE_HASH", "HASH" },
+          { "sql", "CREATE INDEX ON Issue15439P (l) UNIQUE_HASH", "HASH" },
+          { "opencypher", "CREATE INDEX FOR (n:Issue15439V) ON (n.e)", "LSM_TREE" } }) {
+        final JSONObject answer = post(refusal[0], refusal[1], 400);
+        assertThat(answer.getString("exception", "")).as(refusal[1]).isEqualTo(IndexBuildRefusedException.class.getName());
+        assertThat(answer.getString("detail", "")).as(refusal[1]).contains(refusal[2]);
+      }
+
+      // nothing of the refused indexes is left, and an index the kind can hold still builds
+      assertThat(database.getSchema().getType("Issue15439P").getAllIndexes(false)).isEmpty();
+      assertThat(database.getSchema().getType("Issue15439V").getAllIndexes(false)).isEmpty();
+      database.command("sql", "CREATE INDEX ON Issue15439P (l) NOTUNIQUE").close();
+      assertThat(database.getSchema().getType("Issue15439P").getAllIndexes(false)).hasSize(1);
     }
 
     @Test

@@ -649,7 +649,12 @@ public class PageManager extends LockContext {
     }
   }
 
-  /** @return true when everything reached the disk; false when the bounded wait gave up (see #4928). */
+  /**
+   * Waits until the pages of the database pending at the call are on disk and no copy of them is still being written, one superseded by a
+   * synchronous write included (issue #15871): the caller can move, drop, force or roll back the files.
+   *
+   * @return true when everything reached the disk; false when the bounded wait gave up (see #4928).
+   */
   public boolean waitAllPagesOfDatabaseAreFlushed(final Database database) {
     final PageManagerFlushThread thread = flushThread;
     if (thread != null)
@@ -1818,7 +1823,19 @@ public class PageManager extends LockContext {
       thread.removeAllPagesOfDatabase(database);
   }
 
+  /**
+   * Purges the pages of a file that is about to be dropped from the flush pipeline and the read cache. The caller drops the file
+   * right after ({@link FileManager#dropFile(int)}).
+   * <p>
+   * The file is marked retired first (issue #15839): a purged page that was not flushed yet is in the file with an older version, or not
+   * at all, so from here on no read may be answered from the file. {@link #readPageImage} looks at the mark after it looked for the
+   * page, so a read that missed a page because of this purge always sees it.
+   */
   public void deleteFile(final Database database, final int fileId) {
+    final ComponentFile file = ((DatabaseInternal) database).getFileManager().getFileIfExists(fileId);
+    if (file != null)
+      file.markRetired();
+
     // Drain the async flush thread for this fileId first, otherwise its parked pages leak RAM and could be flushed to a dropped file.
     final PageManagerFlushThread thread = flushThread;
     if (thread != null)
@@ -3219,9 +3236,12 @@ public class PageManager extends LockContext {
       final PaginatedComponentFile file = (PaginatedComponentFile) database.getFileManager().getFile(pageId.getFileId());
 
       final boolean isNewPage = pageId.getPageNumber() >= file.getTotalPages();
-      if (!createIfNotExists && isNewPage)
+      if (!createIfNotExists && isNewPage) {
         // AVOID CREATING AN EMPTY PAGE JUST TO CHECK THE VERSION
+        if (file.isRetired())
+          throw fileRemoved(pageId, null);
         return null;
+      }
 
       checkForPageDisposal();
 
@@ -3243,12 +3263,17 @@ public class PageManager extends LockContext {
           // invalid page number on their own errors.
           if (!file.isDropped() || pageId.getPageNumber() < 0)
             throw e;
-          throw new ConcurrentModificationException("File with id '" + pageId.getFileId() + "' has been removed", e);
+          throw fileRemoved(pageId, e);
         }
         // A page read for a bulk scan is its until another reader wants it (issue #11011)
         if (cache)
           page.setLoadedByBulkScan(BULK_SCAN.get());
       }
+
+      // Issue #15839: the drop purged the pages of the file not flushed yet (see deleteFile), so a page past its end is not a new, blank
+      // one, and a page in it can be an older version. Checked after the look at the queue and the file, not before
+      if (file.isRetired())
+        throw fileRemoved(pageId, null);
 
       page.loadMetadata();
 
@@ -3260,6 +3285,10 @@ public class PageManager extends LockContext {
     totalPagesReadSize.addAndGet(page.getPhysicalSize());
 
     return page;
+  }
+
+  private static ConcurrentModificationException fileRemoved(final PageId pageId, final Exception cause) {
+    return new ConcurrentModificationException("File with id '" + pageId.getFileId() + "' has been removed", cause);
   }
 
   /**

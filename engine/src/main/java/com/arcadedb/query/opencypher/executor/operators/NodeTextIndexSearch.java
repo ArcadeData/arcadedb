@@ -36,6 +36,7 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
@@ -293,9 +294,7 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
 
   /** The TEXT index the plan was built with, or a refusal when the schema no longer offers it: no row would be a wrong answer. */
   private TypeIndex resolveIndex(final CommandContext context) {
-    final Index index = context.getDatabase().getSchema().existsIndex(indexName) ?
-        context.getDatabase().getSchema().getIndexByName(indexName) :
-        null;
+    final Index index = SchemaIndexes.findByName(context.getDatabase().getSchema(), indexName);
     if (!(index instanceof TypeIndex typeIndex) || !TextTrigramAnalyzer.isTextIndex(typeIndex) || !typeIndex.getPropertyNames()
         .equals(List.of(propertyName)))
       throw new StaleIndexException(

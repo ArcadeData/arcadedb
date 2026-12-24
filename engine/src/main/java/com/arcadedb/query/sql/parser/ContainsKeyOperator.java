@@ -97,7 +97,7 @@ public class ContainsKeyOperator extends SimpleNode implements BinaryCompareOper
     for (final Object key : keys) {
       if (key == null || (stringKeysChecked && key instanceof String))
         continue;
-      if (QueryOperatorEquals.equals(key, right))
+      if (QueryOperatorEquals.equalsAgainstConstant(null, key, right, null))
         return true;
     }
     return false;

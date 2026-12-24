@@ -313,6 +313,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
     if (language == null || language.isEmpty())
       return new ExecutionResponse(400, "{ \"error\" : \"Language is null\"}");
 
+    // As the caller sent it: the position of a syntax error is rebased onto this text (issue #15691)
+    exchange.putAttachment(COMMAND_TEXT, command);
     command = command.trim();
 
     if (streaming)
@@ -362,8 +364,11 @@ public class PostCommandHandler extends AbstractQueryHandler {
     // The text as it came, for the log and the running query (the script gets its closing semicolon below)
     final String originalCommand = command;
 
-    if ("sqlScript".equalsIgnoreCase(language) && !command.endsWith(";"))
+    if ("sqlScript".equalsIgnoreCase(language) && !command.endsWith(";")) {
       command += ";";
+      // What the engine compiles from now on: a refusal of this script names it, and it is still the caller's script (issue #15765)
+      exchange.putAttachment(ENGINE_COMMAND_TEXT, command);
+    }
 
     if ("detailed".equalsIgnoreCase(profileExecution))
       paramMap.put("$profileExecution", true);
@@ -580,7 +585,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
   protected ResultSet executeCommand(final Database database, final String language, final String command,
       final Map<String, Object> paramMap) {
-    final Object params = mapParams(paramMap);
+    final Object params = mapParams(language, paramMap);
     if (params instanceof Object[] objects)
       return database.command(language, command, httpServer.getServer().getConfiguration(), objects);
     return database.command(language, command, httpServer.getServer().getConfiguration(), (Map<String, Object>) params);
@@ -588,7 +593,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
   protected void executeCommandAsync(final Database database, final String language, final String command,
       final Map<String, Object> paramMap) {
-    final Object params = mapParams(paramMap);
+    final Object params = mapParams(language, paramMap);
 
     final AsyncResultsetCallback callback = new AsyncResultsetCallback() {
       @Override

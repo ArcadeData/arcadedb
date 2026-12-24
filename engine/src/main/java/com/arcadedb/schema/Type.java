@@ -28,6 +28,7 @@ import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValueOutOfRangeException;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
@@ -577,7 +578,15 @@ public enum Type {
   public static boolean isReadAsIndexKey(final Object original, final Object converted, final Class<?> targetClass) {
     if (original == null || targetClass == null || !isScalarKeyClass(targetClass))
       return true;
-    return targetClass.isInstance(converted);
+    if (!targetClass.isInstance(converted))
+      return false;
+    // A boolean is no number, a number no boolean and an empty text no number, which the conversion reads as 1 / 0, true and 0: the
+    // comparison operators answer no row for them on whichever side they stand (issue #14487), and so does the lookup
+    if (Number.class.isAssignableFrom(targetClass))
+      return !(original instanceof Boolean) && !(original instanceof String text && text.isEmpty());
+    if (targetClass == Boolean.class)
+      return !(original instanceof Number);
+    return true;
   }
 
   /**
@@ -955,8 +964,47 @@ public enum Type {
       text.append(mapText(map));
     else if (canonicalNumbers && (element instanceof Double || element instanceof Float || element instanceof BigDecimal))
       text.append(canonicalNumberKey(element));
+    else if (element instanceof Document document && hasRecordText(document))
+      recordText(text, document);
     else
       text.append(element);
+  }
+
+  /** Whether {@link #recordText} spells this document: a saved record, or an embedded document. */
+  private static boolean hasRecordText(final Document document) {
+    return document.getIdentity() != null || document instanceof EmbeddedDocument;
+  }
+
+  /**
+   * The text of a record as the STRING key of an index (issue #13414), the same whether a mutable or an immutable document holds
+   * it, which their {@code toString()} are not: an insert keys the mutable document it writes, while an update, a delete, a
+   * rebuild and CHECK DATABASE key the document read back from the stored record, so the two spellings left entries that no
+   * removal found and that the check reported as stale.
+   * <ul>
+   *   <li>a saved record is a link, named by its identity ({@code #3:0}), which is what the stored record holds for it;</li>
+   *   <li>an embedded document is its content, spelled as the mutable one always spelled it, so the entries an insert wrote
+   *   before keep their key: {@code @Emb[x=0,tags=[a, b]]}, the properties in the order the record stores them. An array is its
+   *   content, nested lists, maps and records are written by the same rules.</li>
+   * </ul>
+   */
+  private static StringBuilder recordText(final StringBuilder text, final Document document) {
+    final RID identity = document.getIdentity();
+    if (identity != null)
+      return text.append(identity);
+
+    final String typeName = document.getTypeName();
+    if (typeName != null)
+      text.append('@').append(typeName);
+    text.append('[');
+    boolean first = true;
+    for (final Map.Entry<String, Object> entry : document.propertiesAsMap().entrySet()) {
+      if (!first)
+        text.append(',');
+      first = false;
+      text.append(entry.getKey()).append('=');
+      appendElement(text, entry.getValue(), false);
+    }
+    return text.append(']');
   }
 
   /**
@@ -1028,6 +1076,10 @@ public enum Type {
         // A zoned datetime keeps the text form Cypher gave it before it had a native type (issue #8572)
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
+        // A record is one text whichever class holds it: the mutable document an insert keys and the one read back from the stored
+        // record that an update, a delete and CHECK DATABASE key spell it differently with toString() (issue #13414)
+        if (value instanceof Document document && hasRecordText(document))
+          return recordText(new StringBuilder(), document).toString();
         return value.toString();
       }
       else if (value instanceof Binary binary && targetClass.isAssignableFrom(byte[].class))
@@ -1796,6 +1848,16 @@ public enum Type {
 
   private static boolean isInfinite(final Number value) {
     return value instanceof Double d && d.isInfinite() || value instanceof Float f && f.isInfinite();
+  }
+
+  /**
+   * The BOOLEAN reading of a number, the one {@code convert(..., Boolean.class)} applies: 0 is false and every other
+   * number true, compared by the number's own type (never {@code intValue()}, which keeps the low 32 bits of a LONG and
+   * truncates the fraction of a DOUBLE), NaN is false. Every other reader of a number as a boolean shares it, so the same
+   * number answers alike whichever way it is asked (issue #15241).
+   */
+  public static boolean isNonZero(final Number number) {
+    return !isZero(number, null);
   }
 
   private static boolean isZero(final Number number, final Property property) {
@@ -2988,6 +3050,13 @@ public enum Type {
         entries.put(entry.getKey(), normalizeForKey(entry.getValue()));
       return entries;
     }
+    // A lightweight edge, as a record or as the row that holds one, keys as the relationship it is: two parallel lightweight edges
+    // of one type over the same ordered pair share their RID but are two relationships, as SELECT DISTINCT and openCypher tell them
+    // apart (issues #10008, #12132, #14858). Any other record keeps itself as its key
+    if (value instanceof Identifiable identifiable)
+      return identifiable.getIdentity() instanceof LightEdgeRID light ? light.distinctKey() : value;
+    if (value instanceof Result result && result.isElement() && result.getElement().get().getIdentity() instanceof LightEdgeRID light)
+      return light.distinctKey();
     if (value.getClass().isArray()) {
       if (value instanceof Object[] objects) {
         final List<Object> items = new ArrayList<>(objects.length);
@@ -3260,13 +3329,76 @@ public enum Type {
       final String dateFormat) {
     if (FileUtils.isLong(value))
       return new Date(Long.parseLong(value));
-    final Date fromDateTimeFormat = parseFully(dateTimeFormat, value);
+    final Date fromDateTimeFormat = parseWithDateTimeFormat(dateTimeFormat, value);
     if (fromDateTimeFormat != null)
       return fromDateTimeFormat;
     final Date fromDateFormat = parseFully(dateFormat, value);
     if (fromDateFormat != null)
       return fromDateFormat;
     return dateFromSharedChain(database, value);
+  }
+
+  /**
+   * The schema's date-time pattern, read so that it also takes the fractional second the JSON serializer renders into it (issue
+   * #15444): {@code .123} after the seconds of a pattern that has no fraction field, 6 or 9 digits in a {@code SSS} field. Neither
+   * is something {@code SimpleDateFormat} can read: it has no optional field, and its {@code S} is a COUNT of milliseconds, so it
+   * reads {@code 10:30:00.123456} as 10:32:03.456 and {@code 10:30:00.5} as 5 ms past the second. The fraction is read by the
+   * pattern's fraction-tolerant {@code java.time} formatter ({@link DateUtils#getFractionTolerantFormatter}), as a decimal
+   * fraction:
+   * <ul>
+   *   <li>a pattern with an {@code S} field is read by it first, because {@code SimpleDateFormat} does not refuse the digits it
+   *   misreads. A text it refuses (the strict resolver refuses a 30th of February the lenient {@code SimpleDateFormat} moves on)
+   *   still goes to {@code SimpleDateFormat};</li>
+   *   <li>any other pattern is read by {@code SimpleDateFormat} first, as always, and by the fraction-tolerant formatter only
+   *   when it refuses the text, so a text it reads costs nothing more.</li>
+   * </ul>
+   */
+  private static Date parseWithDateTimeFormat(final String pattern, final String value) {
+    final boolean spellsFraction = DateUtils.scanSecondFields(pattern).hasFractionField();
+    if (spellsFraction) {
+      final Date withFraction = parseFractionTolerant(pattern, value);
+      if (withFraction != null)
+        return withFraction;
+    }
+    final Date exact = parseFully(pattern, value);
+    return exact != null || spellsFraction ? exact : parseFractionTolerant(pattern, value);
+  }
+
+  private static Date parseFractionTolerant(final String pattern, final String value) {
+    final Temporal parsed = DateUtils.parseWithFractionTolerantPattern(value, pattern);
+    return parsed != null ? toDateAsSimpleDateFormatReadsIt(parsed) : null;
+  }
+
+  /**
+   * The instant {@code SimpleDateFormat} would give the fields of {@code parsed}: the same calendar ({@link GregorianCalendar},
+   * Julian before its 1582 cutover, where {@code java.time} is proleptic Gregorian), anchored to the same zone (the offset the
+   * text named, otherwise the JVM's default, which a {@code SimpleDateFormat} built without one uses), so a text with a fraction
+   * reads as the instant its whole second reads as, plus the fraction. The sub-millisecond digits are dropped, as a {@link Date}
+   * cannot hold them.
+   */
+  private static Date toDateAsSimpleDateFormatReadsIt(final Temporal parsed) {
+    final LocalDateTime local;
+    final TimeZone zone;
+    if (parsed instanceof OffsetDateTime offset) {
+      local = offset.toLocalDateTime();
+      zone = TimeZone.getTimeZone(offset.getOffset());
+    } else {
+      local = (LocalDateTime) parsed;
+      zone = TimeZone.getDefault();
+    }
+    final GregorianCalendar calendar = new GregorianCalendar(zone, Locale.ENGLISH);
+    calendar.clear();
+    // java.time's proleptic year 0 is 1 BC, -1 is 2 BC, and so on
+    final int year = local.getYear();
+    calendar.set(Calendar.ERA, year > 0 ? GregorianCalendar.AD : GregorianCalendar.BC);
+    calendar.set(Calendar.YEAR, year > 0 ? year : 1 - year);
+    calendar.set(Calendar.MONTH, local.getMonthValue() - 1);
+    calendar.set(Calendar.DAY_OF_MONTH, local.getDayOfMonth());
+    calendar.set(Calendar.HOUR_OF_DAY, local.getHour());
+    calendar.set(Calendar.MINUTE, local.getMinute());
+    calendar.set(Calendar.SECOND, local.getSecond());
+    calendar.set(Calendar.MILLISECOND, local.getNano() / 1_000_000);
+    return calendar.getTime();
   }
 
   /**

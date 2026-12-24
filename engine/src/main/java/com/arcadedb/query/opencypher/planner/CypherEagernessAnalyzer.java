@@ -1834,8 +1834,9 @@ public final class CypherEagernessAnalyzer {
    * index read of the plan.
    * <p>
    * The opaque clauses are counted conservatively: a read-only subquery or procedure then costs the range scans of the
-   * statement their streaming, never a wrong answer. The optimizer, the only caller, plans no statement with a subquery
-   * (see {@code CypherExecutionPlan.canUseOptimizedPhysicalPlan()}) nor with a procedure call, so this does not arise there today.
+   * statement their streaming, never a wrong answer. The optimizer plans no statement with a subquery (see
+   * {@code CypherExecutionPlan.canUseOptimizedPhysicalPlan()}) nor with a procedure call, so this arises only for the prefix seeks
+   * of {@code MatchNodeStep} (issue #15815).
    */
   public static CypherEagernessAnalyzer ofPropertyWrites(final List<ClauseEntry> clauses) {
     final CypherEagernessAnalyzer writes = new CypherEagernessAnalyzer();

@@ -197,11 +197,6 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     assignedAfterSave = false;
   }
 
-  @Override
-  protected boolean isAwaitingIdentity() {
-    return rid == null && !(this instanceof EmbeddedDocument);
-  }
-
   public MutableDocument fromMap(final Map<String, Object> map) {
     if (hiddenSet != 0) {
       // refused whatever the record holds, so the answer tells nothing about the hidden properties

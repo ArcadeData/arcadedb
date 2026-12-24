@@ -20,11 +20,15 @@ package com.arcadedb.engine;
 
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -78,8 +82,8 @@ public class FileManager {
   private volatile     Map<Integer, String>                      unshippedCreates  = null;
   /**
    * The component renames the active session has to publish, file id to the new component name (issue #9762). A
-   * create or a drop is recorded by the file layer itself; a rename is not, because the files are moved before the
-   * session opens - see {@link #recordRename}. {@code null} exactly when no session is open.
+   * create or a drop is recorded by the file layer itself; a rename is not, because a bucket or index file is moved by
+   * the type rename, which records it - see {@link #recordRename}. {@code null} exactly when no session is open.
    */
   private volatile     Map<Integer, String>                      recordedRenames   = null;
   /**
@@ -107,6 +111,24 @@ public class FileManager {
    */
   // @VisibleForTesting
   volatile Runnable beforeDirectoryForceForTesting = null;
+  /** The threads whose drops are queued instead of deleted at once, see {@link #beginDeferringDrops()} (issue #14339). */
+  private final        Set<Thread>                               deferringThreads  = ConcurrentHashMap.newKeySet();
+  /**
+   * The files that left this manager and are still on disk, by absolute path and in drop order (issue #14339). Guarded by this
+   * object's monitor.
+   */
+  private final        Map<Path, PendingDrop>                    pendingDrops      = new LinkedHashMap<>();
+
+  /** A queued deletion: of a component file, or of a side file this manager never held when {@code file} is null. */
+  private static final class PendingDrop {
+    private final ComponentFile file;
+    /** True once a snapshot window took the deletion over: the window deletes the file, and must not be asked twice. */
+    private       boolean       handedOver;
+
+    private PendingDrop(final ComponentFile file) {
+      this.file = file;
+    }
+  }
 
   @FunctionalInterface
   public interface DroppedFileHandler {
@@ -313,11 +335,9 @@ public class FileManager {
 
   /**
    * Records, in the active session, that the file {@code fileId} now belongs to the component {@code newComponentName}
-   * (issue #9762). A type rename moves its bucket and index files one by one OUTSIDE any session - each move waits for
-   * the whole database's page flush queue, which is not something to do under the database write lock - and then opens
-   * a session only to publish the result, so the renames reach that session through here rather than from the file
-   * layer. Under HA the session ships them in its {@code SCHEMA_ENTRY}, so a follower moves the same files before it
-   * loads a schema that names them by their new names.
+   * (issue #9762). A type rename moves its bucket and index files one by one inside the session that publishes it (issue
+   * #15037), and the renames reach the session through here rather than from the file layer. Under HA the session ships them in
+   * its {@code SCHEMA_ENTRY}, so a follower moves the same files before it loads a schema that names them by their new names.
    * <p>
    * A no-op when no session is open: an embedded database has nothing to ship, and its schema is saved by the same frame.
    * A second rename of the same file in one session replaces the first, the last name being the one the schema names.
@@ -492,9 +512,15 @@ public class FileManager {
     for (final ComponentFile f : fileNameMap.values())
       f.close();
 
+    // QUEUED FILES STAY ON DISK. ONE A SNAPSHOT WINDOW TOOK OVER IS STILL READ BY IT, AND THE WINDOW CLOSES IT
+    for (final PendingDrop drop : pendingDrops.values())
+      if (drop.file != null && !drop.handedOver)
+        drop.file.close();
+
     files.clear();
     fileNameMap.clear();
     fileIdMap.clear();
+    pendingDrops.clear();
   }
 
   /** Installs the snapshot-aware deletion policy for dropped files (issue #6075). */
@@ -531,11 +557,23 @@ public class FileManager {
    * dropper and finding it already gone - needs that answer atomically with the removal, not from a separate
    * {@code existsFile} check beforehand, which a concurrent dropper could invalidate in the gap between the two
    * calls.
+   * <p>
+   * On a thread that defers its drops ({@link #beginDeferringDrops()}) everything happens as usual but the deletion: the file
+   * is forced to disk, since no later {@link #syncFiles()} reaches it, and queued for {@link #deletePendingDrops()}. A file
+   * that cannot be forced is not dropped: it would be left incomplete if the drop is never published.
+   * <p>
+   * So the file can still be on disk when this returns, and also when an open snapshot window took it over. {@link #isPendingDrop(Path)}
+   * tells the first case.
    *
    * @return {@code true} if a file was there and this call removed it; {@code false} if the id already did not
    * resolve to anything, in which case this call did nothing
    */
   public boolean dropFile(final int fileId) throws IOException {
+    final boolean deferred = isDeferringDrops();
+    // Outside the monitor, which an fsync must not hold
+    if (deferred && !syncFile(fileId))
+      throw new IOException("Cannot drop file with id " + fileId + ": it could not be forced to disk");
+
     final ComponentFile file;
     synchronized (this) {
       // Drop the file on disk FIRST, then update the maps. If drop() throws, every map is left untouched
@@ -554,12 +592,14 @@ public class FileManager {
         // the file has still left this manager - reads as dropped to a writer racing it (issue #7363). Before the
         // drop, so no window exists in which the file is being removed and does not say so.
         file.markDropped();
-        if (handler == null || !handler.deferDrop(file))
+        if (deferred)
+          pendingDrops.put(toQueuePath(Path.of(file.getFilePath())), new PendingDrop(file));
+        else if (handler == null || !handler.deferDrop(file))
           file.drop();
 
         fileIdMap.remove(fileId);
-        fileNameMap.remove(file.getComponentName());
         files.set(fileId, null);
+        unregisterName(file);
         modificationCount.incrementAndGet();
 
         final FileChange entry = new FileChange(false, fileId, file.getFileName());
@@ -596,6 +636,152 @@ public class FileManager {
       }
     }
     return file != null;
+  }
+
+  /**
+   * Frees the component name of a dropped file. Two files can carry one name, so the name is freed by identity, and a file that
+   * still carries it takes it over: {@link #syncFiles()} reaches a file through its name only (issue #14339).
+   */
+  private void unregisterName(final ComponentFile file) {
+    unregisterName(file, file.getComponentName());
+  }
+
+  private void unregisterName(final ComponentFile file, final String name) {
+    if (fileNameMap.get(name) != file)
+      return;
+
+    for (int i = files.size() - 1; i > -1; --i) {
+      final ComponentFile other = files.get(i);
+      if (other != null && other != file && name.equals(other.getComponentName())) {
+        fileNameMap.replace(name, file, other);
+        return;
+      }
+    }
+    fileNameMap.remove(name, file);
+  }
+
+  /**
+   * From here to {@link #endDeferringDrops()}, the files the CALLING THREAD drops leave this manager at once but stay on disk,
+   * queued until {@link #deletePendingDrops()} (issue #14339): a schema change deletes them only after the schema that no
+   * longer names them is on disk. The drops of other threads, a compaction for one, still delete at once.
+   * <p>
+   * Not counted: the first {@link #endDeferringDrops()} ends it, so only the outermost frame calls the pair.
+   */
+  public void beginDeferringDrops() {
+    deferringThreads.add(Thread.currentThread());
+  }
+
+  /** Ends what {@link #beginDeferringDrops()} started. The files already queued stay queued. */
+  public void endDeferringDrops() {
+    deferringThreads.remove(Thread.currentThread());
+  }
+
+  private boolean isDeferringDrops() {
+    return deferringThreads.contains(Thread.currentThread());
+  }
+
+  /**
+   * Deletes a file that belongs to a component but was never registered here, or queues it when the calling thread defers its
+   * drops: {@link #isPendingDrop(Path)} tells whether it is. A file that does not exist is neither an error nor queued.
+   *
+   * @throws IOException when the file cannot be deleted now. A queued one that cannot be deleted later is only logged and kept queued
+   */
+  public void deleteSideFile(final Path path) throws IOException {
+    if (!isDeferringDrops())
+      Files.deleteIfExists(path);
+    else if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS))
+      synchronized (this) {
+        // Absent only: a component file queued under this path must keep its entry, which knows its id and closes it
+        pendingDrops.putIfAbsent(toQueuePath(path), new PendingDrop(null));
+      }
+  }
+
+  public synchronized boolean hasPendingDrops() {
+    return !pendingDrops.isEmpty();
+  }
+
+  /** The queued files in drop order, as absolute and normalized paths. A copy. */
+  public synchronized List<Path> getPendingDrops() {
+    return new ArrayList<>(pendingDrops.keySet());
+  }
+
+  /** The ids of the queued component files. A copy; a side file has no id and is not in it. */
+  public synchronized Set<Integer> getPendingDropFileIds() {
+    final Set<Integer> fileIds = new HashSet<>();
+    for (final PendingDrop drop : pendingDrops.values())
+      if (drop.file != null)
+        fileIds.add(drop.file.getFileId());
+    return fileIds;
+  }
+
+  /** Whether a queued component file carries {@code componentName}. */
+  public synchronized boolean isPendingDrop(final String componentName) {
+    for (final PendingDrop drop : pendingDrops.values())
+      if (drop.file != null && drop.file.getComponentName().equals(componentName))
+        return true;
+    return false;
+  }
+
+  /** Whether the file at {@code path}, component or side file, is queued. */
+  public synchronized boolean isPendingDrop(final Path path) {
+    return pendingDrops.containsKey(toQueuePath(path));
+  }
+
+  /** Takes a side file out of the queue without deleting it: another file is about to take its path. */
+  public synchronized void forgetSideFile(final Path path) {
+    final Path queuePath = toQueuePath(path);
+    final PendingDrop drop = pendingDrops.get(queuePath);
+    if (drop != null && drop.file == null)
+      pendingDrops.remove(queuePath);
+  }
+
+  /**
+   * Deletes the queued files. One that cannot be deleted stays queued for the next call, and so does one an open snapshot window
+   * took over, until the window has deleted it: {@link #isPendingDrop(Path)} tells which ones are left.
+   *
+   * @return true when nothing is queued any more, whatever other threads queued meanwhile included
+   */
+  public boolean deletePendingDrops() {
+    // One file per hold of the monitor, as dropFile() does, so a long queue does not block the other users of this manager
+    for (final Path path : getPendingDrops()) {
+      synchronized (this) {
+        final PendingDrop drop = pendingDrops.get(path);
+        if (drop == null || !deletePendingDrop(path, drop))
+          continue;
+        pendingDrops.remove(path);
+      }
+      FailPoints.hit(FailPoints.SCHEMA_AFTER_FILE_DELETED);
+    }
+    return !hasPendingDrops();
+  }
+
+  /** @return true when the file is gone */
+  private boolean deletePendingDrop(final Path path, final PendingDrop drop) {
+    try {
+      if (drop.file == null) {
+        Files.deleteIfExists(path);
+        return true;
+      }
+
+      if (!drop.handedOver) {
+        final DroppedFileHandler handler = droppedFileHandler;
+        if (handler == null || !handler.deferDrop(drop.file)) {
+          drop.file.drop();
+          return true;
+        }
+        drop.handedOver = true;
+      }
+      return Files.notExists(path, LinkOption.NOFOLLOW_LINKS);
+    } catch (final NoSuchFileException e) {
+      return true;
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot delete the dropped file '%s': the deletion will be retried", e, path);
+      return false;
+    }
+  }
+
+  private static Path toQueuePath(final Path path) {
+    return path.toAbsolutePath().normalize();
   }
 
   /**
@@ -750,6 +936,8 @@ public class FileManager {
     synchronized (this) {
       file = fileIdMap.get(fileId);
       if (file == null) {
+        // Before the file is opened, which creates it on disk
+        checkIdIsNotPendingDrop(fileId, filePath);
         file = new PaginatedComponentFile(filePath, mode);
         registerFile(file);
         recordCreate(file);
@@ -873,6 +1061,17 @@ public class FileManager {
     return files.size() - 1;
   }
 
+  /**
+   * Registers a file under the component name it carries now, after it was moved on disk with no component built on it: the open
+   * that moves the files of an interrupted type rename back (issue #15775). By identity, as two files can carry one name, the
+   * leftover of a dropped type among them: {@link #renameFile(String, String)} would give the new name to whichever of the two
+   * held the former one. A file that still carries the former name takes it over.
+   */
+  public synchronized void renamedFile(final ComponentFile file, final String formerComponentName) {
+    unregisterName(file, formerComponentName);
+    fileNameMap.put(file.getComponentName(), file);
+  }
+
   public void renameFile(final String oldName, final String newName) {
     final ComponentFile file = fileNameMap.remove(oldName);
     if (file == null) {
@@ -937,8 +1136,26 @@ public class FileManager {
     }
   }
 
+  /**
+   * Refuses the id of a queued file. {@link #newFileId()} never hands an id out twice, but a caller can name one, and the queued
+   * deletion could take the new file with it. Called while holding this monitor.
+   */
+  private void checkIdIsNotPendingDrop(final int fileId, final String filePath) {
+    for (final PendingDrop drop : pendingDrops.values())
+      if (drop.file != null && drop.file.getFileId() == fileId)
+        throw new IllegalArgumentException(
+            "Cannot register file '" + filePath + "' at position " + fileId + " because the dropped file '" + drop.file
+                + "' still waits for its deletion");
+  }
+
   private void registerFile(final ComponentFile file) {
     final int pos = file.getFileId();
+    try {
+      checkIdIsNotPendingDrop(pos, file.getFilePath());
+    } catch (final IllegalArgumentException e) {
+      file.close();
+      throw e;
+    }
     while (files.size() < pos + 1)
       files.add(null);
     final ComponentFile prev = files.get(pos);
