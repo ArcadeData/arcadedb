@@ -212,6 +212,37 @@ class ExternalPropertyConflictTest extends BucketPageLayoutTestSupport {
     assertThat(readWhileHalfPublished(hasValueBefore, isolation, false)).isEqualTo("7:new");
   }
 
+  /**
+   * A REPEATABLE_READ transaction holds the page of the values since it read another one, and reads the main record after a commit
+   * changed it: the value is the one of the main record, it repeats, and an update computed from it is refused.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = { 10, 200 * 1024 })
+  void aValueOnAPagePinnedEarlierIsTheOneOfTheMainRecord(final int size) throws Exception {
+    createType("none");
+    // the inline value keeps the two main records on different pages, their external values are on the same one
+    final String inline = "i".repeat(40 * 1024);
+    final RID neighbour = insert("neighbour", inline);
+    final RID rid = insert("old", inline);
+    final int recordsInPage = ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getMaxRecordsInPage();
+    assertThat(rid.getPosition() / recordsInPage).isNotEqualTo(neighbour.getPosition() / recordsInPage);
+    final String newValue = "n".repeat(size);
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(read(neighbour).getString("v")).isEqualTo("neighbour");
+    inOtherThread(() -> {
+      update(rid, "v", newValue);
+      update(neighbour, "v", "changed");
+    });
+    assertThat(read(rid).getString("v")).isEqualTo(newValue);
+
+    inOtherThread(() -> update(rid, "v", "newest"));
+    assertThat(read(rid).getString("v")).isEqualTo(newValue);
+    assertThat(read(neighbour).getString("v")).isEqualTo("neighbour");
+    assertRefused(read(rid));
+    assertThat(read(rid).getString("v")).isEqualTo("newest");
+  }
+
   /** A read that cannot wait for the end of the publication is refused with a conflict to retry: it never answers the old value. */
   @Test
   void aReadThatCannotWaitForThePublicationIsAConflict() throws Exception {

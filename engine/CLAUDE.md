@@ -75,7 +75,7 @@ An update of an `EXTERNAL` value rewrites the blob in the slot it has in the pai
 
 - **Do not make the pointer change instead** (a new slot per value, the old one freed). A lazily decoded record resolves the value when it is asked for, so a reader holding the older image would follow a slot that is free, or that by then holds the value of another record.
 - The hash is extra bytes, not a new type: every decoder since 26.5.1 finds a property by its offset in the header and skips them, so an older peer reads and rewrites the record. A record without the hash (written before 27.1.1, or by an older peer) takes one at its next write; the change of shape is itself a conflict for whoever read it before.
-- It is taken AFTER the blob is written, because the write pads a small blob, and it is compared on read only while a publication is open (`readExternalPointer`).
+- It is taken AFTER the blob is written, because the write pads a small blob, and it is compared on read (`readExternalPointer`) in the two cases where the value can be older than the main record: while a publication is open, and under `REPEATABLE_READ`, where the page of the value may be held since the read of ANOTHER value on it. There the committed value the fingerprint names is served and kept (`setSnapshotRecordContent`, as #9620). A mismatch alone is never an error: the main record can be the older one, or have no fingerprint.
 
 ## A record that outgrows its page becomes CHUNKS; the placeholder is what is left of the mechanism that came before
 

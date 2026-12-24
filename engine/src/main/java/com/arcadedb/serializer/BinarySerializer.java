@@ -1919,6 +1919,10 @@ public class BinarySerializer {
    * write load has a publication open almost all the time. A record written before the fingerprint existed has other bytes there,
    * or none, and waits too. A blob that still differs once no publication is open is newer than the main record the caller holds,
    * which its write is refused for.
+   * <p>
+   * A {@code REPEATABLE_READ} transaction can hold the page of the blob since it read ANOTHER value on it, and the main record only
+   * from now: the two are of different commits with no publication involved. The fingerprint tells that too, see
+   * {@link #committedBlobOf}.
    *
    * @throws ConcurrentModificationException when the publication does not end in time, so the value cannot be vouched for
    */
@@ -1928,31 +1932,76 @@ public class BinarySerializer {
     final long position = buffer.getNumber();
     final boolean compressed = isExternalCompressedType(type);
 
-    if ((database.getPageManager().getPublicationSequence() & 1) == 0)
+    final TransactionContext tx = database.getTransactionIfExists();
+    final boolean repeatableRead = tx != null && tx.isRepeatableRead();
+    final boolean publishing = (database.getPageManager().getPublicationSequence() & 1) != 0;
+    if (!publishing && !repeatableRead)
       return readExternalValue(database, externalBucketId, position, embeddedModifier, compressed);
 
-    // REPEATABLE_READ: THE FIRST READ PINS THE PAGES OF THE BLOB, AND THE SECOND ONE WOULD GET THEM BACK
-    final TransactionContext tx = database.getTransactionIfExists();
-    final int mark = tx != null ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
+    final boolean fingerprinted = buffer.size() - buffer.position() >= Binary.LONG_SERIALIZED_SIZE;
+    final long fingerprint = fingerprinted ? buffer.getLong() : 0L;
+
+    // THE FIRST READ PINS THE PAGES OF THE BLOB UNDER REPEATABLE_READ, AND THE SECOND ONE WOULD GET THEM BACK
+    final int mark = repeatableRead ? tx.beginPinRecording() : TransactionContext.NOT_RECORDING;
     try {
-      Binary blob;
-      try {
-        blob = readExternalBlob(database, externalBucketId, position);
-      } catch (final RecordNotFoundException e) {
-        // A VALUE THE COMMIT CREATED, NOT VISIBLE YET
-        blob = null;
-      }
-      if (blob == null || buffer.size() - buffer.position() < Binary.LONG_SERIALIZED_SIZE
-          || buffer.getLong() != fingerprintOf(blob)) {
+      Binary blob = readExternalBlobIfExists(database, externalBucketId, position);
+      if (publishing && !(fingerprinted && isBlobOf(blob, fingerprint))) {
         awaitNoPublication(database, externalBucketId, position);
-        if (tx != null)
+        if (repeatableRead)
           tx.releasePinsSince(mark);
-        blob = readExternalBlob(database, externalBucketId, position);
+        blob = readExternalBlobIfExists(database, externalBucketId, position);
       }
+      if (repeatableRead && fingerprinted && !isBlobOf(blob, fingerprint)) {
+        final Binary committed = committedBlobOf(database, tx, externalBucketId, position, fingerprint);
+        if (committed != null)
+          blob = committed;
+      }
+      if (blob == null)
+        throw new RecordNotFoundException("External value #" + externalBucketId + ":" + position + " not found",
+            RID.create(database, externalBucketId, position));
       return decodeExternalValue(database, blob, embeddedModifier, compressed);
     } finally {
-      if (tx != null)
+      if (repeatableRead)
         tx.endPinRecording(mark);
+    }
+  }
+
+  /**
+   * The committed blob the main record was written with, for a {@code REPEATABLE_READ} transaction that holds an older page of it,
+   * or null when the committed one is not that either (the main record is the older of the two, or it was written before the
+   * fingerprint existed). Kept in the transaction, as the content of a multi-page record served the same way is (#9620), so every
+   * later read answers it. The older page stays held: the value it was pinned for repeats, and an update of this one is refused.
+   */
+  private static Binary committedBlobOf(final DatabaseInternal database, final TransactionContext tx, final int externalBucketId,
+      final long position, final long fingerprint) {
+    final RID rid = RID.create(database, externalBucketId, position);
+    final byte[] served = tx.getSnapshotRecordContent(rid);
+    if (served != null) {
+      final Binary blob = new Binary(served);
+      if (isBlobOf(blob, fingerprint))
+        return blob;
+    }
+    final LocalBucket externalBucket = database.getSchema().getEmbedded().getBucketByIdIfExists(externalBucketId);
+    final Binary committed = externalBucket != null ? externalBucket.getRecordFromCommittedPage(rid) : null;
+    if (committed == null)
+      return null;
+    final Binary blob = committed.copyOfContent();
+    if (!isBlobOf(blob, fingerprint))
+      return null;
+    tx.setSnapshotRecordContent(rid, blob.toByteArray());
+    return blob;
+  }
+
+  private static boolean isBlobOf(final Binary blob, final long fingerprint) {
+    return blob != null && fingerprintOf(blob) == fingerprint;
+  }
+
+  /** The blob, or null when there is none: during a publication, the one of a value the commit creates is not visible yet. */
+  private Binary readExternalBlobIfExists(final DatabaseInternal database, final int externalBucketId, final long position) {
+    try {
+      return readExternalBlob(database, externalBucketId, position);
+    } catch (final RecordNotFoundException e) {
+      return null;
     }
   }
 
