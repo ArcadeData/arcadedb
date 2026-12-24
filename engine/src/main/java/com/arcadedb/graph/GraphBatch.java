@@ -286,8 +286,10 @@ public class GraphBatch implements AutoCloseable {
   // The first bucket and the name of each LIGHTWEIGHT UNIQUE type this batch buffered, empty for most batches: only their edges
   // are checked against the stored lists, see checkStoredUniqueLightEdges (#14686). Read from the schema at every flush
   // (refreshUniqueLightTypes), as the check inside a flush reads UNIQUE: a type can be declared UNIQUE while a batch is open
-  private int[]       uniqueLightTypeBuckets = new int[0];
-  private String[]    uniqueLightTypeNames   = new String[0];
+  private static final int[]    NO_UNIQUE_LIGHT_TYPE_BUCKETS = new int[0];
+  private static final String[] NO_UNIQUE_LIGHT_TYPE_NAMES   = new String[0];
+  private int[]       uniqueLightTypeBuckets = NO_UNIQUE_LIGHT_TYPE_BUCKETS;
+  private String[]    uniqueLightTypeNames   = NO_UNIQUE_LIGHT_TYPE_NAMES;
   private Object[][] edgeProperties;      // null for light edges
   private int        edgeCount;
 
@@ -3651,42 +3653,31 @@ public class GraphBatch implements AutoCloseable {
   }
 
   /**
-   * Reads which of the lightweight types this batch buffered declare UNIQUE now. Once per flush and over a handful of types,
-   * and it allocates only when the answer changed: a batch without such a type, the common one, keeps its two empty arrays.
+   * Reads which of the lightweight types this batch buffered declare UNIQUE now: one pass over a handful of types, once per
+   * flush, on the thread that flushes. A batch without such a type, the common one, allocates nothing.
    */
   private void refreshUniqueLightTypes() {
+    int[] buckets = null;
+    String[] names = null;
     int count = 0;
-    boolean changed = false;
     for (final Map.Entry<String, Boolean> entry : lightweightTypeCache.entrySet()) {
-      final EdgeType type = uniqueLightTypeOrNull(entry);
-      if (type == null)
+      if (!entry.getValue() || !(database.getSchema().getTypeOrNull(entry.getKey()) instanceof EdgeType type) || !type.isUnique())
         continue;
-      changed |= count >= uniqueLightTypeBuckets.length || uniqueLightTypeBuckets[count] != type.getFirstBucketId();
-      ++count;
+      if (buckets == null) {
+        buckets = new int[lightweightTypeCache.size()];
+        names = new String[buckets.length];
+      }
+      buckets[count] = type.getFirstBucketId();
+      names[count++] = type.getName();
     }
-    if (!changed && count == uniqueLightTypeBuckets.length)
-      return;
 
-    final int[] buckets = new int[count];
-    final String[] names = new String[count];
-    int i = 0;
-    for (final Map.Entry<String, Boolean> entry : lightweightTypeCache.entrySet()) {
-      final EdgeType type = uniqueLightTypeOrNull(entry);
-      // the schema can change between the two passes: never past the arrays, a type missed here is found at the next flush
-      if (type == null || i == count)
-        continue;
-      buckets[i] = type.getFirstBucketId();
-      names[i++] = type.getName();
+    if (buckets == null) {
+      uniqueLightTypeBuckets = NO_UNIQUE_LIGHT_TYPE_BUCKETS;
+      uniqueLightTypeNames = NO_UNIQUE_LIGHT_TYPE_NAMES;
+    } else {
+      uniqueLightTypeBuckets = count == buckets.length ? buckets : Arrays.copyOf(buckets, count);
+      uniqueLightTypeNames = count == names.length ? names : Arrays.copyOf(names, count);
     }
-    uniqueLightTypeBuckets = i == count ? buckets : Arrays.copyOf(buckets, i);
-    uniqueLightTypeNames = i == count ? names : Arrays.copyOf(names, i);
-  }
-
-  /** The type of an entry of {@code lightweightTypeCache} when it is lightweight and declares UNIQUE, or null. */
-  private EdgeType uniqueLightTypeOrNull(final Map.Entry<String, Boolean> entry) {
-    if (!entry.getValue())
-      return null;
-    return database.getSchema().getTypeOrNull(entry.getKey()) instanceof EdgeType type && type.isUnique() ? type : null;
   }
 
   /**
