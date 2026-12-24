@@ -375,6 +375,7 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
 
     SecurityEntryCapabilityGate.requireEveryPeerCanDecode(server, raftHAServer, RaftLogEntryType.SECURITY_GROUPS_ENTRY,
         "group document");
+    SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raftHAServer, groupsJson, "group document");
 
     final boolean applied;
     try {
@@ -409,6 +410,7 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
 
     SecurityEntryCapabilityGate.requireEveryPeerCanDecode(server, raftHAServer,
         RaftLogEntryType.SECURITY_API_TOKENS_ENTRY, "API-token document");
+    SecurityEntryCapabilityGate.requireEveryPeerKnowsThePermissions(server, raftHAServer, apiTokensJson, "API-token document");
 
     final boolean applied;
     try {

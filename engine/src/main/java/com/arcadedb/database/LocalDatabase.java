@@ -1333,7 +1333,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // need not write at all - BACKUP DATABASE, LOAD CSV, running a polyglot script - and whatever one of them does
     // write (IMPORT DATABASE, JS function and trigger definitions, a script's own transaction) reaches a commit,
     // recordFileChanges() or an UPDATE_SCHEMA check as well, each of which is refused.
-    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY)
+    // BACKUP_DATABASE is exempt for the same reason: a backup writes nothing to the database.
+    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY
+        && access != SecurityDatabaseUser.DATABASE_ACCESS.BACKUP_DATABASE)
       checkWritesAccepted();
 
     if (security == null)

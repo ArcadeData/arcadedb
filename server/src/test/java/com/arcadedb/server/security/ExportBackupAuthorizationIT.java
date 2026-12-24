@@ -38,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * read-only identity being able to dump the whole database is an authorization inconsistency (CRITICAL: data
  * exfiltration).
  *
- * <p>A read-only API token (no {@code updateSecurity}) must be rejected with HTTP 403 on EXPORT and BACKUP, while an
+ * <p>A read-only API token (neither {@code backupDatabase} nor {@code updateSecurity}) must be rejected with HTTP 403 on EXPORT and BACKUP, while an
  * administrator must still be able to perform them.</p>
  */
 class ExportBackupAuthorizationIT extends BaseGraphServerTest {
@@ -92,6 +92,41 @@ class ExportBackupAuthorizationIT extends BaseGraphServerTest {
     });
   }
 
+  /**
+   * Issue #11334: {@code backupDatabase} is enough to back up, with no grant on any record, and gives nothing else: not the
+   * import, and none of what {@code updateSecurity} or the schema permission open. An export reads the records through the grants of
+   * the user, so it takes the read permission too.
+   */
+  @Test
+  void backupPermissionAllowsBackupAndExportAndNothingElse() throws Exception {
+    testEachServer(serverIndex -> {
+      assertThat(adminCommand(serverIndex, "CREATE DOCUMENT TYPE Guarded")).isEqualTo(200);
+
+      final String token = "Bearer " + createToken(serverIndex, "backup-token", new JSONArray(),
+          new JSONArray().put("backupDatabase"));
+      try {
+        assertThat(command(serverIndex, token, "BACKUP DATABASE")).isEqualTo(200);
+
+        for (final String refused : new String[] { "IMPORT DATABASE file://nowhere.csv",
+            "EXPORT DATABASE file://backup-token-export.jsonl.tgz WITH `overwrite` = true", "INSERT INTO Guarded SET value = 1",
+            "CREATE DOCUMENT TYPE NotAllowed", "ALTER DATABASE `arcadedb.dateFormat` 'yyyy'",
+            "DEFINE FUNCTION my.f \"return 1\" LANGUAGE js" })
+          assertThat(command(serverIndex, token, refused)).as(refused).isEqualTo(403);
+      } finally {
+        deleteToken(serverIndex, "backup-token");
+      }
+
+      final String reader = "Bearer " + createToken(serverIndex, "backup-reader-token", new JSONArray().put("readRecord"),
+          new JSONArray().put("backupDatabase"));
+      try {
+        assertThat(command(serverIndex, reader, "EXPORT DATABASE file://backup-token-export.jsonl.tgz WITH `overwrite` = true"))
+            .isEqualTo(200);
+      } finally {
+        deleteToken(serverIndex, "backup-reader-token");
+      }
+    });
+  }
+
   @Test
   void adminCanStillExportAndBackup() throws Exception {
     testEachServer(serverIndex -> {
@@ -132,6 +167,11 @@ class ExportBackupAuthorizationIT extends BaseGraphServerTest {
   }
 
   private String createToken(final int serverIndex, final String name, final JSONArray typeAccess) throws Exception {
+    return createToken(serverIndex, name, typeAccess, new JSONArray()); // no database permission
+  }
+
+  private String createToken(final int serverIndex, final String name, final JSONArray typeAccess, final JSONArray databaseAccess)
+      throws Exception {
     final ApiTokenConfiguration tokenConfig = getServer(serverIndex).getSecurity().getApiTokenConfiguration();
     tokenConfig.listTokens().stream()
         .filter(t -> name.equals(t.getString("name", "")))
@@ -139,7 +179,7 @@ class ExportBackupAuthorizationIT extends BaseGraphServerTest {
 
     final JSONObject permissions = new JSONObject()
         .put("types", new JSONObject().put("*", new JSONObject().put("access", typeAccess)))
-        .put("database", new JSONArray()); // no updateSecurity
+        .put("database", databaseAccess);
 
     final HttpURLConnection connection = open(serverIndex, "/api/v1/server/api-tokens", "POST", basicAuth());
     connection.setDoOutput(true);
