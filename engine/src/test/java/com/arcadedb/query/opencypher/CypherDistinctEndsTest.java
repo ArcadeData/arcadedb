@@ -183,9 +183,9 @@ class CypherDistinctEndsTest extends TestHelper {
     assertThat(plan("MATCH (p:P)-[:K*3]->(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
     assertThat(plan("MATCH (p:P)-[*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).contains("ExpandToDistinctEnds");
 
-    // A range, a single hop, a relationship list, a property map and an inline WHERE keep the walk
+    // A range, a single hop, a relationship list, a property map and a length past the cap keep the walk
     for (final String pattern : List.of("(p:P)-[:K*1..3]-(x)", "(p:P)-[:K*1]-(x)", "(p:P)-[r:K*2]-(x)",
-        "(p:P)-[:K*2 {since: 2020}]-(x)"))
+        "(p:P)-[:K*2 {since: 2020}]-(x)", "(p:P)-[:K*17]-(x)"))
       assertThat(plan("MATCH " + pattern + " WHERE p.id = 1 RETURN count(DISTINCT x) AS n")).as(pattern)
           .doesNotContain("ExpandToDistinctEnds");
     assertThat(plan("MATCH path = (p:P)-[:K*2]-(x) WHERE p.id = 1 RETURN count(DISTINCT x) AS n"))
@@ -215,6 +215,54 @@ class CypherDistinctEndsTest extends TestHelper {
         assertThat(single("MATCH " + shape[0] + where + "AND x.age > 35 RETURN count(DISTINCT x) AS n", id)).as(shape[0])
             .isEqualTo(single("MATCH " + shape[1] + where + "AND x.age > 35 RETURN count(DISTINCT x) AS n", id));
       }
+  }
+
+  /**
+   * A far end the input row already binds is the only end a path may reach, for the fixed-length pattern and for the
+   * chain alike: a closed pattern counts its start only when a walk of the length returns to it, and an end bound by an
+   * earlier pattern part filters the ends the same way. Both are checked against the named-intermediate walk.
+   */
+  @Test
+  void aBoundFarEndIsTheOnlyEndReached() {
+    for (int start = 0; start < NODES; start++) {
+      final Map<String, Object> id = Map.of("id", start);
+      assertThat(single("MATCH (p:P)-[:K*2]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id)).as("closed *2 from " + start)
+          .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id));
+      assertThat(single("MATCH (p:P)-[:K]-()-[:K]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id))
+          .as("closed chain from " + start)
+          .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(p) WHERE p.id = $id RETURN count(DISTINCT p) AS n", id));
+      assertThat(single("MATCH (x:P), (p:P)-[:K*2]-(x) WHERE p.id = $id AND x.id = $id RETURN count(DISTINCT x) AS n", id))
+          .as("bound end from " + start)
+          .isEqualTo(single("MATCH (x:P), (p:P)-[:K]-(a)-[:K]-(x) WHERE p.id = $id AND x.id = $id RETURN count(DISTINCT x) AS n", id));
+      assertThat(single("MATCH (x:P), (p:P)-[:K*2]-(x) WHERE p.id = $id AND x.id = 999 RETURN count(DISTINCT x) AS n", id))
+          .as("unreachable bound end from " + start).isEqualTo(0);
+    }
+  }
+
+  /**
+   * Relationship uniqueness against a relationship bound before the pattern in the same clause: the fixed-length hops
+   * must not reuse it, exactly as the named hops do not.
+   */
+  @Test
+  void aPrecedingRelationshipIsNotReused() {
+    for (int start = 0; start < NODES; start++) {
+      final Map<String, Object> id = Map.of("id", start);
+      assertThat(single("MATCH (p:P)-[r:K]-(q), (q)-[:K*2]-(x) WHERE p.id = $id RETURN count(DISTINCT x) AS n", id))
+          .as("preceding r from " + start)
+          .isEqualTo(single("MATCH (p:P)-[r:K]-(q), (q)-[:K]-(a)-[:K]-(x) WHERE p.id = $id RETURN count(DISTINCT x) AS n", id));
+    }
+  }
+
+  /** RETURN DISTINCT rows, not only a distinct count: the set of ends itself is the walk's set. */
+  @Test
+  void distinctRowsAreTheWalksRows() {
+    for (int start = 0; start < NODES; start++) {
+      final String where = " WHERE p.id = " + start + " RETURN DISTINCT x.id AS id ORDER BY id";
+      assertThat(rows("MATCH (p:P)-[:K*2]-(x)" + where)).as("*2 rows from " + start)
+          .isEqualTo(rows("MATCH (p:P)-[:K]-(a)-[:K]-(x)" + where));
+      assertThat(rows("MATCH (p:P)-[:K*3]-(x)" + where)).as("*3 rows from " + start)
+          .isEqualTo(rows("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(x)" + where));
+    }
   }
 
   private String plan(final String query) {
