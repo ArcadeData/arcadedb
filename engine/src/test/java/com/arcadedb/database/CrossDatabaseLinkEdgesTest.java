@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -368,6 +370,21 @@ class CrossDatabaseLinkEdgesTest {
         context.setCurrentUser(null);
       }
     });
+  }
+
+  /** A close of the source takes the user of the thread away: what was being read is refused, not read with no user. */
+  @Test
+  void aReadThatOutlivesTheSourceIsRefused() {
+    final Vertex linkedBike = linked(bike).asVertex();
+    final Iterator<Edge> started = linkedBike.getEdges().iterator();
+    final Iterable<RID> neighbours = linkedBike.getConnectedVertexRIDs(Vertex.DIRECTION.OUT);
+    DatabaseContext.INSTANCE.getContextIfExists(orders.getDatabasePath()).setCurrentUser(userUnknownToTheTarget());
+    orders.close();
+    assertThatThrownBy(started::hasNext).isInstanceOf(DatabaseIsClosedException.class);
+    assertThatThrownBy(neighbours::iterator).isInstanceOf(DatabaseIsClosedException.class);
+    assertThatThrownBy(() -> linkedBike.countEdges(Vertex.DIRECTION.OUT)).isInstanceOf(DatabaseIsClosedException.class);
+    assertThatThrownBy(() -> DatabaseLinks.readAsCaller((DatabaseInternal) orders, (DatabaseInternal) products, () -> "read")).isInstanceOf(
+        DatabaseIsClosedException.class);
   }
 
   @Test

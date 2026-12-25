@@ -500,22 +500,30 @@ public final class LinkedCommit {
           // THERE ARE LEFT TO settleInterrupted
           for (final Map.Entry<DatabaseInternal, Object> entry : prepared.entrySet())
             if (entry.getValue() != null)
-              replicationOf(entry.getKey()).abandon(entry.getValue());
+              release(entry.getKey(), () -> replicationOf(entry.getKey()).abandon(entry.getValue()));
         for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
-          end(other.getKey(), other.getValue(), true, users.get(other.getKey()), owed);
+          release(other.getKey(), () -> end(other.getKey(), other.getValue(), true, users.get(other.getKey()), owed));
         if (tx.isActive())
           tx.rollback();
       } else if (!prepared.isEmpty()) {
         // AN ERROR IN ONE DATABASE KEPT THE COMMIT FROM THE NEXT ONES: THEIR LOCKS ARE RELEASED, THE NOTES SAY WHAT IS MISSING THERE
         unsettle(database, prepared.keySet());
-        for (final Map.Entry<DatabaseInternal, Object> entry : prepared.entrySet())
-          try {
-            if (replicated && entry.getValue() != null)
-              replicationOf(entry.getKey()).abandon(entry.getValue());
-          } finally {
-            end(entry.getKey(), others.get(entry.getKey()), true, users.get(entry.getKey()), owed);
-          }
+        for (final Map.Entry<DatabaseInternal, Object> entry : prepared.entrySet()) {
+          if (replicated && entry.getValue() != null)
+            release(entry.getKey(), () -> replicationOf(entry.getKey()).abandon(entry.getValue()));
+          release(entry.getKey(), () -> end(entry.getKey(), others.get(entry.getKey()), true, users.get(entry.getKey()), owed));
+        }
       }
+    }
+  }
+
+  /** Runs a step that gives up what a commit prepared in {@code database}. One that fails keeps no other database locked, nor hides why the commit failed. */
+  private static void release(final DatabaseInternal database, final Runnable step) {
+    try {
+      step.run();
+    } catch (final RuntimeException | Error e) {
+      LogManager.instance().log(LinkedCommit.class, Level.SEVERE,
+          "Error on rolling back the changes to the edges of the linked database '%s'", e, database.getName());
     }
   }
 
@@ -620,6 +628,9 @@ public final class LinkedCommit {
       if (rollback && tx.isActive())
         tx.rollback();
     } finally {
+      if (rollback && tx.isActive())
+        // THE ROLLBACK FAILED PART WAY, ONCE IT HAD TAKEN THE CHANGES BACK: THE LOCKS GO, AND THE THREAD DOES NOT GO ON IN IT
+        tx.reset();
       final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
       if (context != null && context.getLastTransaction() == tx)
         context.popIfNotLastTransaction();

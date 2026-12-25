@@ -247,9 +247,14 @@ public final class DatabaseLinks {
     return user == null || user.onDatabase(target) != null;
   }
 
+  /** The user the thread has on {@code source}, null for the embedded use of it, with none. */
   static SecurityDatabaseUser currentUser(final DatabaseInternal source) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(source.getDatabasePath());
-    return context != null ? context.getCurrentUser() : null;
+    final SecurityDatabaseUser user = context != null ? context.getCurrentUser() : null;
+    // A CLOSE TAKES THE CONTEXTS AWAY AFTER IT MARKED THE DATABASE CLOSED: THE USER WHO WAS THERE IS NOT TOLD FROM NONE ANYMORE
+    if (user == null && !source.isOpen())
+      throw new DatabaseIsClosedException(source.getName());
+    return user;
   }
 
   private static DatabaseLinkTable tableOf(final Database source) {

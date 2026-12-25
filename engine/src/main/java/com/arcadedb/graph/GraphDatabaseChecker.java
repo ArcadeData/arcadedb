@@ -1650,41 +1650,48 @@ public class GraphDatabaseChecker {
    * live vertex object to hand it. Loaded with content - {@code modify()} copies whatever the immutable holds, so
    * a lazily-loaded one would save the properties away.
    *
-   * @return false when the list was given back its head, because the entries nothing else in this database has could not be carried over
+   * @return false when the list was given back its head, because the entries nothing else in this database has could not be carried over.
+   *     When the head cannot be given back either the error is raised, and the pass rolls the batch back with the drop of the list
    */
   private boolean resetChain(final RID vertexRID, final Vertex.DIRECTION direction, final RepairPlan plan,
       final CheckReport report) {
+    final boolean out = direction == Vertex.DIRECTION.OUT;
+    final PendingLinks lightLinks = new PendingLinks(database);
+    final PendingLinks linkedInLinks = new PendingLinks(database);
+    RID inHead = null;
+    boolean dropped = false;
     try {
       final Vertex vertex = database.lookupByRID(vertexRID, true).asVertex(true);
-      final boolean out = direction == Vertex.DIRECTION.OUT;
-      final PendingLinks lightLinks = new PendingLinks(database);
-      final PendingLinks linkedInLinks = new PendingLinks(database);
       if (!(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID))
         salvageLightEdges((VertexInternal) vertex, direction, lightLinks, linkedInLinks, report);
 
-      final RID inHead = ((VertexInternal) vertex).getInEdgesHeadChunk();
+      inHead = ((VertexInternal) vertex).getInEdgesHeadChunk();
       final MutableVertex mutable = vertex.modify();
       if (direction == Vertex.DIRECTION.OUT)
         mutable.setOutEdgesHeadChunk(null);
       else
         mutable.setInEdgesHeadChunk(null);
       mutable.save();
-      // #15819: IN THE BATCH THAT DROPS THE LIST. NOTHING ELSE IN THIS DATABASE HAS THEM, SO A CHECK STOPPED IN BETWEEN WOULD LOSE THEM
-      if (!carryOverLinkedEdges(vertexRID, inHead, linkedInLinks, plan, report)) {
-        commitRepairBatchIfFull();
-        return false;
-      }
-      final PendingLinks salvaged = out ? plan.salvagedOutLinks : plan.salvagedInLinks;
-      for (int i = 0; i < lightLinks.size(); i++)
-        salvaged.add(lightLinks.vertex(i), lightLinks.edge(i), lightLinks.other(i));
+      dropped = true;
     } catch (final RecordNotFoundException e) {
       // The vertex is gone - another arm of this same run deleted it - so there is no chain left to drop.
     } catch (final Exception e) {
       report.warn("vertex " + vertexRID + " " + direction + " edge list could not be dropped for rebuild (error: "
           + describe(e) + ")");
     }
+
+    boolean rebuild = true;
+    if (dropped) {
+      // #15819: IN THE BATCH THAT DROPS THE LIST. NOTHING ELSE IN THIS DATABASE HAS THEM, SO A CHECK STOPPED IN BETWEEN WOULD LOSE THEM
+      rebuild = carryOverLinkedEdges(vertexRID, inHead, linkedInLinks, plan, report);
+      if (rebuild) {
+        final PendingLinks salvaged = out ? plan.salvagedOutLinks : plan.salvagedInLinks;
+        for (int i = 0; i < lightLinks.size(); i++)
+          salvaged.add(lightLinks.vertex(i), lightLinks.edge(i), lightLinks.other(i));
+      }
+    }
     commitRepairBatchIfFull();
-    return true;
+    return rebuild;
   }
 
   /**

@@ -89,8 +89,8 @@ class CrossDatabaseLinkGrpcFollowerIT extends BaseRaftHATest {
     assertThat(leader).isGreaterThanOrEqualTo(0);
     final ArcadeDBServer server = getServer(leader);
     server.createDatabase(TARGET, ComponentFile.MODE.READ_WRITE);
-    ((RaftReplicatedDatabase) server.getDatabase(TARGET).getWrappedDatabaseInstance()).createInReplicas();
-    final Database target = server.getDatabase(TARGET);
+    ((RaftReplicatedDatabase) server.getDatabaseForOperator(TARGET).getWrappedDatabaseInstance()).createInReplicas();
+    final Database target = server.getDatabaseForOperator(TARGET);
     final Database source = getServerDatabase(leader, getDatabaseName());
     target.command("sql", "CREATE VERTEX TYPE Bike").close();
     source.command("sql", "CREATE DOCUMENT TYPE Audit").close();

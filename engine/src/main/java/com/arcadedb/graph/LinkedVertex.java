@@ -193,14 +193,25 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
   @Override
   public Iterable<RID> getConnectedVertexRIDs(final DIRECTION direction, final String... edgeTypes) {
     final String[] types = typesOfTheTarget(direction, edgeTypes);
-    if (hasPending(direction)) {
-      final List<RID> neighbours = new ArrayList<>();
-      if (direction == DIRECTION.BOTH)
-        getConnectedVertexRIDs(DIRECTION.OUT, edgeTypes).forEach(neighbours::add);
-      for (final Edge edge : getEdges(DIRECTION.IN, edgeTypes))
-        neighbours.add(edge.getOut());
-      return neighbours;
-    }
+    if (hasPending(direction))
+      return () -> {
+        final MultiIterator<RID> neighbours = new MultiIterator<>();
+        if (direction == DIRECTION.BOTH)
+          neighbours.addIterator(getConnectedVertexRIDs(DIRECTION.OUT, edgeTypes).iterator());
+        final Iterator<Edge> incoming = getEdges(DIRECTION.IN, edgeTypes).iterator();
+        neighbours.addIterator(new Iterator<RID>() {
+          @Override
+          public boolean hasNext() {
+            return incoming.hasNext();
+          }
+
+          @Override
+          public RID next() {
+            return incoming.next().getOut();
+          }
+        });
+        return neighbours;
+      };
     if (types == null)
       return Collections.emptyList();
     return () -> new LinkedIterator<>(source, (DatabaseInternal) database, () -> origin.getConnectedVertexRIDs(direction, types).iterator(), this::linked);

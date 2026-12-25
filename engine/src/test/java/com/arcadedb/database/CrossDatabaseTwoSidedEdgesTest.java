@@ -25,6 +25,7 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseLinkException;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeSegment;
@@ -45,6 +46,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -926,6 +928,68 @@ class CrossDatabaseTwoSidedEdgesTest {
     });
   }
 
+  /** The rollback of one database fails while the commit gives up: all of them are released, and the caller is told why the commit failed. */
+  @ParameterizedTest
+  @CsvSource({ "true, false", "false, false", "true, true", "false, true" })
+  void aRollbackThatFailsKeepsNoDatabaseLocked(final boolean failsInMakers, final boolean committed) {
+    withMakers((makers, maker) -> {
+      registerPropertyNames();
+      final Database failing = failsInMakers ? makers : products;
+      final AtomicInteger reloaded = new AtomicInteger();
+      final AfterRecordReadListener listener = record -> {
+        reloaded.incrementAndGet();
+        throw new AssertionError("rollback");
+      };
+      final Database parts = new DatabaseFactory(ROOT + "/live/aparts").create();
+      try {
+        parts.getSchema().createVertexType("Part");
+        DatabaseLinks.create(orders, "aparts", "aparts");
+        DatabaseLinks.create(parts, "sales", "orders");
+        final RID[] part = new RID[1];
+        parts.transaction(() -> part[0] = parts.newVertex("Part").save().getIdentity());
+
+        // THE COMMITS REACH THE POINT ONE DATABASE AFTER THE OTHER, THE SOURCE FIRST
+        final AtomicInteger reached = new AtomicInteger();
+        FailPoints.arm(FailPoints.COMMIT_BEFORE_WAL, name -> {
+          if (reached.incrementAndGet() == (committed ? 2 : 1)) {
+            failing.getEvents().registerListener(listener);
+            throw new AssertionError("commit");
+          }
+        });
+        orders.begin();
+        order.asVertex().newEdge("Contains", DatabaseLinks.newRID(orders, "aparts", part[0]));
+        order.asVertex().newEdge("Contains", linkedBike());
+        order.asVertex().newEdge("Contains", DatabaseLinks.newRID(orders, "makers", maker));
+        assertThatThrownBy(() -> orders.commit()).hasRootCauseInstanceOf(AssertionError.class).hasRootCauseMessage("commit");
+        FailPoints.disarmAll();
+        failing.getEvents().unregisterListener(listener);
+        assertThat(reloaded.get()).as("the rollback failed").isPositive();
+        while (orders.isTransactionActive())
+          orders.rollback();
+        for (final Database database : new Database[] { parts, products, makers })
+          assertThat(database.isTransactionActive()).as(database.getName()).isFalse();
+
+        final AtomicReference<Throwable> failed = new AtomicReference<>();
+        final Thread other = new Thread(() -> {
+          try {
+            parts.transaction(() -> part[0].asVertex().modify().set("seen", true).save(), false, 1);
+            products.transaction(() -> bike.asVertex().modify().set("seen", true).save(), false, 1);
+            makers.transaction(() -> maker.asVertex().modify().set("seen", true).save(), false, 1);
+          } catch (final Throwable e) {
+            failed.set(e);
+          }
+        });
+        other.start();
+        other.join();
+        assertThat(failed.get()).as("the locks were released").isNull();
+      } finally {
+        FailPoints.disarmAll();
+        failing.getEvents().unregisterListener(listener);
+        parts.drop();
+      }
+    });
+  }
+
   private interface MakersTest {
     void run(Database makers, RID maker) throws Exception;
   }
@@ -977,6 +1041,36 @@ class CrossDatabaseTwoSidedEdgesTest {
       assertThat(read.get()).isLessThan(5);
       int others = 1;
       for (; edges.hasNext(); edges.next())
+        ++others;
+      assertThat(others).isEqualTo(20);
+    } finally {
+      orders.getEvents().unregisterListener(listener);
+      orders.rollback();
+    }
+  }
+
+  /** So are its neighbours. */
+  @ParameterizedTest
+  @EnumSource(value = Vertex.DIRECTION.class, names = { "IN", "BOTH" })
+  void aPendingEdgeDoesNotReadAllTheNeighbours(final Vertex.DIRECTION direction) {
+    final RID first = connect();
+    for (int i = 0; i < 20; i++)
+      connect();
+    final AtomicInteger read = new AtomicInteger();
+    orders.begin();
+    first.asEdge().delete();
+    final AfterRecordReadListener listener = record -> {
+      if (record instanceof Edge)
+        read.incrementAndGet();
+      return record;
+    };
+    orders.getEvents().registerListener(listener);
+    try {
+      final Iterator<Vertex> neighbours = linkedBike().asVertex().getVertices(direction).iterator();
+      assertThat(neighbours.next().getIdentity()).isEqualTo(order);
+      assertThat(read.get()).isLessThan(5);
+      int others = 1;
+      for (; neighbours.hasNext(); neighbours.next())
         ++others;
       assertThat(others).isEqualTo(20);
     } finally {
@@ -1039,8 +1133,9 @@ class CrossDatabaseTwoSidedEdgesTest {
   }
 
   /** An edge of a linked database is in no other place of this one: when it cannot be carried over, the damaged list is left as it is. */
-  @Test
-  void aRebuildThatCannotKeepTheLinkedEdgesLeavesTheList() {
+  @ParameterizedTest
+  @CsvSource({ "false", "true" })
+  void aRebuildThatCannotKeepTheLinkedEdgesLeavesTheList(final boolean headCannotBeGivenBack) {
     products.transaction(() -> {
       final MutableVertex other = products.newVertex("Product").set("name", "other").save();
       for (int i = 0; i < 500; i++)
@@ -1057,12 +1152,24 @@ class CrossDatabaseTwoSidedEdgesTest {
     products.transaction(() -> products.getSchema().getBucketById(oldest[0].getBucketId()).deleteRecord(oldest[0]));
 
     failAt(FailPoints.BUCKET_CREATE_RECORD, 1);
-    final String report;
-    try (final ResultSet result = products.command("sql", "CHECK DATABASE FIX")) {
-      report = result.next().toJSON().toString();
-    }
+    if (headCannotBeGivenBack) {
+      final BeforeRecordUpdateListener listener = record -> {
+        if (record.getIdentity().equals(bike) && ((VertexInternal) record).getInEdgesHeadChunk() != null)
+          throw new IllegalStateException("head");
+        return true;
+      };
+      products.getEvents().registerListener(listener);
+      try {
+        assertThatThrownBy(() -> products.command("sql", "CHECK DATABASE FIX").close()).hasStackTraceContaining("head");
+      } finally {
+        products.getEvents().unregisterListener(listener);
+      }
+    } else
+      try (final ResultSet result = products.command("sql", "CHECK DATABASE FIX")) {
+        assertThat(result.next().toJSON().toString()).contains("is not rebuilt");
+      }
     FailPoints.disarmAll();
-    assertThat(report).contains("is not rebuilt");
+    assertThat(products.isTransactionActive()).isFalse();
     products.transaction(() -> assertThat(((VertexInternal) bike.asVertex()).getInEdgesHeadChunk()).as("the head is back").isNotNull());
 
     products.command("sql", "CHECK DATABASE FIX").close();
