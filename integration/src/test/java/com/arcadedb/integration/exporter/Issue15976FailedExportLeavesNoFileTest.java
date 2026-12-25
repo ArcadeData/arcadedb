@@ -139,6 +139,8 @@ class Issue15976FailedExportLeavesNoFileTest {
     createPeople("Ann");
 
     // WHAT A PLAIN FILE CREATION IN THIS DIRECTORY GETS: THE UMASK-DERIVED PERMISSIONS OF THE OLD DIRECT WRITE
+    // (THE DIRECTORY FIRST: ON A CLEAN CHECKOUT RUNNING ONLY THIS TEST, exports/ DOES NOT EXIST YET)
+    Files.createDirectories(exportFile.getParentFile().toPath());
     final File probe = Files.createFile(exportFile.getParentFile().toPath().resolve(".issue15976-permissions-probe")).toFile();
     final Set<PosixFilePermission> creationPermissions = Files.getPosixFilePermissions(probe.toPath());
     probe.delete();
@@ -181,6 +183,68 @@ class Issue15976FailedExportLeavesNoFileTest {
     // THE SAME NAME WORKS AGAIN: THE LEFTOVER LOCK MUST NOT BLOCK THE NEXT EXPORT
     newExporter().exportDatabase();
     assertThat(exportedContent()).contains("Ann").contains("Bob");
+  }
+
+  /**
+   * A skipped record makes the export incomplete, and {@link Exporter} reports that only after
+   * {@code exportDatabase} returns (issue #6471). Publishing first would replace the previous good export with
+   * the incomplete one before that report, so an overwrite of an existing target must not commit a temp with
+   * skipped records; the temp is deleted and the previous export stays. The skipped-records error itself is
+   * still Exporter's to raise, exactly as before.
+   */
+  @Test
+  void skippedRecordOverwriteKeepsThePreviousExport() throws Exception {
+    createVertexPeople("Ann", "Bob");
+    newExporter().exportDatabase();
+    final byte[] firstExport = Files.readAllBytes(exportFile.toPath());
+    assertThat(firstExport).isNotEmpty();
+
+    newSkippingBobExporter().exportDatabase();
+
+    assertThat(Files.readAllBytes(exportFile.toPath())).as("the previous export after an overwrite with a skipped record")
+        .isEqualTo(firstExport);
+    assertThat(leftovers()).as("temp and lock files after the refused commit").isEmpty();
+  }
+
+  /**
+   * The other half of #6471: with no previous export to protect, a temp with skipped records is still published
+   * as the best-effort archive, and Exporter then reports the gap.
+   */
+  @Test
+  void skippedRecordFreshTargetStillPublishesTheBestEffortArchive() throws Exception {
+    createVertexPeople("Ann", "Bob");
+
+    newSkippingBobExporter().exportDatabase();
+
+    assertThat(exportFile.exists()).as("the best-effort archive of a fresh export with a skipped record").isTrue();
+    assertThat(exportedContent()).contains("Ann").doesNotContain("Bob");
+    assertThat(leftovers()).as("temp and lock files after publishing").isEmpty();
+  }
+
+  private SkippingBobExporter newSkippingBobExporter() {
+    final ExporterSettings settings = new ExporterSettings();
+    settings.file = "exports/" + exportName;
+    settings.overwriteFile = true;
+    return new SkippingBobExporter((DatabaseInternal) database, settings, new ExporterContext(), new ConsoleLogger(0));
+  }
+
+  /**
+   * A JSONL exporter that fails to serialize one named vertex: the per-record catch counts it as skipped
+   * (issue #6471) and the walk continues with the rest, which is the incomplete-but-completed export the
+   * skipped-records tests above need.
+   */
+  private static class SkippingBobExporter extends JsonlExporterFormat {
+    SkippingBobExporter(final DatabaseInternal database, final ExporterSettings settings, final ExporterContext context,
+        final ConsoleLogger logger) {
+      super(database, settings, context, logger);
+    }
+
+    @Override
+    protected void writeJsonLine(final String type, final JSONObject json) throws IOException {
+      if ("v".equals(type) && json.toString().contains("Bob"))
+        throw new IOException("injected serialization failure for Bob (issue #15976 test)");
+      super.writeJsonLine(type, json);
+    }
   }
 
   /**

@@ -54,6 +54,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -197,8 +199,17 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
         exportTimeSeries(timeSeriesTypes);
       }
-      commitExportFile(tempFile, exportFile);
-      committed = true;
+      // AN INCOMPLETE TEMP MUST NOT REPLACE THE PREVIOUS GOOD EXPORT: Exporter reports the skipped records
+      // (issue #6471) only after this method returns, so committing here published the gap over the old archive.
+      // With no existing target there is nothing to protect, and the best-effort archive still publishes.
+      if (settings.overwriteFile && context.skippedRecords.get() > 0
+          && Files.exists(exportFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        logger.logLine(1, "Not publishing the incomplete export over '%s': %,d record(s) were skipped", exportFile,
+            context.skippedRecords.get());
+      } else {
+        commitExportFile(tempFile, exportFile);
+        committed = true;
+      }
     } finally {
       // FINALLY, NOT CATCH: an Error is not an Exception, and catch (Exception) cleanup missed it, leaving the
       // lock and temp behind. Runs for both; the commit ran only after the writer was closed.

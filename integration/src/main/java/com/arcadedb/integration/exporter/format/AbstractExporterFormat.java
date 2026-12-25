@@ -101,7 +101,9 @@ public abstract class AbstractExporterFormat {
    * <p>
    * The name is a short fixed prefix plus a UUID, never the target's (a 230-character basename fits a 255-byte
    * limit with its lock, but not also as this prefix). {@link Files#createFile} - not {@code createTempFile},
-   * owner-only on POSIX - gives it the umask permissions a directly written export had. Delete it with
+   * owner-only on POSIX - gives it the umask permissions a directly written export had; when overwriting, an
+   * existing target's permissions are applied at creation too, so the dump is not readable wider while it is
+   * written. Delete it with
    * {@link #deleteTempExportFile(File)} if the export does not commit; a killed JVM cannot, and its temp is
    * left for an operator (sweeping the shared prefix could delete an in-flight export's staged file).
    */
@@ -110,7 +112,18 @@ public abstract class AbstractExporterFormat {
     final Path directory = parent != null ? parent.toPath() : Path.of(".");
     while (true) {
       try {
-        return Files.createFile(directory.resolve(".arcadedb-export-" + UUID.randomUUID() + ".tmp")).toFile();
+        final File temp = Files.createFile(directory.resolve(".arcadedb-export-" + UUID.randomUUID() + ".tmp")).toFile();
+        if (settings.overwriteFile) {
+          try {
+            // BEFORE ANY WRITING: THE TEMP HOLDS A DATABASE DUMP WHILE IT FILLS, SO IT MUST NOT BE READABLE
+            // WIDER THAN THE EXPORT IT WILL REPLACE (THE COMMIT COPIES THE PERMISSIONS AGAIN)
+            preserveExistingTargetPermissions(temp, exportFile.toPath());
+          } catch (final IOException e) {
+            deleteTempExportFile(temp);
+            throw e;
+          }
+        }
+        return temp;
       } catch (final FileAlreadyExistsException e) {
         // A UUID COLLISED WITH A STALE TEMPORARY FROM A CRASHED EXPORT: PICK ANOTHER NAME AND TRY AGAIN.
       }
@@ -192,8 +205,10 @@ public abstract class AbstractExporterFormat {
 
   /**
    * Copies an existing target's POSIX permissions onto the temp an overwrite publishes over it, so the
-   * overwrite keeps them, as truncating in place did. Non-regular targets and filesystems without a POSIX
-   * view keep the temp's own permissions.
+   * overwrite keeps them, as truncating in place did. Mode bits only: extended ACLs have no standard NIO view
+   * on Linux ({@code AclFileAttributeView} is unavailable there), so named ACL entries of the previous export
+   * are not carried over by the rename. Non-regular targets and filesystems without a POSIX view keep the
+   * temp's own permissions.
    */
   private void preserveExistingTargetPermissions(final File tempFile, final Path target) throws IOException {
     if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))

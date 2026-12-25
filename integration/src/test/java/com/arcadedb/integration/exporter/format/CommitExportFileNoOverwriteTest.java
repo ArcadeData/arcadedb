@@ -22,6 +22,7 @@ import com.arcadedb.integration.exporter.ExportException;
 import com.arcadedb.integration.exporter.ExporterContext;
 import com.arcadedb.integration.exporter.ExporterSettings;
 import com.arcadedb.integration.importer.ConsoleLogger;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,6 +32,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -165,6 +170,31 @@ class CommitExportFileNoOverwriteTest {
       assertThat(Files.readString(target.toPath(), StandardCharsets.UTF_8))
           .as("the existing target after a refused fallback commit").isEqualTo("previous-export");
       assertThat(temp).as("the staged temp the caller must clean up after a refused commit").exists();
+    } finally {
+      exporter.deleteTempExportFile(temp);
+    }
+  }
+
+  /**
+   * When overwriting, the staged temp must carry the existing target's permissions from the moment it is
+   * created, not only from the commit: until then the writer fills it with a database dump, and a temp created
+   * with umask permissions (0644 at umask 022) would let other local users read that dump while the export
+   * runs, even when the previous export was deliberately restricted (issue #15976 review).
+   */
+  @Test
+  void stagedTempGetsExistingTargetPermissionsAtCreationWhenOverwriting() throws Exception {
+    Assumptions.assumeTrue(Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null);
+    final TestExporter exporter = new TestExporter(true);
+    final File target = directory.resolve("export.jsonl.tgz").toFile();
+    Files.writeString(target.toPath(), "previous-export", StandardCharsets.UTF_8);
+    final Set<PosixFilePermission> restricted = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+        PosixFilePermission.GROUP_READ);
+    Files.setPosixFilePermissions(target.toPath(), restricted);
+
+    final File temp = exporter.createTempExportFile(target);
+    try {
+      assertThat(Files.getPosixFilePermissions(temp.toPath()))
+          .as("permissions of the staged temp before anything is written to it").isEqualTo(restricted);
     } finally {
       exporter.deleteTempExportFile(temp);
     }
