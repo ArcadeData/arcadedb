@@ -202,6 +202,10 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan(baseline);
       simple(out, in, "ROLLBACK");
       assertReleased();
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1);
+      assertRefused(simple(out, in, "SELECT out('HeldLink') AS neighbours FROM HeldHub"));
+      assertReleased();
     });
   }
 
@@ -359,6 +363,10 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       assertThat(errorField(simple(out, in, "SELECT FROM Large"), 'C')).isEqualTo("40001");
       assertThat(errorField(simple(out, in, "UPDATE Large SET touched = true RETURN AFTER"), 'C')).isEqualTo("54000");
       assertThat(touched()).isEqualTo(1);
+
+      assertThat(errorField(simple(out, in, "COPY (SELECT FROM Large) TO STDOUT"), 'C')).isEqualTo("40001");
+      assertThat(errorField(simple(out, in, "COPY (UPDATE Large SET touched = false RETURN AFTER) TO STDOUT"), 'C')).isEqualTo("54000");
+      assertThat(touched()).isZero();
       assertStillServing(out, in);
     }));
   }

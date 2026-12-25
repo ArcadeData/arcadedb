@@ -301,6 +301,8 @@ public class PostgresNetworkExecutor extends Thread {
   // same portal name re-bound without a new Parse) never share mutable per-execution state. `portals` above
   // holds only the independent, already-bound portals that describeCommand('P')/executeCommand() operate on.
   private final Map<String, PostgresPortal> preparedStatements    = new HashMap<>();
+  // The statement of the current simple query, once the engine ran it in a transaction of its own; null until then
+  private String                            committedStatement;
   // What this connection holds on the heap: its prepared statements, its portals, the rows read ahead of the client
   private final PostgresSessionHeap         heap                  = new PostgresSessionHeap();
   // Assigned in the constructor from the SERVER's configuration, not at field initialisation off the
@@ -1629,8 +1631,7 @@ public class PostgresNetworkExecutor extends Thread {
     QueryAdmissionGate.Ticket admission = null;
     // The registry entry a CancelRequest stops, over the same window as the slot (issue #9689)
     RunningStatement statement = null;
-    // True once the engine ran the statement in a transaction of its own
-    boolean committed = false;
+    committedStatement = null;
     // What the rows held until they are written are charged
     final PostgresSessionHeap.Charge rowsCharge = heap.newCharge(ROWS_OPERATION);
     try {
@@ -1783,7 +1784,7 @@ public class PostgresNetworkExecutor extends Thread {
               statement = startStatement(query.language, query.query);
             }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
-            committed = !database.isTransactionActive();
+            noteCommitted(query.query);
           }
         }
       }
@@ -1830,7 +1831,7 @@ public class PostgresNetworkExecutor extends Thread {
       failSimpleQuery(e.getMessage(), e.sqlState);
     } catch (final Exception e) {
       String sqlState = sqlStateFor(e);
-      if (committed && SQLSTATE_SERIALIZATION_FAILURE.equals(sqlState) && !isReadOnly(query.language, query.query))
+      if (committedStatement != null && SQLSTATE_SERIALIZATION_FAILURE.equals(sqlState) && !isReadOnly(query.language, committedStatement))
         // The write is applied and only its answer was refused: a driver must not run it again
         sqlState = SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
       failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
@@ -1963,12 +1964,26 @@ public class PostgresNetworkExecutor extends Thread {
    * Reads what a row only refers to so far, the content of a record an edge leads to or the elements of a lazy multi-value: its
    * columns and its encoding read them anyway, and the row is sized with them.
    */
-  private static void loadRecords(final Result row) {
+  private void loadRecords(final Result row) {
     if (row.isElement())
       loadRecord(row.getElement().orElse(null));
     else
       for (final String name : row.getPropertyNames())
-        loadRecord(propertyOf(row, name));
+        loadRecord(loadMultiValue(row, name));
+  }
+
+  /** The value of a property, the elements of a lazy multi-value charged one by one while they are read: the row is sized after. */
+  private Object loadMultiValue(final Result row, final String name) {
+    final Object value = row.getProperty(name);
+    if (value instanceof Collection || !(value instanceof Iterable || value instanceof Iterator))
+      return value;
+    try (final PostgresSessionHeap.Charge charge = heap.newCharge(ROWS_OPERATION)) {
+      final Object list = PostgresType.materializeLazyMultiValue(value,
+          element -> charge.add(HeapEstimator.REFERENCE_BYTES + HeapEstimator.estimate(element)));
+      if (row instanceof ResultInternal internal)
+        internal.setProperty(name, list);
+      return list;
+    }
   }
 
   private static void loadRecord(final Object value) {
@@ -3726,6 +3741,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
     } else
       resultSet = database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters);
+    noteCommitted(queryText);
 
     // From here to the end the result set is owned by this method and closed on every exit - a refusal below, a
     // failure while streaming - and NOT closed twice: browseAndCacheBoundedResultSet closes what it materializes.
@@ -6331,6 +6347,12 @@ public class PostgresNetworkExecutor extends Thread {
   private void setErrorInTx() {
     if (explicitTransactionStarted)
       errorInTransaction = true;
+  }
+
+  /** The engine ran the statement of a simple query: with no transaction open, what it wrote is already committed. */
+  private void noteCommitted(final String text) {
+    if (!database.isTransactionActive())
+      committedStatement = text;
   }
 
   /** Whether the engine can tell that a statement writes nothing. */

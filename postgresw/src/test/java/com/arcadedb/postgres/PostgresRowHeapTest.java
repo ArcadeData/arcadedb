@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.json.JSONArray;
@@ -32,8 +33,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -87,6 +90,10 @@ class PostgresRowHeapTest {
     assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, large, heap));
     assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, new BigDecimal("1E-1000000000"), heap));
     assertRefused(heap -> PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, List.of(large), heap));
+    // the digits count too: 2,000 of them after 99,998,001 zeros
+    final BigDecimal digits = new BigDecimal(new BigInteger("7".repeat(2_000)), 100_000_001);
+    assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, digits, heap));
+    assertRefused(heap -> PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, List.of(digits), heap));
 
     try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
       final BigDecimal ordinary = new BigDecimal("1E+2000");
@@ -171,6 +178,30 @@ class PostgresRowHeapTest {
       assertThat(binary.getInt()).isEqualTo(20 + 2 * 8);
     }
     assertThat(session.getUsedBytes()).as("a small row never reaches the tracker").isZero();
+  }
+
+  @Test
+  void aLazyMultiValueIsNotReadPastTheBudget() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(2);
+    final int[] read = new int[1];
+    final Iterator<Object> endless = new Iterator<>() {
+      @Override
+      public boolean hasNext() {
+        return true;
+      }
+
+      @Override
+      public Object next() {
+        ++read[0];
+        return "x".repeat(1000);
+      }
+    };
+    try (final PostgresSessionHeap.Charge charge = session.newCharge("test")) {
+      assertThatThrownBy(() -> PostgresType.materializeLazyMultiValue(endless, element -> charge.add(HeapEstimator.estimate(element))))
+          .isInstanceOf(HeapLimitExceededException.class);
+    }
+    assertThat(read[0]).isLessThan(10_000);
+    assertThat(session.getUsedBytes()).isZero();
   }
 
   @Test

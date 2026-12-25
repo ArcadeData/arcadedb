@@ -75,6 +75,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -1013,6 +1014,13 @@ public enum PostgresType {
    * column announced as json. An {@link Iterator} is walked once: the caller keeps the list rather than the iterator.
    */
   public static Object materializeLazyMultiValue(final Object value) {
+    return materializeLazyMultiValue(value, null);
+  }
+
+  /**
+   * @param elements receives each element as it is read, and throws to stop reading them; {@code null} for none
+   */
+  static Object materializeLazyMultiValue(final Object value, final Consumer<Object> elements) {
     final Iterator<?> iterator;
     if (value instanceof Collection<?>)
       return value;
@@ -1024,8 +1032,12 @@ public enum PostgresType {
       return value;
 
     final List<Object> list = new ArrayList<>();
-    while (iterator.hasNext())
-      list.add(iterator.next());
+    while (iterator.hasNext()) {
+      final Object element = iterator.next();
+      if (elements != null)
+        elements.accept(element);
+      list.add(element);
+    }
     return list;
   }
 
@@ -1171,7 +1183,7 @@ public enum PostgresType {
     } else if (value instanceof BigDecimal bd) {
       // BigDecimal.toString() switches to scientific notation outside a small exponent range (e.g. "1E+10"),
       // which is not a NUMERIC text value PostgreSQL itself would ever emit or a client would expect to parse.
-      serializedValue = toPlainText(bd, heap);
+      serializedValue = toPlainText(bd, false, heap);
     } else if (value instanceof Date date && pgType == DATE) {
       // DATE (OID 1082) expects "YYYY-MM-DD" in text format
       serializedValue = date.toInstant().atZone(ZoneOffset.UTC).format(DateTimeFormatter.ISO_LOCAL_DATE);
@@ -1582,7 +1594,7 @@ public enum PostgresType {
         sb.append(((Number) element).doubleValue());
       } else if (element instanceof BigDecimal bd) {
         // as the scalar is written: toString() switches to scientific notation, which a numeric[] element is never written in
-        sb.append(toPlainText(bd, heap));
+        sb.append(toPlainText(bd, true, heap));
       } else if (element instanceof Boolean b && pgType == ARRAY_BOOLEAN) {
         // PostgreSQL writes a bool[] as {t,f}, as the scalar is written: a client that reads the element by its first character
         // (lib/pq's BoolArray wants exactly one) refuses "true" (issue #12994)
@@ -1677,7 +1689,7 @@ public enum PostgresType {
   }
 
   /** {@link BigDecimal#toPlainString()}, whose length follows the exponent and not the digits the number holds. */
-  private static String toPlainText(final BigDecimal value, final PostgresRowHeap heap) {
+  private static String toPlainText(final BigDecimal value, final boolean digitsCounted, final PostgresRowHeap heap) {
     final long scale = value.scale();
     final long zeros;
     if (scale < 0)
@@ -1685,10 +1697,9 @@ public enum PostgresType {
       zeros = value.signum() == 0 ? 0L : -scale;
     else
       zeros = scale - value.precision() + 1;
-    // the digits are counted with the value
     if (zeros > MAX_UNCOUNTED_ZEROS) {
       heap.beginValue();
-      heap.text(zeros);
+      heap.text(digitsCounted ? zeros : zeros + value.precision());
       heap.endValue();
     }
     return value.toPlainString();
