@@ -32,8 +32,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
@@ -84,6 +87,72 @@ public abstract class AbstractExporterFormat {
     } catch (final IOException | RuntimeException e) {
       fileOut.close();
       throw e;
+    }
+  }
+
+  /**
+   * Creates the temporary file an export writes to, in the same directory as {@code exportFile} (issue #15976).
+   * <p>
+   * The export is written there first and renamed onto {@code exportFile} only once it is complete
+   * ({@link #commitExportFile(File, File)}): a database export is long, and writing straight to the target meant
+   * a failure half way through (a user without {@code readRecord} on a type, say) left the half-written archive
+   * in {@code exports/} under the requested name - blocking the next export to that name, and, with
+   * {@code overwriteFile} set, having already truncated the previous good export. The temporary lives beside the
+   * target so the commit is a rename on one filesystem, never a copy; its name comes from
+   * {@link Files#createTempFile}, so two exports claiming different targets in one directory, or one export
+   * retried after a crash, never share it. It never ends with {@link #LOCK_SUFFIX}, so claiming it can never be
+   * mistaken for a lock (see {@link #claimExportFile(File)}).
+   * <p>
+   * Delete it with {@link #deleteTempExportFile(File)} when the export does not commit: a leftover temporary is
+   * not a valid archive under any name, and leaving one behind on every failure would fill the exports directory
+   * with anonymous partial files.
+   */
+  protected final File createTempExportFile(final File exportFile) throws IOException {
+    final File parent = exportFile.getParentFile();
+    final Path directory = parent != null ? parent.toPath() : Path.of(".");
+    return Files.createTempFile(directory, exportFile.getName() + ".", ".tmp").toFile();
+  }
+
+  /**
+   * Renames a completed temporary export ({@link #createTempExportFile(File)}) onto its target, atomically where
+   * the filesystem allows it (issue #15976). With {@code overwriteFile} the rename replaces a previous export;
+   * without it the rename refuses to replace anything, so a file that appeared at the target while this export
+   * ran is never silently taken over - the same refusal {@link #refuseExistingTarget(File)} makes under the
+   * claim, re-applied at the one moment it can still be honoured. Call only after the writer over the temporary
+   * has been closed (gzip flushed): renaming a still-open file is what the pre-#15976 code effectively published.
+   */
+  protected final void commitExportFile(final File tempFile, final File exportFile) throws IOException {
+    final Path target = exportFile.toPath();
+    try {
+      if (settings.overwriteFile)
+        Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      else
+        Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE);
+    } catch (final AtomicMoveNotSupportedException e) {
+      // SAME DIRECTORY, SO A PLAIN MOVE IS THE SAME RENAME: only the atomicity guarantee is given up, and only on
+      // a filesystem that does not offer it even for one directory.
+      if (settings.overwriteFile)
+        Files.move(tempFile.toPath(), target, StandardCopyOption.REPLACE_EXISTING);
+      else
+        Files.move(tempFile.toPath(), target);
+    }
+  }
+
+  /**
+   * Deletes the temporary file of an export that did not commit (issue #15976), and logs - never throws - when it
+   * cannot, for the same reason {@link #releaseExportFile(File)} logs a failed lock delete: the caller is already
+   * on a failure path (or in a {@code finally}), and a leftover temporary a human must remove is worth a log line
+   * naming it, not a second exception masking the first. A {@code null} file (the temporary was never created, its
+   * creation having failed before the caller's {@code try}) is a no-op.
+   */
+  protected final void deleteTempExportFile(final File tempFile) {
+    if (tempFile == null)
+      return;
+    try {
+      Files.deleteIfExists(tempFile.toPath());
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not delete the incomplete export temp file '%s': it is a partial archive and should be removed", null, tempFile);
     }
   }
 
