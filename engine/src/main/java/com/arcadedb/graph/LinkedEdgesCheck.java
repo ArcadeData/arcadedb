@@ -49,7 +49,7 @@ import java.util.function.Supplier;
  * as not checked, and left alone. The same holds for one that fails while it is read: the scans take an exception for a damage of the local
  * record, and a fix would delete it.
  */
-public final class LinkedEdgesCheck {
+final class LinkedEdgesCheck {
   /** @param cache answers whether the vertices of {@code other} have a pointer, reading each list once */
   private record Side(DatabaseInternal other, AdjacencyProbeCache cache) {
   }
@@ -68,7 +68,7 @@ public final class LinkedEdgesCheck {
   private       long                 repaired;
 
   /** @param warnings gets the findings, one line each */
-  public LinkedEdgesCheck(final DatabaseInternal database, final boolean fix, final Consumer<String> warnings) {
+  LinkedEdgesCheck(final DatabaseInternal database, final boolean fix, final Consumer<String> warnings) {
     this.database = database;
     this.fix = fix;
     // ONE TAKES ABOUT THREE TIMES THE MEMORY OF AN ORPHAN EDGE OF THAT BUDGET
@@ -143,7 +143,7 @@ public final class LinkedEdgesCheck {
   }
 
   /** To be called once the scans, and their repairs, are over. */
-  public void finish() {
+  void finish() {
     for (final Side side : sides.values())
       // THE LISTS ARE READ AGAIN BELOW, AS THEY ARE NOW
       side.cache.clear();
@@ -247,23 +247,23 @@ public final class LinkedEdgesCheck {
   }
 
   /** The edges, and the pointers to edges, that were looked at from both sides. */
-  public long getChecked() {
+  long getChecked() {
     return checked;
   }
 
   /** The ones whose other side could not be read. */
-  public long getUnchecked() {
+  long getUnchecked() {
     long total = 0;
     for (final long count : unchecked.values())
       total += count;
     return total;
   }
 
-  public long getBroken() {
+  long getBroken() {
     return broken + left;
   }
 
-  public long getRepaired() {
+  long getRepaired() {
     return repaired;
   }
 }

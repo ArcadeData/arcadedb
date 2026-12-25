@@ -95,10 +95,27 @@ public class GraphDatabaseChecker {
   /** Null when the database has no links (#15819). */
   private LinkedEdgesCheck linkedEdges;
 
-  /** @param linkedEdges gets the edges into the linked databases, and the pointers to theirs, the scans meet. Null for none */
-  public GraphDatabaseChecker setLinkedEdges(final LinkedEdgesCheck linkedEdges) {
-    this.linkedEdges = linkedEdges;
+  /** Makes the scans collect the edges between this database and its linked ones, for {@link #finishLinkedEdges()}. */
+  public GraphDatabaseChecker collectLinkedEdges(final boolean fix, final Consumer<String> warnings) {
+    linkedEdges = new LinkedEdgesCheck(database, fix, warnings);
     return this;
+  }
+
+  /** @param collector the checker that collects for all the scans of a run, null for none */
+  public GraphDatabaseChecker setLinkedEdgesCollector(final GraphDatabaseChecker collector) {
+    linkedEdges = collector != null ? collector.linkedEdges : null;
+    return this;
+  }
+
+  /**
+   * To be called on the collector once the scans, and their repairs, are over: compares the edges that did not match again, and repairs them.
+   *
+   * @return the counters for the result of the check
+   */
+  public Map<String, Long> finishLinkedEdges() {
+    linkedEdges.finish();
+    return Map.of("linkedEdgesChecked", linkedEdges.getChecked(), "linkedEdgesNotChecked", linkedEdges.getUnchecked(), "brokenLinkedEdges",
+        linkedEdges.getBroken(), "repairedLinkedEdges", linkedEdges.getRepaired());
   }
 
   public GraphDatabaseChecker(DatabaseInternal database) {

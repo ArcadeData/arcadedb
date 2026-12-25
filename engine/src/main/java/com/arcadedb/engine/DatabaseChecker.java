@@ -35,7 +35,6 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.GraphDatabaseChecker;
-import com.arcadedb.graph.LinkedEdgesCheck;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -177,7 +176,7 @@ public class DatabaseChecker {
   private int              lastReportedPct;
 
   /** Null when the database has no links (#15819). */
-  private LinkedEdgesCheck linkedEdges;
+  private GraphDatabaseChecker linkedEdges;
 
   /**
    * Builds a checker on the database's current wrapper, NOT on the instance passed in: the checker commits its fixes,
@@ -414,7 +413,7 @@ public class DatabaseChecker {
 
     final Set<Index> corruptMetadataIndexes;
 
-    linkedEdges = DatabaseLinks.hasLinks(database) ? new LinkedEdgesCheck(database, fix, this::addWarning) : null;
+    linkedEdges = DatabaseLinks.hasLinks(database) ? new GraphDatabaseChecker(database).collectLinkedEdges(fix, this::addWarning) : null;
 
     if (recordScope) {
       // #5680: RECORD scope - visit the listed records only. The database-wide passes (buckets, external
@@ -1348,7 +1347,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database).setLinkedEdges(linkedEdges)
+      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking records of '" + type.getName() + "'", currentStep, totalSteps);
 
       final Map<String, Object> stats;
@@ -1464,11 +1463,7 @@ public class DatabaseChecker {
   private void finishLinkedEdges() {
     if (linkedEdges == null)
       return;
-    linkedEdges.finish();
-    result.put("linkedEdgesChecked", linkedEdges.getChecked());
-    result.put("linkedEdgesNotChecked", linkedEdges.getUnchecked());
-    result.put("brokenLinkedEdges", linkedEdges.getBroken());
-    result.put("repairedLinkedEdges", linkedEdges.getRepaired());
+    result.putAll(linkedEdges.finishLinkedEdges());
     linkedEdges = null;
   }
 
@@ -1481,7 +1476,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdges(linkedEdges)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking edges '" + type.getName() + "'", currentStep, totalSteps)
           .checkEdges(type.getName(), null, fix, deleteOrphanEdgeRecords, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
@@ -1507,7 +1502,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdges(linkedEdges)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdgesCollector(linkedEdges)
           .setProgress(progressCallback, "Checking vertices '" + type.getName() + "'", currentStep, totalSteps)
           .checkVertices(type.getName(), fix, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
