@@ -27,8 +27,11 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -740,6 +743,193 @@ class DecimalDoubleBoundTest extends TestHelper {
       assertThat(ids(type, "l CONTAINSANY [0.3, 0.5]")).as(type).containsExactly(1, 2, 4, 7);
       assertThat(ids(type, "l CONTAINSALL [0.3, 8]")).as(type).containsExactly(1, 2, 7);
     }
+  }
+
+  // Regression: #15882
+  @Test
+  void anOrderedIndexByItemFindsEveryDecimalItemADoubleEquals() {
+    for (final String type : new String[] { "LN", "LI" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".l LIST OF DECIMAL");
+    }
+    database.command("sql", "CREATE INDEX ON LI (l BY ITEM) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final String type : new String[] { "LN", "LI" }) {
+        for (int i = 0; i < DECIMALS.length; i++)
+          // the first item is the same everywhere, so that a record has more than one entry
+          database.newVertex(type).set("id", i + 1, "l", List.of(new BigDecimal("8"), DECIMALS[i])).save();
+        // two entries of one record in the range read around 0.3
+        database.newVertex(type).set("id", 10, "l", List.of(new BigDecimal("0.3"), new BigDecimal("0.30000000000000001"))).save();
+      }
+    });
+    assertThat(sqlProfile("SELECT id FROM LI WHERE l CONTAINS ?", 0.3d)).contains("FETCH FROM INDEX");
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String type : new String[] { "LN", "LI" }) {
+        softly.assertThat(ids(type, "l CONTAINS 0.3")).as(type).containsExactly(1, 2, 7, 10);
+        softly.assertThat(ids(type, "l CONTAINS ?", 0.3d)).as(type + " parameter").containsExactly(1, 2, 7, 10);
+        softly.assertThat(ids(type, "l CONTAINS ?", 0.1f)).as(type + " float").containsExactly(5, 6);
+        softly.assertThat(ids(type, "l CONTAINS ?", new BigDecimal("0.3"))).as(type + " decimal").containsExactly(2, 10);
+        softly.assertThat(ids(type, "l CONTAINS 0.7")).as(type + " none").isEmpty();
+        softly.assertThat(ids(type, "l CONTAINSANY [0.3, 0.5]")).as(type + " any").containsExactly(1, 2, 4, 7, 10);
+        softly.assertThat(ids(type, "l CONTAINSANY ?", List.of(0.3d, Math.nextUp(0.3d)))).as(type + " neighbours").containsExactly(1, 2, 7, 9, 10);
+        softly.assertThat(ids(type, "l CONTAINSANY ?", List.of(0.3d, new BigDecimal("0.3")))).as(type + " mixed").containsExactly(1, 2, 7, 10);
+        softly.assertThat(ids(type, "l CONTAINSALL [0.3, 8]")).as(type + " all").containsExactly(1, 2, 7);
+      }
+      softly.assertThat(ids("LI", "l = ?", 0.3d)).as("the whole list").isEqualTo(ids("LN", "l = ?", 0.3d));
+      // a range on the index is one on its items: a decimal equal to 0.3 is neither above nor below it
+      softly.assertThat(ids("LI", "l < ?", 0.3d)).as("<").containsExactly(3, 5, 6, 8);
+      softly.assertThat(ids("LI", "l <= ?", 0.3d)).as("<=").containsExactly(1, 2, 3, 5, 6, 7, 8, 10);
+      softly.assertThat(ids("LI", "l > 0.1 AND l < ?", 0.3d)).as("two sides").containsExactly(3, 6, 8);
+    });
+    database.transaction(() -> {
+      assertThat(affected("UPDATE LI SET hit = true WHERE l CONTAINS 0.3")).isEqualTo(4);
+      assertThat(affected("DELETE FROM LI WHERE l CONTAINS 0.3")).isEqualTo(4);
+    });
+  }
+
+  // Regression: #15882
+  @Test
+  void anOrderedIndexByValueFindsEveryDecimalADoubleEquals() {
+    for (final String type : new String[] { "VN", "VI" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".v MAP OF DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+    }
+    database.command("sql", "CREATE INDEX ON VI (v BY VALUE) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON VI (m, v BY KEY) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final String type : new String[] { "VN", "VI" })
+        for (int i = 0; i < DECIMALS.length; i++)
+          database.newVertex(type).set("id", i + 1, "m", DECIMALS[i], "v", Map.of("a", DECIMALS[i], i % 2 == 0 ? "b" : "c", new BigDecimal("8")))
+              .save();
+    });
+    assertThat(sqlProfile("SELECT id FROM VI WHERE v CONTAINSVALUE ?", 0.3d)).contains("FETCH FROM INDEX");
+    assertThat(sqlProfile("SELECT id FROM VI WHERE m = ? AND v CONTAINSKEY 'b'", 0.3d)).contains("FETCH FROM INDEX");
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String type : new String[] { "VN", "VI" }) {
+        softly.assertThat(ids(type, "v CONTAINSVALUE 0.3")).as(type).containsExactly(1, 2, 7);
+        softly.assertThat(ids(type, "v CONTAINSVALUE ?", new BigDecimal("0.3"))).as(type + " decimal").containsExactly(2);
+        // the entries of the other key lie in the range read around 0.3
+        softly.assertThat(ids(type, "m = ? AND v CONTAINSKEY 'b'", 0.3d)).as(type + " key").containsExactly(1, 7);
+        softly.assertThat(ids(type, "m = ? AND v CONTAINSKEY 'c'", 0.3d)).as(type + " other key").containsExactly(2);
+      }
+    });
+  }
+
+  // Regression: #15882
+  @Test
+  void anOrderedCompositeIndexWithACaseInsensitivePropertyAnswersAsTheScanDoes() {
+    // the same collation on the unindexed type: the index is the only difference
+    for (final String type : new String[] { "KN", "KMS", "KSM", "KSD" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".s STRING");
+      database.command("sql", "CREATE PROPERTY " + type + ".t DATETIME");
+    }
+    database.command("sql", "CREATE INDEX ON KMS (m, s COLLATE CI) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON KSM (s COLLATE CI, m) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON KSD (s COLLATE CI, t) NOTUNIQUE");
+    final String[] texts = { "abc", "xyz", "ABC" };
+    database.transaction(() -> {
+      for (final String type : new String[] { "KN", "KMS", "KSM", "KSD" })
+        for (int i = 0; i < DECIMALS.length * texts.length; i++)
+          database.newVertex(type).set("id", i, "m", DECIMALS[i % DECIMALS.length], "s", texts[i / DECIMALS.length], "t",
+              LocalDateTime.of(2024, 1, 1 + i, 0, 0)).save();
+    });
+    for (final String type : new String[] { "KMS", "KSM" })
+      assertThat(sqlProfile("SELECT id FROM " + type + " WHERE m = ? AND s.toLowerCase() = 'abc'", 0.3d)).contains("FETCH FROM INDEX");
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String type : new String[] { "KN", "KMS", "KSM" })
+        softly.assertThat(ids(type, "m = ? AND s.toLowerCase() = 'abc'", 0.3d)).as(type).containsExactly(0, 1, 6, 18, 19, 24);
+      for (final String type : new String[] { "KMS", "KSM" })
+        for (final Object bound : new Object[] { 0.3d, 0.1f, new BigDecimal("0.3") })
+          for (final String where : new String[] { "m = ? AND s.toLowerCase() = 'abc'", "m = ? AND s.toLowerCase() = 'xyz'",
+              "m = ? AND s.toLowerCase() > 'abc'", "m = ? AND s.toLowerCase() <= 'abc'", "m > ? AND s.toLowerCase() = 'abc'",
+              "m <= ? AND s.toLowerCase() = 'abc'", "m BETWEEN 0.1 AND ? AND s.toLowerCase() = 'abc'",
+              "m IN [0.3, 0.5, ?] AND s.toLowerCase() = 'abc'", "m = ? AND s.toLowerCase() IN ['abc', 'xyz']" })
+            softly.assertThat(ids(type, where, bound)).as(type + " " + where + " " + bound).isEqualTo(ids("KN", where, bound));
+      // a numeric string bound of the DATETIME is checked on the entries too
+      final String day10 = Long.toString(Date.from(LocalDateTime.of(2024, 1, 10, 0, 0).toInstant(ZoneOffset.UTC)).getTime());
+      for (final String where : new String[] { "s.toLowerCase() = 'abc' AND t > ?", "s.toLowerCase() = 'abc' AND t <= ?" })
+        softly.assertThat(ids("KSD", where, day10)).as(where).isEqualTo(ids("KN", where, day10)).isNotEmpty();
+      // the index folds the bound too, on the seek and on the check of its entries
+      softly.assertThat(ids("KMS", "m = ? AND s = 'ABC'", 0.3d)).as("folded, DECIMAL first").isEqualTo(ids("KSM", "s = 'ABC' AND m = ?", 0.3d));
+      softly.assertThat(ids("KMS", "m = ? AND s = 'ABC'", 0.3d)).as("folded").containsAll(ids("KMS", "m = ? AND s = 'ABC'", new BigDecimal("0.3")))
+          .contains(18, 24);
+      softly.assertThat(ids("KSD", "s = 'ABC' AND t > ?", day10)).as("folded, DATETIME")
+          .isEqualTo(ids("KSD", "s = 'ABC' AND t > ?", LocalDateTime.of(2024, 1, 10, 0, 0))).isNotEmpty();
+    });
+  }
+
+  // Regression: #15882
+  @Test
+  void theEntriesOfTheRunningTransactionAreCheckedAsTheCommittedOnes() {
+    database.command("sql", "CREATE VERTEX TYPE U");
+    database.command("sql", "CREATE PROPERTY U.l LIST OF DECIMAL");
+    database.command("sql", "CREATE PROPERTY U.s STRING");
+    database.command("sql", "CREATE INDEX ON U (l BY ITEM, s COLLATE CI) NOTUNIQUE");
+    database.transaction(() -> {
+      database.newVertex("U").set("id", 1, "l", List.of(new BigDecimal("0.30000000000000001")), "s", "ABC").save();
+      database.newVertex("U").set("id", 2, "l", List.of(new BigDecimal("0.3")), "s", "xyz").save();
+      assertThat(ids("U", "l CONTAINS 0.3 AND s.toLowerCase() = 'abc'")).containsExactly(1);
+      database.newVertex("U").set("id", 3, "l", List.of(new BigDecimal("0.3")), "s", "Abc").save();
+      assertThat(ids("U", "l CONTAINS 0.3 AND s.toLowerCase() = 'abc'")).containsExactly(1, 3);
+    });
+    assertThat(ids("U", "l CONTAINS 0.3 AND s.toLowerCase() = 'abc'")).containsExactly(1, 3);
+  }
+
+  // Regression: #15882
+  @Test
+  void anOrderedCompositeIndexByItemChecksEverySlot() {
+    for (final String type : new String[] { "PN", "PI" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".l LIST OF DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".j INTEGER");
+    }
+    database.command("sql", "CREATE INDEX ON PI (l BY ITEM, j) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final String type : new String[] { "PN", "PI" })
+        for (int i = 0; i < DECIMALS.length * 2; i++)
+          database.newVertex(type).set("id", i, "l", List.of(DECIMALS[i % DECIMALS.length], new BigDecimal("8")), "j", i % 3).save();
+    });
+    assertThat(sqlProfile("SELECT id FROM PI WHERE l CONTAINS ? AND j = 1", 0.3d)).contains("FETCH FROM INDEX");
+    SoftAssertions.assertSoftly(softly -> {
+      softly.assertThat(ids("PN", "l CONTAINS 0.3 AND j = 1")).containsExactly(1, 10);
+      for (final Object bound : new Object[] { 0.3d, new BigDecimal("0.3") })
+        for (final String where : new String[] { "l CONTAINS ?", "l CONTAINS ? AND j = 1", "l CONTAINS ? AND j > 0", "l CONTAINS ? AND j < 2",
+            "l CONTAINS ? AND j BETWEEN 1 AND 2", "l CONTAINS ? AND j IN [0, 1]", "l CONTAINS ? AND j > 0.5 AND j < 1.5" })
+          softly.assertThat(ids("PI", where, bound)).as(where + " " + bound).isEqualTo(ids("PN", where, bound));
+    });
+  }
+
+  // Regression: #15882
+  @Test
+  void anIndexByItemOfDoublesAnswersForTheBoundNotForTheKeyItRoundsTo() {
+    for (final String type : new String[] { "DN", "DI", "DH" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".l LIST OF DOUBLE");
+    }
+    database.command("sql", "CREATE INDEX ON DI (l BY ITEM) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON DH (l BY ITEM) NOTUNIQUE_HASH");
+    database.transaction(() -> {
+      for (final String type : new String[] { "DN", "DI", "DH" }) {
+        database.newVertex(type).set("id", 1, "l", List.of(0.3d, 8d)).save();
+        database.newVertex(type).set("id", 2, "l", List.of(0.5d, 9007199254740992d)).save();
+      }
+    });
+    // both narrow to 0.3: "=" calls the one of 17 digits equal to it, not the longer one. 2^53 + 1 is no double
+    final BigDecimal equal = new BigDecimal("0.30000000000000001");
+    final BigDecimal different = new BigDecimal("0.300000000000000010001");
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String type : new String[] { "DN", "DI", "DH" }) {
+        softly.assertThat(ids(type, "l CONTAINS ?", equal)).as(type + " equal").containsExactly(1);
+        softly.assertThat(ids(type, "l CONTAINS ?", different)).as(type + " different").isEmpty();
+        softly.assertThat(ids(type, "l CONTAINSANY ?", List.of(different, equal))).as(type + " any").containsExactly(1);
+        softly.assertThat(ids(type, "l CONTAINSANY ?", List.of(equal, different))).as(type + " any, reversed").containsExactly(1);
+        softly.assertThat(ids(type, "l CONTAINS ?", 9007199254740993L)).as(type + " long").isEmpty();
+        softly.assertThat(ids(type, "l CONTAINS ?", 9007199254740992L)).as(type + " exact long").containsExactly(2);
+      }
+    });
   }
 
   private int affected(final String command, final Object... parameters) {
