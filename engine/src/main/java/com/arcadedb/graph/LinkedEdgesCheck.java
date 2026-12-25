@@ -35,6 +35,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * The part of {@code CHECK DATABASE} on the edges between the database and its linked ones (issue #15819): the edges stored here that end in
@@ -45,7 +46,8 @@ import java.util.function.Consumer;
  * scans are over, and repairs it under the lock the commits over linked databases take.
  * <p>
  * A linked database that is not open, or that the caller may not access, is never read as one that lost its records: its edges are counted
- * as not checked, and left alone.
+ * as not checked, and left alone. The same holds for one that fails while it is read: the scans take an exception for a damage of the local
+ * record, and a fix would delete it.
  */
 public final class LinkedEdgesCheck {
   /** @param cache answers whether the vertices of {@code other} have a pointer, reading each list once */
@@ -88,7 +90,8 @@ public final class LinkedEdgesCheck {
       return;
     final boolean bidirectional = edge.getType() instanceof EdgeType type && type.isBidirectional();
     final CrossEdge crossEdge = new CrossEdge(database, side.other, edge.getIdentity(), localOf(destination), bidirectional);
-    final Boolean intact = LinkedCommit.isPointedBack(crossEdge, (vertex, pointer) -> side.cache.containsEdge(vertex, Vertex.DIRECTION.IN, pointer));
+    final Boolean intact = orUnknown(
+        () -> LinkedCommit.isPointedBack(crossEdge, (vertex, pointer) -> side.cache.containsEdge(vertex, Vertex.DIRECTION.IN, pointer)));
     if (intact == null)
       uncheckedOf(destination);
     else {
@@ -104,13 +107,14 @@ public final class LinkedEdgesCheck {
     if (side == null)
       return;
     final CrossEdge crossEdge = new CrossEdge(side.other, database, localOf(edge), vertex, true);
-    if (!LinkedCommit.canPointBack(crossEdge)) {
+    final Boolean exists = orUnknown(() -> LinkedCommit.canPointBack(crossEdge) ? LinkedCommit.existsEdge(crossEdge) : null);
+    if (exists == null)
       uncheckedOf(edge);
-      return;
+    else {
+      ++checked;
+      if (!exists)
+        suspect(crossEdge);
     }
-    ++checked;
-    if (!LinkedCommit.existsEdge(crossEdge))
-      suspect(crossEdge);
   }
 
   /** Whether the vertex of a linked database a lightweight edge of this one ends in is gone. The edge has no record to check. */
@@ -118,8 +122,13 @@ public final class LinkedEdgesCheck {
     final Side side = sideOf(destination);
     if (side == null)
       return false;
+    final Boolean exists = orUnknown(() -> LinkedCommit.existsVertex(side.other, localOf(destination)));
+    if (exists == null) {
+      uncheckedOf(destination);
+      return false;
+    }
     ++checked;
-    if (LinkedCommit.existsVertex(side.other, localOf(destination)))
+    if (exists)
       return false;
     ++broken;
     if (fix)
@@ -141,7 +150,12 @@ public final class LinkedEdgesCheck {
 
     if (!rebuiltVertices.isEmpty())
       for (final Side side : sides.values())
-        findEdgesInto(side.other);
+        try {
+          findEdgesInto(side.other);
+        } catch (final RuntimeException e) {
+          warnings.accept("the edges of the linked database '" + side.other.getName() + "' could not be read in full (error: "
+              + GraphDatabaseChecker.describe(e) + "): the ones into the vertices whose incoming edges were rebuilt can be missing, run the check again");
+        }
 
     for (final CrossEdge edge : suspects)
       check(edge);
@@ -154,7 +168,14 @@ public final class LinkedEdgesCheck {
   }
 
   private void check(final CrossEdge edge) {
-    final BrokenSide found = LinkedCommit.brokenSideOf(edge);
+    final BrokenSide found;
+    try {
+      found = LinkedCommit.brokenSideOf(edge);
+    } catch (final RuntimeException e) {
+      warnings.accept("edge " + edge.edge() + " of database '" + edge.holder().getName() + "' could not be compared with the vertex " + edge.vertex()
+          + " of database '" + edge.other().getName() + "' (error: " + GraphDatabaseChecker.describe(e) + ")");
+      return;
+    }
     if (found == null)
       return;
     ++broken;
@@ -193,6 +214,14 @@ public final class LinkedEdgesCheck {
           if (rebuiltVertices.contains(vertex))
             suspect(new CrossEdge(holder, database, edge, vertex, true));
         });
+  }
+
+  private static Boolean orUnknown(final Supplier<Boolean> question) {
+    try {
+      return question.get();
+    } catch (final RuntimeException e) {
+      return null;
+    }
   }
 
   private void suspect(final CrossEdge edge) {

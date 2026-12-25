@@ -253,7 +253,7 @@ public final class DatabaseLinks {
           return "the database '" + known.database() + "' is not open";
         if (!canCurrentUserAccess(source, other))
           return "the user may not access its database";
-        return "the database '" + known.database() + "' has no link to this one, or the edges of a vertex there cannot be read";
+        return "the database '" + known.database() + "' has no link to this one, or a record there cannot be read";
       }
     return "the link does not exist";
   }

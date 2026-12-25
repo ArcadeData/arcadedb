@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -146,6 +147,34 @@ class CrossDatabaseLinkCheckTest {
     orders = new DatabaseFactory(ROOT + "/orders").open();
     assertCheck(orders, true, 3, 0, 0, 0);
     assertCheck(products, true, 1, 0, 0, 0);
+  }
+
+  /** A record of the other database that cannot be read is a problem of that database: nothing is deleted here for it. */
+  @ParameterizedTest
+  @ValueSource(strings = { "Contains", "Likes", "Saw" })
+  void anUnreadableRecordOfTheOtherDatabaseDeletesNothingHere(final String type) {
+    connect(type);
+    final BeforeRecordReadListener failing = event -> {
+      throw new IllegalStateException("unreadable");
+    };
+    products.getSchema().getType("Product").getEvents().registerListener(failing);
+    try {
+      assertCheck(orders, true, 0, 1, 0, 0);
+    } finally {
+      products.getSchema().getType("Product").getEvents().unregisterListener(failing);
+    }
+    assertThat(outgoing()).isEqualTo(1);
+    assertCheck(orders, true, 1, 0, 0, 0);
+
+    if (type.equals("Contains")) {
+      orders.getSchema().getType(type).getEvents().registerListener(failing);
+      try {
+        assertCheck(products, true, 0, 1, 0, 0);
+      } finally {
+        orders.getSchema().getType(type).getEvents().unregisterListener(failing);
+      }
+      assertThat(incoming()).isEqualTo(1);
+    }
   }
 
   @Test
