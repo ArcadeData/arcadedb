@@ -25,7 +25,9 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.OrderByClause;
+import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.DistinctSemiJoin;
@@ -33,9 +35,11 @@ import com.arcadedb.query.opencypher.executor.operators.ExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.ExpandToDistinctEnds;
 import com.arcadedb.query.opencypher.executor.operators.FilterOperator;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
+import com.arcadedb.query.opencypher.executor.operators.VarLengthExpand;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -56,7 +60,8 @@ import java.util.Set;
  *   <li>every function anywhere in the statement's WHERE, RETURN and ORDER BY is one answering the same for the same
  *   arguments, and none of them holds a pattern or a subquery: those could tell two copies of a row apart.</li>
  * </ul>
- * The plan must be one chain of at least two {@link ExpandAll} hops, under nothing but filters, where every relationship is
+ * The plan must be one chain of at least two {@link ExpandAll} hops, or one fixed-length variable-length pattern
+ * ({@code -[*2]-}) standing for that many anonymous hops, under nothing but filters, where every relationship is
  * anonymous, every intermediate node is anonymous, the far end is named, and no filter reads a name the engine gave to an
  * anonymous node. The anonymous names are then read by nobody but the chain itself.
  *
@@ -85,6 +90,19 @@ final class DistinctEndsRewrite {
       operator = filter.getChild();
     }
 
+    // A fixed-length variable-length pattern is that many anonymous hops written as one operator:
+    // -[*2]- means --()-- when nothing reads the relationship list or the path (issue #15970)
+    if (operator != null && operator.getClass() == VarLengthExpand.class) {
+      final List<ExpandAll> hops = fixedLengthHops((VarLengthExpand) operator);
+      if (hops == null)
+        return root;
+      final ExpandToDistinctEnds distinctEnds = new ExpandToDistinctEnds(hops);
+      if (lowestFilter == null)
+        return distinctEnds;
+      lowestFilter.setChild(distinctEnds);
+      return root;
+    }
+
     final List<ExpandAll> chain = new ArrayList<>();
     while (operator != null && operator.getClass() == ExpandAll.class) {
       chain.addFirst((ExpandAll) operator);
@@ -101,6 +119,62 @@ final class DistinctEndsRewrite {
       return distinctEnds;
     lowestFilter.setChild(distinctEnds);
     return root;
+  }
+
+  /**
+   * The anonymous hops a fixed-length variable-length pattern stands for, or {@code null} when it does not: the length is
+   * fixed at two or more, nothing reads the relationship list or the path, there is no property map or inline
+   * {@code WHERE} to apply at each hop, and the path mode is the default trail, whose relationship uniqueness the hops
+   * enforce between themselves and against the relationships bound before them in the same clause. The far end carries
+   * the pattern's labels; the intermediate nodes are anonymous names nobody reads.
+   */
+  private static List<ExpandAll> fixedLengthHops(final VarLengthExpand walk) {
+    final RelationshipPattern pattern = walk.getRelationshipPattern();
+    final Integer minHops = pattern.getMinHops();
+    final Integer maxHops = pattern.getMaxHops();
+    if (minHops == null || !minHops.equals(maxHops) || minHops < 2 || minHops > 16)
+      return null;
+    if (walk.getSourceVariable() == null || isAnonymous(walk.getTargetVariable()) || walk.getTargetVariable() == null)
+      return null;
+    if (isBound(walk.getRelationshipVariable()) || isBound(walk.getPathVariable()) || isBound(pattern.getVariable()))
+      return null;
+    if (pattern.hasProperties() || pattern.getPropertiesParameterName() != null || pattern.hasWhereExpression())
+      return null;
+    if (walk.getTraversalPathMode() != null && walk.getTraversalPathMode() != PathMode.TRAIL)
+      return null;
+    if (walk.getEdgeTrackingVar() != null && !isAnonymous(walk.getEdgeTrackingVar()))
+      return null;
+
+    final String[] edgeTypes = pattern.hasTypes() ? pattern.getTypes().toArray(new String[0]) : null;
+    final List<ExpandAll> hops = new ArrayList<>(minHops);
+    PhysicalOperator child = walk.getChild();
+    String source = walk.getSourceVariable();
+    for (int i = 0; i < minHops; i++) {
+      final boolean last = i == minHops - 1;
+      final String target = last ? walk.getTargetVariable() : "  fixedLengthHop" + i;
+      final ExpandAll hop = new ExpandAll(child, source, null, target, walk.getTraversalDirection(), edgeTypes,
+          walk.getEstimatedCost(), walk.getEstimatedCardinality());
+      // Every hop must not reuse a relationship bound before the pattern, nor one an earlier hop took
+      final Set<String> preceding = new LinkedHashSet<>();
+      if (walk.getSameClausePrecedingRelVars() != null)
+        preceding.addAll(walk.getSameClausePrecedingRelVars());
+      for (int j = 0; j < i; j++)
+        preceding.add(hops.get(j).getEdgeTrackingVar());
+      if (!preceding.isEmpty())
+        hop.setSameClausePrecedingRelVars(preceding);
+      if (!last)
+        hop.setEdgeTrackingVar("  fixedLengthRel" + i);
+      if (last)
+        hop.setTargetLabels(walk.getTargetLabels());
+      hops.add(hop);
+      child = hop;
+      source = target;
+    }
+    return hops;
+  }
+
+  private static boolean isBound(final String variable) {
+    return variable != null && !variable.isEmpty();
   }
 
   /** Whether the hops, from the one reading the input row up, form one chain of anonymous hops ending on a named node. */
