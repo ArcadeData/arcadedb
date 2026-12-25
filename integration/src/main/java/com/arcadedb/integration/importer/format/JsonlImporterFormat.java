@@ -1177,7 +1177,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
   /**
    * Saves a record read from the file. One that holds a link to a record the file has not reached yet (a forward reference, see
-   * {@link #pendingLinkReconciliation}) is saved with the check of the link's target type suspended: the link still holds a
+   * {@link #pendingLinkReconciliation}) is saved with the checks of the link's target type and REGEXP suspended: the link still holds a
    * stand-in for the identity of the target (see {@link #standInOf}), which names no record, so the check would
    * refuse every restore of a {@code LINK OF T}, {@code LIST OF T} or {@code MAP OF T} that points at a record exported later, and
    * the exporter writes every vertex before every document. Nothing else is relaxed, and the check is not dropped:
@@ -1573,12 +1573,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * where no record is (issue #15981). The source RID itself can be the identity a record has in this database, so a UNIQUE index
    * over the link met the key of a resolved link twice. Two links share a stand-in only when they share their target, so what the
    * constraint does forbid is still refused, and unlike a null it is accepted by a property that is mandatory or not null, and by an
-   * index that takes no null. The ids start from -2: -1 is the bucket of the null link. A RID with a negative bucket names no
-   * record of any database, and is its own stand-in.
+   * index that takes no null. The ids start from -2, -1 being the bucket of the null link. A source RID that has a negative bucket
+   * already names no record: it goes to the other end of the negative ids, so it does not meet the stand-in of another link.
    */
   private static RID standInOf(final RID sourceRid) {
     final int bucketId = sourceRid.getBucketId();
-    return bucketId < 0 ? sourceRid : new RID(-2 - bucketId, sourceRid.getPosition());
+    return new RID(bucketId >= 0 ? -2 - bucketId : Integer.MIN_VALUE - 1 - bucketId, sourceRid.getPosition());
   }
 
   /**
@@ -1697,7 +1697,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // is checked as always, and so is READONLY on anything a listener of this save writes
     if (rewritten != null) {
       try (final ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(mutable, rewritten)) {
-        mutable.save();
+        // A veto is a failure like any other: ignored, it would leave the record with the stand-ins of its links
+        if (!mutable.saveReportingVeto())
+          throw RecordVetoedException.ofUpdate(type.getName(), rid);
       }
     } else
       mutable.validate();

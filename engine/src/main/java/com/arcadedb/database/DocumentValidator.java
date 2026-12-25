@@ -102,9 +102,11 @@ public class DocumentValidator {
    * Suspends, on the calling thread until the returned scope is closed, the check that the record a {@code LINK OF T}, {@code LIST OF T}
    * or {@code MAP OF T} points at is a {@code T}. For a restore that writes the records in the order of a file and so meets a link
    * BEFORE the record it names: the link still holds the identity it had in the source database, which names - if anything - a record
-   * of another type in this one, and refusing the write for that would refuse every restore of such a schema (issue #10483). The caller
-   * owes the check back: it writes the record again once the link is resolved, and that write validates the whole record, this check
-   * included. Nothing else is relaxed - MANDATORY, NOTNULL, MIN, MAX, REGEXP and the rest are checked as always. Scopes nest.
+   * of another type in this one, and refusing the write for that would refuse every restore of such a schema (issue #10483). The
+   * REGEXP of a {@code LINK} is suspended with it: it describes the identity of the target, which the link does not hold yet (issue
+   * #15981). The caller owes the checks back: it writes the record again once the link is resolved, and that write validates the whole
+   * record, these checks included. Nothing else is relaxed - MANDATORY, NOTNULL, MIN, MAX, the REGEXP of any other type and the rest
+   * are checked as always. Scopes nest.
    * <p>
    * The scope belongs to the thread that opened it: close it on that thread, in the same try-with-resources. It relaxes the check for
    * every record that thread writes while it is open, a listener's or a trigger's included, so keep it as narrow as the one write that
@@ -1177,7 +1179,7 @@ public class DocumentValidator {
 
     if (fieldValue != null) {
       final Pattern regexp = regexpPatternOrRefuse(document, p);
-      if (regexp != null)
+      if (regexp != null && !(p.getType() == Type.LINK && linkTargetTypeCheckDeferred()))
         // REGEXP - bounded against catastrophic backtracking (issue #5886): this runs on every insert/update of
         // a validated property, reachable through any write path (REST, any wire protocol) with no query
         // privileges needed, so an admin-defined pattern with a vulnerable shape (classic email/URL validation

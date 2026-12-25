@@ -25,6 +25,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.integration.TestHelper;
@@ -62,6 +63,9 @@ class JsonlImportUniqueForwardLinksTest {
   private static final String FILE        = "jsonl-unique-links.jsonl.tgz";
   private static final File   HANDWRITTEN = new File("target/jsonl-unique-links.jsonl");
 
+  /** The record the links of a handwritten file point at. */
+  private static final String TARGET = "{\"t\":\"d\",\"c\":{\"p\":{\"id\":100},\"r\":\"#1:0\",\"t\":\"Target\"}}";
+
   private int sourceBucketId;
 
   @BeforeEach
@@ -92,6 +96,55 @@ class JsonlImportUniqueForwardLinksTest {
 
     try (final Database target = imported("Target", "")) {
       assertEveryRefPointsToItsTarget(target, 20);
+    }
+  }
+
+  /** The pattern describes the identity of a record, which a link has once it is resolved. */
+  @Test
+  void aUniqueLinkWithARegexpIsRestored() {
+    exportSource(20, "CREATE PROPERTY Ref.target LINK (REGEXP '#[0-9]+:[0-9]+')", "CREATE INDEX ON Ref (target) UNIQUE",
+        (ref, targets, i) -> ref.set("target", targets.get(i)));
+
+    try (final Database target = imported("Target", "")) {
+      assertEveryRefPointsToItsTarget(target, 20);
+    }
+  }
+
+  @Test
+  void aResolvedLinkThatDoesNotMatchItsRegexpIsStillRefused() throws IOException {
+    writeFile(",\"regexp\":\"#99:.*\"", ref(0, "#1:0"), TARGET);
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      assertThatThrownBy(() -> target.command("sql", "IMPORT DATABASE file://" + HANDWRITTEN.getAbsolutePath()))
+          .hasStackTraceContaining("does not match the regular expression");
+    }
+  }
+
+  /** A link the file holds with a negative bucket names no record, and never takes the place of one that waits for its target. */
+  @Test
+  void aLinkWithANegativeBucketInTheFileIsNotMistakenForAWaitingOne() throws IOException {
+    writeFile("", ref(0, "#-3:0"), ref(1, "#1:0"), TARGET);
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      final Map<String, Object> answer = target.command("sql", "IMPORT DATABASE file://" + HANDWRITTEN.getAbsolutePath()).next().toMap();
+      assertThat(answer).containsEntry("danglingLinks", 1L);
+
+      final List<Document> refs = refsOf(target);
+      assertThat(refs).hasSize(2);
+      assertThat(refs.get(0).get("target")).isNull();
+      assertThat(idOf(refs.get(1).get("target"))).isEqualTo(100);
+    }
+  }
+
+  /** A record whose links a listener does not let the import resolve is a failure, not a record imported with a link to nothing. */
+  @Test
+  void aVetoedResolutionFailsTheImport() throws IOException {
+    writeFile("", ref(0, "#1:0"), TARGET);
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.getEvents().registerListener((BeforeRecordUpdateListener) record -> false);
+      assertThatThrownBy(() -> target.command("sql", "IMPORT DATABASE file://" + HANDWRITTEN.getAbsolutePath()))
+          .hasStackTraceContaining("a listener vetoed it");
     }
   }
 
@@ -235,8 +288,17 @@ class JsonlImportUniqueForwardLinksTest {
   }
 
   private static void writeFileWithADuplicate(final boolean bothForward, final String constraints) throws IOException {
-    final String target = "{\"t\":\"d\",\"c\":{\"p\":{\"id\":100},\"r\":\"#1:0\",\"t\":\"Target\"}}\n";
-    final String second = "{\"t\":\"v\",\"c\":{\"p\":{\"id\":1,\"target\":\"#1:0\"},\"r\":\"#2:1\",\"t\":\"Ref\"}}\n";
+    if (bothForward)
+      writeFile(constraints, ref(0, "#1:0"), ref(1, "#1:0"), TARGET);
+    else
+      writeFile(constraints, ref(0, "#1:0"), TARGET, ref(1, "#1:0"));
+  }
+
+  private static String ref(final int id, final String link) {
+    return "{\"t\":\"v\",\"c\":{\"p\":{\"id\":" + id + ",\"target\":\"" + link + "\"},\"r\":\"#2:" + id + "\",\"t\":\"Ref\"}}";
+  }
+
+  private static void writeFile(final String constraints, final String... records) throws IOException {
     Files.writeString(HANDWRITTEN.toPath(), ""
         + "{\"t\":\"info\",\"c\":{\"description\":\"test\",\"exporterVersion\":2}}\n"
         + "{\"t\":\"schema\",\"c\":{\"settings\":{\"zoneId\":\"UTC\",\"dateFormat\":\"yyyy-MM-dd\",\"dateTimeFormat\":\"yyyy-MM-dd HH:mm:ss\"},\"types\":{"
@@ -244,8 +306,7 @@ class JsonlImportUniqueForwardLinksTest {
         + "\"Ref\":{\"type\":\"v\",\"parents\":[],\"buckets\":[\"Ref_0\"],\"properties\":{\"id\":{\"type\":\"INTEGER\"},\"target\":{\"type\":\"LINK\""
         + constraints + "}},\"indexes\":{\"Ref_0_1\":{\"type\":\"LSM_TREE\",\"properties\":[\"target\"],\"unique\":true,\"nullStrategy\":\"SKIP\"}},"
         + "\"custom\":{}}}}}\n"
-        + "{\"t\":\"v\",\"c\":{\"p\":{\"id\":0,\"target\":\"#1:0\"},\"r\":\"#2:0\",\"t\":\"Ref\"}}\n"
-        + (bothForward ? second + target : target + second), StandardCharsets.UTF_8);
+        + String.join("\n", records) + "\n", StandardCharsets.UTF_8);
   }
 
   /**
