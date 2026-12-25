@@ -94,27 +94,16 @@ public abstract class AbstractExporterFormat {
   }
 
   /**
-   * Creates the temporary file an export writes to, in the same directory as {@code exportFile} (issue #15976).
+   * Creates the staged temp file beside {@code exportFile} (issue #15976): the export writes there first and is
+   * published onto the target by {@link #commitExportFile(File, File)} only once complete, so a mid-export
+   * failure leaves no half-written archive at the requested name and never truncates a previous export. Same
+   * directory, so publishing is a rename, not a copy.
    * <p>
-   * The export is written there first and renamed onto {@code exportFile} only once it is complete
-   * ({@link #commitExportFile(File, File)}): a database export is long, and writing straight to the target meant
-   * a failure half way through (a user without {@code readRecord} on a type, say) left the half-written archive
-   * in {@code exports/} under the requested name - blocking the next export to that name, and, with
-   * {@code overwriteFile} set, having already truncated the previous good export. The temporary lives beside the
-   * target so the commit is a rename on one filesystem, never a copy. Its name is a short fixed prefix plus a
-   * random UUID, never derived from the target's name: a target basename of 230 characters fits a 255-byte
-   * filename limit alongside its lock, but the same name as a prefix would push the staged file over it. The
-   * file is made with {@link Files#createFile} rather than {@link Files#createTempFile} because the latter
-   * creates it owner-only ({@code 0600}) on POSIX, while {@code createFile} creates it with the very
-   * umask-derived permissions the old {@code FileOutputStream}-into-the-target path gave a new export; the
-   * rename then publishes those permissions instead of silently tightening them (issue #15976 review).
-   * <p>
-   * Delete it with {@link #deleteTempExportFile(File)} when the export does not commit: a leftover temporary is
-   * not a valid archive under any name, and leaving one behind on every failure would fill the exports directory
-   * with anonymous partial files. A JVM that dies mid-export (killed, or power lost) cannot run that delete, so
-   * its {@code .arcadedb-export-*.tmp} stays behind: it is deliberately not swept by the next export, because the
-   * fixed prefix is shared by every target in the directory and a sweep could remove the staged file of an
-   * export still in flight - an operator removes stale temporaries by hand, and one is never a valid archive.
+   * The name is a short fixed prefix plus a UUID, never the target's (a 230-character basename fits a 255-byte
+   * limit with its lock, but not also as this prefix). {@link Files#createFile} - not {@code createTempFile},
+   * owner-only on POSIX - gives it the umask permissions a directly written export had. Delete it with
+   * {@link #deleteTempExportFile(File)} if the export does not commit; a killed JVM cannot, and its temp is
+   * left for an operator (sweeping the shared prefix could delete an in-flight export's staged file).
    */
   protected final File createTempExportFile(final File exportFile) throws IOException {
     final File parent = exportFile.getParentFile();
@@ -129,27 +118,15 @@ public abstract class AbstractExporterFormat {
   }
 
   /**
-   * Publishes a completed temporary export ({@link #createTempExportFile(File)}) at its target, atomically where
-   * the filesystem allows it (issue #15976). With {@code overwriteFile} the rename replaces a previous export,
-   * after copying that export's POSIX permissions onto the temporary, so an overwrite keeps the permissions the
-   * file already had - truncating it in place, as the pre-#15976 code did, never changed them, while a fresh
-   * temporary carries the umask-derived ones of {@link #createTempExportFile(File)}. The rename replaces a
-   * symbolic-link target itself rather than writing through it, as truncating it in place did before issue
-   * #15976: an overwritten export that was a symlink to a file elsewhere is now a regular file at the requested
-   * name, and the file it pointed at is untouched.
-   * <p>
-   * Without {@code overwriteFile} the commit must refuse when a file is at the target, and a rename cannot promise
-   * that: {@code ATOMIC_MOVE} without {@code REPLACE_EXISTING} is documented as implementation-specific, and on
-   * OpenJDK it performs a plain rename that replaces an existing target anyway (verified on OpenJDK 17 and 21), so
-   * neither the rename nor a recheck of the target's non-existence immediately before it - a writer ignoring the
-   * claim could still create the target in between - is the refusal {@link #refuseExistingTarget(File)} makes under
-   * the claim. Instead the temporary is hard-linked onto the target with {@link Files#createLink(Path, Path)},
-   * which fails atomically with {@link FileAlreadyExistsException} when the target is there, and the temporary
-   * name is then deleted (both names are one file until that delete). A filesystem without hard-link support
-   * throws {@link UnsupportedOperationException}, surfaced as an {@link ExportException} rather than risking a
-   * silent replacement: the export fails closed, and the caller deletes the temporary as on any other refusal.
-   * Call only after the writer over the temporary has been closed (gzip flushed): publishing a still-open file is
-   * what the pre-#15976 code effectively did.
+   * Publishes a completed staged temp at {@code exportFile} (issue #15976); call only after its writer was
+   * closed. With {@code overwriteFile} this replaces any previous export (a symlink target itself, not written
+   * through), after copying its POSIX permissions onto the temp. Without it, hard-links the temp onto the
+   * target: {@code createLink} fails atomically if the target exists, unlike {@code ATOMIC_MOVE} without
+   * {@code REPLACE_EXISTING}, which on OpenJDK still replaces it. A filesystem without hard links makes
+   * {@code createLink} throw {@link UnsupportedOperationException} or another {@link IOException}; then this
+   * falls back to rechecking the target ({@link #refuseExistingTarget(File)}) and renaming without
+   * {@code REPLACE_EXISTING} - the claim serializes this server's own exports, so only a writer ignoring it
+   * could race the rename.
    */
   protected final void commitExportFile(final File tempFile, final File exportFile) throws IOException {
     final Path target = exportFile.toPath();
@@ -168,15 +145,15 @@ public abstract class AbstractExporterFormat {
     }
 
     try {
-      Files.createLink(target, temp);
-    } catch (final UnsupportedOperationException e) {
-      throw new ExportException(
-          "The export file '%s' cannot be published without overwriting: this filesystem does not support the hard links that promise needs"
-              .formatted(exportFile), e);
+      linkTempToTarget(target, temp);
+    } catch (final FileAlreadyExistsException e) {
+      throw e;
+    } catch (final UnsupportedOperationException | IOException e) {
+      // NO HARD LINKS ON THIS FILESYSTEM (NETWORK MOUNT, SOME CONTAINER VOLUMES, FAT/EXFAT): FALL BACK TO A RENAME
+      publishByRenameWithoutReplacing(tempFile, exportFile);
+      return;
     }
-    // THE TARGET NOW NAMES THE COMPLETED FILE: REMOVE THE TEMPORARY NAME. A FAILED DELETE LEAVES A SECOND NAME FOR
-    // THE PUBLISHED ARCHIVE BEHIND, WHICH THE WARNING NAMES FOR AN OPERATOR TO REMOVE; IT MUST NOT REPORT THE
-    // EXPORT AS FAILED WHEN THE EXPORT IS ALREADY AT THE TARGET UNDER ITS REQUESTED NAME.
+    // THE TARGET PUBLISHED: DROP THE TEMP NAME. IF THAT FAILS, WARN - THE EXPORT IS ALREADY AT THE TARGET.
     try {
       Files.delete(temp);
     } catch (final IOException e) {
@@ -187,11 +164,36 @@ public abstract class AbstractExporterFormat {
   }
 
   /**
-   * Copies an existing target's POSIX permissions onto the temporary an overwrite is about to publish over it
-   * (issue #15976 review). Truncating the target in place kept its permissions; renaming a fresh temporary over
-   * it would silently replace a deliberately restricted export (say {@code 0640} for a backup job) with the
-   * umask-derived ones. A target that is not a regular file, and a filesystem without a POSIX permission view,
-   * keep the temporary's own permissions.
+   * Hard-links the staged temp onto {@code target} for a no-overwrite commit: fails atomically if {@code target}
+   * exists. Extracted so tests can simulate a filesystem without hard links.
+   */
+  protected void linkTempToTarget(final Path target, final Path temp) throws IOException {
+    Files.createLink(target, temp);
+  }
+
+  /**
+   * Publishes by rename, without {@code REPLACE_EXISTING}, when hard links are unavailable. The target is
+   * rechecked immediately before the rename - by existence here and by {@link #refuseExistingTarget(File)} -
+   * and an existing target is still refused with {@link FileAlreadyExistsException}.
+   */
+  private void publishByRenameWithoutReplacing(final File tempFile, final File exportFile) throws IOException {
+    final Path target = exportFile.toPath();
+    if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+      throw new FileAlreadyExistsException(target.toString());
+    refuseExistingTarget(exportFile);
+    try {
+      Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE);
+    } catch (final AtomicMoveNotSupportedException e) {
+      if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+        throw new FileAlreadyExistsException(target.toString());
+      Files.move(tempFile.toPath(), target);
+    }
+  }
+
+  /**
+   * Copies an existing target's POSIX permissions onto the temp an overwrite publishes over it, so the
+   * overwrite keeps them, as truncating in place did. Non-regular targets and filesystems without a POSIX
+   * view keep the temp's own permissions.
    */
   private void preserveExistingTargetPermissions(final File tempFile, final Path target) throws IOException {
     if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))
@@ -202,11 +204,9 @@ public abstract class AbstractExporterFormat {
   }
 
   /**
-   * Deletes the temporary file of an export that did not commit (issue #15976), and logs - never throws - when it
-   * cannot, for the same reason {@link #releaseExportFile(File)} logs a failed lock delete: the caller is already
-   * on a failure path (or in a {@code finally}), and a leftover temporary a human must remove is worth a log line
-   * naming it, not a second exception masking the first. A {@code null} file (the temporary was never created, its
-   * creation having failed before the caller's {@code try}) is a no-op.
+   * Deletes the temp of an export that did not commit (issue #15976). Logs and never throws - the caller is on
+   * a failure path, and a log line naming the leftover beats a second exception masking the first. {@code null}
+   * (creation never succeeded) is a no-op.
    */
   protected final void deleteTempExportFile(final File tempFile) {
     if (tempFile == null)

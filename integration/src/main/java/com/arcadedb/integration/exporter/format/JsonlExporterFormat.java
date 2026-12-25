@@ -200,10 +200,8 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
       commitExportFile(tempFile, exportFile);
       committed = true;
     } finally {
-      // FINALLY, NOT CATCH: an Error (an OutOfMemoryError half way through a large export, say) is not an
-      // Exception, and a catch (Exception) cleanup never ran for it - the .exporting lock and the staged temp
-      // stayed behind, blocking the next export to the same name. This runs for Error and Exception alike, and
-      // the commit above ran only after the writer over the temp was closed.
+      // FINALLY, NOT CATCH: an Error is not an Exception, and catch (Exception) cleanup missed it, leaving the
+      // lock and temp behind. Runs for both; the commit ran only after the writer was closed.
       if (!committed)
         deleteTempExportFile(tempFile);
       exportedVertices = null;

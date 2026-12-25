@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -38,7 +39,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Issue #15976 review: the no-overwrite commit must never replace a target that already exists.
  * {@code Files.move} with {@code ATOMIC_MOVE} and without {@code REPLACE_EXISTING} does not guarantee that -
  * on OpenJDK it performs a plain rename and replaces the target - so the commit publishes with
- * {@link Files#createLink(Path, Path)}, which fails atomically when the target is there.
+ * {@link Files#createLink(Path, Path)}, which fails atomically when the target is there. On a filesystem
+ * without hard links it falls back to a rename after rechecking the target, which the export claim makes
+ * safe against other ArcadeDB exports.
  */
 class CommitExportFileNoOverwriteTest {
 
@@ -49,8 +52,28 @@ class CommitExportFileNoOverwriteTest {
    * A minimal concrete exporter exposing the staging helpers. The database is never touched by them.
    */
   private static class TestExporter extends AbstractExporterFormat {
+    private IOException       ioFailure;
+    private RuntimeException  runtimeFailure;
+
     TestExporter(final boolean overwrite) {
       super(null, settings(overwrite), new ExporterContext(), new ConsoleLogger(0));
+    }
+
+    void failLinkWith(final IOException failure) {
+      ioFailure = failure;
+    }
+
+    void failLinkWith(final RuntimeException failure) {
+      runtimeFailure = failure;
+    }
+
+    @Override
+    protected void linkTempToTarget(final Path target, final Path temp) throws IOException {
+      if (runtimeFailure != null)
+        throw runtimeFailure;
+      if (ioFailure != null)
+        throw ioFailure;
+      super.linkTempToTarget(target, temp);
     }
 
     private static ExporterSettings settings(final boolean overwrite) {
@@ -100,6 +123,51 @@ class CommitExportFileNoOverwriteTest {
 
     assertThat(Files.readString(target.toPath(), StandardCharsets.UTF_8)).isEqualTo("new-export");
     assertThat(temp).as("the temp name once its content is published at the target").doesNotExist();
+  }
+
+  @Test
+  void fallbackPublishesByRenameWhenHardLinkingIsUnsupported() throws Exception {
+    final TestExporter exporter = new TestExporter(false);
+    exporter.failLinkWith(new UnsupportedOperationException("no hard links on this filesystem"));
+    fallbackPublishes(exporter);
+  }
+
+  @Test
+  void fallbackPublishesByRenameWhenHardLinkingThrowsIoException() throws Exception {
+    final TestExporter exporter = new TestExporter(false);
+    exporter.failLinkWith(new IOException("simulated filesystem without hard links"));
+    fallbackPublishes(exporter);
+  }
+
+  private void fallbackPublishes(final TestExporter exporter) throws Exception {
+    final File target = directory.resolve("export.jsonl.tgz").toFile();
+    final File temp = exporter.createTempExportFile(target);
+    Files.writeString(temp.toPath(), "new-export", StandardCharsets.UTF_8);
+
+    exporter.commitExportFile(temp, target);
+
+    assertThat(Files.readString(target.toPath(), StandardCharsets.UTF_8)).isEqualTo("new-export");
+    assertThat(temp).as("the temp name after publishing by rename").doesNotExist();
+  }
+
+  @Test
+  void fallbackRefusesToReplaceAnExistingTarget() throws Exception {
+    final TestExporter exporter = new TestExporter(false);
+    exporter.failLinkWith(new IOException("simulated filesystem without hard links"));
+    final File target = directory.resolve("export.jsonl.tgz").toFile();
+    final File temp = exporter.createTempExportFile(target);
+    try {
+      Files.writeString(temp.toPath(), "new-export", StandardCharsets.UTF_8);
+      Files.writeString(target.toPath(), "previous-export", StandardCharsets.UTF_8);
+
+      assertThatThrownBy(() -> exporter.commitExportFile(temp, target)).isInstanceOf(FileAlreadyExistsException.class);
+
+      assertThat(Files.readString(target.toPath(), StandardCharsets.UTF_8))
+          .as("the existing target after a refused fallback commit").isEqualTo("previous-export");
+      assertThat(temp).as("the staged temp the caller must clean up after a refused commit").exists();
+    } finally {
+      exporter.deleteTempExportFile(temp);
+    }
   }
 
   @Test

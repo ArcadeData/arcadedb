@@ -63,8 +63,8 @@ public class GraphMLExporterFormat extends AbstractExporterFormat {
     final File lock = claimExportFile(exportFile);
     File tempFile = null;
     boolean committed = false;
-    try {
-      final ArcadeGraph graph = ArcadeGraph.open(database);
+    // openShared: the caller owns the database lifecycle, so closing this graph must not close it
+    try (final ArcadeGraph graph = ArcadeGraph.openShared(database)) {
       // Written to a temp file beside the target and renamed onto it only once complete, so a failure half way
       // leaves no archive under the requested name and never truncates a previous export (issue #15976)
       tempFile = createTempExportFile(exportFile);
