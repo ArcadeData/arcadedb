@@ -358,6 +358,28 @@ class GroupByProjectionTest {
           .containsExactly("b", "b", "a", "a");
     }
 
+    // Regression: #15990
+    @Test
+    void dollarColumnIsEvaluatedOncePerGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE M");
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.command("sql", "INSERT INTO M SET k = ?", i);
+      });
+      // A SECOND EVALUATION DRAWS OTHER NUMBERS, SO THE ROWS WOULD SORT ON ONE VALUE AND RETURN ANOTHER
+      for (final String clause : List.of("ORDER BY $x, k", "ORDER BY $x, k UNWIND [1] AS u"))
+        assertThat(column("SELECT count(*) + randomInt(1000000) AS $x FROM M GROUP BY k " + clause, "$x").stream()
+            .map(v -> ((Number) v).longValue()).toList()).as(clause).hasSize(100).isSorted();
+    }
+
+    // Regression: #15990
+    @Test
+    void dollarColumnNamedAsALetVariableKeepsItsOwnValue() {
+      for (final String clause : List.of("ORDER BY k", "UNWIND [1] AS u", "ORDER BY k UNWIND [1] AS u"))
+        assertThat(column("SELECT count(*) + 100 AS $x FROM P LET $x = g GROUP BY g " + clause, "$x")).as(clause)
+            .containsExactlyInAnyOrder(102L, 101L);
+    }
+
     @Test
     void theCarriedLetKeyIsNotReturned() {
       for (final String clause : List.of("ORDER BY k", "UNWIND k", "ORDER BY k UNWIND [1] AS c"))
