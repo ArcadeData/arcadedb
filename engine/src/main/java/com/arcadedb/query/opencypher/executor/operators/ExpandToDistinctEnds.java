@@ -300,6 +300,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
 
       @Override
       public void close() {
+        // Nothing to release: the single row is already materialised.
       }
     };
   }
