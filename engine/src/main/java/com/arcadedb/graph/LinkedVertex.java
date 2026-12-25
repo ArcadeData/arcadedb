@@ -104,12 +104,6 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     final Pair<Collection<LinkedCommit.Change>, Collection<RID>> pending = direction == DIRECTION.OUT ? null : LinkedCommit.pendingOf(source, rid);
     if (pending == null)
       return edges;
-    final List<Edge> added = new ArrayList<>();
-    for (final LinkedCommit.Change change : pending.getFirst()) {
-      final Edge edge = (Edge) source.lookupByRID(change.edge(), true);
-      if (isOfTypes(edge, edgeTypes))
-        added.add(edge);
-    }
     final Collection<RID> removed = pending.getSecond();
     final MultiIterator<Edge> result = new MultiIterator<>();
     if (removed.isEmpty())
@@ -138,8 +132,51 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
           return edge;
         }
       });
-    result.addIterator(added.iterator());
+    result.addIterator(added(pending.getFirst(), edgeTypes).iterator());
     return result;
+  }
+
+  private List<Edge> added(final Collection<LinkedCommit.Change> changes, final String[] edgeTypes) {
+    final List<Edge> added = new ArrayList<>(changes.size());
+    for (final LinkedCommit.Change change : changes) {
+      final Edge edge = (Edge) source.lookupByRID(change.edge(), true);
+      if (isOfTypes(edge, edgeTypes))
+        added.add(edge);
+    }
+    return added;
+  }
+
+  /**
+   * The source vertices the incoming list names, as the linked database knows them, without the entries of the edges in {@code removed}. The
+   * entries are followed and no edge is read, as the count and the neighbours of any vertex do.
+   */
+  private Iterator<RID> incomingEntries(final Collection<RID> removed, final String[] types) {
+    final EdgeEntryRIDIterator entries = ((DatabaseInternal) database).getGraphEngine()
+        .getConnectedVertexEntries((VertexInternal) origin, DIRECTION.IN, types);
+    if (removed.isEmpty())
+      return entries;
+    return new Iterator<>() {
+      private RID next;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && entries.hasNext()) {
+          final RID vertex = entries.next();
+          if (!removed.contains(linked(entries.getEdgeRID())))
+            next = vertex;
+        }
+        return next != null;
+      }
+
+      @Override
+      public RID next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final RID vertex = next;
+        next = null;
+        return vertex;
+      }
+    };
   }
 
   private static boolean isOfTypes(final Edge edge, final String[] edgeTypes) {
@@ -198,18 +235,12 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
         final MultiIterator<RID> neighbours = new MultiIterator<>();
         if (direction == DIRECTION.BOTH)
           neighbours.addIterator(getConnectedVertexRIDs(DIRECTION.OUT, edgeTypes).iterator());
-        final Iterator<Edge> incoming = getEdges(DIRECTION.IN, edgeTypes).iterator();
-        neighbours.addIterator(new Iterator<RID>() {
-          @Override
-          public boolean hasNext() {
-            return incoming.hasNext();
-          }
-
-          @Override
-          public RID next() {
-            return incoming.next().getOut();
-          }
-        });
+        final Pair<Collection<LinkedCommit.Change>, Collection<RID>> pending = LinkedCommit.pendingOf(source, rid);
+        if (types != null)
+          neighbours.addIterator(new LinkedIterator<>(source, (DatabaseInternal) database,
+              () -> incomingEntries(pending != null ? pending.getSecond() : List.of(), types), this::linked));
+        if (pending != null)
+          neighbours.addIterator(added(pending.getFirst(), edgeTypes).stream().map(Edge::getOut).iterator());
         return neighbours;
       };
     if (types == null)
@@ -222,9 +253,17 @@ public class LinkedVertex extends ImmutableDocument implements Vertex {
     final String[] types = typesOfTheTarget(direction, edgeTypes);
     if (hasPending(direction)) {
       long count = direction == DIRECTION.BOTH ? countEdges(DIRECTION.OUT, edgeTypes) : 0L;
-      for (final Iterator<Edge> edges = getEdges(DIRECTION.IN, edgeTypes).iterator(); edges.hasNext(); edges.next())
-        ++count;
-      return count;
+      final Pair<Collection<LinkedCommit.Change>, Collection<RID>> pending = LinkedCommit.pendingOf(source, rid);
+      if (types != null)
+        count += read(() -> {
+          if (pending.getSecond().isEmpty())
+            return origin.countEdges(DIRECTION.IN, types);
+          long entries = 0L;
+          for (final Iterator<RID> incoming = incomingEntries(pending.getSecond(), types); incoming.hasNext(); incoming.next())
+            ++entries;
+          return entries;
+        });
+      return count + added(pending.getFirst(), edgeTypes).size();
     }
     return types == null ? 0L : read(() -> origin.countEdges(direction, types));
   }

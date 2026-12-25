@@ -930,11 +930,11 @@ class CrossDatabaseTwoSidedEdgesTest {
 
   /** The rollback of one database fails while the commit gives up: all of them are released, and the caller is told why the commit failed. */
   @ParameterizedTest
-  @CsvSource({ "true, false", "false, false", "true, true", "false, true" })
-  void aRollbackThatFailsKeepsNoDatabaseLocked(final boolean failsInMakers, final boolean committed) {
+  @CsvSource({ "makers, false", "products, false", "orders, false", "makers, true", "products, true" })
+  void aRollbackThatFailsKeepsNoDatabaseLocked(final String failsIn, final boolean committed) {
     withMakers((makers, maker) -> {
       registerPropertyNames();
-      final Database failing = failsInMakers ? makers : products;
+      final Database failing = failsIn.equals("orders") ? orders : failsIn.equals("makers") ? makers : products;
       final AtomicInteger reloaded = new AtomicInteger();
       final AfterRecordReadListener listener = record -> {
         reloaded.incrementAndGet();
@@ -948,9 +948,10 @@ class CrossDatabaseTwoSidedEdgesTest {
         final RID[] part = new RID[1];
         parts.transaction(() -> part[0] = parts.newVertex("Part").save().getIdentity());
 
-        // THE COMMITS REACH THE POINT ONE DATABASE AFTER THE OTHER, THE SOURCE FIRST
+        // THE COMMITS REACH THE POINT ONE DATABASE AFTER THE OTHER, THE SOURCE FIRST. ITS OWN ROLLBACK IS LEFT TO THE LINKED COMMIT WHEN A
+        // TARGET FAILS BEFORE THAT, AS ITS CHANGES ARE WRITTEN
         final AtomicInteger reached = new AtomicInteger();
-        FailPoints.arm(FailPoints.COMMIT_BEFORE_WAL, name -> {
+        FailPoints.arm(failing == orders ? FailPoints.BUCKET_UPDATE_RECORD : FailPoints.COMMIT_BEFORE_WAL, name -> {
           if (reached.incrementAndGet() == (committed ? 2 : 1)) {
             failing.getEvents().registerListener(listener);
             throw new AssertionError("commit");
@@ -972,6 +973,7 @@ class CrossDatabaseTwoSidedEdgesTest {
         final AtomicReference<Throwable> failed = new AtomicReference<>();
         final Thread other = new Thread(() -> {
           try {
+            orders.transaction(() -> order.asVertex().modify().set("seen", true).save(), false, 1);
             parts.transaction(() -> part[0].asVertex().modify().set("seen", true).save(), false, 1);
             products.transaction(() -> bike.asVertex().modify().set("seen", true).save(), false, 1);
             makers.transaction(() -> maker.asVertex().modify().set("seen", true).save(), false, 1);
@@ -1075,6 +1077,36 @@ class CrossDatabaseTwoSidedEdgesTest {
       assertThat(others).isEqualTo(20);
     } finally {
       orders.getEvents().unregisterListener(listener);
+      orders.rollback();
+    }
+  }
+
+  /** The count and the neighbours follow the entries of the list, also one whose edge is gone. A change of the transaction does not turn that off. */
+  @ParameterizedTest
+  @CsvSource({ "false", "true" })
+  void aPendingEdgeDoesNotHideTheEntryOfALostOne(final boolean deletes) {
+    final RID lost = connect();
+    final RID kept = connect();
+    orders.getSchema().createEdgeType("Also");
+    orders.transaction(() -> orders.getSchema().getBucketById(lost.getBucketId()).deleteRecord(lost));
+    orders.begin();
+    try {
+      final Vertex linkedBike = linkedBike().asVertex();
+      assertThat(linkedBike.countEdges(Vertex.DIRECTION.IN)).isEqualTo(2);
+      assertThat(linkedBike.getConnectedVertexRIDs(Vertex.DIRECTION.IN)).containsExactly(order, order);
+      if (deletes)
+        kept.asEdge().delete();
+      else
+        // OF ANOTHER TYPE: ONE OF THE SAME WOULD TAKE THE RID OF THE LOST EDGE
+        order.asVertex().newEdge("Also", linkedBike());
+      final int entries = deletes ? 1 : 3;
+      for (final String[] types : new String[][] { {}, { "Contains", "Also" } }) {
+        assertThat(linkedBike.countEdges(Vertex.DIRECTION.IN, types)).isEqualTo(entries);
+        assertThat(linkedBike.getConnectedVertexRIDs(Vertex.DIRECTION.IN, types)).hasSize(entries).containsOnly(order);
+      }
+      assertThat(linkedBike.countEdges(Vertex.DIRECTION.IN, "Has")).isZero();
+      assertThat(linkedBike.getConnectedVertexRIDs(Vertex.DIRECTION.IN, "Has")).isEmpty();
+    } finally {
       orders.rollback();
     }
   }

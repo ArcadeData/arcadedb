@@ -192,6 +192,16 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     }
   }
 
+  /** A record in a column of a linked row goes out as an object: a hint that calls it a link would make the client empty it. */
+  @Test
+  void aRecordInAColumnOfALinkedRowKeepsItsProperties() {
+    try (final RemoteDatabase remote = new RemoteDatabase("127.0.0.1", getServerHttpPort(), getDatabaseName(), "root",
+        DEFAULT_PASSWORD_FOR_TESTS)) {
+      final Object ref = remote.query("sql", "SELECT *, @this AS ref FROM " + linked).next().getProperty("ref");
+      assertThat(String.valueOf(ref)).contains("bike").contains(linked.toString());
+    }
+  }
+
   /** The client does not have the schema of the linked database: the server tells the type of what JSON does not give back as it was. */
   @Test
   void theDeclaredTypesOfALinkedRecordReachTheJavaClient() {

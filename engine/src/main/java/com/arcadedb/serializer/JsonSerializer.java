@@ -294,6 +294,9 @@ public class JsonSerializer {
       return;
     // a Set or any other Collection goes out as a JSON array, and getTypeByClass answers null for it
     final Type type = declared != null ? declared : value instanceof Collection<?> ? Type.LIST : Type.getTypeByClass(value.getClass());
+    if (type == Type.LINK && value instanceof Document)
+      // WRITTEN AS AN OBJECT, NOT AS A RID: SEE carriesLinks()
+      return;
     if (type != null && (!JSON_ROUND_TRIP_FAITHFUL_TYPES.contains(type) || isNonFiniteDouble(value)))
       appendTypeHint(hints, propertyName, type, declaredElement, value);
   }

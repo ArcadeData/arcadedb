@@ -503,8 +503,7 @@ public final class LinkedCommit {
               release(entry.getKey(), () -> replicationOf(entry.getKey()).abandon(entry.getValue()));
         for (final Map.Entry<DatabaseInternal, TransactionContext> other : others.entrySet())
           release(other.getKey(), () -> end(other.getKey(), other.getValue(), true, users.get(other.getKey()), owed));
-        if (tx.isActive())
-          tx.rollback();
+        release(database, () -> rollback(tx));
       } else if (!prepared.isEmpty()) {
         // AN ERROR IN ONE DATABASE KEPT THE COMMIT FROM THE NEXT ONES: THEIR LOCKS ARE RELEASED, THE NOTES SAY WHAT IS MISSING THERE
         unsettle(database, prepared.keySet());
@@ -517,13 +516,24 @@ public final class LinkedCommit {
     }
   }
 
+  private static void rollback(final TransactionContext tx) {
+    try {
+      if (tx.isActive())
+        tx.rollback();
+    } finally {
+      if (tx.isActive())
+        // IT FAILED PART WAY, ONCE IT HAD TAKEN THE CHANGES BACK: THE LOCKS GO, AND THE THREAD DOES NOT GO ON IN IT
+        tx.reset();
+    }
+  }
+
   /** Runs a step that gives up what a commit prepared in {@code database}. One that fails keeps no other database locked, nor hides why the commit failed. */
   private static void release(final DatabaseInternal database, final Runnable step) {
     try {
       step.run();
     } catch (final RuntimeException | Error e) {
       LogManager.instance().log(LinkedCommit.class, Level.SEVERE,
-          "Error on rolling back the changes to the edges of the linked database '%s'", e, database.getName());
+          "Error on giving up a commit over linked databases in database '%s'", e, database.getName());
     }
   }
 
@@ -625,12 +635,9 @@ public final class LinkedCommit {
   private static void end(final DatabaseInternal database, final TransactionContext tx, final boolean rollback, final TriggerUser user,
       final List<Runnable> owed) {
     try {
-      if (rollback && tx.isActive())
-        tx.rollback();
+      if (rollback)
+        rollback(tx);
     } finally {
-      if (rollback && tx.isActive())
-        // THE ROLLBACK FAILED PART WAY, ONCE IT HAD TAKEN THE CHANGES BACK: THE LOCKS GO, AND THE THREAD DOES NOT GO ON IN IT
-        tx.reset();
       final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
       if (context != null && context.getLastTransaction() == tx)
         context.popIfNotLastTransaction();
