@@ -50,7 +50,22 @@ final class PostgresCatalogJoin {
    */
   private static final int BINDING_COST = 8;
 
+  /**
+   * How many FROM entries a binding holds a row and a flag for at the price of {@link #BINDING_COST}: a binding of more entries
+   * costs that much again for each further {@code ENTRIES_PER_BINDING_COST}, as it holds that much more until the statement is
+   * projected.
+   */
+  private static final int ENTRIES_PER_BINDING_COST = 4;
+
+  /**
+   * The most FROM entries a statement may join. Every entry is a level of the recursion that binds them and a row and a flag of
+   * every binding; a statement a client writes joins a handful, and none comes near this. The caller refuses a statement with more
+   * before it reads any of their rows.
+   */
+  static final int MAX_ENTRIES = 64;
+
   private final Source[]                               sources;
+  private final int                                    bindingCost;
   private final List<List<PostgresCatalogExpression>>  conditionsAtLevel;
   private final boolean                                tolerant;
   private final Evaluator                              evaluator;
@@ -72,7 +87,10 @@ final class PostgresCatalogJoin {
     Object evaluate(PostgresCatalogExpression expression, Map<String, Object>[] bound, boolean[] nulled);
   }
 
-  /** Charges the work a statement spends, and stops it when it has spent what it may. */
+  /**
+   * Charges the work a statement spends, and stops it when it has spent what it may, or when it was cancelled or has run longer
+   * than it may: a charge of nothing asks only the latter.
+   */
   interface Budget {
     void charge(int units);
   }
@@ -101,6 +119,7 @@ final class PostgresCatalogJoin {
   private PostgresCatalogJoin(final Source[] sources, final List<List<PostgresCatalogExpression>> conditionsAtLevel,
       final boolean tolerant, final Evaluator evaluator, final Budget budget) {
     this.sources = sources;
+    this.bindingCost = BINDING_COST * (1 + sources.length / ENTRIES_PER_BINDING_COST);
     this.conditionsAtLevel = conditionsAtLevel;
     this.tolerant = tolerant;
     this.evaluator = evaluator;
@@ -133,7 +152,7 @@ final class PostgresCatalogJoin {
 
   private void bind(final int level) {
     if (level == sources.length) {
-      budget.charge(BINDING_COST);
+      budget.charge(bindingCost);
       bindings.add(new Binding(bound.clone(), nulled.clone()));
       return;
     }

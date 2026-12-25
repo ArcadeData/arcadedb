@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -70,10 +71,8 @@ public class InsertExecutionPlanner {
 
   public InsertExecutionPlan createExecutionPlan(final CommandContext context) {
 
-    if (targetType != null && targetType.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(targetType.getStringValue());
-      targetType = new Identifier(variable);
-    }
+    if (targetType != null)
+      targetType = resolveTypeVariable(targetType, context);
 
     final InsertExecutionPlan result = new InsertExecutionPlan(context);
 
@@ -98,6 +97,22 @@ public class InsertExecutionPlanner {
     return result;
   }
 
+  /**
+   * Resolves a {@code $variable} naming the target type of INSERT, CREATE VERTEX and CREATE EDGE (issue #14836). The variable holds
+   * whatever the script bound: its text is the type name, so a value that is not text names a type the schema then reports as not
+   * existing. An undefined variable is refused naming it, as CREATE TYPE and CREATE INDEX do. Any other identifier is returned as is.
+   */
+  static Identifier resolveTypeVariable(final Identifier typeName, final CommandContext context) {
+    final String name = typeName.getStringValue();
+    if (!name.startsWith("$"))
+      return typeName;
+
+    final Object resolved = context.getVariable(name);
+    if (resolved == null)
+      throw new CommandSemanticException("Variable '" + name + "' naming the target type is not defined");
+    return new Identifier(resolved.toString());
+  }
+
   private void handleSave(final InsertExecutionPlan result, final Identifier targetClusterName, final CommandContext context) {
     result.chain(new SaveElementStep(context, targetClusterName, true, onDuplicateKeySkip));
   }
@@ -119,7 +134,7 @@ public class InsertExecutionPlanner {
     } else if (insertBody.getJsonArrayContent() != null) {
       result.chain(new UpdateContentStep(insertBody.getJsonArrayContent(), context));
     } else if (insertBody.getContentInputParam() != null) {
-      result.chain(new UpdateContentStep(insertBody.getContentInputParam(), context));
+      result.chain(new UpdateContentStep(insertBody.getContentInputParam(), "INSERT", context));
     } else if (insertBody.getSetExpressions() != null) {
       final List<UpdateItem> items = new ArrayList<>();
       for (final InsertSetExpression exp : insertBody.getSetExpressions()) {
@@ -142,14 +157,15 @@ public class InsertExecutionPlanner {
     int tot = 1;
     if (body != null && body.getValueExpressions() != null && body.getValueExpressions().size() > 0)
       tot = body.getValueExpressions().size();
-    else if (body != null && body.getJsonArrayContent() != null && body.getJsonArrayContent().items.size() > 0)
+    else if (body != null && body.getJsonArrayContent() != null)
+      // an empty array inserts nothing, as an empty list parameter does (issue #14546)
       tot = body.getJsonArrayContent().items.size();
     else if (body != null && body.getContentInputParam() != null) {
       // A CONTENT input parameter that resolves to a List must create one record per item, exactly like the
       // JSON-array literal form above (#6463). The parameter is already bound in the context by the time the
       // execution plan is created (see InsertStatement.execute), so it can be sized here rather than deferred.
       final Object paramValue = body.getContentInputParam().getValue(context.getInputParameters());
-      if (paramValue instanceof List<?> list && !list.isEmpty())
+      if (paramValue instanceof List<?> list)
         tot = list.size();
     }
 

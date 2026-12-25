@@ -436,7 +436,7 @@ class ClosedDatabaseSnapshotResyncTest {
     leaderServes(OTHER_DB);
     final DatabaseReconciler reconciler = new DatabaseReconciler() {
       @Override
-      LeaderDatabaseQuery.BootstrapState fetchBootstrapState(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
+      LeaderDatabaseQuery.BootstrapState fetchLeaderDatabases(final String leaderPeerId, final String leaderHttpAddr, final String leaderHttpsAddr,
           final String clusterToken) {
         return new LeaderDatabaseQuery.BootstrapState(List.of(new LeaderDatabaseQuery.DatabaseInfo(OTHER_DB, 1L)),
             TermIndex.valueOf(3L, MARKER));

@@ -20,10 +20,16 @@ package com.arcadedb.query.polyglot;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.FileManager;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityManager;
 import com.arcadedb.security.SecurityUser;
+import com.arcadedb.utility.DedicatedThreadPool;
 import org.graalvm.polyglot.Context;
 import org.graalvm.polyglot.Engine;
 import org.graalvm.polyglot.EnvironmentAccess;
@@ -34,14 +40,26 @@ import org.graalvm.polyglot.Source;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.io.IOAccess;
 
+import java.io.Closeable;
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.File;
+import java.io.Flushable;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.channels.Channel;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 
@@ -66,6 +84,9 @@ public class GraalPolyglotEngine implements AutoCloseable {
   public final         Context             context;
   private static volatile Set<String>      supportedLanguages;
 
+  /** How long a termination waits for a guest program to unwind before giving up on it (issue #9689). */
+  private static final Duration   TERMINATION_INTERRUPT_GRACE = Duration.ofSeconds(5);
+
   /**
    * Host-access policy for scripts. It starts from {@link HostAccess#ALL} (so the bound {@code database} object's public
    * API is usable from a script) but denies the reflection surface that would let a script escape the {@code allowedPackages}
@@ -85,9 +106,18 @@ public class GraalPolyglotEngine implements AutoCloseable {
    * persisted or replicated. Denied as whole types rather than method by method, so any other path that returns one of
    * these objects to a script ends at the same wall, and at no cost to the Java callers that authorize every request
    * through them: a {@link HostAccess} only governs what a guest language can reach.
+   * <p>
+   * A script works with the records, the schema, the transactions and the statements of its database, through
+   * {@code database.command(...)} and {@code database.query(...)}. The rest of what the bound objects hand out is for host
+   * code: the query engine instances and their registry, the process, thread and executor handles of the JVM, and the file
+   * handles of the host and of the database files. They are denied as whole types too, so a method that returns one of
+   * them to a script, whichever object it is called on, leaves the script with a value it cannot call anything on. The
+   * data, channel and stream interfaces of the file handles are denied with them: a member that one of those interfaces
+   * declares too stays callable when only the class is denied. For the same reason the members that {@link Appendable},
+   * {@link Readable}, {@link Flushable}, {@link Closeable} and {@link AutoCloseable} declare themselves are denied, but
+   * not their subtypes: a type that declares its own {@code close()} or {@code append()}, like a database, a result set or
+   * a string builder, keeps it.
    */
-  /** How long a termination waits for a guest program to unwind before giving up on it (issue #9689). */
-  private static final Duration   TERMINATION_INTERRUPT_GRACE = Duration.ofSeconds(5);
   private static final HostAccess SANDBOXED_HOST_ACCESS = HostAccess.newBuilder(HostAccess.ALL)//
       .denyAccess(Class.class)//
       .denyAccess(ClassLoader.class)//
@@ -96,7 +126,54 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(DatabaseContext.DatabaseContextTL.class)//
       .denyAccess(SecurityDatabaseUser.class)//
       .denyAccess(SecurityUser.class)//
+      // USERS BELONG TO THE SERVER, NOT TO THE DATABASE A SCRIPT WORKS WITH
+      .denyAccess(SecurityManager.class)//
+      // QUERY ENGINES: A SCRIPT RUNS STATEMENTS THROUGH database.command()/query(), NEVER THROUGH AN ENGINE INSTANCE
+      .denyAccess(QueryEngine.class)//
+      .denyAccess(QueryEngine.QueryEngineFactory.class)//
+      .denyAccess(QueryEngineManager.class)//
+      .denyAccess(DedicatedThreadPool.class)//
+      // PROCESS, THREAD AND EXECUTOR HANDLES OF THE JVM
+      .denyAccess(Runtime.class)//
+      .denyAccess(Process.class)//
+      .denyAccess(ProcessBuilder.class)//
+      .denyAccess(ProcessHandle.class)//
+      .denyAccess(Thread.class)//
+      .denyAccess(ThreadGroup.class)//
+      .denyAccess(Executor.class)//
+      // FILE HANDLES OF THE HOST AND OF THE DATABASE FILES
+      .denyAccess(File.class)//
+      .denyAccess(Path.class)//
+      .denyAccess(RandomAccessFile.class)//
+      .denyAccess(FileManager.class)//
+      .denyAccess(ComponentFile.class)//
+      // THE INTERFACES AND THE STREAMS A HANDLE ALSO ANSWERS THROUGH: A MEMBER THAT AN INTERFACE DECLARES TOO IS STILL CALLABLE
+      // THROUGH IT WHEN ONLY THE CLASS IS DENIED
+      .denyAccess(DataInput.class)//
+      .denyAccess(DataOutput.class)//
+      .denyAccess(Channel.class)//
+      .denyAccess(InputStream.class)//
+      .denyAccess(OutputStream.class)//
+      .denyAccess(Reader.class)//
+      .denyAccess(Writer.class)//
+      // THE ROOT INTERFACES OF THE HANDLES: ONLY THE MEMBERS THEY DECLARE THEMSELVES, NOT THEIR SUBTYPES
+      .denyAccess(Appendable.class, false)//
+      .denyAccess(Readable.class, false)//
+      .denyAccess(Flushable.class, false)//
+      .denyAccess(Closeable.class, false)//
+      .denyAccess(AutoCloseable.class, false)//
+      // A PROXY THAT STANDS FOR A JAVA OBJECT (THE RECORD OF A TRIGGER) REACHES A HOST METHOD AS THAT OBJECT, NEVER AS THE PROXY
+      .targetTypeMapping(Value.class, Object.class, GraalPolyglotEngine::isHostBackedProxy,
+          GraalPolyglotEngine::hostObjectOfProxy, HostAccess.TargetMappingPrecedence.HIGHEST)//
       .build();
+
+  private static boolean isHostBackedProxy(final Value value) {
+    return value.isProxyObject() && value.asProxyObject() instanceof HostBackedProxy;
+  }
+
+  private static Object hostObjectOfProxy(final Value value) {
+    return ((HostBackedProxy) value.asProxyObject()).hostObject();
+  }
 
   private GraalPolyglotEngine(final Database database, final Engine engine, final String language, final OutputStream output,
       final List<String> allowedPackages, final List<String> restrictedPackages, final long maxExecutionTimeMs) {
@@ -244,6 +321,18 @@ public class GraalPolyglotEngine implements AutoCloseable {
 
     synchronized (this) {
       return context.eval(source);
+    }
+  }
+
+  /**
+   * Compiles {@code script} without running it, so a syntax error surfaces as a {@link PolyglotException} whose
+   * {@link PolyglotException#isSyntaxError()} is true, and nothing the script does takes effect.
+   */
+  public void parse(final String script) {
+    final Source source = Source.newBuilder(language, script, "src." + language).buildLiteral();
+
+    synchronized (this) {
+      context.parse(source);
     }
   }
 
@@ -413,6 +502,19 @@ public class GraalPolyglotEngine implements AutoCloseable {
       return true;
 
     return msg.contains("invalid literal");
+  }
+
+  /**
+   * Whether {@code e} is a failure the guest itself raised: a {@code throw}, a name it does not define, a syntax error. The one
+   * definition both a script command and a script trigger classify a failure with (issues #14073, #14980).
+   * <p>
+   * Not one: a <b>host</b> exception, which is a Java one thrown by what the script called and is what it is whoever issued
+   * the statement; an <b>internal</b> error of the language; a script that was cancelled, interrupted or made the context
+   * exit; one that exhausted a resource. Nothing the script wrote is established as wrong by any of them.
+   */
+  public static boolean isRaisedByGuest(final PolyglotException e) {
+    return !e.isHostException() && !e.isInternalError() && !e.isCancelled() && !e.isInterrupted() && !e.isResourceExhausted()
+        && !e.isExit();
   }
 
   public static String endUserMessage(final Throwable e, final boolean includePosition) {

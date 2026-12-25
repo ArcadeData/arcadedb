@@ -26,6 +26,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.VirtualElement;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 /**
@@ -60,8 +61,10 @@ public class IdFunction implements StatelessFunction {
     // A virtual node or relationship (create.vNode, meta.graph) is not stored: its id is its own negative number, as APOC's
     if (args[0] instanceof VirtualElement virtual)
       return virtual.getVirtualId();
-    if (args[0] instanceof Identifiable identifiable) {
-      final RID identity = identifiable.getIdentity();
+    // A node or relationship the statement deleted keeps the id it had, as in Neo4j (issue #13582)
+    final RID identity = args[0] instanceof Identifiable identifiable ? identifiable.getIdentity()
+        : args[0] instanceof DeletedEntityMarker deleted ? deleted.getIdentity() : null;
+    if (identity != null) {
       // A lightweight edge has no record, hence no position to pack: its RID is the type marker #bucket:-1 that every
       // lightweight edge of the type shares. Nothing could resolve an id() built from it back to the edge, so there is
       // no id to give (issue #9573); elementId() and the edge itself still identify it.
@@ -99,6 +102,51 @@ public class IdFunction implements StatelessFunction {
               + GlobalConfiguration.OPENCYPHER_ID_BUCKET_BITS.getKey() + "`.");
 
     return ((long) bucketId << positionBits) | (position & positionMask);
+  }
+
+  /**
+   * The {@code id()} the text of a RID ({@code '#0:1'}) stands for, or null when it stands for none: the text is not
+   * {@code #bucket:position}, or a component is negative or does not fit the bits {@link #encodeRidAsLong(RID)} reserves for it. No
+   * record a query compares with can have such an id, so the text is like any other text there, not an error (issue #15795). Unlike
+   * {@link #encodeRidAsLong(RID)}, which must refuse a record it cannot give an id to, this never throws, and it allocates nothing
+   * but the result: a filter asks it once per row.
+   */
+  public static Long encodeRidTextAsLong(final String text) {
+    if (text.isEmpty() || text.charAt(0) != '#')
+      return null;
+    final int colon = text.indexOf(':');
+    if (colon < 0)
+      return null;
+
+    final int bucketBits = GlobalConfiguration.OPENCYPHER_ID_BUCKET_BITS.getValueAsInteger();
+    final int positionBits = 63 - bucketBits;
+    final long bucketId = ridComponent(text, 1, colon, (1L << bucketBits) - 1);
+    if (bucketId < 0)
+      return null;
+    final long position = ridComponent(text, colon + 1, text.length(), (1L << positionBits) - 1);
+    return position < 0 ? null : (bucketId << positionBits) | position;
+  }
+
+  /**
+   * The integer {@code text[from, to)} spells, read as {@link RID#RID(String)} reads it (an optional sign, any decimal digits), or -1
+   * when it is no integer or is out of {@code [0, max]}.
+   */
+  private static long ridComponent(final String text, final int from, final int to, final long max) {
+    int i = from;
+    final boolean negative = i < to && text.charAt(i) == '-';
+    if (negative || i < to && text.charAt(i) == '+')
+      i++;
+    if (i >= to)
+      return -1;
+    long value = 0;
+    for (; i < to; i++) {
+      final int digit = Character.digit(text.charAt(i), 10);
+      // compared before the multiplication, which could overflow; the first test keeps the subtraction from going below zero
+      if (digit < 0 || digit > max || value > (max - digit) / 10)
+        return -1;
+      value = value * 10 + digit;
+    }
+    return negative && value != 0 ? -1 : value;
   }
 
   /**

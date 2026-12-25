@@ -833,6 +833,10 @@
       "allDeclaredFields": true
     },
     {
+      "type": "com.arcadedb.query.sql.parser.CastExpression",
+      "allDeclaredFields": true
+    },
+    {
       "type": "com.arcadedb.query.sql.parser.CheckDatabaseStatement",
       "allDeclaredFields": true
     },
@@ -1014,6 +1018,10 @@
     },
     {
       "type": "com.arcadedb.query.sql.parser.DropTypeStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.EmptyStatement",
       "allDeclaredFields": true
     },
     {
@@ -4444,6 +4452,15 @@
       ]
     },
     {
+      "type": "com.arcadedb.index.fulltext.TextTrigramAnalyzer",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
       "type": "org.apache.lucene.analysis.standard.StandardAnalyzer",
       "methods": [
         {
@@ -4776,6 +4793,17 @@
       "fields": [
         {
           "name": "cacheEviction"
+        },
+        {
+          "name": "fileLogWorker"
+        }
+      ]
+    },
+    {
+      "type": "org.apache.ratis.server.raftlog.segmented.SegmentedRaftLogWorker",
+      "fields": [
+        {
+          "name": "safeCacheEvictIndex"
         }
       ]
     },

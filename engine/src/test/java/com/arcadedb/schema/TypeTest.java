@@ -1597,6 +1597,77 @@ class TypeTest extends TestHelper {
     assertThat(result[1]).isEqualTo(2L);
   }
 
+  /**
+   * castComparableNumberIsIdentity() lets a fold skip the cast (#13009), so it must answer true only for a pair the cast hands
+   * back untouched: the very same instances, not equal ones.
+   */
+  @Test
+  void castComparableNumberIsIdentityOnlyWhenTheCastChangesNothing() {
+    final Number[][] sameClassPairs = { { (byte) 1, (byte) 2 }, { (short) 1, (short) 2 }, { 1, 2 }, { 1L, 2L }, { 1.5f, 2.5f },
+        { 1.5d, 2.5d }, { new BigInteger("12345678901234567890"), new BigInteger("2") }, { Float.NaN, Float.POSITIVE_INFINITY },
+        { Double.NEGATIVE_INFINITY, Double.NaN } };
+    for (final Number[] pair : sameClassPairs) {
+      assertThat(Type.castComparableNumberIsIdentity(pair[0], pair[1])).as("%s pair", pair[0].getClass().getSimpleName()).isTrue();
+      final Number[] cast = Type.castComparableNumber(pair[0], pair[1]);
+      assertThat(cast[0]).as("%s pair, left", pair[0].getClass().getSimpleName()).isSameAs(pair[0]);
+      assertThat(cast[1]).as("%s pair, right", pair[0].getClass().getSimpleName()).isSameAs(pair[1]);
+    }
+
+    // A PAIR OF DECIMALS IS STRIPPED OF ITS TRAILING ZEROS: NOT AN IDENTITY
+    final BigDecimal left = new BigDecimal("1.50");
+    final BigDecimal right = new BigDecimal("2.0");
+    assertThat(Type.castComparableNumberIsIdentity(left, right)).isFalse();
+    final Number[] cast = Type.castComparableNumber(left, right);
+    assertThat(cast[0]).isNotSameAs(left).isEqualTo(new BigDecimal("1.5"));
+    assertThat(cast[1]).isNotSameAs(right).isEqualTo(new BigDecimal("2"));
+
+    // MIXED CLASSES ARE CAST
+    assertThat(Type.castComparableNumberIsIdentity(1, 2L)).isFalse();
+    assertThat(Type.castComparableNumberIsIdentity(1.5f, 2.5d)).isFalse();
+    assertThat(Type.castComparableNumberIsIdentity(1, new BigDecimal("2"))).isFalse();
+    assertThat(Type.castComparableNumberIsIdentity(new BigInteger("2"), 2L)).isFalse();
+  }
+
+  /**
+   * castOrderableNumber() is castComparableNumber() without the #7613 strip: min(), max() and the STATS facet answer one of the
+   * two operands, so neither may come back with a scale the value never had (#14932).
+   */
+  @Test
+  void castOrderableNumberKeepsTheScaleOfEveryOperand() {
+    // A PAIR OF DECIMALS IS HANDED BACK UNTOUCHED
+    final BigDecimal left = new BigDecimal("1.50");
+    final BigDecimal right = new BigDecimal("2.0");
+    Number[] pair = Type.castOrderableNumber(left, right);
+    assertThat(pair[0]).isSameAs(left);
+    assertThat(pair[1]).isSameAs(right);
+
+    // AN INTEGER WIDENED TO DECIMAL KEEPS THE SCALE OF ITS CONVERSION: 200, NOT 2E+2
+    pair = Type.castOrderableNumber(left, 200);
+    assertThat(pair[0]).isSameAs(left);
+    assertThat(pair[1]).hasToString("200");
+    pair = Type.castOrderableNumber(200L, left);
+    assertThat(pair[0]).hasToString("200");
+    assertThat(pair[1]).isSameAs(left);
+    pair = Type.castOrderableNumber(new BigInteger("200"), 7L);
+    assertThat(pair[0]).hasToString("200");
+    assertThat(pair[1]).hasToString("7");
+
+    // A DOUBLE WIDENED TO DECIMAL READS AS THE DOUBLE DOES
+    pair = Type.castOrderableNumber(200.0d, left);
+    assertThat(pair[0]).hasToString("200.0");
+    assertThat(pair[1]).isSameAs(left);
+
+    // THE COMMON CLASS IS THE ONE castComparableNumber() PICKS
+    pair = Type.castOrderableNumber(3, 2.5d);
+    assertThat(pair[0]).isEqualTo(3.0d);
+    assertThat(pair[1]).isEqualTo(2.5d);
+
+    // castComparableNumber() STILL STRIPS THE SAME PAIR FOR AN EQUALITY (#7613)
+    pair = Type.castComparableNumber(left, 200);
+    assertThat(pair[0]).isEqualTo(new BigDecimal("1.5"));
+    assertThat(pair[1]).isEqualTo(new BigDecimal("2E+2"));
+  }
+
   // ───── asString (deprecated) ─────
 
   @Test

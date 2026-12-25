@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
@@ -45,10 +46,14 @@ public class ArrayRangeSelector extends SimpleNode {
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
     if (from != null) {
       builder.append(from);
-    } else {
+    } else if (fromSelector != null) {
       fromSelector.toString(params, builder);
     }
     if (newRange) {
+      // "1..3" is one INTEGER_RANGE token, but in any other shape a digit glued to the operator lexes as a float ("1." of
+      // "1..", "1..(2)", "x - 1..3") and the rendering does not parse again: keep them apart (issue #12849)
+      if ((from == null || to == null) && builder.length() > 0 && Character.isDigit(builder.charAt(builder.length() - 1)))
+        builder.append(' ');
       builder.append("..");
       if (included) {
         builder.append('.');
@@ -58,7 +63,7 @@ public class ArrayRangeSelector extends SimpleNode {
     }
     if (to != null) {
       builder.append(to);
-    } else {
+    } else if (toSelector != null) {
       toSelector.toString(params, builder);
     }
   }
@@ -74,33 +79,11 @@ public class ArrayRangeSelector extends SimpleNode {
     if (fromSelector != null) {
       lFrom = fromSelector.getValue(currentRecord, result, context);
     }
-    if (lFrom == null) {
-      lFrom = 0;
-    }
     Integer lTo = to;
     if (toSelector != null) {
       lTo = toSelector.getValue(currentRecord, result, context);
     }
-    if (included) {
-      lTo++;
-    }
-    if (lFrom > lTo) {
-      return null;
-    }
-    final Object[] arrayResult = MultiValue.array(result);
-
-    if (arrayResult == null || arrayResult.length == 0) {
-      return arrayResult;
-    }
-    lFrom = Math.max(lFrom, 0);
-    if (arrayResult.length < lFrom) {
-      return null;
-    }
-    lFrom = Math.min(lFrom, arrayResult.length - 1);
-
-    lTo = Math.min(lTo, arrayResult.length);
-
-    return Arrays.asList(Arrays.copyOfRange(arrayResult, lFrom, lTo));
+    return slice(result, lFrom, lTo);
   }
 
   public Object execute(final Result currentRecord, final Object result, final CommandContext context) {
@@ -114,17 +97,23 @@ public class ArrayRangeSelector extends SimpleNode {
     if (fromSelector != null) {
       lFrom = fromSelector.getValue(currentRecord, result, context);
     }
-    if (lFrom == null) {
-      lFrom = 0;
-    }
     Integer lTo = to;
     if (toSelector != null) {
       lTo = toSelector.getValue(currentRecord, result, context);
     }
-    if (included) {
-      lTo++;
-    }
-    if (lFrom > lTo) {
+    return slice(result, lFrom, lTo);
+  }
+
+  /**
+   * The elements from {@code lFrom} (0 when absent) up to {@code lTo} (the end when absent), the end included for the inclusive
+   * form. The bounds are clamped into the list, so a range that lies outside it is empty: it used to answer the last element
+   * for a start at the list's length, wrap an inclusive end of {@code Integer.MAX_VALUE} to {@code null}, and throw for an end
+   * below zero (issue #12849). A reversed range ({@code [3..1]}) answers {@code null}, as before.
+   */
+  private Object slice(final Object result, final Integer lFrom, final Integer lTo) {
+    final long start = lFrom == null ? 0 : lFrom;
+    final long end = lTo == null ? Long.MAX_VALUE : (long) lTo + (included ? 1 : 0);
+    if (start > end) {
       return null;
     }
     final Object[] arrayResult = MultiValue.array(result);
@@ -132,14 +121,10 @@ public class ArrayRangeSelector extends SimpleNode {
     if (arrayResult == null || arrayResult.length == 0) {
       return arrayResult;
     }
-    lFrom = Math.max(lFrom, 0);
-    if (arrayResult.length < lFrom)
-      return null;
+    final int first = (int) Math.min(Math.max(start, 0), arrayResult.length);
+    final int last = (int) Math.min(Math.max(end, first), arrayResult.length);
 
-    lFrom = Math.min(lFrom, arrayResult.length - 1);
-    lTo = Math.min(lTo, arrayResult.length);
-
-    return Arrays.asList(Arrays.copyOfRange(arrayResult, lFrom, lTo));
+    return Arrays.asList(Arrays.copyOfRange(arrayResult, first, last));
   }
 
   /**
@@ -185,18 +170,18 @@ public class ArrayRangeSelector extends SimpleNode {
   }
 
   public void setValue(final Object target, final Object value, final CommandContext context) {
-    if (target == null) {
-      return;
-    }
-    if (target.getClass().isArray()) {
-      setArrayValue(target, value, context);
-    } else if (target instanceof List list) {
-      setValue(list, value, context);
-    } else if (MultiValue.isMultiValue(value)) {
-      //TODO
-    }
-    //TODO
+    // any other target, or none, was dropped in silence while the statement reported "count: 1" (#14041)
+    if (target == null)
+      throw new CommandSemanticException(
+          "Cannot set the elements [" + this + "]: the property they belong to has no value. Set it to a LIST first");
 
+    if (target.getClass().isArray())
+      setArrayValue(target, value, context);
+    else if (target instanceof List list)
+      setValue(list, value, context);
+    else
+      throw new CommandSemanticException("Cannot set the elements [" + this + "]: the value they belong to is of type "
+          + target.getClass().getSimpleName() + ", and only a LIST can be written into by range");
   }
 
   public void setValue(final List target, final Object value, final CommandContext context) {
@@ -212,14 +197,11 @@ public class ArrayRangeSelector extends SimpleNode {
       target.clear();
       return;
     }
-    for (int i = 0; i <= to; i++) {
-      if (i < from && target.size() - 1 < i) {
-        target.set(i, null);
-      } else if (i >= from) {
-        target.set(i, value);
-      }
-      //else leave untouched the existing element
-    }
+    // past the end the list grows, padded with null, as for a single index: set() past the end answered an IOOBE (#14041)
+    while (target.size() <= to)
+      target.add(null);
+    for (int i = Math.max(from, 0); i <= to; i++)
+      target.set(i, value);
   }
 
   public void setValue(final Set target, final Object value, final CommandContext context) {
@@ -312,15 +294,11 @@ public class ArrayRangeSelector extends SimpleNode {
     if (from >= to) {
       return;
     }
-    final int range = to - from;
     if (currentValue instanceof List list) {
-      for (int i = 0; i < range; i++) {
-        if (list.size() > from) {
-          list.remove(from);
-        } else {
-          break;
-        }
-      }
+      // the elements l[from..to] reads, end exclusive and clamped to the list. Not a loop of list.remove(from): from is an
+      // Integer, so that called remove(Object) and looked for an element EQUAL to the index, removing nothing (issue #12914)
+      if (from < list.size())
+        list.subList(from, Math.min(to, list.size())).clear();
     } else if (currentValue instanceof Set set) {
       final Iterator iter = set.iterator();
       int count = 0;
@@ -336,7 +314,10 @@ public class ArrayRangeSelector extends SimpleNode {
         count++;
       }
     } else {
-      throw new CommandExecutionException("Trying to remove elements from " + currentValue + " (" + currentValue.getClass().getSimpleName() + ")");
+      // A value that is not a collection cannot lose elements: the refusal is a client error (issue #14041), not an
+      // internal failure.
+      throw new CommandSemanticException("Cannot remove elements: the value they belong to is of type " + currentValue.getClass().getSimpleName()
+          + ", and only a LIST can lose elements");
     }
   }
   @Override
