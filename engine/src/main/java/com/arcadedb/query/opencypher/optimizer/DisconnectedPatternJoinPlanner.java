@@ -116,6 +116,7 @@ final class DisconnectedPatternJoinPlanner {
   private final Map<EquiJoinKey, BooleanExpression> keyConjuncts = new IdentityHashMap<>();
   private       Set<String>             allVariables;
   private       Unit                    driver;
+  private       boolean                 subqueryBody = false;
 
   /** One independently matched part of the pattern. */
   static final class Unit {
@@ -295,7 +296,11 @@ final class DisconnectedPatternJoinPlanner {
     JoinChoice seek = null;
     JoinChoice other = null;
     for (final Unit candidate : candidates) {
-      applyLocalConjuncts(candidate);
+      if (subqueryBody && isHashedWhole(left, candidate))
+        // The filter above the join evaluates them on the rows of the key alone
+        candidate.localConjuncts.clear();
+      else
+        applyLocalConjuncts(candidate);
       final JoinChoice fetched = idNestedLoop(left, candidate);
       if (fetched != null) {
         byId = cheaper(byId, fetched);
@@ -395,6 +400,23 @@ final class DisconnectedPatternJoinPlanner {
       best = leftRows <= 1 ? hashJoin : cheaper(best, hashJoin);
     }
     return best;
+  }
+
+  /**
+   * Whether the candidate is a scan of its label that only a hash join on a key relates to the left rows. In the body of a subquery
+   * that join compares the key of every node with the one row the body starts from, so what the WHERE asks of the node alone is asked
+   * after the key, as the steps do: before it, it would be evaluated on every node of the label for each outer row (#15593).
+   */
+  private boolean isHashedWhole(final Unit left, final Unit candidate) {
+    if (candidate.localConjuncts.isEmpty() || !(candidate.operator instanceof NodeByLabelScan) || idNestedLoop(left, candidate) != null)
+      return false;
+    final EquiJoinKey[] keys = equiJoinKeys(left, candidate);
+    return keys.length > 0 && indexNestedLoop(left, candidate, keys) == null && inListNestedLoop(left, candidate) == null;
+  }
+
+  /** Whether the joins planned run in the body of a subquery, once for each row of the enclosing statement (#15593). */
+  void setSubqueryBody(final boolean subqueryBody) {
+    this.subqueryBody = subqueryBody;
   }
 
   /** The part the plan starts from: its anchor is the plan's anchor. */

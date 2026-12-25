@@ -21,6 +21,8 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -35,6 +37,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 
 /**
@@ -65,6 +68,15 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
   private final BiPredicate<Result, Result> pairFilter;
   /** Whether the left input is the one read into the hash table, the right one streamed. */
   private final boolean                     buildLeft;
+  /** The most rows a table kept for the next runs holds, as the steps hash a scan of at most (MatchNodeStep). */
+  private static final int  MAX_KEPT_ROWS          = 200_000;
+  /** A table of fewer keys over at least {@link #MIN_ROWS_TO_JUDGE} rows is not kept: a key gives back a large part of the input. */
+  private static final int  MIN_KEPT_KEYS          = 8;
+  private static final int  MIN_ROWS_TO_JUDGE      = 64;
+  private static final AtomicLong NEXT_ID          = new AtomicLong();
+
+  private final String                      keptKey          = "cypher.hashJoin." + NEXT_ID.getAndIncrement();
+  private       boolean                     keepTable        = false;
   private       int                         compactAfterRows = 0;
   private       boolean                     reexecuteRightPastBudget = false;
   private       boolean                     oneLeftRow               = false;
@@ -130,6 +142,30 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
     return oneLeftRow;
   }
 
+  /**
+   * Keeps the table of the right input for the next executions in the same context (#15593): the plan of a subquery body runs again
+   * for every row of the enclosing statement, which would read the whole right input each time. The first run pairs its rows as
+   * without it, so a body run once pays for no table; the second builds the table, as the steps hash a scan from its second pass on.
+   * The table holds the keys, and the rows by record id where the record can be read again, for up to {@value #MAX_KEPT_ROWS} rows.
+   * Only for a statement that writes nothing, whose right input reads nothing of the left one.
+   */
+  public void setKeepTable(final boolean keepTable) {
+    this.keepTable = keepTable;
+  }
+
+  public boolean isKeepTable() {
+    return keepTable;
+  }
+
+  /** What the runs of one context share, see {@link #setKeepTable}. */
+  private static final class KeptTable {
+    private boolean             ranBefore;
+    private boolean             declined;
+    private RowBuffer           rows;
+    private Map<Object, Object> rowsByKey;
+    private IntList             unhashableRows;
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
@@ -146,6 +182,8 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       private boolean finished    = false;
       /** Whether the table passed its budget: the right input is then executed again for each probe row. */
       private boolean   overflowed;
+      /** Whether the table is the one the runs of this context share, not to be cleared with this run. */
+      private boolean   keptTable;
       /** Whether the right input is streamed to the first probe row, filling the table as it is read. */
       private boolean   streamingFirstProbe;
       private ResultSet rightAgain;
@@ -212,18 +250,23 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           return;
         }
 
+        if (keepTable && !buildLeft && compactAfterRows > 0 && pairFilter == null && keyComparisons != null && startOnKeptTable())
+          return;
+
         if (reexecuteRightPastBudget && !buildLeft) {
           // The first probe row is paired as the right input streams, which fills the table on the way: a LIMIT met on that row
           // stops the reading, and the probe side is never asked for a row before it is needed (#15778)
           streamingFirstProbe = true;
-          currentProbe = probeResults.next();
-          probeKey = probeKey();
+          if (currentProbe == null) {
+            currentProbe = probeResults.next();
+            probeKey = probeKey();
+          }
           // A probe row no key equals pairs with nothing: the table is then built when a second probe row arrives
           if (probeKey != EquiJoinKey.NO_MATCH) {
             // A probe input of one row, as the planner knows it, needs no table: a second row builds it, unexpected
             if (!oneLeftRow)
               newTable();
-            rightAgain = right.execute(context, nRecords);
+            rightAgain = oneLeftRow && keepTable ? streamRightToOneRow() : right.execute(context, nRecords);
           }
           return;
         }
@@ -231,6 +274,108 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         build();
         if (!overflowed && buildRows.size() == 0)
           finish();
+      }
+
+      /** The right input for the one probe row of a run of a subquery body: a scan compares a key it can read on the vertex before it makes a row of it. */
+      private ResultSet streamRightToOneRow() {
+        if (right instanceof NodeByLabelScan scan && keyComparisons != null)
+          for (int i = 0; i < keys.length; i++)
+            if (keys[i].right() instanceof PropertyAccessExpression access && access.getVariableName().equals(scan.getVariable())) {
+              final EquiJoinKey key = keys[i];
+              final Object wanted = probeValues[i];
+              final Object wantedKey = EquiJoinKey.canonicalKeyOf(new EquiJoinKey[] { key }, new Object[] { wanted });
+              if (wantedKey == EquiJoinKey.UNHASHABLE)
+                continue;
+              final String property = access.getPropertyName();
+              return scan.execute(context, nRecords, vertex -> key.mayEqual(wanted, wantedKey, TemporalUtil.convertFromStorage(vertex, property)));
+            }
+        return right.execute(context, nRecords);
+      }
+
+      /**
+       * Pairs the rows of this run on the table the runs of this context share, building it when this is the second run that needs it.
+       * False when there is none: the first probe row is then read, and paired as in a join that keeps no table.
+       */
+      private boolean startOnKeptTable() {
+        currentProbe = probeResults.next();
+        probeKey = probeKey();
+        if (probeKey == EquiJoinKey.NO_MATCH)
+          return false;
+        KeptTable kept = (KeptTable) context.getCachedValue(keptKey);
+        if (kept == null) {
+          kept = new KeptTable();
+          context.setCachedValue(keptKey, kept);
+        }
+        if (kept.declined || !kept.ranBefore) {
+          kept.ranBefore = true;
+          return false;
+        }
+        if (kept.rows == null && !buildKept(kept)) {
+          kept.declined = true;
+          return false;
+        }
+        keptTable = true;
+        buildRows = kept.rows;
+        rowsByKey = kept.rowsByKey;
+        unhashableRows = kept.unhashableRows;
+        selectCandidates(probeKey);
+        return true;
+      }
+
+      private boolean buildKept(final KeptTable kept) {
+        if (right.getEstimatedCardinality() > MAX_KEPT_ROWS)
+          return false;
+        // No bytes are charged to the query, which has no end this operator hears of: the rows are record ids, and capped
+        joinLimit = OperationHeapLimit.of(context.getDatabase(), "hash join");
+        buildRows = new RowBuffer(context.getDatabase(), joinLimit, 1);
+        rowsByKey = new HashMap<>();
+        unhashableRows = new IntList();
+        boolean complete = false;
+        try (final ResultSet rows = isScanByOneProperty() ? scanIntoTable() : right.execute(context, nRecords)) {
+          while (rows.hasNext()) {
+            guard.check();
+            final Result row = rows.next();
+            addToTable(row, EquiJoinKey.canonicalKey(keys, false, row, context));
+            if (buildRows.size() > MAX_KEPT_ROWS)
+              return false;
+          }
+          if (buildRows.size() >= MIN_ROWS_TO_JUDGE && rowsByKey.size() < MIN_KEPT_KEYS)
+            return false;
+          complete = true;
+        } catch (final HeapLimitExceededException e) {
+          return false;
+        } finally {
+          if (!complete)
+            releaseBuffer();
+        }
+        kept.rows = buildRows;
+        kept.rowsByKey = rowsByKey;
+        kept.unhashableRows = unhashableRows;
+        return true;
+      }
+
+      /** Whether the right input is a scan with no filter of its own, joined on one property of its vertices. */
+      private boolean isScanByOneProperty() {
+        return right instanceof NodeByLabelScan scan && scan.getWhereFilter() == null && keys.length == 1
+            && keys[0].right() instanceof PropertyAccessExpression access && access.getVariableName().equals(scan.getVariable());
+      }
+
+      /** The scan, adding every vertex to the table as it reads it, with no row made for it: it hands on only those past the cap. */
+      private ResultSet scanIntoTable() {
+        final NodeByLabelScan scan = (NodeByLabelScan) right;
+        final String property = ((PropertyAccessExpression) keys[0].right()).getPropertyName();
+        final String variable = scan.getVariable();
+        return scan.execute(context, nRecords, vertex -> {
+          if (buildRows.size() > MAX_KEPT_ROWS)
+            return true;
+          final Object key = EquiJoinKey.canonicalValue(TemporalUtil.convertFromStorage(vertex, property), keys[0].floatReading());
+          if (key != EquiJoinKey.NO_MATCH) {
+            final int index = buildRows.size();
+            buildRows.addRecord(variable, vertex);
+            addKey(index, key);
+          }
+          return false;
+        });
       }
 
       private void newTable() {
@@ -247,6 +392,10 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
           return;
         final int index = buildRows.size();
         buildRows.add(row);
+        addKey(index, key);
+      }
+
+      private void addKey(final int index, final Object key) {
         if (key == EquiJoinKey.UNHASHABLE) {
           unhashableRows.add(index);
           joinLimit.charge(Integer.BYTES);
@@ -316,6 +465,12 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
             int index;
             while ((index = nextCandidate()) >= 0) {
               guard.check();
+              if (keptTable) {
+                // The planner puts a kept table under a join that decides its keys and filters no pair
+                if (pairOnKeptTable(index))
+                  return true;
+                continue;
+              }
               // A compact buffer answers null for a row whose record was deleted since it was buffered
               final Result buildRow = buildRows.get(index);
               if (buildRow != null && (pairFilter == null || (buildLeft ?
@@ -399,6 +554,16 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         return EquiJoinKey.canonicalKeyOf(keys, probeValues);
       }
 
+      // Merges a row of the kept table into the probe row at once: with one match per outer row, each row made counts
+      private boolean pairOnKeptTable(final int index) {
+        final ResultInternal merged = ResultInternal.copyBindings(currentProbe, 2);
+        if (!buildRows.addTo(index, merged) || !EquiJoinKey.holds(keys, keyComparisons, probeValues, merged, context))
+          return false;
+        pending = merged;
+        pendingMerged = merged;
+        return true;
+      }
+
       // Whether the pair holds every key the join decides; when it does, the merged row is the one handed on
       private boolean keysHold(final Result buildRow) {
         if (keyComparisons == null || buildLeft)
@@ -467,8 +632,9 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
       }
 
       private void releaseBuffer() {
-        if (buildRows != null)
+        if (buildRows != null && !keptTable)
           buildRows.clear();
+        buildRows = null;
         rowsByKey = null;
         unhashableRows = null;
         // The rows of the last key are an array of the table: it goes with it
@@ -477,6 +643,7 @@ public class ValueHashJoin extends AbstractPhysicalOperator {
         // The hash table goes with the rows
         if (joinLimit != null)
           joinLimit.release();
+        joinLimit = null;
       }
 
       @Override
