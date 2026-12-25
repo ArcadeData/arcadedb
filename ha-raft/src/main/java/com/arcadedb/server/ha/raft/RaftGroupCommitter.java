@@ -311,6 +311,11 @@ class RaftGroupCommitter {
       }
     } catch (final RuntimeException e) {
       throw e;
+    } catch (final InterruptedException e) {
+      // an entry that is still queued must not be sent after the caller was told it is not replicated; when it is already
+      // dispatched the cancel fails and dispatchAware says so
+      pending.tryCancel();
+      throw dispatchAware(pending, "Group commit interrupted");
     } catch (final Exception e) {
       throw dispatchAware(pending, "Group commit failed: " + e.getMessage());
     }
