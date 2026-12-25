@@ -208,7 +208,9 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
     exportedVertices = null;
     try {
       commitExportFile(tempFile, exportFile);
-    } catch (final IOException e) {
+    } catch (final IOException | RuntimeException e) {
+      // RUNTIME TOO: a filesystem whose hard links the no-overwrite commit needs are unsupported surfaces as an
+      // ExportException, and the staged temp and the claim are owed the same cleanup as on an IOException
       deleteTempExportFile(tempFile);
       releaseExportFile(lock);
       throw e;

@@ -126,37 +126,57 @@ public abstract class AbstractExporterFormat {
   }
 
   /**
-   * Renames a completed temporary export ({@link #createTempExportFile(File)}) onto its target, atomically where
+   * Publishes a completed temporary export ({@link #createTempExportFile(File)}) at its target, atomically where
    * the filesystem allows it (issue #15976). With {@code overwriteFile} the rename replaces a previous export,
    * after copying that export's POSIX permissions onto the temporary, so an overwrite keeps the permissions the
    * file already had - truncating it in place, as the pre-#15976 code did, never changed them, while a fresh
-   * temporary carries the umask-derived ones of {@link #createTempExportFile(File)}. Without
-   * {@code overwriteFile} the target's non-existence is rechecked immediately before the rename and the commit
-   * refuses when a file is there: {@code ATOMIC_MOVE} without {@code REPLACE_EXISTING} is documented as
-   * implementation-specific and on some platforms replaces an existing target anyway, so the rename alone is not
-   * the refusal {@link #refuseExistingTarget(File)} makes under the claim. Cooperating exporters are serialized
-   * by that claim; a writer that ignores it could still create the target in the window between the recheck and
-   * the rename, which no check here can close. Call only after the writer over the temporary has been closed
-   * (gzip flushed): renaming a still-open file is what the pre-#15976 code effectively published.
+   * temporary carries the umask-derived ones of {@link #createTempExportFile(File)}.
+   * <p>
+   * Without {@code overwriteFile} the commit must refuse when a file is at the target, and a rename cannot promise
+   * that: {@code ATOMIC_MOVE} without {@code REPLACE_EXISTING} is documented as implementation-specific, and on
+   * OpenJDK it performs a plain rename that replaces an existing target anyway (verified on OpenJDK 17 and 21), so
+   * neither the rename nor a recheck of the target's non-existence immediately before it - a writer ignoring the
+   * claim could still create the target in between - is the refusal {@link #refuseExistingTarget(File)} makes under
+   * the claim. Instead the temporary is hard-linked onto the target with {@link Files#createLink(Path, Path)},
+   * which fails atomically with {@link FileAlreadyExistsException} when the target is there, and the temporary
+   * name is then deleted (both names are one file until that delete). A filesystem without hard-link support
+   * throws {@link UnsupportedOperationException}, surfaced as an {@link ExportException} rather than risking a
+   * silent replacement: the export fails closed, and the caller deletes the temporary as on any other refusal.
+   * Call only after the writer over the temporary has been closed (gzip flushed): publishing a still-open file is
+   * what the pre-#15976 code effectively did.
    */
   protected final void commitExportFile(final File tempFile, final File exportFile) throws IOException {
     final Path target = exportFile.toPath();
-    if (settings.overwriteFile)
+    final Path temp = tempFile.toPath();
+
+    if (settings.overwriteFile) {
       preserveExistingTargetPermissions(tempFile, target);
-    else if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
-      throw new FileAlreadyExistsException(target.toString());
+      try {
+        Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      } catch (final AtomicMoveNotSupportedException e) {
+        // SAME DIRECTORY, SO A PLAIN MOVE IS THE SAME RENAME: only the atomicity guarantee is given up, and only on
+        // a filesystem that does not offer it even for one directory.
+        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+      }
+      return;
+    }
+
     try {
-      if (settings.overwriteFile)
-        Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-      else
-        Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE);
-    } catch (final AtomicMoveNotSupportedException e) {
-      // SAME DIRECTORY, SO A PLAIN MOVE IS THE SAME RENAME: only the atomicity guarantee is given up, and only on
-      // a filesystem that does not offer it even for one directory.
-      if (settings.overwriteFile)
-        Files.move(tempFile.toPath(), target, StandardCopyOption.REPLACE_EXISTING);
-      else
-        Files.move(tempFile.toPath(), target);
+      Files.createLink(target, temp);
+    } catch (final UnsupportedOperationException e) {
+      throw new ExportException(
+          "The export file '%s' cannot be published without overwriting: this filesystem does not support the hard links that promise needs"
+              .formatted(exportFile), e);
+    }
+    // THE TARGET NOW NAMES THE COMPLETED FILE: REMOVE THE TEMPORARY NAME. A FAILED DELETE LEAVES A SECOND NAME FOR
+    // THE PUBLISHED ARCHIVE BEHIND, WHICH THE WARNING NAMES FOR AN OPERATOR TO REMOVE; IT MUST NOT REPORT THE
+    // EXPORT AS FAILED WHEN THE EXPORT IS ALREADY AT THE TARGET UNDER ITS REQUESTED NAME.
+    try {
+      Files.delete(temp);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not delete the staged export temp file '%s' after publishing it at '%s': both names now point at the complete export and the temp name should be removed",
+          null, tempFile, exportFile);
     }
   }
 
