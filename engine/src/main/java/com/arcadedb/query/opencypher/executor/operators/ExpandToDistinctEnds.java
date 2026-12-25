@@ -28,6 +28,7 @@ import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
@@ -209,6 +210,10 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
       private final List<Result> buffer      = new ArrayList<>();
       private       int          bufferIndex = 0;
       private       boolean      finished    = false;
+      // The chain walk of the input row being drained, kept across batches: draining it into the
+      // buffer in one go would hold every path row of a high-fanout input before yielding any
+      private       ResultSet    chain;
+      private       Vertex       boundTarget;
 
       @Override
       public boolean hasNext() {
@@ -230,24 +235,34 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
       private void fetchMore(final int n) {
         buffer.clear();
         bufferIndex = 0;
-        while (buffer.size() < n && inputResults.hasNext()) {
-          final Result input = inputResults.next();
-          final Object boundEnd = input.getProperty(endVariable);
-          final Vertex boundTarget = boundEnd instanceof Vertex vertex ? vertex : null;
-          ResultSet walked = singleRow(input);
-          for (final ExpandAll hop : hops)
-            walked = hop.expand(context, nRecords, walked);
-          final ResultSet chain = walked;
-          try (chain) {
-            while (chain.hasNext()) {
-              final Result row = chain.next();
-              if (boundTarget != null) {
-                final Object end = row.getProperty(endVariable);
-                if (!(end instanceof Vertex vertex) || !vertex.getIdentity().equals(boundTarget.getIdentity()))
-                  continue;
-              }
-              buffer.add(row);
+        while (buffer.size() < n) {
+          if (chain == null) {
+            if (!inputResults.hasNext()) {
+              finished = true;
+              break;
             }
+            final Result input = inputResults.next();
+            final Object boundEnd = input.getProperty(endVariable);
+            boundTarget = boundEnd instanceof Vertex vertex ? vertex : null;
+            ResultSet walked = singleRow(input);
+            for (final ExpandAll hop : hops)
+              walked = hop.expand(context, nRecords, walked);
+            chain = walked;
+          }
+          while (buffer.size() < n && chain.hasNext()) {
+            final Result row = chain.next();
+            if (boundTarget != null) {
+              final Object end = row.getProperty(endVariable);
+              if (!(end instanceof Vertex vertex) || !vertex.getIdentity().equals(boundTarget.getIdentity()))
+                continue;
+            }
+            buffer.add(row);
+          }
+          if (buffer.size() < n) {
+            // The chain is exhausted: only now move on to the next input row
+            chain.close();
+            chain = null;
+            boundTarget = null;
           }
         }
         if (buffer.isEmpty())
@@ -256,6 +271,10 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
 
       @Override
       public void close() {
+        if (chain != null) {
+          chain.close();
+          chain = null;
+        }
         inputResults.close();
       }
     };
@@ -438,12 +457,19 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
   /** The steps of {@code hop} from {@code source}: its relationships when it has to tell them apart, its neighbours otherwise. */
   private Iterator<?> steps(final ExpandAll hop, final Vertex source, final CommandContext context) {
     final Vertex.DIRECTION direction = hop.getDirection().toArcadeDirection();
+    // An undirected hop yields each relationship once: a self-loop sits in both adjacency lists of
+    // its vertex, so walking both reaches it twice and the walk would explore every prefix through
+    // it twice over (2^k copies for k self-loops), as ExpandAll already guards against
     if (hop.getEdgeTrackingVar() == null && (hop.getSameClausePrecedingRelVars() == null || hop.getSameClausePrecedingRelVars()
-        .isEmpty()))
-      return source.getVertices(direction, hop.getEdgeTypes()).iterator();
-    final Iterator<Edge> edges = source instanceof VertexInternal internal ?
+        .isEmpty())) {
+      final Iterator<Vertex> neighbors = source.getVertices(direction, hop.getEdgeTypes()).iterator();
+      return hop.getDirection() == Direction.BOTH ? SelfLoops.deduplicating(neighbors, source.getIdentity()) : neighbors;
+    }
+    Iterator<Edge> edges = source instanceof VertexInternal internal ?
         ((DatabaseInternal) context.getDatabase()).getGraphEngine().getEdgesKnowingEndpoints(internal, direction, hop.getEdgeTypes()) :
         source.getEdges(direction, hop.getEdgeTypes()).iterator();
+    if (hop.getDirection() == Direction.BOTH)
+      edges = SelfLoops.deduplicatingEdges(edges);
     return new EdgeStep(edges);
   }
 
