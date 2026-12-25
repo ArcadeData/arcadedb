@@ -374,6 +374,18 @@ class GroupByProjectionTest {
 
     // Regression: #15990
     @Test
+    void letKeyThatIsUnwoundKeepsTheValueOfItsGroup() {
+      database.command("sql", "CREATE DOCUMENT TYPE U");
+      database.transaction(() -> {
+        for (int i = 1; i <= 3; i++)
+          database.command("sql", "INSERT INTO U SET k = ?", i);
+      });
+      assertThat(column("SELECT $x, count(*) AS c FROM U LET $x = [k, k] GROUP BY $x ORDER BY k UNWIND $x", "$x"))
+          .containsExactly(1, 1, 2, 2, 3, 3);
+    }
+
+    // Regression: #15990
+    @Test
     void dollarColumnNamedAsALetVariableKeepsItsOwnValue() {
       for (final String clause : List.of("ORDER BY k", "UNWIND [1] AS u", "ORDER BY k UNWIND [1] AS u"))
         assertThat(column("SELECT count(*) + 100 AS $x FROM P LET $x = g GROUP BY g " + clause, "$x")).as(clause)
