@@ -90,6 +90,9 @@ class PostgresRowHeapTest {
     assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, large, heap));
     assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, new BigDecimal("1E-1000000000"), heap));
     assertRefused(heap -> PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, List.of(large), heap));
+    // the zeros of the elements add up
+    assertRefused(heap -> PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC,
+        Collections.nCopies(100_000, new BigDecimal("1E+1024")), heap));
     // the digits count too: 2,000 of them after 99,998,001 zeros
     final BigDecimal digits = new BigDecimal(new BigInteger("7".repeat(2_000)), 100_000_001);
     assertRefused(heap -> PostgresType.NUMERIC.toText(PostgresType.NUMERIC, digits, heap));

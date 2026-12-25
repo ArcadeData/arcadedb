@@ -230,7 +230,8 @@ public enum PostgresType {
       .append(POSTGRES_TIMETZ_OUTPUT).toFormatter();
   // PostgreSQL's uuid, which only a bound parameter carries here: no column is announced under it (issue #11838)
   private static final int               UUID_CODE                   = 2950;
-  // The characters the plain text of a decimal may have before they are counted
+  // The characters the plain text of a decimal may have before they are counted: in an array, what every element is counted anyway
+  private static final int               MAX_UNCOUNTED_IN_ARRAY      = 8;
   private static final int               MAX_UNCOUNTED_CHARACTERS    = 1024;
 
   /**
@@ -1698,7 +1699,7 @@ public enum PostgresType {
     else
       zeros = scale - value.precision() + 1;
     final long uncounted = Math.max(0L, zeros) + (digitsCounted ? 0L : value.precision());
-    if (uncounted > MAX_UNCOUNTED_CHARACTERS) {
+    if (uncounted > (digitsCounted ? MAX_UNCOUNTED_IN_ARRAY : MAX_UNCOUNTED_CHARACTERS)) {
       heap.beginValue();
       heap.text(uncounted);
       heap.endValue();
