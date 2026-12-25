@@ -66,6 +66,7 @@ import org.codehaus.groovy.control.customizers.SecureASTCustomizer;
 import java.io.Closeable;
 import java.io.File;
 import java.util.*;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 
 /**
@@ -94,6 +95,8 @@ public class ArcadeGraph implements Graph, Closeable {
   private final static Iterator<Vertex>            EMPTY_VERTICES = Collections.emptyIterator();
   private final static Iterator<Edge>              EMPTY_EDGES    = Collections.emptyIterator();
   protected            Features                    features       = new ArcadeGraphFeatures();
+  // NULL BUT FOR THE GRAPH AN IMPORT WRITES THROUGH: SEE openForImport()
+  private final        UnaryOperator<Object>       importedValue;
   private              GremlinLangScriptEngine     gremlinJavaEngine;
   private              GremlinGroovyScriptEngine   gremlinGroovyEngine;
   private              ServiceRegistry             serviceRegistry;
@@ -104,14 +107,17 @@ public class ArcadeGraph implements Graph, Closeable {
   private              ImportGremlinPlugin.Builder importPlugin;
 
   static {
-    // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY AND THE ROW CAP OF THE USER'S
-    // resultSetLimit OUT OF THE CALLER'S REACH
-    // (withoutStrategies() IS A SOURCE INSTRUCTION ANY REQUEST CAN CARRY)
+    // ArcadeTraversalStrategies, NOT A PLAIN CLONE: IT KEEPS THE io() PERMISSION STRATEGY, THE ROW CAP OF THE USER'S
+    // resultSetLimit, THE TIME LIMIT OF THE REGULAR EXPRESSIONS AND THE TERMINATE/TIME LIMIT CHECK OF THE LOOPS (WITH THE LIMIT ON
+    // THEIR UNROLLING) OUT OF THE CALLER'S REACH (withoutStrategies() IS A SOURCE INSTRUCTION ANY REQUEST CAN CARRY)
     TraversalStrategies.GlobalCache.registerStrategies(ArcadeGraph.class,
         new ArcadeTraversalStrategies(TraversalStrategies.GlobalCache.getStrategies(Graph.class))//
             .addStrategies(//
                 ArcadeIoRegistrationStrategy.instance(),//
                 ArcadeResultSetLimitStrategy.instance(),//
+                ArcadeRegexStrategy.instance(),//
+                ArcadeLoopGuardStrategy.instance(),//
+                ArcadeRepeatUnrollLimitStrategy.instance(),//
                 new ArcadeTraversalStrategy())//
     );
   }
@@ -131,6 +137,7 @@ public class ArcadeGraph implements Graph, Closeable {
 
     this.database = db;
     this.sharedDatabase = false;
+    this.importedValue = null;
 
     this.transaction = new ArcadeGraphTransaction(this);
     init();
@@ -145,9 +152,15 @@ public class ArcadeGraph implements Graph, Closeable {
   }
 
   protected ArcadeGraph(final BasicDatabase database, final boolean sharedDatabase, final Features features) {
+    this(database, sharedDatabase, features, null);
+  }
+
+  private ArcadeGraph(final BasicDatabase database, final boolean sharedDatabase, final Features features,
+      final UnaryOperator<Object> importedValue) {
     this.database = database;
     this.sharedDatabase = sharedDatabase;
     this.features = features;
+    this.importedValue = importedValue;
     this.transaction = new ArcadeGraphTransaction(this);
     init();
   }
@@ -185,6 +198,27 @@ public class ArcadeGraph implements Graph, Closeable {
    */
   public static ArcadeGraph openInCallerTransaction(final BasicDatabase database) {
     return new ArcadeGraph(database, true, new ArcadeGraphFeatures(false));
+  }
+
+  /**
+   * Opens the graph one of TinkerPop's bulk readers writes an import through: {@link #open(BasicDatabase)}, or
+   * {@link #openInCallerTransaction} when {@code inCallerTransaction} is set, that stores every property value the reader sets as
+   * {@code importedValue} answers it (issue #15684). The reader hands a vertex or an edge the values it decoded from the file and
+   * leaves no other place to turn one into what the export wrote it from, such as the embedded documents of a list. No other graph
+   * has such a function, so a value set by a traversal is stored as it is given.
+   *
+   * @param importedValue the value to store for a value read from the file, or null to store it as it is
+   */
+  public static ArcadeGraph openForImport(final BasicDatabase database, final boolean inCallerTransaction,
+      final UnaryOperator<Object> importedValue) {
+    // AS open() AND openInCallerTransaction() BUILD THEIRS: A GRAPH IN ITS CALLER'S TRANSACTION DECLARES NO TRANSACTION SUPPORT AND
+    // LEAVES THE DATABASE TO ITS CALLER ON close()
+    return new ArcadeGraph(database, inCallerTransaction, new ArcadeGraphFeatures(!inCallerTransaction), importedValue);
+  }
+
+  /** The value a vertex or an edge of this graph stores for the property value {@code value} it was given. */
+  Object storedValue(final Object value) {
+    return importedValue == null ? value : importedValue.apply(value);
   }
 
   /**

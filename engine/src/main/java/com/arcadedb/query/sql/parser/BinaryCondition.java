@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.TypeMismatchException;
@@ -40,20 +41,66 @@ public class BinaryCondition extends BooleanExpression {
   public Expression            left;
   public BinaryCompareOperator operator;
   public Expression            right;
+  // see mirroredOperator(); one immutable holder, so a plan shared between threads never reads a half-written decision. A cache
+  // derived from left/operator/right, which the AST walkers reach on their own: transient, so they do not walk it
+  private transient volatile Mirror mirror;
+
+  /** The mirror {@link #mirroredOperator()} found for the operator, null when it has none. */
+  private record Mirror(BinaryCompareOperator operator, BinaryCompareOperator mirrored) {
+  }
+
+  /** {@link #constantOperands}: the left operand needs no record. */
+  private static final int LEFT_CONSTANT  = 1;
+  /** {@link #constantOperands}: the right operand needs no record. */
+  private static final int RIGHT_CONSTANT = 2;
+  /** The key of the memo an execution keeps {@link #constantOperands} under, assigned at its first use. */
+  private volatile String constantOperandsKey;
+
+  /** The key of the memo an execution converts the right operand with, assigned at its first use; see {@link #rightConversion}. */
+  private volatile String rightConversionKey;
+  /**
+   * Whether the right operand is a literal or a parameter, decided at its first use ({@link ConstantOperandConversion#literalState}),
+   * so a record does not walk the expression again. A benign race: two threads compute the same answer.
+   */
+  private          byte   rightLiteralState = ConstantOperandConversion.UNKNOWN;
+  /** Whether the left operand is a literal or a parameter, decided at its first use as {@link #rightLiteralState} is. */
+  private          byte   leftLiteralState  = ConstantOperandConversion.UNKNOWN;
+  /**
+   * Each operand, evaluated once per execution when it is a call over constants that answers one value for the execution, such as
+   * {@code date('2024-06-01', 'yyyy-MM-dd')} (issue #13523). Built at first use.
+   */
+  private transient volatile ConstantCallOperand leftOperand;
+  private transient volatile ConstantCallOperand rightOperand;
 
   public BinaryCondition() {
   }
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    return compare(context, left.execute(currentRecord, context), right.execute(currentRecord, context));
+    return compare(context, leftOperand().execute(currentRecord, context), rightOperand().execute(currentRecord, context));
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    final Object leftVal = left.execute(currentRecord, context);
-    final Object rightVal = right.execute(currentRecord, context);
+    final Object leftVal = leftOperand().execute(currentRecord, context);
+    final Object rightVal = rightOperand().execute(currentRecord, context);
     return compare(context, leftVal, rightVal);
+  }
+
+  ConstantCallOperand leftOperand() {
+    final ConstantCallOperand current = leftOperand;
+    final ConstantCallOperand operand = ConstantCallOperand.of(current, left);
+    if (operand != current)
+      leftOperand = operand;
+    return operand;
+  }
+
+  ConstantCallOperand rightOperand() {
+    final ConstantCallOperand current = rightOperand;
+    final ConstantCallOperand operand = ConstantCallOperand.of(current, right);
+    if (operand != current)
+      rightOperand = operand;
+    return operand;
   }
 
   /**
@@ -69,12 +116,104 @@ public class BinaryCondition extends BooleanExpression {
     if ((leftVal == null || rightVal == null) && operator.isUnknownOnNull())
       return null;
     try {
-      return operator.execute(context != null ? context.getDatabase() : null, leftVal, rightVal);
+      final DatabaseInternal database = context != null ? context.getDatabase() : null;
+      // a value of the record against a constant (an operand that needs no record: a literal, a parameter, a sub-query or a call over
+      // them) converts the constant to it, as the declared type of a property asks, whichever side the constant is written on; two
+      // constants, or two values of the record, are compared by the values alone, so a = b and b = a agree (issue #14487)
+      final int constants = constantOperands(context);
+      if (constants == LEFT_CONSTANT) {
+        // the constant is written on the left: the mirrored operator takes it as its right operand (issue #12921)
+        final BinaryCompareOperator mirrored = mirroredOperator();
+        if (mirrored != null && mirrored.isMirrorableWith(leftVal, rightVal))
+          return mirrored.executeAgainstConstant(database, rightVal, leftVal,
+              isLeftLiteral() && ConstantOperandConversion.isStringToConvert(rightVal, leftVal) ? rightConversion(context) : null);
+      }
+      final ConstantOperandConversion conversion =
+          isRightLiteral() && ConstantOperandConversion.isStringToConvert(leftVal, rightVal) ? rightConversion(context) : null;
+      if (constants == RIGHT_CONSTANT)
+        return operator.executeAgainstConstant(database, leftVal, rightVal, conversion);
+      return operator.execute(database, leftVal, rightVal, conversion);
     } catch (final ClassCastException e) {
       if (!operator.isRangeOperator())
         throw e;
       throw noOrder(leftVal, rightVal, operator.toString(), e);
     }
+  }
+
+  /**
+   * The mirror of the operator ({@code >} for {@code <}), or null when it has none. {@link #compare} evaluates {@code const op p} as
+   * {@code p op' const}: the operators convert their right operand to the class of the left one when it is a constant, which is what
+   * the declared type of a property asks for, and with the constant on the left the property was converted to the constant's class:
+   * {@code '2024-06-01 12:00:00' = d} compared a DATETIME as text and never matched, and {@code '10' > i} ordered an INTEGER as text
+   * (issue #12921).
+   */
+  private BinaryCompareOperator mirroredOperator() {
+    Mirror current = mirror;
+    if (current == null || current.operator != operator) {
+      current = new Mirror(operator, operator != null ? operator.mirrored() : null);
+      mirror = current;
+    }
+    return current.mirrored;
+  }
+
+  /**
+   * Which operands need no record ({@link Expression#isEarlyCalculated}): {@link #LEFT_CONSTANT}, {@link #RIGHT_CONSTANT}, both bits
+   * or none. A literal or a parameter is one without asking the context; anything else is asked once per execution, as the answer of
+   * a context variable can change from one execution to the next, and kept in the context so a record does not walk the expression.
+   */
+  private int constantOperands(final CommandContext context) {
+    final boolean leftLiteral = isLeftLiteral();
+    final boolean rightLiteral = isRightLiteral();
+    if (context == null || (leftLiteral && rightLiteral))
+      return (leftLiteral ? LEFT_CONSTANT : 0) | (rightLiteral ? RIGHT_CONSTANT : 0);
+
+    String key = constantOperandsKey;
+    if (key == null) {
+      // A benign race, as the memo key of InCondition: two threads may give the node two keys, and the loser asks once more
+      key = ConstantOperandConversion.newKey();
+      constantOperandsKey = key;
+    }
+    final Integer known = (Integer) context.getCachedValue(key);
+    if (known != null)
+      return known;
+    final int constants = (leftLiteral || OperandComparison.isRecordFree(left, context) ? LEFT_CONSTANT : 0)
+        | (rightLiteral || OperandComparison.isRecordFree(right, context) ? RIGHT_CONSTANT : 0);
+    context.setCachedValue(key, constants);
+    return constants;
+  }
+
+  /**
+   * The memo the execution {@code context} runs converts the right operand with, when it is the same string on every record
+   * compared with a value of another class: the operator then parses it once, not once per record (issue #12713). Null without a
+   * context.
+   */
+  ConstantOperandConversion rightConversion(final CommandContext context) {
+    String key = rightConversionKey;
+    if (key == null) {
+      // A benign race, as the memo key of InCondition: two threads may give the node two keys, and the loser converts once more
+      key = ConstantOperandConversion.newKey();
+      rightConversionKey = key;
+    }
+    return ConstantOperandConversion.of(context, key);
+  }
+
+  /** Whether the left operand is a literal or a parameter, so the same value on every record of every execution. */
+  private boolean isLeftLiteral() {
+    byte state = leftLiteralState;
+    if (state == ConstantOperandConversion.UNKNOWN) {
+      state = ConstantOperandConversion.literalState(left);
+      leftLiteralState = state;
+    }
+    return state == ConstantOperandConversion.CONSTANT;
+  }
+
+  private boolean isRightLiteral() {
+    byte state = rightLiteralState;
+    if (state == ConstantOperandConversion.UNKNOWN) {
+      state = ConstantOperandConversion.literalState(right);
+      rightLiteralState = state;
+    }
+    return state == ConstantOperandConversion.CONSTANT;
   }
 
   /**
@@ -183,6 +322,18 @@ public class BinaryCondition extends BooleanExpression {
   public boolean indexedFunctionContinuesPastLimit(final CommandContext context) {
     final IndexableSQLFunction function = indexableFunction(context);
     return function != null && function.continuesPastLimit();
+  }
+
+  /**
+   * An equality or an inequality between {@link Expression#isCheapOperand() cheap operands}: the equality operators answer
+   * "not equal" for values of incompatible kinds instead of throwing. An ordering operator is not one of these: it refuses
+   * two values that have no order (issue #11893), so it could throw on a row a conjunct written before it would have rejected.
+   */
+  @Override
+  public boolean isCheapAndInfallible() {
+    return (operator instanceof EqualsCompareOperator || operator instanceof NeOperator || operator instanceof NeqOperator
+        || operator instanceof NullSafeEqualsCompareOperator) && left != null && right != null && left.isCheapOperand()
+        && right.isCheapOperand();
   }
 
   /**
@@ -327,6 +478,7 @@ public class BinaryCondition extends BooleanExpression {
 
   public void setLeft(final Expression left) {
     this.left = left;
+    this.leftLiteralState = ConstantOperandConversion.UNKNOWN;
   }
 
   public void setOperator(final BinaryCompareOperator operator) {
@@ -335,6 +487,7 @@ public class BinaryCondition extends BooleanExpression {
 
   public void setRight(final Expression right) {
     this.right = right;
+    this.rightLiteralState = ConstantOperandConversion.UNKNOWN;
   }
 
   @Override
@@ -352,8 +505,17 @@ public class BinaryCondition extends BooleanExpression {
   public boolean isIndexAware(final IndexSearchInfo info) {
     if (left.isBaseIdentifier()) {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
-        if (right.isEarlyCalculated(info.getContext())) {
+        if (right.isIndexKeyResolvable(info.getContext())) {
           if (operator instanceof EqualsCompareOperator) {
+            // A key read from the outer row ($parent) takes another value on each outer row, and the subquery plan chosen
+            // for the first one is reused for the next ones (LetQueryStep's template), so the answer must not read the
+            // value: a BY ITEM index cannot serve a later row that holds a list, so it is not used at all (issue #12286)
+            if (info.isIndexByItem() && !right.isEarlyCalculated(info.getContext()))
+              return false;
+            // Whether a BY ITEM index serves the value depends on its shape (a scalar is an item, a list is no key of it), so a plan
+            // chosen for one binding must not be cached and reused for a binding of the other shape (issue #15219)
+            if (info.isIndexByItem() && !right.isLiteral())
+              info.setPlanDependsOnValue();
             final Object vl = this.right.execute((Result) null, info.getContext());
             // an array but a byte[] (BINARY) is the list it holds, as "=" compares it (issue #10736)
             final boolean sequenceArray = MultiValue.isSequenceArray(vl);
@@ -383,7 +545,7 @@ public class BinaryCondition extends BooleanExpression {
     }
     // CI index optimization: match field.toLowerCase() = 'value' against a CI index on field
     if (info.isCaseInsensitive() && isFieldWithLowerCaseMethod(left, info.getField())) {
-      if (right.isEarlyCalculated(info.getContext())) {
+      if (right.isIndexKeyResolvable(info.getContext())) {
         if (operator instanceof EqualsCompareOperator)
           // a null value is skipped by the index step at execution, like the case sensitive one above (#9274)
           return true;

@@ -29,6 +29,8 @@ import com.arcadedb.utility.StallAwareStopwatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -833,9 +835,10 @@ public class OpenCypherMatchEnhancementsTest {
     }
   }
 
-  // Issue #3216: UNWIND + MATCH (a),(b) WHERE ID-pair filter + MERGE must execute quickly per row.
-  @Test
-  void issue3216_unwindMatchMergeWithIdFilter() {
+  // Issue #3216: UNWIND + MATCH (a),(b) WHERE ID-pair filter + MERGE must execute quickly per row, on the optimizer and, behind a CALL, on the steps.
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+  void issue3216_unwindMatchMergeWithIdFilter(final String clauseBefore) {
     final Database db = new DatabaseFactory("./target/databases/issue-3216-unwind").create();
     try {
       db.getSchema().createVertexType("CHUNK_3216");
@@ -857,7 +860,7 @@ public class OpenCypherMatchEnhancementsTest {
 
       db.transaction(() -> {
         final ResultSet rs = db.command("opencypher",
-            """
+            clauseBefore + """
             UNWIND $batch as row \
             MATCH (a),(b) WHERE ID(a) = row.source_id and ID(b) = row.target_id \
             MERGE (a)-[r:`in_3216`]->(b) \
@@ -914,13 +917,13 @@ public class OpenCypherMatchEnhancementsTest {
    * This test used to time the two forms against each other and assert nothing but that neither elapsed time was
    * negative (issue #6279). Both halves of that were wrong. The comparison it claimed to make is no longer true -
    * {@code CypherExecutionPlan.extractIdFilter} lifts an {@code ID(x) = <literal|parameter>} equality out of the
-   * WHERE clause and into the {@code MatchNodeStep} at plan time, which is the fix #3216 was closed on, and it
+   * WHERE clause and into the {@code MatchNodeStep} at plan time, and the optimizer into a {@code NodeByIdSeek}, which is the fix #3216 was closed on, and it
    * applies to the single-MATCH form exactly as it does to the split one. And a relative comparison of two
    * wall-clock measurements is the assertion shape that flakes on a stop-the-world pause, which is why it was
    * commented out rather than fixed (issue #6260).
    * <p>
    * What is asserted instead is the structural property the whole issue is about, visible in the plan and immune
-   * to the machine it runs on: every {@code MATCH NODE} names the RID it was given. The third query is the control
+   * to the machine it runs on: every node is sought by the id it was given. The third query is the control
    * that keeps this honest - the same pattern with a property equality the push-down cannot serve does build the
    * Cartesian product, and its plan does not carry the marker.
    */
@@ -954,14 +957,14 @@ public class OpenCypherMatchEnhancementsTest {
         });
 
         final String plan = profiledPlan(db, query, params);
-        assertThat(plan).as("plan of: %s", query).contains("MATCH NODE (a) [id: " + ids[0] + "]");
-        assertThat(plan).as("plan of: %s", query).contains("MATCH NODE (b) [id: " + ids[1] + "]");
+        assertThat(plan).as("plan of: %s", query).contains("NodeByIdSeek(a) [ids=IN [$sourceId]");
+        assertThat(plan).as("plan of: %s", query).contains("NodeByIdSeek(b) [ids=IN [$targetId]");
       }
 
       // Control: a predicate the push-down cannot lift leaves the pattern as the Cartesian product it always was,
       // so the marker asserted above discriminates rather than being printed unconditionally.
       final String noPushDown = "MATCH (a),(b) WHERE a.name = 'chunk1' and b.name = 'doc1' RETURN a, b";
-      assertThat(profiledPlan(db, noPushDown, Map.of())).doesNotContain("[id: ");
+      assertThat(profiledPlan(db, noPushDown, Map.of())).doesNotContain("[ids=").contains("AllNodesScan(a)");
     } finally {
       db.drop();
     }

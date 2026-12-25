@@ -100,8 +100,8 @@ class JudgeTest {
 
   @Test
   void hostNotQuietIsNeverABaseline() {
-    final List<Verdict> v = Judge.judge(lines(TIME, List.of(nightly("a", 1, "ok", 100), notQuiet("b", 2, "ok", 300), nightly("c", 3, "ok", 150)),
-        STATUS, List.of(nightly("a", 1, "ok", Double.NaN), notQuiet("b", 2, "timeout", Double.NaN), nightly("c", 3, "ok", Double.NaN))));
+    final List<Verdict> v = Judge.judge(lines(TIME, List.of(nightly("a", 1, "ok", 100), notQuiet("b", 2, "ok", 300), nightly("c", 3, "ok", 150),
+        nightly("d", 4, "ok", 150)), STATUS, List.of(nightly("a", 1, "ok", Double.NaN), notQuiet("b", 2, "timeout", Double.NaN), nightly("c", 3, "ok", Double.NaN))));
 
     assertThat(only(v, TIME).baseline().ref()).isEqualTo("a");
     assertThat(only(v, TIME).kind()).isEqualTo(Verdict.Kind.WORSE);
@@ -135,9 +135,11 @@ class JudgeTest {
   @Test
   void invalidBaselineIsSkipped() {
     final Point p100 = nightly("a", 1, "ok", 100);
-    final List<Verdict> v = Judge.judge(lines(TIME, List.of(p100, nightly("b", 2, "failed", 5), nightly("c", 3, "ok", 150))));
+    final List<Verdict> v = Judge.judge(lines(TIME, List.of(p100, nightly("b", 2, "failed", 5), nightly("c", 3, "ok", 150),
+        nightly("d", 4, "ok", 150))));
     final Verdict verdict = only(v, TIME);
-    assertThat(verdict.baseline()).isSameAs(p100);
+    assertThat(verdict.baseline().ref()).isEqualTo(p100.ref());
+    assertThat(verdict.baseline().median()).isEqualTo(100);
     assertThat(verdict.kind()).isEqualTo(Verdict.Kind.WORSE);
   }
 
@@ -150,7 +152,7 @@ class JudgeTest {
     final List<Verdict> v = Judge.judge(lines(TIME, List.of(r0, n1, n2, r1)));
     assertThat(v).hasSize(2);
     assertThat(v.get(0).trigger()).isEqualTo("nightly");
-    assertThat(v.get(0).baseline()).isSameAs(n1);
+    assertThat(v.get(0).baseline().ref()).isEqualTo(n1.ref());
     assertThat(v.get(0).kind()).isEqualTo(Verdict.Kind.SAME);
     assertThat(v.get(1).trigger()).isEqualTo("release");
     assertThat(v.get(1).baseline()).isSameAs(r0);
@@ -170,7 +172,7 @@ class JudgeTest {
   void sameCommitRerunIsNotItsOwnBaseline() {
     final Point b = nightly("b", 1, "ok", 100);
     final List<Verdict> v = Judge.judge(lines(TIME, List.of(b, nightly("a", 2, "ok", 100), nightly("a", 2, "ok", 100))));
-    assertThat(only(v, TIME).baseline()).isSameAs(b);
+    assertThat(only(v, TIME).baseline().ref()).isEqualTo(b.ref());
   }
 
   @Test
@@ -202,5 +204,85 @@ class JudgeTest {
     assertThat(Judge.runsAfter(points, "release", "26.11.1")).isEmpty();
     // a last run no longer in the data: the newest run only, as before
     assertThat(Judge.runsAfter(points, "nightly", "gone")).containsExactly(d);
+  }
+
+  private static final LineKey NATIVE_RSS = new LineKey("m", "native", "s", "w", "c", "peak_rss_bytes");
+
+  /** Nightly points of the medians, one per day, with the refs r0, r1, ... */
+  private static List<Point> nights(final double... medians) {
+    final List<Point> points = new ArrayList<>();
+    for (int i = 0; i < medians.length; i++)
+      points.add(nightly("r" + i, i, "ok", medians[i]));
+    return points;
+  }
+
+  @Test
+  void oneWorseNightIsNotReported() {
+    assertThat(only(Judge.judge(lines(TIME, nights(100, 101, 100, 150))), TIME).kind()).isEqualTo(Verdict.Kind.SAME);
+    assertThat(only(Judge.judge(lines(TIME, nights(100, 101, 100, 150, 100))), TIME).kind()).isEqualTo(Verdict.Kind.SAME);
+  }
+
+  @Test
+  void twoWorseNightsAreReportedAgainstTheRunsBeforeThem() {
+    final Verdict v = only(Judge.judge(lines(TIME, nights(100, 102, 98, 150, 151))), TIME);
+
+    assertThat(v.kind()).isEqualTo(Verdict.Kind.WORSE);
+    assertThat(v.newest().ref()).isEqualTo("r4");
+    assertThat(v.baseline().ref()).isEqualTo("r2");
+    assertThat(v.baseline().median()).isEqualTo(100);
+    assertThat(v.baselineRuns()).isEqualTo(3);
+    assertThat(v.change()).isEqualTo(0.51);
+  }
+
+  @Test
+  void aLuckyNightIsNotTheBaseline() {
+    // 100 after a lucky 80 is +25% on the previous run and no change on the median
+    assertThat(only(Judge.judge(lines(TIME, nights(100, 100, 100, 80, 100, 100))), TIME).kind()).isEqualTo(Verdict.Kind.SAME);
+  }
+
+  @Test
+  void theBaselineIsTheMedianOfAtMostSevenRuns() {
+    final Verdict v = only(Judge.judge(lines(TIME, nights(1, 1, 1, 1, 1, 1, 1, 1, 100, 100, 100, 100, 100, 100, 100, 150, 150))), TIME);
+
+    assertThat(v.baselineRuns()).isEqualTo(Judge.BASELINE_RUNS).isEqualTo(7);
+    assertThat(v.baseline().median()).isEqualTo(100);
+    assertThat(v.kind()).isEqualTo(Verdict.Kind.WORSE);
+  }
+
+  @Test
+  void aSlowDriftIsReported() {
+    // no night is 10% worse than the one before it
+    assertThat(only(Judge.judge(lines(TIME, nights(100, 103, 106, 109, 112, 115, 118, 121, 124))), TIME).kind()).isEqualTo(Verdict.Kind.WORSE);
+  }
+
+  @Test
+  void anImprovementNeedsOneNight() {
+    assertThat(only(Judge.judge(lines(TIME, nights(100, 100, 70))), TIME).kind()).isEqualTo(Verdict.Kind.BETTER);
+  }
+
+  @Test
+  void aRerunOfTheSameCommitDoesNotConfirmIt() {
+    assertThat(only(Judge.judge(lines(TIME, List.of(nightly("a", 1, "ok", 100), nightly("b", 2, "ok", 150), nightly("b", 2, "ok", 150)))),
+        TIME).kind()).isEqualTo(Verdict.Kind.SAME);
+  }
+
+  @Test
+  void theNativePeakRssBandIsAQuarter() {
+    final double gib = 1024L * 1024 * 1024;
+    assertThat(only(Judge.judge(lines(NATIVE_RSS, nights(gib, gib, gib * 1.2, gib * 1.2))), NATIVE_RSS).kind()).isEqualTo(Verdict.Kind.SAME);
+    assertThat(only(Judge.judge(lines(NATIVE_RSS, nights(gib, gib, gib * 1.5, gib * 1.5))), NATIVE_RSS).kind()).isEqualTo(Verdict.Kind.WORSE);
+    final LineKey jvm = new LineKey("m", "jvm", "s", "w", "c", "peak_rss_bytes");
+    assertThat(only(Judge.judge(lines(jvm, nights(gib, gib, gib * 1.2, gib * 1.2))), jvm).kind()).isEqualTo(Verdict.Kind.WORSE);
+  }
+
+  @Test
+  void anAcceptedRunStartsTheBaselineOver() {
+    final List<Point> points = nights(100, 100, 100, 150, 150, 151, 150);
+
+    assertThat(only(Judge.judge(lines(TIME, points)), TIME).kind()).isEqualTo(Verdict.Kind.WORSE);
+    final List<Point> accepted = Judge.since(points, "nightly", "r4");
+    assertThat(accepted).extracting(Point::ref).containsExactly("r4", "r5", "r6");
+    assertThat(only(Judge.judge(lines(TIME, accepted)), TIME).kind()).isEqualTo(Verdict.Kind.SAME);
+    assertThat(Judge.since(points, "nightly", "gone")).isSameAs(points);
   }
 }

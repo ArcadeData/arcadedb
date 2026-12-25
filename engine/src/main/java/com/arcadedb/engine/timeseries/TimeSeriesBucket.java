@@ -25,14 +25,17 @@ import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.ComponentFactory;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
+import com.arcadedb.engine.PageApplyListener;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.FailPoints;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -83,7 +86,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-public class TimeSeriesBucket extends PaginatedComponent {
+public class TimeSeriesBucket extends PaginatedComponent implements PageApplyListener {
 
   public static final  String BUCKET_EXT       = "tstb";
   public static final  int    MAX_STRING_BYTES = 256;
@@ -301,11 +304,17 @@ public class TimeSeriesBucket extends PaginatedComponent {
     super.rename(newComponentName);
     try {
       final String directory = database.getDatabasePath() + File.separator;
+      // LISTED BEFORE IT MOVES, AS THE COMPONENT WAS (ISSUE #15775). NOTHING TO LIST FOR A SHARD THAT NEVER SEALED A BLOCK
+      final File sealedFile = new File(directory + oldComponentName + TimeSeriesSealedStore.FILE_EXTENSION);
+      if (sealedFile.exists())
+        database.getSchema().getEmbedded()
+            .journalFileRename(sealedFile.toPath(), Path.of(directory + newComponentName + TimeSeriesSealedStore.FILE_EXTENSION));
       final TimeSeriesSealedStore store = sealedStore;
       if (store != null)
         store.rename(directory + newComponentName);
       else
         TimeSeriesSealedStore.renameFile(directory + oldComponentName, directory + newComponentName);
+      FailPoints.hit(FailPoints.TYPE_RENAME_AFTER_FILE_MOVED);
     } catch (final IOException | RuntimeException e) {
       try {
         super.rename(oldComponentName);
@@ -419,21 +428,31 @@ public class TimeSeriesBucket extends PaginatedComponent {
    * Appends samples to the mutable bucket within the current transaction, reading them straight off a
    * primitive row source so a caller holding primitive data never boxes a value (issue #5474).
    * <p>
+   * Interns the batch's new tag values first, before a single data page is touched: interning commits
+   * its own transaction, nested in the current one, which keeps the dictionary pages out of this
+   * transaction's page set and, with it, out of any MVCC conflict with the rows about to be written.
+   * The shard does not come through here: it interns before it begins its append transaction, so an
+   * append costs one level of nesting whatever its tag values (issue #12807), and then calls
+   * {@link #appendInternedSamples}.
+   */
+  public void appendSamples(final TimeSeriesRowSource source) throws IOException {
+    internTagValues(source);
+    appendInternedSamples(source);
+  }
+
+  /**
+   * Appends samples whose tag values {@link #internTagValues} has interned, within the current transaction.
+   * <p>
    * The page bookkeeping is hoisted out of the per-sample loop: the header page is resolved once and
    * its counters are folded in registers until the end of the batch, and the active data page is kept
    * across samples until it fills. Doing it per sample cost three {@code PageId} allocations and three
-   * transaction map lookups for every point written - more garbage than the boxing this method
-   * removes.
+   * transaction map lookups for every point written - more garbage than the boxing the primitive row
+   * source removes.
    */
-  public void appendSamples(final TimeSeriesRowSource source) throws IOException {
+  void appendInternedSamples(final TimeSeriesRowSource source) throws IOException {
     final int sampleCount = source.size();
     if (sampleCount == 0)
       return;
-
-    // Resolve tag ids first, before a single data page is touched. Interning commits its own nested
-    // transaction, so running it up front keeps the dictionary pages out of this transaction's page
-    // set and, with it, out of any MVCC conflict with the rows we are about to write.
-    internTagValues(source, sampleCount);
 
     final TransactionContext tx = database.getTransaction();
     final MutablePage headerPage = tx.getPageToModify(new PageId(database, fileId, 0), pageSize, false);
@@ -478,7 +497,7 @@ public class TimeSeriesBucket extends PaginatedComponent {
         // length-prefixed, which is the only encoding the reader can walk past (issue #5475).
         final int fixedSize = col.getFixedSize();
         if (dictEncoded[colIdx]) {
-          // Every value was interned above, so this lookup always resolves.
+          // Every value was interned before this method ran, and an id is never taken back, so this lookup always resolves.
           dataPage.writeInt(colOffset, tagDictionary.getId(source.getStringValue(i, colIdx)));
           colOffset += DICT_ID_SIZE;
         } else if (fixedSize > 0) {
@@ -516,16 +535,18 @@ public class TimeSeriesBucket extends PaginatedComponent {
   }
 
   /**
-   * Assigns a dictionary id to every tag value in the batch that does not already have one.
+   * Assigns a dictionary id to every tag value in the batch that does not already have one, committing the
+   * new ones in the dictionary's own transaction (see {@link TimeSeriesTagDictionary#internAll}).
    * <p>
    * Steady state costs one lookup per distinct run of values and no transaction at all: a tag repeats
    * heavily within a batch, so the per-column {@code lastSeen} reference check absorbs runs before the
    * map is consulted, and after warm-up nothing is ever missing.
    */
-  private void internTagValues(final TimeSeriesRowSource source, final int sampleCount) throws IOException {
+  void internTagValues(final TimeSeriesRowSource source) throws IOException {
     if (dictColumns.length == 0)
       return;
 
+    final int sampleCount = source.size();
     List<String> missing = null;
     for (final int colIdx : dictColumns) {
       String lastSeen = null;
@@ -1057,11 +1078,21 @@ public class TimeSeriesBucket extends PaginatedComponent {
     return true;
   }
 
+  @Override
+  public PageApplyListener getPageApplyListener() {
+    return this;
+  }
+
   /**
-   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
-   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
-   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   * A replay can rewrite a page at its SAME version (a torn-write repair), so a tag summary cached for that version may describe bytes the
+   * page no longer holds (issue #8574). A newer version needs nothing: the summary is keyed on the version it was built from.
    */
+  @Override
+  public void pageApplied(final MutablePage page, final boolean sameVersion) {
+    if (sameVersion)
+      invalidatePageTagSummary(page.getPageId().getPageNumber());
+  }
+
   /**
    * Drops the cached tag summary of one data page. Called when the page is rewritten outside a transaction of this
    * process, by WAL recovery or HA replay: a torn-write repair rewrites a page at the version it already had, which
@@ -1076,6 +1107,11 @@ public class TimeSeriesBucket extends PaginatedComponent {
       cache[pageNum] = null;
   }
 
+  /**
+   * Returns the tag summary of the page, building and caching it when the cached one is missing or describes
+   * another image of the page. {@code null} for a page modified by the current transaction: its version only moves
+   * at commit, so neither a cached summary nor one built from it could be told apart from the committed image.
+   */
   private PageTagSummary pageTagSummary(final BasePage page, final int pageNum, final int sampleCount, final long generation) {
     if (page instanceof MutablePage)
       return null;

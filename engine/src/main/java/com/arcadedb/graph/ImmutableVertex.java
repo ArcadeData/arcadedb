@@ -68,12 +68,13 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
   private void parseEdgePointers(final Binary content) {
     checkEdgePointersPrefix(content, rid);
     content.position(1); // SKIP RECORD TYPE
-    outEdges = new RID(content.getInt(), content.getLong());
-    if (outEdges.getBucketId() == -1)
-      outEdges = null;
-    inEdges = new RID(content.getInt(), content.getLong());
-    if (inEdges.getBucketId() == -1)
-      inEdges = null;
+    // A bucket id of -1 means no edge list on that side: build the RID only when there is one (#14033)
+    final int outBucketId = content.getInt();
+    final long outPosition = content.getLong();
+    outEdges = outBucketId == -1 ? null : new RID(outBucketId, outPosition);
+    final int inBucketId = content.getInt();
+    final long inPosition = content.getLong();
+    inEdges = inBucketId == -1 ? null : new RID(inBucketId, inPosition);
     propertiesStartingPosition = content.position();
   }
 
@@ -107,7 +108,12 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
     loadForModify(readHere);
     final Binary content = requireBuffer("modify");
     content.rewind();
-    return markIfReadWentStale(new MutableVertex(database, (VertexType) type, rid, copyOfContentForModify(content)));
+    final MutableVertex copy = new MutableVertex(database, (VertexType) type, rid, copyOfContentForModify(content));
+    // #12642: the copy carries the heads of the transaction's own image this content was read from, so a traversal of the copy is
+    // recorded on the transaction too, whether or not the copy is ever saved
+    if (readFromOwnImage)
+      copy.markReadFromOwnImage();
+    return markIfReadWentStale(copy);
   }
 
   /**
@@ -140,7 +146,7 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
   public RID getOutEdgesHeadChunk() {
     checkForLazyLoading();
     if (readFromOwnImage)
-      recordEdgeListHeadRead(true);
+      recordEdgeListHeadReadFromOwnImage(database, rid, true);
     return outEdges;
   }
 
@@ -148,7 +154,7 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
   public RID getInEdgesHeadChunk() {
     checkForLazyLoading();
     if (readFromOwnImage)
-      recordEdgeListHeadRead(false);
+      recordEdgeListHeadReadFromOwnImage(database, rid, false);
     return inEdges;
   }
 
@@ -184,7 +190,8 @@ public class ImmutableVertex extends ImmutableDocument implements VertexInternal
     readFromOwnImage = true;
   }
 
-  private void recordEdgeListHeadRead(final boolean out) {
+  /** Records on the current transaction a head of {@code rid} read off its own image of the vertex's page, shared with {@link MutableVertex}. */
+  static void recordEdgeListHeadReadFromOwnImage(final Database database, final RID rid, final boolean out) {
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
     if (tx != null)
       tx.trackEdgeListHeadReadFromOwnImage(rid, out);

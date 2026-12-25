@@ -189,7 +189,7 @@ class MongoUpdatePathLimitsTest {
         new Document("a.b", 1).append("a-b", 1).append("a0", 1).append("a", 1),//
         new Document("a.b.c", 1).append("a.b", 1),//
         new Document("a.b", 1).append("a.b.c", 1),//
-        new Document("a b", 1).append("a!", 1).append("a.", 1).append("a", 1)))
+        new Document("a b", 1).append("a!", 1).append("a/", 1).append("a.b", 1).append("a", 1)))
     {
       final Document reply = update("conflicts", statement(new Document("_id", 1), new Document("$set", set)));
       assertThat(writeErrors(reply)).as("%s", set).hasSize(1);

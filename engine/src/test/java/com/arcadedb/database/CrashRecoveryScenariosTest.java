@@ -337,10 +337,11 @@ class CrashRecoveryScenariosTest extends TestHelper {
 
   /**
    * Scenarios that cannot run with the flush held: thousands of commits would keep every page version in memory, and renaming a
-   * type waits for its pages to reach the disk.
+   * type, or dropping or truncating one or an index, waits for the pages of its files to reach the disk (issue #14339).
    */
   private static final Set<Scenario> FLUSH_REQUIRED = EnumSet.of(Scenario.MANY_SMALL_TRANSACTIONS, Scenario.MANY_UPDATES_OF_ONE_RECORD,
-      Scenario.RENAME_TYPE_WITH_DATA, Scenario.RENAME_THEN_RECREATE_THE_OLD_NAME);
+      Scenario.RENAME_TYPE_WITH_DATA, Scenario.RENAME_THEN_RECREATE_THE_OLD_NAME, Scenario.DROP_AND_RECREATE_TYPE, Scenario.DROP_INDEXES,
+      Scenario.TRUNCATE_THEN_REFILL);
 
   static Stream<Arguments> scenarios() {
     return Arrays.stream(Scenario.values()).flatMap(s -> FLUSH_REQUIRED.contains(s) ?

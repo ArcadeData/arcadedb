@@ -72,10 +72,11 @@ public class PostAcceptCopyHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(400, new JSONObject().put("error", "Raft HA is not enabled").toString());
 
     final String path = exchange != null ? exchange.getRelativePath() : "";
-    final String databaseName = (path.startsWith("/") ? path.substring(1) : path).trim();
+    // The name as it was sent, never trimmed: accepting ' a' must not accept the copy of 'a' (issue #15643)
+    final String databaseName = path.startsWith("/") ? path.substring(1) : path;
     if (databaseName.isEmpty())
       return new ExecutionResponse(400, new JSONObject().put("error", "Database name is required in path").toString());
-    if (!PostVerifyDatabaseHandler.VALID_DATABASE_NAME.matcher(databaseName).matches())
+    if (!PostVerifyDatabaseHandler.isServedDatabaseName(httpServer.getServer(), databaseName))
       return new ExecutionResponse(400, new JSONObject().put("error", "Invalid database name").toString());
 
     return accept(raftHAServer, databaseName, describe(user, exchange));

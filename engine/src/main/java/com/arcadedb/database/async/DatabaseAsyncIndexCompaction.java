@@ -24,7 +24,6 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
 
-import java.util.function.IntConsumer;
 import java.util.logging.Level;
 
 public class DatabaseAsyncIndexCompaction extends DatabaseAsyncAbstractTask {
@@ -36,33 +35,17 @@ public class DatabaseAsyncIndexCompaction extends DatabaseAsyncAbstractTask {
 
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
-    if (database.isTransactionActive()) {
-      try {
-        // #7615: same test-only fault-injection hook commitBatch() fires - lets a test reproduce a
-        // conflict on THIS out-of-band commit deterministically too, without a real compaction race.
-        final IntConsumer hook = DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK;
-        if (hook != null)
-          hook.accept(1);
-
-        database.commit();
-        // #6470/#7673: a real, durable commit of the worker's shared batch, so the executor-wide durability
-        // signal fires here for the same reason commitBatch() and
-        // closeTransactionBoundaryIfDurabilityPolicyChanged() fire it - a listener counting durable batches
-        // must not silently miss the ones an out-of-band commit site published.
-        async.onOk();
-        // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
-        // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second
-        // time (this task runs with requiresActiveTx() == false, so it can land mid-batch on a worker that
-        // has commands from pendingBatchCommands still open in this very transaction).
-        async.clearPendingBatchCommands();
-      } catch (final Throwable e) {
-        // This commit closes out whatever DatabaseAsyncCommand tasks this worker had already run against
-        // its shared batch transaction before this compaction task ran - none of them are this task's own
-        // doing, so their failure must not vanish silently. Told individually instead; propagates
-        // unchanged otherwise, exactly as an uncaught commit failure here always has.
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        throw e;
-      }
+    try {
+      // This task can land mid-batch (requiresActiveTx() == false), so the tasks the worker ran before it are committed first.
+      // Their failure must not skip the compaction: only the compaction hands back the COMPACTION_SCHEDULED reservation
+      // DatabaseAsyncExecutorImpl.compact() took, so the index never compacted again until the database was reopened (#14450)
+      async.flushBatchBeforeTask();
+    } catch (final Error e) {
+      async.notifyPendingBatchCommandsAndAbandon(e);
+      // An Error ends this task before the compaction: the reservation is handed back, or the index stops compacting
+      index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+          IndexInternal.INDEX_STATUS.AVAILABLE);
+      throw e;
     }
 
     try {

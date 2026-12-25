@@ -33,6 +33,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 /**
  * Represents a path through a graph during traversal.
@@ -319,6 +320,20 @@ public class TraversalPath {
   }
 
   /**
+   * Returns an independent copy of this path: it holds lists of its own, so a later {@link #addStep} or {@link #removeLastStep()}
+   * of this path cannot change what the copy reads.
+   */
+  TraversalPath copy() {
+    return new TraversalPath(new ArrayList<>(vertices), new ArrayList<>(edges), deletions);
+  }
+
+  /** Removes the last step added by {@link #addStep}: the walks that extend and retract one working path use it to backtrack. */
+  void removeLastStep() {
+    edges.remove(edges.size() - 1);
+    vertices.remove(vertices.size() - 1);
+  }
+
+  /**
    * Adds a step to this path (mutates the path).
    *
    * @param edge   edge to add
@@ -377,6 +392,38 @@ public class TraversalPath {
   }
 
   /**
+   * Returns this path with each node and relationship replaced by what {@code replacement} answers for it, or this path itself
+   * when every member is answered unchanged. One pass and at most one copy, where {@link #withRecord} per changed member walked
+   * and copied the path once per member. The deletion check the path carries is kept.
+   *
+   * @param replacement the record to hold in place of a member, or the member itself to keep it
+   */
+  public TraversalPath withRecords(final UnaryOperator<Document> replacement) {
+    ArrayList<Vertex> liveVertices = null;
+    for (int i = 0; i < vertices.size(); i++) {
+      final Vertex vertex = vertices.get(i);
+      if (replacement.apply(vertex) instanceof Vertex live && live != vertex) { // NOPMD: by identity, an unchanged member is itself
+        if (liveVertices == null)
+          liveVertices = new ArrayList<>(vertices);
+        liveVertices.set(i, live);
+      }
+    }
+    ArrayList<Edge> liveEdges = null;
+    for (int i = 0; i < edges.size(); i++) {
+      final Edge edge = edges.get(i);
+      if (replacement.apply(edge) instanceof Edge live && live != edge) { // NOPMD: by identity, an unchanged member is itself
+        if (liveEdges == null)
+          liveEdges = new ArrayList<>(edges);
+        liveEdges.set(i, live);
+      }
+    }
+    if (liveVertices == null && liveEdges == null)
+      return this;
+    return new TraversalPath(liveVertices != null ? liveVertices : new ArrayList<>(vertices),
+        liveEdges != null ? liveEdges : new ArrayList<>(edges), deletions);
+  }
+
+  /**
    * Returns this path reading its nodes and relationships through {@code deletions}: {@link #getNodesOrDeleted()},
    * {@link #getRelationshipsOrDeleted()}, {@link #toAlternatingList()}, {@link #toMap()} and {@link #getMember(String)} answer
    * a {@link DeletedEntityMarker} for each the check says the statement deleted (issue #12548). The check is asked when the
@@ -405,7 +452,7 @@ public class TraversalPath {
 
   /**
    * Returns an unmodifiable list of the vertices in this path, with any deleted vertices replaced
-   * by {@link DeletedEntityMarker#INSTANCE}.
+   * by a {@link DeletedEntityMarker} preserving the identity.
    * <p>
    * Without a {@link #withDeletions deletion check} this is an unmodifiable view over the internal vertices, no list is
    * allocated. With one, a new unmodifiable list is allocated per call.
@@ -417,13 +464,13 @@ public class TraversalPath {
       return Collections.unmodifiableList(vertices);
     final List<Object> result = new ArrayList<>(vertices.size());
     for (final Vertex vertex : vertices)
-      result.add(deletions.isDeleted(vertex) ? DeletedEntityMarker.INSTANCE : vertex);
+      result.add(deletions.isDeleted(vertex) ? DeletedEntityMarker.of(vertex) : vertex);
     return Collections.unmodifiableList(result);
   }
 
   /**
    * Returns an unmodifiable list of the edges in this path, with any deleted edges replaced
-   * by a {@link DeletedEntityMarker} preserving the relationship type.
+   * by a {@link DeletedEntityMarker} preserving the identity and the relationship type.
    * <p>
    * Without a {@link #withDeletions deletion check} this is an unmodifiable view over the internal edges, no list is
    * allocated. With one, a new unmodifiable list is allocated per call.
@@ -435,7 +482,7 @@ public class TraversalPath {
       return Collections.unmodifiableList(edges);
     final List<Object> result = new ArrayList<>(edges.size());
     for (final Edge edge : edges)
-      result.add(deletions.isDeleted(edge) ? new DeletedEntityMarker(edge.getTypeName()) : edge);
+      result.add(deletions.isDeleted(edge) ? DeletedEntityMarker.of(edge) : edge);
     return Collections.unmodifiableList(result);
   }
 
@@ -477,10 +524,10 @@ public class TraversalPath {
     final List<Object> list = new ArrayList<>(vertices.size() + edges.size());
     for (int i = 0; i < vertices.size(); i++) {
       final Vertex vertex = vertices.get(i);
-      list.add(deletions != null && deletions.isDeleted(vertex) ? DeletedEntityMarker.INSTANCE : vertex);
+      list.add(deletions != null && deletions.isDeleted(vertex) ? DeletedEntityMarker.of(vertex) : vertex);
       if (i < edges.size()) {
         final Edge edge = edges.get(i);
-        list.add(deletions != null && deletions.isDeleted(edge) ? new DeletedEntityMarker(edge.getTypeName()) : edge);
+        list.add(deletions != null && deletions.isDeleted(edge) ? DeletedEntityMarker.of(edge) : edge);
       }
     }
     return list;
