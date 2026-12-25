@@ -21,9 +21,12 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -225,7 +228,8 @@ class CypherIndexSeekPlanningTest {
       for (final String type : List.of("EA", "EB")) {
         final String query = "WITH $v AS v MATCH (e:" + type + " {tenantId: $t, id: v}) RETURN e.id AS id";
         assertThat(ids(query, type + "-33")).containsExactly(type + "-33");
-        assertThat(profile(query, type + "-33")).as("plan of %s", type).contains("[tenantId, id]");
+        // looked up by the value of the row on the optimizer (#15778)
+        assertThat(profile(query, type + "-33")).as("plan of %s", type).contains("IndexNestedLoopJoin(e:" + type + ") [index=" + type + "[tenantId,id]");
       }
     }
 
@@ -256,10 +260,11 @@ class CypherIndexSeekPlanningTest {
   /**
    * Regression tests for #11576: on the non-optimized path a node pattern that binds only the leading properties of a
    * composite index, {@code (n:T {a: $x})} on {@code T(a, b)}, never used the index and scanned the whole type: the step
-   * required every property of the index. A MATCH after a WITH, an OPTIONAL MATCH and {@code UNWIND $rows AS row MATCH ...}
-   * all run there. The step now reads the range of the bound prefix, and its row filter checks the rest as before. A MERGE matches
-   * through a lookup of its own, which required the whole key as well: it reads the prefix too, whole and against one committed
-   * state, since an entry it missed would make it create a node that exists.
+   * required every property of the index. A MATCH after a CALL and an OPTIONAL MATCH run there, as {@code UNWIND $rows AS row
+   * MATCH ...} did before it looked the node up by the value of the row on the optimizer, by a seek of the same prefix (#15778).
+   * The step now reads the range of the bound prefix, and its row filter checks the rest as before. A MERGE matches through a lookup
+   * of its own, which required the whole key as well: it reads the prefix too, whole and against one committed state, since an entry
+   * it missed would make it create a node that exists.
    */
   @Nested
   class CompositeIndexPrefixSeek extends TestHelper {
@@ -320,7 +325,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void aHashIndexDeclinesAPartialKey() {
       createUnbalancedTypes();
-      final String query = "WITH 1 AS one MATCH (n:H {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:H {a: $x}) RETURN n.b AS b ORDER BY b";
       assertThat(values(query, Map.of("x", "k1"))).containsExactly(1, 5, 9, 13, 17);
       assertThat(profile(query, Map.of("x", "k1"))).doesNotContain("prefix:");
     }
@@ -329,7 +334,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void anInheritedIndexDoesNotReturnSiblingRecords() {
       createUnbalancedTypes();
-      final String query = "WITH 1 AS one MATCH (n:C1 {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:C1 {a: $x}) RETURN n.b AS b ORDER BY b";
       assertThat(values(query, Map.of("x", "k1"))).containsExactly(1, 5, 9, 13, 17);
       assertThat(profile(query, Map.of("x", "k1"))).contains("prefix: a");
     }
@@ -339,10 +344,10 @@ class CypherIndexSeekPlanningTest {
     void aWholeKeyBeatsAPrefixOfAnotherIndex() {
       createUnbalancedTypes();
       final Map<String, Object> params = Map.of("x", "k3", "y", 1, "id", 7);
-      final String inline = "WITH 1 AS one MATCH (n:U {a: $x, b: $y}) WHERE n.id = $id RETURN n.c AS b";
+      final String inline = "CALL { RETURN 1 AS one } MATCH (n:U {a: $x, b: $y}) WHERE n.id = $id RETURN n.c AS b";
       assertThat(values(inline, params)).containsExactly(7);
       assertThat(profile(inline, params)).contains("U[id]").doesNotContain("prefix:");
-      final String mixed = "WITH 1 AS one MATCH (n:U {id: $id, a: $x}) RETURN n.c AS b";
+      final String mixed = "CALL { RETURN 1 AS one } MATCH (n:U {id: $id, a: $x}) RETURN n.c AS b";
       assertThat(values(mixed, params)).containsExactly(7);
       assertThat(profile(mixed, params)).contains("U[id]").doesNotContain("prefix:");
     }
@@ -351,7 +356,7 @@ class CypherIndexSeekPlanningTest {
     @Test
     void aPrefixHoldingManyEntriesIsStreamed() {
       createUnbalancedTypes();
-      final String query = "WITH 1 AS one MATCH (n:W {a: $x}) RETURN n.b AS b ORDER BY b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:W {a: $x}) RETURN n.b AS b ORDER BY b";
       final List<Integer> all = new ArrayList<>();
       for (int i = 0; i < 600; i++)
         all.add(i);
@@ -364,16 +369,20 @@ class CypherIndexSeekPlanningTest {
     @Test
     void prefixLookupsSeekTheCompositeIndex() {
       final Object[][] cases = {
-          { "WITH 1 AS one MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
+          { "CALL { RETURN 1 AS one } MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "OPTIONAL MATCH (n:T {a: $x}) RETURN n.b AS b ORDER BY b", Map.of("x", "k7") },
           { "UNWIND $xs AS x MATCH (n:T {a: x}) RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
-          { "UNWIND $xs AS x MATCH (n:T) WHERE n.a = x RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) } };
+          { "UNWIND $xs AS x MATCH (n:T) WHERE n.a = x RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) },
+          // an OPTIONAL MATCH keeps the statement on the steps, which seek the prefix with the value of each row
+          { "UNWIND $xs AS x MATCH (n:T {a: x}) OPTIONAL MATCH (n)-[:NONE]->(z) RETURN n.b AS b ORDER BY b", Map.of("xs", List.of("k7")) } };
       for (final Object[] testCase : cases) {
         @SuppressWarnings("unchecked")
         final Map<String, Object> params = (Map<String, Object>) testCase[1];
         final String query = (String) testCase[0];
         assertThat(values(query, params)).as(query).containsExactly(7, 57, 107, 157);
-        assertThat(profile(query, params)).as(query).contains(PREFIX_SEEK);
+        // A MATCH after an UNWIND seeks the prefix once per row on the optimizer (#15778)
+        assertThat(profile(query, params)).as(query)
+            .contains(query.startsWith("UNWIND") && !query.contains("OPTIONAL") ? "IndexNestedLoopJoin(n:T) [index=T[a,b], a=x]" : PREFIX_SEEK);
       }
     }
 
@@ -482,7 +491,7 @@ class CypherIndexSeekPlanningTest {
       for (final String label : List.of("X", "S")) {
         final boolean prefixRead = label.equals("S");
         final Map<String, Object> params = Map.of("v", label.toLowerCase(Locale.ROOT));
-        final String ordered = "WITH 1 AS one MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
+        final String ordered = "CALL { RETURN 1 AS one } MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
         assertThat(values(ordered, params)).as(ordered).hasSize(2);
         assertThat(profile(ordered, params).contains("prefix: a")).as(ordered).isEqualTo(prefixRead);
         final String optimized = "MATCH (n:" + label + " {a: $v}) RETURN 1 AS b";
@@ -513,7 +522,7 @@ class CypherIndexSeekPlanningTest {
     // Regression: #11576
     @Test
     void aFullKeyStillUsesTheExactLookup() {
-      final String query = "WITH 1 AS one MATCH (n:T {a: $x, b: $y}) RETURN n.b AS b";
+      final String query = "CALL { RETURN 1 AS one } MATCH (n:T {a: $x, b: $y}) RETURN n.b AS b";
       assertThat(values(query, Map.of("x", "k7", "y", 57))).containsExactly(57);
       assertThat(profile(query, Map.of("x", "k7", "y", 57))).contains("[index: T[a, b]]");
     }
@@ -694,21 +703,26 @@ class CypherIndexSeekPlanningTest {
     /**
      * Regression for the review of this fix: a composite-index seek that only pins the leading column (a prefix
      * range, not a single-entry lookup) must not be costed as if the whole key had been resolved. The row estimate
-     * for the prefix-only seek (id alone, {@code selectivity=0.1}) must be strictly higher than for the same
-     * predicate with both columns bound (id + tag, {@code selectivity=0.001}) - both queries visit the same two
-     * types (Echo6397, Foxtrot6397; 40 total rows), so the difference isolates the selectivity the planner picked.
+     * for the prefix-only seek (id alone, the entries an id holds in the index, issue #15776) must be higher than for
+     * the same predicate with both columns bound (id + tag).
      * This is a cost-estimate concern only: {@link #compositeIndexOnEveryRootResolvesTheFullKeyNotJustAPrefix}
      * already covers that both shapes still return the right rows.
      */
     @Test
     void aPrefixOnlyCompositeSeekIsCostedLessSelectivelyThanAFullyResolvedOne() {
+      database.transaction(() -> {
+        for (int i = 0; i < 5; i++) {
+          database.newVertex("Echo6397").set("id", "e5").set("tag", "other" + i).save();
+          database.newVertex("Foxtrot6397").set("id", "e5").set("tag", "other" + i).save();
+        }
+      });
       final String fullKeyPlan = profilePlan("MATCH (n:Echo6397|Foxtrot6397 {id: 'e5', tag: 't5'}) RETURN n.id AS k");
       final String prefixOnlyPlan = profilePlan("MATCH (n:Echo6397|Foxtrot6397 {id: 'e5'}) RETURN n.id AS k");
 
       assertThat(prefixOnlyPlan).as("plan\n%s", prefixOnlyPlan).contains("NodeByLabelDisjunctionIndexSeek");
 
       assertThat(rowsEstimate(fullKeyPlan)).as("full-key plan\n%s", fullKeyPlan).isEqualTo(2L);
-      assertThat(rowsEstimate(prefixOnlyPlan)).as("prefix-only plan\n%s", prefixOnlyPlan).isEqualTo(4L);
+      assertThat(rowsEstimate(prefixOnlyPlan)).as("prefix-only plan\n%s", prefixOnlyPlan).isEqualTo(12L);
     }
 
     /** Extracts the outermost {@code rows=N} the NodeByLabelDisjunctionIndexSeek line reports. */
@@ -868,6 +882,279 @@ class CypherIndexSeekPlanningTest {
       try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
         return rs.getExecutionPlan().get().prettyPrint(0, 2);
       }
+    }
+  }
+
+  /**
+   * Issue #13603: a chain of fixed-length hops whose last node an index seek answers, with the value of the seek read from a variable
+   * an earlier clause bound ({@code UNWIND}, {@code WITH}, the variable a {@code CALL} subquery imports: LDBC SNB BI 16), was walked
+   * in the order written, from a scan of every vertex of its first node, where the same chain with a literal or a parameter is an
+   * index seek. The step-based plan now starts from the indexed node. Each test checks the plan's starting node and compares the
+   * rows with the same pattern written from the indexed end.
+   */
+  // Regression: #13603
+  @Nested
+  class IndexedLastNodeAnchor {
+    private static final String PATH     = "./target/databases/cypher-indexed-last-node-anchor";
+    private static final int    PERSONS  = 40;
+    private static final int    TAGS     = 20;
+    private static final int    MESSAGES = 400;
+
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory(PATH);
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.command("sql", "CREATE VERTEX TYPE Person");
+      database.command("sql", "CREATE VERTEX TYPE Message");
+      database.command("sql", "CREATE VERTEX TYPE Tag");
+      database.command("sql", "CREATE VERTEX TYPE Country");
+      database.command("sql", "CREATE EDGE TYPE HAS_CREATOR");
+      database.command("sql", "CREATE EDGE TYPE HAS_TAG");
+      database.command("sql", "CREATE EDGE TYPE IS_LOCATED_IN");
+      database.command("opencypher", "CREATE INDEX FOR (n:Tag) ON (n.name)");
+      database.command("opencypher", "CREATE INDEX FOR (n:Message) ON (n.id)");
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, $t - 1) AS i CREATE (:Tag {id: i, name: 'tag' + toString(i)})", Map.of("t", TAGS));
+        database.command("opencypher", "UNWIND range(0, $p - 1) AS i CREATE (:Person {id: i})", Map.of("p", PERSONS));
+        database.command("opencypher", "UNWIND range(0, $m - 1) AS i MATCH (p:Person {id: i % $p}), (t:Tag {id: (i * 7) % $t}) "
+            + "CREATE (p)<-[:HAS_CREATOR]-(:Message {id: i})-[:HAS_TAG]->(t)", Map.of("m", MESSAGES, "p", PERSONS, "t", TAGS));
+      });
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    private static final String WRITTEN_FROM_PERSON =
+        "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN p.id AS p, m.id AS m ORDER BY m";
+    private static final String WRITTEN_FROM_TAG =
+        "MATCH (t:Tag {name: v})<-[:HAS_TAG]-(m:Message)-[:HAS_CREATOR]->(p:Person) RETURN p.id AS p, m.id AS m ORDER BY m";
+
+    @Test
+    void anUnwindValueSeeksTheIndexedLastNodeFirst() {
+      final String query = "UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_PERSON;
+      final String plan = profile(query);
+      // the optimizer looks the Tag up by the value of the row, then expands from it (#15778)
+      assertThat(plan).as(plan).doesNotContain("MATCH NODE (p:Person").contains("IndexNestedLoopJoin(t:Tag)");
+
+      final List<String> rows = rows(query);
+      assertThat(rows).hasSize(2 * MESSAGES / TAGS);
+      assertThat(rows).isEqualTo(rows("UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_TAG));
+    }
+
+    @Test
+    void aWithValueAndTheWhereFormSeekTheIndexedLastNodeFirst() {
+      final String with = "WITH 'tag5' AS v " + WRITTEN_FROM_PERSON;
+      assertThat(profile(with)).doesNotContain("MATCH NODE (p:Person");
+      assertThat(rows(with)).hasSize(MESSAGES / TAGS).isEqualTo(rows("WITH 'tag5' AS v " + WRITTEN_FROM_TAG));
+
+      final String where = "UNWIND ['tag5'] AS v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag) WHERE t.name = v "
+          + "RETURN p.id AS p, m.id AS m ORDER BY m";
+      assertThat(profile(where)).doesNotContain("MATCH NODE (p:Person");
+      assertThat(rows(where)).isEqualTo(rows(with));
+    }
+
+    /** An IN-list the row gives on the last node: the optimizer seeks its keys in the index of the Tag, then expands from it (#15778). */
+    @Test
+    void anInListOnTheLastNodeIsSoughtFirstAndAnswersTheSameRows() {
+      final String in = "UNWIND ['tag5'] AS v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag) WHERE t.name IN [v, 'tag6'] "
+          + "RETURN p.id AS p, m.id AS m ORDER BY m";
+      assertThat(profile(in)).contains("MultiTypeIndexNestedLoopJoin(t:Tag) [index: Tag[name]").doesNotContain("NodeByLabelScan(p:Person");
+      assertThat(rows(in)).isEqualTo(rows("UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_TAG));
+    }
+
+    @Test
+    void aSingleHopAndAnAnonymousLastNode() {
+      final String single = "UNWIND ['tag5'] AS v MATCH (m:Message)-[:HAS_TAG]->(:Tag {name: v}) RETURN m.id AS m ORDER BY m";
+      assertThat(profile(single)).doesNotContain("MATCH NODE (m:Message");
+      assertThat(rows(single)).hasSize(MESSAGES / TAGS);
+    }
+
+    /**
+     * The same statement in a CALL subquery (LDBC SNB BI 16) reads the same rows, and its body starts from the Tag seek: the plan
+     * of the body is not printed by the outer statement's profile, so the records it reads say which end it started from. The
+     * body written from the Tag end is the reference; the written order would read every Person of the label for each outer row.
+     */
+    @Test
+    void aCallSubqueryStartsItsBodyFromTheIndexedLastNode() {
+      final List<String> expected = rows("UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_TAG);
+      final String importing = "UNWIND ['tag5', 'tag6'] AS v CALL (v) { MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) "
+          + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m";
+      final String withImport = "UNWIND ['tag5', 'tag6'] AS v CALL { WITH v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) "
+          + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m";
+      final String fromTag = "UNWIND ['tag5', 'tag6'] AS v CALL (v) { MATCH (t:Tag {name: v})<-[:HAS_TAG]-(m:Message)-[:HAS_CREATOR]->(p:Person) "
+          + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m";
+      assertThat(rows(importing)).isEqualTo(expected);
+      assertThat(rows(withImport)).isEqualTo(expected);
+
+      // the written order reads every Person and every Message it reaches from them, once per outer row, before it meets a Tag
+      final long readFromTag = recordsRead(fromTag);
+      assertThat(readFromTag).isPositive();
+      assertThat(recordsRead(importing)).as("records read by the body importing v").isEqualTo(readFromTag);
+      assertThat(recordsRead(withImport)).as("records read by the body importing v through WITH").isEqualTo(readFromTag);
+    }
+
+    private long recordsRead(final String query) {
+      final long before = ((Number) database.getStats().get("readRecord")).longValue();
+      rows(query);
+      return ((Number) database.getStats().get("readRecord")).longValue() - before;
+    }
+
+    @Test
+    void aValueThatMatchesNoTagKeepsNoRow() {
+      assertThat(rows("UNWIND ['nope'] AS v " + WRITTEN_FROM_PERSON)).isEmpty();
+      assertThat(rows("UNWIND [null] AS v " + WRITTEN_FROM_PERSON)).isEmpty();
+    }
+
+    @Test
+    void whatTheWrittenOrderDecidesStaysInTheWrittenOrder() {
+      // an OPTIONAL MATCH and a path variable bind the pattern as written
+      assertThat(profile("UNWIND ['tag5'] AS v OPTIONAL MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)"))
+          .contains("MATCH NODE (p:Person");
+      assertThat(profile("UNWIND ['tag5'] AS v MATCH path = (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)"))
+          .contains("MATCH NODE (p:Person");
+      // the optimizer looks a node up by the value of the row whenever an index takes it, whatever node is written first (#15778): a
+      // first node pinned by a constant no index takes, and an unlabelled first node
+      assertThat(profile("UNWIND ['tag5'] AS v MATCH (p:Person {id: 3})<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)"))
+          .contains("IndexNestedLoopJoin(t:Tag)");
+      // the indexed node is bound already: nothing to seek
+      assertThat(profile("UNWIND ['tag5'] AS v MATCH (t:Tag {name: v}) MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t) RETURN count(*)"))
+          .doesNotContain("MATCH NODE (p:Person");
+      assertThat(profile("UNWIND ['tag5'] AS v MATCH (m)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)")).contains("IndexNestedLoopJoin(t:Tag)");
+      // a label of no index is no seek
+      assertThat(profile("UNWIND ['tag5'] AS v MATCH (m:Message)-[:HAS_CREATOR]->(p:Person {id: v}) RETURN count(*)"))
+          .doesNotContain("IndexNestedLoopJoin");
+    }
+
+    @Test
+    void theRowsOfEveryDirectionAreThoseOfTheIndexedEnd() {
+      assertThat(rows("UNWIND ['tag5'] AS v MATCH (p:Person)-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]-(t:Tag {name: v}) "
+          + "RETURN p.id AS p, m.id AS m ORDER BY m")).isEqualTo(rows("WITH 'tag5' AS v " + WRITTEN_FROM_TAG));
+      // a direction no edge has still finds nothing
+      assertThat(rows("UNWIND ['tag5'] AS v MATCH (p:Person)-[:HAS_CREATOR]->(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) RETURN p")).isEmpty();
+    }
+
+    private List<String> rows(final String query) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final StringBuilder value = new StringBuilder();
+          for (final String column : row.getPropertyNames())
+            value.append(value.isEmpty() ? "" : ":").append((Object) row.getProperty(column));
+          rows.add(value.toString());
+        }
+      }
+      return rows;
+    }
+
+    private String profile(final String query) {
+      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
+        while (rs.hasNext())
+          rs.next();
+        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Regression test for issue #14775: {@code ORDER BY a, b LIMIT n} answered from a composite index {@code (a, b, c)} under a
+   * range on {@code a} put the rows whose {@code b} is null first ascending and last descending, where openCypher sorts null
+   * last ascending and first descending.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  // Regression: #14775
+  @Nested
+  class CompositeIndexOrderNullTrailingKey extends TestHelper {
+    @Override
+    protected void beginTest() {
+      for (final String name : new String[] { "T", "O", "M" }) {
+        final VertexType type = database.getSchema().createVertexType(name);
+        type.createProperty("a", Type.INTEGER);
+        type.createProperty("b", Type.STRING);
+        type.createProperty("c", Type.INTEGER);
+      }
+      database.transaction(() -> {
+        for (final String name : new String[] { "T", "O" }) {
+          database.command("sql", "INSERT INTO " + name + " SET a = 1, b = 'x', c = 1").close();
+          database.command("sql", "INSERT INTO " + name + " SET a = 1, b = null, c = 1").close();
+          database.command("sql", "INSERT INTO " + name + " SET a = 1, b = 'x', c = null").close();
+          database.command("sql", "INSERT INTO " + name + " SET a = 2, b = 'y', c = 2").close();
+        }
+        database.command("sql", "INSERT INTO M SET a = 1, b = 'x', c = 2").close();
+        database.command("sql", "INSERT INTO M SET a = 1, b = 'w', c = 1").close();
+        database.command("sql", "INSERT INTO M SET a = 2, b = 'y', c = 2").close();
+      });
+      database.command("sql", "CREATE INDEX ON T (a, b, c) NOTUNIQUE").close();
+      // every vertex holds every key: the index order is the openCypher order
+      database.command("sql", "ALTER PROPERTY M.b MANDATORY true").close();
+      database.command("sql", "ALTER PROPERTY M.b NOTNULL true").close();
+      database.command("sql", "CREATE INDEX ON M (a, b, c) NOTUNIQUE").close();
+    }
+
+    @Test
+    void aNullTrailingKeySortsLastAscendingAndFirstDescending() {
+      // the rows are compared on the ORDER BY items only (c is not returned, so it reads null): rows that tie on them may come in any order
+      assertSameAsUnindexed("MATCH (n:%s) WHERE n.a >= 1 RETURN n.a AS a, n.b AS b ORDER BY n.a, n.b LIMIT 1");
+      assertSameAsUnindexed("MATCH (n:%s) WHERE n.a >= 1 RETURN n.a AS a, n.b AS b ORDER BY n.a DESC, n.b DESC LIMIT 2");
+      assertSameAsUnindexed("MATCH (n:%s) WHERE n.a >= 1 WITH n ORDER BY n.a, n.b LIMIT 1 RETURN n.a AS a, n.b AS b");
+      assertSameAsUnindexed(
+          "MATCH (n:%s) WHERE n.a > 0 AND n.b IS NOT NULL RETURN n.a AS a, n.b AS b, n.c AS c ORDER BY n.a, n.b, n.c LIMIT 2");
+
+      assertThat(rows("MATCH (n:T) WHERE n.a >= 1 RETURN n.a AS a, n.b AS b ORDER BY n.a, n.b LIMIT 1")).containsExactly("1|x|null");
+    }
+
+    @Test
+    void theIndexStillAnswersTheOrderWhenNoTrailingKeyCanBeNull() {
+      final String query = "MATCH (n:M) WHERE n.a >= 1 RETURN n.a AS a, n.b AS b ORDER BY n.a, n.b LIMIT 2";
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+        assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("index order");
+      }
+      final List<String> found = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          found.add(row.getProperty("a") + "|" + row.getProperty("b"));
+        }
+      }
+      assertThat(found).containsExactly("1|w", "1|x");
+    }
+
+    @Test
+    void theIndexStillAnswersTheOrderWhenTheWhereExcludesTheNullTrailingKeys() {
+      final String query = "MATCH (n:%s) WHERE n.a >= 1 AND n.b IS NOT NULL RETURN n.a AS a, n.b AS b, n.c AS c ORDER BY n.a DESC, n.b DESC LIMIT 2";
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query.formatted("T"))) {
+        assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("index order");
+      }
+      // the two rows (1, 'x') tie on the ORDER BY: either may come second
+      final List<String> found = rows(query.formatted("T"));
+      assertThat(found).hasSize(2);
+      assertThat(found.getFirst()).isEqualTo("2|y|2");
+      assertThat(found.get(1)).startsWith("1|x|");
+    }
+
+    private void assertSameAsUnindexed(final String template) {
+      assertThat(rows(template.formatted("T"))).as(template).isEqualTo(rows(template.formatted("O")));
+    }
+
+    private List<String> rows(final String cypher) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", cypher)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          rows.add(row.getProperty("a") + "|" + row.getProperty("b") + "|" + row.getProperty("c"));
+        }
+      }
+      return rows;
     }
   }
 }

@@ -26,10 +26,12 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.RawRecordCallback;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.Dictionary;
+import com.arcadedb.engine.DroppedFilesManifest;
 import com.arcadedb.engine.ErrorRecordCallback;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
@@ -39,6 +41,7 @@ import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.PageVersionReservations;
 import com.arcadedb.engine.PageSnapshot;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.engine.RenamedFilesManifest;
 import com.arcadedb.engine.TransactionManager;
 import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.WALFileFactory;
@@ -64,6 +67,7 @@ import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
@@ -126,6 +130,7 @@ import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.CoarseClock;
+import com.arcadedb.utility.FailPoints;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.LockException;
 import com.arcadedb.utility.MultiIterator;
@@ -155,10 +160,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -231,6 +238,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // BEFORE ANY JVECTOR CLASS RESOLVES ITS PROVIDER: A NATIVE IMAGE RUNS THE VECTOR API WITHOUT SIMD (#10072)
     VectorApiSupport.configureJVectorProvider();
   }
+
+  /** The indexes whose compaction gave up because another thread had the exclusive lock, see {@link #retryCompaction}. */
+  private final        Queue<IndexInternal> refusedCompactions = new ConcurrentLinkedQueue<>();
+  /** The indexes a commit found due for a compaction that could not be scheduled, see {@link #postponeCompaction}. */
+  private final        Set<IndexInternal>   postponedCompactions = ConcurrentHashMap.newKeySet();
+  /** Set on the thread whose index compaction an HA leader deferred for a recording session in progress, see {@link #deferCompactionToTheSessionEnd}. */
+  private final        ThreadLocal<Boolean> compactionDeferredToTheSessionEnd = new ThreadLocal<>();
 
   /** What {@link #quiesceAsync()} hands back on a database that never created an async executor: nothing to park. */
   private static final AsyncQuiesce NO_ASYNC_TO_QUIESCE = () -> {
@@ -322,8 +336,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private volatile boolean                                     closedForReopen           = false;
   private            boolean                                   readYourWrites            = true;
-  // Database-wide durability settings (issue #8352): null until set, so every thread follows the configuration its
-  // transaction context was created with. A thread's own setting (Transaction.setUseWAL() and siblings) wins.
+  // Database-wide durability settings (issue #8352): null until set, so every thread follows the database's
+  // configuration as it is at its commit (issue #15265). A thread's own setting (Transaction.setUseWAL() and siblings) wins.
   private volatile   Boolean                                   useWALSetting;
   private volatile   WALFile.FlushType                         walFlushSetting;
   private volatile   boolean                                   asyncFlush                = true;
@@ -436,11 +450,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   protected void open() {
-    if (!new File(databasePath).exists())
+    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE RULE DatabaseFactory.exists() AND create() APPLY TOO (ISSUE #14365): A
+    // READ-WRITE OPEN OF IT USED TO SUCCEED AND WRITE A DICTIONARY, A WAL AND A LOCK FILE INTO WHATEVER DIRECTORY THE PATH NAMED, AN
+    // EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE, AND A READ_ONLY OPEN FAILED ON THE MISSING DICTIONARY WITH A
+    // DatabaseMetadataException INSTEAD OF SAYING THAT NO DATABASE IS THERE
+    final File databaseDirectory = new File(databasePath);
+    if (!DatabaseFactory.holdsDatabase(databaseDirectory))
       // The narrower type, not the generic DatabaseOperationException: "you named a database that is not here" is
       // permanent and the caller's, and a protocol that can say so - HTTP's 404, Bolt's DatabaseNotFound - could
       // otherwise tell it apart only by matching on this message's wording (issue #7874).
-      throw new DatabaseNotFoundException("Database '" + databasePath + "' does not exist");
+      throw new DatabaseNotFoundException(
+          "Database '" + databasePath + "' does not exist" + (databaseDirectory.exists() ? ": the directory holds no database" : ""));
 
     if (configurationFile.exists()) {
       try {
@@ -474,8 +494,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   protected void create() {
     final File databaseDirectory = new File(databasePath);
-    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists() || new File(databaseDirectory,
-        LocalSchema.SCHEMA_PREV_FILE_NAME).exists())
+    if (DatabaseFactory.holdsDatabase(databaseDirectory))
       throw new DatabaseOperationException("Database '" + databasePath + "' already exists");
 
     if (!databaseDirectory.exists() && !databaseDirectory.mkdirs())
@@ -609,6 +628,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   public boolean isClosedForReopen() {
     return closedForReopen;
+  }
+
+  /**
+   * What an operation on this closed handle is refused with: the retryable {@link DatabaseIsReopeningException} when it was closed
+   * for a reopen, the permanent one otherwise.
+   */
+  private DatabaseIsClosedException closedException() {
+    return closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
   }
 
   /**
@@ -796,7 +823,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     ReadOnlyScope.checkWrite("use the asynchronous executor");
     final DatabaseAsyncExecutorImpl executor = getAsyncUnlessClosing();
     if (executor == null)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     return executor;
   }
 
@@ -1024,26 +1051,27 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
+      final TransactionContext committing = current.getLastTransaction();
+      // before the commit runs its after-commit callbacks, which can begin and end this context again (issue #15389)
+      current.handStatementsToOuterTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = current.getLastTransaction().commit();
+        final Binary result = committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();
         } else
           stats.readTx.incrementAndGet();
       } finally {
-        current.popIfNotLastTransaction();
-        // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). WRITTEN WITH THE INTERRUPT FLAG
-        // CLEARED AND HANDED BACK AFTER: A COMMIT CANCELLED IN ITS 2ND PHASE CARRIES THE FLAG OUT (#10416), AND A CHANNEL WRITTEN
-        // BY A THREAD WITH THE FLAG SET IS CLOSED UNDER THE WRITE
-        final boolean interrupted = Thread.interrupted();
-        try {
-          schema.saveConfigurationAtTransactionEnd();
-        } finally {
-          if (interrupted)
-            Thread.currentThread().interrupt();
-        }
+        // A COMMIT REFUSED BEFORE IT STARTED (ROLLBACK-ONLY AFTER A STATEMENT THAT COULD NOT BE TAKEN BACK, A TERMINATED QUERY, A NODE
+        // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
+        // NESTED ONE POPPED HERE WAS DROPPED LIVE: NEVER ROLLED BACK, ITS EXPLICIT LOCKS AND COMPLETION CALLBACKS NEVER RELEASED, AND
+        // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
+        if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
+          current.popIfNotLastTransaction();
+        // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). A COMMIT CANCELLED IN ITS 2ND PHASE
+        // CARRIES THE INTERRUPT FLAG OUT (#10416): THE SAVE CLEARS IT FOR ITSELF AND HANDS IT BACK (#13431)
+        schema.saveConfigurationAtTransactionEnd();
       }
 
       return null;
@@ -1112,7 +1140,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public long countBucket(final String bucketName) {
     stats.countBucket.incrementAndGet();
-    return (Long) executeInReadLock((Callable<Object>) () -> schema.getBucketByName(bucketName).count());
+    return (Long) executeInReadLock((Callable<Object>) () -> {
+      // Under the read lock (issue #14391): a close flips the flag and empties the schema under the write lock, so a closed
+      // database is refused as closed instead of answering that the bucket was not found
+      if (!open)
+        throw closedException();
+      return schema.getBucketByName(bucketName).count();
+    });
   }
 
   @Override
@@ -1120,6 +1154,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     stats.countType.incrementAndGet();
 
     final Object counted = executeInReadLock((Callable<Object>) () -> {
+      // Under the read lock (issue #14391): a close flips the flag and empties the schema under the write lock, so a closed
+      // database is refused as closed instead of answering that the type was not found
+      if (!open)
+        throw closedException();
       final DocumentType type = schema.getType(typeName);
 
       // TimeSeries types store data in their own engine, not in regular buckets
@@ -1300,7 +1338,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // need not write at all - BACKUP DATABASE, LOAD CSV, running a polyglot script - and whatever one of them does
     // write (IMPORT DATABASE, JS function and trigger definitions, a script's own transaction) reaches a commit,
     // recordFileChanges() or an UPDATE_SCHEMA check as well, each of which is refused.
-    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY)
+    // BACKUP_DATABASE is exempt for the same reason: a backup writes nothing to the database.
+    if (access != SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY
+        && access != SecurityDatabaseUser.DATABASE_ACCESS.BACKUP_DATABASE)
       checkWritesAccepted();
 
     if (security == null)
@@ -1362,7 +1402,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
     final SecurityDatabaseUser user = dbContext != null ? dbContext.getCurrentUser() : null;
     if (user == null && !open)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     return user;
   }
 
@@ -1492,6 +1532,36 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     });
   }
 
+  /**
+   * The index {@link #lookupByKey} reads for these properties of the type, or an {@link IllegalArgumentException} when no index can
+   * answer an exact key lookup on them. Reads the schema only: for a caller that looks the key up later, on another thread.
+   */
+  public static TypeIndex requireKeyIndex(final DocumentType type, final String[] keyNames) {
+    final TypeIndex idx = type.getPolymorphicIndexByProperties(keyNames);
+    if (idx == null)
+      throw new IllegalArgumentException(
+          "No index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames));
+    // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isReadyForQueries() is
+    // false for both and getType() of the former is null, which a bare dereference would turn into a NullPointerException
+    final Schema.INDEX_TYPE indexType = idx.isReadyForQueries() ? idx.getType() : null;
+    if (indexType == null && !idx.isDropped() && !idx.isComplete())
+      // there is no scan to fall back on here: an index missing a bucket's sub-index would answer short (#11303)
+      throw new IllegalArgumentException(
+          "Index '" + idx.getName() + "' on type '" + type.getName() + "' has no bucket index for buckets " + idx.getBucketsWithoutIndex()
+              + " and cannot answer a lookup. Run `REBUILD INDEX `" + idx.getName() + "`` to repair it");
+    if (indexType == null)
+      throw new IllegalArgumentException(
+          "No index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames));
+    if (!indexType.isExactKeyLookup())
+      // A FULL_TEXT (or vector, geospatial) index does not answer "value equals key": handing its answer back as one
+      // attached edges to every vertex sharing a token with the key, and to none when the key has no token (#8439)
+      throw new IllegalArgumentException(
+          "No key index has been created on type '" + type.getName() + "' properties " + Arrays.toString(keyNames) + ": index '"
+              + idx.getName() + "' is " + indexType + " and cannot look up a record by exact key");
+
+    return idx;
+  }
+
   @Override
   public IndexCursor lookupByKey(final String type, final String keyName, final Object keyValue) {
     return lookupByKey(type, new String[] { keyName }, new Object[] { keyValue });
@@ -1506,27 +1576,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       checkDatabaseIsOpen();
       final DocumentType t = schema.getType(type);
 
-      final TypeIndex idx = t.getPolymorphicIndexByProperties(keyNames);
-      if (idx == null)
-        throw new IllegalArgumentException(
-            "No index has been created on type '" + type + "' properties " + Arrays.toString(keyNames));
-      // An index a concurrent DDL has taken away, or is still populating, is no index yet (#9331): isReadyForQueries() is
-      // false for both and getType() of the former is null, which a bare dereference would turn into a NullPointerException
-      final Schema.INDEX_TYPE indexType = idx.isReadyForQueries() ? idx.getType() : null;
-      if (indexType == null && !idx.isDropped() && !idx.isComplete())
-        // there is no scan to fall back on here: an index missing a bucket's sub-index would answer short (#11303)
-        throw new IllegalArgumentException(
-            "Index '" + idx.getName() + "' on type '" + type + "' has no bucket index for buckets " + idx.getBucketsWithoutIndex()
-                + " and cannot answer a lookup. Run `REBUILD INDEX `" + idx.getName() + "`` to repair it");
-      if (indexType == null)
-        throw new IllegalArgumentException(
-            "No index has been created on type '" + type + "' properties " + Arrays.toString(keyNames));
-      if (!indexType.isExactKeyLookup())
-        // A FULL_TEXT (or vector, geospatial) index does not answer "value equals key": handing its answer back as one
-        // attached edges to every vertex sharing a token with the key, and to none when the key has no token (#8439)
-        throw new IllegalArgumentException(
-            "No key index has been created on type '" + type + "' properties " + Arrays.toString(keyNames) + ": index '"
-                + idx.getName() + "' is " + indexType + " and cannot look up a record by exact key");
+      final TypeIndex idx = requireKeyIndex(t, keyNames);
 
       // the entries and their records are read against one committed state: a commit that deletes and re-creates the key
       // cannot make it vanish, appear twice or name a record that is gone by the time the caller loads it (#9397). And the
@@ -1562,7 +1612,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return transactionManager;
   }
 
-  /** The owner of this database's columnar projections, one per database. */
+  @Override
   public ColumnarIndexManager getColumnarIndexManager() {
     return columnarIndexManager;
   }
@@ -1740,8 +1790,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       doc.validate();
 
     // INVOKE EVENT CALLBACKS
-    final int edgeAppend = suspendEdgeAppendForListeners(events.hasBeforeCreateListeners()
-        || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasBeforeCreateListeners());
+    final boolean beforeListened = events.hasBeforeCreateListeners()
+        || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeCreateListeners();
+    final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
     try {
       if (!events.onBeforeCreate(record))
         return false;
@@ -1752,6 +1803,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       resumeEdgeAppendAfterListeners(edgeAppend);
     }
 
+    // #14976: WHAT A BEFORE CREATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO. The validation above stays first, so an invalid record
+    // never reaches the listeners
+    if (beforeListened && record instanceof MutableDocument doc)
+      doc.validate();
+
     boolean success = false;
     final boolean implicitTransaction = checkTransactionIsActive(autoTransaction);
     try {
@@ -1760,9 +1816,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (bucketName == null && record instanceof Document doc)
         bucket = (LocalBucket) doc.getType().getBucketIdByRecord(doc,
             DatabaseContext.INSTANCE.getContext(databasePath).perThreadBucketSelection);
-      else
+      else {
         // an internal bucket was refused above, where the bucket was looked up the first time
         bucket = (LocalBucket) schema.getBucketByName(bucketName);
+        // A record of a partitioned type goes only to the bucket its partition key maps to (issue #14697). Checked once the defaults
+        // and the before-create listeners have set the key. The bucket the async executor picks by itself for a create that names
+        // none is not a named one: it reaches this method as no bucket and is routed above (see DatabaseAsyncCreateRecord)
+        if (record instanceof Document doc)
+          PartitionedBucketSelectionStrategy.checkNamedBucket(doc, bucket);
+      }
 
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
@@ -1983,6 +2045,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
                 "Cannot restore record at position " + position + " in bucket '" + bucket.getName()
                     + "': a beforeCreate listener on type '" + doc.getTypeName() + "' vetoed it");
 
+        // #14976: what the listeners wrote is validated too, as createRecordNoLock does
+        if (record instanceof MutableDocument doc && (events.hasBeforeCreateListeners()
+            || ((LocalDocumentType) doc.getType()).hasBeforeCreateListeners()))
+          doc.validate();
+
         final RID restoredRid = restoreRecordInTransaction(record, bucket, position);
         success = true;
         countCreatedRecord(record);
@@ -2126,8 +2193,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       // INVOKE EVENT CALLBACKS
       if (fireEvents) {
-        final int edgeAppend = suspendEdgeAppendForListeners(events.hasBeforeUpdateListeners()
-            || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasBeforeUpdateListeners());
+        final boolean beforeListened = events.hasBeforeUpdateListeners()
+            || record instanceof Document typed && ((LocalDocumentType) typed.getType()).hasBeforeUpdateListeners();
+        final int edgeAppend = suspendEdgeAppendForListeners(beforeListened);
         try {
           if (!events.onBeforeUpdate(record))
             return refusedUpdateOfQueuedRecordDoomsCommit(record);
@@ -2137,6 +2205,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         } finally {
           resumeEdgeAppendAfterListeners(edgeAppend);
         }
+
+        // #14976: WHAT A BEFORE UPDATE LISTENER OR TRIGGER WROTE IS VALIDATED TOO, READONLY against the stored image as above. Only
+        // when a listener that may write the record ran: the capture of a grouped materialized view, which every update of its
+        // source type goes through, only reads it, and a second validation there (in a database that has a trigger on any type)
+        // would double the cost of the update for nothing
+        if (beforeListened && record instanceof MutableDocument document && !isEdgeListHeadOnlyWrite(record)
+            && (events.hasRecordWritingBeforeUpdateListeners()
+            || ((LocalDocumentType) document.getType()).hasRecordWritingBeforeUpdateListeners()))
+          document.validate();
       }
     } catch (final RuntimeException | Error e) {
       // Whatever refused the update, a validation, a listener, even an Error: the values are on the queued instance, and over-refusing
@@ -2454,7 +2531,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       if (!indexes.isEmpty()) {
         // UPDATE THE INDEXES TOO
-        final Document originalRecord = getOriginalDocument(record);
+        final Document original = getOriginalDocument(record);
+        // #15897: AN EXTERNAL VALUE IS OVERWRITTEN IN ITS SLOT BY THE WRITE BELOW, SO THE ONE THE INDEX HOLDS IS READ BEFORE IT
+        final Document originalRecord =
+            DocumentIndexer.isAnyIndexed(indexes, serializer.findExistingExternalRids(this, original).keySet()) ?
+                DocumentIndexer.withValuesLoaded(original) :
+                original;
 
         schema.getBucketById(record.getIdentity().getBucketId()).updateRecord(record, discardRecordAfter);
 
@@ -2652,7 +2734,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       try {
         if (record instanceof Edge edge) {
-          graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
+          if (!graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection))
+            // THE EDGE RECORD WAS NOT THERE TO REMOVE (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN EDGE A TRANSACTION
+            // THAT COMMITTED SINCE DELETED. The same not-found a vertex or a document answers, and the one this transaction's own second
+            // delete answers above (issue #12253), raised before the delete is counted or reported to the listeners. Normally refused
+            // before any write by storedImageForCleanup: this is the backstop that keeps the counter right whatever reaches here
+            throw new RecordNotFoundException("Record " + record.getIdentity() + " not found", record.getIdentity());
         } else if (record instanceof Vertex) {
           try {
             graphEngine.deleteVertex((VertexInternal) record, forceBrokenChainDelete);
@@ -2688,6 +2775,20 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         }
       } catch (final RecordNotFoundException e) {
         throw asConcurrentDeleteIfReadHere(record, e);
+      } catch (final RecordVetoedException e) {
+        // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays. Its index entries and EXTERNAL
+        // values are already gone, and so are the edges deleted before the refused one, whose entries the vertex's own lists still
+        // hold. The write counter sees only those edges, so it cannot tell whether the delete changed anything: a direct call, which
+        // has no savepoint to take the delete back to, refuses the commit of the transaction, as a refusal on a bucket reached late
+        // does (#9305). A statement is taken back to its savepoint by the layer that runs it when it fails with this; one that goes
+        // on (a function that catches the refusal) or that cannot be taken back exactly is refused its commit when it ends
+        final TransactionContext tx = getTransaction();
+        final StatementSavepoint statement = tx.getActiveStatement();
+        if (statement == null)
+          doomAfterRefusedDelete(record, e);
+        else if (statement.hasChanges())
+          statement.nestedStatementFailed(e);
+        throw e;
       } catch (final SecurityException e) {
         // The up-front check above covers the record's own bucket; this refusal came from a bucket reached only after the
         // delete had started (the edges of a vertex, say), so index entries, external values or links are already gone and
@@ -2728,7 +2829,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return true;
   }
 
-  private void doomAfterRefusedDelete(final Record record, final SecurityException e) {
+  private void doomAfterRefusedDelete(final Record record, final RuntimeException e) {
     getTransaction().setRollbackOnly("delete of " + record.getIdentity() + " was refused after it had started: " + e.getMessage());
   }
 
@@ -2790,6 +2891,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean readSlot;
     try {
       final MutablePage page = bucket.pinRecordForDelete(rid);
+      // AN EDGE THAT IS NO LONGER THERE IS REFUSED HERE, BEFORE ITS INDEX ENTRIES, ITS EXTERNAL VALUES AND THE ENTRIES OF ITS
+      // ENDPOINTS ARE CLEANED UP FROM THE IMAGE THE HANDLE CARRIES (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN
+      // EDGE A TRANSACTION THAT COMMITTED SINCE DELETED. A CALLER THAT CATCHES THE NOT-FOUND AND COMMITS KEEPS NONE OF THOSE WRITES,
+      // AND THE EXTERNAL RECORDS THE STALE IMAGE NAMES MAY ALREADY HOLD THE VALUES OF ANOTHER RECORD
+      if (page != null && document instanceof Edge && bucket.holdsNoRecordAt(rid, page))
+        throw asConcurrentDeleteIfReadHere(document, new RecordNotFoundException("Record " + rid + " not found", rid));
       readSlot = page != null && (readImage == null || bucket.hasRecordChangedSinceRead(rid, page, readImage));
     } catch (final IOException e) {
       throw new DatabaseOperationException("Error on delete the record " + rid, e);
@@ -2897,6 +3004,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             externalBucket.retractRecord(extRid);
           else
             externalBucket.deleteRecord(extRid);
+          getTransaction().trackExternalValueWrite(extRid);
         } catch (final RuntimeException e) {
           // A retraction takes back as many external records as it can, so one failure does not strand the others
           if (!retract)
@@ -3061,7 +3169,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // #9995: a refusal this node repeats until something outside it changes - a follower refusing leader-only work
         // and naming the leader - fails every attempt the same way, so the caller gets it now instead of after every
-        // retry delay. #4959: a genuine duplicate is deterministic and fails identically on every attempt, so a
+        // retry delay. #4959: a genuine duplicate is deterministic and fails identically on every attempt, so each
         // duplicated key gets one retry, which covers the only nondeterministic case: racing a COMMIT that lands between
         // attempts (#5061: a transient duplicate from an in-flight sibling transaction is unreachable - checkUniqueIndexKeys
         // reads committed pages plus THIS transaction's own overlay). Both rules live in TransactionRetryPolicy, shared by
@@ -3327,8 +3435,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * The file manager also while the database is fenced for recovery, which {@link #getFileManager()} refuses: the page flush
-   * still writes the pages no WAL record describes, because the reopen could not replay them (see {@code PageManager.flushPage}).
+   * The file manager with no open check, which {@link #getFileManager()} does. Three callers rely on that, so do not add one:
+   * <ul>
+   * <li>the page flush while the database is fenced for recovery: it still writes the pages no WAL record describes, because the
+   * reopen could not replay them (see {@code PageManager.flushPage});</li>
+   * <li>{@code Profiler.collectDatabaseStats()}, which reads {@link FileManager#getStats()} of every registered database. A
+   * database stays registered until the END of its close while {@link #getFileManager()} refuses from the START of it, and a
+   * check here would make every metrics snapshot taken in between throw (#15075).</li>
+   * <li>the drop of a vector index of a database that is closed already, which still deletes the side files of the index.</li>
+   * </ul>
    */
   public FileManager getFileManagerWhileFenced() {
     return fileManager;
@@ -3806,6 +3921,147 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Takes the shared lock for the swap of an index compaction (issue #14339), from right before the swap until the schema on disk
+   * names the new file, so it never overlaps a schema change of another thread: the save of the swap is then not postponed by that
+   * change, and a commit the change makes does not land in a file the schema on disk does not name. Never waits, because the
+   * compaction holds the commit lock of the index, and can run on a worker of the asynchronous executor or hold the recording
+   * session of an HA leader: a schema change waits for all of these while it has the exclusive lock. With locking off
+   * ({@code arcadedb.backup.enabled=false}) the lock excludes nothing, and {@link LocalSchema#beginIndexSwap()} gives the same exclusion:
+   * the swap gives up while a schema change of another thread is open, and a change that starts during the swap waits for its end.
+   *
+   * @return {@code false} when another thread has the exclusive lock, or a schema change open: the compaction gives up its round and calls
+   * {@link #retryCompaction} once the index can be scheduled again
+   */
+  public boolean tryLockForIndexSwap() {
+    FailPoints.hit(FailPoints.INDEX_BEFORE_SWAP);
+    if (!tryReadLock()) {
+      FailPoints.hit(FailPoints.INDEX_SWAP_REFUSED);
+      return false;
+    }
+    // Locking off, the shared lock excludes nothing: the schema keeps the changes of other threads out of the swap itself
+    if (!schema.beginIndexSwap()) {
+      releaseReadLock();
+      FailPoints.hit(FailPoints.INDEX_SWAP_REFUSED);
+      return false;
+    }
+    try {
+      FailPoints.hit(FailPoints.INDEX_SWAP_LOCKED);
+      return true;
+    } catch (final RuntimeException | Error e) {
+      // An Error too (an assertion of a test hook): the caller never gets the lock to release, and a reader holding it refuses every
+      // later exclusive lock on this thread
+      schema.endIndexSwap();
+      releaseReadLock();
+      throw e;
+    }
+  }
+
+  /** Releases the lock {@link #tryLockForIndexSwap()} took. */
+  public void unlockAfterIndexSwap() {
+    try {
+      schema.endIndexSwap();
+    } finally {
+      releaseReadLock();
+    }
+  }
+
+  /**
+   * Schedules again the compaction of {@code index} that {@link #tryLockForIndexSwap()} refused, as soon as the thread that has the
+   * exclusive lock releases it, or at once when it already has. With the locks off, as soon as the schema change that refused it ends.
+   */
+  public void retryCompaction(final IndexInternal index) {
+    // Registered before the lock is asked for: a writer that ends in between finds it
+    refusedCompactions.add(index);
+    if (!tryReadLock())
+      return;
+    releaseReadLock();
+    scheduleRefusedCompactions();
+  }
+
+  /**
+   * Called by an HA leader that did not run the compaction asked on this thread because another recording session is in progress
+   * (issue #14339). That session schedules the refused compactions when it ends, so an index that takes the mark with
+   * {@link #takeCompactionDeferredToTheSessionEnd()} once it is available again is compacted then, rather than at the next commit past
+   * its threshold, which may never come: a retried compaction that met a second schedule change was otherwise lost.
+   */
+  public void deferCompactionToTheSessionEnd() {
+    compactionDeferredToTheSessionEnd.set(Boolean.TRUE);
+  }
+
+  /** Whether the compaction asked on this thread was deferred to the end of a recording session, and clears the mark. */
+  public boolean takeCompactionDeferredToTheSessionEnd() {
+    if (compactionDeferredToTheSessionEnd.get() == null)
+      return false;
+    compactionDeferredToTheSessionEnd.remove();
+    return true;
+  }
+
+  /**
+   * Keeps an index whose compaction found the queue of the workers full, or the page flushing suspended by a backup (issue #15871): a
+   * worker asks again with {@link #schedulePostponedCompactions()} when it has nothing to do.
+   */
+  public void postponeCompaction(final IndexInternal index) {
+    postponedCompactions.add(index);
+  }
+
+  /**
+   * Schedules the compactions that had no room in the queue of the workers, or met a suspended flush, when that is over. Called by an idle
+   * worker of the asynchronous executor. A postponed index decides again whether it is due, as after a commit: it can have been compacted
+   * meanwhile.
+   */
+  public void schedulePostponedCompactions() {
+    if ((postponedCompactions.isEmpty() && refusedCompactions.isEmpty()) || getPageManager().isPageFlushingSuspended(this))
+      return;
+
+    // Not while a writer has the exclusive lock: the swap would be refused again
+    if (!refusedCompactions.isEmpty() && tryReadLock()) {
+      releaseReadLock();
+      scheduleRefusedCompactions();
+    }
+
+    for (final IndexInternal index : postponedCompactions)
+      if (postponedCompactions.remove(index))
+        try {
+          if (index.isValid())
+            index.getComponent().onAfterCommit();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.FINE, "Cannot schedule the postponed compaction of index '%s': %s", null, index.getName(),
+              e.getMessage());
+        }
+  }
+
+  /**
+   * Schedules the compactions that gave up because a thread had the exclusive lock. Called when that lock is released and, by an HA
+   * leader, when a recording session ends: a compaction is skipped while another session is open, and the one of a schema change
+   * outlives its exclusive lock.
+   */
+  public void scheduleRefusedCompactions() {
+    // With the locks off (arcadedb.backup.enabled=false) every thread reads as the holder of the exclusive lock, which no thread holds
+    // Nor while a schema change is open (issue #14339): with the locks off a retry would be refused at once again, and the change
+    // schedules them when it ends
+    if (refusedCompactions.isEmpty() || (isLockingEnabled() && isWriteLockedByCurrentThread())
+        || fileManager.getRecordedChanges() != null || schema.isChangeOpen())
+      return;
+
+    // Counted first: a compaction refused again while this runs is for the writer that refused it
+    for (int left = refusedCompactions.size(); left > 0; --left) {
+      final IndexInternal index = refusedCompactions.poll();
+      if (index == null)
+        return;
+      try {
+        if (index.isValid() && !DatabaseAsyncExecutorImpl.compactUnlessClosing(this, index))
+          // No room in the queue of the worker, or a backup suspends the flush: kept for the next end of an exclusive lock or of a
+          // recording session, or for an idle worker, rather than waited for here, on the thread of the schema change
+          refusedCompactions.add(index);
+      } catch (final RuntimeException e) {
+        // Dropped meanwhile, or the database is closing: never a failure of the schema change that just ended
+        LogManager.instance().log(this, Level.FINE, "Cannot schedule again the compaction of index '%s': %s", null, index.getName(),
+            e.getMessage());
+      }
+    }
+  }
+
+  /**
    * Executes a callback in an exclusive lock.
    */
   @Override
@@ -3833,6 +4089,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     } finally {
       writeUnlock(writeLock);
+      scheduleRefusedCompactions();
     }
   }
 
@@ -3874,6 +4131,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // awaitCommitsInFlight() that took the lock first and returned, so the check above is all that would have stood between
       // this schema change and a restore that has already stopped waiting for writers
       checkWritesAccepted();
+      // A schema change that waited for the lock while a close took it finds the schema emptied (issue #14391): refused as closed
+      // instead of failing on what the close released, the dictionary among them
+      if (!open)
+        throw closedException();
       return callback.call();
     });
   }
@@ -4791,6 +5052,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   private boolean closeSteps(final boolean drop, final boolean keepRegistration) {
+    try {
+      executeCallbacks(CALLBACK_EVENT.DB_CLOSING);
+    } catch (final Throwable e) {
+      LogManager.instance().log(this, Level.WARNING, "Error on executing the closing callbacks of database '%s'", e, name);
+    }
+
     // Graceful async drain FIRST, with the caller's interrupt flag INTACT so an interrupted caller bails
     // this wait fast; the warning distinguishes an interrupt from a real timeout.
     if (async != null) {
@@ -5327,6 +5594,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     }
   }
 
+  /**
+   * Removes the staging files ({@code <name>.<random>.tmp}) of the writes of {@code schema.json}, {@code schema.prev.json},
+   * {@code configuration.json} and the manifest of dropped files (#14339) that a process death or a power loss interrupted
+   * before their rename (#14337). Nothing else ever deletes them, so they piled up, one per interrupted write. Safe only here:
+   * the open holds the exclusive lock on {@code database.lck}, and no writer of these files of this instance exists before the
+   * open completes.
+   */
+  private void deleteInterruptedAtomicWrites() {
+    final int deleted = FileUtils.deleteAtomicWriteLeftovers(new File(databasePath), LocalSchema.SCHEMA_FILE_NAME,
+        LocalSchema.SCHEMA_PREV_FILE_NAME, CONFIGURATION_FILE_NAME, DroppedFilesManifest.FILE_NAME, RenamedFilesManifest.FILE_NAME);
+    if (deleted > 0)
+      LogManager.instance().log(this, Level.INFO, "Deleted %d temporary file(s) of interrupted writes from database '%s'", null,
+          deleted, name);
+  }
+
   /** Removes any {@code .pshadow} scratch file left behind by a snapshot window that a crash interrupted (#6075). */
   private void deleteOrphanSnapshotShadows() {
     final File[] orphans = new File(databasePath).listFiles(
@@ -5370,6 +5652,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // ORPHAN. ONLY A READ_WRITE OPEN DELETES IT: THAT IS THE ONE THAT NOW HOLDS THE EXCLUSIVE LOCK ON database.lck
         if (mode == ComponentFile.MODE.READ_WRITE)
           deleteOrphanCompactionTemporaries();
+
+        // #14337: THE STAGING FILES OF schema.json, schema.prev.json AND configuration.json WRITES A KILL INTERRUPTED. HERE, ONCE
+        // PER OPEN, AND NOT IN THE SCHEMA LOAD: A LOAD ALSO RUNS ON A LIVE DATABASE (HA FULL RELOAD), WHERE A WRITE CAN BE IN FLIGHT
+        if (mode == ComponentFile.MODE.READ_WRITE)
+          deleteInterruptedAtomicWrites();
+
+        // #15775: A TYPE RENAME A CRASH INTERRUPTED BEFORE ITS SCHEMA WAS SAVED LEFT FILES UNDER NAMES THE SCHEMA ON DISK DOES NOT KNOW.
+        // THEY GO BACK BEFORE THE SCHEMA IS LOADED, SO BEFORE A COMPONENT IS BUILT ON ANY OF THEM. ONCE PER OPEN, NOT IN THE LOAD,
+        // WHICH ALSO RUNS ON A LIVE DATABASE WHERE A RENAME CAN BE IN FLIGHT. A READ_ONLY OPEN MOVES NOTHING: IT IS REFUSED WHEN A
+        // FILE HAS TO MOVE
+        RenamedFilesManifest.recover(wrappedDatabaseInstance, mode);
 
         if (fileManager.getFiles().isEmpty())
           schema.create(mode);
@@ -5420,6 +5713,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // its pending delta with the crashed process (issue #11550), and a view refreshed as a whole the after-commit refresh not made
         // yet (issue #12220). Handed to the scheduler thread, never run here
         schema.recoverIncrementalMaterializedViewsAfterOpen(recoveryPending);
+
+        // The indexes a truncate dropped and did not create again (issue #14339): after the WAL replay, so over the records it left, and
+        // before the open returns, so no write comes in without their UNIQUE check. Outside any schema frame, and never failing the open
+        schema.rebuildPendingIndexesAfterOpen();
 
         openedOn = lastUsedOn = lastUpdatedOn = System.currentTimeMillis();
 
@@ -5789,7 +6086,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   private void checkOpenAndNotFenced() {
     if (!open)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     if (fenceReason != null)
       // #5053: a commit failed AFTER its WAL append - the WAL holds a record whose pages were never
       // published, so the live in-memory state diverges from what recovery will reconstruct. Every further

@@ -29,6 +29,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -132,12 +134,14 @@ class CypherBoundVariableMatchRegressionTest {
     // Regression: #14044
     /**
      * The gate collects the hops of every pattern of every MATCH, so a variable repeated by the comma-separated patterns of one MATCH,
-     * or by a third clause, leaves the cost-based plan too, and each bound relationship is answered once, in the direction asked.
+     * or by a third clause, leaves the cost-based plan too. Across clauses each bound relationship is answered once, in the direction
+     * asked; within one clause the repeat puts the relationship in the row twice, which relationship uniqueness forbids, and the
+     * clause answers no row, as Neo4j does (issue #13867).
      */
     @Test
     void aRepeatBetweenThePatternsOfOneMatchOrAcrossThreeClausesIsAnsweredOnce() {
-      assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).containsExactly(1L);
-      assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)<-[r:S]-(y:A) RETURN r.w AS w")).containsExactly(2L);
+      assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).isEmpty();
+      assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)<-[r:S]-(y:A) RETURN r.w AS w")).isEmpty();
       assertThat(weights("MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).containsExactly(1L);
       assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).doesNotContain(COST_BASED);
       assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).doesNotContain(COST_BASED);
@@ -851,17 +855,23 @@ class CypherBoundVariableMatchRegressionTest {
 
     // Regression: #13534
     @Test
-    void subqueriesOverALiteralFindNothing() {
+    void subqueriesOverALiteralAreRefused() {
+      // a literal is no node: Neo4j refuses the statement with a type mismatch, and so does the validator since #14193 (the run-time
+      // answer for a value of a kind known only then is pinned by subqueriesAndComprehensionsOverALinkFindNothing)
       final String literal = BO_CY + "WITH c, 42 AS m ";
-      assertThat(single(literal + "RETURN EXISTS { (c)-[:knows]->(m) } AS v")).isEqualTo(false);
-      assertThat(((Number) single(literal + "RETURN COUNT { (c)-[:knows]->(m) } AS v")).longValue()).isZero();
-      assertThat(((Number) single(literal + "RETURN size([(c)-[:knows]->(m) | 1]) AS v")).longValue()).isZero();
+      for (final String use : List.of("RETURN EXISTS { (c)-[:knows]->(m) } AS v", "RETURN COUNT { (c)-[:knows]->(m) } AS v",
+          "RETURN size([(c)-[:knows]->(m) | 1]) AS v"))
+        assertThatThrownBy(() -> single(literal + use)).isInstanceOf(CommandParsingException.class)
+            .hasMessageContaining("VariableTypeConflict");
     }
 
     // Regression: #13534
-    @Test
-    void detachDeleteThroughALinkDeletesNothing() {
-      database.transaction(() -> database.command("opencypher", LINK_M + "MATCH (c)-[:knows]->(m) DETACH DELETE m").close());
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void detachDeleteThroughALinkDeletesNothing(final String clauseBefore) {
+      // a CALL in front keeps the statement on the steps; without it the optimizer plans the second MATCH
+      database.transaction(
+          () -> database.command("opencypher", clauseBefore + LINK_M + "MATCH (c)-[:knows]->(m) DETACH DELETE m").close());
       final List<Object> names = new ArrayList<>();
       for (final Result row : rows("MATCH (p:person) RETURN p.name AS name ORDER BY name"))
         names.add(row.getProperty("name"));

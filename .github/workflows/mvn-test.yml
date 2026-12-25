@@ -48,17 +48,15 @@ jobs:
   # `lint` is going to fail anyway. Deliberate - a few wasted CI minutes on a lint-only failure beats
   # a silent full-suite skip - but real, and worth remembering if this job's CI cost is ever questioned.
   lint:
-    # Not run for a draft PR, nor for a PR opened by one of the automated accounts below: they open dozens a
-    # day, nobody reads their CI, and the agents behind them run the tests locally before they push. The full
-    # run still happens on main (push), which is where a regression from one of them shows up. Dependent jobs
-    # skip with this one, and `ci-status` below reports the skip as success, so the PR is not red for it.
-    # The list is repeated in `build-and-package` and `ci-status`; change all three together.
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)) }}
+    # Not run for a draft PR. Dependent jobs skip with this one, and `ci-status` below reports the skip as
+    # success, so the PR is not red for it. The condition is repeated in `build-and-package` and `ci-status`;
+    # change all three together.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Ensure SHA pinned actions
-        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@76ed8a4c86957c2d27d44bab47f172193149d926 # v5.0.11
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@b1c29001515a670b71d489c8165e7ce1c27fd27a # v5.0.12
       # The step above checks that every reference IS a SHA, not which release that SHA is. The
       # comment beside it is the only readable statement of that, and it drifted unnoticed (#10602):
       # three CodeQL steps ran v4.39.x commented `# v3.29.5`. This resolves each SHA's upstream tags.
@@ -132,7 +130,7 @@ jobs:
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
   build-and-package:
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)) }}
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # Seven downstream jobs pass `needs.build-and-package.outputs.image-tag` as
     # ARCADEDB_DOCKER_IMAGE, but this block did not exist, so all seven were handed an EMPTY string.
@@ -148,6 +146,7 @@ jobs:
     # other tag: `docker load` in a consuming job makes :latest the only reference that resolves.
     outputs:
       image-tag: arcadedata/arcadedb:latest
+      m2-cache-key: ${{ steps.m2-key.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -157,13 +156,35 @@ jobs:
           distribution: "temurin"
           java-version: 21
 
-      - name: Cache local Maven repository
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The ONE writer of the Maven repository cache. Every other Maven job, in this workflow and in the
+      # others, only restores it. Before this, the downstream jobs used setup-java's `cache: maven`: a
+      # second copy of the same ~1.1 GB under another key, and with no restore-keys, so the first run
+      # after any pom.xml change (every Dependabot bump) started a dozen jobs with an empty ~/.m2 at
+      # the same moment. Maven Central answered that burst with HTTP 429 and the jobs died resolving
+      # the parent POM's BOMs (run 47643621607). This job always restores SOMETHING (restore-keys),
+      # so it downloads only what changed, and it saves before any downstream job starts.
+      #
+      # The month in the key bounds the growth: restore-keys keep carrying superseded versions
+      # forward, so once a month this job starts from scratch (one job, not a dozen) and drops them.
+      - name: Compute Maven cache key
+        id: m2-key
+        run: |
+          prefix="${RUNNER_OS}-m2-$(date -u +%Y-%m)-"
+          echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          # v2: the key only hashes the POMs and the wrapper and an exact hit is never saved again, so bump this when
+          # "Warm the Maven cache" below fetches something new. The prefix stays, so the old entry still seeds the new one
+          echo "key=${prefix}v2-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Maven repository cache
+        id: m2-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ steps.m2-key.outputs.key }}
           restore-keys: |
-            ${{ runner.os }}-maven-
+            ${{ steps.m2-key.outputs.prefix }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -179,6 +200,14 @@ jobs:
         run: ./mvnw clean install -Pdocker -DskipTests --batch-mode --errors  --show-version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The install above skips the tests and runs without -Pcoverage, so it never fetched the JaCoCo plugin or the
+      # Surefire test provider: each test job then asked Maven Central for them at the same moment and was answered
+      # with HTTP 429. One small test with coverage on puts both into the cache saved below. After the install, so that
+      # the module resolves its ArcadeDB dependencies from the local repository
+      - name: Warm the Maven cache with the test-time plugins
+        if: steps.m2-cache.outputs.cache-hit != 'true'
+        run: ./mvnw test -Pcoverage -pl network -Dtest=HostUtilTest --batch-mode --errors --show-version
 
       - name: Save docker image
         run: docker save arcadedata/arcadedb:latest > /tmp/arcadedb-image.tar
@@ -210,6 +239,28 @@ jobs:
           name: arcadedb-maven-artifacts
           path: /tmp/arcadedb-m2.tgz
           retention-days: 1
+
+      # Saved from main only. A PR or merge-queue entry can restore main's entries but no other PR can
+      # restore its own, so each one wrote ~1.1 GB nobody else read, into a 10 GB per-repository quota
+      # that was already full: the LRU eviction it caused threw main's entries out. Our own snapshot
+      # artifacts are left out: they move between jobs by artifact, and the next build rebuilds them.
+      - name: Drop ArcadeDB artifacts from the Maven cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.m2-cache.outputs.cache-hit != 'true'
+        run: rm -rf ~/.m2/repository/com/arcadedb
+
+      - name: Save Maven repository cache
+        # A push to main writes it. A pull request does so only while no entry of this key version is in its reach (the
+        # one that bumps the version, or the first runs of a month), so that its own test jobs are warm too
+        if: >-
+          steps.m2-cache.outputs.cache-hit != 'true' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && !contains(steps.m2-cache.outputs.cache-matched-key, '-v2-')))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ steps.m2-key.outputs.key }}
 
   unit-tests:
     runs-on: ubuntu-latest
@@ -255,7 +306,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -324,7 +385,7 @@ jobs:
       # nothing about the tests. The step below is what decides the job, so losing the annotations
       # no longer costs a false red - and cannot buy a false green either.
       - name: Unit Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -398,7 +459,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -445,7 +516,7 @@ jobs:
       # a failure here could be overwritten by the other lane's green summary, and a reader had no way to
       # tell which lane a given report described.
       - name: Slow Unit Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -511,7 +582,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -538,7 +619,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: Vector Unit Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -603,7 +684,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -631,7 +722,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: openCypher TCK Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -740,7 +831,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -765,7 +866,7 @@ jobs:
 
       # See the unit-tests job: the reporter is allowed to fail, the check below is the verdict.
       - name: IT Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         continue-on-error: true
         if: success() || failure()
         with:
@@ -818,7 +919,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -854,7 +965,17 @@ jobs:
         with:
           distribution: "temurin"
           java-version: 21
-          cache: "maven"
+
+      - name: Restore Maven repository cache
+        # Read-only: the entry build-and-package saved (on a PR, the newest from main). See the comment there.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: ${{ needs.build-and-package.outputs.m2-cache-key }}
+          restore-keys: |
+            ${{ runner.os }}-m2-
 
       - name: Download ArcadeDB Maven artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -876,6 +997,11 @@ jobs:
       - name: Load Docker image
         run: docker load < /tmp/arcadedb-image.tar
 
+      # ReadOnlyVhdxIT attaches a VHDX image through the host's nbd driver from a privileged container, which has no
+      # /lib/modules of its own. A runner without the module makes that test fail on CI, with its log.
+      - name: Load the nbd kernel module
+        run: sudo modprobe nbd max_part=0 || echo "nbd module not available on this runner"
+
       - name: E2E Tests
         run: ./mvnw verify -Pintegration -pl e2e
         env:
@@ -887,7 +1013,7 @@ jobs:
       # failing test and no check-test-results.py is needed. The reporter only publishes annotations,
       # so letting it fail removes the false red without ever hiding a real failure.
       - name: E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -924,7 +1050,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Node 24.9+ required: testcontainers@12 pulls archiver@8 (pure ESM), and
           # Jest's require(ESM) bridge only works on Node 24.9+ (synchronous vm module APIs).
@@ -952,7 +1078,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: JS E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1006,7 +1132,7 @@ jobs:
           path: clients
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # testcontainers requires Node >= 22.22; the clients repository's own e2e job uses 24.
           node-version: "24"
@@ -1075,7 +1201,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -1106,7 +1232,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Studio E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1169,7 +1295,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Python E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1226,7 +1352,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: C# E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1294,7 +1420,7 @@ jobs:
 
       # See the java-e2e-tests job: the test step is the verdict, the reporter is decorative.
       - name: Go E2E Tests Reporter
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         if: success() || failure()
         continue-on-error: true
         with:
@@ -1353,6 +1479,9 @@ jobs:
       && needs.vector-unit-tests.result != 'skipped'
       && needs.opencypher-tck-tests.result != 'skipped'
       && needs.integration-tests.result != 'skipped' }}
+    env:
+      # Only whether the token is there, never the token: the `if` of a step cannot read `secrets`
+      HAS_CODACY_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1419,7 +1548,8 @@ jobs:
 
 
       # Fails when a suite contributed no report, so nothing downstream publishes a merge that is
-      # missing a module. The steps below deliberately carry no `if`, so they are skipped on failure.
+      # missing a module. The steps below deliberately do not run on failure:
+      # an `if` without a status function, as the one of the Codacy step, keeps that.
       - name: Get coverage files
         id: coverage-files-generator
         run: |
@@ -1433,7 +1563,10 @@ jobs:
             integration-tests-protocols=integration-coverage-protocols \
             integration-tests-rest=integration-coverage-rest
 
+      # GitHub hands no secrets to a pull request from a fork or from Dependabot, and without the token this step fails, which
+      # turned `CI Status` red on every one of them. Skipped there only: anywhere else a missing token still fails the job.
       - name: Codacy coverage reporter
+        if: github.event_name != 'pull_request' || env.HAS_CODACY_TOKEN == 'true'
         uses: codacy/codacy-coverage-reporter-action@89d6c85cfafaec52c72b6c5e8b2878d33104c699 # v1.3.0
         with:
           language: java
@@ -1495,10 +1628,10 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           # The same condition as `lint` and `build-and-package`, inverted: true when they were skipped on purpose.
-          SKIPPED_ON_PURPOSE: ${{ github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)) }}
+          SKIPPED_ON_PURPOSE: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: |
           if [ "$SKIPPED_ON_PURPOSE" = "true" ]; then
-            echo "CI was skipped on purpose for this pull request (a draft, or one of the automated accounts): it runs on main after the merge." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "CI was skipped on purpose for this pull request (a draft): it runs on main after the merge." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           failed="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"')"

@@ -44,7 +44,8 @@ import java.util.function.Function;
  * <p>
  * Cost: a nested-loop join, O(candidates x upstream rows). A node with no {@code type:}, {@code bucket:}, {@code rid:} or selective
  * {@code where:} has every vertex of the database as its candidates, so the {@code + JOIN} line of a plan is what to look at first when
- * such a MATCH is slow.
+ * such a MATCH is slow. When the hop from the node leads into a node the rows already bound and its walk cannot depend on the row, the
+ * planner chains a {@link MatchHashJoinStep} instead, which walks the hop once per candidate (issue #15159).
  */
 public class MatchJoinRootStep extends AbstractExecutionStep {
   private final PatternNode                                     node;
@@ -123,7 +124,16 @@ public class MatchJoinRootStep extends AbstractExecutionStep {
         final ResultInternal result = new ResultInternal(context.getDatabase());
         for (final String prop : currentUpstream.getPropertyNames())
           result.setProperty(prop, currentUpstream.getProperty(prop));
+        MatchBindMatchedStep.copyScore(currentUpstream, result);
         result.setProperty(node.alias, candidate);
+        if (node.bindsScoring()) {
+          // A CORRELATED CANDIDATE WAS JUST EVALUATED, SO THE CONTEXT HOLDS ITS $score AND $similarity. A BUFFERED OR PREFETCHED ONE
+          // KEPT ITS OWN, BEING EVALUATED WITH EVERY OTHER CANDIDATE BEFORE THE FIRST ROW (ISSUES #14935, #15398)
+          if (correlatedCandidates != null)
+            MatchBindMatchedStep.keepScore(result, context, node);
+          else if (candidate instanceof Result row)
+            MatchBindMatchedStep.copyScore(row, result);
+        }
         nextResult = result;
         return;
       }
@@ -176,9 +186,20 @@ public class MatchJoinRootStep extends AbstractExecutionStep {
 
     if (buffered == null) {
       heapLimit = OperationHeapLimit.of(context, "MATCH root of " + node.alias + " joined to the rows matched before it");
-      buffered = heapLimit.materialize(new LocalResultSet(rootPlan));
+      final LocalResultSet rows = new LocalResultSet(rootPlan);
+      buffered = node.bindsScoring() ? heapLimit.materialize(rows, row -> keepScore(row, context)) : heapLimit.materialize(rows);
     }
     candidates = buffered.iterator();
+  }
+
+  /**
+   * Keeps in a buffered candidate the {@code $score} and {@code $similarity} it was answered with: the buffer evaluates every
+   * candidate before the first row.
+   */
+  private Result keepScore(final Result row, final CommandContext context) {
+    if (row instanceof ResultInternal internal)
+      MatchBindMatchedStep.keepScore(internal, context, node);
+    return row;
   }
 
   private void closeCorrelated() {

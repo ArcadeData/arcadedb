@@ -192,7 +192,8 @@ final class FullTextFunctionSearch {
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final RIDFilter ridFilter = pushdown.ridFilter();
     // A predicate on the records that no index listing decided for a bucket is tested on each record once it is loaded
-    // (issue #11069): the search left those buckets' matches unlimited for it
+    // (issue #11069): the general path left those buckets' matches unlimited for it. The top-k path of a limited disjunction of
+    // terms tested them already (issue #15355): the check here tests again the image returned, once per row returned
     final RIDFilter recordFilter = ridFilter != null && ridFilter.hasRecordPredicate() ? ridFilter : null;
     final IndexedFunctionPushdown.Order order = pushdown.order();
     final int limit = order == IndexedFunctionPushdown.Order.FUNCTION ? pushdown.limit() : -1;
@@ -254,14 +255,10 @@ final class FullTextFunctionSearch {
    */
   private Map<RID, Float> searchAll(final int limit, final WorkGuard guard, final RIDFilter ridFilter,
       final FullTextPostingsReuse reuse) {
-    if (indexes.size() == 1)
-      return FullTextSearch.search(indexes.getFirst(), query, limit, guard, restrictedFields, ridFilter, reuse);
-    // a record belongs to one type, so no two indexes match the same RID and putAll never overwrites; each index brings up to `limit`
-    // matches, so the plan's own limit trims the union (the best `limit` of it contain the global best)
-    final Map<RID, Float> merged = new HashMap<>();
-    for (final TypeIndex index : indexes)
-      merged.putAll(FullTextSearch.search(index, query, limit, guard, restrictedFields, ridFilter, reuse));
-    return merged;
+    // a record belongs to one type, so no two indexes match the same RID and the merge never overwrites; each index brings up to
+    // `limit` matches, so the plan's own limit trims the union (the best `limit` of it contain the global best). A fuzzy term expands
+    // to the best terms of all the indexes together (issue #12478)
+    return FullTextSearch.search(indexes, query, limit, guard, restrictedFields, ridFilter, reuse);
   }
 
   /** Every match with its score, cached for the statement. Stops when the statement is terminated or past its deadline. */

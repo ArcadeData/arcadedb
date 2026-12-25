@@ -485,6 +485,50 @@ class StatisticsProviderTest {
     assertThat(afterGrowth.getAverageDegree("E", "V", "V")).isEqualTo(2.5);
   }
 
+  /** {@code (a:A)-[:E]->(b:Small|Huge)}: every alternative is counted, whichever is written first, and a shared subtype once. */
+  @Test
+  void theDegreeDoesNotDependOnTheOrderOfTheAlternatives() {
+    final Schema schema = database.getSchema();
+    schema.createVertexType("A");
+    schema.createVertexType("Small");
+    schema.createVertexType("Huge");
+    schema.createVertexType("Both").addSuperType("Small").addSuperType("Huge");
+    schema.createEdgeType("E");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("A").save();
+      for (int i = 0; i < 9; i++)
+        database.newVertex("A").save();
+      final MutableVertex small = database.newVertex("Small").save();
+      for (int i = 0; i < 84; i++)
+        database.newVertex("Huge").save();
+      for (int i = 0; i < 5; i++)
+        database.newVertex("Both").save();
+      for (int i = 0; i < 150; i++)
+        a.newEdge("E", small).save();
+    });
+    final List<String> a = List.of("A");
+    statisticsProvider.collectStatistics(List.of("A", "Small", "Huge", "E"));
+
+    // 2 * 150 edges over 10 A and 90 vertices of Small or Huge
+    assertThat(statisticsProvider.getAverageDegree("E", a, List.of("Small", "Huge"))).isEqualTo(3.0);
+    assertThat(statisticsProvider.getAverageDegree("E", a, List.of("Huge", "Small"))).isEqualTo(3.0);
+    assertThat(statisticsProvider.getAverageDegree("E", List.of("Huge", "Missing", "Small"), a)).isEqualTo(3.0);
+    // one label, or none, is what it was: 10 A and 6 Small, then 10 A alone
+    assertThat(statisticsProvider.getAverageDegree("E", a, List.of("Small"))).isEqualTo(18.75)
+        .isEqualTo(statisticsProvider.getAverageDegree("E", "A", "Small"));
+    assertThat(statisticsProvider.getAverageDegree("E", a, List.of())).isEqualTo(30.0)
+        .isEqualTo(statisticsProvider.getAverageDegree("E", "A", null));
+
+    // shared between statements, and counted again when an alternative grows
+    database.transaction(() -> {
+      for (int i = 0; i < 50; i++)
+        database.newVertex("Huge").save();
+    });
+    final StatisticsProvider afterGrowth = new StatisticsProvider((DatabaseInternal) database);
+    afterGrowth.collectStatistics(List.of("A", "Small", "Huge", "E"));
+    assertThat(afterGrowth.getAverageDegree("E", a, List.of("Small", "Huge"))).isEqualTo(2.0);
+  }
+
   @Test
   void getMeanEdgesPerConnectedPairSamplesTheSubtypesOfAnEdgeSupertype() {
     // One pair joined by 5 parallel E1 edges, another by 1 E2 edge, none in E itself: mean = 6 edges / 2 pairs = 3.0. An empty

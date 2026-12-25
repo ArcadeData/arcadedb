@@ -406,7 +406,9 @@ public class GrpcServerPlugin implements ServerPlugin {
       // Configure Netty with TLS using SslContext
       final SslContextBuilder sslContext = GrpcSslContexts.forServer(certKey[0], certKey[1]);
       if (trustCertificate != null)
-        sslContext.trustManager(trustCertificate).clientAuth(ClientAuth.valueOf(clientAuth.name()));
+        // Not trustManager(File): the provider's own trust manager refuses a certificate with the alert internal_error (#15221)
+        sslContext.trustManager(GrpcClientCertificateTrustManager.forBundle(trustCertificate))
+            .clientAuth(ClientAuth.valueOf(clientAuth.name()));
       return newListeningBuilder(host, port).sslContext(sslContext.build());
     } catch (final Exception e) {
       // Fail closed: TLS was explicitly requested, so refuse to start rather than downgrade to cleartext.
@@ -447,7 +449,8 @@ public class GrpcServerPlugin implements ServerPlugin {
     try {
       final TlsServerCredentials.Builder credentials = TlsServerCredentials.newBuilder().keyManager(certKey[0], certKey[1]);
       if (trustCertificate != null)
-        credentials.trustManager(trustCertificate).clientAuth(clientAuth);
+        // The same trust manager as the standard listener, for the same reason (#15221)
+        credentials.trustManager(GrpcClientCertificateTrustManager.forBundle(trustCertificate)).clientAuth(clientAuth);
       return credentials.build();
     } catch (final Exception e) {
       // Fail closed: TLS was explicitly requested, so refuse to start rather than downgrade to cleartext.
@@ -504,7 +507,7 @@ public class GrpcServerPlugin implements ServerPlugin {
           + GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE.getKey() + "='" + path
           + "'). Refusing to start without client certificate verification.");
 
-    // Parsed here, on every path: the xDS credentials only read the bytes, so a bundle that holds no certificate would otherwise
+    // Parsed here, on every path: a key store takes a bundle that holds no certificate without complaint, so it would otherwise
     // start a listener whose every handshake fails, rather than refuse to start
     final int certificates;
     try (final InputStream in = new FileInputStream(trustFile)) {

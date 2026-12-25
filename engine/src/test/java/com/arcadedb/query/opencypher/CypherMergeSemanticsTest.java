@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.event.AfterRecordUpdateListener;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -43,6 +44,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -704,12 +706,14 @@ class CypherMergeSemanticsTest {
       assertThat(database.countType("A", true)).isEqualTo(16L);
     }
 
-    @Test
-    void singleNonChainedMatchIsUnaffected() {
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void singleNonChainedMatchIsUnaffected(final String clauseBefore) {
       // A single MATCH (not cartesian-joined with a second pattern) never re-opens its scan mid-query, so it
       // was never affected by the bug and must keep behaving exactly as before: only alias0 = 'D' survives the
       // WHERE filter, contributing the 15 pre-existing Seed vertices - MERGE's new vertex must not appear.
-      final ResultSet rs = database.command("opencypher", """
+      // The CALL in front keeps the statement on the steps.
+      final ResultSet rs = database.command("opencypher", clauseBefore + """
           UNWIND ['D', 'eUu'] AS alias0
           MATCH (n:Seed)
           WHERE NOT ((alias0 + alias0) >= 'a')
@@ -725,12 +729,14 @@ class CypherMergeSemanticsTest {
       assertThat(database.countType("Seed", true)).isEqualTo(16L);
     }
 
-    @Test
-    void singleLabelChainedPatternWithNoPropertiesIsAlsoCacheable() {
+    /** The CALL in front keeps the statement on the steps, which cache the candidates; without it the optimizer joins the patterns. */
+    @ParameterizedTest
+    @ValueSource(strings = { "", "CALL { RETURN 1 AS one } " })
+    void singleLabelChainedPatternWithNoPropertiesIsAlsoCacheable(final String clauseBefore) {
       // The other regression tests exercise the no-label and multi-label branches; this one exercises a
       // genuine single-label pattern with no properties/WHERE - the branch with the most conditional logic
       // in isRowIndependentFullScan(), since it is the only one that inspects properties/whereFilter at all.
-      final ResultSet rs = database.command("opencypher", """
+      final ResultSet rs = database.command("opencypher", clauseBefore + """
           UNWIND ['D', 'eUu'] AS alias0
           MATCH (n:Seed), (m:Seed)
           WHERE NOT ((alias0 + alias0) >= 'a')
@@ -1555,6 +1561,81 @@ class CypherMergeSemanticsTest {
 
     private List<String> schemaTypeNames() {
       return database.getSchema().getTypes().stream().map(t -> t.getName()).toList();
+    }
+  }
+
+  /**
+   * Issue #13844: a MERGE whose inline property is null is refused, as in Neo4j, but it was refused with an exception that Bolt
+   * reports as ArgumentError (a null that arrives at run time) or SyntaxError (a null literal), where Neo4j answers SemanticError
+   * for both. {@code CommandSemanticException} is the exception that Bolt reports as SemanticError.
+   */
+  @Nested
+  class Issue13844MergeNullSemanticError extends TestHelper {
+
+    @Test
+    void aNullParameterInANodeMergeIsASemanticError() {
+      assertThatThrownBy(() -> write("MERGE (n:Issue13844 {p: $v})", Collections.singletonMap("v", null)))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullVariableInANodeMergeIsASemanticError() {
+      assertThatThrownBy(() -> write("WITH null AS x MERGE (n:Issue13844 {p: x}) RETURN n", Map.of()))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullLiteralInANodeMergeIsASemanticErrorNotASyntaxError() {
+      assertThatThrownBy(() -> write("MERGE (n:Issue13844 {p: null})", Map.of()))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullPropertyOfAMergedRelationshipIsASemanticError() {
+      assertThatThrownBy(() -> write("MERGE (a:Issue13844 {p: 1})-[:R {w: $v}]->(b:Issue13844 {p: 2})", Collections.singletonMap("v", null)))
+          .isInstanceOf(CommandSemanticException.class);
+    }
+
+    @Test
+    void aNullPropertyInAMergeInsideASubqueryIsASemanticError() {
+      // the run-time refusal crosses the CALL / OPTIONAL CALL steps, which must rethrow it unchanged rather than swallow it
+      assertThatThrownBy(() -> write("UNWIND [1] AS i CALL { WITH i MERGE (n:Issue13844 {p: $v}) RETURN n } RETURN n",
+          Collections.singletonMap("v", null))).isInstanceOf(CommandSemanticException.class);
+      assertThatThrownBy(() -> write("UNWIND [1] AS i OPTIONAL CALL { WITH i MERGE (n:Issue13844 {p: $v}) RETURN n } RETURN n",
+          Collections.singletonMap("v", null))).isInstanceOf(CommandSemanticException.class);
+
+      assertThat(count("MATCH (n:Issue13844) RETURN count(n) AS c")).isZero();
+    }
+
+    @Test
+    void aRefusedMergeWritesNothing() {
+      assertThatThrownBy(() -> write("MERGE (n:Issue13844 {p: $v})", Collections.singletonMap("v", null))).isInstanceOf(CommandSemanticException.class);
+
+      assertThat(count("MATCH (n:Issue13844) RETURN count(n) AS c")).isZero();
+    }
+
+    @Test
+    void aMergeWithValuesKeepsWorking() {
+      write("MERGE (n:Issue13844 {p: $v})", Map.of("v", 1));
+      write("MERGE (n:Issue13844 {p: $v})", Map.of("v", 1));
+
+      assertThat(count("MATCH (n:Issue13844) RETURN count(n) AS c")).isEqualTo(1L);
+
+      // the whole pattern is merged, so its unbound ends are created with the relationship
+      write("MERGE (a:Issue13844 {p: 10})-[:R {w: $w}]->(b:Issue13844 {p: 20})", Map.of("w", 5));
+      write("MERGE (a:Issue13844 {p: 10})-[:R {w: $w}]->(b:Issue13844 {p: 20})", Map.of("w", 5));
+
+      assertThat(count("MATCH (:Issue13844)-[r:R]->(:Issue13844) RETURN count(r) AS c")).isEqualTo(1L);
+    }
+
+    private void write(final String query, final Map<String, Object> params) {
+      database.transaction(() -> database.command("opencypher", query, params).close());
+    }
+
+    private long count(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return ((Number) rs.next().getProperty("c")).longValue();
+      }
     }
   }
 }

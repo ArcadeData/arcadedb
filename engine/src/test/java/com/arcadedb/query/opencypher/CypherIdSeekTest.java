@@ -124,9 +124,9 @@ class CypherIdSeekTest {
     final String query = "MATCH (a) WHERE elementId(a) IN $ids RETURN a.i AS i";
     final Map<String, Object> params = Map.of("ids", List.of(nodeIds.get(4), otherId, "#9999:0"));
 
-    assertThat(plan(query, params)).contains("MATCH NODE (a) [id: " + nodeIds.get(4) + ", " + otherId + ", #9999:0]");
+    assertThat(plan(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]");
     assertThat(ints(query, params)).containsExactlyInAnyOrder(4, -1);
-    assertThat(profile(query, params)).contains("MATCH NODE (a) [id: ").contains("2 rows");
+    assertThat(profile(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]").contains("2 rows");
   }
 
   @Test
@@ -135,8 +135,7 @@ class CypherIdSeekTest {
     final Map<String, Object> params = Map.of("id", nodeIds.get(12));
 
     final String plan = plan(query, params);
-    assertThat(plan).contains("MATCH NODE (b) [id: " + nodeIds.get(12) + "]");
-    assertThat(plan.indexOf("MATCH NODE (b)")).isLessThan(plan.indexOf("MATCH RELATIONSHIP"));
+    assertThat(plan).contains("NodeByIdSeek(b) [ids=IN [$id]").contains("ExpandAll(b)").doesNotContain("AllNodesScan");
     assertThat(ints(query, params)).containsExactly(11);
     assertSameAnswer(query, "MATCH (a)-[:R]->(b) WHERE (elementId(b) = $id) = true RETURN a.i AS i", params);
   }
@@ -148,7 +147,7 @@ class CypherIdSeekTest {
 
     assertThat(plan(query, params)).contains("MATCH EDGE BY ID (a)-[r:R]->(b)").doesNotContain("MATCH RELATIONSHIP");
     assertThat(rows(query, params)).containsExactlyInAnyOrder("4-4-5", "11-11-12");
-    assertThat(profile(query, params)).contains("MATCH EDGE BY ID").contains("3 rows");
+    assertThat(profile(query, params)).contains("EdgeIdSeek MATCH EDGE BY ID").contains("2 rows");
   }
 
   @Test
@@ -218,16 +217,16 @@ class CypherIdSeekTest {
 
   @Test
   void aNodeStepLookedUpByIdStillChecksItsSingleLabel() {
-    // after a WITH the step-by-step plan fetches the ids: a vertex of another label is not an N, static or dynamic
+    // after a CALL the step-by-step plan fetches the ids: a vertex of another label is not an N, static or dynamic
     final Map<String, Object> params = Map.of("ids", List.of(nodeIds.get(3), otherId, nodeIds.get(5)), "label", "N");
 
-    final String query = "WITH 1 AS seed MATCH (a:N) WHERE elementId(a) IN $ids RETURN a.i AS i";
+    final String query = "CALL { RETURN 1 AS seed } MATCH (a:N) WHERE elementId(a) IN $ids RETURN a.i AS i";
     assertThat(plan(query, params)).contains("MATCH NODE (a:N) [id: ");
     assertThat(ints(query, params)).containsExactlyInAnyOrder(3, 5);
     assertThat(ints("MATCH (a:N) WHERE elementId(a) IN $ids WITH a MATCH (b:N) WHERE elementId(b) = $other RETURN b.i AS i",
         Map.of("ids", List.of(nodeIds.get(3)), "other", otherId))).isEmpty();
-    assertSameAnswer("WITH 1 AS seed MATCH (a:$($label)) WHERE elementId(a) IN $ids RETURN a.i AS i",
-        "WITH 1 AS seed MATCH (a:$($label)) WHERE (elementId(a) IN $ids) = true RETURN a.i AS i", params);
+    assertSameAnswer("CALL { RETURN 1 AS seed } MATCH (a:$($label)) WHERE elementId(a) IN $ids RETURN a.i AS i",
+        "CALL { RETURN 1 AS seed } MATCH (a:$($label)) WHERE (elementId(a) IN $ids) = true RETURN a.i AS i", params);
   }
 
   @Test
@@ -245,7 +244,7 @@ class CypherIdSeekTest {
   void theIdsAreLookedUpAsTheRowsArePulled() {
     final Map<String, Object> params = Map.of("ids", nodeIds);
     final String query = "MATCH (a) WHERE elementId(a) IN $ids RETURN a.i AS i LIMIT 2";
-    assertThat(plan(query, params)).contains("MATCH NODE (a) [id: ");
+    assertThat(plan(query, params)).contains("NodeByIdSeek(a) [ids=IN [$ids]");
 
     final long before = (long) database.getStats().get("readRecord");
     assertThat(ints(query, params)).hasSize(2);
@@ -353,6 +352,131 @@ class CypherIdSeekTest {
     } finally {
       local.drop();
     }
+  }
+
+  @Test
+  void anUndirectedRelationshipPinnedByIdIsFetchedInBothOrdersOfItsEndpoints() {
+    // issue #15225: the undirected form was the unseeded plan, a scan of every vertex and a walk of every edge list
+    final Map<String, Object> params = Map.of("ids", List.of(edgeIds.get(4), edgeIds.get(11), nodeIds.get(1), "#9999:0"));
+    final String query = "MATCH (a)-[r:R]-(b) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b";
+
+    assertThat(plan(query, params)).contains("MATCH EDGE BY ID (a)-[r:R]-(b)").doesNotContain("MATCH RELATIONSHIP");
+    assertThat(rows(query, params)).containsExactlyInAnyOrder("4-4-5", "5-4-4", "11-11-12", "12-11-11");
+    assertSameRows(query, params);
+    assertThat(profile(query, params)).contains("MATCH EDGE BY ID").contains("4 rows");
+
+    // anonymous endpoints, an id(r) list, an equality, a literal
+    final List<Long> numeric = List.of(numericId(edgeIds.get(2)), numericId(edgeIds.get(30)));
+    for (final String spelling : new String[] { "MATCH ()-[r:R]-() WHERE id(r) IN $ids RETURN r.j AS j",
+        "MATCH (n)-[r:R]-(m) WHERE id(r) IN $ids RETURN r.j AS j" }) {
+      assertThat(plan(spelling, Map.of("ids", numeric))).as(spelling).contains("MATCH EDGE BY ID").doesNotContain("MATCH RELATIONSHIP");
+      assertThat(js(spelling, Map.of("ids", numeric))).as(spelling).containsExactlyInAnyOrder(2, 2, 30, 30);
+    }
+    final String equality = "MATCH (a)-[r:R]-(b) WHERE id(r) = $id RETURN a.i AS a, r.j AS j, b.i AS b";
+    assertThat(plan(equality, Map.of("id", numeric.getFirst()))).contains("MATCH EDGE BY ID (a)-[r:R]-(b)");
+    assertThat(rows(equality, Map.of("id", numeric.getFirst()))).containsExactlyInAnyOrder("2-2-3", "3-2-2");
+    final String literal = "MATCH (a)-[r:R]-(b) WHERE elementId(r) = '" + edgeIds.get(7) + "' RETURN a.i AS a, r.j AS j, b.i AS b";
+    assertThat(plan(literal, Map.of())).contains("MATCH EDGE BY ID (a)-[r:R]-(b)");
+    assertThat(rows(literal, Map.of())).containsExactlyInAnyOrder("7-7-8", "8-7-7");
+    final String literalList = "MATCH ()-[r:R]-() WHERE id(r) IN [" + numeric.get(0) + ", " + numeric.get(1) + "] RETURN r.j AS j";
+    assertThat(plan(literalList, Map.of())).contains("MATCH EDGE BY ID");
+    assertThat(js(literalList, Map.of())).containsExactlyInAnyOrder(2, 2, 30, 30);
+  }
+
+  @Test
+  void anUndirectedRelationshipPinnedByIdStillFiltersOnTypesAndEndpointLabels() {
+    final Map<String, Object> params = Map.of("ids", List.of(edgeIds.get(6), edgeIds.get(9)));
+
+    // labelled endpoints: the cost-based plan seeks the ids too
+    final String labelled = "MATCH (a:N)-[r:R]-(b:N) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b";
+    assertThat(plan(labelled, params)).contains("EdgeIdSeek").contains("-[r:R]-").doesNotContain("NodeByLabelScan");
+    assertThat(rows(labelled, params)).containsExactlyInAnyOrder("6-6-7", "7-6-6", "9-9-10", "10-9-9");
+    assertSameRows(labelled, params);
+
+    // one labelled endpoint
+    final String oneLabel = "MATCH (a:N)-[r:R]-(b) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b";
+    assertThat(plan(oneLabel, params)).containsAnyOf("MATCH EDGE BY ID", "EdgeIdSeek");
+    assertSameRows(oneLabel, params);
+
+    // the pattern's types and an endpoint label the edge's vertices do not carry still filter
+    for (final String rejected : new String[] {
+        "MATCH (a)-[r:L]-(b) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b",
+        "MATCH (a:Other)-[r:R]-(b) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b",
+        "MATCH (a)-[r:R]-(b:Other) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b",
+        "MATCH (a:N)-[r:R]-(b:Other) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b" }) {
+      assertThat(rows(rejected, params)).as(rejected).isEmpty();
+      assertSameRows(rejected, params);
+    }
+
+    // a lightweight type keeps the walk
+    assertThat(plan("MATCH (a)-[r:L]-(b) WHERE elementId(r) IN $ids RETURN count(r) AS c", params)).doesNotContain("BY ID")
+        .doesNotContain("EdgeIdSeek");
+  }
+
+  @Test
+  void anUndirectedSelfLoopPinnedByIdAnswersAsTheExpansionDoes() {
+    database.transaction(() -> database.command("opencypher", "MATCH (a:N {i: 3}) CREATE (a)-[:R {j: 100}]->(a)"));
+    final String loopId = column("SELECT @rid AS id FROM R WHERE j = 100").getFirst();
+    final Map<String, Object> params = Map.of("ids", List.of(loopId, edgeIds.get(3)));
+
+    for (final String query : new String[] { "MATCH (a)-[r:R]-(b) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b",
+        "MATCH (a:N)-[r:R]-(b:N) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b",
+        "MATCH (a)-[r:R]-(a) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, a.i AS b" }) {
+      assertThat(plan(query, params)).as(query).containsAnyOf("MATCH EDGE BY ID", "EdgeIdSeek");
+      assertSameRows(query, params);
+    }
+    // the self-loop binds once, the other edge once per order of its endpoints
+    assertThat(rows("MATCH (a)-[r:R]-(b) WHERE elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b", params))
+        .containsExactlyInAnyOrder("3-100-3", "3-3-4", "4-3-3");
+  }
+
+  @Test
+  void anUntypedUndirectedRelationshipPinnedByIdIsFetchedByRid() {
+    final Database local = new DatabaseFactory("./target/databases/CypherIdSeekTest-undirected").create();
+    try {
+      local.command("sql", "CREATE VERTEX TYPE V");
+      local.command("sql", "CREATE EDGE TYPE E");
+      local.command("sql", "CREATE EDGE TYPE F");
+      local.transaction(() -> {
+        local.command("opencypher", "CREATE (:V {i: 0})-[:E {j: 0}]->(:V {i: 1})");
+        local.command("opencypher", "CREATE (:V {i: 2})-[:F {j: 1}]->(:V {i: 3})");
+      });
+      final List<Object> ids = new ArrayList<>();
+      try (final ResultSet rs = local.query("sql", "SELECT @rid AS id FROM E")) {
+        ids.add(rs.next().getProperty("id").toString());
+      }
+      try (final ResultSet rs = local.query("sql", "SELECT @rid AS id FROM F")) {
+        ids.add(rs.next().getProperty("id").toString());
+      }
+      final Map<String, Object> params = Map.of("ids", ids);
+
+      for (final String query : new String[] { "MATCH (n)-[r]-(m) WHERE elementId(r) IN $ids RETURN r",
+          "MATCH ()-[r]-() WHERE elementId(r) IN $ids RETURN DISTINCT r AS edge" }) {
+        assertThat(explain(local, query, params)).as(query).contains("MATCH EDGE BY ID").doesNotContain("MATCH RELATIONSHIP");
+        assertThat(count(local, query, params)).as(query)
+            .isEqualTo(count(local, query.replace("elementId(r) IN $ids", "(elementId(r) IN $ids) = true"), params));
+      }
+      assertThat(count(local, "MATCH (n)-[r]-(m) WHERE elementId(r) IN $ids RETURN r", params)).isEqualTo(4);
+      assertThat(explain(local, "MATCH (n)-[r]-(m) WHERE elementId(r) IN $ids RETURN r", params)).contains("-[r]-");
+    } finally {
+      local.drop();
+    }
+  }
+
+  private void assertSameRows(final String seek, final Map<String, Object> params) {
+    final String scan = seek.replace("elementId(r) IN $ids", "(elementId(r) IN $ids) = true");
+    assertThat(scan).isNotEqualTo(seek);
+    assertThat(plan(scan, params)).doesNotContain("BY ID").doesNotContain("EdgeIdSeek");
+    assertThat(rows(seek, params)).as("%s with %s", seek, params).containsExactlyInAnyOrderElementsOf(rows(scan, params));
+  }
+
+  private List<Integer> js(final String query, final Map<String, Object> params) {
+    final List<Integer> values = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
+      while (rs.hasNext())
+        values.add(((Number) rs.next().getProperty("j")).intValue());
+    }
+    return values;
   }
 
   private static String explain(final Database db, final String query, final Map<String, Object> params) {

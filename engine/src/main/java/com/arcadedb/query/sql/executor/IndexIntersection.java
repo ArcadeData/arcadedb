@@ -54,6 +54,8 @@ import java.util.List;
 public final class IndexIntersection {
   /** Entries past which an index is given up: about 16 MB of record ids. */
   static final int MAX_RIDS = 1 << 20;
+  // in entriesRead: the index was not read, as it would not name every record the condition matches
+  private static final long NOT_READ = -1;
 
   private final List<FetchFromIndexStep> searches;
 
@@ -100,6 +102,12 @@ public final class IndexIntersection {
     try {
       for (int i = 0; i < searches.size(); i++) {
         final FetchFromIndexStep other = searches.get(i);
+        // A hash index names one of the DECIMAL keys a DOUBLE or a FLOAT equals: the records of the others would be dropped (issue #15853)
+        if (other.missesEqualDecimals(context)) {
+          entriesRead[i] = NOT_READ;
+          givenUp[i] = true;
+          continue;
+        }
         final RidHashSet found = new RidHashSet();
         long entries = 0;
         boolean complete = true;
@@ -189,7 +197,9 @@ public final class IndexIntersection {
     for (int i = 0; i < searches.size(); i++) {
       result.append("\n").append(spaces).append("  intersected with index ").append(searches.get(i).describeSearch());
       if (profiling && entriesRead != null) {
-        if (givenUp[i])
+        if (entriesRead[i] == NOT_READ)
+          result.append(" (not read: a hash index cannot find every DECIMAL a DOUBLE or FLOAT equals)");
+        else if (givenUp[i])
           result.append(" (given up after ").append(entriesRead[i]).append(" entries: ")
               .append(entriesRead[i] > MAX_RIDS ? "too many to hold)" : "more than the search holds)");
         else

@@ -41,6 +41,7 @@ import com.arcadedb.utility.RidHashSet;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.IntConsumer;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Spliterator;
@@ -333,6 +334,17 @@ public abstract class AbstractPathProcedure implements CypherProcedure {
    */
   protected void collectReachableComponent(final Vertex startNode, final Filters filters, final int minLevel, final int maxLevel,
       final int limit, final List<Vertex> reachableNodes, final List<Edge> reachableEdges, final CommandContext context) {
+    collectReachableComponent(startNode, filters, minLevel, maxLevel, limit, reachableNodes, reachableEdges, null, context);
+  }
+
+  /**
+   * {@link #collectReachableComponent} that tells where each level ends: {@code levelEnd}, when not {@code null}, is called after every
+   * level the walk completes with the size {@code reachableNodes} has then, so the nodes first reached at a level are the slice between
+   * the sizes of two consecutive calls. A level the walk never starts (the frontier ran dry first) is not called.
+   */
+  protected void collectReachableComponent(final Vertex startNode, final Filters filters, final int minLevel, final int maxLevel,
+      final int limit, final List<Vertex> reachableNodes, final List<Edge> reachableEdges, final IntConsumer levelEnd,
+      final CommandContext context) {
     if (limit <= 0)
       return;
 
@@ -382,6 +394,8 @@ public abstract class AbstractPathProcedure implements CypherProcedure {
       }
 
       frontier = walk.endLevel();
+      if (levelEnd != null)
+        levelEnd.accept(reachableNodes.size());
     }
 
     if (reachableEdges != null)

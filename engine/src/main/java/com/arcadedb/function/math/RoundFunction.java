@@ -83,6 +83,10 @@ public class RoundFunction implements StatelessFunction {
     if (number == null || nullMode)
       return null;
 
+    // An explicit null precision propagates whatever the value is, a NaN or an infinity included (issue #15010)
+    if (args.length > 1 && precisionArg == null)
+      return null;
+
     final double value = number.doubleValue();
 
     if (Double.isNaN(value) || Double.isInfinite(value))
@@ -93,9 +97,6 @@ public class RoundFunction implements StatelessFunction {
       return roundToNearestInteger(value);
 
     // round(value, precision) or round(value, precision, mode)
-    if (precisionArg == null)
-      return null;
-
     // Issue #10850: a whole number in the int range BigDecimal's scale takes - intValue() read 2.9 as 2 and wrapped
     // 4294967298 to 2
     final int precision = CypherFunctionHelper.requireWholeIntArgument(precisionArg, "round", "precision");
@@ -124,11 +125,13 @@ public class RoundFunction implements StatelessFunction {
   /**
    * Rounds a value to the nearest whole number, with a tie going toward positive infinity: the answer round(value)
    * gives, and the one Neo4j gives for a value rounded to a whole number (issue #12398).
+   * <p>
+   * The rounding saturates at the long range, the way the reference implementation saturates: a double beyond the long
+   * range rounds to {@code Long.MAX_VALUE} (read as a double, 9.223372036854776E18) and not to itself (issue #14085).
    */
   private static double roundToNearestInteger(final double value) {
-    // From 2^52 up every double is a whole number already, and Math.round() saturates at the long range:
-    // round(1.0e19) answered 9.223372036854776E18 (issue #11627)
-    return Math.abs(value) >= 0x1p52 ? value : (double) Math.round(value);
+    // Math.round() saturates at the long range, so the answer of a value beyond it is the long range itself
+    return (double) Math.round(value);
   }
 
   /**

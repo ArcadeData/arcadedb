@@ -23,6 +23,8 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPDispatcher;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.HashMap;
@@ -61,8 +63,19 @@ public class UpsertEntityTool {
             .put("required", new JSONArray().put("database").put("typeName").put("matchKeys")));
   }
 
+  /** Charges the answer only while it is built: for a caller that does not keep it accounted while it is sent. */
   public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
       final MCPConfiguration config) {
+    try (final ResponseHeap heap = new ResponseHeap(MCPDispatcher.HEAP_OPERATION)) {
+      return execute(server, user, args, config, heap);
+    }
+  }
+
+  /**
+   * @param heap what the answer is charged to while it is built, until the caller has sent it
+   */
+  public static JSONObject execute(final ArcadeDBServer server, final ServerSecurityUser user, final JSONObject args,
+      final MCPConfiguration config, final ResponseHeap heap) {
     final String databaseName = MCPToolUtils.requireString(args, "database");
     final String typeName = MCPToolUtils.requireString(args, "typeName");
     final JSONObject matchKeys = MCPToolUtils.requireNonEmptyObject(args, "matchKeys");
@@ -80,6 +93,6 @@ public class UpsertEntityTool {
       MCPToolUtils.appendSetClause(cypher, params, "n", setProperties, "s");
     cypher.append(" RETURN n");
 
-    return MCPToolUtils.executeParameterizedWrite(database, cypher.toString(), params, access.permissions());
+    return MCPToolUtils.executeParameterizedWrite(database, cypher.toString(), params, access.permissions(), heap);
   }
 }

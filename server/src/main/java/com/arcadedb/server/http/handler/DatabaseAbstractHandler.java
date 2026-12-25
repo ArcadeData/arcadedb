@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
+import com.arcadedb.server.HAReadConsistency;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.HttpSession;
@@ -47,7 +48,6 @@ import io.undertow.util.HeaderValues;
 import io.undertow.util.HttpString;
 
 import java.util.Deque;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
@@ -264,8 +264,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // once, because the window lasts until the HA plugin has started Raft
       if (database != null && haDbForRead == null && haWrapperPending
           && asksForAConsistentRead(exchange.getRequestHeaders(), httpServer.getServer().getConfiguration()))
-        throw new RetryLaterException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
-            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment", 1L);
+        throw new RetryLaterException(HAReadConsistency.STARTING_REFUSAL, HAReadConsistency.STARTING_RETRY_AFTER_SECONDS);
       // Set read consistency context for HA follower reads.
       // Must be inside the try block so the finally always clears the ThreadLocal.
       if (haDbForRead != null) {
@@ -577,39 +576,26 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
    * served as EVENTUAL. The one definition of the level, shared by the HA branch of {@link #execute} and by the gate that refuses a
    * read while the databases are not wrapped yet, so the two cannot disagree. Package-private for direct unit testing.
    * <p>
-   * The default is a SCOPE.SERVER setting: {@code ALTER DATABASE} refuses it, and the configuration file and
-   * {@code SET SERVER SETTING} write the configuration of the server, which the configuration of a database never inherits. So it is
-   * read from {@code serverConfiguration}, which falls back to the process-wide value a system property or an environment variable
-   * sets, and not from {@code database.getConfiguration()}, which holds nothing an operator can put there. It is read only when the
-   * request carries no header, so a request that names its level pays no lookup.
+   * This method only reads the header: the default and the reason it comes from the configuration of the server, never from the
+   * one of the database, are {@link HAReadConsistency#serverDefault}, which gRPC reads too (issue #14725). The default is read only
+   * when the request carries no header, so a request that names its level pays no lookup.
    */
   static Database.READ_CONSISTENCY requestedReadConsistency(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
     final HeaderValues header = headers.get("X-ArcadeDB-Read-Consistency");
-    final String level = header != null && !header.isEmpty() ? header.getFirst()
-        : serverConfiguration.getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
-    if (level == null)
-      return null;
-    try {
-      return Database.READ_CONSISTENCY.valueOf(level.toUpperCase(Locale.ROOT));
-    } catch (final IllegalArgumentException e) {
-      return null;
-    }
+    return header != null && !header.isEmpty() ? HAReadConsistency.levelOf(header.getFirst())
+        : HAReadConsistency.serverDefault(serverConfiguration);
   }
 
   /**
    * Whether the request needs the Raft log to be answered correctly, which a database that is not wrapped by the HA plugin cannot do:
    * its effective consistency (see {@link #requestedReadConsistency}) is LINEARIZABLE, or READ_YOUR_WRITES with a bookmark to wait
-   * for. READ_YOUR_WRITES without a bookmark names no write to read, and EVENTUAL promises nothing about recency, even with a
-   * bookmark: the wrapped database waits for neither, so they are served. Package-private for direct unit testing.
+   * for. The rule itself is {@link HAReadConsistency#needsTheRaftLog}, the one gRPC decides on too (issue #14725): this method only
+   * reads the two headers it is asked about. Package-private for direct unit testing.
    */
   static boolean asksForAConsistentRead(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
-    final Database.READ_CONSISTENCY consistency = requestedReadConsistency(headers, serverConfiguration);
-    if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE)
-      return true;
-    if (consistency != Database.READ_CONSISTENCY.READ_YOUR_WRITES)
-      return false;
     final HeaderValues bookmark = readBookmarkHeader(headers);
-    return bookmark != null && !bookmark.isEmpty() && !bookmark.getFirst().isBlank();
+    return HAReadConsistency.needsTheRaftLog(requestedReadConsistency(headers, serverConfiguration),
+        bookmark != null && !bookmark.isEmpty() && !bookmark.getFirst().isBlank());
   }
 
   /**

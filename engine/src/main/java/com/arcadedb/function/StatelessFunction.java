@@ -64,6 +64,17 @@ public interface StatelessFunction extends Function {
   Object execute(Object[] args, CommandContext context);
 
   /**
+   * Whether a {@code CALL} of this function is the call of a void procedure, in Neo4j's terms: it declares no output column, so it
+   * answers no row of its own and leaves the rows around it alone, whatever {@link #execute} answers in expression position
+   * (issue #13798: {@code CALL apoc.util.validate(false, ...)} answered a row of {@code true}, where APOC's procedure answers none).
+   *
+   * @return false by default
+   */
+  default boolean isVoidProcedure() {
+    return false;
+  }
+
+  /**
    * Returns the minimum number of arguments required.
    * Default implementation returns 0 (variable arguments).
    *

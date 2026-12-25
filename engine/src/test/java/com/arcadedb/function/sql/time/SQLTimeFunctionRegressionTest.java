@@ -28,6 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -134,6 +135,13 @@ class SQLTimeFunctionRegressionTest {
         try (final ResultSet rs = database.query("sql", "SELECT ts.lead(v, 4294967296, ts) AS r FROM Huge6388")) {
           assertThat(rs.next().<List<Object>>getProperty("r")).containsExactly(null, null, null);
         }
+        // a whole number written as a decimal is the same offset, so it saturates too rather than being refused (#13596)
+        try (final ResultSet rs = database.query("sql", "SELECT ts.lag(v, 4294967296.0, ts) AS r FROM Huge6388")) {
+          assertThat(rs.next().<List<Object>>getProperty("r")).containsExactly(null, null, null);
+        }
+        try (final ResultSet rs = database.query("sql", "SELECT ts.lead(v, ?, ts) AS r FROM Huge6388", 1e30)) {
+          assertThat(rs.next().<List<Object>>getProperty("r")).containsExactly(null, null, null);
+        }
       });
     }
 
@@ -166,6 +174,55 @@ class SQLTimeFunctionRegressionTest {
               .isInstanceOf(IllegalArgumentException.class)
               .hasMessageContaining("non-negative");
       });
+    }
+
+    /**
+     * Regression for #13596: a fractional offset was truncated, so {@code 2.5} answered as offset 2 and {@code -0.5} as offset
+     * 0, which slipped past the non-negative check and answered the current row's value. A fraction, NaN or an infinity has no
+     * row to point at and is refused; a whole number written as a decimal ({@code 2.0}) or a text ({@code '2'}) is still that
+     * offset.
+     */
+    @Test
+    void lagAndLeadRefuseAFractionalOffset() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE DOCUMENT TYPE Frac13596");
+        for (int i = 1; i <= 6; i++)
+          database.command("sql", "INSERT INTO Frac13596 SET v = ?, ts = ?", i, i);
+      });
+
+      database.transaction(() -> {
+        for (final String fn : new String[] { "ts.lag", "ts.lead" }) {
+          for (final String offset : new String[] { "2.5", "-0.5", "0.5", "'2.5'", "'-0.5'" })
+            assertThatThrownBy(() -> database.query("sql", "SELECT " + fn + "(v, " + offset + ", ts) AS r FROM Frac13596").next())
+                .as(fn + " offset " + offset)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("requires a whole number <offset>");
+
+          for (final Object offset : new Object[] { Double.NaN, Double.POSITIVE_INFINITY, 2.5f, new BigDecimal("2.5") })
+            assertThatThrownBy(() -> database.query("sql", "SELECT " + fn + "(v, ?, ts) AS r FROM Frac13596", offset).next())
+                .as(fn + " offset " + offset)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("requires a whole number <offset>");
+        }
+
+        final List<Object> lag2 = single("SELECT ts.lag(v, 2, ts) AS r FROM Frac13596");
+        assertThat(lag2).containsExactly(null, null, 1, 2, 3, 4);
+        final List<Object> lead2 = single("SELECT ts.lead(v, 2, ts) AS r FROM Frac13596");
+        assertThat(lead2).containsExactly(3, 4, 5, 6, null, null);
+
+        for (final String offset : new String[] { "2.0", "'2'", "'2.0'" }) {
+          assertThat(single("SELECT ts.lag(v, " + offset + ", ts) AS r FROM Frac13596")).as("lag " + offset).isEqualTo(lag2);
+          assertThat(single("SELECT ts.lead(v, " + offset + ", ts) AS r FROM Frac13596")).as("lead " + offset).isEqualTo(lead2);
+        }
+        assertThat(single("SELECT ts.lag(v, ?, ts) AS r FROM Frac13596", new BigDecimal("2.000"))).isEqualTo(lag2);
+        assertThat(single("SELECT ts.lead(v, ?, ts) AS r FROM Frac13596", 2.0f)).isEqualTo(lead2);
+      });
+    }
+
+    private List<Object> single(final String sql, final Object... args) {
+      try (final ResultSet rs = database.query("sql", sql, args)) {
+        return rs.next().getProperty("r");
+      }
     }
 
     @Test

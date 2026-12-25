@@ -1050,19 +1050,21 @@ class PropertyValueConversionTest {
       assertRefused("Bool9110", "flag", LocalDate.of(2026, 10, 3));
     }
 
+    // a number WRITTEN to a BOOLEAN is false only when it is 0, but a number COMPARED with a boolean is no pair: a boolean equals no
+    // number on either side of "=", as openCypher has it (issue #14487)
     @Test
-    void booleanLookupByFractionMatchesTheTrueRecords() {
+    void booleanLookupByANumberMatchesNoRecord() {
       database.getSchema().createDocumentType("BoolQ9110").createProperty("flag", Type.BOOLEAN);
       database.transaction(() -> {
         database.newDocument("BoolQ9110").set("flag", true).save();
         database.newDocument("BoolQ9110").set("flag", false).save();
       });
       assertThat(database.query("sql", "SELECT count(*) AS c FROM BoolQ9110 WHERE flag = 0.5").next().<Long>getProperty("c"))
-          .isEqualTo(1L);
+          .isEqualTo(0L);
       assertThat(database.query("sql", "SELECT count(*) AS c FROM BoolQ9110 WHERE flag = 4294967296").next().<Long>getProperty("c"))
-          .isEqualTo(1L);
+          .isEqualTo(0L);
       assertThat(database.query("sql", "SELECT count(*) AS c FROM BoolQ9110 WHERE flag = 0").next().<Long>getProperty("c"))
-          .isEqualTo(1L);
+          .isEqualTo(0L);
     }
 
     @Test
@@ -1540,6 +1542,58 @@ class PropertyValueConversionTest {
 
     private BinarySerializer serializer() {
       return ((DatabaseInternal) database).getSerializer();
+    }
+  }
+
+  /**
+   * Regression for #15235: a number is the epoch milliseconds of a datetime, and a column coarser than the millisecond keeps less of
+   * it. Every other spelling of a value (text, a {@code java.time} value) is truncated to the precision of the property, so the value
+   * the record holds in memory reads back the same once it is written; the number was not, so a key looked up as a number was never
+   * the value the column stored.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class Issue15235EpochMillisecondsAreTruncatedToTheColumn extends TestHelper {
+    // 2024-02-29 13:45:10.123 UTC
+    private static final long EPOCH_MILLIS = 1_709_214_310_123L;
+
+    @Test
+    void aNumberIsTruncatedToThePrecisionOfTheDatetimeColumn() {
+      final DocumentType type = database.getSchema().createDocumentType("Issue15235Epoch");
+      type.createProperty("seconds", Type.DATETIME_SECOND);
+      type.createProperty("millis", Type.DATETIME);
+      type.createProperty("micros", Type.DATETIME_MICROS);
+
+      assertThat(Type.convert(database, EPOCH_MILLIS, LocalDateTime.class, type.getProperty("seconds"))).isEqualTo(
+          LocalDateTime.of(2024, 2, 29, 13, 45, 10));
+      assertThat(Type.convert(database, EPOCH_MILLIS, LocalDateTime.class, type.getProperty("millis"))).isEqualTo(
+          LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+      assertThat(Type.convert(database, EPOCH_MILLIS, LocalDateTime.class, type.getProperty("micros"))).isEqualTo(
+          LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+    }
+
+    @Test
+    void aRecordHoldsTheNumberAsItsColumnStoresIt() {
+      final DocumentType type = database.getSchema().createDocumentType("Issue15235Record");
+      type.createProperty("seconds", Type.DATETIME_SECOND);
+      type.createProperty("millis", Type.DATETIME);
+
+      database.transaction(() -> {
+        final MutableDocument doc = database.newDocument("Issue15235Record").set("seconds", EPOCH_MILLIS).set("millis", EPOCH_MILLIS)
+            .save();
+        assertThat(doc.get("seconds")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10));
+        assertThat(doc.get("millis")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+      });
+
+      // and reads back as it was held
+      database.transaction(() -> {
+        try (final ResultSet rs = database.query("sql", "SELECT FROM Issue15235Record")) {
+          final Result row = rs.next();
+          assertThat(row.<Object>getProperty("seconds")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10));
+          assertThat(row.<Object>getProperty("millis")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+        }
+      });
     }
   }
 }
