@@ -38,7 +38,10 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.GroupPrincipal;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.UserPrincipal;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
@@ -102,8 +105,8 @@ public abstract class AbstractExporterFormat {
    * The name is a short fixed prefix plus a UUID, never the target's (a 230-character basename fits a 255-byte
    * limit with its lock, but not also as this prefix). {@link Files#createFile} - not {@code createTempFile},
    * owner-only on POSIX - gives it the umask permissions a directly written export had; when overwriting, an
-   * existing target's permissions are applied at creation too, so the dump is not readable wider while it is
-   * written. Delete it with
+   * existing target's owner, group and permissions are applied at creation too, so the dump is not readable
+   * wider while it is written. Delete it with
    * {@link #deleteTempExportFile(File)} if the export does not commit; a killed JVM cannot, and its temp is
    * left for an operator (sweeping the shared prefix could delete an in-flight export's staged file).
    */
@@ -133,8 +136,8 @@ public abstract class AbstractExporterFormat {
   /**
    * Publishes a completed staged temp at {@code exportFile} (issue #15976); call only after its writer was
    * closed. With {@code overwriteFile} this replaces any previous export (a symlink target itself, not written
-   * through), after copying its POSIX permissions onto the temp. Without it, hard-links the temp onto the
-   * target: {@code createLink} fails atomically if the target exists, unlike {@code ATOMIC_MOVE} without
+   * through), after copying its owner, group and POSIX permissions onto the temp. Without it, hard-links the
+   * temp onto the target: {@code createLink} fails atomically if the target exists, unlike {@code ATOMIC_MOVE}
    * {@code REPLACE_EXISTING}, which on OpenJDK still replaces it. A filesystem without hard links makes
    * {@code createLink} throw {@link UnsupportedOperationException} or another {@link IOException}; then this
    * falls back to rechecking the target ({@link #refuseExistingTarget(File)}) and renaming without
@@ -204,18 +207,39 @@ public abstract class AbstractExporterFormat {
   }
 
   /**
-   * Copies an existing target's POSIX permissions onto the temp an overwrite publishes over it, so the
-   * overwrite keeps them, as truncating in place did. Mode bits only: extended ACLs have no standard NIO view
-   * on Linux ({@code AclFileAttributeView} is unavailable there), so named ACL entries of the previous export
-   * are not carried over by the rename. Non-regular targets and filesystems without a POSIX view keep the
-   * temp's own permissions.
+   * Copies an existing target's owner, group and POSIX permissions onto the temp an overwrite publishes over
+   * it, so the overwrite keeps all three, as truncating in place did - a fresh temp would otherwise belong to
+   * the creator's user and group. Mode bits only for ACLs: extended ACLs have no standard NIO view on Linux
+   * ({@code AclFileAttributeView} is unavailable there), so named ACL entries are not carried over. If the
+   * owner, group or permissions cannot be applied this throws and nothing is published, rather than widening
+   * access to the dump. Non-regular targets and targets without a POSIX view keep the temp's own attributes.
    */
   private void preserveExistingTargetPermissions(final File tempFile, final Path target) throws IOException {
     if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))
       return;
-    final PosixFileAttributeView view = Files.getFileAttributeView(target, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-    if (view != null)
-      Files.setPosixFilePermissions(tempFile.toPath(), view.readAttributes().permissions());
+    final PosixFileAttributeView targetView = Files.getFileAttributeView(target, PosixFileAttributeView.class,
+        LinkOption.NOFOLLOW_LINKS);
+    if (targetView == null)
+      return;
+    final PosixFileAttributes targetAttrs = targetView.readAttributes();
+    final PosixFileAttributeView tempView = Files.getFileAttributeView(tempFile.toPath(), PosixFileAttributeView.class);
+    if (tempView == null)
+      throw new IOException("Cannot preserve the owner, group and permissions of '%s' on its staged temp".formatted(target));
+    applyPreservedOwnerAndGroup(tempView, targetAttrs.owner(), targetAttrs.group());
+    tempView.setPermissions(targetAttrs.permissions());
+  }
+
+  /**
+   * Applies the preserved owner and group to a staged temp, only where they differ from its current ones.
+   * Extracted so tests can simulate the failure (issue #15976 review).
+   */
+  protected void applyPreservedOwnerAndGroup(final PosixFileAttributeView tempView, final UserPrincipal owner,
+      final GroupPrincipal group) throws IOException {
+    final PosixFileAttributes tempAttrs = tempView.readAttributes();
+    if (!owner.equals(tempAttrs.owner()))
+      tempView.setOwner(owner);
+    if (!group.equals(tempAttrs.group()))
+      tempView.setGroup(group);
   }
 
   /**

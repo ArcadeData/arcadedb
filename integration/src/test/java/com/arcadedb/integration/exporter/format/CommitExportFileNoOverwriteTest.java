@@ -32,8 +32,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.GroupPrincipal;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.List;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -59,6 +63,9 @@ class CommitExportFileNoOverwriteTest {
   private static class TestExporter extends AbstractExporterFormat {
     private IOException       ioFailure;
     private RuntimeException  runtimeFailure;
+    private boolean           failOwnership;
+    private UserPrincipal     recordedOwner;
+    private GroupPrincipal    recordedGroup;
 
     TestExporter(final boolean overwrite) {
       super(null, settings(overwrite), new ExporterContext(), new ConsoleLogger(0));
@@ -70,6 +77,16 @@ class CommitExportFileNoOverwriteTest {
 
     void failLinkWith(final RuntimeException failure) {
       runtimeFailure = failure;
+    }
+
+    @Override
+    protected void applyPreservedOwnerAndGroup(final PosixFileAttributeView tempView, final UserPrincipal owner,
+        final GroupPrincipal group) throws IOException {
+      recordedOwner = owner;
+      recordedGroup = group;
+      if (failOwnership)
+        throw new IOException("simulated setOwner/setGroup failure");
+      super.applyPreservedOwnerAndGroup(tempView, owner, group);
     }
 
     @Override
@@ -195,6 +212,102 @@ class CommitExportFileNoOverwriteTest {
     try {
       assertThat(Files.getPosixFilePermissions(temp.toPath()))
           .as("permissions of the staged temp before anything is written to it").isEqualTo(restricted);
+    } finally {
+      exporter.deleteTempExportFile(temp);
+    }
+  }
+
+  /**
+   * An overwrite must publish the staged temp with the previous export's owner and group, not the creating
+   * user's defaults: truncating in place kept both, while a rename of a fresh temp would hand a 0640 dump to
+   * the creator's group and take it from the previous export's group (issue #15976 review).
+   */
+  @Test
+  void stagedTempPreservesOwnerGroupAndModeOfExistingTarget() throws Exception {
+    Assumptions.assumeTrue(Files.getFileAttributeView(directory, PosixFileAttributeView.class) != null);
+    final TestExporter exporter = new TestExporter(true);
+    final File target = directory.resolve("export.jsonl.tgz").toFile();
+    Files.writeString(target.toPath(), "previous-export", StandardCharsets.UTF_8);
+    final Set<PosixFilePermission> restricted = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+        PosixFilePermission.GROUP_READ);
+    Files.setPosixFilePermissions(target.toPath(), restricted);
+    final PosixFileAttributes targetAttrs = Files.readAttributes(target.toPath(), PosixFileAttributes.class);
+
+    final File temp = exporter.createTempExportFile(target);
+    try {
+      assertThat(exporter.recordedOwner).as("the owner preserve was asked to apply").isEqualTo(targetAttrs.owner());
+      assertThat(exporter.recordedGroup).as("the group preserve was asked to apply").isEqualTo(targetAttrs.group());
+      final PosixFileAttributes tempAttrs = Files.readAttributes(temp.toPath(), PosixFileAttributes.class);
+      assertThat(tempAttrs.owner()).isEqualTo(targetAttrs.owner());
+      assertThat(tempAttrs.group()).isEqualTo(targetAttrs.group());
+      assertThat(tempAttrs.permissions()).isEqualTo(restricted);
+    } finally {
+      exporter.deleteTempExportFile(temp);
+    }
+
+    // ON A MACHINE WHERE THE USER BELONGS TO A SECOND GROUP, THE STAGED TEMP MUST REALLY TAKE THAT GROUP
+    final String otherGroup = otherGroupOfCurrentUser(targetAttrs.group().getName());
+    if (otherGroup != null) {
+      final GroupPrincipal other = (GroupPrincipal) directory.getFileSystem().getUserPrincipalLookupService()
+          .lookupPrincipalByName(otherGroup);
+      Files.getFileAttributeView(target.toPath(), PosixFileAttributeView.class).setGroup(other);
+      final File regroupedTemp = exporter.createTempExportFile(target);
+      try {
+        assertThat(Files.readAttributes(regroupedTemp.toPath(), PosixFileAttributes.class).group().getName())
+            .as("the group of a staged temp for a target in another group").isEqualTo(otherGroup);
+      } finally {
+        exporter.deleteTempExportFile(regroupedTemp);
+      }
+    }
+  }
+
+  private String otherGroupOfCurrentUser(final String primaryGroup) throws Exception {
+    final Path etcGroup = Path.of("/etc/group");
+    if (!Files.exists(etcGroup))
+      return null;
+    final String user = System.getProperty("user.name");
+    for (final String line : Files.readAllLines(etcGroup)) {
+      final String[] fields = line.split(":");
+      if (fields.length == 4 && !fields[0].equals(primaryGroup) && List.of(fields[3].split(",")).contains(user))
+        return fields[0];
+    }
+    return null;
+  }
+
+  /**
+   * If the preserved owner/group cannot be applied, the export must fail without publishing and without
+   * touching the previous export - silently publishing with the creator's group would widen access to the dump.
+   */
+  @Test
+  void ownershipFailureAtCreationLeavesNoTempBehind() throws Exception {
+    final TestExporter exporter = new TestExporter(true);
+    exporter.failOwnership = true;
+    final File target = directory.resolve("export.jsonl.tgz").toFile();
+    Files.writeString(target.toPath(), "previous-export", StandardCharsets.UTF_8);
+
+    assertThatThrownBy(() -> exporter.createTempExportFile(target)).isInstanceOf(IOException.class);
+    assertThat(Files.readString(target.toPath(), StandardCharsets.UTF_8)).isEqualTo("previous-export");
+    try (var entries = Files.list(directory)) {
+      assertThat(entries.map(p -> p.getFileName().toString()).filter(name -> name.startsWith(".arcadedb-export-")))
+          .as("staged temps left behind").isEmpty();
+    }
+  }
+
+  @Test
+  void ownershipFailureAtCommitDoesNotPublishOverThePreviousExport() throws Exception {
+    final TestExporter exporter = new TestExporter(true);
+    final File target = directory.resolve("export.jsonl.tgz").toFile();
+    Files.writeString(target.toPath(), "previous-export", StandardCharsets.UTF_8);
+    final File temp = exporter.createTempExportFile(target);
+    try {
+      Files.writeString(temp.toPath(), "new-export", StandardCharsets.UTF_8);
+      exporter.failOwnership = true;
+
+      assertThatThrownBy(() -> exporter.commitExportFile(temp, target)).isInstanceOf(IOException.class);
+
+      assertThat(Files.readString(target.toPath(), StandardCharsets.UTF_8))
+          .as("the previous export after a refused commit").isEqualTo("previous-export");
+      assertThat(temp).as("the staged temp the caller must clean up after a refused commit").exists();
     } finally {
       exporter.deleteTempExportFile(temp);
     }
