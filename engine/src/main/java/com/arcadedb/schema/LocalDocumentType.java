@@ -1476,13 +1476,84 @@ public class LocalDocumentType implements DocumentType {
 
     final List<DocumentType> toRemove = new ArrayList<>(superTypes);
     toRemove.removeAll(commonSuperTypes);
-    toRemove.forEach(this::removeSuperType);
 
     final List<DocumentType> toAdd = new ArrayList<>(newSuperTypes);
     toAdd.removeAll(commonSuperTypes);
-    toAdd.forEach(this::addSuperType);
+
+    // All or nothing (issue #15980): the removals run before the additions, so a refused addition - a property
+    // declared with another kind, stored records that do not meet what the new super type declares - used to leave
+    // the type without the super types it had. What this call already changed is taken back before the refusal
+    // reaches the caller, in the reverse order, and the super types go back where they were: their order is the
+    // order their declarations are looked up in
+    final List<DocumentType> previousSuperTypes = new ArrayList<>(superTypes);
+    final List<Integer> previousSubPositions = new ArrayList<>(previousSuperTypes.size());
+    for (final DocumentType superType : previousSuperTypes)
+      previousSubPositions.add(((LocalDocumentType) superType).subTypes.indexOf(this));
+    final List<DocumentType> removed = new ArrayList<>();
+    final List<DocumentType> added = new ArrayList<>();
+    try {
+      for (final DocumentType superType : toRemove) {
+        removeSuperType(superType);
+        removed.add(superType);
+      }
+      for (final DocumentType superType : toAdd) {
+        addSuperType(superType);
+        added.add(superType);
+      }
+    } catch (final RuntimeException e) {
+      for (int i = added.size() - 1; i >= 0; i--)
+        try {
+          removeSuperType(added.get(i));
+        } catch (final RuntimeException rollbackFailure) {
+          e.addSuppressed(rollbackFailure);
+        }
+      for (final DocumentType superType : removed)
+        try {
+          addSuperType(superType);
+        } catch (final RuntimeException rollbackFailure) {
+          e.addSuppressed(rollbackFailure);
+        }
+      for (int i = 0; i < previousSuperTypes.size(); i++)
+        if (superTypes.contains(previousSuperTypes.get(i)))
+          try {
+            moveSuperTypeBack(previousSuperTypes.get(i), i, previousSubPositions.get(i));
+          } catch (final RuntimeException rollbackFailure) {
+            e.addSuppressed(rollbackFailure);
+          }
+      throw e;
+    }
 
     return this;
+  }
+
+  /**
+   * Moves a super type this type is linked to back to the place it had among the super types, and this type back to the place it had
+   * among the sub types of that super type, for {@link #setSuperTypes(List)} taking back a refused call (issue #15980): linked again,
+   * it is the last of both lists, and the order of the super types is the order their declarations are looked up in.
+   */
+  private void moveSuperTypeBack(final DocumentType superType, final int position, final int subPosition) {
+    if (!(superType instanceof LocalDocumentType linked) || !superTypes.contains(linked))
+      return;
+    final boolean moved = moveTo(superTypes, linked, position);
+    if (moveTo(linked.subTypes, this, subPosition))
+      // the polymorphic buckets of the super type follow the order of its sub types
+      linked.rebuildPolymorphicBucketsCache();
+    else if (!moved)
+      return;
+    // the order the inherited properties are found in changed back
+    schema.typesChanged();
+  }
+
+  /** Whether {@code element} was not at {@code position} of {@code list} already. */
+  private static <T> boolean moveTo(final List<T> list, final T element, final int position) {
+    final List<T> order = new ArrayList<>(list);
+    order.remove(element);
+    order.add(Math.max(0, Math.min(position, order.size())), element);
+    if (order.equals(list))
+      return false;
+    // One sort, one publication of the copy-on-write list: a lock-free reader never finds the element out of it
+    list.sort(Comparator.comparingInt(order::indexOf));
+    return true;
   }
 
   /**
