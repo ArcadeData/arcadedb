@@ -1071,11 +1071,11 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
   }
 
   /**
-   * An analytical view holds the nodes as they were when it was built: the plan of a statement that writes walks the relationships
-   * themselves, and answers with the view what the steps answer without one.
+   * An analytical view holds the nodes as they were when it was built, and the statement writes them: it answers with the view what the
+   * steps answer without one.
    */
   @Test
-  void anAnalyticalViewIsNotReadWhileTheStatementWrites() {
+  void aStatementThatWritesAnswersWithAnAnalyticalViewAsWithoutOne() {
     final Consumer<Database> withView = db -> {
       chain(db);
       GraphAnalyticalView.builder(db).withName("view15799").withEdgeTypes("R", "S").withProperties("id", "v").build();
