@@ -265,6 +265,29 @@ class CypherDistinctEndsTest extends TestHelper {
     }
   }
 
+  /**
+   * A vertex carrying many self-loops: an undirected hop reaches each loop from both adjacency lists, and the
+   * distinct-ends walk must still answer what the named walk answers (each loop once per hop), for the
+   * fixed-length pattern and for the anonymous chain alike.
+   */
+  @Test
+  void manySelfLoopsAnswerWhatTheWalkAnswers() {
+    database.transaction(() -> {
+      final MutableVertex looped = database.newVertex("P").set("id", 2_000).save();
+      final MutableVertex other = database.newVertex("P").set("id", 2_001).save();
+      for (int i = 0; i < 6; i++)
+        looped.newEdge("K", looped);
+      looped.newEdge("K", other);
+      other.newEdge("K", other);
+    });
+    final String where = " WHERE p.id = 2000 RETURN count(DISTINCT x) AS n";
+    assertThat(single("MATCH (p:P)-[:K*4]-(x)" + where, Map.of()))
+        .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(c)-[:K]-(x)" + where, Map.of()));
+    assertThat(single("MATCH (p:P)-[:K]-()-[:K]-()-[:K]-()-[:K]-(x)" + where, Map.of()))
+        .isEqualTo(single("MATCH (p:P)-[:K]-(a)-[:K]-(b)-[:K]-(c)-[:K]-(x)" + where, Map.of()));
+    assertThat(single("MATCH (p:P)-[:K*4]-(x)" + where, Map.of())).isEqualTo(2);
+  }
+
   private String plan(final String query) {
     try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query, Map.of("id", 0))) {
       return rs.getExecutionPlan().map(p -> p.prettyPrint(0, 2)).orElse("");
