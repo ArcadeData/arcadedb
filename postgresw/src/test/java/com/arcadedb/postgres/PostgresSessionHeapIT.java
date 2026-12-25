@@ -327,6 +327,43 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
     });
   }
 
+  /** The statements that save the work of a block and reset a session go through also when nothing else does. */
+  @Test
+  void aBlockIsCommittedAndASessionResetWithNoRoomLeft() throws Exception {
+    createLargeRow();
+    withConnection((out, in) -> {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1);
+      int prepared = 0;
+      List<WireMessage> response;
+      do {
+        sendParse(out, "S" + prepared, "SELECT 1");
+        response = sync(out, in);
+        ++prepared;
+      } while (!types(response).contains('E') && prepared < 10_000);
+      assertRefused(response);
+
+      simple(out, in, "BEGIN");
+      assertThat(types(simple(out, in, "UPDATE Large SET touched = true"))).doesNotContain('E');
+      // More of them than the room a refused statement may leave
+      for (final String name : List.of("C1", "C2", "C3", "")) {
+        sendParse(out, name, "COMMIT");
+        sendBind(out, "P" + name, name);
+      }
+      sendExecute(out, "P", 0);
+      final List<WireMessage> committed = sync(out, in);
+      assertThat(types(committed)).doesNotContain('E');
+      assertThat(commandTag(committed)).isEqualTo("COMMIT");
+      assertThat(touched()).isEqualTo(1);
+
+      sendParse(out, "", "DISCARD ALL");
+      sendBind(out, "", "");
+      sendExecute(out, "", 0);
+      assertThat(types(sync(out, in))).contains('C').doesNotContain('E');
+      assertReleased();
+      assertStillServing(out, in);
+    });
+  }
+
   @Test
   void aConnectionThatEndsGivesItsShareBack() throws Exception {
     withConnection((out, in) -> {

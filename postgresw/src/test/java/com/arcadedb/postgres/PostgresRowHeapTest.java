@@ -240,6 +240,34 @@ class PostgresRowHeapTest {
   }
 
   @Test
+  void aControlStatementIsLetThroughUpToALimit() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1);
+    final PostgresSessionHeap.Charge held = session.newCharge("test");
+    assertThatThrownBy(() -> {
+      while (true)
+        held.add(PostgresSessionHeap.FORWARD_BYTES);
+    }).isInstanceOf(HeapLimitExceededException.class);
+
+    final List<PostgresSessionHeap.Charge> charges = new ArrayList<>();
+    for (int round = 0; round < 3; round++) {
+      final int before = charges.size();
+      assertThatThrownBy(() -> {
+        while (true) {
+          final PostgresSessionHeap.Charge charge = session.newCharge("test");
+          charge.addControl(PostgresSessionHeap.CONTROL_BYTES / 4);
+          charges.add(charge);
+        }
+      }).isInstanceOf(HeapLimitExceededException.class);
+      // the last ones went past the budget, and give their place back
+      assertThat(charges.size() - before).isGreaterThanOrEqualTo(4);
+      charges.forEach(PostgresSessionHeap.Charge::release);
+      charges.clear();
+    }
+    held.release();
+    assertThat(session.getUsedBytes()).isZero();
+  }
+
+  @Test
   void aStatementIsSizedByItsTokens() {
     assertThat(PostgresNetworkExecutor.countTokens("")).isZero();
     assertThat(PostgresNetworkExecutor.countTokens("SELECT a_1, 'some text, here' FROM `my type`")).isEqualTo(6);

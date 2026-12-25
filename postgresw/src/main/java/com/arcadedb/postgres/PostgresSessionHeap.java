@@ -40,7 +40,12 @@ final class PostgresSessionHeap implements AutoCloseable {
   /** What a charge collects before it reaches the tracker. */
   static final long FORWARD_BYTES = 64 * 1024;
 
+  /** What a connection may hold past the budget in the statements that give memory back or end a block, see {@link Charge#addControl}. */
+  static final long CONTROL_BYTES = 64 * 1024;
+
   private QueryHeapTracker tracker;
+  // how much of CONTROL_BYTES is in use
+  private long             control;
 
   /**
    * @param operation what holds the memory, as a refusal names it
@@ -70,6 +75,8 @@ final class PostgresSessionHeap implements AutoCloseable {
     // added and not charged yet
     private       long   pending;
     private       long   charged;
+    // held past the budget
+    private       long   uncharged;
     private       int    holders = 1;
 
     private Charge(final String operation) {
@@ -86,6 +93,22 @@ final class PostgresSessionHeap implements AutoCloseable {
       pending += bytes;
       if (pending >= FORWARD_BYTES)
         flush();
+    }
+
+    /**
+     * Charges {@code bytes} for a COMMIT, a ROLLBACK, a DISCARD, a DEALLOCATE: refusing one would keep the client from saving its
+     * work or from giving back what fills the budget, so {@link #CONTROL_BYTES} of them are let through when there is no room.
+     */
+    void addControl(final long bytes) {
+      try {
+        add(bytes);
+        flush();
+      } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
+        if (control + bytes > CONTROL_BYTES)
+          throw e;
+        control += bytes;
+        uncharged += bytes;
+      }
     }
 
     /** Charges what was added since the last batch: what is held for longer than a statement is counted however small it is. */
@@ -116,6 +139,8 @@ final class PostgresSessionHeap implements AutoCloseable {
     /** Gives the bytes back and starts over from nothing. */
     void clear() {
       pending = 0L;
+      control -= uncharged;
+      uncharged = 0L;
       if (charged > 0) {
         final long bytes = charged;
         charged = 0L;

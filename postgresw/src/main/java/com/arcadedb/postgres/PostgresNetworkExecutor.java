@@ -2036,23 +2036,30 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * Registers a prepared statement, charged for its text, the form it was parsed into and the answer Parse may have fixed for it
-   * until it and every portal bound from it are gone. Refused, and not registered, when the budget has no room for it. The one
-   * unnamed COMMIT or ROLLBACK is never refused: it is what gives the memory of a block back.
+   * until it and every portal bound from it are gone. Refused, and not registered, when the budget has no room for it. A
+   * statement that ends a block or resets the session is let through all the same, see {@link PostgresSessionHeap.Charge#addControl}.
    */
   private void registerPreparedStatement(final String name, final PostgresPortal statement) {
     final PostgresSessionHeap.Charge charge = heap.newCharge("Postgres prepared statement");
     final int textLength = statement.query.length();
-    if (!name.isEmpty() || statement.transactionControl == null)
-      charge.add(STATEMENT_BYTES + name.length() + textLength
-          + (statement.sqlStatement != null ? (long) TOKEN_BYTES * countTokens(statement.query) : 0L)
-          + (statement.parameterTypes != null ? (long) PARAMETER_BYTES * statement.parameterTypes.size() : 0L)
-          + rowsBytes(statement.fullResultSet));
-    // a refusal charged nothing of it: a batch is only forwarded whole
-    charge.flush();
+    charge(charge, statement, STATEMENT_BYTES + name.length() + textLength
+        + (statement.sqlStatement != null ? (long) TOKEN_BYTES * countTokens(statement.query) : 0L)
+        + (statement.parameterTypes != null ? (long) PARAMETER_BYTES * statement.parameterTypes.size() : 0L)
+        + rowsBytes(statement.fullResultSet));
     statement.statementCharge = charge;
     final PostgresPortal previous = preparedStatements.put(name, statement);
     if (previous != null)
       releaseStatement(previous);
+  }
+
+  /** A refusal charges nothing: a batch is only forwarded whole. */
+  private static void charge(final PostgresSessionHeap.Charge charge, final PostgresPortal portal, final long bytes) {
+    if (portal.transactionControl != null || portal.sessionCommand != null)
+      charge.addControl(bytes);
+    else {
+      charge.add(bytes);
+      charge.flush();
+    }
   }
 
   /** The words, numbers, symbols and quoted texts of a statement, near enough to size its parsed form. */
@@ -2117,9 +2124,7 @@ public class PostgresNetworkExecutor extends Thread {
       for (final Object value : portal.parameterValues)
         bytes += HeapEstimator.REFERENCE_BYTES + HeapEstimator.estimate(value);
     final PostgresSessionHeap.Charge charge = heap.newCharge("Postgres portal");
-    if (!name.isEmpty() || portal.transactionControl == null)
-      charge.add(PORTAL_BYTES + name.length() + Math.max(bytes, messageLength));
-    charge.flush();
+    charge(charge, portal, PORTAL_BYTES + name.length() + Math.max(bytes, messageLength));
     portal.portalCharge = charge;
     if (portal.statement.statementCharge != null)
       portal.statementCharge = portal.statement.statementCharge.retain();
