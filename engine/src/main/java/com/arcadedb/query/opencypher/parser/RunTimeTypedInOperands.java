@@ -50,7 +50,8 @@ import java.util.Set;
  * <p>
  * The body of an {@code EXISTS}, {@code COUNT} or {@code COLLECT} sees the whole outer row, so it keeps the names. A
  * {@code CALL { }} body sees only what it imports: a name it does not import is its own there ({@code CALL { MATCH (x) ... }}), and
- * is not the stored value the outside bound to it.
+ * is not the stored value the outside bound to it. What the body returns joins the scope after the clause, typed as the body's own
+ * {@code RETURN} binds it ({@code CALL (n) { RETURN n.p AS x }}, issue #15406).
  */
 final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
   private final Set<String>    values;
@@ -125,13 +126,19 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
           nextValues.remove(unwind.getVariable());
         yield next(nextValues, nextLists);
       }
-      // The loop variable is the element inside the body, whatever the name was bound to before. The walk keeps one scope for the
-      // body and for what follows the clause, so the name stays untracked after it: an IN over it there is refused as it was
-      // before these names were tracked, and Neo4j refuses the whole statement, which declares the name twice
-      case FOREACH -> without(((ForeachClause) entry.getTypedClause()).getVariable());
+      // The loop variable is the element inside the body only (forForeachBody): after the clause the name is what it was before, as
+      // in Neo4j, which answers MATCH (n) WITH n, n.p AS x FOREACH (x IN [n] | ...) RETURN 5 IN x from the stored value (#15406)
+      case FOREACH -> this;
       case LOAD_CSV -> without(((LoadCSVClause) entry.getTypedClause()).getVariable());
+      case SUBQUERY -> afterCallSubquery(entry.getTypedClause());
       default -> this;
     };
+  }
+
+  @Override
+  public CypherExpressionWalker.Visitor forForeachBody(final ForeachClause clause) {
+    // the loop variable is the element inside the body, whatever the name was bound to before
+    return without(clause.getVariable());
   }
 
   @Override
@@ -159,11 +166,22 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
   }
 
   private RunTimeTypedInOperands project(final WithClause with) {
-    boolean star = with.isLetBinding();
     final Set<String> nextValues = new HashSet<>();
     final Set<String> nextLists = new HashSet<>();
+    project(with.getItems(), with.isLetBinding(), nextValues, nextLists, new HashSet<>());
+    return next(nextValues, nextLists);
+  }
+
+  /**
+   * Adds to {@code projectedValues} and {@code projectedLists} the names a projection binds to a value typed at run time and to a
+   * list of such values, and to {@code projected} every name it binds, from the names tracked here. A star keeps every tracked name
+   * the projection does not bind again.
+   */
+  private void project(final List<ReturnClause.ReturnItem> items, final boolean letBinding, final Set<String> projectedValues,
+      final Set<String> projectedLists, final Set<String> projected) {
+    boolean star = letBinding;
     final Set<String> rebound = new HashSet<>();
-    for (final ReturnClause.ReturnItem item : with.getItems()) {
+    for (final ReturnClause.ReturnItem item : items) {
       if (item.isStar()) {
         star = true;
         continue;
@@ -173,19 +191,73 @@ final class RunTimeTypedInOperands implements CypherExpressionWalker.Visitor {
         continue;
       rebound.add(name);
       if (InExpression.isTypedAtRunTime(item.getExpression(), values, lists))
-        nextValues.add(name);
+        projectedValues.add(name);
       if (InExpression.holdsTypedAtRunTime(item.getExpression(), values, lists))
-        nextLists.add(name);
+        projectedLists.add(name);
     }
+    projected.addAll(rebound);
     if (star) {
       for (final String name : values)
-        if (!rebound.contains(name))
-          nextValues.add(name);
+        if (!rebound.contains(name)) {
+          projectedValues.add(name);
+          projected.add(name);
+        }
       for (final String name : lists)
-        if (!rebound.contains(name))
-          nextLists.add(name);
+        if (!rebound.contains(name)) {
+          projectedLists.add(name);
+          projected.add(name);
+        }
     }
+  }
+
+  /**
+   * The scope after a {@code CALL { }} clause: the names its body returns join it, each typed at run time as the final
+   * {@code RETURN} of the body binds it, from what the body imports and binds before (issue #15406). A {@code UNION} body returns
+   * what any of its branches returns. A name the body returns bound any other way is the body's, not what the outside bound to it.
+   */
+  private RunTimeTypedInOperands afterCallSubquery(final SubqueryClause clause) {
+    final CypherStatement body = clause.getInnerStatement();
+    final Set<String> returned = new HashSet<>();
+    final Set<String> returnedValues = new HashSet<>();
+    final Set<String> returnedLists = new HashSet<>();
+    if (body != null) {
+      // the same visitors the walk enters the body with, see CypherExpressionWalker's SUBQUERY case
+      final CypherExpressionWalker.Visitor entered = forCallSubquery(clause).forNestedStatement(body);
+      if (body instanceof UnionStatement union) {
+        for (final CypherStatement branch : union.getQueries())
+          collectReturned(entered.forNestedStatement(branch), branch, returned, returnedValues, returnedLists);
+      } else
+        collectReturned(entered, body, returned, returnedValues, returnedLists);
+    }
+    if (clause.getReportStatusVariable() != null)
+      returned.add(clause.getReportStatusVariable());
+    if (returned.isEmpty())
+      return this;
+
+    final Set<String> nextValues = new HashSet<>(values);
+    final Set<String> nextLists = new HashSet<>(lists);
+    nextValues.removeAll(returned);
+    nextLists.removeAll(returned);
+    nextValues.addAll(returnedValues);
+    nextLists.addAll(returnedLists);
     return next(nextValues, nextLists);
+  }
+
+  private static void collectReturned(final CypherExpressionWalker.Visitor entered, final CypherStatement branch,
+      final Set<String> returned, final Set<String> returnedValues, final Set<String> returnedLists) {
+    final ReturnClause returnClause = branch.getReturnClause();
+    if (returnClause == null || !(entered instanceof RunTimeTypedInOperands))
+      // a unit subquery returns nothing
+      return;
+    RunTimeTypedInOperands scope = (RunTimeTypedInOperands) entered;
+    final List<ClauseEntry> clauses = branch.getClausesInOrder();
+    if (clauses != null)
+      for (final ClauseEntry entry : clauses) {
+        if (!(scope.forClauseEntry(entry) instanceof RunTimeTypedInOperands advanced))
+          return;
+        scope = advanced;
+      }
+    scope.project(returnClause.getReturnItems(), false, returnedValues, returnedLists, returned);
   }
 
   private RunTimeTypedInOperands next(final Set<String> nextValues, final Set<String> nextLists) {

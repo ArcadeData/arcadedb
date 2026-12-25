@@ -57,6 +57,7 @@ import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
 import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentPredicates;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
+import com.arcadedb.query.opencypher.executor.SchemaIndexes;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.AllNodesScan;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
@@ -101,6 +102,7 @@ import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
 import com.arcadedb.query.opencypher.planner.CypherEagernessAnalyzer;
 import com.arcadedb.query.opencypher.planner.MatchSegment;
+import com.arcadedb.query.opencypher.query.WithoutKeyIndexes;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -184,17 +186,20 @@ public class CypherOptimizer {
    * not applied: another clause reads the rows of the segment.
    */
   private final MatchSegment segment;
+  /** Whether a hop may be served by a Graph Analytical View: not in a segment of a statement that writes, see {@link #forSegment}. */
+  private final boolean      readsViews;
   /** The conjuncts of the WHERE of the segment its input rows are filtered with before the walk, null when there is none. */
   private       Set<BooleanExpression> decidedOnInput;
 
   public CypherOptimizer(final DatabaseInternal database,
       final CypherStatement statement,
       final Map<String, Object> parameters) {
-    this(database, statement, parameters, null);
+    this(database, statement, parameters, null, true);
   }
 
   private CypherOptimizer(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
-      final MatchSegment segment) {
+      final MatchSegment segment, final boolean readsViews) {
+    this.readsViews = readsViews;
     this.database = database;
     this.statement = statement;
     this.parameters = parameters;
@@ -217,12 +222,15 @@ public class CypherOptimizer {
    * The optimizer of one run of consecutive MATCH clauses of {@code statement} (#15769). A segment that is the whole statement
    * (the statement's every MATCH clause, from its first clause) is planned exactly as {@link #CypherOptimizer(DatabaseInternal,
    * CypherStatement, Map)} plans the statement.
+   * <p>
+   * In a statement that writes (#15799) every hop of the segment walks the edge records. An analytical view holds the values from before
+   * the statement, and a node bound through one reads what the statement wrote since #15816 only: kept out of caution.
    */
   public static CypherOptimizer forSegment(final DatabaseInternal database, final CypherStatement statement,
       final MatchSegment segment, final Map<String, Object> parameters) {
     final List<MatchClause> matches = statement.getMatchClauses();
     final boolean whole = segment.firstClause() == 0 && matches != null && segment.matches().size() == matches.size();
-    return new CypherOptimizer(database, statement, parameters, whole ? null : segment);
+    return new CypherOptimizer(database, statement, parameters, whole ? null : segment, statement.isReadOnly());
   }
 
   /**
@@ -244,9 +252,10 @@ public class CypherOptimizer {
   /**
    * Makes every index range scan of the plan whose key the statement can write read its whole range before the first row,
    * so the statement does not meet the entries its own writes move ahead of the cursor (issue #10251, the Halloween
-   * problem), and every prefix seek of such an index, a leaf or the inner side of an index nested-loop join, serve each
-   * vertex once. A seek of a whole key is answered at once, and the seeks of a label disjunction already serve each vertex
-   * once. Every input of every operator is visited, through {@link PhysicalOperator#getInputs()}.
+   * problem), and so every prefix seek of such an index, a leaf or the inner side of an index nested-loop join (issue
+   * #15815). A seek of a whole key is answered at once. The seeks of a label disjunction, or of an OR, are marked one by
+   * one: together they serve a vertex at most once, but one whose entry moved behind the cursor would never be served.
+   * Every input of every operator is visited, through {@link PhysicalOperator#getInputs()}.
    */
   private static void readRangesFirstWhereWritten(final PhysicalOperator operator, final CypherEagernessAnalyzer writes) {
     if (operator == null)
@@ -931,7 +940,9 @@ public class CypherOptimizer {
     if (!excludesNulls && ((NodeByLabelScan) anchorOperator).getWhereFilter() != null)
       return null;
     final TypeIndex index = type.getPolymorphicIndexByProperties(property);
-    if (!(index instanceof RangeIndex) || !index.supportsOrderedIterations() || index.getType() != Schema.INDEX_TYPE.LSM_TREE
+    // not on the last attempt of a statement whose index kept going away, which reads no key index (issue #15397)
+    if (!(index instanceof RangeIndex) || WithoutKeyIndexes.isWithheld(index) || !index.supportsOrderedIterations()
+        || index.getType() != Schema.INDEX_TYPE.LSM_TREE
         || index.getPropertyNames().size() != 1
         || SelectExecutionPlanner.keysOrderOtherThanValues(index))
       return null;
@@ -1224,6 +1235,11 @@ public class CypherOptimizer {
     return conditions;
   }
 
+  /** The view that serves a hop over the edge types given, null when there is none or the plan is not to read one. */
+  private GraphTraversalProvider viewOf(final String... edgeTypes) {
+    return readsViews ? GraphTraversalProviderRegistry.findProvider(database, edgeTypes) : null;
+  }
+
   /**
    * Picks the MATCH clauses whose colliding relationships are all walked through a Graph Analytical View, and the
    * view serving each of them (issue #8394).
@@ -1259,7 +1275,7 @@ public class CypherOptimizer {
           break;
         }
         final String[] edgeTypes = rel.getTypes().toArray(new String[0]);
-        final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+        final GraphTraversalProvider provider = viewOf(edgeTypes);
         if (provider == null) {
           eligible = false;
           break;
@@ -1509,8 +1525,9 @@ public class CypherOptimizer {
       boolean wholeKeys = true;
       for (final EdgeIndexSeedPlanner.TypeSeek seek : seeks) {
         keys += seek.keyCount();
-        wholeKeys &= database.getSchema().existsIndex(seek.indexName())
-            && database.getSchema().getIndexByName(seek.indexName()).getPropertyNames().size() == seek.propertyNames().length;
+        // null when a concurrent DDL dropped the index since the seeks were planned
+        final List<String> indexKey = SchemaIndexes.findPropertyNames(database.getSchema(), seek.indexName());
+        wholeKeys &= indexKey != null && indexKey.size() == seek.propertyNames().length;
       }
       if (!wholeKeys && !statement.isReadOnly())
         continue;
@@ -1902,9 +1919,10 @@ public class CypherOptimizer {
       // executor has always made that call; both branches below have to make the same one, or the
       // same query treats an unread variable as anonymous on one branch and as edge-carrying on the
       // other depending only on whether the hop happened to land on ExpandAll or ExpandInto (#5691).
+      // readLater() counts every name as read once a clause writes: a segment of such a statement asks what the steps ask (#15799).
       final boolean edgeIsMaterialized = rel.getVariable() != null && !rel.getVariable().isEmpty()
           && (needsEdgeTracking.contains(rel)
-              || (segment != null && segment.readLater().contains(rel.getVariable()))
+              || (segment != null && statement.isReadOnly() && segment.readLater().contains(rel.getVariable()))
               || CypherVariableUsage.isEdgeVariableReferenced(statement, rel.getVariable()));
 
       final boolean anonymousTracked = (rel.getVariable() == null || rel.getVariable().isEmpty()) && needsEdgeTracking.contains(rel);
@@ -2101,8 +2119,7 @@ public class CypherOptimizer {
 
     // A reachability search the view can answer alone walks its adjacency instead of the edge lists (issue #10548)
     if (distinctEndpoints && GAVVarLengthExpand.isAnswerableByView(relationship.getPattern())) {
-      final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database,
-          relationship.getTypes().toArray(new String[0]));
+      final GraphTraversalProvider provider = viewOf(relationship.getTypes().toArray(new String[0]));
       if (provider != null) {
         final double gavCost = CostModel.saturatingAdd(input.getEstimatedCost(), expansionCost * 0.1);
         final GAVVarLengthExpand expand = new GAVVarLengthExpand(input, provider, variables, traversal, gavCost,
@@ -2170,8 +2187,7 @@ public class CypherOptimizer {
     // Check for GAV provider: use CSR-backed expand when edge variable is not captured. A hop that may collide with
     // another one of its clause is walked through a view only when the whole clause binds labels (#8394).
     if (edgeVariable == null && (allowGav || trackedGavView != null)) {
-      final GraphTraversalProvider provider = trackedGavView != null ? trackedGavView :
-          GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+      final GraphTraversalProvider provider = trackedGavView != null ? trackedGavView : viewOf(edgeTypes);
       if (provider != null) {
         // GAV expand: ~10x cheaper (array access vs linked list traversal)
         final double gavCost =
@@ -2260,7 +2276,7 @@ public class CypherOptimizer {
     }
     if (edgeVariable == null && !needsEdgeTracking
         && (sameClausePrecedingRelVars == null || sameClausePrecedingRelVars.isEmpty())) {
-      final GraphTraversalProvider provider = GraphTraversalProviderRegistry.findProvider(database, edgeTypes);
+      final GraphTraversalProvider provider = viewOf(edgeTypes);
       if (provider != null) {
         // GAV expand-into: binary search on CSR arrays, no edge loading
         final double gavCost = input.getEstimatedCost() + inputCardinality * 0.1;
@@ -2280,6 +2296,7 @@ public class CypherOptimizer {
         outputCardinality
     );
     expandInto.setSameClausePrecedingRelVars(sameClausePrecedingRelVars);
+    expandInto.setStatementWrites(!statement.isReadOnly());
     return expandInto;
   }
 
@@ -2382,7 +2399,7 @@ public class CypherOptimizer {
     if (!(chainTop instanceof GAVExpandAll && chainTop.getChild() instanceof GAVExpandAll))
       return false;
     final Set<String> usedVariables = collectDownstreamVariables();
-    usedVariables.addAll(WhereClause.collectVariables(predicate));
+    addVariablesRead(predicate, usedVariables);
     return fusableGAVChain(chainTop, usedVariables, relVarsPerClause) != null;
   }
 
@@ -2614,14 +2631,14 @@ public class CypherOptimizer {
     final FilterOperator topFilter = rootOperator instanceof FilterOperator filter ? filter : null;
     final PhysicalOperator chainTop = topFilter != null ? topFilter.getChild() : rootOperator;
 
-    // Determine which variables need materialization (referenced in WHERE/WITH/RETURN)
+    // Determine which variables need materialization (read by a WHERE of the pattern or by a later clause)
     final Set<String> usedVariables = collectDownstreamVariables();
 
     // A filter that is about to be pushed INTO the chain still has to be evaluated there, so every
     // variable it reads must be materialized. Inline property maps (MATCH (p:Person {id: 0})) become
-    // such a filter and mention no variable that WHERE/WITH/RETURN necessarily names (#5746).
+    // such a filter and mention no variable that a clause necessarily names (#5746).
     if (topFilter != null)
-      usedVariables.addAll(WhereClause.collectVariables(topFilter.getPredicate()));
+      addVariablesRead(topFilter.getPredicate(), usedVariables);
 
     final List<GAVExpandAll> chain = fusableGAVChain(chainTop, usedVariables, relVarsPerClause);
     if (chain == null)
@@ -2708,13 +2725,18 @@ public class CypherOptimizer {
 
   /**
    * The GAVExpandAll hops from {@code chainTop} down that {@link #fuseGAVExpandChain} can fuse, outermost first, or null when
-   * it cannot: fewer than two, more than one provider, a branching chain, a relationship uniqueness the chain cannot enforce
-   * alone, or a variable bound below the chain that something downstream reads.
+   * it cannot: a statement that writes, fewer than two hops, more than one provider, a branching chain, a relationship uniqueness
+   * the chain cannot enforce alone, or a variable bound below the chain that something downstream reads.
    *
    * @param usedVariables the variables read downstream of the chain, the ones of the Filter to push into it included
    */
   private List<GAVExpandAll> fusableGAVChain(final PhysicalOperator chainTop, final Set<String> usedVariables,
       final Map<Integer, Set<String>> relVarsPerClause) {
+    // A clause that writes points the rows it was given at the records it wrote, and the rows of the fused chain are read only:
+    // the hops then run one by one, still through the view
+    if (!statement.isReadOnly())
+      return null;
+
     final List<GAVExpandAll> chain = new ArrayList<>();
     for (PhysicalOperator current = chainTop; current instanceof GAVExpandAll gav; current = gav.getChild())
       chain.add(gav);
@@ -2845,7 +2867,7 @@ public class CypherOptimizer {
 
   /**
    * Marks intermediate GAVExpandAll operators for deferred vertex loading.
-   * A variable is "intermediate" if it is not referenced in any WHERE, WITH, or RETURN expression —
+   * A variable is "intermediate" if no WHERE of the pattern and no later clause reads it -
    * it only serves as a stepping stone for further traversal.
    * Skipping the OLTP vertex load for these variables can save ~2μs per row.
    */
@@ -2862,32 +2884,43 @@ public class CypherOptimizer {
   }
 
   /**
-   * Collects every variable a downstream clause reads: the statement WHERE, each MATCH's own WHERE,
-   * RETURN, and WITH. A variable absent from this set is only a stepping stone for traversal and
-   * never has to be loaded from OLTP.
+   * Collects every variable the plan has to hand on: those the WHERE of its MATCH clauses reads, and those a clause after them may
+   * read. A variable absent from this set is only a stepping stone for traversal: it needs no place in the row.
+   * <p>
+   * What the later clauses read is {@link MatchSegment}'s answer, for the whole statement as for one segment of it: every clause
+   * is asked, and one whose reads cannot be listed (a write, a call, a clause type added later) counts as reading everything, so
+   * that it costs speed and never a binding.
    */
   private Set<String> collectDownstreamVariables() {
     final Set<String> usedVariables = new HashSet<>();
-    // A segment: the WHERE of its own clauses, and what the clauses after it read
+    for (final MatchClause mc : segment != null ? segment.matches() : statement.getMatchClauses())
+      if (mc.hasWhereClause())
+        addVariablesRead(mc.getWhereClause().getConditionExpression(), usedVariables);
     if (segment != null) {
-      for (final MatchClause mc : segment.matches())
-        if (mc.hasWhereClause() && mc.getWhereClause().getConditionExpression() != null)
-          usedVariables.addAll(WhereClause.collectVariables(mc.getWhereClause().getConditionExpression()));
       usedVariables.addAll(segment.readLater());
       return usedVariables;
     }
-    if (statement.getWhereClause() != null && statement.getWhereClause().getConditionExpression() != null)
-      usedVariables.addAll(WhereClause.collectVariables(statement.getWhereClause().getConditionExpression()));
-    for (final MatchClause mc : statement.getMatchClauses())
-      if (mc.hasWhereClause() && mc.getWhereClause().getConditionExpression() != null)
-        usedVariables.addAll(WhereClause.collectVariables(mc.getWhereClause().getConditionExpression()));
-    if (statement.getReturnClause() != null)
-      for (final var item : statement.getReturnClause().getReturnItems())
-        collectExpressionVariables(item.getExpression(), usedVariables);
-    for (final var wc : statement.getWithClauses())
-      for (final var item : wc.getItems())
-        collectExpressionVariables(item.getExpression(), usedVariables);
+    if (statement.getWhereClause() != null)
+      addVariablesRead(statement.getWhereClause().getConditionExpression(), usedVariables);
+    // The optimizer plans every MATCH clause of the statement as one run: a statement with a later run is planned by segments
+    for (final MatchSegment run : MatchSegment.of(statement))
+      usedVariables.addAll(run.readLater());
     return usedVariables;
+  }
+
+  /** Adds the variables {@code condition} may read: every one the rows can bind when what it reads cannot be listed. */
+  private void addVariablesRead(final BooleanExpression condition, final Set<String> names) {
+    if (condition == null)
+      return;
+    names.addAll(WhereClause.collectVariables(condition));
+    final CypherReferencedVariables read = CypherReferencedVariables.of(condition);
+    if (read.isComplete())
+      names.addAll(read.getNames());
+    else if (segment != null) {
+      names.addAll(segment.boundNames());
+      names.addAll(MatchSegment.variablesOf(segment.matches()));
+    } else
+      names.addAll(MatchSegment.variablesOf(statement.getMatchClauses()));
   }
 
   /** Adds the variables read by every FilterOperator in the operator tree. */
@@ -2916,17 +2949,6 @@ public class CypherOptimizer {
     } else if (op instanceof FilterOperator) {
       if (((FilterOperator) op).getChild() != null)
         markDeferredRecursive(((FilterOperator) op).getChild(), usedVariables, false);
-    }
-  }
-
-  private static void collectExpressionVariables(final Expression expr, final Set<String> vars) {
-    final String text = expr.getText();
-    // Extract variable references: "var.prop" → "var", bare "var" → "var"
-    for (final String token : text.split("[^a-zA-Z0-9_.]")) {
-      if (!token.isEmpty()) {
-        final int dot = token.indexOf('.');
-        vars.add(dot >= 0 ? token.substring(0, dot) : token);
-      }
     }
   }
 

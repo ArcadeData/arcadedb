@@ -158,6 +158,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -167,6 +168,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
+import java.util.function.IntSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -197,6 +199,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     ReplicationPayload(final TransactionContext tx, final TransactionContext.TransactionPhase1 phase1, final byte[] walData,
         final Map<Integer, Integer> bucketDeltas) {
       this(tx, phase1, walData, bucketDeltas, Collections.emptyList());
+    }
+  }
+
+  /** A leader commit past its phase 1 (issue #15660): the thread that runs it, and its registration once it has one. */
+  private static final class PreparedCommit {
+    private final    Thread      committer = Thread.currentThread();
+    private volatile LocalCommit registered;
+
+    /** Whether the committed state of this node may still lack what the commit wrote, for want of its publication. */
+    private boolean isUnsettled() {
+      final LocalCommit local = registered;
+      return local == null || !local.isSettled();
     }
   }
 
@@ -236,6 +250,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private final AtomicInteger      commitsPastRecordingSessionGate = new AtomicInteger();
   private final ThreadLocal<int[]> gatedCommitsOfThisThread        = ThreadLocal.withInitial(() -> new int[1]);
+  /**
+   * The leader commits past their phase 1, by their transaction (issue #15660). Added under the database read lock and removed when
+   * the commit ends, so a schema session that holds the write lock sees every commit whose records the committed state may still
+   * lack, see {@link #awaitPublicationOfPreparedCommits}.
+   */
+  private final ConcurrentMap<TransactionContext, PreparedCommit> preparedCommits = new ConcurrentHashMap<>();
   /**
    * The outermost {@code recordFileChanges} sessions of this database whose callback has begun and whose outcome is not settled yet
    * (issue #14576). The change a session makes is in this node's schema from the moment its callback runs, and it is the cluster's
@@ -413,6 +433,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
      * ({@code QuorumNotReachedException} from {@code dispatchAware} on a PENDING or CANCELLED entry, from {@code stop()}
      * draining the queue, or from a send Ratis rejected synchronously) and one it never queued
      * ({@code ReplicationQueueFullException}). A dispatched entry with no answer is a {@code ReplicationDispatchedTimeoutException}.
+     * One more comes from {@code RaftTransactionBroker} (issue #15890): a chunk of a split change with no answer, after which the chunk
+     * that publishes the change was never sent.
      * <p>
      * Since issue #9558 also any other failure of an instalment's submit that is not indeterminate, such as a
      * {@code ReplicatedEntryTooLargeException} from the splitter: it leaves the instalment's pages just as unpublished,
@@ -754,6 +776,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return raft != null && raft.canWriteFixedWidthFloatArrays();
   }
 
+  /** Only once every peer has advertised that it reads the record (issue #12669): the sealed file is shipped to them as it is. */
+  @Override
+  public boolean canWriteDownsampledGranularity() {
+    final RaftHAServer raft = raftHAServer;
+    return raft != null && raft.canWriteDownsampledGranularity();
+  }
+
+  /** Whether a {@code recordFileChanges} session of this database has begun and its outcome is not settled yet. */
+  boolean isSchemaSessionInFlight() {
+    return schemaSessions.inFlight() > 0;
+  }
+
   @Override
   public boolean isReplicated() {
     return true;
@@ -1049,6 +1083,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           final FullTextCorpusDeltas corpusDeltas = FullTextCorpusDeltas.peek(tx);
           final ReplicationPayload prepared = new ReplicationPayload(tx, phase1, walData, bucketDeltas,
               corpusDeltas != null ? corpusDeltas.snapshot() : Collections.emptyList());
+          // Issue #15660: still under the lock, so a schema session that takes the write lock next sees this commit
+          if (leader)
+            preparedCommits.put(tx, new PreparedCommit());
           // Issue #10881: phase 1 checked the write refusal under this lock, and the rest of the commit - quorum, publication,
           // acknowledgement - runs after it is released. Registered here, still under the lock, so a restore that refuses
           // writes and then awaits the commits in flight waits for this one too, instead of swapping its target away after
@@ -1090,6 +1127,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     try {
       replicateAndCommitLocally(payload, leader, leader ? stateMachineOrNull() : null);
     } finally {
+      if (leader)
+        preparedCommits.remove(payload.tx());
       proxied.endCommitInFlight();
     }
   }
@@ -1158,6 +1197,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       rollback();
       throw new TransactionException("Transaction id " + local.walTxId() + " on database '" + getName()
           + "' is already being replicated; this indicates a WAL transaction id collision");
+    }
+    if (local != null) {
+      final PreparedCommit prepared = preparedCommits.get(payload.tx());
+      if (prepared != null)
+        prepared.registered = local;
     }
 
     try {
@@ -3083,12 +3127,112 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * client DDL (retryable) until one can, which is the price of not acknowledging a change nobody else holds.
    * <p>
    * This is the refusal BEFORE the statement runs, so that it changes nothing here. It cannot be the only one, see
-   * {@link #refuseDdlAnsweredFromAnUnpublishedSchema}. The statement is analyzed only while the quarantine stands, so every other
-   * request pays one map read.
+   * {@link #refuseDdlAnsweredFromAnUnpublishedSchema}.
+   * <p>
+   * A session whose entry timed out once dispatched earns no quarantine, since the entry may still commit, and leaves its change
+   * in this node's schema all the same (issue #15257). Until the log tells what became of that entry, a statement here would be
+   * judged against a change the cluster may never hold, so it waits for the outcome first ({@link #awaitUnsettledPublications}),
+   * bounded by the quorum timeout, and is refused, retryable, when the outcome is still unknown then. A committed entry lets it
+   * run as usual, and one the log does not hold has quarantined the database by the time the wait ends, which refuses it.
+   * <p>
+   * The statement is analyzed only while the quarantine stands or such an outcome is pending, so every other request pays one map
+   * read and one volatile read.
    */
   private void refuseDdlWhileASchemaChangeIsUnpublished(final String language, final String query) {
-    if (schemaChangeIsUnpublished() && isLeader() && isDdlOfAClient(language, query))
+    final boolean quarantined = schemaChangeIsUnpublished();
+    if (!quarantined && schemaSessions.unsettledPublications() == 0)
+      return;
+    if (!isLeader() || !isDdlOfAClient(language, query))
+      return;
+    // A command a schema callback issues runs inside a session its statement opened, after that statement waited
+    if (!quarantined && !proxied.getFileManager().isRecordingChangesOnCurrentThread())
+      awaitUnsettledPublications();
+    if (quarantined || schemaChangeIsUnpublished())
       throw unpublishedSchemaChangeRefusal();
+  }
+
+  /**
+   * Records the publication of a schema session that timed out once dispatched (issue #15257), and settles it once the log tells
+   * what became of its entry: committed, it is forgotten, and the change stays as the one the cluster holds; truncated by a
+   * leadership change, or past the point where anything can tell any more, this node holds a change the log does not, and the
+   * database is quarantined like one whose entry was refused, so the resync replaces it with what the cluster holds. Never
+   * throws: it runs in the session's last finally.
+   */
+  private void leaveUnsettled(final ArcadeStateMachine.PendingPublication publication) {
+    try {
+      schemaSessions.leaveUnsettled(publication);
+      LogManager.instance().log(this, Level.WARNING,
+          "The schema change on database '%s' timed out after its entry was dispatched: until the log tells whether it holds the "
+              + "entry, schema statements on this leader wait for it and are refused as retryable (issue #15257)", null, getName());
+      // After it is on record: a settlement that came first would find nothing to remove, and the record would stay for good
+      publication.whenSettled(committed -> settlePublication(publication, committed));
+    } catch (final Throwable t) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Could not follow the outcome of the schema change on database '%s' that timed out once dispatched", t, getName());
+      settlePublication(publication, null);
+    }
+  }
+
+  /** See {@link #leaveUnsettled}. Runs off the apply thread, which settles the publication. */
+  private void settlePublication(final ArcadeStateMachine.PendingPublication publication, final Boolean committed) {
+    try {
+      final ArcadeStateMachine stateMachine = stateMachineOrNull();
+      if (stateMachine != null)
+        stateMachine.forgetPublication(publication);
+      if (Boolean.TRUE.equals(committed))
+        LogManager.instance().log(this, Level.INFO,
+            "The schema change on database '%s' that timed out once dispatched was committed by the log: schema statements on "
+                + "this leader are answered again (issue #15257)", null, getName());
+      else if (proxied.isOpen())
+        quarantineUnpublishedChange("schema change", new ReplicationException(committed == null ?
+            "the entry publishing the schema change timed out once dispatched, and nothing can tell any more whether the log "
+                + "holds it (issue #15257)" :
+            "the entry publishing the schema change timed out once dispatched and was then truncated by a leadership change "
+                + "(issue #15257)"), false);
+    } catch (final Throwable t) {
+      LogManager.instance().log(this, Level.SEVERE,
+          "Could not settle the outcome of the schema change on database '%s' that timed out once dispatched", t, getName());
+    } finally {
+      // After the quarantine: a statement the settlement wakes finds it
+      schemaSessions.settle(publication);
+    }
+  }
+
+  /**
+   * Waits, up to the quorum timeout, for the publications of the schema sessions that timed out once dispatched to settle (issue
+   * #15257), and refuses the statement, retryable, when they outlast the wait. A publication registered with a state machine an
+   * in-place restart has replaced since is settled by nothing any more: it is abandoned first, which quarantines the database.
+   */
+  private void awaitUnsettledPublications() {
+    final ArcadeStateMachine stateMachine = stateMachineOrNull();
+    if (stateMachine != null)
+      for (final Object pending : schemaSessions.unsettledPublicationList())
+        if (pending instanceof ArcadeStateMachine.PendingPublication publication && !publication.isSettled()
+            && !stateMachine.expectsPublication(publication))
+          publication.abandon();
+
+    final long started = System.nanoTime();
+    final boolean settled = schemaSessions.awaitPublicationsSettled(quorumTimeoutOrZero());
+    final long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+    if (settled) {
+      HALog.log(this, HALog.DETAILED,
+          "A DDL statement on database '%s' waited %dms for the outcome of a schema change that timed out once dispatched",
+          getName(), waitedMs);
+      return;
+    }
+    HALog.log(this, HALog.BASIC,
+        "A DDL statement on database '%s' waited %dms for the outcome of a schema change that timed out once dispatched and gave "
+            + "up; refusing it as retryable, since nothing says yet whether the cluster holds that change", getName(), waitedMs);
+    throw unsettledSchemaChangeRefusal();
+  }
+
+  /**
+   * Whether {@code failure} leaves the publishing entry of a schema session dispatched with its outcome unknown (issue #15257): a
+   * {@link ReplicationDispatchedTimeoutException}, and not a {@link MajorityCommittedAllFailedException}, whose entry is committed.
+   */
+  // @VisibleForTesting
+  static boolean isUnknownPublishOutcome(final Throwable failure) {
+    return causeChainContains(failure, ReplicationDispatchedTimeoutException.class) && !isCommittedPublishFailure(failure);
   }
 
   /**
@@ -3115,6 +3259,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * publishing after it started ({@link SchemaSessionTracker#endedUnpublished}, read before it runs): a session whose entry timed out
    * once dispatched earns no quarantine, since the entry may still commit, and a resync can lift a quarantine before it is read
    * here. A concurrent session that failed for its own reasons costs a statement a retry, which only a failing schema change pays.
+   * A statement that starts after such a session ended is held off before it runs instead, until the log tells what became of the
+   * entry ({@link #refuseDdlWhileASchemaChangeIsUnpublished}, issue #15257).
    * <p>
    * A wait that ends without the session settling (the timeout, an interrupt) establishes nothing, and the statement is refused, retryable,
    * as well: a session can take several quorum timeouts to learn what became of its entry and to quarantine, so answering then would be
@@ -3277,6 +3423,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   // @VisibleForTesting
   int schemaSessionsInFlight() {
     return schemaSessions.inFlight();
+  }
+
+  /** The publications of schema sessions that timed out once dispatched and are not settled yet (issue #15257, for the tests). */
+  // @VisibleForTesting
+  int unsettledSchemaPublications() {
+    return schemaSessions.unsettledPublications();
   }
 
   /**
@@ -3603,6 +3755,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     boolean sessionMarked = false;
     // The ticket of this session once its callback runs (issue #14576), zero until then: see SchemaSessionTracker
     final long[] schemaSessionTicket = { 0L };
+    // The publication of this session when its entry was dispatched and its outcome is unknown (issue #15257), see leaveUnsettled
+    ArcadeStateMachine.PendingPublication unsettledPublication = null;
 
     try {
       // Before the callback allocates a single file id (issue #9547): see bindSchemaSessionToTerm. The wait for
@@ -3625,6 +3779,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
       // Issue #12098: the commits that passed the gate before this session opened end first, while no writer is queued ahead
       // of the shared lock they re-enter to conclude. Their entries then apply ahead of the exclusive window below, too.
+      // Issue #15660: refused, retryably and with nothing changed, when they do not
       awaitCommitsPastRecordingSessionGate();
 
       // Inside the try so a refusal to start (entries still in flight) unwinds through the finally like any failure.
@@ -3633,7 +3788,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // refusal, and the entry that makes the change durable is shipped below, after the lock is released. Registered from
       // inside the lock, so a restore claiming the database waits for this session to publish rather than swapping its
       // target away under a schema change the caller is about to be told succeeded. Ended in the finally below.
+      final ArcadeStateMachine drainedOn = exclusiveOn;
       final RET result = proxied.recordFileChanges(() -> {
+        // Issue #15660: asked under the write lock, which no commit can pass its phase 1 against, and before anything changes
+        awaitPublicationOfPreparedCommits(drainedOn);
         // Issue #14576: from here the change can be seen by a statement of another client, which then waits for this ticket.
         // Settled in the last finally below, after the quarantine this session may earn. Taken under the write lock, so a
         // statement waiting for it never waits for a session that still needs a lock
@@ -3707,12 +3865,29 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         // once the session is wound down (issue #9555 for a refusal, #9558 for an entry too large to split or a broker
         // that is gone). A ReplicationDispatchedTimeoutException is left alone there: that entry may still commit.
         final RaftHAServer raft = requireRaftServer();
+        // Issue #15257: the publication the log settles for this session, registered BEFORE the entry is dispatched so an apply
+        // that races a timeout is not missed (the mechanism of issue #11240). Forgotten once the entry is accepted or refused;
+        // one whose outcome stays unknown is left behind instead, see leaveUnsettled
+        final ArcadeStateMachine publicationStateMachine = stateMachineOrNull();
+        final ArcadeStateMachine.PendingPublication publication = publicationStateMachine != null ?
+            publicationStateMachine.expectPublication(getName(), sessionTerm) : null;
+        if (publication != null) {
+          if (schemaDelta != null)
+            publication.identify(schemaDelta);
+          else
+            publication.identify(serializedSchema);
+        }
         try {
           RaftHAServer.requireTransactionBroker(raft).replicateSchema(getName(), serializedSchema, addFiles, removeFiles,
               walEntries, bucketDeltas, Collections.emptyList(), Collections.emptyList(), schemaDelta, renameFiles,
               () -> instalmentState.delivered = true);
         } catch (final RuntimeException e) {
+          if (publication != null && isUnknownPublishOutcome(e))
+            unsettledPublication = publication;
           throw refusedBeforePublishing(instalmentState, e);
+        } finally {
+          if (publication != null && unsettledPublication != publication)
+            publicationStateMachine.forgetPublication(publication);
         }
         // Set HERE, not after the logging below: the change is published the moment that call returns, and a
         // diagnostic that threw would otherwise send the finally block into retireAbandonedInstalments to report a
@@ -3838,6 +4013,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             if (sessionInFlight[0])
               proxied.endCommitInFlight();
           } finally {
+            // Before the ticket ends: no statement may find this session settled and its unknown outcome not on record (issue
+            // #15257)
+            if (unsettledPublication != null)
+              leaveUnsettled(unsettledPublication);
             // After the quarantine above: a DDL that waits for this ticket then finds the quarantine (issue #14576)
             if (schemaSessionTicket[0] != 0L)
               schemaSessions.end(schemaSessionTicket[0], published);
@@ -3853,7 +4032,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * leader that dies in between keeps a file that lacks a change the log commits, and the replay after its restart takes the entry
    * for one this copy already applied. Writing the file before publishing would write it once per DDL instead of once per
    * transaction, so the marker stays instead while the schema is unsaved, and the save that writes it removes it: a crash in
-   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more.
+   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more,
+   * but only once it is on disk: its write is best effort, and until it took the marker is all a restart has to read, whether
+   * the schema is saved or not (issue #15900).
    */
   private boolean isSchemaSessionMarkerStillOwed() {
     final LocalSchema schema = embeddedSchemaOrNull();
@@ -3862,10 +4043,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   private boolean isSchemaSessionMarkerStillOwed(final LocalSchema schema) {
-    if (!schema.isDirty())
-      return false;
     final ArcadeStateMachine stateMachine = stateMachineOrNull();
-    return stateMachine == null || stateMachine.quarantineCause(getName()) == null;
+    if (stateMachine != null && stateMachine.quarantineCause(getName()) != null)
+      return !stateMachine.appliedIndexes.isQuarantineOnDisk(getName());
+    return schema.isDirty();
   }
 
   /** The schema of the proxied database, or {@code null} when it is closed. */
@@ -4216,10 +4397,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // operation's pages over versions the followers have been told are taken, the corruption the window exists to
       // prevent. Failing is the safe answer, and a retryable one - the entries apply or expire and the caller asks again.
       stateMachine.endLeaderExclusive(getName());
-      throw new NeedRetryException("Database '" + getName() + "' still has replicated transactions in flight on the "
-          + "leader, so a schema change, drop or install cannot start safely right now. Please retry");
+      throw entriesInFlightRefusal();
     }
     return stateMachine;
+  }
+
+  private NeedRetryException entriesInFlightRefusal() {
+    return new NeedRetryException("Database '" + getName() + "' still has replicated transactions in flight on the "
+        + "leader, so a schema change, drop or install cannot start safely right now. Please retry");
   }
 
   private void endLeaderExclusive(final ArcadeStateMachine stateMachine) {
@@ -5379,28 +5564,76 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * the concluding commit cannot re-enter the shared lock behind the queued writer, the writer waits for the commits inside
    * phase 1, and those wait under the shared lock for the concluding commit's file locks, until {@code commitLockTimeout}
    * fails them. No commit passes the gate while the session is open, so the count only goes down; the commits of this very
-   * thread (a schema change run from inside a commit) are not waited for. Bounded by the quorum timeout, after which the
-   * session goes on as it did before.
+   * thread (a schema change run from inside a commit) are not waited for.
+   * <p>
+   * Bounded by the quorum timeout, after which the schema change is refused, retryably (issue #15660). It used to go on: a commit
+   * past its phase 1 has already asked which indexes and views were registered since it began, and what the schema change scans
+   * lacks its records until they are published, so the new index missed their entries (a UNIQUE one then accepted a duplicate) and
+   * the new view their rows, and nothing said so.
+   * <p>
+   * A caller that already holds the database write lock ({@code TypeBuilder.create}) does not wait here: a commit counted at the
+   * gate needs the read lock to end, so the wait could only run out. Under that lock no commit is inside phase 1, and
+   * {@link #awaitPublicationOfPreparedCommits} waits for those past it, which are published without any lock.
    */
   private void awaitCommitsPastRecordingSessionGate() {
+    if (proxied.isWriteLockedByCurrentThread())
+      return;
     final int own = gatedCommitsOfThisThread.get()[0];
     if (commitsPastRecordingSessionGate.get() <= own)
       return;
+    awaitCommitsOrRefuseSchemaChange(() -> Math.max(0, commitsPastRecordingSessionGate.get() - own));
+  }
+
+  /**
+   * Waits, holding the database write lock and before the schema change touches anything, until the committed state of this node has
+   * the records of every leader commit past its phase 1 (issue #15660). {@link #awaitCommitsPastRecordingSessionGate} normally
+   * leaves none. It leaves some to a caller that held the write lock already, and to a commit that gave up waiting at the gate for
+   * this very session and passed its phase 1 before the write lock was taken.
+   * <p>
+   * What is waited for is the publication of the pages, not the end of the commit: the apply thread publishes them without a
+   * database lock, while the committing thread needs the read lock to end. A commit that was withdrawn is not waited for: if the
+   * log has accepted its entry, its pages are still reserved, which is the second wait here, and if it has not, the leader refuses it
+   * from now on (see {@link ArcadeStateMachine#startTransaction}).
+   */
+  private void awaitPublicationOfPreparedCommits(final ArcadeStateMachine exclusiveOn) {
+    if (unsettledCommitsOfOtherThreads() > 0)
+      awaitCommitsOrRefuseSchemaChange(this::unsettledCommitsOfOtherThreads);
+    if (exclusiveOn != null && !exclusiveOn.awaitAcceptedEntriesApplied(getName(), RaftHAServer.CLIENT_REQUEST_TIMEOUT_MS))
+      throw entriesInFlightRefusal();
+  }
+
+  private int unsettledCommitsOfOtherThreads() {
+    if (preparedCommits.isEmpty())
+      return 0;
+    final Thread current = Thread.currentThread();
+    int unsettled = 0;
+    for (final PreparedCommit commit : preparedCommits.values())
+      if (commit.committer != current && commit.isUnsettled())
+        ++unsettled;
+    return unsettled;
+  }
+
+  /** Waits for {@code pending} to reach zero, at most the quorum timeout, or refuses the schema change with a retryable error. */
+  private void awaitCommitsOrRefuseSchemaChange(final IntSupplier pending) {
     final long started = System.currentTimeMillis();
     final long deadline = started + server.getConfiguration().getValueAsLong(GlobalConfiguration.HA_QUORUM_TIMEOUT);
-    while (commitsPastRecordingSessionGate.get() > own) {
-      if (System.currentTimeMillis() >= deadline) {
-        HALog.log(this, HALog.BASIC,
-            "Schema change on database '%s' waited %dms for %d commit(s) already past the recording-session gate and gave up; "
-                + "proceeding", getName(), System.currentTimeMillis() - started, commitsPastRecordingSessionGate.get() - own);
-        return;
-      }
-      try {
-        Thread.sleep(1);
-      } catch (final InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        return;
-      }
+    int left;
+    while ((left = pending.getAsInt()) > 0) {
+      boolean interrupted = false;
+      if (System.currentTimeMillis() < deadline)
+        try {
+          Thread.sleep(1);
+          continue;
+        } catch (final InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          interrupted = true;
+        }
+      final long waited = System.currentTimeMillis() - started;
+      HALog.log(this, HALog.BASIC, "Schema change on database '%s' refused: %d commit(s) still in progress after %dms%s", getName(),
+          left, waited, interrupted ? " (interrupted)" : "");
+      throw new NeedRetryException("Database '" + getName() + "' still has " + left + " transaction(s) being committed on the leader "
+          + (interrupted ? "and the wait for them was interrupted" : "after waiting " + waited + " ms for them")
+          + ", so a schema change could miss their records. Nothing was changed. Please retry");
     }
   }
 
@@ -6114,6 +6347,30 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return raftHAServer != null && raftHAServer.isLeader();
   }
 
+  /**
+   * The term is read on both sides of the role (issue #14339): the role and the term are two reads of the division, and a term that
+   * did not move while this node was seen leading is a term it led in. Leading again after an election is another term, so a caller
+   * holding the earlier one sees the difference.
+   */
+  @Override
+  public long getLeadershipTerm() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return -1L;
+    final long term = raft.getCurrentTerm();
+    if (term < 0 || !raft.isLeader() || raft.getCurrentTerm() != term)
+      return -1L;
+    return term;
+  }
+
+  /** On the leader, queues the run that creates them (issue #14339); nothing on a node that does not lead. */
+  @Override
+  public void pendingIndexRebuildsLeftByATruncate() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft != null)
+      raft.recoverPendingIndexRebuildsOfOpenedDatabase(proxied.getName(), proxied);
+  }
+
   @Override
   public String getLeaderHttpAddress() {
     return raftHAServer != null ? raftHAServer.getLeaderHttpAddress() : null;
@@ -6498,9 +6755,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
     // truststore problem (PR #7554 review).
+    // The name as one segment of the path (issue #15630): as it is, a name with a space made a URL no request can be built
+    // from, and one with a '#', a ';' or a '%' had the leader apply the write to another database.
     final String leaderUrl = (leaderHttpsAddress != null
         ? "https://" + leaderHttpsAddress
-        : "http://" + leaderHttpAddress) + "/api/v1/command/" + getName();
+        : "http://" + leaderHttpAddress) + "/api/v1/command/" + PeerRequest.pathSegment(getName());
 
     // Captured once, ahead of the deadline that depends on it, so the headroom below and the catch blocks further
     // down both use the connect timeout THIS forward actually dials with, not necessarily this instance's own

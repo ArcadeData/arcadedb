@@ -41,6 +41,7 @@ import org.locationtech.spatial4j.shape.Circle;
 import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
+import org.locationtech.spatial4j.shape.ShapeCollection;
 import org.locationtech.spatial4j.shape.SpatialRelation;
 import org.locationtech.spatial4j.shape.jts.JtsGeometry;
 import org.locationtech.spatial4j.shape.jts.JtsShapeFactory;
@@ -323,9 +324,9 @@ public class GeoUtils {
     if (a.relate(b).intersects())
       return 0.0;
 
-    final JtsShapeFactory shapeFactory = SPATIAL_CONTEXT.getShapeFactory();
-    final Geometry ga = shapeFactory.getGeometryFrom(a);
-    final Geometry gb = shapeFactory.getGeometryFrom(b);
+    // a GEOMETRYCOLLECTION of mixed members is a ShapeCollection, which getGeometryFrom refuses (issue #15440)
+    final Geometry ga = shapeToJts(a, true);
+    final Geometry gb = shapeToJts(b, true);
     double min = Double.MAX_VALUE;
     for (int shift = -360; shift <= 360; shift += 360) {
       final Geometry moved = shift == 0 ? gb : AffineTransformation.translationInstance(shift, 0).transform(gb);
@@ -381,26 +382,18 @@ public class GeoUtils {
    * Parse a WKT string or Shape into a JTS Geometry for advanced operations (buffer, envelope, etc.).
    * Returns null if the value is null.
    * <p>
-   * When the input is a {@link JtsGeometry}, the underlying JTS geometry is returned directly to
-   * avoid lossy WKT round-trips. A {@link Rectangle}, and Spatial4j's {@code ENVELOPE} text (which the JTS WKT reader
-   * does not understand), are converted by {@link #rectangleToJts}.
+   * A {@link Shape} is converted as it is by {@link #shapeToJts}, with no WKT round-trip. A WKT text is read by the JTS
+   * reader, but for Spatial4j's {@code ENVELOPE} text (which the JTS WKT reader does not understand), converted by
+   * {@link #rectangleToJts}, also as a member of a GEOMETRYCOLLECTION.
    * </p>
    */
   public static Geometry parseJtsGeometry(final Object value) {
     if (value == null)
       return null;
-    // Fast path: JtsGeometry wraps the JTS Geometry directly — no WKT round-trip needed
-    if (value instanceof JtsGeometry jtsShape)
-      return jtsShape.getGeom();
-    // A Rectangle (bounding box shape) is converted as it is: written as WKT it would be ENVELOPE, which JTS cannot read
-    if (value instanceof Rectangle rect)
-      return rectangleToJts(rect);
-    final String wkt;
     if (value instanceof Shape shape)
-      wkt = toWKT(shape);
-    else
-      wkt = value.toString().trim();
-    if (wkt == null || wkt.isEmpty())
+      return shapeToJts(shape, false);
+    final String wkt = value.toString().trim();
+    if (wkt.isEmpty())
       return null;
     // Spatial4j's ENVELOPE (minX, maxX, maxY, minY), which JTS cannot read: read as the Rectangle it is
     if (wkt.startsWith("ENVELOPE")) {
@@ -410,7 +403,59 @@ public class GeoUtils {
     }
     try {
       return WKT_READER.get().read(wkt);
-    } catch (ParseException e) {
+    } catch (final ParseException e) {
+      // an ENVELOPE member of a GEOMETRYCOLLECTION, which only Spatial4j reads: converted as the collection it is
+      final Shape shape = parseShapeOrNull(wkt);
+      if (shape instanceof ShapeCollection<?>)
+        return shapeToJts(shape, false);
+      throw new IllegalArgumentException("Cannot parse JTS geometry from WKT: " + wkt, e);
+    }
+  }
+
+  private static Shape parseShapeOrNull(final String wkt) {
+    try {
+      return parseGeometry(wkt);
+    } catch (final IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /**
+   * The JTS geometry of a Spatial4j shape, converted as it is: a {@link JtsGeometry} is the geometry it wraps, a
+   * {@link Point} the JTS point of its coordinates, a {@link Rectangle} goes through {@link #rectangleToJts}, and a
+   * {@link ShapeCollection} (what Spatial4j makes of a GEOMETRYCOLLECTION of mixed members) is the GEOMETRYCOLLECTION of
+   * its members, each converted the same way. Written as WKT, a rectangle is {@code ENVELOPE}, which the JTS reader cannot
+   * read, so a collection holding an axis-aligned box was refused (issue #15440); and the Spatial4j WKT writer keeps 6
+   * decimals, so a point read back from it had moved.
+   * <p>
+   * Any other shape (a circle, a buffered line) has no exact JTS form: with {@code approximate} it is the polygon
+   * {@link JtsShapeFactory#getGeometryFrom} approximates it with, which throws for a shape it has none for; without, it is
+   * read back from its WKT, which the JTS reader refuses.
+   */
+  static Geometry shapeToJts(final Shape shape, final boolean approximate) {
+    if (shape instanceof JtsGeometry jtsShape)
+      return jtsShape.getGeom();
+    if (shape instanceof Rectangle rect)
+      return rectangleToJts(rect);
+    if (shape instanceof Point point)
+      return point.isEmpty() ?
+          SPATIAL_CONTEXT.getGeometryFactory().createPoint() :
+          SPATIAL_CONTEXT.getShapeFactory().getGeometryFrom(point);
+    if (shape instanceof ShapeCollection<?> collection) {
+      final Geometry[] members = new Geometry[collection.size()];
+      for (int i = 0; i < members.length; i++)
+        members[i] = shapeToJts(collection.get(i), approximate);
+      return SPATIAL_CONTEXT.getGeometryFactory().createGeometryCollection(members);
+    }
+    if (approximate)
+      return SPATIAL_CONTEXT.getShapeFactory().getGeometryFrom(shape);
+    return readJts(toWKT(shape));
+  }
+
+  private static Geometry readJts(final String wkt) {
+    try {
+      return WKT_READER.get().read(wkt);
+    } catch (final ParseException e) {
       throw new IllegalArgumentException("Cannot parse JTS geometry from WKT: " + wkt, e);
     }
   }

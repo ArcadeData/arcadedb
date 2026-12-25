@@ -84,6 +84,8 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
   /** A hang detector, never a latency bound: every wait below ends on an event. */
   private static final Duration HANG       = Duration.ofSeconds(60);
   private static final int      RECORDS    = 800;
+  /** Enough for ten pages in each bucket index: an automatic compaction is due. */
+  private static final int      DUE        = 6_000;
   private static final int      PAGE_SIZE  = 2_048;
   private static final int      DIMENSIONS = 16;
 
@@ -165,7 +167,7 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
       final int pages = compacted.getTotalPages();
       // The held write waits until the round is over, or waits for that very write
       giveUpARoundWithALateWrite(bucketIndex, compacted, pages,
-          (compactor, flushThread) -> compactor.getState() == Thread.State.TERMINATED || flushThread.isACycleWaitedFor());
+          (compactor, flushThread) -> compactor.getState() == Thread.State.TERMINATED || flushThread.isABatchWaitedFor(database));
       assertThat(compacted.getTotalPages()).as("the page count of the compacted file").isEqualTo(pages);
     });
 
@@ -246,19 +248,83 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(kept.countEntries()).isEqualTo(RECORDS);
   }
 
-  /** A retry the workers have no room for is kept, and scheduled again when the next exclusive lock is released. */
+  /** A retry the workers have no room for is kept, and scheduled again once a worker has nothing to do. */
   @Test
   void aRetryTheWorkersHaveNoRoomForIsKept() throws Exception {
-    // One worker with a queue of two, from the executor the reopened database creates
-    GlobalConfiguration.ASYNC_WORKER_THREADS.setValue(1);
-    GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE.setValue(2);
-    reopenDatabase();
+    reopenWithOneWorker();
     createIndexed("Kept");
     database.transaction(() -> insert("Kept", 0, RECORDS));
     final TypeIndex kept = index("Kept[id]");
     final List<String> oldFiles = filesOf(kept);
-    final DatabaseAsyncExecutorImpl async = (DatabaseAsyncExecutorImpl) database.async();
 
+    whileTheWorkerHasNoRoom(() -> {
+      for (final IndexInternal bucketIndex : kept.getIndexesOnBuckets())
+        local().retryCompaction(bucketIndex);
+      assertThat(filesOf(kept)).as("nothing was compacted while the queue was full").isEqualTo(oldFiles);
+    });
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(RECORDS);
+  }
+
+  /** The commit that makes a compaction due can be the last one: it is not left to the next (issue #15871). */
+  @Test
+  void aCompactionACommitFoundNoRoomForRunsOnceTheWorkerIsIdle() throws Exception {
+    reopenWithOneWorker();
+    createIndexed("Kept");
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+
+    whileTheWorkerHasNoRoom(() -> {
+      database.transaction(() -> insert("Kept", 0, DUE));
+      assertThat(filesOf(kept)).as("nothing was compacted while the queue was full").isEqualTo(oldFiles);
+    });
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(DUE);
+  }
+
+  /** As above, for a commit made while a backup suspends the page flushing. */
+  @Test
+  void aCompactionACommitFoundTheFlushSuspendedForRunsOnceItIsResumed() throws Exception {
+    createIndexed("Kept");
+    final TypeIndex kept = index("Kept[id]");
+    final List<String> oldFiles = filesOf(kept);
+    final DatabaseInternal db = (DatabaseInternal) database;
+
+    db.getPageManager().suspendFlushAndExecute(db, () -> {
+      database.transaction(() -> insert("Kept", 0, DUE));
+      assertThat(filesOf(kept)).as("nothing was compacted while the flush was suspended").isEqualTo(oldFiles);
+    });
+
+    awaitCompacted(kept, oldFiles);
+    assertThat(kept.countEntries()).isEqualTo(DUE);
+  }
+
+  /** A compaction scheduled before a backup and run during it kept its reservation: the index was never compacted again. */
+  @Test
+  void aCompactionThatMeetsASuspendedFlushGivesItsReservationBack() throws Exception {
+    createIndexed("Kept");
+    database.transaction(() -> insert("Kept", 0, RECORDS));
+    final LSMTreeIndex bucketIndex = (LSMTreeIndex) index("Kept[id]").getIndexesOnBuckets()[0];
+    final DatabaseInternal db = (DatabaseInternal) database;
+    assertThat(bucketIndex.scheduleCompaction()).isTrue();
+
+    db.getPageManager().suspendFlushAndExecute(db, () -> assertThat(bucketIndex.compact()).isFalse());
+
+    assertThat(bucketIndex.scheduleCompaction()).as("the index can be scheduled again").isTrue();
+    assertThat(bucketIndex.compact()).isTrue();
+  }
+
+  /** One worker with a queue of two, from the executor the reopened database creates. */
+  private void reopenWithOneWorker() {
+    GlobalConfiguration.ASYNC_WORKER_THREADS.setValue(1);
+    GlobalConfiguration.ASYNC_OPERATIONS_QUEUE_SIZE.setValue(2);
+    reopenDatabase();
+  }
+
+  private void whileTheWorkerHasNoRoom(final ThrowingRunnable body) throws Exception {
+    final DatabaseAsyncExecutorImpl async = (DatabaseAsyncExecutorImpl) database.async();
     final CountDownLatch wedged = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
     try {
@@ -280,18 +346,10 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
         ++queued;
       assertThat(queued).as("the queue of the only worker is full").isPositive();
 
-      for (final IndexInternal bucketIndex : kept.getIndexesOnBuckets())
-        local().retryCompaction(bucketIndex);
+      body.run();
     } finally {
       release.countDown();
     }
-    assertThat(async.waitCompletion(HANG.toMillis())).isTrue();
-    assertThat(filesOf(kept)).as("nothing was compacted while the queue was full").isEqualTo(oldFiles);
-
-    local().executeInWriteLock(() -> null);
-
-    awaitCompacted(kept, oldFiles);
-    assertThat(kept.countEntries()).isEqualTo(RECORDS);
   }
 
   @Test
@@ -569,6 +627,51 @@ class CompactionDuringSchemaChangeTest extends TestHelper {
     assertThat(join(drop.get())).isTrue();
     assertThat(database.getSchema().existsType("Doomed")).isFalse();
     assertThat(typesInTheSchemaFile()).doesNotContain("Doomed");
+  }
+
+  /**
+   * A failure right after a frame claimed its ownership (an OutOfMemoryError, a StackOverflowError) ends the frame as a failure inside its
+   * callback does: it used to leave the frame owned by a thread no longer in it, so a schema change of another thread waited for it
+   * forever, and every later change of the same thread took itself for a nested one that never saves.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aFailureRightAfterAFrameClaimedItsOwnershipStillEndsTheFrame(final boolean locks) throws Exception {
+    if (!locks) {
+      GlobalConfiguration.BACKUP_ENABLED.setValue(false);
+      reopenDatabase();
+    }
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    final AtomicBoolean fired = new AtomicBoolean();
+    FailPoints.arm(FailPoints.SCHEMA_FRAME_AFTER_CLAIM, point -> {
+      if (fired.compareAndSet(false, true))
+        throw new FailPoints.FailPointException(point);
+    });
+    assertThatThrownBy(() -> database.getSchema().createDocumentType("Failed")).hasStackTraceContaining(
+        FailPoints.SCHEMA_FRAME_AFTER_CLAIM);
+    FailPoints.disarm(FailPoints.SCHEMA_FRAME_AFTER_CLAIM);
+
+    assertThat(schema.isChangeOpen()).as("the frame that failed is not open any more").isFalse();
+    assertThat(database.getSchema().existsType("Failed")).isFalse();
+
+    // A schema change of another thread does not wait for the frame that failed
+    assertThat(join(start(() -> {
+      database.getSchema().createDocumentType("OfAnotherThread");
+      database.getSchema().dropType("OfAnotherThread");
+      return true;
+    }))).isTrue();
+
+    // A change of this thread is an outermost frame again: it saves, and the files of its drop are deleted, none left queued
+    database.getSchema().createDocumentType("Later");
+    final List<File> laterFiles = new ArrayList<>();
+    for (final Bucket bucket : database.getSchema().getType("Later").getBuckets(false))
+      laterFiles.add(((LocalBucket) bucket).getOSFile());
+    assertThat(typesInTheSchemaFile()).contains("Later");
+    database.getSchema().dropType("Later");
+    assertThat(typesInTheSchemaFile()).doesNotContain("Later", "OfAnotherThread", "Failed");
+    assertThat(laterFiles).isNotEmpty().noneMatch(File::exists);
+    assertThat(((DatabaseInternal) database).getFileManager().hasPendingDrops()).as("no deferred drop left").isFalse();
+    assertThat(schema.isDirty()).isFalse();
   }
 
   @Test

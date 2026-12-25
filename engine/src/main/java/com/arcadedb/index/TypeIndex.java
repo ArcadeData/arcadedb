@@ -236,11 +236,18 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * <p>
    * Costs memory proportional to the entries of the prefix, one RID each: meant for a reader that needs every match anyway (a
    * MERGE holds them all to decide whether to create). A reader that can stop early streams {@link #range} instead.
+   * <p>
+   * A DOUBLE or FLOAT value of a DECIMAL column reads the keys around it, since it is equal to every decimal that narrows to it (issue
+   * #15849): the entries are then a superset, and the caller compares the records. {@code prefix} can be a whole key for that.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
     final long changesBefore = changesBeforeQuery();
+    final Type[] keyTypes = getKeyTypes();
+    final boolean widened = FloatingKeyBound.hasLossyDecimal(keyTypes, prefix);
+    final Object[] from = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, false) : prefix;
+    final Object[] to = widened ? FloatingKeyBound.widenedDecimals(keyTypes, prefix, true) : prefix;
     final List<IndexCursorEntry> entries = new ArrayList<>();
-    try (final IndexCursor cursor = range(true, prefix, true, prefix, true)) {
+    try (final IndexCursor cursor = range(true, from, true, to, true)) {
       while (cursor.hasNext()) {
         final Identifiable entry = cursor.next();
         if (entry != null)

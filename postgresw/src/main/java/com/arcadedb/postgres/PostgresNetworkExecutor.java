@@ -92,6 +92,7 @@ import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAReplicatedDatabase;
 import com.arcadedb.server.monitor.QueryProfile;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
@@ -598,11 +599,11 @@ public class PostgresNetworkExecutor extends Thread {
               switch (type) {
               case 'P' -> parseCommand(length);
               case 'B' -> bindCommand(length);
-              case 'E' -> executeCommand();
-              case 'Q' -> queryCommand();
+              case 'E' -> executeCommand(length);
+              case 'Q' -> queryCommand(length);
               case 'S' -> syncCommand();
-              case 'D' -> describeCommand();
-              case 'C' -> closeCommand();
+              case 'D' -> describeCommand(length);
+              case 'C' -> closeCommand(length);
               case 'H' -> flushCommand();
               // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
               // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
@@ -737,9 +738,15 @@ public class PostgresNetworkExecutor extends Thread {
     channel.flush();
   }
 
-  private void closeCommand() throws IOException {
+  private void closeCommand(final long messageBodyLength) throws IOException {
+    if (messageBodyLength < 1) {
+      refuseMessageAndClose("close message is shorter than its contents");
+      return;
+    }
     final byte closeType = channel.readByte();
-    final String prepStatementOrPortal = readString();
+    final String prepStatementOrPortal = readLastString(messageBodyLength - 1, "close");
+    if (prepStatementOrPortal == null)
+      return;
 
     if (skipUntilSync)
       return;
@@ -762,9 +769,15 @@ public class PostgresNetworkExecutor extends Thread {
     writeMessage("close complete", null, '3', 4);
   }
 
-  private void describeCommand() throws IOException {
+  private void describeCommand(final long messageBodyLength) throws IOException {
+    if (messageBodyLength < 1) {
+      refuseMessageAndClose("describe message is shorter than its contents");
+      return;
+    }
     final byte type = channel.readByte();
-    final String portalName = readString();
+    final String portalName = readLastString(messageBodyLength - 1, "describe");
+    if (portalName == null)
+      return;
 
     if (DEBUG)
       LogManager.instance()
@@ -862,18 +875,14 @@ public class PostgresNetworkExecutor extends Thread {
             portal.rowsDescribed = true;
             rememberDescribedLayout(portal);
           }
-        } catch (final CommandParsingException e) {
+        } catch (final PostgresProtocolException e) {
+          throw e;
+        } catch (final Exception e) {
           // The one reply Describe is owed is an ErrorResponse here; the client discards everything up to its
           // Sync, exactly as after a failed Execute. Without it the refusal (or any other failure of the query)
           // reached the server log only and the client waited for a RowDescription that never came.
           setExtendedProtocolError();
-          writeError(ERROR_SEVERITY.ERROR,
-          clientMessage("Syntax error on executing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e), sqlStateFor(e));
-        } catch (final PostgresProtocolException e) {
-          throw e;
-        } catch (final Exception e) {
-          setExtendedProtocolError();
-          writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
+          writeError(ERROR_SEVERITY.ERROR, statementErrorMessage("executing", e, portal.language, portal.query), sqlStateFor(e));
         } finally {
           CommandTimeoutOverride.clear();
         }
@@ -1148,13 +1157,16 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
-  private void executeCommand() {
+  private void executeCommand(final long messageBodyLength) {
     final QueryProfile profile = new QueryProfile();
     QueryProfile.pushCurrent(profile);
     PostgresPortal portal = null;
     try {
       final long deserStart = System.nanoTime();
-      final String portalName = readString();
+      // The name is held to the message as every other field is (issue #15572): the row limit takes the last 4 bytes
+      final String portalName = readLastString(messageBodyLength - 4, "execute");
+      if (portalName == null)
+        return;
       final int limit = (int) channel.readUnsignedInt();
       profile.addDeserializationNanos(System.nanoTime() - deserStart);
 
@@ -1383,17 +1395,11 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final PostgresCopyStatement.CopyException e) {
       setExtendedProtocolError();
       writeError(ERROR_SEVERITY.ERROR, e.getMessage(), e.sqlState);
-    } catch (final CommandParsingException e) {
-      // The "Syntax error" wording assumes only genuine parse failures reach this arm, which holds because this
-      // path runs an already-parsed statement and execution failures are CommandExecutionException. If a
-      // CommandParsingException ever wraps a non-parse cause here, sqlStateFor reports that cause - correctly, and
-      // clients branch on the SQLSTATE - while this text would still read "Syntax error".
-      setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR,
-          clientMessage("Syntax error on executing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e), sqlStateFor(e));
     } catch (final Exception e) {
       setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
+      writeError(ERROR_SEVERITY.ERROR,
+          statementErrorMessage("executing", e, portal != null ? portal.language : null, portal != null ? portal.query : null),
+          sqlStateFor(e));
     } finally {
       CommandTimeoutOverride.clear();
       if (portal != null)
@@ -1467,7 +1473,7 @@ public class PostgresNetworkExecutor extends Thread {
     return commandContext;
   }
 
-  private void queryCommand() throws IOException {
+  private void queryCommand(final long messageBodyLength) throws IOException {
     if (skipUntilSync) {
       // A 'Q' interleaved into an extended-protocol pipeline that failed and has not reached its Sync yet (issue
       // #8175). PostgreSQL's backend loop drops every message but Sync and Terminate while ignore_till_sync is set,
@@ -1475,9 +1481,10 @@ public class PostgresNetworkExecutor extends Thread {
       // it here let a COMMIT persist the block the Sync is about to discard, and an ordinary statement execute and
       // be acknowledged inside it. The body is consumed so the next message is read from its own boundary; the
       // Sync that follows rolls the block back and, for an explicit block, leaves errorInTransaction to it.
-      // readUntilTerminator() rather than readString(): nothing reads the text, and a statement longer than the
-      // buffer must be discarded like any other rather than fail with a protocol error that closes the connection.
-      readUntilTerminator(0);
+      // Discarded by its declared length, without looking inside it (issue #15572): nothing reads the text, a
+      // statement longer than the buffer must be discarded like any other, and looking for a terminator would read
+      // into the messages behind a text that has none, or stop short of the end of one that has it early.
+      readBytes(messageBodyLength);
       return;
     }
 
@@ -1485,11 +1492,15 @@ public class PostgresNetworkExecutor extends Thread {
     try {
       final List<String> statements;
       try {
-        final String text = readStatementText(Long.MAX_VALUE);
+        final String text = readSimpleQueryText(messageBodyLength);
         if (text == null) {
-          // Longer than a statement may be: the rest of the text is read off the wire and dropped, so the connection stays usable
-          readUntilTerminator(0);
-          failSimpleQuery("the statement text is " + statementTooLongMessage(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+          // The whole message has been read, so the connection is still in step with the client and stays usable
+          if (statementTextTooLong)
+            // Well formed, and longer than a statement may be
+            failSimpleQuery("the statement text is " + statementTooLongMessage(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+          else
+            // Answered as PostgreSQL answers pq_getmsgstring()/pq_getmsgend(), an ERROR the session survives
+            failSimpleQuery("invalid message format: the query text is not terminated at the end of the message", "08P01");
           return;
         }
         statements = splitSimpleQuery(text);
@@ -1779,12 +1790,9 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final PostgresCopyStatement.CopyException e) {
       // A COPY this server declines is not a syntax error, and the message says what to do instead.
       failSimpleQuery(e.getMessage(), e.sqlState);
-    } catch (final CommandParsingException e) {
-      // See the note on the same arm in executeCommand about the "Syntax error" wording.
-      failSimpleQuery(clientMessage("Syntax error on executing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e),
-          sqlStateFor(e));
     } catch (final Exception e) {
-      failSimpleQuery(clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
+      failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
+          sqlStateFor(e));
     } finally {
       if (admission != null)
         admission.close();
@@ -4066,6 +4074,26 @@ public class PostgresNetworkExecutor extends Thread {
     shutdown = true;
   }
 
+  /**
+   * Reads a name that must take exactly {@code bytes} bytes of its message, terminator included (issue #15572). A name read up
+   * to its first zero byte, wherever that is, took the messages behind an unterminated one as part of the name, and left what
+   * follows an early terminator to be read as the next message.
+   *
+   * @return the name, or null when it does not fit, in which case the message is refused and the connection is closing
+   */
+  private String readLastString(final long bytes, final String messageName) throws IOException {
+    final String name = readString(bytes);
+    if (name == null) {
+      refuseMessageAndClose(messageName + " message has a name that is too long or not terminated within the message");
+      return null;
+    }
+    if (lastStringBytes != bytes) {
+      refuseMessageAndClose(messageName + " message declares " + (bytes - lastStringBytes) + " bytes more than its contents");
+      return null;
+    }
+    return name;
+  }
+
   /** The first format code of a Bind that is neither text (0) nor binary (1), which PostgreSQL refuses with 22023, or -1. */
   private static int firstUnsupportedFormat(final List<Integer> formats) {
     if (formats != null)
@@ -4123,6 +4151,8 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void parseCommand(final long messageBodyLength) {
+    // The statement as its engine is handed it, which the answer to a refusal is decided from: null until the text is read
+    Query query = null;
     try {
       // PARSE
       final String portalName = readString(messageBodyLength);
@@ -4170,7 +4200,6 @@ public class PostgresNetworkExecutor extends Thread {
       for (int i = 0; i < paramCount; i++)
         declaredTypes[i] = channel.readUnsignedInt();
 
-      final Query query;
       try {
         query = getLanguageAndQuery(statementText);
       } catch (final PostgresQueryLanguages.Refusal refusal) {
@@ -4492,13 +4521,10 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final PostgresCopyStatement.CopyException e) {
       setExtendedProtocolError();
       writeError(ERROR_SEVERITY.ERROR, e.getMessage(), e.sqlState);
-    } catch (final CommandParsingException e) {
-      setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR,
-          clientMessage("Syntax error on parsing query: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()), e), sqlStateFor(e));
     } catch (final Exception e) {
       setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on parsing query: " + e.getMessage(), e), sqlStateFor(e));
+      writeError(ERROR_SEVERITY.ERROR,
+          statementErrorMessage("parsing", e, query != null ? query.language : null, query != null ? query.query : null), sqlStateFor(e));
     }
   }
 
@@ -5369,6 +5395,53 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * The text of the ErrorResponse for the failure of the statement {@code statement} of {@code language}, as the query or the
+   * portal holds it: {@link #clientMessage}, except that the refusal of that statement at COMPILATION (a syntax error, an unknown
+   * function or procedure, an undefined variable) is answered in full in production mode too (issue #15774, the rule of #15765).
+   * It names the client's own text, which is what it needs to fix it. What fails while the statement runs stays concealed, and so
+   * does the refusal of a statement the engine compiled from a value it read: it names another text.
+   * <p>
+   * A refusal revealed in production mode is worded from the frame {@link ErrorConcealment#isCompileRefusal} vetted
+   * ({@link ErrorConcealment#reasonOf}) and never from the cause of the failure caught, a frame nothing vouches for.
+   *
+   * @param action    what the protocol was doing with the statement: "executing" or "parsing"
+   * @param language  the language of the statement, null when the failure came before its text was read
+   * @param statement the statement without its language marker, null when there is none
+   */
+  private String statementErrorMessage(final String action, final Exception error, final String language, final String statement) {
+    final boolean syntax = error instanceof CommandParsingException;
+    final String prefix = (syntax ? "Syntax error on " : "Error on ") + action + " query: ";
+    if (server.isProductionMode() && ErrorConcealment.isCompileRefusal(error, compiledTextOf(language, statement)))
+      return prefix + ErrorConcealment.describe(ErrorConcealment.reasonOf(error));
+    if (!syntax)
+      return clientMessage(prefix + error.getMessage(), error);
+    // The "Syntax error" wording assumes only genuine parse failures are a CommandParsingException, which holds on the paths that
+    // run an already-parsed statement, where execution failures are CommandExecutionException. If one ever wraps a non-parse
+    // cause, sqlStateFor reports that cause - correctly, and clients branch on the SQLSTATE - while this text still reads
+    // "Syntax error". A cause that has no message of its own says nothing: the reason of the failure is named instead of "null"
+    final String cause = error.getCause() != null ? error.getCause().getMessage() : error.getMessage();
+    return clientMessage(prefix + (cause != null && !cause.isBlank() ? cause : ErrorConcealment.describe(ErrorConcealment.reasonOf(error))),
+        error);
+  }
+
+  /**
+   * The text the engine compiled for the statement {@code statement} of {@code language}, which is the one its refusal names
+   * (the statement {@link CommandParsingException#isCompiledFrom} is asked about): the engine text ({@link #toEngineText}) of the statement,
+   * or of the query inside a {@code COPY (query) TO STDOUT}, the only part of a COPY an engine is handed. Null when there is
+   * nothing to compare. Computed on the error path only.
+   */
+  private String compiledTextOf(final String language, final String statement) {
+    if (language == null || statement == null)
+      return null;
+    try {
+      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? PostgresCopyStatement.parse(statement).getQuery() : statement);
+    } catch (final RuntimeException e) {
+      // A COPY this server declines: no engine compiled anything of it
+      return null;
+    }
+  }
+
+  /**
    * {@code text}, followed by the leader's address when {@code error} is a follower's refusal of leader-only work that
    * names one (issue #9845). The Postgres wire has no redirect and the SQLSTATE stays {@code 40001} - see
    * {@link #sqlStateFor} - so the address in the message is the only thing a client, a connection pool or an operator
@@ -5576,6 +5649,50 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * Reads the text of a simple Query out of exactly the bytes its message declares (issue #15572): never a byte of the message
+   * that follows, and never a byte less than the whole message, whatever the text looks like. A text read up to its first zero
+   * byte took the messages behind an unterminated one as statement text, and left what follows an early terminator to be read as
+   * the next message.
+   *
+   * <p>
+   * As {@link #readStatementText(long)} does for a Parse, the text is read into the buffer and, once that is full, into an array
+   * that grows with the bytes that actually arrive, up to {@link #statementTextLimit()}: past it the bytes are read and not kept.
+   *
+   * @return the text, or null when its terminator is not the last byte of the message (there is none, or bytes follow it) or
+   * when the text is well formed and longer than the maximum ({@link #statementTextTooLong} tells which). The message is read
+   * whole in every case
+   */
+  private String readSimpleQueryText(final long messageBodyLength) throws IOException {
+    final int maxLength = statementTextLimit();
+    byte[] bytes = buffer;
+    long terminatorAt = -1;
+    int len = 0;
+    statementTextTooLong = false;
+    for (long i = 0; i < messageBodyLength; i++) {
+      final int b = readNextByte();
+      if (terminatorAt < 0) {
+        if (b == 0)
+          terminatorAt = i;
+        else if (len < maxLength) {
+          if (len == bytes.length)
+            bytes = Arrays.copyOf(bytes, (int) Math.min(2L * len, maxLength));
+          bytes[len++] = (byte) b;
+        }
+      }
+    }
+
+    if (terminatorAt < 0 || terminatorAt != messageBodyLength - 1)
+      return null;
+
+    if (terminatorAt > maxLength) {
+      statementTextTooLong = true;
+      return null;
+    }
+
+    return new String(bytes, 0, len, DatabaseFactory.getDefaultCharset());
+  }
+
+  /**
    * Reads the null-terminated text of a statement, the one string of the protocol that is not a name: it may be far longer than the
    * {@link #BUFFER_LENGTH} a name is read into (a generated INSERT, a long IN list, a script), as in PostgreSQL where it can take
    * 1 GB. It is read into the buffer and, once that is full, into an array that grows with the bytes that actually arrive, up to
@@ -5647,6 +5764,11 @@ public class PostgresNetworkExecutor extends Thread {
     for (; readNextByte() != 0; len++) {
     }
     return len;
+  }
+
+  private void readBytes(final long len) throws IOException {
+    for (long i = 0; i < len; i++)
+      readNextByte();
   }
 
   /** A CommandComplete for a statement the server did not parse: tagged from its text, see {@link PostgresCommandTag}. */
