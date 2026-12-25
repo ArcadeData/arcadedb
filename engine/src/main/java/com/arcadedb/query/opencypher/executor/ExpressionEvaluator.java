@@ -38,8 +38,10 @@ import com.arcadedb.query.opencypher.ast.MapExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.VariableOverlayResult;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -193,17 +195,17 @@ public class ExpressionEvaluator {
   private Object evaluateArithmetic(final ArithmeticExpression expression, final Result result,
       final CommandContext context) {
     return ArithmeticExpression.apply(expression.getOperator(), evaluate(expression.getLeft(), result, context),
-        evaluate(expression.getRight(), result, context));
+        evaluate(expression.getRight(), result, context), context);
   }
 
   private Object evaluateList(final ListExpression expression, final Result result,
       final CommandContext context) {
-    return expression.evaluateWith(element -> evaluate(element, result, context));
+    return expression.evaluateWith(element -> evaluate(element, result, context), context);
   }
 
   private Object evaluateMap(final MapExpression expression, final Result result,
       final CommandContext context) {
-    return expression.evaluateWith(value -> evaluate(value, result, context));
+    return expression.evaluateWith(value -> evaluate(value, result, context), context);
   }
 
   /**
@@ -246,19 +248,28 @@ public class ExpressionEvaluator {
     final List<Object> resultList = new ArrayList<>();
     // One row per evaluation, rebound per element, as ListComprehensionExpression does (issue #12723)
     final VariableOverlayResult iterResult = new VariableOverlayResult(result, expression.getVariable());
-    for (final Object item : iterable) {
-      iterResult.bind(item);
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    final ExpressionHeapLimit limit = ExpressionHeapLimit.of(context, "list comprehension");
+    int walked = 0;
+    try {
+      for (final Object item : iterable) {
+        guard.checkPeriodically(walked++);
+        iterResult.bind(item);
 
-      if (expression.getWhereExpression() != null) {
-        final Object filterValue = evaluate(expression.getWhereExpression(), iterResult, context);
-        if (filterValue == null || (filterValue instanceof Boolean b && !b))
-          continue;
+        if (expression.getWhereExpression() != null) {
+          final Object filterValue = evaluate(expression.getWhereExpression(), iterResult, context);
+          if (filterValue == null || (filterValue instanceof Boolean b && !b))
+            continue;
+        }
+
+        final Object value = expression.getMapExpression() != null ?
+            evaluate(expression.getMapExpression(), iterResult, context) :
+            item;
+        resultList.add(value);
+        limit.add(resultList.size(), value);
       }
-
-      if (expression.getMapExpression() != null)
-        resultList.add(evaluate(expression.getMapExpression(), iterResult, context));
-      else
-        resultList.add(item);
+    } finally {
+      limit.release();
     }
     return resultList;
   }

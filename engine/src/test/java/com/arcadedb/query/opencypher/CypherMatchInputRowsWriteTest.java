@@ -94,6 +94,9 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
    */
   static final int HANG_DETECTOR_MINUTES = 2;
 
+  /** A clause that keeps every MATCH of a statement on the steps. */
+  private static final String ON_THE_STEPS = "CALL { RETURN 1 AS one } ";
+
   @Override
   protected void beginTest() {
     // a CREATE collects 20,000 rows before it writes: with a batch of ten it writes while the MATCH before it is read
@@ -1116,14 +1119,76 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
     assertPathsAgree(CypherMatchInputRowsWriteTest::fixture, read + "SET b.x = k RETURN b.name");
   }
 
-  /** A statement with a DELETE behind a WITH that hands its rows on one at a time keeps its steps. */
+  /** A DELETE behind a WITH that hands its rows on one at a time waits for the rows after it, whichever path reads them (#15960). */
   @Test
-  void aDeleteBehindAWithKeepsTheSteps() {
-    for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})", "MATCH (n:U) WHERE n.id = k % 4" })
+  void aNodeDeletedBehindAWith() {
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String read : new String[] { "MATCH (n:T {id: k % 4})", "MATCH (n:U {id: k % 4})", "MATCH (n:U) WHERE n.id = k % 4",
+        "MATCH (m:U {id: k % 4}) MATCH (n:T {id: m.id})" })
       for (final String write : new String[] { "WITH n, k DELETE n RETURN count(*)", "WITH n AS m, k DETACH DELETE m RETURN k",
-          "WITH n, k DELETE n CREATE (:N {id: k})", "WITH n, k UNWIND [1] AS x DELETE n RETURN count(*)" })
-        assertThat(BothPaths.compareWrites(CypherMatchInputRowsWriteTest::withoutRelationships,
-            "UNWIND range(1, 250) AS k " + read + " " + write, Map.of()).verdict()).as(read + " " + write).isEqualTo(Verdict.NOT_OPTIMIZED);
+          "WITH n, k DELETE n CREATE (:N {id: k})", "WITH n, k UNWIND [1] AS x DELETE n RETURN count(*)",
+          "WITH DISTINCT n, k WHERE k > 3 DELETE n RETURN k", "WITH n, k LIMIT 1000 DELETE n RETURN k", "WITH n, k DELETE n RETURN k LIMIT 5",
+          "WITH n, k MATCH (q:Q {id: 7}) DELETE n RETURN k, q.name", "WITH n, k DELETE n MERGE (:N {id: k % 10}) RETURN k",
+          "WITH n, k SET n.v = k DELETE n RETURN k", "WITH n, k DELETE n WITH k MATCH (t:Q) RETURN k, t.name",
+          "WITH n, k DELETE n RETURN k, COUNT { MATCH (:U) } AS left" })
+        assertDeleteBehindAWith(softly, CypherMatchInputRowsWriteTest::withoutRelationships,
+            "UNWIND range(1, 250) AS k " + read + " " + write);
+    softly.assertAll();
+
+    // a row reads the node it deleted, and a node that keeps a relationship is refused
+    assertVerdict(Verdict.BOTH_FAILED, CypherMatchInputRowsWriteTest::withoutRelationships,
+        "UNWIND range(1, 250) AS k MATCH (n:T {id: k % 4}) WITH n, k DELETE n RETURN n.name");
+    assertVerdict(Verdict.BOTH_FAILED, CypherMatchInputRowsWriteTest::fixture,
+        "UNWIND range(1, 250) AS k MATCH (n:A {id: k % 4}) WITH n, k DELETE n RETURN k");
+  }
+
+  /** As {@link #aNodeDeletedBehindAWith}, for a relationship a later row expands again, and for the nodes at its ends. */
+  @Test
+  void aRelationshipDeletedBehindAWith() {
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String read : new String[] {
+        "UNWIND range(1, 250) AS k MATCH (n:A {id: 10 + k % 7})-[r:R]->(m)",
+        "UNWIND range(1, 250) AS k MATCH (n:A {id: 10 + k % 7})-[r:R]-(m)",
+        "UNWIND range(1, 250) AS k MATCH (n:A {id: 10 + k % 7})-[r:R]->(m)-[:S]->(o)",
+        "UNWIND range(1, 250) AS k MATCH (n:A {id: 10 + k % 7}) MATCH (n)-[r:R]->(m)",
+        "MATCH (n:A) WITH n, n.id AS k MATCH (n)-[r]-(m)",
+        "MATCH (n:A)-[r:R]->(m)-[:R]->(o) WITH n, r, m, n.id AS k",
+        "MATCH (n:A)-[r:R]-(m) WITH n, r, m, n.id AS k" })
+      for (final String write : new String[] { "WITH r, k DELETE r RETURN k", "WITH r AS q, k DETACH DELETE q",
+          "WITH n, m, k DETACH DELETE n, m RETURN k", "WITH n, r, k DELETE r SET n.v = coalesce(n.v, 0) + k RETURN k",
+          "WITH n, r, k DELETE r CREATE (n)-[:S {n: k}]->(:N {id: k})", "WITH r, k MATCH (t:T {id: 2}) DELETE r RETURN k, t.name",
+          "WITH r, k DELETE r RETURN k LIMIT 5" })
+        assertDeleteBehindAWith(softly, CypherMatchInputRowsWriteTest::chain, read + " " + write);
+    // a relationship from a node to itself, and two between the same nodes
+    for (final String write : new String[] { "WITH r, k DELETE r RETURN k", "WITH n, k DETACH DELETE n RETURN k" })
+      for (final String pattern : new String[] { "(n:A {id: 1 + k % 3})-[r:S]-(m)", "(n:A {id: 1 + k % 3})-[r:S]->(n)" })
+        assertDeleteBehindAWith(softly, CypherMatchInputRowsWriteTest::loops, "UNWIND range(1, 250) AS k MATCH " + pattern + " " + write);
+    softly.assertAll();
+  }
+
+  /**
+   * The end of a relationship an earlier row deleted, for a relationship between two nodes the pattern has bound already: read off the
+   * relationship, which the row holds as the MATCH read it (#15960).
+   */
+  @Test
+  void theEndOfARelationshipDeletedForAnEarlierRow() {
+    final SoftAssertions softly = new SoftAssertions();
+    for (final String read : new String[] { "MATCH (n:A {id: 1 + k % 3})-[r:S]->(n)", "MATCH (n:A) MATCH (n)-[r:S]->(n) WHERE n.id = 1 + k % 3",
+        "MATCH (n:A {id: 1})-[:S]->(m:A {id: 2}) MATCH (n)-[r:S]-(m)", "MATCH (n:A)-[:R]->(m), (n)-[:R]->(o), (m)-[r:R]->(o)" })
+      for (final String write : new String[] { "WITH r, k DETACH DELETE endNode(r) RETURN k", "WITH r, k DETACH DELETE startNode(r) RETURN k",
+          "WITH r, k DETACH DELETE r, endNode(r) RETURN k", "DETACH DELETE endNode(r) RETURN k", "DETACH DELETE startNode(r) RETURN k" })
+        assertDeleteBehindAWith(softly, CypherMatchInputRowsWriteTest::loops, "UNWIND range(1, 250) AS k " + read + " " + write);
+    softly.assertAll();
+  }
+
+  /** The counts of a DELETE behind a WITH: each node and relationship once, however many rows hold it. */
+  @Test
+  void aDeleteBehindAWithCountsOnce() {
+    final String nodes = "UNWIND range(1, 250) AS k MATCH (n:T {id: k % 4}) WITH n, k DELETE n RETURN k";
+    assertThat(counts(database, nodes)).contains("\"nodesDeleted\":3").isEqualTo(counts(database, ON_THE_STEPS + nodes));
+    final String relationships = "UNWIND range(1, 250) AS k MATCH (:A {id: k % 4})-[r:R]-() WITH r, k DELETE r RETURN k";
+    assertThat(counts(database, relationships)).contains("\"relationshipsDeleted\":3")
+        .isEqualTo(counts(database, ON_THE_STEPS + relationships));
   }
 
   /** What a body writes for a row is met by the rows the steps read after it: such a statement keeps its steps. */
@@ -1164,6 +1229,24 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
   private static void assertVerdict(final Verdict verdict, final Consumer<Database> fixture, final String query) {
     final Outcome outcome = BothPaths.compareWrites(fixture, query, Map.of());
     assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isEqualTo(verdict);
+  }
+
+  /** The optimizer plans the statement, returns the rows of the steps, as many of them under a LIMIT, and leaves the same graph. */
+  private static void assertDeleteBehindAWith(final SoftAssertions softly, final Consumer<Database> fixture, final String query) {
+    final Outcome outcome = BothPaths.compareWrites(fixture, query, Map.of());
+    softly.assertThat(outcome.verdict()).as("%s: %s", query, outcome.detail()).isIn(Verdict.AGREE, Verdict.COUNT_ONLY);
+  }
+
+  /** The counts a statement reports, which is then taken back. */
+  private static String counts(final Database database, final String query) {
+    database.begin();
+    try (final ResultSet rs = database.command("opencypher", query)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getStatistics().orElseThrow().toJSON().toString();
+    } finally {
+      database.rollback();
+    }
   }
 
   /** The plan of a pattern, read from a statement that only returns it. */
@@ -1289,6 +1372,15 @@ class CypherMatchInputRowsWriteTest extends TestHelper {
         }
         previous = node;
       }
+    });
+  }
+
+  /** The fixture with an S from each node of A to itself, and two more from a1 to a2. */
+  private static void loops(final Database database) {
+    fixture(database);
+    database.transaction(() -> {
+      run(database, "MATCH (a:A) CREATE (a)-[:S {n: a.id}]->(a)");
+      run(database, "MATCH (a:A {id: 1}), (b:A {id: 2}) CREATE (a)-[:S {n: 11}]->(b), (a)-[:S {n: 12}]->(b)");
     });
   }
 

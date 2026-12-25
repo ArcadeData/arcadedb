@@ -28,6 +28,7 @@ import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -155,6 +156,44 @@ class HaMixedVersionThreeNodeIT extends BaseRaftHATest {
       assertThat(groupsOn(i).has("reader"))
           .as("once the cluster is uniform the change goes through and reaches node %d", i)
           .isTrue();
+  }
+
+  /**
+   * Issue #11334: a group that grants {@code backupDatabase} is refused while one node does not know the permission, a group that
+   * does not grant it still goes through, and the refused one is accepted once that node is upgraded.
+   */
+  @Test
+  void aGroupGrantingTheBackupPermissionWaitsForEveryNodeToKnowIt() throws InterruptedException {
+    final int leaderIndex = findLeaderIndex();
+    assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int laggingIndex = (leaderIndex + 1) % getServerCount();
+    final String laggingPeerId = peerIdForIndex(laggingIndex);
+    final JSONObject operators = readerGroup().put("access", new JSONArray().put("backupDatabase"));
+
+    final Set<String> withoutThePermission = new HashSet<>(PeerCapabilities.LOCAL);
+    withoutThePermission.remove(PeerCapabilities.SECURITY_BACKUP_PERMISSION);
+    raftServerOf(laggingIndex).setAdvertisedCapabilities(withoutThePermission);
+    awaitObserved(leaderIndex, laggingPeerId,
+        capabilities -> capabilities != null && !capabilities.contains(PeerCapabilities.SECURITY_BACKUP_PERMISSION),
+        "the leader must be told peer '" + laggingPeerId + "' does not know the permission");
+
+    assertThatThrownBy(() -> controlPlaneOn(leaderIndex).saveGroup("*", "operators", operators))
+        .isInstanceOf(ClusterCapabilityNotReadyException.class).hasMessageContaining(laggingPeerId)
+        .hasMessageContaining("backupDatabase");
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).has("operators")).as("node %d", i).isFalse();
+
+    controlPlaneOn(leaderIndex).saveGroup("*", "plain", readerGroup());
+
+    raftServerOf(laggingIndex).setAdvertisedCapabilities(PeerCapabilities.LOCAL);
+    awaitObserved(leaderIndex, laggingPeerId,
+        capabilities -> capabilities != null && capabilities.contains(PeerCapabilities.SECURITY_BACKUP_PERMISSION),
+        "the leader must be told peer '" + laggingPeerId + "' now knows the permission");
+
+    controlPlaneOn(leaderIndex).saveGroup("*", "operators", operators);
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(groupsOn(i).getJSONObject("operators").getJSONArray("access").getString(0)).as("node %d", i)
+          .isEqualTo("backupDatabase");
   }
 
   /**

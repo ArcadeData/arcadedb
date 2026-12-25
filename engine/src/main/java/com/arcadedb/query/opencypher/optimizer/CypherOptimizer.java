@@ -2313,6 +2313,7 @@ public class CypherOptimizer {
         outputCardinality
     );
     expandInto.setSameClausePrecedingRelVars(sameClausePrecedingRelVars);
+    expandInto.setStatementWrites(!statement.isReadOnly());
     return expandInto;
   }
 

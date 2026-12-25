@@ -131,21 +131,25 @@ class Issue15630PeerUrlDatabaseNameIT extends BaseRaftHATest {
         assertThat(getServerDatabase(follower, decoy).countType(TYPE, true)).as("decoy '%s' on the follower", decoy)
             .isEqualTo(seededRecords(decoy));
 
-      // The leader's order to resync a database names it exactly. A name the follower's endpoint does not serve is refused
-      // there: ' a' must not be trimmed into the decoy 'a', whose copy would be replaced with the order reported as done
+      // The leader's order to resync a database names it exactly. ' a' must not be trimmed into the decoy 'a', whose copy
+      // would be replaced with the order reported as done
       final RaftHAServer leaderRaft = getRaftPlugin(leader).getRaftHAServer();
       final String followerHttpAddr = leaderRaft.getPeerHttpAddress(RaftPeerId.valueOf(peerIdForIndex(follower)));
       assertThat(followerHttpAddr).as("the leader must resolve the follower's HTTP address").isNotNull();
-      assertThatThrownBy(() -> leaderRaft.requestRemoteResync(followerHttpAddr, "a b", leaderRaft.getClusterToken(), false))
-          .isInstanceOf(IOException.class).hasMessageContaining("400");
+      // The order for a name with a space in it is carried out since issue #15643: the endpoint serves every name the server
+      // accepts (Issue15643HaEndpointsDatabaseNameIT)
+      leaderRaft.requestRemoteResync(followerHttpAddr, "a b", leaderRaft.getClusterToken(), false);
       for (final String name : new String[] { " a", "a " }) {
-        // The follower refuses it, whoever sends it
+        // The follower takes the name as it is, whoever sends it: no node holds ' a', so nothing is resynced
         final Answer refused = post(follower, "/api/v1/cluster/resync/" + PeerRequest.pathSegment(name), "application/json", "{}");
-        assertThat(refused.status()).as("resync of '%s' on the follower: %s", name, refused.body()).isEqualTo(400);
+        assertThat(refused.status()).as("resync of '%s' on the follower: %s", name, refused.body()).isNotEqualTo(200);
+        assertThat(getServer(follower).existsDatabase(name)).isFalse();
         // And the leader does not send it: a follower of a release that trims the name would resync the decoy
         assertThatThrownBy(() -> leaderRaft.requestRemoteResync(followerHttpAddr, name, leaderRaft.getClusterToken(), false))
             .as("resync order for '%s'", name).isInstanceOf(IOException.class).hasMessageContaining("not sent");
       }
+      assertThat(isDatabaseQuarantined(follower, "a")).isFalse();
+      assertThat(getServerDatabase(follower, "a").countType(TYPE, true)).isEqualTo(seededRecords("a"));
 
       // The copies installed keep replicating: a write on the leader reaches them
       for (final String name : NAMES) {

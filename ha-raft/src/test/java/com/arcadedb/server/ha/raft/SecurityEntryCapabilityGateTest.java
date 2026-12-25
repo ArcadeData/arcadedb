@@ -98,7 +98,7 @@ class SecurityEntryCapabilityGateTest {
         PeerCapabilities.SECURITY_PRECONDITION, PeerCapabilities.TX_PREPARED_AT_INDEX,
         PeerCapabilities.SCHEMA_FILE_RENAMES, PeerCapabilities.DATABASE_CONFIGURATION_ENTRY,
         PeerCapabilities.TX_FULLTEXT_CORPUS_DELTAS, PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, PeerCapabilities.RESTORE_FENCE,
-        PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY);
+        PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, PeerCapabilities.SECURITY_BACKUP_PERMISSION);
   }
 
   // -------------------------------------------------------------------------------------------------------
@@ -439,6 +439,41 @@ class SecurityEntryCapabilityGateTest {
 
     assertThat(broker.calls("replicateSecurityGroups")).containsOnlyOnce(Arrays.asList("{\"databases\":{}}", null));
     assertThat(broker.calls("replicateSecurityApiTokens")).containsOnlyOnce(Arrays.asList("{\"version\":1,\"tokens\":[]}", null));
+  }
+
+  // Regression for #11334: a document that grants backupDatabase waits for every peer to know the permission
+  @Test
+  void aDocumentGrantingTheBackupPermissionIsRefusedWhileAPeerDoesNotKnowIt() {
+    assertThat(PeerCapabilities.SECURITY_BACKUP_PERMISSION).isEqualTo("security-backup-permission");
+
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.transactionBroker(broker);
+    raft.on("peersMissingCapabilityNow",
+        a -> Objects.equals(a[0], PeerCapabilities.SECURITY_BACKUP_PERMISSION) ? List.of(LAGGING_PEER) : List.of());
+
+    final String groups = "{\"databases\":{\"*\":{\"groups\":{\"ops\":{\"access\":[\"backupDatabase\"]}}}}}";
+    final String tokens = "{\"version\":1,\"tokens\":[{\"permissions\":{\"database\":[\"backupDatabase\"]}}]}";
+    final RaftHAPlugin plugin = pluginOn(raft, true);
+
+    assertThatThrownBy(() -> plugin.replicateSecurityGroups(groups)).isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining(LAGGING_PEER).hasMessageContaining("backupDatabase");
+    assertThatThrownBy(() -> plugin.replicateSecurityApiTokens(tokens)).isInstanceOf(ClusterCapabilityNotReadyException.class)
+        .hasMessageContaining(LAGGING_PEER).hasMessageContaining("backupDatabase");
+    assertThat(broker.calls("replicateSecurityGroups")).isEmpty();
+    assertThat(broker.calls("replicateSecurityApiTokens")).isEmpty();
+
+    // A document that does not grant it is not held back by that peer
+    plugin.replicateSecurityGroups("{\"databases\":{}}");
+    plugin.replicateSecurityApiTokens("{\"version\":1,\"tokens\":[]}");
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(1);
+    assertThat(broker.calls("replicateSecurityApiTokens")).hasSize(1);
+
+    // The operator override of the security entries covers it, and so does the end of the upgrade
+    pluginOn(raft, false).replicateSecurityGroups(groups);
+    raft.returns("peersMissingCapabilityNow", List.of());
+    plugin.replicateSecurityGroups(groups);
+    assertThat(broker.calls("replicateSecurityGroups")).hasSize(3);
   }
 
   // Regression for #7511: the users entry is not gated and still replicates on a mixed cluster

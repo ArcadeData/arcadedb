@@ -3044,8 +3044,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // set every time, so this count does not converge downwards (issue #7190), and on a corpus that keeps
       // re-triggering rebuilds it would keep adding full payloads to a buffer nothing else was allowed to grow.
       deltaBuffer.replaceDeltaEntries(remaining);
-      for (final DeltaVectorEntry unreachable : unreachableEntries)
-        deltaBuffer.queueDeltaEntry(unreachable);
+      // Through appendToDeltaBuffer(): they were read without this lock, and a commit may have superseded one (issue #15782).
+      deltaBuffer.appendToDeltaBuffer(unreachableEntries);
 
       // Subtract only mutations present at build start, preserving concurrent ones
       mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
@@ -6629,7 +6629,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (guard != null)
         guard.checkPeriodically(++scanned);
       if (entry.vectorId != TransactionVectorOverlay.PENDING_VECTOR_ID && ((anyDeleted && locations.isDeleted(entry.vectorId))
-          || ordinalMapHolds(ordinalMap, lookup, entry.vectorId)))
+          || ordinalIn(ordinalMap, lookup, entry.vectorId) >= 0))
         continue;
       if (entry.vector != null && isUnscorable(entry.vector))
         continue;
@@ -7302,11 +7302,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       // A full rebuild that published since the replay built its graph without the ids it read as deleted, so a lifted id
       // that neither the graph nor a restored entry holds is queued again, the way a restart re-queues the vectors its
-      // graph lacks. Without a payload: the delta scan reads it from the pages, and nothing is read under this lock.
+      // graph lacks. So is one the graph holds and cannot reach: a graph published between the replay and this abort left it
+      // out of the buffer, its id being tombstoned then (issue #15782). Without a payload: the delta scan reads it from the
+      // pages, and nothing is read under this lock.
       if (lifted != null)
         for (int i = 0; i < undo.tombstonedCount; i++) {
           final int id = undo.tombstonedIds[i];
-          if (lifted.contains(id) && !buffered.contains(id) && !graphHolds(id)) {
+          if (lifted.contains(id) && !buffered.contains(id) && !graphReaches(id)) {
             deltaBuffer.addDeltaEntryAsIs(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
             buffered.add(id);
           }
@@ -9800,19 +9802,26 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     beforeSearchLocksForTest = hook;
   }
 
-  /** Whether the resident graph has a node for {@code vectorId}. */
-  private boolean graphHolds(final int vectorId) {
+  /**
+   * Whether a walk of the resident graph can answer {@code vectorId}: it has a node for it, and not one its build left
+   * unreachable (issue #7190), which only the delta scan serves. Called under {@link #lock}'s write lock.
+   */
+  private boolean graphReaches(final int vectorId) {
     final int[] ordinalMap = ordinalToVectorId;
-    return ordinalMap != null && ordinalMapHolds(ordinalMap, renumberedLookups.get(ordinalMap), vectorId);
+    if (ordinalMap == null)
+      return false;
+    final int ordinal = ordinalIn(ordinalMap, renumberedLookups.get(ordinalMap), vectorId);
+    final int[] unreachable = graphUnreachableOrdinals;
+    return ordinal >= 0 && (unreachable == null || Arrays.binarySearch(unreachable, ordinal) < 0);
   }
 
   /**
-   * Whether {@code ordinalMap} has an ordinal for {@code vectorId}. {@code lookup} is the one of {@code ordinalMap} when a
-   * renumbering compaction translated it, {@code null} otherwise: such a map holds -1 entries and is not sorted, so it cannot be
-   * binary searched (issue #9241).
+   * The ordinal {@code ordinalMap} has for {@code vectorId}, negative when it has none. {@code lookup} is the one of
+   * {@code ordinalMap} when a renumbering compaction translated it, {@code null} otherwise: such a map holds -1 entries
+   * and is not sorted, so it cannot be binary searched (issue #9241).
    */
-  private static boolean ordinalMapHolds(final int[] ordinalMap, final OrdinalLookup lookup, final int vectorId) {
-    return (lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId)) >= 0;
+  private static int ordinalIn(final int[] ordinalMap, final OrdinalLookup lookup, final int vectorId) {
+    return lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId);
   }
 
   /** Takes the delta-buffer entry of {@code vectorId} out of the buffer, as a delete's replay drops it, or null. */
