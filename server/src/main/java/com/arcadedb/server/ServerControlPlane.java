@@ -30,6 +30,7 @@ import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -1233,7 +1234,8 @@ public class ServerControlPlane {
   /**
    * Drops {@code databaseName}: opened first when it is not open, except a database whose own files cannot be parsed (an empty
    * configuration.json, say), which cannot be opened and has its directory deleted instead - without HA, where there is no
-   * replicated log to tell.
+   * replicated log to tell. The same for what an earlier drop that could not delete every file left: see
+   * {@link #isLeftOverOfAFailedDrop}.
    * <p>
    * With HA nothing changes: the drop of a replicated database is an entry of the replicated log, submitted through the opened
    * database, and deleting this node's directory behind the cluster's back would leave the database on the other nodes. An
@@ -1251,9 +1253,30 @@ public class ServerControlPlane {
         server.dropUnreadableDatabase(databaseName);
         return;
       }
+      if (e instanceof DatabaseNotFoundException && isLeftOverOfAFailedDrop(databaseName)) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Dropping what is left of database '%s': its directory holds no database anymore, as a drop that could not delete "
+                + "every file leaves it", null, databaseName);
+        server.dropUnreadableDatabase(databaseName);
+        return;
+      }
       throw e;
     }
     dropDatabaseClusterWide(database, databaseName);
+  }
+
+  /**
+   * Whether {@code databaseName} is what a drop that could not delete every file left: a name the server still registers, whose
+   * directory holds no database anymore. The schema went with the files the drop did delete, so there is nothing to open, and
+   * the open refuses the directory instead of creating an empty database in it, which is how the retry of such a drop went
+   * through before (issue #14365). The retry deletes what is left instead.
+   * <p>
+   * Only a registered name: a directory of the database directory that never was a database is not the server's to delete. And
+   * only without HA, as for a database that cannot be read.
+   */
+  private boolean isLeftOverOfAFailedDrop(final String databaseName) {
+    return server.getHA() == null && !server.isHARequested() && server.existsDatabase(databaseName) && !ArcadeDBServer.holdsDatabase(
+        new File(databaseDirectory(databaseName)));
   }
 
   /**
@@ -1983,9 +2006,27 @@ public class ServerControlPlane {
 
   public JSONObject setBackupConfig(final JSONObject configJson) throws IOException {
 
-    // Validate backup directory - must be relative path without traversal
-    if (configJson.has("backupDirectory"))
-      validateBackupDirectory(configJson.getString("backupDirectory"));
+    // The whole document is validated the way the server reads it, before anything is written. The file is what the auto-backup
+    // plugin loads when the server starts, and a file it refuses (a frequency below one minute, a CRON expression that does not
+    // parse, a retention of zero files) stops the server from starting at all: "Error starting plugin". Written first, a document
+    // the reload below then refused was answered with an error and stayed on disk, replacing the last good one (issue #14624).
+    try {
+      // Parsed first, so a backupDirectory of the wrong JSON type is refused like every other malformed field
+      final AutoBackupConfig parsed = AutoBackupConfig.fromJSON(configJson);
+
+      // The backup directory must be a relative path that stays inside the server root. An enabled document that does not name
+      // one gets the default, which the plugin checks at startup like any other: a default that leaves the root through a
+      // symbolic link is refused here too, rather than at the next start.
+      if (configJson.has("backupDirectory") || parsed.isEnabled())
+        validateBackupDirectory(parsed.getBackupDirectory());
+    } catch (final IllegalArgumentException e) {
+      // Already the exception both callers answer as a client error (HTTP 400, gRPC INVALID_ARGUMENT), with the validation's
+      // own message: rethrown as is rather than wrapped by the clause below.
+      throw e;
+    } catch (final RuntimeException e) {
+      // A JSONException (wrong JSON type), a DateTimeParseException (time window) and the like: still the caller's document
+      throw new IllegalArgumentException("Invalid backup configuration: " + e.getMessage(), e);
+    }
 
     // Save configuration to file
     final Path configPath = Paths.get(server.getConfigPath(), AutoBackupConfig.CONFIG_FILE_NAME);
