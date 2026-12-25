@@ -331,6 +331,17 @@ class GroupByProjectionTest {
 
     // Regression: #15988
     @Test
+    void theSortKeyOfAGroupIsThatOfItsFirstRecord() {
+      // ONE BUCKET, SO THE RECORDS ARE READ IN INSERT ORDER. THE LAST, THE SMALLEST OR THE LARGEST VALUE OF EACH GROUP WOULD ANSWER [1, 2]
+      database.command("sql", "CREATE DOCUMENT TYPE Q BUCKETS 1");
+      database.transaction(() -> database.command("sql",
+          "INSERT INTO Q CONTENT [{\"k\":1,\"n\":30},{\"k\":2,\"n\":10},{\"k\":1,\"n\":5},{\"k\":2,\"n\":40}]"));
+
+      assertThat(k("SELECT k FROM Q GROUP BY k ORDER BY n")).containsExactly(2, 1);
+    }
+
+    // Regression: #15988
+    @Test
     void theSortKeyIsNotReturned() {
       try (final ResultSet rs = database.query("sql", "SELECT k FROM P LET $x = g GROUP BY k, $x ORDER BY $x DESC")) {
         while (rs.hasNext())
