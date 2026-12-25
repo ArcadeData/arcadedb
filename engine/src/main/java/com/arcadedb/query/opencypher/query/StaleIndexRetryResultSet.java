@@ -38,7 +38,12 @@ import java.util.logging.Level;
  * #9615: any {@link IndexException} met before the first row plans the statement again). The request was fine and the same statement
  * run again succeeds, so answering the {@link com.arcadedb.index.StaleIndexException} of the first attempt would be a server error
  * (HTTP 500) for a read that no one did wrong. A statement that has already answered a row cannot start over, and keeps the
- * exception, as does one that is still refused after {@link #MAX_ATTEMPTS} attempts.
+ * exception.
+ * <p>
+ * The last of the {@link #MAX_ATTEMPTS} attempts is planned and read {@link WithoutKeyIndexes without the key indexes} of the labels
+ * it reads (issue #15397, as SQL does since issue #9615): a DDL that keeps dropping and creating an index can take it away from every
+ * attempt planned on it, and a label scan filtered by the predicate answers the same rows with no index to lose. Only an index such
+ * a scan cannot stand in for (a full-text or a vector one) can still refuse that attempt, and the statement then keeps the exception.
  * <p>
  * Used for a read-only statement only: a write has no plan to run again halfway through, as it may already have written.
  */
@@ -62,12 +67,28 @@ final class StaleIndexRetryResultSet implements ResultSet {
 
   /** Opens the result set of the current attempt, and of the next ones while the opening itself is refused by an index failure. */
   private ResultSet open() {
-    while (true)
+    while (true) {
+      final boolean withoutKeyIndexes = isLastAttempt();
+      if (withoutKeyIndexes)
+        WithoutKeyIndexes.enter();
       try {
         return opener.apply(attempt);
       } catch (final RuntimeException e) {
         startNextAttempt(e);
+      } finally {
+        if (withoutKeyIndexes)
+          WithoutKeyIndexes.exit();
       }
+    }
+  }
+
+  /**
+   * Whether the current attempt is the last one, which plans and reads the statement without the key indexes of its labels: the
+   * indexes are picked while the rows are read too (a node step, a pattern comprehension, a nested statement), so every read of the
+   * rows of that attempt runs in the scope, not only its planning.
+   */
+  private boolean isLastAttempt() {
+    return attempt >= MAX_ATTEMPTS;
   }
 
   /**
@@ -77,26 +98,38 @@ final class StaleIndexRetryResultSet implements ResultSet {
    */
   private void startNextAttempt(final RuntimeException e) {
     final IndexException indexFailure = CauseChain.find(e, IndexException.class);
-    if (indexFailure == null || indexFailure instanceof FullTextQueryParseException || rowAnswered || attempt >= MAX_ATTEMPTS)
+    if (indexFailure == null || indexFailure instanceof FullTextQueryParseException || rowAnswered || isLastAttempt())
       throw e;
     ++attempt;
-    LogManager.instance().log(this, Level.INFO, "Planning the statement again (attempt %d), its index was dropped or rebuilt: %s", null,
-        attempt, indexFailure.getMessage());
+    // The last attempt reads the labels without their key indexes: a scan, worth a warning to an operator
+    LogManager.instance().log(this, isLastAttempt() ? Level.WARNING : Level.INFO,
+        "Planning the statement again (attempt %d%s), its index was dropped or rebuilt: %s", null, attempt,
+        isLastAttempt() ? ", without the key indexes of its labels (a scan)" : "", indexFailure.getMessage());
   }
 
   @Override
   public boolean hasNext() {
-    while (true)
+    while (true) {
+      final boolean withoutKeyIndexes = isLastAttempt();
+      if (withoutKeyIndexes)
+        WithoutKeyIndexes.enter();
       try {
         return delegate.hasNext();
       } catch (final RuntimeException e) {
         retryOrThrow(e);
+      } finally {
+        if (withoutKeyIndexes)
+          WithoutKeyIndexes.exit();
       }
+    }
   }
 
   @Override
   public Result next() {
-    while (true)
+    while (true) {
+      final boolean withoutKeyIndexes = isLastAttempt();
+      if (withoutKeyIndexes)
+        WithoutKeyIndexes.enter();
       try {
         final Result row = delegate.next();
         // Set only once a row is handed out: a failure of next() after hasNext() answered true has handed out nothing yet, so it retries
@@ -104,7 +137,11 @@ final class StaleIndexRetryResultSet implements ResultSet {
         return row;
       } catch (final RuntimeException e) {
         retryOrThrow(e);
+      } finally {
+        if (withoutKeyIndexes)
+          WithoutKeyIndexes.exit();
       }
+    }
   }
 
   /** Runs the statement again from the start when {@code e} is an index failure met before the first row; throws {@code e} otherwise. */

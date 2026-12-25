@@ -605,6 +605,15 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Whether a sealed TimeSeries block may record the granularity it was downsampled to, in a record a build before issue #12669
+   * cannot read. A replicated database ships the sealed files to its peers, so it answers {@code true} only once every one of them
+   * reads the record.
+   */
+  default boolean canWriteDownsampledGranularity() {
+    return true;
+  }
+
+  /**
    * The configuration the replication layer sizes its entries against: where engine code that must fit its work into
    * one replicated entry reads the cap from, as {@code GlobalConfiguration.maxReplicatedRaftEntrySize(...)} and the
    * sealed-store helpers next to it (issue #9430).
@@ -687,6 +696,27 @@ public interface DatabaseInternal extends Database {
    */
   default boolean isLeader() {
     return true;
+  }
+
+  /**
+   * The leadership session this node is in, for work that must stop once this node no longer leads in the term it started in
+   * (issue #14339: a {@code TRUNCATE TYPE} deleting in batches while the next leader rebuilds the indexes it dropped). Two reads that
+   * answer the same value were taken while this node led in one term, and losing the leadership then winning it back changes the value.
+   *
+   * @return 0 when the database is not replicated; under HA the Raft term while this node leads, -1 when it does not lead or the term
+   * cannot be read
+   */
+  default long getLeadershipTerm() {
+    return 0L;
+  }
+
+  /**
+   * A {@code TRUNCATE TYPE} on this node ended its claim with definitions of indexes it dropped and could not create again, and that a
+   * retry can create (issue #14339). Nothing on a database of its own, whose next open creates them; on the leader of a cluster, queues
+   * the run that creates them, which skipped them while the truncate held them.
+   */
+  default void pendingIndexRebuildsLeftByATruncate() {
+    // nothing to queue: a database that is not the leader of a cluster has no run that creates them, and its next open creates them
   }
 
   /**

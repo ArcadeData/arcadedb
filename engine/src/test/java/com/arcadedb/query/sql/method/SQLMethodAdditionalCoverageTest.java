@@ -291,6 +291,23 @@ class SQLMethodAdditionalCoverageTest extends TestHelper {
     rs.close();
   }
 
+  /**
+   * A number is false only when it is 0, as convert('BOOLEAN') reads it: 0.5 and 4294967296 (low 32 bits all zero) used
+   * to answer false (issue #15241).
+   */
+  @Test
+  void asBooleanOfNumberAgreesWithConvertBoolean() {
+    for (final String number : new String[] { "(0.5)", "(-0.5)", "(4294967296)", "(-9223372036854775808)", "(2)", "(0)", "(0.0)" }) {
+      try (final ResultSet rs = database.query("sql",
+          "SELECT " + number + ".asBoolean() as method, " + number + ".convert('BOOLEAN') as conversion")) {
+        final Result row = rs.next();
+        final boolean expected = !number.equals("(0)") && !number.equals("(0.0)");
+        assertThat(row.<Boolean>getProperty("method")).as("%s.asBoolean()", number).isEqualTo(expected);
+        assertThat(row.<Boolean>getProperty("conversion")).as("%s.convert('BOOLEAN')", number).isEqualTo(expected);
+      }
+    }
+  }
+
   @Test
   void asStringMethod() {
     final ResultSet rs = database.query("sql", "SELECT (42).asString() as result");

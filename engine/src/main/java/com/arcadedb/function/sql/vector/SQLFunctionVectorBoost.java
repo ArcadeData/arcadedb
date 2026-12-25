@@ -54,7 +54,8 @@ import java.util.Set;
  * Options: {@code boosts} (required, non-empty), {@code limit} (optional, default unbounded).
  * Each boost entry is a map with {@code field} (string) and {@code weight} (number). Rows whose
  * boost field is missing or null contribute 0 for that term. A non-numeric boost-field value
- * throws (silently coercing strings to numbers would mask a data-quality issue).
+ * throws (silently coercing strings to numbers would mask a data-quality issue). A row whose boosted
+ * score is NaN (a NaN boost field) sorts after every row with a number.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -99,7 +100,17 @@ public class SQLFunctionVectorBoost extends SQLFunctionVectorAbstract {
     // A limit of 0 returns here, after the source was validated, without sorting what it would drop
     if (limit == 0)
       return new ArrayList<>(0);
-    scored.sort((a, b) -> Float.compare(b.boostedScore(), a.boostedScore()));
+    // Float.compare orders NaN above every number, so a NaN boosted score (a NaN boost field or
+    // weight) would rank first and, under a limit, evict the real best rows. A score that is not
+    // a number is not a better rank: NaN rows sort last, keeping their relative order, and are
+    // still returned when the limit reaches them (issue #15786).
+    scored.sort((a, b) -> {
+      final boolean aNaN = Float.isNaN(a.boostedScore());
+      final boolean bNaN = Float.isNaN(b.boostedScore());
+      if (aNaN != bNaN)
+        return aNaN ? 1 : -1;
+      return Float.compare(b.boostedScore(), a.boostedScore());
+    });
 
     final int targetSize = Math.min(limit, scored.size());
     final ArrayList<Object> out = new ArrayList<>(targetSize);

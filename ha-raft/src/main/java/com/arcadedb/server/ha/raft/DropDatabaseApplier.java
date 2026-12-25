@@ -97,6 +97,9 @@ final class DropDatabaseApplier {
     // Nor the term of its last materialized view recovery (issue #11555): a database recreated under the same name in this
     // leadership gets the full recovery at its open, not the partial one the dropped database had earned
     sm.viewRecovery.materializedViewsRecoveredInTerm.remove(databaseName);
+    // Nor a rebuild of the indexes a truncate dropped that its open queued (issue #14339): a database created under the same name asks
+    // for its own at its open
+    sm.indexRecovery.forget(databaseName);
     // Nor the marker of a schema session (issue #14592): it spoke of the copy being dropped, and a start that found it would
     // quarantine the database created under the same name since
     sm.appliedIndexes.closeSchemaSession(databaseName);
@@ -316,6 +319,11 @@ final class DropDatabaseApplier {
     synchronized (sm.server.getDatabasesLock()) {
       // Registered again, by an operator's `open database`: not closed under them here, the replay on restart drops it
       if (sm.server.existsDatabase(databaseName))
+        return;
+      // A restore moves its copy to this very directory before it registers it: the files found there in between are the restored
+      // ones, not those of the drop (issue #15760). The next retry runs after it. Asked under the lock the restore moves it under
+      final BackupCoordinator coordinator = sm.server.getBackupCoordinator();
+      if (coordinator != null && coordinator.isInProgress(databaseName, BackupCoordinator.Operation.RESTORE))
         return;
       final Path databaseDirectory = closedDatabaseDirectory(databaseName);
       if (databaseDirectory == null)

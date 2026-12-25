@@ -227,7 +227,7 @@ public class SubqueryStep extends AbstractExecutionStep {
    *
    * @return set of imported variable names, or {@code null} to import all outer variables
    */
-  private static Set<String> computeImportedVariables(final SubqueryClause clause) {
+  public static Set<String> computeImportedVariables(final SubqueryClause clause) {
     final List<String> scope = clause.getScopeVariables();
     if (scope != null) {
       if (scope.size() == 1 && STAR_SCOPE.equals(scope.get(0)))

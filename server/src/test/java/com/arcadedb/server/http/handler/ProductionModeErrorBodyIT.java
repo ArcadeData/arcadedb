@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -84,15 +85,16 @@ class ProductionModeErrorBodyIT extends BaseGraphServerTest {
     }
   }
 
-  // Regression: #15691
-  // A syntax error says where it is in every mode, so Studio can mark the failing token where the message is concealed
+  // Regression: #15691, #15765
+  // A syntax error says where it is in every mode, so Studio can mark the failing token, and says what it is: it is the refusal of
+  // the caller's own text, which names nothing the caller did not send
   @Test
-  void aSyntaxErrorSendsItsPositionButNotItsMessageInProductionMode() throws Exception {
+  void aSyntaxErrorSendsItsPositionAndItsMessageInProductionMode() throws Exception {
     final String cypher = "MATCH (e:Entity {name: 'Kissimmee'}\nreturn e";
     final JSONObject cypherBody = errorBodyOf(post("opencypher", cypher));
 
     assertThat(cypherBody.getString("exception")).isEqualTo(CommandParsingException.class.getName());
-    assertThat(cypherBody.has("detail")).isFalse();
+    assertThat(cypherBody.getString("detail")).startsWith("Syntax error at line 2:0");
     final JSONObject cypherPosition = cypherBody.getJSONObject("position");
     assertThat(cypherPosition.getInt("line")).isEqualTo(2);
     assertThat(cypherPosition.getInt("column")).isEqualTo(0);
@@ -101,7 +103,7 @@ class ProductionModeErrorBodyIT extends BaseGraphServerTest {
     final JSONObject sqlBody = errorBodyOf(post("sql", "SELECT FROM V wher x"));
 
     assertThat(sqlBody.getString("exception")).isEqualTo(CommandSQLParsingException.class.getName());
-    assertThat(sqlBody.has("detail")).isFalse();
+    assertThat(sqlBody.getString("detail")).isNotBlank();
     assertThat(sqlBody.getJSONObject("position").getInt("line")).isEqualTo(1);
     assertThat(sqlBody.getJSONObject("position").getInt("column")).isEqualTo(19);
     assertThat(sqlBody.getJSONObject("position").getInt("length")).isEqualTo(1);
@@ -130,6 +132,56 @@ class ProductionModeErrorBodyIT extends BaseGraphServerTest {
     // dropped on purpose, and said so: a client must not read the nested coordinates from the message instead
     assertThat(body.has("position")).isTrue();
     assertThat(body.isNull("position")).isTrue();
+    // and the text stays concealed: the statement was compiled from a string the engine was handed, which can be stored data (#15765)
+    assertThat(body.has("detail")).isFalse();
+  }
+
+  // Regression: #15765
+  // What does not compile is answered in full in every mode, whatever the language and the endpoint
+  @Test
+  void aStatementThatDoesNotCompileIsAnsweredInFullInProductionMode() throws Exception {
+    assertThat(errorBodyOf(post("opencypher", "RETURN nosuchfn(1)")).getString("detail")).contains("Unknown function 'nosuchfn'");
+    assertThat(errorBodyOf(post("opencypher", "CALL no.such.proc()")).getString("detail"))
+        .contains("Unknown procedure/function: no.such.proc");
+    assertThat(errorBodyOf(post("opencypher", "MATCH (n) RETURN m")).getString("detail")).contains("Variable 'm' not defined");
+    // the reporter's reproduction runs it behind EXPLAIN, which the engine strips before it parses
+    assertThat(errorBodyOf(post("opencypher", "EXPLAIN MATCH (n RETURN n")).getString("detail")).contains("no viable alternative");
+    assertThat(errorBodyOf(post("sql", "SELECT FROM V wher x")).getString("detail")).contains("wher");
+  }
+
+  // Regression: #15765
+  @Test
+  void aStatementThatDoesNotCompileIsAnsweredInFullByTheQueryEndpointsToo() throws Exception {
+    final HttpURLConnection get = (HttpURLConnection) new URI(getServerHttpUrl(
+        "/api/v1/query/graph/opencypher/" + URLEncoder.encode("MATCH (n) RETURN m", StandardCharsets.UTF_8).replace("+", "%20")))
+        .toURL().openConnection();
+    get.setRequestMethod("GET");
+    get.setRequestProperty("Authorization",
+        "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+    assertThat(errorBodyOf(get).getString("detail")).contains("Variable 'm' not defined");
+  }
+
+  // Regression: #15765
+  // A refusal worded while the statement RUNS can quote what it read: point() names the stored crs, and stays concealed
+  @Test
+  void aFailureWhileTheStatementRunsStaysConcealedInProductionMode() throws Exception {
+    command(0, "CREATE VERTEX TYPE Doc15765");
+    command(0, "INSERT INTO Doc15765 SET crs = 'stored-secret-15765'");
+
+    final JSONObject body = errorBodyOf(
+        post("opencypher", "MATCH (d:Doc15765) RETURN point({x: 1, y: 2, crs: d.crs, srid: 7203})"));
+
+    assertThat(body.getString("exception")).isEqualTo(CommandSemanticException.class.getName());
+    assertThat(body.has("detail")).isFalse();
+    assertThat(body.toString()).doesNotContain("stored-secret-15765");
+  }
+
+  // Regression: #15765
+  // The statement the engine compiles is the script with the closing semicolon the server adds, which the caller's text has not
+  @Test
+  void aScriptThatDoesNotParseIsAnsweredInFullWithOrWithoutItsClosingSemicolon() throws Exception {
+    assertThat(errorBodyOf(post("sqlscript", "SELECT FROM ) V")).getString("detail")).isNotBlank();
+    assertThat(errorBodyOf(post("sqlscript", "SELECT FROM ) V;")).getString("detail")).isNotBlank();
   }
 
   // The server adds the closing semicolon of a script to what it parses, and the caller's text has none

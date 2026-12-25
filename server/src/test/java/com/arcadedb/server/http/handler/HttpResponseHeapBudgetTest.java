@@ -22,8 +22,12 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.QueryHeapTracker;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.serializer.JsonEncodingBudget;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.AfterEach;
@@ -37,9 +41,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The answer of a buffered query (POST /command, POST /query, GET /query) is held in the heap until it has been sent, so it takes
@@ -119,6 +126,47 @@ class HttpResponseHeapBudgetTest extends BaseGraphServerTest {
       assertThat(served.statusCode()).as("serializer '" + serializer + "': " + abbreviate(served.body())).isEqualTo(200);
       assertThat(served.body().length()).isGreaterThan(ROWS * PAYLOAD_CHARS);
       awaitReservedBytes(baseline);
+    }
+  }
+
+  @Test
+  void theSerializationOfARowStopsAtTheTimeoutOfTheCommand() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    // the heap is not accounted, and the fixed limit is far
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0L);
+    database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 1L);
+    try (final ResponseHeap heap = new ResponseHeap("test response")) {
+      final JsonEncodingBudget budget = heap.encodingBudget(database);
+      Thread.sleep(20);
+      assertThatThrownBy(() -> JsonSerializer.createJsonSerializer()
+          .serializeResult(database, new ResultInternal(Map.of("v", Collections.nCopies(10_000, "text"))), budget))
+          .isInstanceOf(TimeoutException.class);
+
+      // the next statement has the whole timeout
+      database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 3_600_000L);
+      heap.beginStatement();
+      assertThat(JsonSerializer.createJsonSerializer()
+          .serializeResult(database, new ResultInternal(Map.of("v", Collections.nCopies(10_000, "text"))), budget).length()).isEqualTo(1);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 0L);
+    }
+  }
+
+  @Test
+  void theGraphElementsOfNestedValuesAreAllWritten() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.getSchema().createVertexType("Doc");
+    database.transaction(() -> {
+      for (int i = 0; i < 3; i++)
+        database.newVertex("Doc").set("id", i).save();
+    });
+
+    final JSONObject request = requestOf("MATCH (d:Doc) WITH collect(d) AS l WITH [l, l, [l[0]], [l]] AS n RETURN n, [n, n] AS m", "graph")
+        .put("language", "opencypher");
+    for (final String serializer : new String[] { "graph", "studio" }) {
+      final HttpResponse<String> served = postQuery(request.put("serializer", serializer), "application/json");
+      assertThat(served.statusCode()).as(abbreviate(served.body())).isEqualTo(200);
+      assertThat(new JSONObject(served.body()).getJSONObject("result").getJSONArray("vertices").length()).as(serializer).isEqualTo(3);
     }
   }
 

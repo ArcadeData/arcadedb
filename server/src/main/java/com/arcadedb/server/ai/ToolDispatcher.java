@@ -24,10 +24,12 @@ import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ErrorConcealment;
+import com.arcadedb.server.http.handler.ResponseHeap;
 import com.arcadedb.server.info.SchemaInfo;
 import com.arcadedb.server.info.ServerInfo;
 import com.arcadedb.server.security.DatabaseUserContext;
@@ -187,12 +189,16 @@ public class ToolDispatcher {
       if (!engine.analysisEvaluatesQuery() && !engine.analyze(command).writesNothing())
         return errorJson("Query '" + command + "' is not a read-only statement");
 
-      try (ResultSet rs = database.query(language, command)) {
+      try (ResultSet rs = database.query(language, command); ResponseHeap heap = new ResponseHeap("assistant query")) {
         final JSONArray records = new JSONArray();
         long approxBytes = 0;
         boolean truncated = false;
         while (rs.hasNext()) {
           final Result row = rs.next();
+          // The size of the text below is known only once it is built: what it takes is charged first, one row at a time
+          // the previous row is given back; the statement and its deadline go on
+          heap.giveBackTo(0L);
+          JsonSerializer.countValue(row, true, heap.encodingBudget(database));
           final JSONObject rowJson = new JSONObject(row.toJSON());
           final int sz = rowJson.toString().length();
           // Always allow the first row through so the LLM gets at least one record

@@ -75,7 +75,7 @@ public class GrpcTransactionScriptingAuthorizationIT extends BaseGrpcServerTest 
 
   // The published proof-of-concept: escalate to a server-wide admin from a JS script run inside an external transaction.
   private static final String PWN_USER    = "pwnp29f";
-  private static final String PoC_SCRIPT  = "database.getSecurity().createUser('" + PWN_USER + "', 'pwn'); true";
+  private static final String PoC_SCRIPT  = "database.command('opencypher', `CREATE USER " + PWN_USER + " SET PASSWORD 'Password123!'`); true";
 
   private static final Metadata.Key<String> USER_HEADER     =
       Metadata.Key.of("x-arcade-user", Metadata.ASCII_STRING_MARSHALLER);

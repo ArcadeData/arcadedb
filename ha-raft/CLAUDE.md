@@ -44,6 +44,23 @@ A drop followed by a create of the same name leaves the log with two incarnation
 - **It is read under the install gate.** An entry that waited for an install of its database reads the boundary that install recorded; read before the wait, it would miss it.
 - **A restore (`forceSnapshot`) records no boundary** (`createdDatabase` leaves it out): the entries older than a restore are still replayed over the restored copy, and a replayed restore reinstalls it from the leader unless the persisted position says a previous session did (#7143). Whether those older entries should be skipped too is not settled here.
 
+## A database closed for idleness is still held by this node (#15621)
+
+`arcadedb.server.databaseIdleTimeout` and `arcadedb.server.maxOpenDatabases` close replicated databases too, each node on its own clock: nothing goes into the log, no peer is told, and the apply of the next entry reopens the copy through `databaseFor()`. So "not in the registry" has three meanings now, and `ArcadeDBServer.existsDatabase` / `getDatabaseNames` tell none of them apart:
+
+- **closed for idleness**: in service. Every entry for it has reopened it, so it is no more behind than an open copy;
+- **closed by an operator, restored or dropped** (`isDatabaseHeld`): out of service on purpose;
+- **on disk and never opened since the start** (`databaseLoadAtStartup=false`).
+
+**Anything that answers a peer, or decides what this node holds, asks `isDatabaseOpenOrIdle` / `getOpenOrIdleDatabaseNames`.** The one that hurts is the leader's 404: a follower that resyncs takes it for "the cluster does not hold this database" and marks its own closed copy unverified, which locks it out of that follower (#8589). `existsDatabase` stays right only where the question is whether an instance is open now (the installer's close and swap, the alerts and statistics that must not open a database to report on it).
+
+`IdleDatabaseClose` closes under the database's `InstallApplyGate`, the lock the apply thread holds for a whole entry and an install for its whole run, and only tries it. The order is gate first, `databasesLock` inside it, as on the apply path. Two things a new feature owes it:
+
+- state of a database that lives in memory only, or that a check of the open databases has to lift (a quarantine, a held configuration, a schema change delivered in part), goes into `mustStayOpen`;
+- work that uses a database for long and moves no activity count (shipping or hashing its files) takes `DatabaseIdleCloser.keepOpen` before it resolves the database.
+
+The reopen runs on the apply thread, so every database of the node waits for it: `arcadedb.ha.apply.database_reopen` is that time.
+
 ## `RaftHAServer.getLastAppliedIndex()` does not read ArcadeDB's counter
 
 It reads Ratis: `division.getInfo().getLastAppliedIndex()` -> `StateMachineUpdater.appliedIndex`, which Ratis seeds from `getLatestSnapshot().getIndex()` (in its constructor, and again in `reload()` right *after* `reinitialize()` returns). `ArcadeStateMachine.lastAppliedIndex`, the `AtomicLong`, feeds `takeSnapshot()` and the phase-2 replay floor and is **not** on that path.
@@ -125,6 +142,13 @@ window - `raft.stopCapabilityMonitor()` before the mutation, `raft.startCapabili
 fixture's server list declares placeholder HTTP ports (`2480 + i`), so an entry patched to a different bound port is not
 "in force" and can be learnt over.
 
+## A targeted leadership transfer deposes the leader even when the target cannot win (#15637)
+
+Ratis sends the target `StartLeaderElection`, the target raises its term, and the first reply carrying that term makes the old leader a follower. If the target then collects no majority, nothing gives the leadership back: the cluster waits on election timers, and a target that receives but cannot send keeps answering the other candidates with its higher term, which fails their elections too. Two things keep a transfer away from such a target:
+
+- **A named target is screened like a picked one.** `RaftHAServer.transferLeadership(String, long)` (the HTTP endpoint with a `peerId`, the Java API, `stepDown()`, the wedged-follower escalation, the bootstrap election) goes through `RaftClusterManager.transferLeadershipToNamedPeer`, which waits up to 3 s for the target to be in `followerContactPeers()` and otherwise throws `LeadershipTransferTargetUnreachableException` (HTTP 503) with nothing sent. The unscreened `RaftClusterManager.transferLeadership(String, long)` is for the candidate loop of the no-target `transferLeadership(long, boolean)`, whose peers `selectStepDownTargets` screened: that loop, not the named path, is what `/cluster/leave`, the shutdown hand-off and a leader replacing a database use.
+- **A node that does not lead rebuilds its channel to a peer whose address was replaced** (`StalePeerChannelDetector`, from the health tick). A follower uses its outbound Raft channels only to ask for votes, so nothing else notices that they point at the old address of every pod a rolling restart recreated after it. The leader's view of the target says nothing about this: it is the target's outbound side. The detector follows the JVM's name cache, so a transfer sent within that TTL of the restart can still meet a stale channel. The 503 above does not cover that window: the screen asks whether the leader reaches the target, so it passes, the transfer is sent and it can still cost the cluster its leader until the election timers settle it.
+
 ## Anything that commits must hold the WRAPPED database instance, not the inner one
 
 `LocalDatabase.commit()` writes pages locally. `RaftReplicatedDatabase.commit()` proposes them to Raft and *then* writes them. Code holding the wrong one of the two commits successfully, applies its pages on the leader, and replicates nothing. Followers trail by exactly those page versions, and the next replicated entry touching one of them fails its version check - `WALVersionGapException`, database marked diverged, snapshot resync, and the entry after it breaks the same way. Nothing throws at the point of the mistake, so the symptom always surfaces somewhere else.
@@ -144,7 +168,7 @@ When adding any code path that commits, ask which instance it holds. `Issue5492T
 
 ## The callbacks a leader commit owes run AFTER its recording-session gate and its locks, never inside them (#12251)
 
-A callback of a transaction (`addAfterCommitCallback`, `addAfterCompletionCallbackIfAbsent`: the refresh of a continuous aggregate or a materialized view) is work of its own, with a transaction and a commit of its own, and that commit waits at the recording-session gate (`passRecordingSessionGate`) for any schema session in progress. The session waits for the leader commits counted at the gate (`awaitCommitsPastRecordingSessionGate`, #12098) and then for the database WRITE lock. A callback run while its commit is still counted, or while it holds a read lock, is therefore waited for by the very session it waits for, and both give up at `arcadedb.ha.quorumTimeout` (10 s), every writer behind them with them. A TIMESERIES insert into a type with a continuous aggregate hits it on every out-of-order sample (the append commits its own transaction, the statement's transaction owes the refresh), which is how it was found: 1.3 inserts/s against 185.6/s.
+A callback of a transaction (`addAfterCommitCallback`, `addAfterCompletionCallbackIfAbsent`: the refresh of a continuous aggregate or a materialized view) is work of its own, with a transaction and a commit of its own, and that commit waits at the recording-session gate (`passRecordingSessionGate`) for any schema session in progress. The session waits for the leader commits counted at the gate (`awaitCommitsPastRecordingSessionGate`, #12098) and then for the database WRITE lock. A callback run while its commit is still counted, or while it holds a read lock, is therefore waited for by the very session it waits for, and both give up at `arcadedb.ha.quorumTimeout` (10 s), every writer behind them with them (since #15660 the schema change is then refused). A TIMESERIES insert into a type with a continuous aggregate hits it on every out-of-order sample (the append commits its own transaction, the statement's transaction owes the refresh), which is how it was found: 1.3 inserts/s against 185.6/s.
 
 So a leader `commit()` calls `TransactionContext.deferCallbacks()` on its transaction, and every arm that concludes it (the read-only one, `completeCommit()`, `commit2ndPhase()`, a rollback of a refused commit) hands the callbacks back instead of running them; `commitCountedAtTheRecordingSessionGate` runs them once the commit has left the gate and every lock. `rollback()` and `rollbackAllNested()` do the same on the leader (`rollbackDeferringCallbacks`), since the engine's rollback runs the after-completion callbacks under the read lock; the HTTP handler ends a request that left a transaction open with the second. A new arm that concludes a transaction inside `commit()` inherits this for free; one that fires callbacks by itself does not, so do not call a callback from inside `executeInReadLock` or between the gate and its release.
 
@@ -152,6 +176,14 @@ Two things that are easy to get wrong:
 
 - **The context of the transaction stays on the stack until its callbacks have run.** Off HA the callbacks run before the pop, so a nested commit's callback finds the concluded (inactive) context on top and its `database.transaction()` opens a transaction of its own. Popped first, the enclosing transaction is on top, the callback joins it, and the enclosing rollback takes back work whose own commit had returned. The tails therefore pop through `popEndedTransaction`, which leaves the pop to the commit while it defers, and the commit pops once, after the callbacks, only if its context is still on top.
 - **A test of this must raise `HA_QUORUM_TIMEOUT` above the time it waits.** A session that gives up on the gate by timing out looks exactly like one that did not have to wait, and the stall is a timeout by construction: with the default 10 s a callback that waits 20 s for the schema change passes on the broken code. `Issue12251CommitCallbacksOutsideLocksTest` sets 60 s and waits 20 s.
+
+## A schema change is refused over a leader commit that is not published yet (#15660)
+
+A leader commit asks which indexes and views were registered since it began in its phase 1, under the read lock, and its records reach the committed state only when the apply thread publishes them. A schema change that scans in between misses them for good: an index without their entries (a UNIQUE one then accepts a duplicate), a view that says VALID without their rows. So a schema session never runs its callback while such a commit exists; it waits, at most `arcadedb.ha.quorumTimeout`, and then throws a `NeedRetryException` with nothing changed (and so no quarantine). Three pieces, and each covers what the others cannot:
+
+- **`awaitCommitsPastRecordingSessionGate`**, before the write lock: every commit counted at the gate ENDS. It is what keeps the writer from deadlocking with them (#12098). Skipped when the caller already holds the write lock (`TypeBuilder.create`, `CREATE ... TYPE`): a commit needs the read lock to end, so that wait could only run out.
+- **`awaitPublicationOfPreparedCommits`**, first thing under the write lock: every commit past its phase 1 (`preparedCommits`) is PUBLISHED or withdrawn, and every entry the log accepted is applied. Publication takes no database lock, so this one can be waited for there. Do not wait for the end of a commit under the write lock (`getCommitsInFlight()`, the gate count): it needs the read lock.
+- **`ArcadeStateMachine.isAwaitedHere`**: a commit that timed out and rolled back is not waited for, and Ratis can deliver its request later. Its entry is therefore admitted like one of another node: refused inside the exclusive window, and after a schema change newer than the index it was prepared at (#8686). A new check in `startTransaction` that exempts this node's own entries because "the write lock excludes them" must ask this, not `isLocalOrigin`.
 
 ## A follower creates the types a client's transaction needs THROUGH the leader, and re-bases the transaction (#10067)
 

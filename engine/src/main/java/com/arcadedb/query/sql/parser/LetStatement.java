@@ -23,11 +23,14 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.ExpressionHeapLimit;
 import com.arcadedb.query.sql.executor.InternalResultSet;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -75,6 +78,7 @@ public class LetStatement extends SimpleExecStatement {
     }
 
     if (context != null) {
+      holdOnBudget(context, varName, result);
       final CommandContext varContext = context.getContextDeclaredVariable(varName);
       if (varContext != null)
         varContext.setVariable(varName, result);
@@ -82,6 +86,15 @@ public class LetStatement extends SimpleExecStatement {
         // SET IN THE CURRENT CONTEXT
         context.setVariable(varName, result);
     }
+  }
+
+  private static void holdOnBudget(final CommandContext context, final String varName, final Object value) {
+    if (!QueryHeapBudget.isEnabled())
+      return;
+    final long bytes = value instanceof String || value instanceof Collection<?> || value instanceof Map<?, ?> ?
+        ExpressionHeapLimit.weigh(value) :
+        0L;
+    context.getQueryHeapTracker().holdVariable(varName, bytes < ExpressionHeapLimit.SMALL_BYTES ? 0L : bytes);
   }
 
   @Override
