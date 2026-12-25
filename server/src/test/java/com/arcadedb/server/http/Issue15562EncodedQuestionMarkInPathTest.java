@@ -230,9 +230,9 @@ class Issue15562EncodedQuestionMarkInPathTest {
         assertThat(send(client, "GET", "/api/v1/exists/" + getDatabaseName() + "%3Fb/c", null).statusCode()).isEqualTo(404);
       }
 
-      assertThat(getServer(0).getDatabase(getDatabaseName()).getSchema().existsType("Q15562")).as(
+      assertThat(getServer(0).getDatabaseForOperator(getDatabaseName()).getSchema().existsType("Q15562")).as(
           "the database '%s' ran a command sent to another name", getDatabaseName()).isFalse();
-      assertThat(getServer(0).getDatabase(getDatabaseName()).getSchema().existsType("Q15562Batch")).as(
+      assertThat(getServer(0).getDatabaseForOperator(getDatabaseName()).getSchema().existsType("Q15562Batch")).as(
           "the database '%s' loaded a batch sent to another name", getDatabaseName()).isFalse();
     }
 
@@ -262,8 +262,8 @@ class Issue15562EncodedQuestionMarkInPathTest {
         assertThat(read.statusCode()).as(read.body()).isEqualTo(200);
         assertThat(new JSONObject(read.body()).getJSONArray("result").getJSONObject(0).getLong("c")).isEqualTo(1L);
 
-        assertThat(server.getDatabase(LEGACY).getSchema().existsType("L15562")).isTrue();
-        assertThat(server.getDatabase(DECOY).getSchema().existsType("L15562")).as(
+        assertThat(server.getDatabaseForOperator(LEGACY).getSchema().existsType("L15562")).isTrue();
+        assertThat(server.getDatabaseForOperator(DECOY).getSchema().existsType("L15562")).as(
             "the database '%s' received a request meant for '%s'", DECOY, LEGACY).isFalse();
       } finally {
         for (final String name : new String[] { LEGACY, DECOY })
