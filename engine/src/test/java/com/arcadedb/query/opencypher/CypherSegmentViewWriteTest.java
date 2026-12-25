@@ -35,6 +35,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -128,13 +129,9 @@ class CypherSegmentViewWriteTest {
       // DELETE: nodes met again by later rows, and rows that hold a node a later row deletes
       "$M DETACH DELETE n",
       "$M DETACH DELETE a, n RETURN count(*) AS c",
-      "$M DETACH DELETE a RETURN n.id AS i",
-      "$M DELETE n",
       // DELETE behind a WITH that hands its rows on one at a time (#15960)
       "$M WITH n DETACH DELETE n",
-      "$M WITH a, n DETACH DELETE n RETURN a.id AS i",
       "$M WITH n AS m, a DETACH DELETE m RETURN count(*) AS c",
-      "$M WITH a, n DETACH DELETE a RETURN n.id AS i",
       "$U WITH n, k DETACH DELETE n RETURN k",
       "$U WITH n AS m, k DETACH DELETE m RETURN count(*) AS c",
       "$U WITH a, n, k UNWIND [1, 2] AS x DETACH DELETE n RETURN k, x",
@@ -143,7 +140,6 @@ class CypherSegmentViewWriteTest {
       "$M WITH n, collect(a) AS sources DETACH DELETE n RETURN size(sources) AS c",
       "$M WITH a, n ORDER BY a.id, n.id SET a.v = 2 DETACH DELETE n",
       "$M WITH a, n ORDER BY a.id, n.id DETACH DELETE a RETURN n",
-      "$M WITH a, n ORDER BY a.id, n.id DETACH DELETE a RETURN n.x AS x",
       "$M WITH a, n ORDER BY a.id, n.id DETACH DELETE a RETURN COUNT { (n)-[:R]->() } AS c",
       "$M WITH a, n, [n] AS ns ORDER BY a.id, n.id DETACH DELETE a RETURN ns",
       "$M WITH a, collect(n) AS ns DETACH DELETE a RETURN size([m IN ns WHERE EXISTS { (m)-[:R]->() }]) AS c",
@@ -181,6 +177,22 @@ class CypherSegmentViewWriteTest {
       "$M SET a.v = 3 WITH a, n WHERE EXISTS { (n)-[:R]->(m) WHERE m.v = 3 } RETURN n.id AS i" })
   void aSegmentOverTheViewWritesAsOverTheRecords(final String statement) {
     assertAnswersAsWithoutTheView(statement);
+    assertThat(explain(expand(statement))).as("a segment reads the view").contains("Using Cost-Based Query Optimizer").contains("+ GAV");
+  }
+
+  /** A row that reads a node another row deleted, and a DELETE of a node that keeps relationships, are refused, and nothing is written. */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "$M DETACH DELETE a RETURN n.id AS i | DeletedEntityException",
+      "$M WITH a, n DETACH DELETE n RETURN a.id AS i | DeletedEntityException",
+      "$M WITH a, n DETACH DELETE a RETURN n.id AS i | DeletedEntityException",
+      "$M WITH a, n ORDER BY a.id, n.id DETACH DELETE a RETURN n.x AS x | DeletedEntityException",
+      "$M DELETE n | ObjectInUseException" })
+  void aSegmentOverTheViewIsRefusedAsOverTheRecords(final String statement, final String refusal) {
+    final Outcome records = run(View.NONE, expand(statement));
+    assertThat(records.rows()).singleElement().asString().startsWith("refused: " + refusal);
+    assertThat(records.stored()).as("nothing is written").isEqualTo(initial());
+    assertAnswersAs(records, statement);
     assertThat(explain(expand(statement))).as("a segment reads the view").contains("Using Cost-Based Query Optimizer").contains("+ GAV");
   }
 
@@ -326,8 +338,12 @@ class CypherSegmentViewWriteTest {
 
   private void assertAnswersAsWithoutTheView(final String statement) {
     final Outcome records = run(View.NONE, expand(statement));
-    assertThat(records.stored()).as("the statement writes, or is refused").matches(
-        stored -> !stored.equals(initial()) || records.rows().getFirst().startsWith("refused"));
+    assertThat(records.rows()).as("the statement runs").noneMatch(row -> row.startsWith("refused"));
+    assertThat(records.stored()).as("the statement writes").isNotEqualTo(initial());
+    assertAnswersAs(records, statement);
+  }
+
+  private void assertAnswersAs(final Outcome records, final String statement) {
     assertThat(run(View.EVERY_TYPE, STEPS + expand(statement).replace("UNION ALL ", "UNION ALL " + STEPS))).as("the steps, with the view")
         .isEqualTo(records);
     // last, so that the database it ran on tells how it was planned
