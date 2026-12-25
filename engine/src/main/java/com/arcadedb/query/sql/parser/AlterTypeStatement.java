@@ -628,16 +628,15 @@ public class AlterTypeStatement extends DDLStatement {
 
   /**
    * The last step of {@link #takeBack}: the strategy the type had, which a {@code BUCKETSELECTIONSTRATEGY} item replaces and a new
-   * super type can replace with its own, and the repartition flag those and the bucket items raise. The flag is lowered only when
-   * the buckets are back in the order the strategy maps them by.
+   * super type can replace with its own, and the repartition flag those and the bucket items raise. See
+   * {@link LocalDocumentType#restoreBucketSelectionStrategy}.
    */
   private static void restoreStrategy(final DocumentType type, final BucketSelectionStrategy strategyBefore,
       final boolean needsRepartitionBefore, final List<Integer> bucketIdsBefore) {
-    if (type.getBucketSelectionStrategy() != strategyBefore)
+    if (type instanceof LocalDocumentType local)
+      local.restoreBucketSelectionStrategy(strategyBefore, needsRepartitionBefore, bucketIdsBefore);
+    else if (type.getBucketSelectionStrategy() != strategyBefore)
       type.setBucketSelectionStrategy(strategyBefore);
-    if (!needsRepartitionBefore && type.isNeedsRepartition() && type instanceof LocalDocumentType local
-        && bucketIdsBefore.equals(type.getBucketIds(false)))
-      local.setNeedsRepartition(false);
   }
 
   /**
@@ -790,9 +789,10 @@ public class AlterTypeStatement extends DDLStatement {
         type.removeSuperType(superclass);
         if (position > -1)
           undo.push(() -> {
-            type.addSuperType(superclass);
             if (type instanceof LocalDocumentType local)
-              local.restoreSuperTypePosition(superclass, position, subPosition);
+              local.restoreSuperType(superclass, position, subPosition);
+            else
+              type.addSuperType(superclass);
           });
       }
     }

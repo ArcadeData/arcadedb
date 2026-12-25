@@ -433,6 +433,114 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
     assertThat(superTypeNames("C")).containsExactly("P", "R");
   }
 
+  @Test
+  void setSuperTypesRefusedPutsTheRemovedSuperTypeBackInItsPlace() {
+    // R is kept and P is linked again behind it: the order, which decides the declaration of `k` the type inherits, is saved too
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.k INTEGER (default 1)");
+    database.command("sql", "CREATE DOCUMENT TYPE R");
+    database.command("sql", "CREATE PROPERTY R.k INTEGER (default 2)");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P, R");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE D EXTENDS P");
+
+    final Schema schema = database.getSchema();
+    assertThatThrownBy(() -> schema.getType("C").setSuperTypes(List.of(schema.getType("R"), schema.getType("Q"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("'code'");
+
+    for (int i = 0; i < 2; i++) {
+      assertThat(superTypeNames("C")).containsExactly("P", "R");
+      assertThat(database.getSchema().getType("C").getPolymorphicProperty("k").getDefaultValue()).isEqualTo(1);
+      if (i == 0) {
+        assertThat(schema.getType("P").getSubTypes()).extracting(DocumentType::getName).containsExactly("C", "D");
+        reopenDatabase();
+      }
+    }
+  }
+
+  @Test
+  void setSuperTypesRefusedPutsTheIndexesOfTheRemovedSuperTypeBack() {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.k INTEGER");
+    database.command("sql", "CREATE INDEX ON P (k) UNIQUE");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+    database.transaction(() -> database.command("sql", "INSERT INTO C SET k = 1"));
+
+    final Schema schema = database.getSchema();
+    assertThatThrownBy(() -> schema.getType("C").setSuperTypes(List.of(schema.getType("Q")))).isInstanceOf(SchemaException.class);
+
+    for (int i = 0; i < 2; i++) {
+      assertThat(superTypeNames("C")).containsExactly("P");
+      assertThat(((TypeIndex) database.getSchema().getIndexByName("P[k]")).get(new Object[] { 1 }).hasNext()).isTrue();
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO P SET k = 1")))//
+          .isInstanceOf(DuplicatedKeyException.class);
+      if (i == 0)
+        reopenDatabase();
+    }
+  }
+
+  @Test
+  void setSuperTypesRefusedTakesBackTheSuperTypeAlreadyAddedAndItsStrategy() {
+    // Q1 is accepted, and gives C its own bucket selection strategy, before Q2 is refused
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE Q1");
+    database.command("sql", "ALTER TYPE Q1 BucketSelectionStrategy `thread`");
+    database.command("sql", "CREATE DOCUMENT TYPE Q2");
+    database.command("sql", "CREATE PROPERTY Q2.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+    database.command("sql", "CREATE PROPERTY C.id STRING");
+    database.command("sql", "CREATE INDEX ON C (id) UNIQUE");
+    database.command("sql", "ALTER TYPE C BucketSelectionStrategy `partitioned('id')`");
+    database.transaction(() -> database.command("sql", "INSERT INTO C SET id = 'a'"));
+
+    final Schema schema = database.getSchema();
+    assertThatThrownBy(() -> schema.getType("C").setSuperTypes(List.of(schema.getType("Q1"), schema.getType("Q2"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("'Q2'");
+
+    for (int i = 0; i < 2; i++) {
+      final DocumentType c = database.getSchema().getType("C");
+      assertThat(superTypeNames("C")).containsExactly("P");
+      assertThat(database.getSchema().getType("Q1").getSubTypes()).isEmpty();
+      assertThat(c.getBucketSelectionStrategy().getName()).isEqualTo("partitioned");
+      assertThat(c.isNeedsRepartition()).isFalse();
+      assertThat(database.query("sql", "SELECT FROM C WHERE id = 'a'").stream().count()).isEqualTo(1L);
+      if (i == 0)
+        reopenDatabase();
+    }
+  }
+
+  @Test
+  void setSuperTypesRefusedRelinksASuperTypeWhoseStrategyTheTypeCannotTake() {
+    // P was partitioned after C was linked, and lost its partition index since: a new link to it would copy that strategy to C, which
+    // refuses it. The link held, so it is put back as it was
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.id STRING");
+    database.command("sql", "CREATE INDEX ON P (id) UNIQUE");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+    database.command("sql", "ALTER TYPE P BucketSelectionStrategy `partitioned('id')`");
+    database.command("sql", "DROP INDEX `P[id]`");
+
+    final Schema schema = database.getSchema();
+    assertThatThrownBy(() -> schema.getType("C").setSuperTypes(List.of(schema.getType("Q"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("'Q'")//
+        .hasNoSuppressedExceptions();
+
+    assertThat(superTypeNames("C")).containsExactly("P");
+    assertThat(schema.getType("C").getBucketSelectionStrategy().getName()).isEqualTo("round-robin");
+  }
+
   private List<String> superTypeNames(final String type) {
     return database.getSchema().getType(type).getSuperTypes().stream().map(DocumentType::getName).toList();
   }
