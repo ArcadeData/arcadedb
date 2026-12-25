@@ -49,9 +49,10 @@ public interface SecurityDatabaseUser {
     UPDATE_DATABASE_SETTINGS("updateDatabaseSettings", "update database settings"),//
     /**
      * Run {@code BACKUP DATABASE} and {@code EXPORT DATABASE} without the right to change anything (issue #11334). A backup
-     * holds the whole database whatever the per-type grants of the user, an export also needs READ_RECORD on what it reads. No
-     * built-in group but {@code admin} may run them, and that one through {@link #UPDATE_SECURITY}, which allows them too. The name travels in the replicated security documents: a cluster
-     * stores it only once every peer knows it (capability {@code security-backup-permission}).
+     * holds the whole database whatever the per-type grants of the user, an export also needs READ_RECORD on what it reads, and
+     * {@link #UPDATE_SECURITY} to replace an existing file. No built-in group but {@code admin} may run them, and that one through
+     * {@link #UPDATE_SECURITY}, which allows them too. The name travels in the replicated security documents: a cluster stores it
+     * only once every peer knows it (capability {@code security-backup-permission}).
      */
     BACKUP_DATABASE("backupDatabase", "back up the database");
 
