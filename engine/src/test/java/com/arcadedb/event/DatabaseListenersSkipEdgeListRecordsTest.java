@@ -20,7 +20,10 @@ package com.arcadedb.event;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -33,6 +36,8 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -274,36 +279,41 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
 
   /**
    * A record another transaction committed on a page this one has written is not on this transaction's image of the page: the scan reads
-   * it from the committed state (issue #15892), and asks the listeners about it once, as about any other record.
+   * it from the committed state (issue #15892), and asks the listeners about it once, as about any other record. In a bucket of a type,
+   * and in one no type owns, whose records are asked about once their content is loaded.
    */
-  @Test
-  void aScanAsksTheListenersOnceAboutARecordTheOwnImageOfThePageHides() throws Exception {
-    final DocumentType article = externalArticles();
-    final AtomicReference<RID> mine = new AtomicReference<>();
-    database.transaction(() -> mine.set(database.newDocument("Article").set("body", "mine").save().getIdentity()));
-    final Bucket external = database.getSchema().getBucketByName(article.getBuckets(false).getFirst().getName() + "_ext");
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aScanAsksTheListenersOnceAboutARecordTheOwnImageOfThePageHides(final boolean owned) throws Exception {
+    final DocumentType notes = database.getSchema().buildDocumentType().withName("Notes").withTotalBuckets(1).create();
+    final Bucket bucket = notes.getBuckets(false).getFirst();
+    final List<RID> stored = Collections.synchronizedList(new ArrayList<>());
+    database.transaction(() -> stored.add(database.newDocument("Notes").set("name", "mine").save().getIdentity()));
 
     final List<RID> asked = Collections.synchronizedList(new ArrayList<>());
-    final AtomicReference<Boolean> answer = new AtomicReference<>(true);
-    final BeforeRecordReadListener listener = rid -> {
-      if (rid.getBucketId() == external.getFileId())
-        asked.add(rid);
-      return answer.get() || rid.getBucketId() != external.getFileId();
+    final BeforeRecordReadListener refuse = rid -> {
+      asked.add(rid);
+      return false;
     };
 
     database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
     try {
-      // This transaction has its own image of the page of the values from here on
-      database.lookupByRID(mine.get(), true).asDocument().modify().set("body", "MINE").save();
+      // This transaction has its own image of the page from here on
+      database.lookupByRID(stored.getFirst(), true).asDocument().modify().set("name", "MINE").save();
+      ((DatabaseInternal) database).getTransaction().removeRecordFromCache(stored.getFirst());
 
       final AtomicReference<Throwable> failure = new AtomicReference<>();
       final Thread other = new Thread(() -> {
         try {
-          // The second one does not fit one page
           database.transaction(() -> {
-            database.newDocument("Article").set("body", "theirs").save();
-            database.newDocument("Article").set("body", "x".repeat(600_000)).save();
+            stored.add(database.newDocument("Notes").set("name", "theirs").save().getIdentity());
+            // Grown past one page once it has its slot, so the head of its chain of chunks stays on this page
+            final MutableDocument grown = database.newDocument("Notes").set("name", "x".repeat(100)).save();
+            grown.set("name", "x".repeat(600_000)).save();
+            stored.add(grown.getIdentity());
           });
+          if (!owned)
+            notes.removeBucket(bucket);
         } catch (final Throwable e) {
           failure.set(e);
         }
@@ -311,19 +321,13 @@ class DatabaseListenersSkipEdgeListRecordsTest extends TestHelper {
       other.start();
       other.join();
       assertThat(failure.get()).isNull();
+      assertThat(stored).as("on the page this transaction has written").extracting(RID::getPosition).containsExactly(0L, 1L, 2L);
 
-      database.getEvents().registerListener(listener);
-      final List<RID> scanned = new ArrayList<>();
-      external.iterator().forEachRemaining(record -> scanned.add(record.getIdentity()));
-      assertThat(scanned).as("the value of this transaction and the two the other one committed").hasSize(3);
-      assertThat(asked).containsExactlyElementsOf(scanned);
-
-      asked.clear();
-      answer.set(false);
-      assertThat(external.iterator().hasNext()).as("the listener hides every one of them").isFalse();
-      assertThat(asked).containsExactlyElementsOf(scanned);
+      database.getEvents().registerListener(refuse);
+      assertThat(bucket.iterator().hasNext()).as("the listener hides every one of them").isFalse();
+      assertThat(asked).as("each one once").containsExactlyElementsOf(stored);
     } finally {
-      database.getEvents().unregisterListener(listener);
+      database.getEvents().unregisterListener(refuse);
       database.rollback();
     }
   }
