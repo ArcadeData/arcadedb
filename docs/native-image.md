@@ -465,13 +465,15 @@ binary's own command line, passed like the `-D` flags above (trailing arguments 
 | `-Xmx<size>` | Maximum heap. Default: 80% of the memory the process sees, so the container limit when there is one. |
 | `-XX:MaximumYoungGenerationSizePercent=<n>` | Maximum size of the young generation as a percentage of the maximum heap. This image is built with 16. |
 | `-XX:MaxNewSize=<size>` | Maximum size of the young generation in bytes. When set, the percentage is ignored. A value larger than `-Xmx` is refused at start. |
-| `-XX:+PrintGC -XX:+VerboseGC` | One log line per collection, on standard output. |
+| `-XX:+PrintGC` | One log line per collection, on standard output. |
+| `-XX:+VerboseGC` | With `-XX:+PrintGC`: also the sizes of eden, survivor, and old generation before and after each collection. |
 
 GraalVM CE 25.0.x caps the young generation at one third of the maximum heap by default, which
-leaves the old generation two thirds. A server whose live data in the old generation reaches that
-limit can die with `heap address space is exhausted` (#12639: the 10M x 96-d `LSM_VECTOR` build,
-16 to 18 GiB live under a 24 GiB maximum heap). The image therefore sets the young generation to
-16 percent of the maximum heap, which leaves the old generation 84 percent: about 20.2 GiB of 24 GiB.
+leaves the old generation two thirds. This image sets the young generation to 16 percent of the
+maximum heap, which leaves the old generation 84 percent: about 20.2 GiB of 24 GiB. The reason is a
+10M x 96-d `LSM_VECTOR` build with 16 to 18 GiB of live data under a 24 GiB maximum heap (#12639):
+it died with `heap address space is exhausted` with the default of GraalVM, and finished with
+16 percent. That was one run of each, and why the smaller share avoids the error is not established.
 The share scales with `-Xmx`. A larger percentage gives the young collections more room, a smaller
 one gives the old generation more.
 
