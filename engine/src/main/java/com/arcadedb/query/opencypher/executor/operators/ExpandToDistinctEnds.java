@@ -201,6 +201,9 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
   /** The vertex at the end of the paths of the chain from {@code input}, each once, in the order they are first found. */
   private List<Vertex> distinctEnds(final Result input, final CommandContext context, final WorkGuard guard, final Charge charge) {
     final Vertex start = input.getProperty(hops[0].getSourceVariable());
+    // A far end the input row already binds is the only end a path may reach, as the walk checks it
+    final Object boundEnd = input.getProperty(hops[hops.length - 1].getTargetVariable());
+    final Vertex boundTarget = boundEnd instanceof Vertex vertex ? vertex : null;
     if (start == null)
       // OPTIONAL MATCH leaves the source unbound: the chain produces nothing for it
       return List.of();
@@ -249,6 +252,8 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
             continue;
           }
         }
+        if (boundTarget != null && !x.getIdentity().equals(boundTarget.getIdentity()))
+          continue;
         if (lastHop.getTargetLabels() != null && !lastHop.getTargetLabels().matches(x))
           continue;
         if (found.add(x.getIdentity())) {

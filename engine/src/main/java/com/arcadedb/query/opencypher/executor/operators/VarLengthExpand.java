@@ -130,6 +130,38 @@ public class VarLengthExpand extends AbstractPhysicalOperator implements Distinc
     return sourceVariable;
   }
 
+  public String getRelationshipVariable() {
+    return relationshipVariable;
+  }
+
+  public String getPathVariable() {
+    return pathVariable;
+  }
+
+  public RelationshipPattern getRelationshipPattern() {
+    return pattern;
+  }
+
+  public Direction getTraversalDirection() {
+    return direction;
+  }
+
+  public PathMode getTraversalPathMode() {
+    return pathMode;
+  }
+
+  public TargetLabels getTargetLabels() {
+    return targetLabels;
+  }
+
+  public Set<String> getSameClausePrecedingRelVars() {
+    return sameClausePrecedingRelVars;
+  }
+
+  public String getEdgeTrackingVar() {
+    return edgeTrackingVar;
+  }
+
   @Override
   public String getWalkName() {
     return getOperatorType();
