@@ -315,7 +315,7 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       sendParse(out, "", "SELECT '" + wide + "' AS v");
       final List<WireMessage> refused = sync(out, in);
       assertRefused(refused);
-      assertThat(errorField(refused, 'C')).isIn("54000", "40001");
+      assertThat(errorField(refused, 'C')).isIn("54000", "53200");
       sendParse(out, "", "ROLLBACK");
       sendBind(out, "", "");
       sendExecute(out, "", 0);
@@ -384,7 +384,7 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
     withConnection((out, in) -> withoutRoomToEncodeTheLargeRow(() -> {
       final List<WireMessage> refused = simple(out, in, "UPDATE Large SET touched = true; SELECT FROM Large");
       assertThat(types(refused)).as("refused while it is encoded").contains('T', 'E').doesNotContain('D');
-      assertThat(errorField(refused, 'C')).isEqualTo("40001");
+      assertThat(errorField(refused, 'C')).isEqualTo("53200");
       assertThat(touched()).isZero();
 
       assertThat(types(simple(out, in, "UPDATE Large SET touched = true; SELECT 1 AS one"))).contains('D').doesNotContain('E');
@@ -392,17 +392,21 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
     }));
   }
 
-  /** A driver runs again what is answered 40001: a write the engine has already committed is not. */
+  /** A driver runs again what is answered 40001: an answer that is refused never is, as its write may be committed. */
   @Test
   void aWriteThatIsAppliedIsNotAnsweredAsOneToRunAgain() throws Exception {
     createLargeRow();
     withConnection((out, in) -> withoutRoomToEncodeTheLargeRow(() -> {
-      assertThat(errorField(simple(out, in, "SELECT FROM Large"), 'C')).isEqualTo("40001");
-      assertThat(errorField(simple(out, in, "UPDATE Large SET touched = true RETURN AFTER"), 'C')).isEqualTo("54000");
+      assertThat(errorField(simple(out, in, "SELECT FROM Large"), 'C')).isEqualTo("53200");
+      assertThat(errorField(simple(out, in, "UPDATE Large SET touched = true RETURN AFTER"), 'C')).isEqualTo("53200");
       assertThat(touched()).isEqualTo(1);
 
-      assertThat(errorField(simple(out, in, "COPY (SELECT FROM Large) TO STDOUT"), 'C')).isEqualTo("40001");
-      assertThat(errorField(simple(out, in, "COPY (UPDATE Large SET touched = false RETURN AFTER) TO STDOUT"), 'C')).isEqualTo("54000");
+      assertThat(errorField(simple(out, in, "COPY (SELECT FROM Large) TO STDOUT"), 'C')).isEqualTo("53200");
+      sendParse(out, "", "SELECT FROM Large");
+      sendBind(out, "", "");
+      sendExecute(out, "", 0);
+      assertThat(errorField(sync(out, in), 'C')).isEqualTo("53200");
+      assertThat(errorField(simple(out, in, "COPY (UPDATE Large SET touched = false RETURN AFTER) TO STDOUT"), 'C')).isEqualTo("53200");
       assertThat(touched()).isZero();
       assertStillServing(out, in);
     }));

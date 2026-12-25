@@ -43,6 +43,18 @@ final class PostgresSessionHeap implements AutoCloseable {
   /** What a connection may hold past the budget in the statements that give memory back or end a block, see {@link Charge#addControl}. */
   static final long CONTROL_BYTES = 64 * 1024;
 
+  /**
+   * The other queries hold too much of the budget for what the connection holds. The statement may have run, and committed what it
+   * wrote, before its answer was refused: it is not answered 40001, which drivers take as a request to run it again.
+   */
+  static final class NoRoomException extends QueryHeapBudgetExceededException {
+    static final String SQLSTATE = "53200";
+
+    private NoRoomException(final String message) {
+      super(message);
+    }
+  }
+
   private QueryHeapTracker tracker;
   // how much of CONTROL_BYTES is in use
   private long             control;
@@ -86,7 +98,7 @@ final class PostgresSessionHeap implements AutoCloseable {
     /**
      * Accounts {@code bytes} more, charged in batches: {@link #flush()} charges the last one.
      *
-     * @throws QueryHeapBudgetExceededException when the queries running now hold too much of the budget
+     * @throws NoRoomException            when the queries running now hold too much of the budget
      * @throws HeapLimitExceededException       when the connection alone would hold more than the whole budget
      */
     void add(final long bytes) {
@@ -103,7 +115,7 @@ final class PostgresSessionHeap implements AutoCloseable {
       try {
         add(bytes);
         flush();
-      } catch (final HeapLimitExceededException | QueryHeapBudgetExceededException e) {
+      } catch (final HeapLimitExceededException | NoRoomException e) {
         if (control + bytes > CONTROL_BYTES)
           throw e;
         control += bytes;
@@ -120,7 +132,11 @@ final class PostgresSessionHeap implements AutoCloseable {
       if (tracker == null)
         tracker = new QueryHeapTracker();
       // a refused charge is not counted by the tracker, and what was charged before it stays to be given back
-      tracker.charge(bytes, operation);
+      try {
+        tracker.charge(bytes, operation);
+      } catch (final QueryHeapBudgetExceededException e) {
+        throw new NoRoomException(e.getMessage());
+      }
       charged += bytes;
     }
 

@@ -176,7 +176,6 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
   static final String SQLSTATE_PROGRAM_LIMIT_EXCEEDED = "54000";
-  static final String SQLSTATE_SERIALIZATION_FAILURE = "40001";
   static final String SQLSTATE_INVALID_PARAMETER_VALUE = "22023";
   static final String SQLSTATE_FEATURE_NOT_SUPPORTED = "0A000";
 
@@ -301,8 +300,6 @@ public class PostgresNetworkExecutor extends Thread {
   // same portal name re-bound without a new Parse) never share mutable per-execution state. `portals` above
   // holds only the independent, already-bound portals that describeCommand('P')/executeCommand() operate on.
   private final Map<String, PostgresPortal> preparedStatements    = new HashMap<>();
-  // True once the engine ran the statement of the current simple query in a transaction of its own
-  private boolean                           statementCommitted;
   // What this connection holds on the heap: its prepared statements, its portals, the rows read ahead of the client
   private final PostgresSessionHeap         heap                  = new PostgresSessionHeap();
   // Assigned in the constructor from the SERVER's configuration, not at field initialisation off the
@@ -1631,7 +1628,6 @@ public class PostgresNetworkExecutor extends Thread {
     QueryAdmissionGate.Ticket admission = null;
     // The registry entry a CancelRequest stops, over the same window as the slot (issue #9689)
     RunningStatement statement = null;
-    statementCommitted = false;
     // What the rows held until they are written are charged
     final PostgresSessionHeap.Charge rowsCharge = heap.newCharge(ROWS_OPERATION);
     try {
@@ -1784,7 +1780,6 @@ public class PostgresNetworkExecutor extends Thread {
               statement = startStatement(query.language, query.query);
             }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
-            statementCommitted = !database.isTransactionActive();
           }
         }
       }
@@ -1830,12 +1825,8 @@ public class PostgresNetworkExecutor extends Thread {
       // A COPY this server declines is not a syntax error, and the message says what to do instead.
       failSimpleQuery(e.getMessage(), e.sqlState);
     } catch (final Exception e) {
-      String sqlState = sqlStateFor(e);
-      if (statementCommitted && SQLSTATE_SERIALIZATION_FAILURE.equals(sqlState) && !isReadOnly(query.language, query.query))
-        // The write is applied and only its answer was refused: a driver must not run it again
-        sqlState = SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
       failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
-          sqlState);
+          sqlStateFor(e));
     } finally {
       rowsCharge.release();
       if (admission != null)
@@ -3746,7 +3737,6 @@ public class PostgresNetworkExecutor extends Thread {
       }
     } else
       resultSet = database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters);
-    statementCommitted = !database.isTransactionActive();
 
     // From here to the end the result set is owned by this method and closed on every exit - a refusal below, a
     // failure while streaming - and NOT closed twice: browseAndCacheBoundedResultSet closes what it materializes.
@@ -5561,10 +5551,12 @@ public class PostgresNetworkExecutor extends Thread {
       return PostgresType.UnsupportedTypeException.SQLSTATE; // feature_not_supported: a parameter type this protocol does not decode
     if (error instanceof PostgresType.MalformedValueException malformed)
       return malformed.sqlState; // invalid_text_representation, invalid_binary_representation: the client's value is no value of its type
+    if (CauseChain.contains(error, PostgresSessionHeap.NoRoomException.class))
+      return PostgresSessionHeap.NoRoomException.SQLSTATE; // out_of_memory: not a conflict to run the statement again for
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
-      case RETRY -> SQLSTATE_SERIALIZATION_FAILURE;
+      case RETRY -> "40001";
       case ARITHMETIC -> arithmeticSqlState(error);
       case DUPLICATED_KEY -> "23505"; // unique_violation
       case ALREADY_EXISTS -> alreadyExistsSqlState(error);
@@ -6352,16 +6344,6 @@ public class PostgresNetworkExecutor extends Thread {
   private void setErrorInTx() {
     if (explicitTransactionStarted)
       errorInTransaction = true;
-  }
-
-  /** Whether the engine can tell that a statement, or the one a COPY runs, writes nothing. */
-  private boolean isReadOnly(final String language, final String text) {
-    try {
-      final String statement = PostgresCopyStatement.isCopy(text) ? PostgresCopyStatement.parse(text).getQuery() : text;
-      return database.getQueryEngine(language).analyze(toEngineText(language, statement)).isIdempotent();
-    } catch (final Exception e) {
-      return false;
-    }
   }
 
   /**

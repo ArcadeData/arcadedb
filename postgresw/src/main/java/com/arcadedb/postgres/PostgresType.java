@@ -230,9 +230,10 @@ public enum PostgresType {
       .append(POSTGRES_TIMETZ_OUTPUT).toFormatter();
   // PostgreSQL's uuid, which only a bound parameter carries here: no column is announced under it (issue #11838)
   private static final int               UUID_CODE                   = 2950;
-  // The characters the plain text of a decimal may have before they are counted: in an array, what every element is counted anyway
-  private static final int               MAX_UNCOUNTED_IN_ARRAY      = 8;
+  // The characters the plain text of a decimal may have before they are counted
   private static final int               MAX_UNCOUNTED_CHARACTERS    = 1024;
+  // What the budget counts for each element of an array besides its text
+  private static final int               COUNTED_PER_ELEMENT         = 8;
 
   /**
    * Renders a record, a row, a map or a path of a json column as the HTTP API does (issue #11958), vertex edge counts left out as
@@ -1699,9 +1700,10 @@ public enum PostgresType {
     else
       zeros = scale - value.precision() + 1;
     final long uncounted = Math.max(0L, zeros) + (digitsCounted ? 0L : value.precision());
-    if (uncounted > (digitsCounted ? MAX_UNCOUNTED_IN_ARRAY : MAX_UNCOUNTED_CHARACTERS)) {
+    final long allowance = digitsCounted ? COUNTED_PER_ELEMENT : 0L;
+    if (uncounted > (digitsCounted ? COUNTED_PER_ELEMENT : MAX_UNCOUNTED_CHARACTERS)) {
       heap.beginValue();
-      heap.text(uncounted);
+      heap.text(uncounted - allowance);
       heap.endValue();
     }
     return value.toPlainString();

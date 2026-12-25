@@ -115,6 +115,9 @@ class PostgresRowHeapTest {
       final BigDecimal digits = new BigDecimal("7".repeat(75) + "." + "7".repeat(1025));
       assertThat(PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, Collections.nCopies(elements, digits), heap))
           .hasSize(elements * (1101 + 1) + 1);
+      final int many = 4_000_001;
+      assertThat(PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC, Collections.nCopies(many, new BigDecimal("1E+9")), heap))
+          .hasSize(many * 11 + 1);
     }
   }
 
