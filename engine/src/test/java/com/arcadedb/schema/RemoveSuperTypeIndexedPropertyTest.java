@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.bucketselectionstrategy.BucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
@@ -487,7 +488,7 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
 
   @Test
   void setSuperTypesRefusedTakesBackTheSuperTypeAlreadyAddedAndItsStrategy() {
-    // Q1 is accepted, and gives C its own bucket selection strategy, before Q2 is refused
+    // Q1, whose bucket selection strategy C would inherit, is accepted before Q2 is refused
     database.command("sql", "CREATE DOCUMENT TYPE P");
     database.command("sql", "CREATE DOCUMENT TYPE Q1");
     database.command("sql", "ALTER TYPE Q1 BucketSelectionStrategy `thread`");
@@ -539,6 +540,58 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
 
     assertThat(superTypeNames("C")).containsExactly("P");
     assertThat(schema.getType("C").getBucketSelectionStrategy().getName()).isEqualTo("round-robin");
+  }
+
+  @Test
+  void setSuperTypesRefusedKeepsAStrategyTheTypeCouldNotBeGivenAgain() {
+    // C lost its partition index after it was partitioned: assigning the strategy again is refused, so it must never be replaced
+    database.command("sql", "CREATE DOCUMENT TYPE Q1");
+    database.command("sql", "CREATE DOCUMENT TYPE Q2");
+    database.command("sql", "CREATE PROPERTY Q2.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+    database.command("sql", "CREATE INDEX ON C (code) UNIQUE");
+    database.command("sql", "ALTER TYPE C BucketSelectionStrategy `partitioned('code')`");
+    database.command("sql", "DROP INDEX `C[code]`");
+
+    final Schema schema = database.getSchema();
+    final DocumentType c = schema.getType("C");
+    final BucketSelectionStrategy strategy = c.getBucketSelectionStrategy();
+    assertThatThrownBy(() -> c.setSuperTypes(List.of(schema.getType("Q1"), schema.getType("Q2"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("'Q2'")//
+        .hasNoSuppressedExceptions();
+
+    assertThat(superTypeNames("C")).isEmpty();
+    assertThat(c.getBucketSelectionStrategy()).isSameAs(strategy);
+  }
+
+  @Test
+  void setSuperTypesInheritsTheStrategyAndARefusedStrategyTakesTheLinksBack() {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE T");
+    database.command("sql", "ALTER TYPE T BucketSelectionStrategy `thread`");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.id STRING");
+    database.command("sql", "CREATE INDEX ON Q (id) UNIQUE");
+    database.command("sql", "ALTER TYPE Q BucketSelectionStrategy `partitioned('id')`");
+    database.command("sql", "DROP INDEX `Q[id]`");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P");
+
+    final Schema schema = database.getSchema();
+    final DocumentType c = schema.getType("C");
+    assertThatThrownBy(() -> c.setSuperTypes(List.of(schema.getType("Q"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("partitioned")//
+        .hasNoSuppressedExceptions();
+    assertThat(superTypeNames("C")).containsExactly("P");
+    assertThat(schema.getType("Q").getSubTypes()).isEmpty();
+    assertThat(c.getBucketSelectionStrategy().getName()).isEqualTo("round-robin");
+
+    c.setSuperTypes(List.of(schema.getType("T")));
+    reopenDatabase();
+    assertThat(superTypeNames("C")).containsExactly("T");
+    assertThat(database.getSchema().getType("C").getBucketSelectionStrategy().getName()).isEqualTo("thread");
   }
 
   private List<String> superTypeNames(final String type) {
