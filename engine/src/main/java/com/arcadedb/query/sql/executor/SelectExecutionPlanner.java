@@ -1498,13 +1498,15 @@ public class SelectExecutionPlanner {
       info.projectionAfterOrderBy = new Projection();
       info.projectionAfterOrderBy.setItems(new ArrayList<>());
       boolean keepsAll = false;
+      final List<ProjectionItem> carriedColumns = new ArrayList<>();
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(item, info, carriedColumns);
         // an excluded column stays excluded, rather than coming back as a null column (#12453)
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
         info.projectionAfterOrderBy.getItems().add(after);
       }
+      info.projection.getItems().addAll(carriedColumns);
       if (keepsAll)
         // `*` copies every column of the row, so the columns generated for the ORDER BY are excluded by name (#12453)
         for (final ProjectionItem item : additionalOrderByProjections) {
@@ -1547,6 +1549,27 @@ public class SelectExecutionPlanner {
         }
       }
     }
+  }
+
+  /**
+   * The item by which a projection that runs after {@code info.projection} (after the ORDER BY or the UNWIND) reads the column of
+   * {@code item} back. By its name, except a {@code $} column of a GROUP BY: a {@code $} name resolves to the context variable before the
+   * column of the row, so a LET key answered the last record's value for every group. That one is written a second time under a generated
+   * alias ({@code carriedColumns}) and named back from there. An UNWIND item is left alone: its value exists only under its own name.
+   */
+  private static ProjectionItem readBackColumn(final ProjectionItem item, final QueryPlanningInfo info,
+      final List<ProjectionItem> carriedColumns) {
+    final String name = item.getProjectionAliasAsString();
+    if (info.groupBy == null || item.isAll() || item.exclude || !name.startsWith("$") || info.unwind != null && info.unwind.getItems()
+        .stream().anyMatch(i -> name.equals(i.getStringValue())))
+      return projectionFromAlias(new Identifier(name));
+
+    final Identifier carried = new Identifier(
+        GeneratedAlias.PREFIX + "DOLLAR_COLUMN$$$_" + (info.projection.getItems().size() + carriedColumns.size()));
+    final ProjectionItem column = item.copy();
+    column.setAlias(carried);
+    carriedColumns.add(column);
+    return new ProjectionItem(new Expression(carried), item.getProjectionAlias(), null);
   }
 
   /**
@@ -1652,13 +1675,15 @@ public class SelectExecutionPlanner {
       info.projectionAfterUnwind = new Projection();
       info.projectionAfterUnwind.setItems(new ArrayList<>());
       boolean keepsAll = false;
+      final List<ProjectionItem> carriedColumns = new ArrayList<>();
       for (final ProjectionItem item : info.projection.getItems()) {
-        final ProjectionItem after = projectionFromAlias(new Identifier(item.getProjectionAliasAsString()));
+        final ProjectionItem after = readBackColumn(item, info, carriedColumns);
         // an excluded column stays excluded, rather than coming back as a null column
         after.exclude = item.exclude;
         keepsAll |= item.isAll();
         info.projectionAfterUnwind.getItems().add(after);
       }
+      info.projection.getItems().addAll(carriedColumns);
       if (keepsAll)
         // `*` copies every column of the row, so the columns generated for the UNWIND are excluded by name
         for (final ProjectionItem item : additionalUnwindProjections)

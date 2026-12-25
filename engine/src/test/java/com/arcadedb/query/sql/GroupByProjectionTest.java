@@ -336,6 +336,37 @@ class GroupByProjectionTest {
       assertThat(column("SELECT $x AS key, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY key", "key")).containsExactly("a", "b");
     }
 
+    // Regression: #15990
+    @Test
+    void letKeyKeepsItsValueUnderAnOrderByThatIsNotProjected() {
+      // THE COUNT KEEPS THE SORT ITSELF OUT OF THE TEST
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k", "$x")).containsExactly("a", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC LIMIT 1", "$x")).containsExactly("b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY $x DESC, k", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY max(k) DESC", "$x")).containsExactly("b", "a");
+      assertThat(column("SELECT $x FROM P LET $x = g GROUP BY $x ORDER BY k", "$x")).containsExactlyInAnyOrder("a", "b");
+    }
+
+    // Regression: #15990
+    @Test
+    void letKeyKeepsItsValueThroughAnUnwind() {
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x UNWIND [1, 2] AS u", "$x"))
+          .containsExactly("a", "a", "b", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x UNWIND k", "$x")).containsExactly("a", "b");
+      assertThat(column("SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x ORDER BY k DESC UNWIND [1, 2] AS u", "$x"))
+          .containsExactly("b", "b", "a", "a");
+    }
+
+    @Test
+    void theCarriedLetKeyIsNotReturned() {
+      for (final String clause : List.of("ORDER BY k", "UNWIND k", "ORDER BY k UNWIND [1] AS c"))
+        try (final ResultSet rs = database.query("sql", "SELECT $x, count(*) AS c FROM P LET $x = g GROUP BY $x " + clause)) {
+          while (rs.hasNext())
+            assertThat(rs.next().getPropertyNames()).as(clause).containsExactlyInAnyOrder("$x", "c");
+        }
+    }
+
     // Regression: #14875
     @Test
     void twoLetKeysKeepTheirOwnValues() {
