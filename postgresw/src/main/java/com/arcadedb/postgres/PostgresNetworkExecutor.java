@@ -3820,6 +3820,7 @@ public class PostgresNetworkExecutor extends Thread {
             // the delimiter, the quotes and the escapes, or the NULL marker
             rowHeap.written(line.length() - start - length);
           }
+          rowHeap.written(1);
           copy.endRow(line);
           encoded = appendCopyData(out, line, encoder, encoded);
         }
