@@ -621,14 +621,18 @@ public class SelectExecutor {
   private void fallBackToScan(final List<IndexCursor> cursors, final RuntimeException cause) {
     LogManager.instance().log(this, Level.FINE, "Index dropped or rebuilt while the query was starting, scanning instead: %s",
         null, cause != null ? cause.getMessage() : "its sub-indexes changed under the lookup");
+    closeQuietly(cursors);
+    usedIndexes = null;
+    indexCandidateLimit = -1;
+  }
+
+  private static void closeQuietly(final List<IndexCursor> cursors) {
     for (final IndexCursor cursor : cursors)
       try {
         cursor.close();
       } catch (final RuntimeException ignore) {
         // KEEP CLOSING THE OTHERS
       }
-    usedIndexes = null;
-    indexCandidateLimit = -1;
   }
 
   /**
@@ -1029,8 +1033,14 @@ public class SelectExecutor {
             keys.add(key);
         }
         final List<IndexCursor> inCursors = new ArrayList<>(keys.size());
-        for (final Object key : keys)
-          inCursors.add(lookup(node.index, key));
+        try {
+          for (final Object key : keys)
+            inCursors.add(lookup(node.index, key));
+        } catch (final RuntimeException e) {
+          // NO MERGE OWNS THEM YET, AND A RANGE READS LAZILY: LEFT OPEN, IT WOULD KEEP THE FILES IT READS FROM BEING DROPPED
+          closeQuietly(inCursors);
+          throw e;
+        }
         // DELIBERATE, NOT JUST CONVENIENT REUSE: THE OUTER MultiIndexCursor NEVER PULLS MORE THAN indexCandidateLimit
         // CANDIDATES ACROSS ALL ITS CHILDREN COMBINED, SO NO SINGLE VALUE'S NESTED CURSOR CAN LEGITIMATELY NEED MORE.
         // THE MERGE ALSO RETURNS EACH RECORD ONCE WHEN equals() CANNOT VOUCH THAT THE KEYS ARE DIFFERENT (A byte[], SAY)
@@ -1093,7 +1103,8 @@ public class SelectExecutor {
         // CHECK IF THERE IS ANOTHER INDEXED NODE ON THE SIBLING THAT IS UNIQUE (TO PREFER TO THIS)
         final TypeIndex rightIndex = ((SelectTreeNode) parentNode.right).index;
         if (rightIndex != null && rightIndex.isUnique()) {
-          // DO NOT USE THIS INDEX (NOT UNIQUE), NOT WORTH IT
+          // DO NOT USE THIS INDEX (NOT UNIQUE), NOT WORTH IT. NOBODY ELSE CLOSES ITS CURSOR
+          cursor.close();
           node.index = null;
           return;
         }

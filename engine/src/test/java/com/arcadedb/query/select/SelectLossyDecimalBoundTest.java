@@ -18,8 +18,12 @@
  */
 package com.arcadedb.query.select;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndexCompacted;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -213,6 +217,44 @@ class SelectLossyDecimalBoundTest extends TestHelper {
       assertThat(ids(database.select().fromType(name).where().property("m").in().value(List.of(0.3d, 0.1f)).documents())).as(name)
           .containsExactlyInAnyOrder(1, 2, 3, 6, 7);
     }
+  }
+
+  /** The range around a value reads lazily: the one a unique index on the other side of an AND makes useless has to be closed. */
+  @Test
+  void theCursorAnotherIndexReplacesIsClosed() throws Exception {
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
+    final DocumentType type = database.getSchema().buildDocumentType().withName("Compacted").withTotalBuckets(1).create();
+    type.createProperty("m", Type.DECIMAL);
+    type.createProperty("id", Type.INTEGER);
+    // small pages, for the compacted index to span several
+    final TypeIndex onDecimal = database.getSchema().buildTypeIndex("Compacted", new String[] { "m" })
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false).withPageSize(1024).create();
+    type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+    database.transaction(() -> {
+      for (int i = 0; i < 600; i++)
+        database.newDocument("Compacted").set("id", i, "m", new BigDecimal("0.3000000000000000" + i % 2)).save();
+    });
+    final LSMTreeIndex index = (LSMTreeIndex) onDecimal.getIndexesOnBuckets()[0];
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+    final LSMTreeIndexCompacted compacted = index.getMutableIndex().getSubIndex();
+
+    try (final SelectIterator<Document> open = database.select().fromType("Compacted").where().property("m").eq().value(0.3d)
+        .documents()) {
+      assertThat(open.hasNext()).isTrue();
+      assertThat(compacted.countActiveCursors()).as("the range is read lazily").isPositive();
+    }
+    assertThat(compacted.countActiveCursors()).isZero();
+
+    final SelectIterator<Document> eq = database.select().fromType("Compacted").where().property("m").eq().value(0.3d).and()
+        .property("id").eq().value(7).documents();
+    assertThat(ids(eq)).containsExactly(7);
+    assertThat(compacted.countActiveCursors()).isZero();
+
+    final SelectIterator<Document> in = database.select().fromType("Compacted").where().property("m").in().value(List.of(0.3d, 0.5d))
+        .and().property("id").eq().value(7).documents();
+    assertThat(ids(in)).containsExactly(7);
+    assertThat(compacted.countActiveCursors()).isZero();
   }
 
   /** The seek spans several values of the first decimal, so the second one is in order within each of them only. */
