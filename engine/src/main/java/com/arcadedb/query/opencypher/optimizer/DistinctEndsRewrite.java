@@ -68,6 +68,9 @@ import java.util.Set;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class DistinctEndsRewrite {
+  // Names nobody reads: the two leading spaces are how isAnonymous tells an engine-given name from a statement's
+  private static final String      FIXED_LENGTH_HOP = "  fixedLengthHop";
+  private static final String      FIXED_LENGTH_REL = "  fixedLengthRel";
   private static final Set<String> DISTINCT_AGGREGATIONS = Set.of("count", "sum", "avg", "min", "max");
   private static final Set<String> PLAIN_AGGREGATIONS    = Set.of("min", "max");
 
@@ -134,7 +137,7 @@ final class DistinctEndsRewrite {
     final Integer maxHops = pattern.getMaxHops();
     if (minHops == null || !minHops.equals(maxHops) || minHops < 2 || minHops > 16)
       return null;
-    if (walk.getSourceVariable() == null || isAnonymous(walk.getTargetVariable()) || walk.getTargetVariable() == null)
+    if (walk.getSourceVariable() == null || walk.getTargetVariable() == null || isAnonymous(walk.getTargetVariable()))
       return null;
     if (isBound(walk.getRelationshipVariable()) || isBound(walk.getPathVariable()) || isBound(pattern.getVariable()))
       return null;
@@ -151,7 +154,7 @@ final class DistinctEndsRewrite {
     String source = walk.getSourceVariable();
     for (int i = 0; i < minHops; i++) {
       final boolean last = i == minHops - 1;
-      final String target = last ? walk.getTargetVariable() : "  fixedLengthHop" + i;
+      final String target = last ? walk.getTargetVariable() : FIXED_LENGTH_HOP + i;
       final ExpandAll hop = new ExpandAll(child, source, null, target, walk.getTraversalDirection(), edgeTypes,
           walk.getEstimatedCost(), walk.getEstimatedCardinality());
       // Every hop must not reuse a relationship bound before the pattern, nor one an earlier hop took
@@ -163,7 +166,7 @@ final class DistinctEndsRewrite {
       if (!preceding.isEmpty())
         hop.setSameClausePrecedingRelVars(preceding);
       if (!last)
-        hop.setEdgeTrackingVar("  fixedLengthRel" + i);
+        hop.setEdgeTrackingVar(FIXED_LENGTH_REL + i);
       if (last)
         hop.setTargetLabels(walk.getTargetLabels());
       hops.add(hop);

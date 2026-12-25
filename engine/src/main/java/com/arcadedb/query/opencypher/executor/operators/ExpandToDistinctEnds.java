@@ -73,7 +73,6 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
   private static final int FRONTIER_ENTRY_BYTES = 96;
 
   private final ExpandAll[]   hops;
-  private final ExpandAll     replacedTop;
   // checkedAgainst[i][j]: hop i must not reuse the relationship hop j bound (j < i)
   private final boolean[][]   checkedAgainst;
   // The relationship variables bound below the chain that hop i must not reuse, or null
@@ -85,7 +84,6 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
   public ExpandToDistinctEnds(final List<ExpandAll> hops) {
     super(hops.getFirst().getChild(), hops.getLast().getEstimatedCost(), hops.getLast().getEstimatedCardinality());
     this.hops = hops.toArray(new ExpandAll[0]);
-    this.replacedTop = hops.getLast();
 
     final int count = this.hops.length;
     checkedAgainst = new boolean[count][count];
@@ -115,7 +113,7 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
     for (final ExpandAll hop : hops)
       if (IncomingEdgeLookup.isNeeded(context, context.getDatabase(), hop.getDirection().toArcadeDirection(), hop.getEdgeTypes()))
         // The incoming side of a unidirectional type is answered by the query's lookup, which the replaced chain knows
-        return replacedTop.execute(context, nRecords);
+        return replacedChainKeepingBoundEnd(context, nRecords);
 
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     final ResultSet inputResults = child.execute(context, nRecords);
@@ -198,15 +196,104 @@ public class ExpandToDistinctEnds extends AbstractPhysicalOperator {
     void charge(long elements, long bytes);
   }
 
+  /**
+   * The replaced chain, run one input row at a time so a far end the row already binds stays the only end a path may
+   * reach: the chain's last hop overwrites the far-end variable with every end it reaches, so handing it all rows at
+   * once would lose the binding (a closed pattern such as {@code (p)-[:U*2]-(p)} would count ends other than p).
+   */
+  private ResultSet replacedChainKeepingBoundEnd(final CommandContext context, final int nRecords) {
+    final ResultSet inputResults = child.execute(context, nRecords);
+    final String endVariable = hops[hops.length - 1].getTargetVariable();
+
+    return new ResultSet() {
+      private final List<Result> buffer      = new ArrayList<>();
+      private       int          bufferIndex = 0;
+      private       boolean      finished    = false;
+
+      @Override
+      public boolean hasNext() {
+        if (bufferIndex < buffer.size())
+          return true;
+        if (finished)
+          return false;
+        fetchMore(nRecords > 0 ? nRecords : 100);
+        return bufferIndex < buffer.size();
+      }
+
+      @Override
+      public Result next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        return buffer.get(bufferIndex++);
+      }
+
+      private void fetchMore(final int n) {
+        buffer.clear();
+        bufferIndex = 0;
+        while (buffer.size() < n && inputResults.hasNext()) {
+          final Result input = inputResults.next();
+          final Object boundEnd = input.getProperty(endVariable);
+          final Vertex boundTarget = boundEnd instanceof Vertex vertex ? vertex : null;
+          ResultSet walked = singleRow(input);
+          for (final ExpandAll hop : hops)
+            walked = hop.expand(context, nRecords, walked);
+          final ResultSet chain = walked;
+          try (chain) {
+            while (chain.hasNext()) {
+              final Result row = chain.next();
+              if (boundTarget != null) {
+                final Object end = row.getProperty(endVariable);
+                if (!(end instanceof Vertex vertex) || !vertex.getIdentity().equals(boundTarget.getIdentity()))
+                  continue;
+              }
+              buffer.add(row);
+            }
+          }
+        }
+        if (buffer.isEmpty())
+          finished = true;
+      }
+
+      @Override
+      public void close() {
+        inputResults.close();
+      }
+    };
+  }
+
+  /** A result set holding the one input row a fallback walk starts from. */
+  private static ResultSet singleRow(final Result row) {
+    return new ResultSet() {
+      private boolean taken = false;
+
+      @Override
+      public boolean hasNext() {
+        return !taken;
+      }
+
+      @Override
+      public Result next() {
+        if (taken)
+          throw new NoSuchElementException();
+        taken = true;
+        return row;
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+  }
+
   /** The vertex at the end of the paths of the chain from {@code input}, each once, in the order they are first found. */
   private List<Vertex> distinctEnds(final Result input, final CommandContext context, final WorkGuard guard, final Charge charge) {
     final Vertex start = input.getProperty(hops[0].getSourceVariable());
-    // A far end the input row already binds is the only end a path may reach, as the walk checks it
-    final Object boundEnd = input.getProperty(hops[hops.length - 1].getTargetVariable());
-    final Vertex boundTarget = boundEnd instanceof Vertex vertex ? vertex : null;
     if (start == null)
       // OPTIONAL MATCH leaves the source unbound: the chain produces nothing for it
       return List.of();
+    // A far end the input row already binds is the only end a path may reach, as the walk checks it
+    final Object boundEnd = input.getProperty(hops[hops.length - 1].getTargetVariable());
+    final Vertex boundTarget = boundEnd instanceof Vertex vertex ? vertex : null;
 
     final EdgeIdentitySet[] external = new EdgeIdentitySet[hops.length];
     for (int i = 0; i < hops.length; i++)
