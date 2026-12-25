@@ -176,6 +176,7 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
   static final String SQLSTATE_PROGRAM_LIMIT_EXCEEDED = "54000";
+  static final String SQLSTATE_SERIALIZATION_FAILURE = "40001";
   static final String SQLSTATE_INVALID_PARAMETER_VALUE = "22023";
   static final String SQLSTATE_FEATURE_NOT_SUPPORTED = "0A000";
 
@@ -1628,6 +1629,8 @@ public class PostgresNetworkExecutor extends Thread {
     QueryAdmissionGate.Ticket admission = null;
     // The registry entry a CancelRequest stops, over the same window as the slot (issue #9689)
     RunningStatement statement = null;
+    // True once the engine ran the statement in a transaction of its own
+    boolean committed = false;
     // What the rows held until they are written are charged
     final PostgresSessionHeap.Charge rowsCharge = heap.newCharge(ROWS_OPERATION);
     try {
@@ -1780,13 +1783,11 @@ public class PostgresNetworkExecutor extends Thread {
               statement = startStatement(query.language, query.query);
             }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
+            committed = !database.isTransactionActive();
           }
         }
       }
       final List<Result> cachedResultSet = browseAndCacheBoundedResultSet(resultSet, rowsCharge);
-      // Committed before anything is written back, so a commit that fails is answered with an ErrorResponse rather
-      // than after a RowDescription and a CommandComplete that already told the client the statement succeeded
-      commitSimpleQueryTransaction();
       profile.addEngineNanos(System.nanoTime() - engineStart);
 
       final long serStart = System.nanoTime();
@@ -1811,6 +1812,9 @@ public class PostgresNetworkExecutor extends Thread {
         writeRowDescription(columns);
         writeDataRows(cachedResultSet, columns);
       }
+      // Committed after the rows and before the CommandComplete, as PostgreSQL does: a commit that fails, or a row that cannot be
+      // sent, is answered with an ErrorResponse, and the writes of a message that ends with one are rolled back
+      commitSimpleQueryTransaction();
       // query.query is the language-prefix-stripped text (the tag matches bare "BEGIN"/"COMMIT"/... against it); the raw
       // queryText still carries a "{sql}" prefix when the client sends one, which the tag doesn't recognise and answers
       // with an empty command tag instead of e.g. "BEGIN". A statement the engine ran is tagged from what it parsed, not its
@@ -1824,8 +1828,12 @@ public class PostgresNetworkExecutor extends Thread {
       // A COPY this server declines is not a syntax error, and the message says what to do instead.
       failSimpleQuery(e.getMessage(), e.sqlState);
     } catch (final Exception e) {
+      String sqlState = sqlStateFor(e);
+      if (committed && SQLSTATE_SERIALIZATION_FAILURE.equals(sqlState) && !isReadOnly(query.language, query.query))
+        // The write is applied and only its answer was refused: a driver must not run it again
+        sqlState = SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
       failSimpleQuery(statementErrorMessage("executing", e, query != null ? query.language : null, query != null ? query.query : null),
-          sqlStateFor(e));
+          sqlState);
     } finally {
       rowsCharge.release();
       if (admission != null)
@@ -3494,6 +3502,7 @@ public class PostgresNetworkExecutor extends Thread {
     try (final PostgresRowHeap rowHeap = new PostgresRowHeap(heap)) {
       for (int i = 0; i < resultSet.size(); i++) {
         // Taken out of the list: what the records and values of a row read while it is encoded goes with it
+        // (so the list must be a private copy, never one that portals share)
         writeDataRow(resultSet.set(i, null), columns, resultFormats, bufferData, bufferValues, rowHeap);
         bufferData = reusableBuffer(bufferData);
         bufferValues = reusableBuffer(bufferValues);
@@ -3804,8 +3813,12 @@ public class PostgresNetworkExecutor extends Thread {
           // Each value is counted before it is appended, so a row that does not fit is refused before all of it is built
           for (int i = 0; i < names.length; i++) {
             final String text = types[i].toText(types[i], columnValue(row, names[i], properties), rowHeap);
-            rowHeap.written(text != null ? text.length() : copy.getNullString().length());
+            final int length = text != null ? text.length() : 0;
+            final int start = line.length();
+            rowHeap.written(length);
             copy.appendValue(line, text, names, i);
+            // the delimiter, the quotes and the escapes, or the NULL marker
+            rowHeap.written(line.length() - start - length);
           }
           copy.endRow(line);
           encoded = appendCopyData(out, line, encoder, encoded);
@@ -5528,7 +5541,7 @@ public class PostgresNetworkExecutor extends Thread {
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
-      case RETRY -> "40001";
+      case RETRY -> SQLSTATE_SERIALIZATION_FAILURE;
       case ARITHMETIC -> arithmeticSqlState(error);
       case DUPLICATED_KEY -> "23505"; // unique_violation
       case ALREADY_EXISTS -> alreadyExistsSqlState(error);
@@ -6316,6 +6329,15 @@ public class PostgresNetworkExecutor extends Thread {
   private void setErrorInTx() {
     if (explicitTransactionStarted)
       errorInTransaction = true;
+  }
+
+  /** Whether the engine can tell that a statement writes nothing. */
+  private boolean isReadOnly(final String language, final String text) {
+    try {
+      return database.getQueryEngine(language).analyze(toEngineText(language, text)).isIdempotent();
+    } catch (final Exception e) {
+      return false;
+    }
   }
 
   /**

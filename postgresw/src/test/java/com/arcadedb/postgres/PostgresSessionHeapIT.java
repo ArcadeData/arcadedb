@@ -23,6 +23,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.postgres.PostgresWireMessages.WireMessage;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.query.sql.executor.QueryHeapTracker;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -310,6 +312,64 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       assertThat(QueryHeapBudget.getReservedBytes()).isGreaterThan(baseline);
     });
     await().atMost(Duration.ofSeconds(20)).until(() -> QueryHeapBudget.getReservedBytes() == baseline);
+  }
+
+  /** The writes of a message are committed after its last row: one that cannot be sent takes them back. */
+  @Test
+  void theWritesOfAMessageWhoseLastRowIsRefusedAreRolledBack() throws Exception {
+    createLargeRow();
+    withConnection((out, in) -> withoutRoomToEncodeTheLargeRow(() -> {
+      final List<WireMessage> refused = simple(out, in, "UPDATE Large SET touched = true; SELECT FROM Large");
+      assertThat(types(refused)).as("refused while it is encoded").contains('T', 'E').doesNotContain('D');
+      assertThat(errorField(refused, 'C')).isEqualTo("40001");
+      assertThat(touched()).isZero();
+
+      assertThat(types(simple(out, in, "UPDATE Large SET touched = true; SELECT 1 AS one"))).contains('D').doesNotContain('E');
+      assertThat(touched()).isEqualTo(1);
+    }));
+  }
+
+  /** A driver runs again what is answered 40001: a write the engine has already committed is not. */
+  @Test
+  void aWriteThatIsAppliedIsNotAnsweredAsOneToRunAgain() throws Exception {
+    createLargeRow();
+    withConnection((out, in) -> withoutRoomToEncodeTheLargeRow(() -> {
+      assertThat(errorField(simple(out, in, "SELECT FROM Large"), 'C')).isEqualTo("40001");
+      assertThat(errorField(simple(out, in, "UPDATE Large SET touched = true RETURN AFTER"), 'C')).isEqualTo("54000");
+      assertThat(touched()).isEqualTo(1);
+      assertStillServing(out, in);
+    }));
+  }
+
+  private void createLargeRow() {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("Large");
+      database.newDocument("Large").set("payload", "x".repeat(700_000)).save();
+    });
+  }
+
+  private interface Requests {
+    void run() throws Exception;
+  }
+
+  /** Other queries hold all the budget but 2MB: the large row can be read, and there is no room to encode it. */
+  private static void withoutRoomToEncodeTheLargeRow(final Requests requests) throws Exception {
+    final QueryHeapTracker others = new QueryHeapTracker();
+    others.charge(QueryHeapTracker.UNRESERVED_BYTES + QueryHeapBudget.getLimitBytes() - QueryHeapBudget.getReservedBytes() - 2 * MB,
+        "other queries");
+    try {
+      requests.run();
+    } finally {
+      others.close();
+    }
+  }
+
+  private long touched() {
+    try (final ResultSet result = getServerDatabase(0, getDatabaseName()).query("sql",
+        "SELECT count(*) AS c FROM Large WHERE touched = true")) {
+      return result.next().<Number>getProperty("c").longValue();
+    }
   }
 
   /** With a budget and without one, where a fixed limit applies. */

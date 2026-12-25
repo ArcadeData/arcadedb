@@ -22,6 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
+import com.arcadedb.serializer.JsonEncodingBudget;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -87,6 +90,29 @@ class PostgresRowHeapTest {
     try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
       final BigDecimal ordinary = new BigDecimal("1E+2000");
       assertThat(PostgresType.NUMERIC.toText(PostgresType.NUMERIC, ordinary, heap)).isEqualTo(ordinary.toPlainString());
+    }
+  }
+
+  @Test
+  void aZeroIsCountedAsItIsWritten() {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0);
+    final int elements = 50_000;
+    try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
+      assertThat(PostgresType.ARRAY_NUMERIC.toText(PostgresType.ARRAY_NUMERIC,
+          Collections.nCopies(elements, new BigDecimal("0E+2000")), heap)).hasSize(2 * elements + 1);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 32, 0 })
+  void theNamesOfAJsonDocumentAreCounted(final long budgetMB) {
+    GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(budgetMB);
+    final JSONObject small = new JSONObject().put("a", 1).put("b", new JSONArray().put("x").put(true));
+    final JSONObject json = new JSONObject().put("n".repeat((int) JsonEncodingBudget.MAX_TEXT_LENGTH), 0);
+    for (final Object value : List.of(json, List.of(json), List.of(new JSONArray().put(json))))
+      assertRefused(heap -> PostgresType.JSON.toText(PostgresType.JSON, value, heap));
+    try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
+      assertThat(PostgresType.JSON.toText(PostgresType.JSON, small, heap)).isEqualTo(small.toString());
     }
   }
 

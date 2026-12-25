@@ -30,7 +30,6 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
-import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
@@ -1665,7 +1664,7 @@ public enum PostgresType {
   /** The text of a JSON document that is already built. */
   private static String toJsonText(final JSONObject json, final PostgresRowHeap heap) {
     heap.beginValue();
-    heap.text(HeapEstimator.estimateJson(json));
+    heap.json().json(json);
     heap.endValue();
     return json.toString();
   }
@@ -1679,7 +1678,8 @@ public enum PostgresType {
 
   /** {@link BigDecimal#toPlainString()}, whose length follows the exponent and not the digits the number holds. */
   private static String toPlainText(final BigDecimal value, final PostgresRowHeap heap) {
-    final long zeros = Math.abs((long) value.scale());
+    // a zero with a negative scale is written as 0
+    final long zeros = value.signum() == 0 && value.scale() < 0 ? 0L : Math.abs((long) value.scale());
     if (zeros > MAX_UNCOUNTED_ZEROS) {
       heap.beginValue();
       heap.text(zeros + value.precision());
@@ -1697,9 +1697,9 @@ public enum PostgresType {
     final Object element = CypherTemporalValue.toJavaTime(rawElement);
     // a document is counted by the serializer that writes it
     if (element instanceof JSONObject json)
-      heap.text(HeapEstimator.estimateJson(json));
+      heap.json().json(json);
     else if (element instanceof JSONArray json)
-      heap.text(HeapEstimator.estimateJson(json));
+      heap.json().json(json);
     else if (element instanceof Binary binary)
       heap.text(binary.size());
     else if (!isJsonDocument(element))

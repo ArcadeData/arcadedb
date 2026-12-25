@@ -19,10 +19,17 @@
 package com.arcadedb.serializer;
 
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Map;
 import java.util.function.LongConsumer;
 
 /**
@@ -142,6 +149,34 @@ public final class JsonEncodingBudget {
   /** A text of {@code length} characters. */
   public void text(final long length) {
     count(SLOT_BYTES + TEXT_BYTES + length, VALUE_CHARS + length);
+  }
+
+  /** A JSON document that is already built, about to be written as it is: its values and the names of its members. */
+  public void json(final JSONObject json) {
+    tree(json.getInternal());
+  }
+
+  /** A JSON array that is already built, see {@link #json(JSONObject)}. */
+  public void json(final JSONArray json) {
+    tree(json.getInternal());
+  }
+
+  private void tree(final JsonElement element) {
+    if (element instanceof JsonObject object) {
+      value(object);
+      for (final Map.Entry<String, JsonElement> member : object.entrySet()) {
+        entry(member.getKey());
+        tree(member.getValue());
+      }
+    } else if (element instanceof JsonArray array) {
+      value(array);
+      for (int i = 0; i < array.size(); i++)
+        tree(array.get(i));
+    } else if (element instanceof JsonPrimitive primitive && !primitive.isBoolean())
+      // a number too is written with all its digits
+      text(primitive.getAsString().length());
+    else
+      value(null);
   }
 
   /** The elements of a primitive array, counted at once before they are written. */
