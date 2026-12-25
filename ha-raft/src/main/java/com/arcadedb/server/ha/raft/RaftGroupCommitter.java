@@ -319,7 +319,9 @@ class RaftGroupCommitter {
       throw e;
     } catch (final InterruptedException e) {
       // an entry that is still queued must not be sent after the caller was told it is not replicated; when it is already
-      // dispatched the cancel fails and dispatchAware says so
+      // dispatched the cancel fails and dispatchAware says so (issue #15999).
+      // The interrupt flag is deliberately NOT restored: a compaction reconciles a dispatched entry by waiting for its
+      // outcome (RaftReplicatedDatabase.awaitPublicationOutcome), and a set flag would end that wait at once, as unknown
       pending.tryCancel();
       throw dispatchAware(pending, "Group commit interrupted");
     } catch (final Exception e) {
