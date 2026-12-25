@@ -35,11 +35,14 @@ import java.io.OutputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.logging.Level;
 
 public abstract class AbstractExporterFormat {
@@ -98,10 +101,13 @@ public abstract class AbstractExporterFormat {
    * a failure half way through (a user without {@code readRecord} on a type, say) left the half-written archive
    * in {@code exports/} under the requested name - blocking the next export to that name, and, with
    * {@code overwriteFile} set, having already truncated the previous good export. The temporary lives beside the
-   * target so the commit is a rename on one filesystem, never a copy; its name comes from
-   * {@link Files#createTempFile}, so two exports claiming different targets in one directory, or one export
-   * retried after a crash, never share it. It never ends with {@link #LOCK_SUFFIX}, so claiming it can never be
-   * mistaken for a lock (see {@link #claimExportFile(File)}).
+   * target so the commit is a rename on one filesystem, never a copy. Its name is a short fixed prefix plus a
+   * random UUID, never derived from the target's name: a target basename of 230 characters fits a 255-byte
+   * filename limit alongside its lock, but the same name as a prefix would push the staged file over it. The
+   * file is made with {@link Files#createFile} rather than {@link Files#createTempFile} because the latter
+   * creates it owner-only ({@code 0600}) on POSIX, while {@code createFile} creates it with the very
+   * umask-derived permissions the old {@code FileOutputStream}-into-the-target path gave a new export; the
+   * rename then publishes those permissions instead of silently tightening them (issue #15976 review).
    * <p>
    * Delete it with {@link #deleteTempExportFile(File)} when the export does not commit: a leftover temporary is
    * not a valid archive under any name, and leaving one behind on every failure would fill the exports directory
@@ -110,19 +116,35 @@ public abstract class AbstractExporterFormat {
   protected final File createTempExportFile(final File exportFile) throws IOException {
     final File parent = exportFile.getParentFile();
     final Path directory = parent != null ? parent.toPath() : Path.of(".");
-    return Files.createTempFile(directory, exportFile.getName() + ".", ".tmp").toFile();
+    while (true) {
+      try {
+        return Files.createFile(directory.resolve(".arcadedb-export-" + UUID.randomUUID() + ".tmp")).toFile();
+      } catch (final FileAlreadyExistsException e) {
+        // A UUID COLLISED WITH A STALE TEMPORARY FROM A CRASHED EXPORT: PICK ANOTHER NAME AND TRY AGAIN.
+      }
+    }
   }
 
   /**
    * Renames a completed temporary export ({@link #createTempExportFile(File)}) onto its target, atomically where
-   * the filesystem allows it (issue #15976). With {@code overwriteFile} the rename replaces a previous export;
-   * without it the rename refuses to replace anything, so a file that appeared at the target while this export
-   * ran is never silently taken over - the same refusal {@link #refuseExistingTarget(File)} makes under the
-   * claim, re-applied at the one moment it can still be honoured. Call only after the writer over the temporary
-   * has been closed (gzip flushed): renaming a still-open file is what the pre-#15976 code effectively published.
+   * the filesystem allows it (issue #15976). With {@code overwriteFile} the rename replaces a previous export,
+   * after copying that export's POSIX permissions onto the temporary, so an overwrite keeps the permissions the
+   * file already had - truncating it in place, as the pre-#15976 code did, never changed them, while a fresh
+   * temporary carries the umask-derived ones of {@link #createTempExportFile(File)}. Without
+   * {@code overwriteFile} the target's non-existence is rechecked immediately before the rename and the commit
+   * refuses when a file is there: {@code ATOMIC_MOVE} without {@code REPLACE_EXISTING} is documented as
+   * implementation-specific and on some platforms replaces an existing target anyway, so the rename alone is not
+   * the refusal {@link #refuseExistingTarget(File)} makes under the claim. Cooperating exporters are serialized
+   * by that claim; a writer that ignores it could still create the target in the window between the recheck and
+   * the rename, which no check here can close. Call only after the writer over the temporary has been closed
+   * (gzip flushed): renaming a still-open file is what the pre-#15976 code effectively published.
    */
   protected final void commitExportFile(final File tempFile, final File exportFile) throws IOException {
     final Path target = exportFile.toPath();
+    if (settings.overwriteFile)
+      preserveExistingTargetPermissions(tempFile, target);
+    else if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+      throw new FileAlreadyExistsException(target.toString());
     try {
       if (settings.overwriteFile)
         Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -136,6 +158,21 @@ public abstract class AbstractExporterFormat {
       else
         Files.move(tempFile.toPath(), target);
     }
+  }
+
+  /**
+   * Copies an existing target's POSIX permissions onto the temporary an overwrite is about to publish over it
+   * (issue #15976 review). Truncating the target in place kept its permissions; renaming a fresh temporary over
+   * it would silently replace a deliberately restricted export (say {@code 0640} for a backup job) with the
+   * umask-derived ones. A target that is not a regular file, and a filesystem without a POSIX permission view,
+   * keep the temporary's own permissions.
+   */
+  private void preserveExistingTargetPermissions(final File tempFile, final Path target) throws IOException {
+    if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))
+      return;
+    final PosixFileAttributeView view = Files.getFileAttributeView(target, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+    if (view != null)
+      Files.setPosixFilePermissions(tempFile.toPath(), view.readAttributes().permissions());
   }
 
   /**

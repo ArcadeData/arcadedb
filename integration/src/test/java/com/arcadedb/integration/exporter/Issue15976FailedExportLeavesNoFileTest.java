@@ -25,6 +25,7 @@ import com.arcadedb.integration.TestHelper;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -34,7 +35,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.zip.GZIPInputStream;
 
@@ -114,6 +121,33 @@ class Issue15976FailedExportLeavesNoFileTest {
     assertThat(exportedContent()).contains("Cid").contains("Dee");
   }
 
+  /**
+   * The staged temporary must not publish owner-only permissions: {@code Files.createTempFile} would make every
+   * export {@code 0600} on POSIX, whatever the umask, and a rename would publish exactly that. A new export gets
+   * the permissions a plain file creation in the same directory gets, and an overwrite keeps the permissions the
+   * previous export already had - truncating in place never changed them (issue #15976 review).
+   */
+  @Test
+  void exportedFileKeepsCreationPermissionsAndOverwriteKeepsExistingOnes() throws IOException {
+    Assumptions.assumeTrue(Files.getFileAttributeView(Path.of("."), PosixFileAttributeView.class) != null);
+
+    createPeople("Ann");
+
+    // WHAT A PLAIN FILE CREATION IN THIS DIRECTORY GETS: THE UMASK-DERIVED PERMISSIONS OF THE OLD DIRECT WRITE
+    final File probe = Files.createFile(exportFile.getParentFile().toPath().resolve(".issue15976-permissions-probe")).toFile();
+    final Set<PosixFilePermission> creationPermissions = Files.getPosixFilePermissions(probe.toPath());
+    probe.delete();
+
+    newExporter().exportDatabase();
+    assertThat(Files.getPosixFilePermissions(exportFile.toPath())).as("permissions of a new export").isEqualTo(creationPermissions);
+
+    final Set<PosixFilePermission> restricted = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+        PosixFilePermission.GROUP_READ);
+    Files.setPosixFilePermissions(exportFile.toPath(), restricted);
+    newExporter().exportDatabase();
+    assertThat(Files.getPosixFilePermissions(exportFile.toPath())).as("permissions of an overwritten export").isEqualTo(restricted);
+  }
+
   private Exporter newExporter() {
     final Exporter exporter = new Exporter(database, "exports/" + exportName);
     exporter.setFormat("jsonl");
@@ -136,11 +170,13 @@ class Issue15976FailedExportLeavesNoFileTest {
     }
   }
 
-  private java.util.List<String> leftovers() {
+  private List<String> leftovers() {
     final File[] files = exportFile.getParentFile().listFiles();
     if (files == null)
-      return java.util.List.of();
-    return Arrays.stream(files).map(File::getName).filter(name -> name.startsWith(exportName) && !name.equals(exportName)).sorted()
+      return List.of();
+    // The staged temp files carry a short fixed prefix, not the target name; the lock carries the target name.
+    return Arrays.stream(files).map(File::getName)
+        .filter(name -> name.startsWith(".arcadedb-export-") || (name.startsWith(exportName) && !name.equals(exportName))).sorted()
         .toList();
   }
 
