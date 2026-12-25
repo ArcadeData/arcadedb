@@ -550,48 +550,63 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
 
   @Override
   public boolean compact() throws IOException, InterruptedException {
-    checkIsValid();
-    final DatabaseInternal database = getDatabase();
-
-    if (database.getMode() == ComponentFile.MODE.READ_ONLY)
-      throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
-
-    if (database.getPageManager().isPageFlushingSuspended(database)) {
-      // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?). The reservation is given back, or nothing could schedule this index again
-      // until the database is reopened (issue #15871)
-      if (status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE))
-        ((LocalDatabase) database.getEmbedded()).postponeCompaction(this);
-      return false;
-    }
-
-    if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
-      // COMPACTION NOT SCHEDULED
-      return false;
-
-    // A mark left on this thread by a compaction that did not take it: before any exit, the finally below reads it
-    ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
+    // Every exit before the status moves to COMPACTION_IN_PROGRESS hands the reservation scheduleCompaction() took back, as
+    // LSMVectorIndex.compact() does: left COMPACTION_SCHEDULED, the index would never compact again (scheduleCompaction() only
+    // moves AVAILABLE) and refuse every DROP INDEX until the database is reopened (issue #14504). A finally rather than a catch,
+    // so an Error or any later early return cannot skip the release either. Cleared as soon as this attempt settles its own
+    // reservation, so the finally never takes back one that another thread made meanwhile
+    boolean reservationHeld = true;
     try {
-      if (mutable.getDetachedSubIndex() != null) {
-        // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
-        // an index whose sub-index could not be attached it would write the partial index out as the whole one and drop the only
-        // trace of the loss. Held until REBUILD INDEX (or CHECK DATABASE FIX) replaces the index
-        LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
+      checkIsValid();
+      final DatabaseInternal database = getDatabase();
+
+      if (database.getMode() == ComponentFile.MODE.READ_ONLY)
+        throw new DatabaseIsReadOnlyException("Cannot update the index '" + getName() + "'");
+
+      if (database.getPageManager().isPageFlushingSuspended(database)) {
+        // POSTPONE COMPACTING (DATABASE BACKUP IN PROGRESS?). The reservation is given back before the index is queued, or the worker
+        // that takes it from the queue could not schedule it again (issue #15871)
+        reservationHeld = false;
+        if (status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE))
+          ((LocalDatabase) database.getEmbedded()).postponeCompaction(this);
         return false;
       }
-      return database.getWrappedDatabaseInstance().runWithCompactionReplication(
-          () -> new LSMTreeIndexCompactor().compact(this));
-    } catch (final TimeoutException e) {
-      // IGNORE IT, WILL RETRY LATER
-      LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: %s", null, getName(), e.getMessage());
-      return false;
+
+      reservationHeld = false;
+      if (!status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.COMPACTION_IN_PROGRESS))
+        // COMPACTION NOT SCHEDULED
+        return false;
+
+      // A mark left on this thread by a compaction that did not take it: before any exit, the finally below reads it
+      ((LocalDatabase) database.getEmbedded()).takeCompactionDeferredToTheSessionEnd();
+      try {
+        if (mutable.getDetachedSubIndex() != null) {
+          // Issue #12348: a compaction merges what the index serves into a new sub-index and points a new mutable file at it, so on
+          // an index whose sub-index could not be attached it would write the partial index out as the whole one and drop the only
+          // trace of the loss. Held until REBUILD INDEX (or CHECK DATABASE FIX) replaces the index
+          LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' skipped: %s", null, getName(), mutable.getDetachedSubIndex());
+          return false;
+        }
+        return database.getWrappedDatabaseInstance().runWithCompactionReplication(
+            () -> new LSMTreeIndexCompactor().compact(this));
+      } catch (final TimeoutException e) {
+        // IGNORE IT, WILL RETRY LATER
+        LogManager.instance().log(this, Level.FINE, "Compaction of index '%s' postponed: %s", null, getName(), e.getMessage());
+        return false;
+      } finally {
+        final LocalDatabase local = (LocalDatabase) database.getEmbedded();
+        // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
+        final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
+        swapRefused = false;
+        status.set(INDEX_STATUS.AVAILABLE);
+        if (retry)
+          local.retryCompaction(this);
+      }
     } finally {
-      final LocalDatabase local = (LocalDatabase) database.getEmbedded();
-      // Both taken: a session that deferred the round schedules it again when it ends, like a writer that refused the swap
-      final boolean retry = local.takeCompactionDeferredToTheSessionEnd() | swapRefused;
-      swapRefused = false;
-      status.set(INDEX_STATUS.AVAILABLE);
-      if (retry)
-        local.retryCompaction(this);
+      if (reservationHeld)
+        // Never reached COMPACTION_IN_PROGRESS: give back the reservation this attempt was going to use. A status that moved on
+        // (another caller's compaction, a rebuild) is left as it is
+        status.compareAndSet(INDEX_STATUS.COMPACTION_SCHEDULED, INDEX_STATUS.AVAILABLE);
     }
   }
 
