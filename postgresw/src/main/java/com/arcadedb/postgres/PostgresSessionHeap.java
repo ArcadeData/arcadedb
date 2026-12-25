@@ -43,18 +43,6 @@ final class PostgresSessionHeap implements AutoCloseable {
   /** What a connection may hold past the budget in the statements that give memory back or end a block, see {@link Charge#addControl}. */
   static final long CONTROL_BYTES = 64 * 1024;
 
-  /**
-   * The other queries hold too much of the budget for what the connection holds. The statement may have run, and committed what it
-   * wrote, before its answer was refused: it is not answered 40001, which drivers take as a request to run it again.
-   */
-  static final class NoRoomException extends QueryHeapBudgetExceededException {
-    static final String SQLSTATE = "53200";
-
-    private NoRoomException(final String message) {
-      super(message);
-    }
-  }
-
   private QueryHeapTracker tracker;
   // how much of CONTROL_BYTES is in use
   private long             control;
@@ -79,6 +67,18 @@ final class PostgresSessionHeap implements AutoCloseable {
   }
 
   /**
+   * The other queries hold too much of the budget for what the connection holds. The statement may have run, and committed what it
+   * wrote, before its answer was refused: it is not answered 40001, which drivers take as a request to run it again.
+   */
+  static final class NoRoomException extends QueryHeapBudgetExceededException {
+    static final String SQLSTATE = "53200";
+
+    private NoRoomException(final String message) {
+      super(message);
+    }
+  }
+
+  /**
    * The bytes charged for one thing the connection holds. What several holders share (the answer of a prepared statement, held by
    * the portals bound from it too) is charged once: each holder calls {@link #retain()}, and the last {@link #release()} gives it back.
    */
@@ -99,7 +99,7 @@ final class PostgresSessionHeap implements AutoCloseable {
      * Accounts {@code bytes} more, charged in batches: {@link #flush()} charges the last one.
      *
      * @throws NoRoomException            when the queries running now hold too much of the budget
-     * @throws HeapLimitExceededException       when the connection alone would hold more than the whole budget
+     * @throws HeapLimitExceededException when the connection alone would hold more than the whole budget
      */
     void add(final long bytes) {
       pending += bytes;

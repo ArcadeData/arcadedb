@@ -30,15 +30,18 @@ import com.arcadedb.serializer.JsonEncodingBudget;
  * size is charged to the heap of the
  * connection; when the query heap budget is disabled the fixed limit of {@link JsonEncodingBudget#MAX_TEXT_LENGTH} characters
  * applies to each value. What is appended to the row ({@link #written}) is charged {@link #COPIES} times, and is limited to
- * {@link #MAX_ROW_BYTES} in every case.
+ * {@link #MAX_ROW_LENGTH} in every case.
  * <p>
  * A scalar costs an addition and two comparisons. Not thread-safe.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class PostgresRowHeap implements AutoCloseable {
-  /** The longest row sent: a message and the buffers it is built in are sized by an int, and a character takes up to 3 bytes. */
-  static final long MAX_ROW_BYTES   = 512L * 1024 * 1024;
+  /**
+   * The longest row sent, in characters of its texts and bytes of its binary values: a message and the buffers it is built in are
+   * sized by an int, and a character takes up to 3 bytes.
+   */
+  static final long MAX_ROW_LENGTH  = 512L * 1024 * 1024;
   /** The most a nested value may take while it is built, whatever the budget: it becomes one text. */
   static final long MAX_VALUE_BYTES = Integer.MAX_VALUE;
   /** The copies of a value held at once while its row goes out: its text, its bytes, the row and the message. */
@@ -47,7 +50,7 @@ final class PostgresRowHeap implements AutoCloseable {
   // null when nothing accounts the row: the budget is disabled
   private final PostgresSessionHeap.Charge charge;
   private final JsonEncodingBudget         json;
-  private       long                       rowBytes;
+  private       long                       rowLength;
   private       long                       valueBytes;
   // how many nested values are open: only the outermost is a value of its own
   private       int                        open;
@@ -91,8 +94,8 @@ final class PostgresRowHeap implements AutoCloseable {
 
   /** {@code length} characters or bytes are about to be appended to the row. */
   void written(final long length) {
-    rowBytes += length;
-    if (rowBytes > MAX_ROW_BYTES)
+    rowLength += length;
+    if (rowLength > MAX_ROW_LENGTH)
       throw rowTooLarge();
     if (charge != null)
       charge.add(length * COPIES);
@@ -100,15 +103,15 @@ final class PostgresRowHeap implements AutoCloseable {
 
   /** The row was sent. */
   void endRow() {
-    rowBytes = 0L;
+    rowLength = 0L;
     open = 0;
     if (charge != null)
       charge.clear();
   }
 
   static HeapLimitExceededException rowTooLarge() {
-    return new HeapLimitExceededException("The row would be larger than " + MAX_ROW_BYTES
-        + " bytes, the most the Postgres wire protocol sends; return fewer columns, or a part of the values");
+    return new HeapLimitExceededException("The row would be longer than " + MAX_ROW_LENGTH
+        + " characters, the most the Postgres wire protocol sends; return fewer columns, or a part of the values");
   }
 
   @Override

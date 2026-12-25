@@ -165,7 +165,7 @@ class PostgresRowHeapTest {
   void theFixedLimitOfARowAppliesWithoutABudget() {
     GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(0);
     try (final PostgresRowHeap heap = new PostgresRowHeap(session)) {
-      heap.written(PostgresRowHeap.MAX_ROW_BYTES);
+      heap.written(PostgresRowHeap.MAX_ROW_LENGTH);
       assertThatThrownBy(() -> heap.written(1)).isInstanceOf(HeapLimitExceededException.class).hasMessageContaining("row");
       heap.endRow();
       heap.written(1);

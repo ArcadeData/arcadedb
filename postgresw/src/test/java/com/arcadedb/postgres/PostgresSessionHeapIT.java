@@ -315,7 +315,7 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
       sendParse(out, "", "SELECT '" + wide + "' AS v");
       final List<WireMessage> refused = sync(out, in);
       assertRefused(refused);
-      assertThat(errorField(refused, 'C')).isIn("54000", "53200");
+      assertThat(errorField(refused, 'C')).isEqualTo("54000");
       sendParse(out, "", "ROLLBACK");
       sendBind(out, "", "");
       sendExecute(out, "", 0);
