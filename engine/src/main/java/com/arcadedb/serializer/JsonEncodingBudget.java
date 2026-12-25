@@ -87,14 +87,17 @@ public final class JsonEncodingBudget {
     open = 0;
   }
 
-  /** A new value written on its own: it is the column. */
-  void beginValue() {
+  /**
+   * A new value written on its own: it is the column. For a caller that walks a value itself and counts what it meets with
+   * {@link #value(Object)} and {@link #text(long)}, until {@link #end()}.
+   */
+  public void beginValue() {
     beginRow();
     open = 1;
   }
 
   /** The row, document or value is complete: charges what was not charged yet. */
-  void end() {
+  public void end() {
     if (pending > 0)
       forward();
   }
@@ -123,7 +126,7 @@ public final class JsonEncodingBudget {
   }
 
   /** One value: a scalar whole, a container without what it holds. */
-  void value(final Object value) {
+  public void value(final Object value) {
     switch (value) {
     case null -> count(SLOT_BYTES, VALUE_CHARS);
     case String text -> text(text.length());
@@ -137,7 +140,7 @@ public final class JsonEncodingBudget {
   }
 
   /** A text of {@code length} characters. */
-  void text(final long length) {
+  public void text(final long length) {
     count(SLOT_BYTES + TEXT_BYTES + length, VALUE_CHARS + length);
   }
 
