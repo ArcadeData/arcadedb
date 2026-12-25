@@ -1555,7 +1555,8 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * Gives this type the bucket selection strategy that linking {@code added} one by one would have left it with, assigned once.
+   * Gives this type the bucket selection strategy that linking {@code added} one by one would have left it with, assigned once: the
+   * last super type with a strategy of another name wins. A strategy in front of it, which the type would not keep, is not judged.
    */
   private void inheritBucketSelectionStrategyFrom(final List<DocumentType> added) {
     final BucketSelectionStrategy current = bucketSelectionStrategy;

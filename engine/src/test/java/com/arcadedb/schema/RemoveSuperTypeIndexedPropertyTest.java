@@ -594,6 +594,50 @@ class RemoveSuperTypeIndexedPropertyTest extends TestHelper {
     assertThat(database.getSchema().getType("C").getBucketSelectionStrategy().getName()).isEqualTo("thread");
   }
 
+  @Test
+  void setSuperTypesRefusedRelinksASuperTypeOfALegacyTimeSeriesHierarchy() {
+    // a link a database written before #7581 can hold, wired as the schema load does: no new link is accepted above a TIMESERIES type
+    database.command("sql", "CREATE TIMESERIES TYPE Reading TIMESTAMP ts TAGS (s STRING) FIELDS (v DOUBLE)");
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P");
+    final Schema schema = database.getSchema();
+    final LocalDocumentType reading = (LocalDocumentType) schema.getType("Reading");
+    final LocalDocumentType c = (LocalDocumentType) schema.getType("C");
+    reading.superTypes.add(c);
+    c.subTypes.add(reading);
+
+    assertThatThrownBy(() -> c.setSuperTypes(List.of(schema.getType("Q"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("TIMESERIES")//
+        .hasNoSuppressedExceptions();
+
+    assertThat(superTypeNames("C")).containsExactly("P");
+    assertThat(schema.getType("P").getSubTypes()).extracting(DocumentType::getName).containsExactly("C");
+  }
+
+  @Test
+  void setSuperTypesRefusedRelinksASuperTypeThatDeclaresAPropertyWithAnotherKind() throws Exception {
+    // a link a database written before #12732 can hold: P and C declare `code` with two kinds
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.code STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.code INTEGER");
+    database.command("sql", "CREATE DOCUMENT TYPE C");
+    database.command("sql", "CREATE PROPERTY C.code STRING");
+    database.command("sql", "ALTER TYPE C SUPERTYPE +P");
+    reopenWithPropertyAttribute("P", "code", "type", "INTEGER");
+
+    final Schema schema = database.getSchema();
+    assertThatThrownBy(() -> schema.getType("C").setSuperTypes(List.of(schema.getType("Q"))))//
+        .isInstanceOf(SchemaException.class)//
+        .hasMessageContaining("'Q'")//
+        .hasNoSuppressedExceptions();
+
+    reopenDatabase();
+    assertThat(superTypeNames("C")).containsExactly("P");
+  }
+
   private List<String> superTypeNames(final String type) {
     return database.getSchema().getType(type).getSuperTypes().stream().map(DocumentType::getName).toList();
   }
