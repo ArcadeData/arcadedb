@@ -19,11 +19,13 @@
 package com.arcadedb.query;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.UnknownProcedureException;
+import com.arcadedb.query.sql.SQLQueryEngine;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,6 +95,18 @@ class Issue15765CompileRefusalTest extends TestHelper {
   @Test
   void aSqlSyntaxErrorNamesTheStatementItRefused() {
     assertRefused("sql", "SELECT FROM V wher x");
+  }
+
+  /** Issue #15774: a surface that prepares a statement ahead of its execution (the PostgreSQL wire, at Parse) parses it here. */
+  @Test
+  void aSqlSyntaxErrorOfAStatementThatIsOnlyParsedNamesTheStatementItRefused() {
+    final String text = "SELECT FROM V wher x";
+
+    final Throwable failure = catchThrowable(
+        () -> ((SQLQueryEngine) database.getQueryEngine("sql")).parse(text, (DatabaseInternal) database));
+
+    assertThat(failure).isInstanceOf(CommandParsingException.class);
+    assertThat(((ArcadeDBException) failure).isCompiledFrom(text)).isTrue();
   }
 
   @Test

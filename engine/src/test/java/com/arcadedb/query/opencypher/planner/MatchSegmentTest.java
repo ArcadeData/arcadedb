@@ -166,15 +166,15 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", LegacyRoute.WRITES_IN_A_BODY),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", LegacyRoute.WRITES_IN_A_BODY),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.WRITES_IN_A_BODY),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k UNWIND [1] AS x DELETE n", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n LOAD CSV FROM 'f' AS x DELETE n", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r DELETE r", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r, k MATCH (m:B {id: k}) DELETE r", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("MATCH (a:A) WITH a MATCH (b:B {id: a.id}) WITH a, b DELETE b", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        Arguments.of("MATCH (a:A)-[r:R]->(b)-[:R]->(c) WITH r DELETE r", LegacyRoute.DELETE_BEHIND_A_WITH),//
-        // each node is read once, the DELETE waits for its input, or the WITH reads every row first
+        // a DELETE waits for the rows after it, behind a WITH or not (#15817)
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k UNWIND [1] AS x DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n LOAD CSV FROM 'f' AS x DELETE n", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r DELETE r", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (a:A {id: k})-[r:R]->(b) WITH r, k MATCH (m:B {id: k}) DELETE r", null),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (b:B {id: a.id}) WITH a, b DELETE b", null),//
+        Arguments.of("MATCH (a:A)-[r:R]->(b)-[:R]->(c) WITH r DELETE r", null),//
         Arguments.of("MATCH (n:A) WITH n DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n, k MATCH (m:B {id: k}) DELETE m", null),//

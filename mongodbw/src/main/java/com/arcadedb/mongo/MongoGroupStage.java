@@ -21,7 +21,6 @@ package com.arcadedb.mongo;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import de.bwaldvogel.mongo.backend.Constants;
 import de.bwaldvogel.mongo.backend.Missing;
-import de.bwaldvogel.mongo.backend.aggregation.Expression;
 import de.bwaldvogel.mongo.backend.aggregation.accumulator.Accumulator;
 import de.bwaldvogel.mongo.backend.aggregation.accumulator.PushAccumulator;
 import de.bwaldvogel.mongo.bson.Document;
@@ -40,7 +39,9 @@ import java.util.stream.Stream;
  * The {@code $group} and {@code $bucket} stages of an aggregation, their keys told apart by {@link MongoQueryMatcher#compareValues} as
  * {@code mongod} does (issue #15638): an array is compared whole, numbers by value whatever their type, and null and a missing value are
  * one key. The library's own stages compare with the comparator of its sort, which takes an array for its smallest element: {@code [2, 9]}
- * was counted in the group of {@code 2}. The expressions and the accumulators are the library's.
+ * was counted in the group of {@code 2}. The accumulators are the library's, and so are the operators of the expressions: the key
+ * and the operand of each accumulator are evaluated once, as a {@link MongoExpression} is (issue #15687), where the library evaluated
+ * the fields of a document they computed a second time.
  * <p>
  * The documents are read one at a time and not held: what is kept is one set of accumulators per key, and the values a {@code $push}
  * gathers. Both are counted against the heap limits, as the groups of a SQL {@code GROUP BY} are. The values of an {@code $addToSet} are
@@ -53,14 +54,20 @@ final class MongoGroupStage {
   private static final int GROUP_BYTES       = 64;
   private static final int ACCUMULATOR_BYTES = 48;
 
-  private final Object                             keyExpression;
-  private final UnaryOperator<Object>              groupOf;
+  private final MongoExpression                   keyExpression;
+  private final UnaryOperator<Object>             groupOf;
   private final Collection<Supplier<Accumulator>> accumulators;
+  /** The operand of each accumulator, in the order of {@link #accumulators}. */
+  private final MongoExpression[]                 operands;
 
   private MongoGroupStage(final Object keyExpression, final UnaryOperator<Object> groupOf, final Document accumulators) {
-    this.keyExpression = keyExpression;
+    this.keyExpression = MongoExpression.of(keyExpression);
     this.groupOf = groupOf;
     this.accumulators = Accumulator.parse(accumulators).values();
+    this.operands = new MongoExpression[this.accumulators.size()];
+    int i = 0;
+    for (final Supplier<Accumulator> accumulator : this.accumulators)
+      operands[i++] = MongoExpression.of(accumulator.get().getExpression());
   }
 
   /**
@@ -112,7 +119,7 @@ final class MongoGroupStage {
   Stream<Document> apply(final Stream<Document> stream, final OperationHeapLimit heap) {
     final Map<Object, Accumulator[]> groups = new TreeMap<>(MongoQueryMatcher::compareValues);
     stream.forEachOrdered(document -> {
-      final Object value = Expression.evaluateDocument(keyExpression, document);
+      final Object value = keyExpression.evaluate(document);
       final Object key = groupOf.apply(value instanceof Missing ? null : value);
       Accumulator[] group = groups.get(key);
       if (group == null) {
@@ -120,8 +127,9 @@ final class MongoGroupStage {
         heap.add(groups.size() + 1L, key, GROUP_BYTES + ACCUMULATOR_BYTES * group.length + MongoResultHeap.overheadOf(key));
         groups.put(key, group);
       }
-      for (final Accumulator accumulator : group) {
-        final Object operand = Expression.evaluateDocument(accumulator.getExpression(), document);
+      for (int i = 0; i < group.length; i++) {
+        final Accumulator accumulator = group[i];
+        final Object operand = operands[i].evaluate(document);
         if (accumulator instanceof PushAccumulator && !(operand instanceof Missing))
           heap.chargeElement(operand, MongoResultHeap.overheadOf(operand));
         accumulator.aggregate(operand);

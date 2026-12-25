@@ -3475,13 +3475,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * The file manager with no open check, which {@link #getFileManager()} does. Two callers rely on that, so do not add one:
+   * The file manager with no open check, which {@link #getFileManager()} does. Three callers rely on that, so do not add one:
    * <ul>
    * <li>the page flush while the database is fenced for recovery: it still writes the pages no WAL record describes, because the
    * reopen could not replay them (see {@code PageManager.flushPage});</li>
    * <li>{@code Profiler.collectDatabaseStats()}, which reads {@link FileManager#getStats()} of every registered database. A
    * database stays registered until the END of its close while {@link #getFileManager()} refuses from the START of it, and a
    * check here would make every metrics snapshot taken in between throw (#15075).</li>
+   * <li>the drop of a vector index of a database that is closed already, which still deletes the side files of the index.</li>
    * </ul>
    */
   public FileManager getFileManagerWhileFenced() {

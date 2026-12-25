@@ -8787,10 +8787,17 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     void run(FileManager fileManager) throws IOException;
   }
 
-  /** Runs one step of {@link #drop()} on files that no component holds. A failure is logged: the others have to go all the same. */
+  /**
+   * Runs one step of {@link #drop()} on files that no component holds. A failure is logged: the others have to go all the same. The
+   * database may be closed already, as for the component files, and {@link DatabaseInternal#getFileManager()} refuses then.
+   */
   private void dropSideFiles(final SideFilesDrop step) {
+    final DatabaseInternal database = getDatabase();
     try {
-      step.run(getDatabase().getFileManager());
+      // Only when closed: an open database that is fenced for recovery still refuses the drop
+      step.run(!database.isOpen() && database.getEmbedded() instanceof final LocalDatabase local ?
+          local.getFileManagerWhileFenced() :
+          database.getFileManager());
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Error dropping a side file of vector index '%s': %s", indexName, e.getMessage());
     }
