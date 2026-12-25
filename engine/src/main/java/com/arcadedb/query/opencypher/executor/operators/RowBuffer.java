@@ -164,10 +164,53 @@ public final class RowBuffer {
       if (irregular != null)
         return irregular;
     }
-    if (deletedRows != null && deletedRows.get(index))
-      return null;
-
     final ResultInternal row = new ResultInternal();
+    return rebuild(index, row) ? row : null;
+  }
+
+  /** {@link #add} of a row that binds {@code record} to {@code variable} and nothing else, which a compact buffer needs no row for. */
+  void addRecord(final String variable, final Identifiable record) {
+    if (!compact || columns.length != 1 || !columns[0].equals(variable) || !isReloadable(record)) {
+      final ResultInternal row = new ResultInternal();
+      row.setProperty(variable, record);
+      add(row);
+      return;
+    }
+    limit.check(size + 1L);
+    ensureCapacity(size + 1);
+    storeRecord(0, size, record.getIdentity());
+    ++size;
+    limit.charge(COMPACT_RECORD_BYTES);
+    chargedBytes += COMPACT_RECORD_BYTES;
+  }
+
+  private void storeRecord(final int column, final int index, final RID rid) {
+    if (buckets[column] == null) {
+      buckets[column] = new int[capacity];
+      Arrays.fill(buckets[column], -1);
+      positions[column] = new long[capacity];
+    }
+    buckets[column][index] = rid.getBucketId();
+    positions[column][index] = rid.getPosition();
+  }
+
+  /**
+   * Adds the values of the row at {@code index} to {@code row}, as adding the row {@link #get} answers would, without making it.
+   *
+   * @return false for a row {@link #get} answers null for: {@code row} is then not to be used
+   */
+  boolean addTo(final int index, final ResultInternal row) {
+    final Result asItCame = !compact ? rows[index] : irregularRows != null ? irregularRows.get(index) : null;
+    if (asItCame == null)
+      return rebuild(index, row);
+    ResultInternal.addBindings(asItCame, row);
+    return true;
+  }
+
+  private boolean rebuild(final int index, final ResultInternal row) {
+    if (deletedRows != null && deletedRows.get(index))
+      return false;
+
     for (int column = 0; column < columns.length; column++) {
       final int[] bucketColumn = buckets[column];
       final Object value;
@@ -180,13 +223,13 @@ public final class RowBuffer {
             deletedRows = new BitSet();
           deletedRows.set(index);
           ++deletedCount;
-          return null;
+          return false;
         }
       } else
         value = objects[column] == null ? null : objects[column][index];
       row.setProperty(columns[column], value);
     }
-    return row;
+    return true;
   }
 
   /** Empties the buffer and gives back the heap its rows were charged. */
@@ -245,14 +288,7 @@ public final class RowBuffer {
     for (int column = 0; column < columns.length; column++) {
       final Object value = row.getProperty(columns[column]);
       if (isReloadable(value)) {
-        final RID rid = ((Identifiable) value).getIdentity();
-        if (buckets[column] == null) {
-          buckets[column] = new int[capacity];
-          Arrays.fill(buckets[column], -1);
-          positions[column] = new long[capacity];
-        }
-        buckets[column][index] = rid.getBucketId();
-        positions[column][index] = rid.getPosition();
+        storeRecord(column, index, ((Identifiable) value).getIdentity());
         bytes += COMPACT_RECORD_BYTES;
       } else {
         if (buckets[column] != null)

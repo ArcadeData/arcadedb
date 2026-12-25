@@ -86,7 +86,8 @@ class CypherMatchInSubqueryBodyBenchmark extends TestHelper {
   }
 
   private void shape(final String name, final String tail) {
-    measure(name + ", 1 row", "MATCH (a:A {id: $id}) " + tail, ONE_ROW_EXECUTIONS);
+    // A lookup with no index reads the whole label: a tenth of the executions tells as much
+    measure(name + ", 1 row", "MATCH (a:A {id: $id}) " + tail, name.contains("unindexed") ? ONE_ROW_EXECUTIONS / 10 : ONE_ROW_EXECUTIONS);
     measure(name + ", many rows", "MATCH (a:A) " + tail, 1);
   }
 

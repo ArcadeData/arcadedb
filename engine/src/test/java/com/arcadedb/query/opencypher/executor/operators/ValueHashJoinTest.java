@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -102,6 +103,52 @@ class ValueHashJoinTest extends TestHelper {
     assertThat(run(List.of(row("l", 1, "lk", 1), row("l", 2, "lk", null), row("l", 3, "lk", 2), row("l", 4, "lk", "1")), 100L,
         true, true, executions)).containsExactlyElementsOf(buffered);
     assertThat(executions[0]).isEqualTo(2);
+  }
+
+  /**
+   * A join that keeps its table for the next runs in a context streams the first run, builds the table in the second and reads the right
+   * side no more (#15593): unless its keys are too few for a table to spare much, or its rows too many to hold.
+   */
+  @Test
+  void aKeptTableIsBuiltByTheSecondRun() {
+    assertThat(rightExecutions(100, 50, 100, 5)).isEqualTo(2);
+    // a table of few rows is kept whatever its keys
+    assertThat(rightExecutions(20, 2, 20, 5)).isEqualTo(2);
+    // the second run reads the right side to judge its keys, and again as every run does
+    assertThat(rightExecutions(100, 2, 100, 5)).isEqualTo(6);
+    assertThat(rightExecutions(100, 50, 200_001, 5)).isEqualTo(5);
+  }
+
+  /** How many times {@code runs} runs of a join that keeps its table execute its right side, each run pairing as the first. */
+  private int rightExecutions(final int rows, final int keys, final long estimatedRows, final int runs) {
+    final List<Map<String, Object>> values = new ArrayList<>();
+    for (int i = 0; i < rows; i++)
+      values.add(row("r", i, "rk", i % keys));
+    final ListRows right = new ListRows(10, values) {
+      @Override
+      public long getEstimatedCardinality() {
+        return estimatedRows;
+      }
+    };
+    final ValueHashJoin join = new ValueHashJoin(new ListRows(1, List.of(row("l", 1, "lk", 1))), right,
+        new EquiJoinKey[] { EquiJoinKey.of(new VariableExpression("lk"), new VariableExpression("rk")) }, 100, 8, null, false);
+    join.setReexecuteRightPastBudget(true);
+    join.setOneLeftRow(true);
+    join.setCompactAfterRows(1);
+    join.setKeepTable(true);
+    join.decideKeys(new ComparisonExpression[] { new ComparisonExpression(new VariableExpression("lk"), ComparisonExpression.Operator.EQUALS,
+        new VariableExpression("rk")) });
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    for (int run = 0; run < runs; run++) {
+      final List<Object> paired = new ArrayList<>();
+      try (final ResultSet rs = join.execute(context, 100)) {
+        while (rs.hasNext())
+          paired.add(rs.next().getProperty("r"));
+      }
+      assertThat(paired).as("run " + run).hasSize(rows / keys).startsWith(1);
+    }
+    return right.executions;
   }
 
   /** A join whose right side may not be executed again builds its table first, as before. */

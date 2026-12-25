@@ -55,12 +55,33 @@ import java.util.Set;
  * @param readLater   the names the row holds after the segment that a later clause may read. When a later clause reads what
  *                    cannot be listed (a {@code RETURN *}, a {@code WITH DISTINCT *}, a procedure call, a write), every name
  *                    the row holds counts as read
+ * @param seeded      whether the statement is the body of a subquery, which starts from a row of the enclosing statement (#15593)
  */
 public record MatchSegment(int firstClause, int lastClause, List<MatchClause> matches, Set<String> boundNodes,
-                           Set<String> boundNames, Set<String> readLater) {
+                           Set<String> boundNames, Set<String> readLater, boolean seeded) {
+
+  /** Whether rows come to the segment: those of the clause before it, or for the first clause of a subquery body its seed row. */
+  public boolean readsInputRows() {
+    return seeded || firstClause > 0;
+  }
 
   /** The segments of {@code statement}, in the order of its clauses; empty when it has no MATCH clause. */
   public static List<MatchSegment> of(final CypherStatement statement) {
+    return of(statement, Set.of(), false, false);
+  }
+
+  /**
+   * The segments of {@code body}, the body of a subquery run from a row of the enclosing statement (#15593).
+   *
+   * @param seedNames   the names of that row
+   * @param seedsGlobal whether they are global to the body: a WITH that does not list them leaves them readable (#14315)
+   */
+  public static List<MatchSegment> ofBody(final CypherStatement body, final Set<String> seedNames, final boolean seedsGlobal) {
+    return of(body, seedNames, seedsGlobal, true);
+  }
+
+  private static List<MatchSegment> of(final CypherStatement statement, final Set<String> seedNames, final boolean seedsGlobal,
+      final boolean seeded) {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses == null || clauses.isEmpty()) {
       final List<MatchClause> matches = statement.getMatchClauses();
@@ -68,7 +89,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
         return List.of();
       // Nothing tells what comes after the MATCH clauses: everything they bind counts as read
       final Set<String> bound = Collections.unmodifiableSet(variablesOf(matches));
-      return List.of(new MatchSegment(0, matches.size() - 1, List.copyOf(matches), Set.of(), Set.of(), bound));
+      return List.of(new MatchSegment(0, matches.size() - 1, List.copyOf(matches), Set.of(), Set.of(), bound, seeded));
     }
 
     // What each clause reads, null when it cannot be listed
@@ -78,12 +99,14 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
       reads.add(readsOf(clause, statement));
 
     final List<MatchSegment> segments = new ArrayList<>();
-    Set<String> scope = new LinkedHashSet<>();
+    Set<String> scope = new LinkedHashSet<>(seedNames);
     int i = 0;
     while (i < size) {
       final ClauseEntry clause = clauses.get(i);
       if (clause.getType() != ClauseEntry.ClauseType.MATCH) {
         scope = scopeAfter(clause, scope);
+        if (seedsGlobal)
+          scope.addAll(seedNames);
         ++i;
         continue;
       }
@@ -105,7 +128,7 @@ public record MatchSegment(int firstClause, int lastClause, List<MatchClause> ma
       final Set<String> boundNames = Collections.unmodifiableSet(new LinkedHashSet<>(scope));
       scope.addAll(variablesOf(matches));
       segments.add(new MatchSegment(first, last, List.copyOf(matches), Collections.unmodifiableSet(boundNodes), boundNames,
-          Collections.unmodifiableSet(readLater(reads, last + 1, scope))));
+          Collections.unmodifiableSet(readLater(reads, last + 1, scope)), seeded));
     }
     return segments;
   }

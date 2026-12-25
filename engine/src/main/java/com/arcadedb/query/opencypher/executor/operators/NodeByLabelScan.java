@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.function.Predicate;
 
 /**
  * Physical operator that performs a full table scan on vertices of a specific type.
@@ -110,12 +111,20 @@ public class NodeByLabelScan extends AbstractPhysicalOperator {
 
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
+    return execute(context, nRecords, null);
+  }
+
+  /**
+   * @param test when not null, dropped are the vertices it refuses, before a row is made of them: a join that streams the scan to one
+   *             row makes none for the vertices of another key (#15593). It is asked on the calling thread, so the scan is not parallel
+   */
+  ResultSet execute(final CommandContext context, final int nRecords, final Predicate<Vertex> test) {
     // Bounds this operator's row loop by the command deadline - see WorkGuard for why between-batches is
     // not enough (issue #6266).
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     // A predicate of nodes that read only the row runs in the workers of a parallel scan (issue #8725), as SQL's does
     final BooleanExpression filter = whereFilter;
-    final boolean parallelCandidate = filter != null && ParallelSafeExpressions.isParallelSafe(filter, variable);
+    final boolean parallelCandidate = test == null && filter != null && ParallelSafeExpressions.isParallelSafe(filter, variable);
     return new ResultSet() {
       private Iterator<Identifiable> iterator = null;
       private ResultSet parallelRows = null;
@@ -203,7 +212,10 @@ public class NodeByLabelScan extends AbstractPhysicalOperator {
         while (buffer.size() < n && iterator.hasNext()) {
           guard.check();
           // Load the actual record from the identifiable (may be RID)
-          final Result result = rows.map(iterator.next().asVertex(), context);
+          final Vertex vertex = iterator.next().asVertex();
+          if (test != null && !test.test(vertex))
+            continue;
+          final Result result = rows.map(vertex, context);
           if (result != null)
             buffer.add(result);
         }

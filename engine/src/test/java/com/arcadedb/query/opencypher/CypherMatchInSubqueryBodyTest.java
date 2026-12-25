@@ -19,7 +19,28 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
+import com.arcadedb.query.opencypher.executor.operators.AbstractPhysicalOperator;
+import com.arcadedb.query.opencypher.optimizer.OptimizerDecline;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.opencypher.paths.BothPaths;
+import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
+import com.arcadedb.query.opencypher.planner.CypherPlanningObserver;
+import com.arcadedb.query.opencypher.planner.GatelessPlan;
+import com.arcadedb.query.opencypher.planner.LegacyRoute;
+import com.arcadedb.query.opencypher.planner.MatchSegment;
+import com.arcadedb.query.opencypher.planner.SubqueryBodyPlanner;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -29,7 +50,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -118,7 +142,7 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
         // A seed value that is no node, or a node of another label, matches nothing
         new Pin("UNWIND [null, 1, 'z', {id: 1}] AS a RETURN COUNT { MATCH (a)-[r:R]->(b) WHERE b.id > 0 } AS c", "0", "0", "0", "0"),
         new Pin("OPTIONAL MATCH (a:A {id: 99}) RETURN COLLECT { MATCH (a)-[:R]->(b) RETURN b.id } AS l", "[]"),
-        new Pin("MATCH (a:A) RETURN a.id, COUNT { MATCH (a:T)-[r:R]->(b) WHERE b.id > 0 } AS c", "1-0", "2-0", "3-0", "4-0"),
+        new Pin("MATCH (a:A) RETURN a.id, COLLECT { MATCH (a:T)-[:R]->(b) RETURN b.id } AS l", "1-[]", "2-[]", "3-[]", "4-[]"),
         new Pin("MATCH (:A {id: 1})-[r:R]->() WITH [r] AS l UNWIND l AS a RETURN COUNT { MATCH (a)-[:R]->(b) WHERE b.id > 0 } AS c", "0", "0"),
         // What the body does with its rows
         new Pin("MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b) RETURN b.id AS x ORDER BY x DESC LIMIT 1 } RETURN a.id, x", "1-3", "2-3",
@@ -175,6 +199,339 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
     assertThat(rows(pin.query())).as(pin.query()).containsExactlyInAnyOrder(pin.rows());
   }
 
+  @ParameterizedTest
+  @MethodSource("planned")
+  void bothPathsAgree(final Pin pin) {
+    BothPaths.assertBothPathsAgree(database, pin.query(), Map.of());
+  }
+
+  /** The optimizer plans a run of MATCH clauses of these bodies, whatever plans the statement around them. */
+  @ParameterizedTest
+  @MethodSource("planned")
+  void theOptimizerPlansTheBody(final Pin pin) {
+    assertThat(bodyRoutes(pin.query())).as(pin.query()).contains("OPTIMIZER");
+  }
+
+  @ParameterizedTest
+  @MethodSource("onTheSteps")
+  void theBodyStaysOnTheSteps(final Pin pin) {
+    assertThat(bodyRoutes(pin.query())).as(pin.query()).isNotEmpty().doesNotContain("OPTIMIZER");
+  }
+
+  /** The plan of a body is kept for the next executions of the statement, until the schema changes. */
+  @Test
+  void theBodyIsPlannedOnceUntilTheSchemaChanges() {
+    final String query = "MATCH (a:A) RETURN a.id, COLLECT { MATCH (t:T {code: a.code}) RETURN t.name } AS l";
+    final String[] expected = { "1-[a]", "2-[b]", "3-[c]", "4-[]" };
+    assertThat(bodyRoutes(query, expected)).containsExactly("OPTIMIZER");
+    assertThat(bodyRoutes(query, expected)).isEmpty();
+    // The same body text in another statement is another body
+    assertThat(bodyRoutes("MATCH (a:A) WHERE a.id > 0 RETURN a.id, COLLECT { MATCH (t:T {code: a.code}) RETURN t.name } AS l", expected))
+        .containsExactly("OPTIMIZER");
+
+    database.command("sql", "CREATE PROPERTY T.code INTEGER");
+    database.command("sql", "CREATE INDEX ON T (code) NOTUNIQUE");
+    assertThat(bodyRoutes(query, expected)).containsExactly("OPTIMIZER");
+    assertThat(bodyRoutes(query, expected)).isEmpty();
+  }
+
+  /** The bodies of a statement that writes are planned per outer row, so they stay on the steps. */
+  @Test
+  void theBodiesOfAStatementThatWritesStayOnTheSteps() {
+    database.transaction(() -> assertThat(bodyRoutes(
+        "MATCH (a:A) WHERE EXISTS { MATCH (a)-[:R]->(b) WHERE b.id = 3 } SET a.seen = true RETURN a.id", "1", "2", "3")).isEmpty());
+  }
+
+  /**
+   * A lookup with no index reads its label a few times for all the outer rows, not once for each. The outer rows bind a node: the chain
+   * of a body that reads a scalar is built again for each row, on the steps too.
+   */
+  @Test
+  void aLookupWithNoIndexDoesNotReadTheLabelForEveryOuterRow() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE VERTEX TYPE P");
+    database.transaction(() -> {
+      for (int i = 0; i < 1_000; i++)
+        database.newVertex("N").set("code", i % 500).set("text", "" + i).set("kind", i % 2).save();
+      for (int i = 1; i <= 400; i++)
+        database.newVertex("P").set("x", i).save();
+    });
+    for (final String body : new String[] { "MATCH (n:N {code: p.x})", "MATCH (n:N) WHERE n.code = p.x AND n.kind IN [0, 1]",
+        "MATCH (n:N) WHERE n.code = p.x AND n.code = p.x + 0" }) {
+      final long before = readRecords();
+      assertThat(rows("MATCH (p:P) CALL (p) { " + body + " RETURN count(n.text) AS c } RETURN sum(c) AS s")).as(body)
+          .containsExactly("800");
+      assertThat(readRecords() - before).as(body).isLessThan(20_000);
+    }
+  }
+
+  /** The table kept for the outer rows answers as the comparison does: other number types, texts, nulls, a key of few values. */
+  @Test
+  void aKeptTableComparesAsTheStepsDo() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE VERTEX TYPE D");
+    database.command("sql", "CREATE VERTEX TYPE P");
+    database.command("sql", "CREATE PROPERTY D.v STRING");
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++) {
+        database.newVertex("N").set("v", i).set("few", i % 3).save();
+        database.newVertex("D").set("v", "" + i).save();
+      }
+      database.newVertex("N").set("v", 5.0d).set("few", 1).save();
+      database.newVertex("N").set("v", 5.5f).set("few", 1).save();
+      database.newVertex("N").set("v", "5").set("few", 1).save();
+      database.newVertex("N").set("v", true).save();
+      database.newVertex("N").set("v", List.of(1, 2)).save();
+      database.newVertex("N").set("v", 9_007_199_254_740_993L).save();
+      database.newVertex("N").set("v", 33_554_432).save();
+      final Object[] keys = { 1, 5, 5.0d, 5.5d, 5.5f, "5", "5.0", true, "true", List.of(1, 2), 9_007_199_254_740_992L, 9_007_199_254_740_993L,
+          Map.of("a", 1), Double.NaN, 5L, 33_554_432f };
+      for (int i = 0; i < keys.length; i++)
+        database.newVertex("P").set("id", i).set("x", keys[i]).save();
+      database.newVertex("P").set("id", keys.length).save();
+    });
+    for (final String type : new String[] { "N", "D" })
+      for (final String key : new String[] { "v", "few" }) {
+        final String tail = " RETURN p.id, COUNT { MATCH (n:" + type + " {" + key + ": p.x}) WHERE n.v <> 7 } AS c, "
+            + "COLLECT { MATCH (n:" + type + ") WHERE p.x = n." + key + " RETURN n.v } AS l";
+        BothPaths.assertBothPathsAgree(database, "MATCH (p:P)" + tail, Map.of());
+        // each key alone too: the first run of a body builds no table
+        for (int id = 0; id <= 16; id++)
+          BothPaths.assertBothPathsAgree(database, "MATCH (p:P {id: $id})" + tail, Map.of("id", id));
+      }
+  }
+
+  /** Integers and doubles compare with a property declared FLOAT as on the steps, in the first run and on the kept table. */
+  @Test
+  void aPropertyDeclaredFloatComparesAsTheStepsDo() {
+    database.command("sql", "CREATE VERTEX TYPE F");
+    database.command("sql", "CREATE PROPERTY F.v FLOAT");
+    database.command("sql", "CREATE VERTEX TYPE P");
+    database.transaction(() -> {
+      for (int i = 0; i < 20; i++)
+        database.newVertex("F").set("v", 16_777_210f + i).save();
+      database.newVertex("F").set("v", 0.1f).save();
+      final Object[] keys = { 16_777_217, 16_777_216L, 16_777_218, 16_777_217.0d, 0.1d, 0.1f, "0.1", 16_777_219 };
+      for (int i = 0; i < keys.length; i++)
+        database.newVertex("P").set("id", i).set("x", keys[i]).save();
+    });
+    BothPaths.assertBothPathsAgree(database, "MATCH (p:P) RETURN p.id, COLLECT { MATCH (n:F {v: p.x}) RETURN toString(n.v) } AS l", Map.of());
+  }
+
+  /** The row a body starts from is one, whatever the label its nodes are checked for: a join onto it buffers nothing for others. */
+  @Test
+  void theSeedOfABodyIsPlannedAsOneRow() {
+    assertThat(bodyPlan("MATCH (a:A), (t:T) WHERE t.code = a.code RETURN t.name", "a")).contains("ValueHashJoin").contains("[one input row]");
+    assertThat(bodyPlan("UNWIND [1, 2] AS x MATCH (a:A), (t:T) WHERE t.code = a.code RETURN t.name", "a")).contains("ValueHashJoin")
+        .doesNotContain("[one input row]");
+    // every part of the pattern holds a node of the row
+    assertThat(bodyPlan("MATCH (a:A)-[:R]->(b) RETURN b.id", "a")).containsPattern("InputRows.*rows=1\\]");
+    assertThat(bodyPlan("UNWIND [1, 2] AS x MATCH (a:A)-[:R]->(b) RETURN b.id", "a")).containsPattern("InputRows.*rows=4\\]");
+  }
+
+  /** Through a view, the statement may stop reading a body at any row, so its hops are fused only when it reads every row itself. */
+  @Test
+  void theHopsOfABodyAreFusedOnlyWhenItReadsEveryRow() {
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW v VERTEX TYPES (A, T) EDGE TYPES (R) UPDATE MODE OFF");
+    assertThat(GraphAnalyticalViewRegistry.get(database, "v").awaitReady(60, TimeUnit.SECONDS)).isTrue();
+    final String hops = "MATCH (a:A)-[:R]->(b)-[:R]->(c) WHERE c.id > 0 ";
+    assertThat(bodyPlan(hops + "RETURN c.id", "a")).contains("GAVExpandAll").doesNotContain("GAVFusedChain");
+    assertThat(bodyPlan(hops + "RETURN count(c.id) AS n", "a")).contains("GAVFusedChain");
+  }
+
+  /** The plan of the first run of MATCH clauses of a body that starts from a row with the names. */
+  private String bodyPlan(final String body, final String... names) {
+    final CypherStatement statement = new Cypher25AntlrParser().parse(body);
+    final PhysicalPlan plan = SubqueryBodyPlanner.DEFAULT.plan((DatabaseInternal) database, statement, Map.of(), Set.of(names), true);
+    for (int i = 0; i < statement.getClausesInOrder().size(); i++)
+      if (plan.getSegment(i) != null)
+        return plan.getSegment(i).explain();
+    return "";
+  }
+
+  /** What an EXISTS satisfied by its first row left open is closed before its body runs for the next outer row. */
+  @Test
+  void aBodyLeftHalfReadIsClosedBeforeItRunsAgain() {
+    for (final String body : new String[] { "EXISTS { MATCH (t:T) WHERE t.code >= 0 AND a.id > 0 }",
+        "EXISTS { MATCH (t:T) WITH t, a WHERE a.id > 0 RETURN t }", "EXISTS { MATCH (t:T) WITH DISTINCT a RETURN a }",
+        "EXISTS { MATCH (t:T) WITH t, a LIMIT 1 RETURN t, a }", "EXISTS { MATCH (t:T) UNWIND [1, 2] AS x RETURN x, a }",
+        "COUNT { MATCH (t:T) RETURN a.id LIMIT 3 } = 3", "size(COLLECT { MATCH (t:T) WITH t, a LIMIT 3 RETURN a.id }) = 3" }) {
+      final OpenRuns root = new OpenRuns();
+      final String query = "MATCH (a:A) WHERE " + body + " RETURN a.id";
+      final CypherExecutionPlan plan = new CypherExecutionPlanner((DatabaseInternal) database, new Cypher25AntlrParser().parse(query),
+          Map.of(), OpenCypherQueryEngine.getExpressionEvaluator(), query).createExecutionPlan(database.getConfiguration())
+          .withBodyPlanner(new SubqueryBodyPlanner() {
+            @Override
+            public PhysicalPlan plan(final DatabaseInternal db, final CypherStatement body, final Map<String, Object> parameters,
+                final Set<String> seedNames, final boolean seedsGlobal) {
+              root.setChild(planNow(db, body, parameters, seedNames, seedsGlobal).getSegment(0).getRootOperator());
+              return PhysicalPlan.ofSegments(Map.of(0, new PhysicalPlan(null, null, root, 1, 1)));
+            }
+          });
+      try (final ResultSet rs = plan.execute()) {
+        int rows = 0;
+        for (; rs.hasNext(); rs.next())
+          ++rows;
+        assertThat(rows).as(body).isEqualTo(4);
+      }
+      assertThat(root.opened).as(body).isEqualTo(4);
+      assertThat(root.mostOpen).as(body).isEqualTo(1);
+    }
+  }
+
+  /** Runs the operator it is given, and counts its executions open at a time. */
+  private static final class OpenRuns extends AbstractPhysicalOperator {
+    private int opened;
+    private int open;
+    private int mostOpen;
+
+    private OpenRuns() {
+      super(1, 1);
+    }
+
+    @Override
+    public ResultSet execute(final CommandContext context, final int nRecords) {
+      final ResultSet rows = child.execute(context, nRecords);
+      ++opened;
+      mostOpen = Math.max(mostOpen, ++open);
+      return new ResultSet() {
+        private boolean closed;
+
+        @Override
+        public boolean hasNext() {
+          return rows.hasNext();
+        }
+
+        @Override
+        public Result next() {
+          return rows.next();
+        }
+
+        @Override
+        public void close() {
+          if (!closed)
+            --open;
+          closed = true;
+          rows.close();
+        }
+      };
+    }
+
+    @Override
+    public String getOperatorType() {
+      return "OpenRuns";
+    }
+  }
+
+  /** An EXISTS stops at its first row: it does not read the label its body scans. */
+  @Test
+  void anExistsStopsAtItsFirstRow() {
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++)
+        database.newVertex("N").set("v", i).save();
+    });
+    final long before = readRecords();
+    assertThat(rows("UNWIND range(1, 100) AS x WITH x WHERE EXISTS { MATCH (n:N) WHERE n.v >= 0 } RETURN count(x) AS c")).containsExactly(
+        "100");
+    assertThat(readRecords() - before).isLessThan(250_000);
+  }
+
+  /**
+   * A user without read permission on the type gets the same rows as on the steps, also after a user with it ran the statement and left
+   * the plan of its body in the cache.
+   */
+  @Test
+  void aUserWithoutReadPermissionOnTheTypeGetsTheSameRowsAsOnTheSteps() {
+    final DatabaseFactory secured = new DatabaseFactory(getDatabasePath() + "-acl").setSecurity(db -> {
+    });
+    if (secured.exists())
+      secured.open().drop();
+    final Database restricted = secured.create();
+    try {
+      for (final String type : List.of("Open", "Plain", "Secret", "SecretPlain")) {
+        restricted.command("sql", "CREATE VERTEX TYPE " + type);
+        if (!type.endsWith("Plain")) {
+          restricted.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
+          restricted.command("sql", "CREATE INDEX ON " + type + " (id) UNIQUE");
+        }
+      }
+      restricted.command("sql", "CREATE EDGE TYPE R");
+      restricted.transaction(() -> {
+        for (int i = 1; i <= 3; i++) {
+          final MutableVertex open = restricted.newVertex("Open").set("id", i).save();
+          restricted.newVertex("Plain").set("id", i).save();
+          restricted.newVertex("SecretPlain").set("id", i).save();
+          open.newEdge("R", restricted.newVertex("Secret").set("id", i).save());
+        }
+      });
+      final List<String> refused = List.of("MATCH (o:Open) RETURN o.id, COLLECT { MATCH (n:Secret {id: o.id}) RETURN n.id } AS l",
+          "MATCH (o:Open) RETURN o.id, COLLECT { MATCH (n:SecretPlain {id: o.id}) RETURN n.id } AS l",
+          "MATCH (o:Open) WHERE EXISTS { MATCH (n:SecretPlain) WHERE n.id = o.id } RETURN o.id",
+          "MATCH (o:Open) WHERE EXISTS { MATCH (n:Secret {id: 9}) WHERE n.id = o.id } RETURN o.id",
+          "MATCH (o:Open) CALL (o) { MATCH (o)-[:R]->(n:Secret) RETURN n.id AS id } RETURN id",
+          "MATCH (o:Open) RETURN COUNT { MATCH (o)-[:R]->(n:Secret) WHERE n.id > 0 } AS c");
+      final List<String> expand = List.of("MATCH (o:Open) CALL (o) { MATCH (o)-[:R]->(n) RETURN n.id AS id } RETURN id",
+          "MATCH (o:Open) RETURN COLLECT { MATCH (n {id: o.id}) RETURN n.id } AS l");
+      final String answered = "MATCH (o:Open) RETURN COUNT { MATCH (n:Plain {id: o.id}) WHERE n.id > 1 } AS c";
+      for (final String query : refused)
+        assertThat(rows(restricted, query)).as(query).isNotNull();
+      for (final String query : expand)
+        assertThat(rows(restricted, query)).as(query).hasSize(3);
+
+      CypherMatchLookupByRowValueTest.deny(restricted, "Secret", "SecretPlain");
+      for (final String query : refused) {
+        assertThatThrownBy(() -> rows(restricted, query)).as(query).isInstanceOf(SecurityException.class);
+        BothPaths.assertBothPathsAgree(restricted, query, Map.of());
+      }
+      for (final String query : expand)
+        BothPaths.assertBothPathsAgree(restricted, query, Map.of());
+      assertThat(rows(restricted, answered)).containsExactlyInAnyOrder("0", "1", "1");
+      BothPaths.assertBothPathsAgree(restricted, answered, Map.of());
+    } finally {
+      DatabaseContext.INSTANCE.getContext(restricted.getDatabasePath()).setCurrentUser(null);
+      restricted.drop();
+      secured.close();
+    }
+  }
+
+  private long readRecords() {
+    return ((Number) ((LocalDatabase) database).getStats().get("readRecord")).longValue();
+  }
+
+  /** The route of each run of MATCH clauses of a subquery body the statement plans. */
+  private List<String> bodyRoutes(final String query, final String... expected) {
+    final List<String> routes = new ArrayList<>();
+    final CypherPlanningObserver before = CypherPlanningObserver.installed();
+    final Thread thread = Thread.currentThread();
+    CypherPlanningObserver.install(new CypherPlanningObserver() {
+      @Override
+      public void routed(final DatabaseInternal database, final CypherStatement statement, final Map<String, Object> parameters,
+          final String queryText, final LegacyRoute route, final OptimizerDecline decline, final boolean optimizerFailed,
+          final PhysicalPlan physicalPlan) {
+      }
+
+      @Override
+      public void segmentRouted(final CypherStatement statement, final String queryText, final MatchSegment segment,
+          final LegacyRoute route, final OptimizerDecline decline) {
+        if (segment.seeded() && Thread.currentThread() == thread)
+          routes.add(route != null ? route.name() : decline != null ? decline.name() : "OPTIMIZER");
+      }
+
+      @Override
+      public void plannedWithoutGate(final GatelessPlan site, final CypherStatement statement) {
+      }
+    });
+    try {
+      final List<String> rows = rows(query);
+      if (expected.length > 0)
+        assertThat(rows).as(query).containsExactlyInAnyOrder(expected);
+    } finally {
+      CypherPlanningObserver.install(before);
+    }
+    return routes;
+  }
+
   /** An error of a body is the error of the statement, not an empty answer. */
   @Test
   void anErrorInTheBodyFailsTheStatement() {
@@ -184,8 +541,12 @@ class CypherMatchInSubqueryBodyTest extends TestHelper {
   }
 
   List<String> rows(final String query) {
+    return rows(database, query);
+  }
+
+  private static List<String> rows(final Database database, final String query) {
     final List<String> rows = new ArrayList<>();
-    try (final ResultSet rs = database.query("opencypher", query)) {
+    try (final ResultSet rs = database.command("opencypher", query)) {
       while (rs.hasNext()) {
         final Result row = rs.next();
         final StringJoiner line = new StringJoiner("-");
