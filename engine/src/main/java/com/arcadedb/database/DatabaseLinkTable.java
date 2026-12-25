@@ -78,6 +78,14 @@ public final class DatabaseLinkTable {
     return links;
   }
 
+  /** The links and the dropped ones, which have no name. */
+  List<DatabaseLink> linksEver() {
+    final List<DatabaseLink> result = new ArrayList<>(links);
+    for (final Map.Entry<Integer, String> entry : dropped.entrySet())
+      result.add(new DatabaseLink("", entry.getKey(), entry.getValue()));
+    return result;
+  }
+
   /** The link number {@code id}, null when there is none. */
   DatabaseLink byId(final int id) {
     return id > 0 && id < byId.length ? byId[id] : null;

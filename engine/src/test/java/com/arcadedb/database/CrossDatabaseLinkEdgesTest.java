@@ -286,7 +286,10 @@ class CrossDatabaseLinkEdgesTest {
     orders.getSchema().buildEdgeType().withName("Likes").withLightweight(true).withBidirectional(false).create();
     orders.transaction(() -> order.asVertex().modify().newEdge("Likes", linked(wheel)));
     products.close();
-    assertThat((Long) orders.command("sql", "CHECK DATABASE FIX").next().getProperty("totalWarnings")).isZero();
+    final Result check = orders.command("sql", "CHECK DATABASE FIX").next();
+    assertThat(check.<Long>getProperty("invalidLinks")).isZero();
+    assertThat(check.<Long>getProperty("brokenLinkedEdges")).isZero();
+    assertThat(check.<Long>getProperty("linkedEdgesNotChecked")).isEqualTo(orders.countType("Contains", false) + 1);
     products = new DatabaseFactory(ROOT + "/products").open();
     orders.transaction(() -> assertThat(values("MATCH (o:Order)-[:Contains|Likes]->(p) RETURN p.name AS v")).containsExactlyInAnyOrder("bike", "wheel"));
   }

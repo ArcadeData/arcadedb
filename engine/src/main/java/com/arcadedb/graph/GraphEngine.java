@@ -835,7 +835,7 @@ public class GraphEngine {
       list.removeEdgeRID(edgeRID);
   }
 
-  private static UnsupportedOperationException lightweightIntoLinkedDatabase(final RID destination) {
+  static UnsupportedOperationException lightweightIntoLinkedDatabase(final RID destination) {
     return new UnsupportedOperationException("An edge of a LIGHTWEIGHT type cannot end in " + destination
         + ", a vertex of a linked database, unless the type is UNIDIRECTIONAL");
   }

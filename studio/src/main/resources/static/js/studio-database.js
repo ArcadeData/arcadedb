@@ -4640,7 +4640,14 @@ $(document).ready(function () {
       loadStorageIndexes();
     } else if (activeTab == "tab-db-dictionary-sel") {
       loadStorageDictionary();
+    } else if (activeTab == "tab-db-links-sel") {
+      loadDatabaseLinks();
     }
+  });
+
+  $(document).on("databaseChanged", function () {
+    if ($("#tab-db-links-sel").hasClass("active"))
+      loadDatabaseLinks();
   });
 
   $("#dbMetricsAutoRefresh").on("change", function () {
@@ -6524,4 +6531,93 @@ function loadStorageDictionary() {
   }).fail(function (jqXHR) {
     globalNotifyError(jqXHR.responseText);
   });
+}
+
+// ===== Links Tab (issue #15819) =====
+
+function databaseLinkCommand(database, command) {
+  return jQuery.ajax({
+    type: "POST",
+    url: "api/v1/command/" + encodeDatabaseName(database),
+    data: JSON.stringify({ language: "sql", command: command }),
+    beforeSend: function (xhr) { xhr.setRequestHeader("Authorization", globalCredentials); },
+  }).fail(function (jqXHR) {
+    globalNotifyError(jqXHR.responseText);
+  });
+}
+
+function loadDatabaseLinks() {
+  let database = getCurrentDatabase();
+  if (!database) return;
+
+  // Never the links of the previous database under the name of this one: Drop acts on what is listed
+  $("#dbLinksList").html("");
+  databaseLinkCommand(database, "SELECT FROM schema:databaseLinks").done(function (data) {
+    if (getCurrentDatabase() === database)
+      $("#dbLinksList").html(renderDatabaseLinks(database, data.result || []));
+  });
+}
+
+function renderDatabaseLinks(database, links) {
+  if (links.length === 0)
+    return "<p>The database has no links.</p>";
+
+  let html = "<table class='table table-striped table-sm'><thead><tr><th scope='col'>Number</th><th scope='col'>Name</th>" +
+    "<th scope='col'>Database</th><th scope='col'>Status</th><th scope='col'><span class='visually-hidden'>Actions</span></th></tr></thead><tbody>";
+  for (const link of links)
+    html += "<tr><td>" + escapeHtml(String(link.id)) + "</td><td>" + escapeHtml(link.name) + "</td><td>" + escapeHtml(link.database) + "</td><td>" +
+      (link.available ? "Available" : "Not available") + "</td><td class='text-end'><button class='btn btn-sm db-action-btn'" +
+      studioAction("dropDatabaseLink", [database, link.name]) + " aria-label='Drop the link " + escapeHtml(link.name) + "'>" +
+      "<i class='fa fa-trash'></i> Drop</button></td></tr>";
+  return html + "</tbody></table>";
+}
+
+function createDatabaseLink() {
+  let database = getCurrentDatabase();
+  if (!database) {
+    globalNotify("Error", "Database not selected", "danger");
+    return;
+  }
+
+  let options = "";
+  for (const name of globalDatabaseList || [])
+    if (name !== database)
+      options += "<option value='" + escapeHtml(name) + "'></option>";
+
+  let html = "<label for='inputLinkName'>Name of the link:</label>" +
+    "<input class='form-control mt-1 mb-2' id='inputLinkName' autocomplete='off'>" +
+    "<label for='inputLinkDatabase'>Database to link:</label>" +
+    "<input class='form-control mt-1 mb-2' id='inputLinkDatabase' list='linkDatabases' autocomplete='off'>" +
+    "<datalist id='linkDatabases'>" + options + "</datalist>" +
+    "<label for='inputLinkBack'>Name of the link back to <b>" + escapeHtml(database) + "</b> (optional):</label>" +
+    "<input class='form-control mt-1' id='inputLinkBack' autocomplete='off' data-enter-click='globalModalConfirmBtn'>" +
+    "<div class='form-text'>Created in the other database. Edges of a bidirectional type need it.</div>";
+
+  globalPrompt("Create a database link", html, "Create", function (values) {
+    let name = (values["inputLinkName"] || "").trim();
+    let target = (values["inputLinkDatabase"] || "").trim();
+    let back = (values["inputLinkBack"] || "").trim();
+    if (name === "" || target === "") {
+      globalNotify("Error", "The name of the link and the database are required", "danger");
+      return;
+    }
+
+    databaseLinkCommand(database, "CREATE DATABASE LINK " + quoteSqlName(name) + " TO " + quoteSqlName(target)).done(function () {
+      loadDatabaseLinks();
+      if (back !== "")
+        databaseLinkCommand(target, "CREATE DATABASE LINK " + quoteSqlName(back) + " TO " + quoteSqlName(database));
+    });
+  });
+}
+
+function dropDatabaseLink(database, name) {
+  globalConfirm(
+    "Drop database link",
+    "Are you sure you want to drop the link <b>" + escapeHtml(name) + "</b> of the database <b>" + escapeHtml(database) + "</b>?<br>" +
+      "The edges that cross it stay stored, and cannot be followed until a link to the same database is created again.",
+    "warning",
+    function () {
+      databaseLinkCommand(database, "DROP DATABASE LINK " + quoteSqlName(name)).done(loadDatabaseLinks);
+    },
+  );
 }

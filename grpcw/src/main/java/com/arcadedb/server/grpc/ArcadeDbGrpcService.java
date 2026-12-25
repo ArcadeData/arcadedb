@@ -5169,6 +5169,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final int colonIdx = ref.indexOf(':');
       if (colonIdx < 0)
         throw new IllegalArgumentException("Malformed RID '" + ref + "'");
+      if (ref.indexOf(':', colonIdx + 1) > 0) {
+        // A VERTEX OF A LINKED DATABASE: #link:bucket:position (#15819). THE RID ITSELF IGNORES WHAT FOLLOWS A THIRD NUMBER
+        if (!RID.is(ref))
+          throw new IllegalArgumentException("Malformed RID '" + ref + "'");
+        return new RID(ref);
+      }
       final int bucketId = Integer.parseInt(ref.substring(1, colonIdx));
       final long position = Long.parseLong(ref.substring(colonIdx + 1));
       return db.newRID(bucketId, position);

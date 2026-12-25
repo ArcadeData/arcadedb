@@ -158,6 +158,16 @@ class CrossDatabaseLinkSecurityIT extends BaseGraphServerTest {
       assertThat(query("linkboth", PASSWORD, delete)).startsWith("403");
       saveTargetGroup(security, "readRecord", "deleteRecord");
       assertThat(query("linkboth", PASSWORD, create)).startsWith("403");
+      // THE SOURCE'S ADMINISTRATOR REPAIRS NOTHING IN A DATABASE WHERE IT IS NOT ONE
+      target.transaction(() -> {
+        final MutableVertex held = target.lookupByRID(records[0], true).asVertex().modify();
+        held.setInEdgesHeadChunk(null);
+        held.save();
+      });
+      assertThat(query("linkboth", PASSWORD, "CHECK DATABASE FIX")).startsWith("200").contains("\"brokenLinkedEdges\":1")
+          .contains("\"repairedLinkedEdges\":0");
+      assertThat(query("linksource", PASSWORD, "CHECK DATABASE FIX")).startsWith("200").contains("\"linkedEdgesNotChecked\":2");
+      assertThat(query("root", DEFAULT_PASSWORD_FOR_TESTS, "CHECK DATABASE FIX")).startsWith("200").contains("\"repairedLinkedEdges\":1");
       // A TRIGGER THE DELETE OF THE LINKED EDGE FIRES HAS THE GRANTS OF THE CALLER TOO
       target.command("sql", "CREATE DOCUMENT TYPE Fired").close();
       target.command("sql", "CREATE TRIGGER onSoldBy AFTER DELETE ON TYPE SoldBy EXECUTE SQL 'INSERT INTO Fired SET a = 1'").close();

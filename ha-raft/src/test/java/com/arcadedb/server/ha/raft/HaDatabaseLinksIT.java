@@ -28,6 +28,8 @@ import com.arcadedb.event.AfterRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -140,6 +142,42 @@ class HaDatabaseLinksIT extends BaseRaftHATest {
     assertThat(orders.isTransactionActive()).isFalse();
     connect();
     awaitEdges(2);
+  }
+
+  /** What a check repairs in the linked database is replicated as any change of it. */
+  @Test
+  void aCheckRepairsTheOtherDatabaseOnEveryNode() {
+    connect();
+    awaitEdges(1);
+    final Database products = on(leaderIndex(), PRODUCTS);
+    products.transaction(() -> {
+      final MutableVertex vertex = products.lookupByRID(bike, true).asVertex().modify();
+      vertex.setInEdgesHeadChunk(null);
+      vertex.save();
+    });
+    for (int i = 0; i < getServerCount(); i++) {
+      final int server = i;
+      Awaitility.await("the loss on server " + i).atMost(Duration.ofSeconds(60)).untilAsserted(() -> assertThat(pointers(server)).isZero());
+    }
+    try (final ResultSet result = on(leaderIndex(), ORDERS).command("sql", "CHECK DATABASE FIX")) {
+      final var row = result.next();
+      assertThat(row.<Long>getProperty("repairedLinkedEdges")).as(row.toJSON().toString()).isEqualTo(1L);
+    }
+    awaitEdges(1);
+    try (final ResultSet result = on(leaderIndex(), PRODUCTS).command("sql", "CHECK DATABASE")) {
+      assertThat(result.next().<Long>getProperty("brokenLinkedEdges")).isZero();
+    }
+  }
+
+  /** A bulk load with edges into the linked database. */
+  @Test
+  void aBatchIsReplicatedToBothDatabases() {
+    final int leader = leaderIndex();
+    try (final GraphBatch batch = on(leader, ORDERS).batch().build()) {
+      for (final RID vertex : batch.createVertices("Order", 5))
+        batch.newEdge(vertex, "Contains", linkedBike(leader));
+    }
+    awaitEdges(5);
   }
 
   /** A client that did not declare that it reads linked RIDs is refused by the leader, before the commit: not by the replica, after it. */

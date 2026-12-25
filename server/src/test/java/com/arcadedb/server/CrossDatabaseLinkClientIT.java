@@ -262,6 +262,49 @@ class CrossDatabaseLinkClientIT extends BaseGraphServerTest {
     return new JSONObject(response.body()).getJSONObject("result");
   }
 
+  /** The Links tab quotes the names. */
+  @Test
+  void aQuotedLinkIsCreatedAndDropped() throws Exception {
+    assertThat(command("DROP DATABASE LINK `catalog`", false, null).statusCode()).isEqualTo(200);
+    final HttpResponse<String> created = command("CREATE DATABASE LINK `my link` TO `" + TARGET + "`", false, null);
+    assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
+    assertThat(command("SELECT FROM schema:databaseLinks", false, null).body()).contains("\"my link\"").contains("\"available\":true");
+    assertThat(command("DROP DATABASE LINK `my link`", false, null).statusCode()).isEqualTo(200);
+  }
+
+  @Test
+  void aBatchLoadsEdgesIntoTheLinkedDatabase() throws Exception {
+    source.getSchema().createEdgeType("Holds");
+    DatabaseLinks.create(target, "orders", getDatabaseName());
+    final HttpResponse<String> loaded = batch("""
+        {"@type":"vertex","@class":"Order","@id":"o1","note":"first"}
+        {"@type":"vertex","@class":"Order","@id":"o2","note":"second"}
+        {"@type":"edge","@class":"Holds","@from":"o1","@to":"%1$s","quantity":3}
+        {"@type":"edge","@class":"Holds","@from":"o2","@to":"%1$s"}
+        {"@type":"edge","@class":"Contains","@from":"o2","@to":"%1$s"}
+        """.formatted(linked));
+    assertThat(loaded.statusCode()).as(loaded.body()).isEqualTo(200);
+    assertThat(new JSONObject(loaded.body()).getLong("edgesCreated")).isEqualTo(3);
+    target.transaction(() -> assertThat(bike.asVertex(true).getVertices(Vertex.DIRECTION.IN, "Holds").toList()).extracting(v -> v.getString("note"))
+        .containsExactlyInAnyOrder("first", "second"));
+
+    final String edge = "{\"@type\":\"edge\",\"@class\":\"Holds\",\"@from\":\"%s\",\"@to\":\"%s\"}\n";
+    final RID order = source.iterateType("Order", false).next().getIdentity();
+    for (final String wrong : new String[] { edge.formatted(linked, order), edge.formatted(order, linked + ":1"), edge.formatted(order, linked + "9999") }) {
+      final HttpResponse<String> refused = batch(wrong);
+      assertThat(refused.statusCode()).as(wrong + refused.body()).isBetween(400, 499);
+    }
+    assertThat(source.countType("Holds", false)).isEqualTo(2);
+  }
+
+  private HttpResponse<String> batch(final String body) throws Exception {
+    return HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(getServerHttpUrl(0, "/api/v1/batch/" + getDatabaseName())))
+        .header("Authorization", "Basic " + Base64.getEncoder()
+            .encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+        .header("Content-Type", "application/x-ndjson")
+        .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+  }
+
   @Test
   void linksAreManagedOverHttp() throws Exception {
     assertThat(command("DROP DATABASE LINK catalog", false, null).statusCode()).isEqualTo(200);

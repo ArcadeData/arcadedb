@@ -23,6 +23,7 @@ import com.arcadedb.database.BaseDocument;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.OutsideCallerTransaction;
@@ -34,6 +35,7 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.GraphDatabaseChecker;
+import com.arcadedb.graph.LinkedEdgesCheck;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -179,6 +181,9 @@ public class DatabaseChecker {
    * and under HA a commit on the inner instance applies its pages on this node only (issue #8292). The wrapper is
    * resolved once, here, so a check that outlives a wrapper replacement keeps committing through the one it started on.
    */
+  /** Null when the database has no links (#15819). */
+  private LinkedEdgesCheck linkedEdges;
+
   public DatabaseChecker(final Database database) {
     // CHECK DATABASE already passes the wrapper; this covers the embedded API and a wrapper a plugin restart replaced.
     this.database = ((DatabaseInternal) database).getEmbedded().getWrappedDatabaseInstance();
@@ -251,6 +256,13 @@ public class DatabaseChecker {
     result.put("edgesMissingOutReference", 0L);
     result.put("edgesMissingInReference", 0L);
     result.put("unreachableEdgeRecordsFound", new LinkedHashSet<RID>());
+    // Issue #15819: the edges between this database and its linked ones. An edge stored here is compared with the vertex it ends in, and an
+    // entry of an incoming list with the edge the other database stores. linkedEdgesNotChecked counts the ones whose other database cannot
+    // be asked: they are neither broken nor certified
+    result.put("linkedEdgesChecked", 0L);
+    result.put("linkedEdgesNotChecked", 0L);
+    result.put("brokenLinkedEdges", 0L);
+    result.put("repairedLinkedEdges", 0L);
     // Issue #6062: what the back-reference probes cost, seeded so a run always answers "why was this slow" rather
     // than answering it only when a graph pass happened to run. adjacencyProbes is how many times the check asked an
     // endpoint whether its adjacency list references an edge - structurally two per edge, per pass;
@@ -402,6 +414,8 @@ public class DatabaseChecker {
 
     final Set<Index> corruptMetadataIndexes;
 
+    linkedEdges = DatabaseLinks.hasLinks(database) ? new LinkedEdgesCheck(database, fix, this::addWarning) : null;
+
     if (recordScope) {
       // #5680: RECORD scope - visit the listed records only. The database-wide passes (buckets, external
       // properties, indexes) are deliberately skipped: they cannot be narrowed to a record, and paying for them
@@ -432,6 +446,7 @@ public class DatabaseChecker {
             "COMPRESS is not limited by the RECORD scope: the whole database will be compressed after the check");
 
       checkScopedRecords(scoped);
+      finishLinkedEdges();
 
       checkScopedConstraints(scoped, constrainedTypes);
 
@@ -457,6 +472,7 @@ public class DatabaseChecker {
       checkEdges(edgeTypes);
 
       checkVertices(vertexTypes);
+      finishLinkedEdges();
 
       if (reclaimOrphanedSegments) {
         // AFTER checkVertices: the chain rebuilds have already re-attached every recoverable segment, so what
@@ -1332,7 +1348,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database)
+      final GraphDatabaseChecker graphChecker = new GraphDatabaseChecker(database).setLinkedEdges(linkedEdges)
           .setProgress(progressCallback, "Checking records of '" + type.getName() + "'", currentStep, totalSteps);
 
       final Map<String, Object> stats;
@@ -1445,6 +1461,17 @@ public class DatabaseChecker {
     stepComplete();
   }
 
+  private void finishLinkedEdges() {
+    if (linkedEdges == null)
+      return;
+    linkedEdges.finish();
+    result.put("linkedEdgesChecked", linkedEdges.getChecked());
+    result.put("linkedEdgesNotChecked", linkedEdges.getUnchecked());
+    result.put("brokenLinkedEdges", linkedEdges.getBroken());
+    result.put("repairedLinkedEdges", linkedEdges.getRepaired());
+    linkedEdges = null;
+  }
+
   private void checkEdges(final List<DocumentType> edgeTypes) {
     if (verboseLevel > 0)
       LogManager.instance().log(this, Level.INFO, "Checking edges...");
@@ -1454,7 +1481,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdges(linkedEdges)
           .setProgress(progressCallback, "Checking edges '" + type.getName() + "'", currentStep, totalSteps)
           .checkEdges(type.getName(), null, fix, deleteOrphanEdgeRecords, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));
@@ -1480,7 +1507,7 @@ public class DatabaseChecker {
 
       final int currentWarnings = ((LinkedHashSet<String>) result.get("warnings")).size();
       final int currentCorrupted = ((LinkedHashSet<RID>) result.get("corruptedRecords")).size();
-      final Map<String, Object> stats = new GraphDatabaseChecker(database)
+      final Map<String, Object> stats = new GraphDatabaseChecker(database).setLinkedEdges(linkedEdges)
           .setProgress(progressCallback, "Checking vertices '" + type.getName() + "'", currentStep, totalSteps)
           .checkVertices(type.getName(), fix, verboseLevel,
               Math.max(0, maxWarnings - currentWarnings), Math.max(0, maxWarnings - currentCorrupted));

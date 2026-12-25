@@ -22,7 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -51,6 +53,7 @@ import com.arcadedb.utility.LRUCache;
 import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.LongObjectHashMap;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
@@ -116,6 +119,11 @@ import java.util.logging.Level;
  * uses, at ordinary (non-bulk) speed - it just does not perform new promotions itself. Set
  * {@code arcadedb.graph.supernodeThreshold=0} database-wide to disable promotion entirely if a bulk-loaded
  * super-node's degraded traversal performance is a concern.
+ * <p>
+ * <b>Edges into a linked database (issue #15819):</b> an edge that ends in a vertex of a linked database is written by the ordinary commit
+ * over the two databases, not by the bulk writer, so it loads at the speed of {@code Vertex.newEdge()}. These edges are written after the
+ * others, at {@link #close()} or when a batch size of them is buffered. An edge that starts from a linked vertex is refused: it is stored in
+ * the database of its source.
  * <p>
  * <b>Transactions (issue #9242):</b> the batch manages its own transactions (every flush is several durable steps), so
  * {@code createVertices}, {@code flush} and {@code close} refuse to run inside a transaction the caller opened. For
@@ -278,6 +286,17 @@ public class GraphBatch implements AutoCloseable {
   private long       duplicateLightEdges;
   private Object[][] edgeProperties;      // null for light edges
   private int        edgeCount;
+
+  // --- Edges into the linked databases (issue #15819), written one by one: they are not what a bulk load is mostly made of ---
+  private record LinkedEdgeToLoad(RID source, String type, RID destination, Object[] properties) {
+  }
+
+  private static final Object[] NO_PROPERTIES               = new Object[0];
+  /** The commit keeps a record that names all its edges */
+  private static final int      MAX_LINKED_EDGES_PER_COMMIT = 1_000;
+
+  private final List<LinkedEdgeToLoad> linkedEdges = new ArrayList<>(0);
+  private       boolean                linkedEdgesDrained;
 
   // --- Deferred incoming edges: accumulated across flushes, connected at close() ---
   // Uses growing arrays (doubled on overflow) to avoid ArrayList<RID> boxing.
@@ -842,10 +861,9 @@ public class GraphBatch implements AutoCloseable {
       throw new IllegalArgumentException("Source vertex RID is null");
     if (destVertexRID == null)
       throw new IllegalArgumentException("Destination vertex RID is null");
-    // The batch packs a vertex in 24 + 40 bits, and writes the edge lists of both endpoints (#15819)
-    if (sourceVertexRID.getBucketId() > RID.MAX_LINK_BUCKET || destVertexRID.getBucketId() > RID.MAX_LINK_BUCKET)
+    if (sourceVertexRID.getBucketId() > RID.MAX_LINK_BUCKET)
       throw new IllegalArgumentException("A graph batch cannot create an edge from " + sourceVertexRID + " to " + destVertexRID
-          + ": a vertex of a linked database is not supported");
+          + ": an edge is stored in the database of its source, load it there");
     if ((endpointHints & ~(SOURCE_HAS_NO_OUT_EDGES | DESTINATION_HAS_NO_IN_EDGES)) != 0)
       throw new IllegalArgumentException("Unknown endpoint hints " + endpointHints);
 
@@ -865,6 +883,11 @@ public class GraphBatch implements AutoCloseable {
     if (typeIsBidirectional && !bidirectional)
       throw new IllegalArgumentException(GraphEngine.unidirectionalEdgeOnBidirectionalTypeMessage(edgeTypeName)
           + ". Build the batch with withBidirectional(true), or declare the type UNIDIRECTIONAL");
+
+    if (destVertexRID.getBucketId() > RID.MAX_LINK_BUCKET) {
+      newLinkedEdge(sourceVertexRID, edgeTypeName, destVertexRID, typeBucketId, typeIsLightweight, typeIsBidirectional, edgeProperties);
+      return;
+    }
 
     // The edge that fills the buffer flushes it, which a caller's transaction forbids: refuse BEFORE buffering it, so a
     // rejected call leaves nothing behind for a later flush or close() to commit (#9242)
@@ -917,12 +940,110 @@ public class GraphBatch implements AutoCloseable {
     this.edgeProperties[idx] = hasProps ? propertyPairs(edgeProperties) : null;
     edgeIsLightweight[idx] = isLightweight;
     edgeIsBidirectional[idx] = typeIsBidirectional;
-    edgeEndpointHints[idx] = (byte) endpointHints;
+    // The linked edges of an earlier drain can be in the lists the caller still knows as empty
+    edgeEndpointHints[idx] = linkedEdgesDrained ? 0 : (byte) endpointHints;
 
     edgeCount++;
 
     if (edgeCount >= batchSize)
       flush();
+  }
+
+  /**
+   * Buffers an edge that ends in a vertex of a linked database (issue #15819). It is written by the commit over the two databases, as any
+   * such edge: the bulk writer knows the pages of this database only. That commit needs the edge lists of the batch complete, so these edges
+   * wait for {@link #close()}, or for a buffer full of them.
+   */
+  private void newLinkedEdge(final RID sourceVertexRID, final String edgeTypeName, final RID destVertexRID, final int typeBucketId,
+      final boolean typeIsLightweight, final boolean typeIsBidirectional, final Object[] properties) {
+    if (linkedEdges.size() + 1 >= batchSize)
+      requireNoCallerTransaction("newEdge");
+
+    final boolean hasProps = GraphEngine.describesProperties(properties);
+    if (typeIsLightweight && hasProps)
+      throw GraphEngine.lightweightEdgeCannotHaveProperties(edgeTypeName);
+    if (typeIsLightweight && typeIsBidirectional)
+      throw GraphEngine.lightweightIntoLinkedDatabase(destVertexRID);
+
+    // Asked before the edge is buffered, as for the others: the commit asks again
+    database.checkPermissionsOnFile(typeBucketId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    database.checkPermissionsOnFile(sourceVertexRID.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    if (typeIsBidirectional)
+      LinkedCommit.checkDestination(database, destVertexRID);
+
+    linkedEdges.add(new LinkedEdgeToLoad(sourceVertexRID, edgeTypeName, destVertexRID, hasProps ? propertyPairs(properties) : NO_PROPERTIES));
+
+    if (linkedEdges.size() >= batchSize) {
+      // The vertices get the heads of their lists, which the edges below extend: what the batch remembers of them is no longer true
+      flush();
+      if (bidirectional && inEdgeCount > 0)
+        connectDeferredIncomingEdges();
+      if (!deferredHeads.isEmpty())
+        batchUpdateVertexHeadChunks();
+      writeLinkedEdges();
+      forgetEdgeLists();
+    }
+  }
+
+  private void forgetEdgeLists() {
+    outChunkRIDCache.clear();
+    inChunkRIDCache.clear();
+    knownNewVertexKeys.clear();
+    linkedEdgesDrained = true;
+  }
+
+  /**
+   * Writes the buffered edges into the linked databases, {@link #MAX_LINKED_EDGES_PER_COMMIT} at most in one commit. The ones of a commit that
+   * went through leave the buffer at once, so a failure loses none of the others and a second call writes none twice.
+   */
+  private void writeLinkedEdges() {
+    if (linkedEdges.isEmpty())
+      return;
+    final int perCommit = commitEvery > 0 ? Math.min(commitEvery, MAX_LINKED_EDGES_PER_COMMIT) : MAX_LINKED_EDGES_PER_COMMIT;
+    final WALFile.FlushType walFlushBefore = threadWalFlush();
+    // The edges of one commit read the lists the previous ones of it changed
+    database.setReadYourWrites(true);
+    try {
+      int written = 0;
+      try {
+        while (written < linkedEdges.size()) {
+          final int to = Math.min(written + perCommit, linkedEdges.size());
+          commitLinkedEdges(written, to);
+          totalEdgesCreated += to - written;
+          written = to;
+        }
+      } finally {
+        linkedEdges.subList(0, written).clear();
+      }
+    } finally {
+      database.setReadYourWrites(false);
+      restoreThreadWalFlush(walFlushBefore);
+    }
+  }
+
+  private void commitLinkedEdges(final int from, final int to) {
+    for (int attempt = 1; ; ++attempt)
+      try {
+        database.begin();
+        // What completes an interrupted commit is a record of this transaction: it is in the WAL whatever the batch was told
+        final TransactionContext tx = database.getTransaction();
+        tx.setUseWALForThisTransaction(true);
+        tx.setWALFlush(savedWALFlush);
+        for (int i = from; i < to; i++) {
+          final LinkedEdgeToLoad edge = linkedEdges.get(i);
+          database.lookupByRID(edge.source, true).asVertex().newEdge(edge.type, edge.destination, edge.properties);
+        }
+        database.commit();
+        return;
+      } catch (final NeedRetryException e) {
+        rollbackOpenTransaction(e);
+        if (attempt > commitRetries)
+          throw e;
+        backoffBeforeRetry(attempt);
+      } catch (final RuntimeException | Error e) {
+        rollbackOpenTransaction(e);
+        throw e;
+      }
   }
 
   /**
@@ -973,7 +1094,7 @@ public class GraphBatch implements AutoCloseable {
       throw new IllegalArgumentException("Vertex RID is null");
     if (!database.existsRecord(rid))
       throw new RecordNotFoundException("Vertex " + rid + " does not exist", rid);
-    final DocumentType type = database.getSchema().getTypeByBucketId(rid.getBucketId());
+    final DocumentType type = DatabaseLinks.typeOf(database, rid);
     if (!(type instanceof VertexType))
       throw new IllegalArgumentException(
           "Record " + rid + " is not a vertex" + (type != null ? ": it belongs to the " + type.getName() + " type" : ""));
@@ -1850,6 +1971,14 @@ public class GraphBatch implements AutoCloseable {
             rollbackOpenTransaction(e);
             failure = firstFailure(failure, e);
           }
+
+        // Last, over complete edge lists: on a list whose head was not written, it would start another one
+        if (deferredHeads.isEmpty())
+          try {
+            writeLinkedEdges();
+          } catch (final RuntimeException e) {
+            failure = firstFailure(failure, e);
+          }
       } catch (final Error e) {
         // Whatever transaction a failed step above left open is the batch's own: close() refuses a caller's transaction
         // while anything is pending, and with nothing pending none of the steps above runs. Each step rolls back what
@@ -1955,6 +2084,7 @@ public class GraphBatch implements AutoCloseable {
     // Never written and never counted: dropped, so neither this pass nor a close() afterwards writes them
     Arrays.fill(edgeProperties, 0, edgeProperties.length, null);
     edgeCount = 0;
+    linkedEdges.clear();
 
     // Nothing deferred, or a caller's transaction with nothing deferred (abandon() refused the other case)
     if (!hasDeferredWork())
@@ -2115,10 +2245,10 @@ public class GraphBatch implements AutoCloseable {
   }
 
   /**
-   * Returns the number of edges currently buffered (not yet flushed).
+   * Returns the number of edges currently buffered (not yet flushed), the ones into a linked database included.
    */
   public int getBufferedEdgeCount() {
-    return edgeCount;
+    return edgeCount + linkedEdges.size();
   }
 
   /**
@@ -2336,7 +2466,7 @@ public class GraphBatch implements AutoCloseable {
   }
 
   private boolean hasPendingWork() {
-    return edgeCount > 0 || inEdgeCount > 0 || !deferredHeads.isEmpty();
+    return edgeCount > 0 || inEdgeCount > 0 || !deferredHeads.isEmpty() || !linkedEdges.isEmpty();
   }
 
   /**

@@ -483,11 +483,9 @@ class CrossDatabaseLinkTest {
   }
 
   @Test
-  void graphBatchRefusesALinkedEndpoint() {
+  void graphBatchRefusesALinkedSource() {
     final RID linked = DatabaseLinks.newRID(orders, "catalog", bike);
     try (final GraphBatch batch = orders.batch().withBidirectional(false).build()) {
-      assertThatThrownBy(() -> batch.newEdge(order, "Contains", linked)).isInstanceOf(IllegalArgumentException.class)
-          .hasMessageContaining(linked.toString());
       assertThatThrownBy(() -> batch.newEdge(linked, "Contains", order)).isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining(linked.toString());
     }

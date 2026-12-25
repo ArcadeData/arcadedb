@@ -226,6 +226,38 @@ public final class DatabaseLinks {
     return links != null ? links.links() : List.of();
   }
 
+  /** The links of {@code source} and the dropped ones, which have no name: the edges that go through those are still there. */
+  public static List<DatabaseLink> listEver(final Database source) {
+    final DatabaseLinkTable links = tableOf(source);
+    return links != null ? links.linksEver() : List.of();
+  }
+
+  /**
+   * The database of a link, to compare its records with the ones of {@code source}, once the commits over the two that were interrupted are
+   * completed. Null when it is not open or the caller may not access it: nothing can be said of its records then.
+   */
+  public static DatabaseInternal openForCheck(final DatabaseInternal source, final DatabaseLink link) {
+    final DatabaseInternal other = openDatabase(source, link.database());
+    if (other == null || !canCurrentUserAccess(source, other))
+      return null;
+    LinkedCommit.settle(source, other);
+    return other;
+  }
+
+  /** Why the edges through the link number {@code link} cannot be compared with the other database. */
+  public static String whyNotChecked(final DatabaseInternal source, final int link) {
+    for (final DatabaseLink known : listEver(source))
+      if (known.id() == link) {
+        final DatabaseInternal other = openDatabase(source, known.database());
+        if (other == null)
+          return "the database '" + known.database() + "' is not open";
+        if (!canCurrentUserAccess(source, other))
+          return "the user may not access its database";
+        return "the database '" + known.database() + "' has no link to this one, or the edges of a vertex there cannot be read";
+      }
+    return "the link does not exist";
+  }
+
   private static DatabaseLink linkNamed(final Database source, final String name) {
     final DatabaseLinkTable links = tableOf(source);
     return links != null ? links.byName(name) : null;

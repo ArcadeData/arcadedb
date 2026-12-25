@@ -21,7 +21,6 @@ package com.arcadedb.graph;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
@@ -92,6 +91,15 @@ public class GraphDatabaseChecker {
   private long             progressDone;
   private long             progressTotal;
   private int              lastReportedPct;
+
+  /** Null when the database has no links (#15819). */
+  private LinkedEdgesCheck linkedEdges;
+
+  /** @param linkedEdges gets the edges into the linked databases, and the pointers to theirs, the scans meet. Null for none */
+  public GraphDatabaseChecker setLinkedEdges(final LinkedEdgesCheck linkedEdges) {
+    this.linkedEdges = linkedEdges;
+    return this;
+  }
 
   public GraphDatabaseChecker(DatabaseInternal database) {
     this.database = database;
@@ -1070,11 +1078,13 @@ public class GraphDatabaseChecker {
    * Asked of the bucket, as {@link GhostEdgeReporter#edgeRecordExists} does, and not of {@code Database.existsRecord}: the vertex
    * is never handed out, so the probe must not need a READ_RECORD grant that the check itself does not need, and a grant
    * refusal must not read as a damaged list. A bucket that no longer exists answers "gone". A vertex of a linked database (issue #15819)
-   * is not checked from here: that database may be unavailable, and a fix must not delete the edges into it for that.
+   * is asked of that database, and is not missing when it cannot be asked.
    */
   private boolean isLightEdgeEndpointMissing(final RID edgeRID, final RID endpoint) {
-    if (edgeRID.getPosition() >= 0 || RID.linkOf(endpoint.getBucketId()) > 0)
+    if (edgeRID.getPosition() >= 0)
       return false;
+    if (RID.linkOf(endpoint.getBucketId()) > 0)
+      return linkedEdges != null && linkedEdges.isLightEdgeDestinationMissing(endpoint);
     final Bucket bucket = database.getSchema().getBucketByIdIfExists(endpoint.getBucketId());
     if (bucket == null)
       return true;
@@ -1204,7 +1214,9 @@ public class GraphDatabaseChecker {
               removeEntry = true;
               ++report.invalidLinks;
             } else if (RID.linkOf(edgeRID.getBucketId()) > 0) {
-              // #15819: AN EDGE OF A LINKED DATABASE, WHICH MAY BE UNAVAILABLE: NOT CHECKED FROM HERE
+              // #15819: AN EDGE OF A LINKED DATABASE
+              if (linkedEdges != null)
+                linkedEdges.pointer(edgeRID, vertexIdentity);
               continue;
             } else if (isStaleLightweightEntry(edgeRID)) {
               reportStaleLightweightEntry(report, edgeRID, vertexIdentity);
@@ -1452,7 +1464,7 @@ public class GraphDatabaseChecker {
               removeEntry = true;
               ++report.invalidLinks;
             } else if (RID.linkOf(edgeRID.getBucketId()) > 0) {
-              // #15819: AN EDGE OF A LINKED DATABASE, WHICH MAY BE UNAVAILABLE: NOT CHECKED FROM HERE
+              // #15819: AN EDGE OF A LINKED DATABASE. NONE STARTS FROM A VERTEX OF THIS ONE
               continue;
             } else if (isStaleLightweightEntry(edgeRID)) {
               reportStaleLightweightEntry(report, edgeRID, vertexIdentity);
@@ -1662,8 +1674,10 @@ public class GraphDatabaseChecker {
     boolean dropped = false;
     try {
       final Vertex vertex = database.lookupByRID(vertexRID, true).asVertex(true);
-      if (!(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID))
-        salvageLightEdges((VertexInternal) vertex, direction, lightLinks, linkedInLinks, report);
+      final boolean readInFull = !(out ? plan.foreignOutLists : plan.foreignInLists).contains(vertexRID)
+          && salvageLightEdges((VertexInternal) vertex, direction, lightLinks, linkedInLinks, report);
+      if (!out && !readInFull && linkedEdges != null)
+        linkedEdges.incomingListLost(vertexRID);
 
       inHead = ((VertexInternal) vertex).getInEdgesHeadChunk();
       final MutableVertex mutable = vertex.modify();
@@ -1734,8 +1748,10 @@ public class GraphDatabaseChecker {
    * <p>
    * #15819: so are the entries of the incoming list whose edge is stored in a linked database, into {@code linkedTarget}: the rebuild scans
    * the edge records of this database only.
+   *
+   * @return whether the list could be read in full
    */
-  private void salvageLightEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final PendingLinks target,
+  private boolean salvageLightEdges(final VertexInternal vertex, final Vertex.DIRECTION direction, final PendingLinks target,
       final PendingLinks linkedTarget, final CheckReport report) {
     final RID vertexRID = vertex.getIdentity();
     final Schema schema = database.getSchema();
@@ -1752,10 +1768,9 @@ public class GraphDatabaseChecker {
       // #10406: A BIDIRECTIONAL ONE IS REBUILT FROM ITS COPY IN THE FAR ENDPOINT'S LIST, SEE collectLightEdgeFarCopies
       report.warn("vertex " + vertexRID + " " + direction + " edge list could not be read in full before the rebuild (error: "
           + describe(firstError) + "): a lightweight edge of a unidirectional type stored in its unreadable part has no record "
-          + "nor any other copy to rebuild it from and is lost" + (DatabaseLinks.hasLinks(database) ?
-          ", and an edge of a linked database whose pointer was there is not found from this vertex any more" :
-          ""));
+          + "nor any other copy to rebuild it from and is lost");
     }
+    return firstError == null;
   }
 
   /**
@@ -1985,9 +2000,12 @@ public class GraphDatabaseChecker {
             // #5777: BOTH endpoints go through the same arm, so the two sides cannot report the same finding
             // differently again. This one used to flag the missing IN vertex corrupted where the OUT arm below
             // flagged only the edge - see loadEndpointVertex for which of the two was right and why.
-            // A vertex of a linked database (issue #15819) is not checked from here: that database may be unavailable, and a fix must
-            // not delete the edges into it for that
-            final VertexInternal inVertex = RID.linkOf(edge.getIn().getBucketId()) > 0 ? null :
+            // A vertex of a linked database (issue #15819) is compared apart: that database may be unavailable, and a fix must not
+            // delete the edges into it for that
+            final boolean linkedDestination = RID.linkOf(edge.getIn().getBucketId()) > 0;
+            if (linkedDestination && linkedEdges != null)
+              linkedEdges.edge(edge);
+            final VertexInternal inVertex = linkedDestination ? null :
                 loadEndpointVertex(edge, edgeRID, Vertex.DIRECTION.IN, report, missingReferences, missingReferenceErrors);
 
             if (inVertex != null)
@@ -2228,7 +2246,7 @@ public class GraphDatabaseChecker {
    * How many orphan edge records one {@code FIX} run relinks (#10741): what a tenth of the heap holds at the 72 bytes a
    * bidirectional orphan takes in the plan, and never less than 100,000.
    */
-  private static long orphanRelinkBudget() {
+  static long orphanRelinkBudget() {
     final long forTesting = orphanRelinkBudgetForTesting;
     if (forTesting > 0)
       return forTesting;

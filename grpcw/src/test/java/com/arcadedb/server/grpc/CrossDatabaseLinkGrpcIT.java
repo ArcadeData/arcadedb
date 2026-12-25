@@ -24,14 +24,20 @@ import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.server.ServerDatabase;
+import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.stub.MetadataUtils;
+import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,6 +54,7 @@ public class CrossDatabaseLinkGrpcIT extends BaseGrpcServerTest {
   private RID      linked;
 
   private ManagedChannel                                  channel;
+  private ClientInterceptor                               headersOfTheUser;
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub older;
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub current;
 
@@ -79,7 +86,8 @@ public class CrossDatabaseLinkGrpcIT extends BaseGrpcServerTest {
     headers.put(Metadata.Key.of("x-arcade-user", Metadata.ASCII_STRING_MARSHALLER), "root");
     headers.put(Metadata.Key.of("x-arcade-password", Metadata.ASCII_STRING_MARSHALLER), DEFAULT_PASSWORD_FOR_TESTS);
     headers.put(Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER), getDatabaseName());
-    older = ArcadeDbServiceGrpc.newBlockingStub(channel).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+    headersOfTheUser = MetadataUtils.newAttachHeadersInterceptor(headers);
+    older = ArcadeDbServiceGrpc.newBlockingStub(channel).withInterceptors(headersOfTheUser);
     final Metadata declares = new Metadata();
     declares.put(GrpcLinkedRIDs.HEADER, "true");
     current = older.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(declares));
@@ -127,6 +135,42 @@ public class CrossDatabaseLinkGrpcIT extends BaseGrpcServerTest {
         .setRid(linked.toString()).build();
     assertThat(current.lookupByRid(request).getRecord().getRid()).isEqualTo(linked.toString());
     assertThatThrownBy(() -> older.lookupByRid(request)).hasMessageContaining(GrpcLinkedRIDs.HEADER_NAME);
+  }
+
+  @Test
+  void aBatchLoadsEdgesIntoTheLinkedDatabase() throws Exception {
+    source.getSchema().createEdgeType("Holds");
+    DatabaseLinks.create(target, "orders", getDatabaseName());
+    final CompletableFuture<GraphBatchResult> loaded = new CompletableFuture<>();
+    final StreamObserver<GraphBatchChunk> stream = ArcadeDbServiceGrpc.newStub(channel).withInterceptors(headersOfTheUser)
+        .graphBatchLoad(new StreamObserver<>() {
+          private GraphBatchResult last;
+
+          @Override
+          public void onNext(final GraphBatchResult result) {
+            last = result;
+          }
+
+          @Override
+          public void onError(final Throwable error) {
+            loaded.completeExceptionally(error);
+          }
+
+          @Override
+          public void onCompleted() {
+            loaded.complete(last);
+          }
+        });
+    stream.onNext(GraphBatchChunk.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
+        .addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.VERTEX).setTypeName("Order").setTempId("o"))
+        .addRecords(edge("Holds")).addRecords(edge("Contains")).build());
+    stream.onCompleted();
+    assertThat(loaded.get(60, TimeUnit.SECONDS).getEdgesCreated()).isEqualTo(2);
+    target.transaction(() -> assertThat(bike.asVertex(true).countEdges(Vertex.DIRECTION.IN, "Holds")).isEqualTo(1));
+  }
+
+  private GraphBatchRecord edge(final String type) {
+    return GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.EDGE).setTypeName(type).setFromRef("o").setToRef(linked.toString()).build();
   }
 
   private ExecuteQueryResponse query(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub, final String sql,

@@ -49,6 +49,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -764,12 +766,18 @@ public final class LinkedCommit {
     }
   }
 
-  /** An edge a note names. {@code holder} stores the edge, {@code other} the vertex it ends in. */
-  private record NotedEdge(DatabaseInternal holder, DatabaseInternal other, RID edge, RID vertex) {
+  /**
+   * An edge between two databases, with the RIDs each one gives to its own records.
+   *
+   * @param holder        stores the edge
+   * @param other         stores the vertex it ends in
+   * @param bidirectional whether the vertex has to have a pointer to it. Always so for an edge a note names
+   */
+  public record CrossEdge(DatabaseInternal holder, DatabaseInternal other, RID edge, RID vertex, boolean bidirectional) {
   }
 
   /** @param fromHolder whether the note is of the database that stores the edge: it created or deleted the edge, the other the vertex */
-  private record Noted(long time, boolean fromHolder, NotedEdge edge) {
+  private record Noted(long time, boolean fromHolder, CrossEdge edge) {
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -883,10 +891,10 @@ public final class LinkedCommit {
 
     // THE NEWEST NOTE OF AN EDGE SAYS WHICH OF THE TWO SIDES IS RIGHT
     noted.sort(Comparator.comparingLong(Noted::time));
-    final Map<NotedEdge, Boolean> edges = new LinkedHashMap<>();
+    final Map<CrossEdge, Boolean> edges = new LinkedHashMap<>();
     for (final Noted note : noted)
       edges.put(note.edge(), note.fromHolder());
-    for (final Map.Entry<NotedEdge, Boolean> entry : edges.entrySet())
+    for (final Map.Entry<CrossEdge, Boolean> entry : edges.entrySet())
       settleEdge(entry.getKey(), entry.getValue());
 
     // LAST: INTERRUPTED HERE, THE NEXT TIME STARTS OVER
@@ -896,7 +904,7 @@ public final class LinkedCommit {
         database.getName(), other.getName());
   }
 
-  private static void settleEdge(final NotedEdge noted, final boolean fromHolder) {
+  private static void settleEdge(final CrossEdge noted, final boolean fromHolder) {
     final int linkToOther = DatabaseLinks.linkEverTo(noted.holder(), noted.other().getName());
     final int linkToHolder = DatabaseLinks.linkEverTo(noted.other(), noted.holder().getName());
     if (linkToOther == 0 || linkToHolder == 0)
@@ -932,6 +940,128 @@ public final class LinkedCommit {
     }
   }
 
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // CHECK DATABASE
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  /** What is missing of an edge between two databases. */
+  public enum BrokenSide {
+    /** The edge is there, the vertex it ends in is not */
+    DESTINATION,
+    /** The edge and the vertex are there, the vertex does not list the edge */
+    POINTER,
+    /** The vertex lists an edge that is not there, or that ends elsewhere */
+    EDGE
+  }
+
+  /** Whether the database of the destination can name the edges of the other one: it has a link to it, or had one. */
+  public static boolean canPointBack(final CrossEdge edge) {
+    return DatabaseLinks.linkEverTo(edge.other, edge.holder.getName()) > 0 && DatabaseLinks.linkEverTo(edge.holder, edge.other.getName()) > 0;
+  }
+
+  /**
+   * Whether the destination of a stored edge is there and, for a bidirectional one, lists it.
+   *
+   * @param lists answers whether the incoming list of a vertex has a pointer
+   *
+   * @return null when that cannot be told: the list cannot be read, or its database has no link to name the edge with
+   */
+  public static Boolean isPointedBack(final CrossEdge edge, final BiPredicate<VertexInternal, RID> lists) {
+    return asEngine(edge.other, () -> {
+      final Vertex vertex = vertexOrNull(edge.other, edge.vertex);
+      if (vertex == null)
+        return false;
+      if (!edge.bidirectional)
+        return true;
+      if (!canPointBack(edge))
+        return null;
+      try {
+        return lists.test((VertexInternal) vertex.getRecord(), pointerTo(edge));
+      } catch (final RuntimeException e) {
+        // THE CHECK OF THAT DATABASE REBUILDS IT
+        return null;
+      }
+    });
+  }
+
+  public static boolean existsVertex(final DatabaseInternal database, final RID vertex) {
+    return asEngine(database, () -> vertexOrNull(database, vertex) != null);
+  }
+
+  /** Whether the edge is there, and ends in the vertex. */
+  public static boolean existsEdge(final CrossEdge edge) {
+    return asEngine(edge.holder, () -> edgeInto(edge.holder, edge.edge, destinationOf(edge)) != null);
+  }
+
+  /** Calls {@code consumer} with the RIDs, in their own databases, of the edges of the type {@code holder} stores into {@code other} and of their destinations. */
+  public static void forEachEdgeInto(final DatabaseInternal holder, final DatabaseInternal other, final String type,
+      final BiConsumer<RID, RID> consumer) {
+    final int link = DatabaseLinks.linkEverTo(holder, other.getName());
+    if (link == 0)
+      return;
+    asEngine(holder, () -> {
+      for (final Iterator<Record> it = holder.iterateType(type, false); it.hasNext(); )
+        if (it.next() instanceof Edge edge && edge.getIn() != null && RID.linkOf(edge.getIn().getBucketId()) == link)
+          consumer.accept(edge.getIdentity(), new RID(RID.localBucketOf(edge.getIn().getBucketId()), edge.getIn().getPosition()));
+      return null;
+    });
+  }
+
+  /** What is missing of the edge as the two databases are now, null when nothing is. */
+  public static BrokenSide brokenSideOf(final CrossEdge edge) {
+    final boolean exists = existsEdge(edge);
+    final Boolean pointedBack = isPointedBack(edge, (vertex, pointer) -> {
+      final EdgeLinkedList list = edge.other.getGraphEngine().getEdgeHeadChunk(vertex, Vertex.DIRECTION.IN);
+      return list != null && list.containsEdge(pointer);
+    });
+    if (!exists)
+      return edge.bidirectional && Boolean.TRUE.equals(pointedBack) ? BrokenSide.EDGE : null;
+    if (!existsVertex(edge.other, edge.vertex))
+      return BrokenSide.DESTINATION;
+    return Boolean.FALSE.equals(pointedBack) ? BrokenSide.POINTER : null;
+  }
+
+  /**
+   * Makes the two sides of an edge agree with the one that stores it: the vertex gets the pointer it misses or loses the one to an edge that
+   * is not there, and an edge into a vertex that does not exist is deleted. No commit over linked databases runs meanwhile. To be called with
+   * no transaction of these databases open, and no lock of theirs held.
+   *
+   * @return false when this node cannot do it now
+   */
+  public static boolean repair(final CrossEdge edge) {
+    if (COMMITS.getReadHoldCount() > 0 || edge.holder.getMode() != ComponentFile.MODE.READ_WRITE || edge.other.getMode() != ComponentFile.MODE.READ_WRITE)
+      return false;
+    if (served(edge.holder).isReplicated())
+      // AS settleInterrupted DOES
+      return served(edge.holder).getLeadershipTerm() >= 0 && repairLocked(edge);
+    return underReadLocks(new ArrayList<>(List.of(edge.holder, edge.other)), () -> repairLocked(edge));
+  }
+
+  private static boolean repairLocked(final CrossEdge edge) {
+    COMMITS.writeLock().lock();
+    try {
+      final BrokenSide broken = brokenSideOf(edge);
+      if (broken == BrokenSide.DESTINATION)
+        inTransaction(edge.holder, () -> {
+          deleteEdge(edge.holder, edge.edge, destinationOf(edge));
+          return null;
+        });
+      else if (broken != null)
+        settleEdge(edge, true);
+      return brokenSideOf(edge) == null;
+    } finally {
+      COMMITS.writeLock().unlock();
+    }
+  }
+
+  private static RID destinationOf(final CrossEdge edge) {
+    return linked(edge.holder, DatabaseLinks.linkEverTo(edge.holder, edge.other.getName()), edge.vertex);
+  }
+
+  private static RID pointerTo(final CrossEdge edge) {
+    return linked(edge.other, DatabaseLinks.linkEverTo(edge.other, edge.holder.getName()), edge.edge);
+  }
+
   private static void readNotes(final DatabaseInternal database, final DatabaseInternal other, final List<RID> notes, final List<Noted> noted) {
     if (!database.getSchema().existsType(PENDING_TYPE))
       return;
@@ -945,7 +1075,7 @@ public final class LinkedCommit {
           final boolean fromHolder = change.charAt(0) == '>';
           final String[] rids = change.substring(1).split(">");
           noted.add(new Noted(note.getLong(TIME), fromHolder,
-              new NotedEdge(fromHolder ? database : other, fromHolder ? other : database, parse(rids[0]), parse(rids[1]))));
+              new CrossEdge(fromHolder ? database : other, fromHolder ? other : database, parse(rids[0]), parse(rids[1]), true)));
         }
       }
       return null;
