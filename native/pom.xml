@@ -423,6 +423,13 @@
                         <buildArg>-march=${native.march}</buildArg>
                         <!-- Optimization level; see the native.opt property and #11070. -->
                         <buildArg>${native.opt}</buildArg>
+                        <!--
+                            Default of the maximum young generation: 16 percent of the maximum heap instead of the one third
+                            that the Serial GC of GraalVM CE 25.0.x takes, so that more of the heap is left for live data in
+                            the old generation (#12639). A percentage, because a fixed MaxNewSize above a small heap given
+                            with -Xmx is refused at start. The same flag, or -XX:MaxNewSize, overrides it at run time.
+                        -->
+                        <buildArg>-R:MaximumYoungGenerationSizePercent=16</buildArg>
                         <buildArg>-H:+ReportExceptionStackTraces</buildArg>
                         <buildArg>--enable-url-protocols=http,https</buildArg>
                         <buildArg>--add-modules=jdk.incubator.vector</buildArg>
