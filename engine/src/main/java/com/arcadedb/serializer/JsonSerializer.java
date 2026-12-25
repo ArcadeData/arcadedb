@@ -796,6 +796,14 @@ public class JsonSerializer {
     return writeValue(database, value, null, null);
   }
 
+  /**
+   * {@link #serializeValue(Database, Object, JsonEncodingBudget)} for a value that is a part of the one {@code budget} is counting:
+   * it adds to what was counted since {@link JsonEncodingBudget#beginValue()} instead of starting over.
+   */
+  public Object serializeNestedValue(final Database database, final Object value, final JsonEncodingBudget budget) {
+    return writeValue(database, value, null, budget);
+  }
+
   /** {@link #serializeValue(Database, Object)}, counted against {@code budget} while it is built, which may stop it. */
   public Object serializeValue(final Database database, final Object value, final JsonEncodingBudget budget) {
     if (budget != null)
