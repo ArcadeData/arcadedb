@@ -22,8 +22,12 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.vector.SQLFunctionVectorFuse;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
@@ -35,6 +39,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -203,6 +208,14 @@ public final class HybridSearch {
    * @throws IllegalArgumentException when any argument is missing, malformed or outside its bound
    */
   public static JSONObject search(final Database database, final JSONObject args) {
+    return search(database, args, null);
+  }
+
+  /**
+   * {@link #search(Database, JSONObject)}, the properties of its hits counted against {@code budget} while they are serialized: the
+   * search stops when they do not fit the heap it charges.
+   */
+  public static JSONObject search(final Database database, final JSONObject args, final JsonEncodingBudget budget) {
     validateArguments(args);
 
     final int k = args.getInt("k", VectorLeg.DEFAULT_K);
@@ -277,11 +290,11 @@ public final class HybridSearch {
             .put("rid", row.rid().toString())
             .put(vectorQuery.sparse() ? "score" : "distance", row.score())
             .put("sources", new JSONArray().put(LEG_VECTOR))
-            .put("properties", serializer.serializeDocument(document)));
+            .put("properties", serializer.serializeDocument(document, budget)));
       }
       response.put("fused", false);
     } else {
-      results = fuse(database, legList, strategy, k, serializer, expansionInfo);
+      results = fuse(database, legList, strategy, k, serializer, expansionInfo, budget);
       response.put("fused", true).put("fusionStrategy", strategy);
     }
 
@@ -678,7 +691,7 @@ public final class HybridSearch {
    * lives entirely in {@code vector.fuse}; nothing here re-derives a rank contribution.
    */
   private static JSONArray fuse(final Database database, final List<Leg> legList, final String strategy, final int k,
-      final JsonSerializer serializer, final Map<RID, ExpansionInfo> expansion) {
+      final JsonSerializer serializer, final Map<RID, ExpansionInfo> expansion, final JsonEncodingBudget budget) {
     final Map<String, Object> parameters = new LinkedHashMap<>();
     final StringBuilder sql = new StringBuilder("SELECT expand(`vector.fuse`(");
     final List<Float> weights = new ArrayList<>(legList.size());
@@ -750,7 +763,7 @@ public final class HybridSearch {
               .put("rid", rid.toString())
               .put("fusedScore", score)
               .put("sources", sourceNames)
-              .put("properties", serializer.serializeDocument(document));
+              .put("properties", serializer.serializeDocument(document, budget));
 
           final ExpansionInfo info = expansion.get(rid);
           if (info != null) {
@@ -763,7 +776,9 @@ public final class HybridSearch {
           results.put(result);
         }
       }
-    } catch (final SecurityException e) {
+    } catch (final SecurityException | HeapLimitExceededException | QueryHeapBudgetExceededException | TimeoutException
+                   | QueryTerminatedException e) {
+      // a search that does not fit, or was stopped, is not a wrong argument
       throw e;
     } catch (final RuntimeException e) {
       throw invalidExpression("fusion", e);

@@ -73,6 +73,17 @@ import java.util.function.Function;
  */
 public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   private static final String VECTOR_PREFIX = "vector.";
+
+  /** The candidates a grouped search is charged for each member slot, see {@link #groupedFetchBudget}. */
+  private static final int GROUPED_CANDIDATES_PER_ROW = 5;
+
+  /**
+   * How many times a grouped search is repeated without the widening its stale candidates ask for, because the candidate budget
+   * does not allow it or a wider pass has nothing to add, see {@link #searchGroupedWithStaleTopUp}. It bounds what a writer that never stops can cost
+   * a search (issue #15727).
+   */
+  static final int MAX_GROUPED_EXTRA_PASSES = 6;
+
   private final String       alias;
   private final List<String> aliases;
 
@@ -724,7 +735,7 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
    * {@code vector.sparseNeighbors} measures it (issue #4071): five candidates per member slot.
    */
   protected static long groupedFetchBudget(final int groups, final int groupSize) {
-    return Math.max((long) groups * groupSize * 5L, (long) groups);
+    return Math.max((long) groups * groupSize * GROUPED_CANDIDATES_PER_ROW, (long) groups);
   }
 
   /**
@@ -734,13 +745,20 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
    * index ranked it (issue #10002, see {@link GroupKeyMemo}). Each stale record therefore needs at most one more group
    * and one more member per group, so a short answer re-runs the pass with both budgets widened by the stale count.
    * <p>
-   * Stops when the answer is full ({@code groups * groupSize} rows), when no stale candidate was seen, when the next
-   * budget would exceed {@code maxFetchCandidates}, or when a wider pass answered no more rows than the one before
-   * <em>and</em> met no stale candidate an earlier pass had not already met: the corpus or allow-list has nothing more to
-   * give. A wider pass that did meet new ones says nothing of the kind - under steady churn every pass meets the
-   * records deleted while it ran (issue #10002), and stopping there returned the short answer the top-up exists to
-   * prevent - so it widens again, at least doubling both budgets, which the budget still bounds. A stale entry that never goes away (a
-   * restore leftover) is met again by every pass and so stops the loop as soon as it stops yielding rows.
+   * Stops when the answer is full ({@code groups * groupSize} rows) or when no stale candidate was seen: the corpus or
+   * allow-list has nothing more to give. A stale candidate says a commit overlapped the pass, since a record that is gone for
+   * good (a restore leftover) has no group key and no search ranks it. So a short answer with stale candidates is never
+   * taken for the real one: another pass ranks the records as they are by then. It asks for more as long as that can help:
+   * <ul>
+   *   <li>a pass that met new stale candidates widens both budgets by their number, and at least doubles them when it did not
+   *   grow: under steady churn every pass meets the records deleted while it ran (issue #10002);</li>
+   *   <li>past {@code maxFetchCandidates} the widened budgets are scaled down to it (issue #15727). The stale count is added to
+   *   both dimensions, so a few passes that race a writer get there whatever the corpus holds;</li>
+   *   <li>a pass that did not grow and met only stale candidates the pass before had met keeps its budgets. They are not
+   *   evidence of a lasting state either: an insert takes the RID a delete freed, and the next commit deletes it again.</li>
+   * </ul>
+   * The passes of the last two kinds are bounded by {@link #MAX_GROUPED_EXTRA_PASSES}, the ones that widen by the budget. So the
+   * answer is short of what the corpus holds only when a writer overlapped every one of them.
    * <p>
    * The answer returned is the largest one seen, the fresher on a tie, so when a delete landing between two passes made
    * the later one smaller, the older answer that wins can hold a record deleted since - the same best-effort contract as
@@ -749,9 +767,10 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
   protected static ArrayList<Object> searchGroupedWithStaleTopUp(final int groups, final int groupSize,
       final int maxFetchCandidates, final GroupedSearchPass pass) {
     final long fullAnswer = (long) groups * groupSize;
-    final Set<RID> staleSeen = new HashSet<>();
     int fetchGroups = groups;
     int fetchGroupSize = groupSize;
+    int extraPasses = 0;
+    Set<RID> previousStale = Set.of();
     ArrayList<Object> best = null;
     while (true) {
       final Set<RID> stale = new HashSet<>();
@@ -761,16 +780,27 @@ public abstract class SQLFunctionVectorAbstract extends SQLFunctionAbstract {
         best = result;
       if (best.size() >= fullAnswer || stale.isEmpty())
         return best;
-      // addAll() is true when the pass met a stale candidate no earlier pass had met
-      if (!staleSeen.addAll(stale) && !grew)
-        return best;
+      final boolean metNewStale = !previousStale.containsAll(stale);
+      previousStale = stale;
+      if (!grew && !metNewStale) {
+        if (++extraPasses > MAX_GROUPED_EXTRA_PASSES)
+          return best;
+        continue;
+      }
       // A pass that grew needs only room for what it met. One that did not grow while meeting new stale candidates is
       // racing a writer that deletes what the searches rank: it at least doubles both budgets, so the passes such a race
       // costs grow with the log of the budget rather than with it
-      final int nextGroups = fetchGroups + (grew ? stale.size() : Math.max(stale.size(), fetchGroups));
-      final int nextGroupSize = fetchGroupSize + (grew ? stale.size() : Math.max(stale.size(), fetchGroupSize));
-      if (groupedFetchBudget(nextGroups, nextGroupSize) > maxFetchCandidates)
-        return best;
+      int nextGroups = fetchGroups + (grew ? stale.size() : Math.max(stale.size(), fetchGroups));
+      int nextGroupSize = fetchGroupSize + (grew ? stale.size() : Math.max(stale.size(), fetchGroupSize));
+      if (groupedFetchBudget(nextGroups, nextGroupSize) > maxFetchCandidates) {
+        if (++extraPasses > MAX_GROUPED_EXTRA_PASSES)
+          return best;
+        // Both scaled by the same factor, and neither below what the last pass asked for, which fits the cap
+        final int maxRows = maxFetchCandidates / GROUPED_CANDIDATES_PER_ROW;
+        final double scale = Math.sqrt(maxRows / ((double) nextGroups * nextGroupSize));
+        nextGroups = Math.min(Math.max(fetchGroups, (int) (nextGroups * scale)), maxRows / fetchGroupSize);
+        nextGroupSize = Math.max(fetchGroupSize, Math.min(nextGroupSize, maxRows / nextGroups));
+      }
       fetchGroups = nextGroups;
       fetchGroupSize = nextGroupSize;
     }

@@ -21,10 +21,15 @@ package com.arcadedb.query.search;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.JsonEncodingBudget;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -66,6 +71,14 @@ public final class VectorSearch {
    * @throws IllegalArgumentException when any argument is missing, malformed or outside its bound
    */
   public static JSONObject search(final Database database, final JSONObject args) {
+    return search(database, args, null);
+  }
+
+  /**
+   * {@link #search(Database, JSONObject)}, the properties of its hits counted against {@code budget} while they are serialized: the
+   * search stops when they do not fit the heap it charges.
+   */
+  public static JSONObject search(final Database database, final JSONObject args, final JsonEncodingBudget budget) {
     validateArguments(args);
     final int k = args.getInt("k", VectorLeg.DEFAULT_K);
 
@@ -94,9 +107,11 @@ public final class VectorSearch {
         // A stale/deleted hit or malformed row is skipped and cannot be backfilled because the vector candidate
         // window is already fixed. The response therefore reports possible truncation for filtered short results.
         while (resultSet.hasNext() && results.length() < k)
-          appendResult(database, resultSet.next(), leg.sparse(), serializer, results);
+          appendResult(database, resultSet.next(), leg.sparse(), serializer, results, budget);
       }
-    } catch (final SecurityException e) {
+    } catch (final SecurityException | HeapLimitExceededException | QueryHeapBudgetExceededException | TimeoutException
+                   | QueryTerminatedException e) {
+      // a search that does not fit, or was stopped, is not a wrong argument
       throw e;
     } catch (final RuntimeException e) {
       throw invalidExpression(e);
@@ -118,7 +133,7 @@ public final class VectorSearch {
   }
 
   static void appendResult(final Database database, final Result row, final boolean sparse,
-      final JsonSerializer serializer, final JSONArray results) {
+      final JsonSerializer serializer, final JSONArray results, final JsonEncodingBudget budget) {
     RID rid = VectorLeg.toRID(row.getProperty("@rid"));
     if (rid == null)
       rid = row.getIdentity().orElse(null);
@@ -152,7 +167,7 @@ public final class VectorSearch {
     try {
       result = new JSONObject()
           .put("rid", rid.toString())
-          .put("properties", serializer.serializeDocument(document));
+          .put("properties", serializer.serializeDocument(document, budget));
     } catch (final RecordNotFoundException e) {
       // The row hands on its record unread (vector.neighbors defers the read, issue #10973), so a record that a commit deleted since the
       // search ranked it is found gone here and not above: skipped like the other stale hits

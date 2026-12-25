@@ -122,6 +122,29 @@ class DropTypeSideFilesCrashTest extends TestHelper {
     assertThat(CrashImages.describe(images.getFirst())).doesNotContain("Citt").doesNotContain(DroppedFilesManifest.FILE_NAME);
   }
 
+  /** The database of the index is closed already: the files go all the same, the side files with them, and nothing is thrown. */
+  @ParameterizedTest
+  @EnumSource(value = Kind.class, names = { "VECTOR", "VECTOR_PRODUCT" })
+  void aVectorIndexDroppedAfterItsDatabaseWasClosedLeavesNoFile(final Kind kind) {
+    create("Doomed", kind);
+    final List<IndexInternal> indexes = List.of(indexesOnBuckets("Doomed", "embedding"));
+    database.close();
+    final List<String> before = List.copyOf(CrashImages.files(databasePath()));
+    final List<String> indexFiles = before.stream().filter(name -> indexes.stream().anyMatch(index -> name.startsWith(index.getName())))
+        .toList();
+    assertThat(indexFiles).anyMatch(name -> name.endsWith(".vecgraphfp")).anyMatch(name -> name.endsWith(".vecordmap"));
+    if (kind == Kind.VECTOR_PRODUCT)
+      assertThat(indexFiles).anyMatch(name -> name.endsWith(".vecpq"));
+
+    for (final IndexInternal index : indexes)
+      index.drop();
+
+    assertThat(CrashImages.files(databasePath()))
+        .containsExactlyElementsOf(before.stream().filter(name -> !indexFiles.contains(name)).toList());
+    // For the teardown, which drops the database through its handle
+    database = factory.open();
+  }
+
   @Test
   void aVectorIndexDroppedAndCreatedAgainInABulkChangeKeepsItsOwnSideFiles() {
     create("Doomed", Kind.VECTOR_PRODUCT);

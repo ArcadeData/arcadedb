@@ -132,7 +132,7 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
 
-    mutableElement.set(key, value);
+    mutableElement.set(key, graph.storedValue(value));
     mutableElement.save();
 
     if (mutableElement != baseElement)
@@ -152,7 +152,7 @@ public class ArcadeVertex extends ArcadeElement<com.arcadedb.graph.Vertex> imple
     final MutableVertex mutableElement = baseElement.modify();
     // The key and value come from the traversal, not from the record read: no stale-read refusal (#8610, #8707)
     mutableElement.clearBasedOnStaleRead();
-    mutableElement.set(key, value);
+    mutableElement.set(key, graph.storedValue(value));
     mutableElement.save();
 
     if (mutableElement != baseElement)
